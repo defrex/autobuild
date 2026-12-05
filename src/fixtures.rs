@@ -286,7 +286,7 @@ fn populate_showcase(
          • `t-104-sqlite-wal-checkpoint` passed `ab verify`, code review & acceptance; waiting on merge window.\n\
          • All **8/8** worker slots are full; `t-101-auth-session-refresh` is queued next for plan review.",
     )?;
-    let gen_msg_1 = board.post_message(
+    let _gen_msg_1 = board.post_message(
         "general",
         None,
         "director",
@@ -295,14 +295,14 @@ fn populate_showcase(
     )?;
     let _gen_msg_2 = board.post_message(
         "general",
-        Some(gen_msg_1.id),
+        None,
         "user",
-        "@director Probably **30d** unless dead-letter storage blows up SQLite size. How big are typical payloads?",
+        "Probably **30d** unless dead-letter storage blows up SQLite size. How big are typical payloads?",
         &[],
     )?;
     let _gen_msg_3 = board.post_message(
         "general",
-        Some(gen_msg_1.id),
+        None,
         "director",
         "Roughly **2 KB** average, ~200 failures/day worst case (`<12 MB` over 30d). Want me to tell `lead:t-103` to proceed with **30d**?",
         &[],
@@ -1457,6 +1457,31 @@ fn populate_extra_running_builds(
         set_turn_times(board, &active_tid, spec.active_started_ago_s, None)?;
     }
 
+    // Keep an active Director turn in flight (started after build workers so `trn_fix_coding_live`
+    // stays first in chronological order) so the live `● working` pulse animation is visible.
+    let dir_turn_id = "trn_fix_director_live";
+    let dir_rel = turn_transcript_rel_path(dir_turn_id);
+    write_v2_transcript(
+        &art_dir.join(&dir_rel),
+        dir_turn_id,
+        "director",
+        "agy",
+        "gemini-2.5-pro",
+        &[
+            r#"{"event":"init","conversation_id":"conv_fix_director_live","init":{"model":"gemini-2.5-pro"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","state":"ACTIVE","text":"Reviewing incoming build status and drafting next reply..."}}"#,
+        ],
+        None,
+    )?;
+    board.start_turn_run(
+        Some(dir_turn_id),
+        "director",
+        None,
+        "agy",
+        Some("gemini-2.5-pro"),
+        Some(&dir_rel),
+    )?;
+
     Ok(())
 }
 
@@ -1473,6 +1498,7 @@ fn spawn_simulator(
             let mut tick: usize = 0;
             let mut step_index: i64 = 10;
             let mut posted_msgs: usize = 0;
+            let mut phase_switches: usize = 0;
 
             loop {
                 let (lock, cvar) = &*stop;
@@ -1511,6 +1537,56 @@ fn spawn_simulator(
                     let record = format!("{STDOUT_LINE_PREFIX}{json_line}\n");
                     let _ = file.write_all(record.as_bytes());
                     let _ = file.flush();
+                }
+
+                // Periodically transition one active build to the next phase so live
+                // Gantt phase transitions are easy to observe in the fixture UI.
+                if tick >= 3
+                    && (tick - 3).is_multiple_of(5)
+                    && let Ok(mut board) = Board::open(&db_path)
+                    && let Ok(active) = board.list_active_turn_runs()
+                {
+                    let build_runs: Vec<_> = active
+                        .into_iter()
+                        .filter(|t| t.build_id.is_some())
+                        .collect();
+                    if !build_runs.is_empty() {
+                        let chosen = &build_runs[phase_switches % build_runs.len()];
+                        phase_switches = phase_switches.saturating_add(1);
+                        let (cur_role, slug) = chosen
+                            .actor
+                            .split_once(':')
+                            .unwrap_or((chosen.actor.as_str(), ""));
+                        let (next_role, next_stage, next_runner, next_model) = match cur_role {
+                            "planner" => ("plan-reviewer", "review", "codex", "gpt-5.4"),
+                            "plan-reviewer" => ("coder", "coding", "agy", "gemini-2.5-pro"),
+                            "coder" => ("code-reviewer", "review", "codex", "gpt-5.4"),
+                            "code-reviewer" => ("tester", "testing", "agy", "gemini-2.5-pro"),
+                            "tester" => ("coder", "coding", "agy", "gemini-2.5-pro"),
+                            _ => ("coder", "coding", "agy", "gemini-2.5-pro"),
+                        };
+                        let _ = board.finish_turn_run(&chosen.id, Some(0), 30_000, None, None);
+                        let new_tid = format!("trn_fix_sim_{phase_switches}");
+                        let new_actor = format!("{next_role}:{slug}");
+                        let _ = board.start_turn_run(
+                            Some(&new_tid),
+                            &new_actor,
+                            chosen.build_id.as_deref(),
+                            next_runner,
+                            Some(next_model),
+                            None,
+                        );
+                        if !slug.is_empty() {
+                            let _ = board.update_build_fields(
+                                slug,
+                                None,
+                                Some(next_stage),
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                    }
                 }
 
                 if tick.is_multiple_of(4) && posted_msgs < MAX_SIM_MESSAGES {
@@ -1599,9 +1675,9 @@ mod tests {
         let receipt_log = artifacts_dir(fixture.repo_root()).join(&receipt.log_path);
         assert!(receipt_log.is_file());
 
-        // Active in-flight turn runs exist (8/8 slots filled) with valid v2 stream-json transcripts on disk.
+        // Active in-flight turn runs exist (8/8 build slots + 1 active director) with valid v2 transcripts.
         let active_runs = board.list_active_turn_runs().unwrap();
-        assert_eq!(active_runs.len(), 8);
+        assert_eq!(active_runs.len(), 9);
         let active = &active_runs[0];
         assert_eq!(active.id, "trn_fix_coding_live");
         assert!(active.ended_at.is_none());

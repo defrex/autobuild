@@ -22,8 +22,7 @@ use crate::runner_overrides::{compact_overrides_summary, format_hold_line};
 use crate::stream::TurnStreamEvent;
 
 use super::app::{
-    App, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane, GanttWindow, HitRegions, StatusTone,
-    ZoomPane,
+    App, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane, HitRegions, StatusTone, ZoomPane,
 };
 use super::composer::ComposerGeometry;
 use super::data::{FeedLoadTarget, LoadedVerifyReceipt};
@@ -179,16 +178,16 @@ fn render_body(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) 
         }
         ZoomPane::None => {
             let visible_count = app.visible_build_rows().len().max(1);
-            // borders (2) + ruler (1) + builds + legend (1)
-            let ideal_builds_h = (2 + 1 + visible_count + 1) as u16;
+            // borders (2) + ruler (1) + builds
+            let ideal_builds_h = (2 + 1 + visible_count) as u16;
             let pct = if area.width >= SIDE_BY_SIDE_MIN_WIDTH {
                 50
             } else {
                 42
             };
-            let max_builds_h = ((area.height as u32 * pct) / 100).max(7) as u16;
+            let max_builds_h = ((area.height as u32 * pct) / 100).max(6) as u16;
             let builds_h = ideal_builds_h
-                .clamp(7, max_builds_h)
+                .clamp(6, max_builds_h)
                 .min(area.height.saturating_sub(8).max(5));
 
             let split = Layout::default()
@@ -263,48 +262,54 @@ impl GanttPhase {
             Self::Lead => Color::LightCyan,
         }
     }
+
+    fn dark_tint(self) -> Color {
+        match self {
+            Self::Plan => Color::Rgb(30, 50, 52),
+            Self::Review => Color::Rgb(50, 36, 56),
+            Self::Code => Color::Rgb(32, 44, 62),
+            Self::Test => Color::Rgb(34, 52, 38),
+            Self::Lead => Color::Rgb(30, 48, 52),
+        }
+    }
+
+    fn full_label(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Review => "review",
+            Self::Code => "code",
+            Self::Test => "test",
+            Self::Lead => "lead",
+        }
+    }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Review => "rev",
+            Self::Code => "code",
+            Self::Test => "test",
+            Self::Lead => "lead",
+        }
+    }
+
+    fn pick_label(self, budget: usize) -> Option<&'static str> {
+        let full = self.full_label();
+        let short = self.short_label();
+        if budget >= full.len() {
+            Some(full)
+        } else if budget >= short.len() {
+            Some(short)
+        } else {
+            None
+        }
+    }
 }
 
 fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw)
         .ok()
         .map(|dt| dt.with_timezone(&Utc))
-}
-
-fn round_up_window_secs(raw_secs: i64) -> i64 {
-    const BUCKETS: &[i64] = &[10 * 60, 15 * 60, 20 * 60, 30 * 60, 45 * 60, 60 * 60];
-    for &b in BUCKETS {
-        if raw_secs <= b {
-            return b;
-        }
-    }
-    60 * 60
-}
-
-fn compute_gantt_window_secs(app: &App, visible: &[BuildTreeRow<'_>], now: DateTime<Utc>) -> i64 {
-    if let GanttWindow::Minutes(m) = app.gantt_window {
-        return (m.max(1)) * 60;
-    }
-
-    let mut max_age: i64 = 0;
-    for row in visible {
-        let b = row.build;
-        if let Some(created) = parse_rfc3339_utc(&b.created_at) {
-            max_age = max_age.max((now - created).num_seconds());
-        }
-        if let Some(turns) = app.build_turn_runs.get(&b.id)
-            && let Some(first) = turns.first()
-            && let Some(started) = parse_rfc3339_utc(&first.started_at)
-        {
-            max_age = max_age.max((now - started).num_seconds());
-        }
-        for ts in &row.landed_timestamps {
-            if let Some(dt) = parse_rfc3339_utc(ts) {
-                max_age = max_age.max((now - dt).num_seconds());
-            }
-        }
-    }
-    round_up_window_secs(max_age)
 }
 
 fn earliest_build_time(app: &App, b: &Build) -> Option<DateTime<Utc>> {
@@ -348,37 +353,23 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     let focused = !app.feeds_open && app.focus == FocusPane::Builds;
     let rows = app.visible_build_rows();
     let now = Utc::now();
-    let window_secs = compute_gantt_window_secs(app, &rows, now);
+    let window_secs = app.gantt_window_secs(&rows, now);
+    let offset_secs = app.gantt_effective_offset_secs(&rows, now);
 
-    let all_tag = if app.show_all_builds { " · all" } else { "" };
     let zoom_tag = if app.zoom == ZoomPane::Builds {
         " · ZOOM"
     } else {
         ""
     };
-    let title = format!("Builds{all_tag}{zoom_tag}");
+    let title = format!("Builds{zoom_tag}");
 
-    let has_integration = rows.iter().any(|r| r.is_integration_branch);
-    let fold_hint = if has_integration {
-        "Space fold · "
-    } else {
-        ""
-    };
-    let all_hint = if app.show_all_builds {
-        "a active only"
-    } else {
-        "a completed"
-    };
-    let pane_hints = format!("↑/↓ select · Enter feed · {fold_hint}{all_hint} · [/] window");
-    let block = with_pane_hints(pane_block(title, focused), &pane_hints);
+    let block = pane_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     if inner.width < 20 || inner.height < 2 {
         return;
     }
-
-    let show_legend = inner.height >= 3;
 
     // Adaptive column geometry: strictly BUILD + STATUS + full-width Gantt bar.
     let total_w = inner.width as usize;
@@ -398,24 +389,21 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 
     let mut lines: Vec<Line> = Vec::with_capacity(inner.height as usize);
 
-    // 1. Time-axis ruler aligned to the exact Gantt column start (right=NOW)
+    // 1. Time-axis ruler aligned to the exact Gantt column start (right=NOW unless scrolled)
     lines.push(build_ruler_line(
         prefix_w,
         bar_w,
         window_secs,
+        offset_secs,
         slug_w,
         status_w,
     ));
 
-    // Reserve bottom row for legend
-    let bottom_reserved = usize::from(show_legend);
-    let max_build_rows = (inner.height as usize)
-        .saturating_sub(1 + bottom_reserved)
-        .max(1);
+    let max_build_rows = (inner.height as usize).saturating_sub(1).max(1);
 
     if rows.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  (no active builds — press `a` to show completed or message @director below)",
+            "  (no active builds — message @director below)",
             Style::default().fg(Color::DarkGray),
         )));
     } else {
@@ -447,35 +435,10 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
                 status_w,
                 bar_w,
                 window_secs,
+                offset_secs,
                 now,
             ));
         }
-    }
-
-    // Pad blank lines so the Legend anchors cleanly at the bottom of the Builds pane
-    let target_before_bottom = (inner.height as usize).saturating_sub(bottom_reserved);
-    while lines.len() < target_before_bottom {
-        lines.push(Line::from(""));
-    }
-
-    if show_legend {
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            Span::styled("●", Style::default().fg(Color::Cyan)),
-            Span::styled(" plan  ", Style::default().fg(Color::DarkGray)),
-            Span::styled("●", Style::default().fg(Color::Magenta)),
-            Span::styled(" review  ", Style::default().fg(Color::DarkGray)),
-            Span::styled("●", Style::default().fg(Color::Blue)),
-            Span::styled(" code  ", Style::default().fg(Color::DarkGray)),
-            Span::styled("●", Style::default().fg(Color::Green)),
-            Span::styled(" test  ", Style::default().fg(Color::DarkGray)),
-            Span::styled("◆", Style::default().fg(Color::Green)),
-            Span::styled(" landed  ", Style::default().fg(Color::DarkGray)),
-            Span::styled("▒", Style::default().fg(Color::Red)),
-            Span::styled(" blocked  ", Style::default().fg(Color::DarkGray)),
-            Span::styled("░", Style::default().fg(Color::Yellow)),
-            Span::styled(" wait", Style::default().fg(Color::DarkGray)),
-        ]));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -485,6 +448,7 @@ fn build_ruler_line(
     prefix_w: usize,
     bar_w: usize,
     window_secs: i64,
+    offset_secs: i64,
     slug_w: usize,
     status_w: usize,
 ) -> Line<'static> {
@@ -494,12 +458,23 @@ fn build_ruler_line(
         header.push_str(&" ".repeat(prefix_w - cur_len));
     }
 
-    // Wall-clock axis ruler ending at NOW
+    // Wall-clock axis ruler ending at NOW (or -offset when scrolled back in time)
     let mut ruler_chars: Vec<char> = vec!['─'; bar_w];
-    let l0 = format!("-{}", format_axis_duration(window_secs));
-    let l1 = format!("-{}", format_axis_duration((window_secs * 2) / 3));
-    let l2 = format!("-{}", format_axis_duration(window_secs / 3));
-    let l3 = "NOW".to_string();
+    if bar_w >= 36 {
+        ruler_chars[bar_w / 3] = '┬';
+        ruler_chars[(bar_w * 2) / 3] = '┬';
+    }
+    let l0 = format!("-{}", format_axis_duration(offset_secs + window_secs));
+    let l1 = format!(
+        "-{}",
+        format_axis_duration(offset_secs + (window_secs * 2) / 3)
+    );
+    let l2 = format!("-{}", format_axis_duration(offset_secs + window_secs / 3));
+    let l3 = if offset_secs == 0 {
+        "NOW".to_string()
+    } else {
+        format!("-{}", format_axis_duration(offset_secs))
+    };
     let labels = if bar_w >= 36 {
         vec![
             (0, l0),
@@ -538,36 +513,27 @@ fn build_gantt_row(
     status_w: usize,
     bar_w: usize,
     window_secs: i64,
+    offset_secs: i64,
     now: DateTime<Utc>,
 ) -> Line<'static> {
     let b = row.build;
-    let row_bg = if is_selected && pane_focused {
-        Some(Color::Rgb(35, 45, 60))
-    } else if is_selected {
-        Some(Color::Rgb(28, 32, 40))
-    } else if is_hovered {
-        Some(Color::Rgb(22, 27, 35))
+    let _ = is_hovered;
+    let row_bg: Option<Color> = None;
+
+    let apply_bg = |style: Style| style;
+
+    let pointer = if is_selected && pane_focused {
+        "▸ "
     } else {
-        None
+        "  "
     };
-
-    let apply_bg = |mut style: Style| {
-        if let Some(bg) = row_bg {
-            style = style.bg(bg);
-        }
-        style
-    };
-
-    let pointer = if is_selected { "▸ " } else { "  " };
-    let pointer_style = apply_bg(if is_selected && pane_focused {
+    let pointer_style = if is_selected && pane_focused {
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD)
-    } else if is_selected {
-        Style::default().fg(Color::Gray)
     } else {
         Style::default().fg(Color::DarkGray)
-    });
+    };
 
     // Build tree prefix + integration branch indicator `◈` + optional `(landed/total)` suffix
     let mut tree_prefix = String::new();
@@ -611,10 +577,6 @@ fn build_gantt_row(
     } else if row.is_integration_branch {
         Style::default()
             .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
-    } else if is_selected {
-        Style::default()
-            .fg(Color::White)
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::White)
@@ -667,17 +629,26 @@ fn build_gantt_row(
     }
     spans.push(Span::styled(" ", apply_bg(Style::default())));
 
-    let bar_spans = render_gantt_bar_spans(app, row, bar_w, window_secs, now, row_bg);
+    let bar_spans = render_gantt_bar_spans(app, row, bar_w, window_secs, offset_secs, now, row_bg);
     spans.extend(bar_spans);
 
     Line::from(spans)
 }
 
+#[derive(Clone, Copy)]
+struct GanttCell {
+    ch: char,
+    fg: Color,
+    bg: Option<Color>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_gantt_bar_spans(
     app: &App,
     row: &BuildTreeRow<'_>,
     bar_w: usize,
     window_secs: i64,
+    offset_secs: i64,
     now: DateTime<Utc>,
     row_bg: Option<Color>,
 ) -> Vec<Span<'static>> {
@@ -690,17 +661,32 @@ fn render_gantt_bar_spans(
     let build_start = earliest_build_time(app, b).unwrap_or(now);
     let build_end = build_end_time(b, now);
 
-    let axis_start = now - ChronoDuration::seconds(window_secs);
-    let axis_end = now;
+    let axis_end = now - ChronoDuration::seconds(offset_secs);
+    let axis_start = axis_end - ChronoDuration::seconds(window_secs);
 
     let map_col = |dt: DateTime<Utc>| -> isize {
         let secs = (dt - axis_start).num_milliseconds() as f64 / 1000.0;
         ((secs / window_f) * bar_w as f64).floor() as isize
     };
 
-    let mut cells: Vec<(char, Color)> = vec![(' ', Color::DarkGray); bar_w];
+    let grid_cols = if bar_w >= 36 {
+        [Some(bar_w / 3), Some((bar_w * 2) / 3)]
+    } else {
+        [None, None]
+    };
+    let grid_fg = Color::Rgb(46, 50, 62);
+    let mut cells: Vec<GanttCell> = (0..bar_w)
+        .map(|col| {
+            let is_grid = grid_cols.contains(&Some(col));
+            GanttCell {
+                ch: if is_grid { '┆' } else { ' ' },
+                fg: grid_fg,
+                bg: row_bg,
+            }
+        })
+        .collect();
 
-    // 1. Base span for the build's lifecycle
+    // 1. Base span for the build's lifecycle (thin `─` track between phases)
     let b_start_col = map_col(build_start).clamp(0, bar_w as isize) as usize;
     let b_end_col = map_col(build_end).clamp(0, bar_w as isize) as usize;
     let b_end_col =
@@ -710,28 +696,58 @@ fn render_gantt_bar_spans(
             b_end_col
         };
 
-    let base_ch = if row.is_integration_branch {
-        '─'
-    } else {
-        '·'
-    };
     let base_color = if row.is_integration_branch {
         Color::Yellow
     } else {
-        Color::DarkGray
+        Color::Rgb(58, 63, 76)
     };
     for cell in cells.iter_mut().take(b_end_col).skip(b_start_col) {
-        *cell = (base_ch, base_color);
+        if row.is_integration_branch || cell.ch == ' ' {
+            cell.ch = '─';
+            cell.fg = base_color;
+        }
     }
 
-    // 2. Overlay real phase segments from `turn_runs`
+    let paint_phase_card =
+        |cells: &mut [GanttCell], c0: usize, c1: usize, phase: GanttPhase, clipped_left: bool| {
+            let len = c1.saturating_sub(c0);
+            if len == 0 {
+                return;
+            }
+            let color = phase.color();
+            let tint = phase.dark_tint();
+            for cell in cells.iter_mut().take(c1).skip(c0) {
+                cell.ch = ' ';
+                cell.fg = color;
+                cell.bg = Some(tint);
+            }
+            let text_start = if !clipped_left {
+                cells[c0].ch = '▎';
+                cells[c0].fg = color;
+                cells[c0].bg = Some(tint);
+                c0 + 1
+            } else {
+                c0 + 1
+            };
+            let text_budget = c1.saturating_sub(text_start).saturating_sub(1);
+            if let Some(word) = phase.pick_label(text_budget) {
+                for (i, ch) in word.chars().enumerate() {
+                    if text_start + i < c1 {
+                        cells[text_start + i].ch = ch;
+                        cells[text_start + i].fg = color;
+                    }
+                }
+            }
+        };
+
+    // 2. Overlay real phase segments from `turn_runs` as Dark-Tinted Cards (`▎plan`, `▎code`, ...)
     let turns = app
         .build_turn_runs
         .get(&b.id)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    let mut last_turn_end_col: usize = b_start_col;
+    let mut latest_turn_end: Option<DateTime<Utc>> = None;
     for turn in turns {
         let Some(t_start) = parse_rfc3339_utc(&turn.started_at) else {
             continue;
@@ -741,6 +757,10 @@ fn render_gantt_bar_spans(
             .as_deref()
             .and_then(parse_rfc3339_utc)
             .unwrap_or(now);
+        latest_turn_end = Some(match latest_turn_end {
+            Some(prev) => prev.max(t_end),
+            None => t_end,
+        });
 
         if t_end < axis_start || t_start > axis_end {
             continue;
@@ -751,42 +771,70 @@ fn render_gantt_bar_spans(
         let c1 = c1.max((c0 + 1).min(bar_w));
 
         let phase = GanttPhase::from_actor(&turn.actor);
-        let color = phase.color();
-        for cell in cells.iter_mut().take(c1).skip(c0) {
-            *cell = ('█', color);
-        }
-        last_turn_end_col = last_turn_end_col.max(c1);
+        paint_phase_card(&mut cells, c0, c1, phase, t_start < axis_start);
     }
 
-    // 3. If a non-integration build has no recorded turn_runs yet, show its stage color
+    // 3. If a non-integration build has no recorded turn_runs yet, show its stage card
     if !row.is_integration_branch && turns.is_empty() && b_end_col > b_start_col {
-        let fallback_color = match b.stage.as_str() {
-            "planning" => Color::Cyan,
-            "plan_review" | "code_review" | "review" => Color::Magenta,
-            "coding" => Color::Blue,
-            "testing" => Color::Green,
-            "merging" => Color::Yellow,
-            _ => Color::Gray,
+        let fallback_phase = match b.stage.as_str() {
+            "planning" => Some(GanttPhase::Plan),
+            "plan_review" | "code_review" | "review" => Some(GanttPhase::Review),
+            "coding" => Some(GanttPhase::Code),
+            "testing" => Some(GanttPhase::Test),
+            _ => None,
         };
-        for cell in cells.iter_mut().take(b_end_col).skip(b_start_col) {
-            *cell = ('█', fallback_color);
+        if let Some(phase) = fallback_phase {
+            paint_phase_card(
+                &mut cells,
+                b_start_col,
+                b_end_col,
+                phase,
+                build_start < axis_start,
+            );
         }
     }
 
-    // 4. Tail styling after last turn (blocked hatch / merge-wait / queued / idle)
+    // 4. Tail styling after last turn (1-dash left-aligned dashed rails: `╍ blocked ╍╍`, `╌ waiting ╌╌`)
+    let tail_start_dt = latest_turn_end.unwrap_or(build_start);
     if !row.is_integration_branch
-        && b_end_col > last_turn_end_col
         && app.active_turn_for_build(&b.id).is_none()
+        && tail_start_dt < build_end
+        && build_end >= axis_start
+        && tail_start_dt < axis_end
     {
-        let (tail_ch, tail_color) = match b.status.as_str() {
-            "blocked" => ('▒', Color::Red),
-            "ready_to_merge" => ('░', Color::Yellow),
-            "active" if app.queued_build_ids.contains(&b.id) => ('░', Color::Cyan),
-            "active" => ('░', Color::DarkGray),
-            _ => ('·', Color::DarkGray),
-        };
-        for cell in cells.iter_mut().take(b_end_col).skip(last_turn_end_col) {
-            *cell = (tail_ch, tail_color);
+        let tail_start_col = map_col(tail_start_dt).clamp(0, bar_w as isize) as usize;
+        if b_end_col > tail_start_col {
+            let (dash, tail_color, full_word, short_word) = match b.status.as_str() {
+                "blocked" => ('╍', Color::Red, Some("blocked"), Some("blk")),
+                "ready_to_merge" => ('╌', Color::Yellow, Some("waiting"), Some("wait")),
+                "active" if app.queued_build_ids.contains(&b.id) => {
+                    ('╌', Color::Cyan, Some("queued"), Some("queue"))
+                }
+                "active" => ('╌', Color::DarkGray, None, None),
+                _ => ('─', Color::DarkGray, None, None),
+            };
+            for cell in cells.iter_mut().take(b_end_col).skip(tail_start_col) {
+                cell.ch = dash;
+                cell.fg = tail_color;
+                cell.bg = row_bg;
+            }
+            let len = b_end_col - tail_start_col;
+            // 1 leading dash + ` word ` + >=1 trailing dash
+            let word_budget = len.saturating_sub(4);
+            let picked = full_word
+                .filter(|w| word_budget >= w.len())
+                .or_else(|| short_word.filter(|w| word_budget >= w.len()));
+            if let Some(word) = picked {
+                let padded = format!(" {word} ");
+                let start = tail_start_col + 1;
+                for (i, ch) in padded.chars().enumerate() {
+                    if start + i < b_end_col {
+                        cells[start + i].ch = ch;
+                        cells[start + i].fg = tail_color;
+                        cells[start + i].bg = row_bg;
+                    }
+                }
+            }
         }
     }
 
@@ -798,39 +846,49 @@ fn render_gantt_bar_spans(
                 && dt <= axis_end
             {
                 let col = map_col(dt).clamp(0, (bar_w - 1) as isize) as usize;
-                cells[col] = ('◆', Color::Green);
+                cells[col].ch = '◆';
+                cells[col].fg = Color::Green;
+                cells[col].bg = row_bg;
             }
         }
     }
 
-    // 6. Left-overflow marker if the build started before the visible wall-clock window
+    // 6. Left/right overflow markers when a build extends beyond the visible window
     if build_start < axis_start && !cells.is_empty() {
-        cells[0] = ('◀', Color::DarkGray);
+        cells[0].ch = '◀';
+        cells[0].fg = Color::DarkGray;
+        cells[0].bg = row_bg;
+    }
+    if build_end > axis_end && !cells.is_empty() {
+        cells[bar_w - 1].ch = '▶';
+        cells[bar_w - 1].fg = Color::DarkGray;
+        cells[bar_w - 1].bg = row_bg;
     }
 
-    // Run-length compress adjacent cells of the same color into compact Spans
+    // Run-length compress adjacent cells of the same (fg, bg) into compact Spans
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut cur_text = String::new();
-    let mut cur_color: Option<Color> = None;
+    let mut cur_key: Option<(Color, Option<Color>)> = None;
 
-    for (ch, color) in cells {
-        if cur_color == Some(color) {
-            cur_text.push(ch);
+    for cell in cells {
+        let key = (cell.fg, cell.bg);
+        if cur_key == Some(key) {
+            cur_text.push(cell.ch);
         } else {
-            if let Some(prev_color) = cur_color {
-                let mut st = Style::default().fg(prev_color);
-                if let Some(bg) = row_bg {
+            if let Some((prev_fg, prev_bg)) = cur_key {
+                let mut st = Style::default().fg(prev_fg);
+                if let Some(bg) = prev_bg {
                     st = st.bg(bg);
                 }
                 spans.push(Span::styled(std::mem::take(&mut cur_text), st));
             }
-            cur_color = Some(color);
-            cur_text.push(ch);
+            cur_key = Some(key);
+            cur_text.push(cell.ch);
         }
     }
-    if let Some(prev_color) = cur_color {
-        let mut st = Style::default().fg(prev_color);
-        if let Some(bg) = row_bg {
+    if let Some((prev_fg, prev_bg)) = cur_key {
+        let mut st = Style::default().fg(prev_fg);
+        if let Some(bg) = prev_bg {
             st = st.bg(bg);
         }
         spans.push(Span::styled(cur_text, st));
@@ -878,12 +936,7 @@ fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
     } else {
         ""
     };
-    let updated_tag = app
-        .director_last_seen_at
-        .as_deref()
-        .map(|ts| format!(" · updated {}", format_hhmm(ts)))
-        .unwrap_or_default();
-    let title = format!("Briefing{updated_tag}{zoom_tag}");
+    let title = format!("Briefing{zoom_tag}");
     let pad = if area.height >= 10 {
         Padding::new(1, 1, 1, 0)
     } else {
@@ -902,7 +955,15 @@ fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
         return;
     }
 
-    let mut lines: Vec<Line<'static>> = runner_override_lines(app);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(ts) = app.director_last_seen_at.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("Updated {}", format_hhmm(ts)),
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(""));
+    }
+    lines.extend(runner_override_lines(app));
     match app.director_briefing.as_deref().map(str::trim) {
         Some(text) if !text.is_empty() => {
             let mut in_needs_input = false;
@@ -1024,12 +1085,12 @@ fn split_numbered_item(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Full calm pulse cycle for the `● working` Director presence indicator.
-const PULSE_PERIOD: Duration = Duration::from_millis(1900);
-/// Bright active green at the pulse peak (truecolor).
-const PULSE_PEAK: (u8, u8, u8) = (95, 255, 135);
-/// Visibly dimmed (still readable) green at the pulse trough (truecolor).
-const PULSE_TROUGH: (u8, u8, u8) = (30, 90, 50);
+/// Full calm pulse cycle for the `●` dot on the Director presence indicator.
+const PULSE_PERIOD: Duration = Duration::from_millis(2850);
+/// Calm muted teal matching the Director color at the pulse peak (truecolor).
+const PULSE_PEAK: (u8, u8, u8) = (145, 210, 205);
+/// Softly dimmed teal at the pulse trough (truecolor).
+const PULSE_TROUGH: (u8, u8, u8) = (72, 112, 108);
 
 /// Sine-wave pulse intensity in `[0, 1]`: 1.0 (peak) at 0, 0.0 (trough) at half a period.
 fn pulse_intensity(elapsed: Duration) -> f64 {
@@ -1052,13 +1113,13 @@ fn pulse_rgb(elapsed: Duration) -> Color {
     )
 }
 
-/// Glyph + style for the `working` indicator at `elapsed`: a sine-wave RGB brightness pulse
-/// on `●` for truecolor terminals, otherwise a slow `●`/`◉` toggle (half a period per state).
-fn working_indicator(elapsed: Duration, truecolor: bool) -> (&'static str, Style) {
+/// Glyph + style for the pulsing `●` dot only: smooth sine-wave RGB pulse on truecolor
+/// terminals, otherwise a slow `●`/`◉` toggle in `Color::Cyan`.
+fn working_dot(elapsed: Duration, truecolor: bool) -> (&'static str, Style) {
     if truecolor {
         let style = Style::default()
             .fg(pulse_rgb(elapsed))
-            .add_modifier(Modifier::BOLD);
+            .remove_modifier(Modifier::BOLD);
         return ("●", style);
     }
     let half_ms = PULSE_PERIOD.as_millis() / 2;
@@ -1070,43 +1131,57 @@ fn working_indicator(elapsed: Duration, truecolor: bool) -> (&'static str, Style
     (
         glyph,
         Style::default()
-            .fg(Color::Green)
-            .add_modifier(Modifier::BOLD),
+            .fg(Color::Cyan)
+            .remove_modifier(Modifier::BOLD),
     )
 }
 
-/// Director presence text for the chat pane's bottom-left border.
+/// Director presence spans for the chat pane's bottom-left border.
 struct PresenceLabel {
-    /// Preferred text (e.g. `○ idle · last seen HH:MM`).
-    full: String,
-    /// Shorter text used when the footer is too narrow for `full`.
-    compact: String,
-    style: Style,
+    glyph: &'static str,
+    dot_style: Style,
+    text: &'static str,
+    text_style: Style,
+}
+
+impl PresenceLabel {
+    fn plain_width(&self) -> usize {
+        Span::raw(self.glyph).width() + 1 + Span::raw(self.text).width()
+    }
+
+    fn to_line(&self) -> Line<'static> {
+        Line::from(vec![
+            Span::styled(" ", self.text_style),
+            Span::styled(self.glyph, self.dot_style),
+            Span::styled(format!(" {} ", self.text), self.text_style),
+        ])
+        .left_aligned()
+    }
 }
 
 fn director_presence(app: &App) -> PresenceLabel {
     if app.director_active {
-        let (glyph, style) = working_indicator(app.anim_elapsed, app.truecolor);
-        let text = format!("{glyph} working");
+        let (glyph, dot_style) = working_dot(app.anim_elapsed, app.truecolor);
+        // Keep `working` steady in the Director's theme color; only the circle pulses.
+        let text_style = Style::default()
+            .fg(Color::Cyan)
+            .remove_modifier(Modifier::BOLD);
         return PresenceLabel {
-            full: text.clone(),
-            compact: text,
-            style,
+            glyph,
+            dot_style,
+            text: "working",
+            text_style,
         };
     }
     // Explicitly drop BOLD: title cells inherit the focused border's BOLD modifier.
     let style = Style::default()
         .fg(Color::Gray)
         .remove_modifier(Modifier::BOLD);
-    let compact = "○ idle".to_string();
-    let full = match &app.director_last_seen_at {
-        Some(ts) => format!("○ idle · last seen {}", format_hhmm(ts)),
-        None => compact.clone(),
-    };
     PresenceLabel {
-        full,
-        compact,
-        style,
+        glyph: "○",
+        dot_style: style,
+        text: "idle",
+        text_style: style,
     }
 }
 
@@ -1165,31 +1240,18 @@ fn render_director_chat_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mu
     };
 
     let presence = director_presence(app);
-    let padded_width = |text: &str| -> usize {
-        if text.is_empty() {
-            0
-        } else {
-            Span::raw(text).width() + 2
-        }
+    let presence_w = presence.plain_width() + 2;
+    let hints_w = if pane_hints.is_empty() {
+        0
+    } else {
+        Span::raw(pane_hints).width() + 2
     };
     let available = area.width.saturating_sub(2) as usize;
-    let (fit, show_hints) = fit_chat_footer(
-        padded_width(&presence.full),
-        padded_width(&presence.compact),
-        padded_width(pane_hints),
-        available,
-    );
+    let (fit, show_hints) = fit_chat_footer(presence_w, presence_w, hints_w, available);
 
     let mut block = pane_block(title, focused);
-    let presence_text = match fit {
-        FooterPresence::Full => Some(&presence.full),
-        FooterPresence::Compact => Some(&presence.compact),
-        FooterPresence::Hidden => None,
-    };
-    if let Some(text) = presence_text {
-        block = block.title_bottom(
-            Line::from(Span::styled(format!(" {text} "), presence.style)).left_aligned(),
-        );
+    if !matches!(fit, FooterPresence::Hidden) {
+        block = block.title_bottom(presence.to_line());
     }
     if show_hints {
         block = with_pane_hints(block, pane_hints);
@@ -1202,7 +1264,7 @@ fn render_director_chat_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mu
         return;
     }
 
-    let lines = render_message_lines(&app.director_messages, inner.width as usize);
+    let lines = render_message_lines_inner(&app.director_messages, inner.width as usize, false);
     hits.director_chat_max_scroll = render_scrollable_lines(
         frame,
         inner,
@@ -1213,6 +1275,14 @@ fn render_director_chat_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mu
 }
 
 fn render_message_lines(messages: &[Message], width: usize) -> Vec<Line<'static>> {
+    render_message_lines_inner(messages, width, true)
+}
+
+fn render_message_lines_inner(
+    messages: &[Message],
+    width: usize,
+    show_threads: bool,
+) -> Vec<Line<'static>> {
     if messages.is_empty() {
         return vec![Line::from(Span::styled(
             "(no messages)",
@@ -1226,7 +1296,7 @@ fn render_message_lines(messages: &[Message], width: usize) -> Vec<Line<'static>
             lines.push(Line::from(""));
         }
         let ts = format_hhmm(&m.created_at);
-        let is_reply = m.thread_id.is_some();
+        let is_reply = show_threads && m.thread_id.is_some();
         let prefix = if is_reply { "  ↳ " } else { "" };
 
         let mut header_spans = vec![
@@ -1241,7 +1311,7 @@ fn render_message_lines(messages: &[Message], width: usize) -> Vec<Line<'static>
                     .add_modifier(Modifier::BOLD),
             ),
         ];
-        if let Some(tid) = m.thread_id {
+        if show_threads && let Some(tid) = m.thread_id {
             header_spans.push(Span::styled(
                 format!(" re #{tid}"),
                 Style::default().fg(Color::DarkGray),
@@ -1871,7 +1941,13 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.focus == FocusPane::DirectorInput {
         "Enter: send  Shift+Enter: newline  Esc: done  Ctrl-U: clear  Ctrl-C: quit"
     } else if app.zoom != ZoomPane::None {
-        "Tab: pane  i: @director  f: feeds  z/Esc: unzoom  q: quit"
+        if app.focus == FocusPane::Builds {
+            "Tab: pane  i: @director  f: feeds  z/Esc: unzoom  [/]: window  q: quit"
+        } else {
+            "Tab: pane  i: @director  f: feeds  z/Esc: unzoom  q: quit"
+        }
+    } else if app.focus == FocusPane::Builds {
+        "Tab: pane  i: @director  f: feeds  z: zoom  [/]: window  q: quit"
     } else {
         "Tab: pane  i: @director  f: feeds  z: zoom  q: quit"
     };
@@ -3603,28 +3679,13 @@ mod tests {
             "unexpected [*] focus marker:\n{base}"
         );
 
-        app.show_all_builds = true;
-        let all = buffer_to_string(&render_app_buffer(&app, 120, 30));
-        assert!(
-            all.contains(" Builds · all "),
-            "missing Builds · all:\n{all}"
-        );
-        assert!(!all.contains("Builds ("));
-
-        app.show_all_builds = false;
         app.zoom = ZoomPane::Builds;
         let zoomed = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(
             zoomed.contains(" Builds · ZOOM "),
             "missing Builds · ZOOM:\n{zoomed}"
         );
-
-        app.show_all_builds = true;
-        let all_zoomed = buffer_to_string(&render_app_buffer(&app, 120, 30));
-        assert!(
-            all_zoomed.contains(" Builds · all · ZOOM "),
-            "missing Builds · all · ZOOM:\n{all_zoomed}"
-        );
+        assert!(!zoomed.contains("Builds ("));
     }
 
     const SCROLL_HINTS: &str = "↑/↓ scroll · G bottom";
@@ -3649,7 +3710,7 @@ mod tests {
                 false,
                 Some(ts.to_string()),
                 false,
-                format!(" ○ idle · last seen {} ", format_hhmm(ts)),
+                " ○ idle ".to_string(),
             ),
             ("working", true, None, false, " ● working ".to_string()),
             ("working+zoom", true, None, true, " ● working ".to_string()),
@@ -3755,23 +3816,31 @@ mod tests {
                 assert!(find_substring_pos(&buf, SCROLL_HINTS).is_none());
             }
 
-            // Working: active color + BOLD in both fallback and truecolor modes.
+            // Working: dot pulses in truecolor (or Cyan fallback) and `working` stays steady Cyan (non-bold).
             app.director_active = true;
             for truecolor in [false, true] {
                 app.truecolor = truecolor;
                 let buf = render_app_buffer(&app, 120, 30);
                 let (x, y) = find_substring_pos(&buf, "└ ● working").unwrap();
-                let cell = buf.cell((x + 2, y)).unwrap();
-                assert_eq!(cell.symbol(), "●");
+                let dot_cell = buf.cell((x + 2, y)).unwrap();
+                assert_eq!(dot_cell.symbol(), "●");
                 if truecolor {
-                    assert!(matches!(cell.fg, Color::Rgb(..)), "fg={:?}", cell.fg);
+                    assert!(
+                        matches!(dot_cell.fg, Color::Rgb(..)),
+                        "fg={:?}",
+                        dot_cell.fg
+                    );
                 } else {
-                    assert_eq!(cell.fg, Color::Green);
+                    assert_eq!(dot_cell.fg, Color::Cyan);
                 }
                 assert!(
-                    cell.modifier.contains(Modifier::BOLD),
+                    !dot_cell.modifier.contains(Modifier::BOLD),
                     "focused={focused} truecolor={truecolor}"
                 );
+                let word_cell = buf.cell((x + 4, y)).unwrap();
+                assert_eq!(word_cell.symbol(), "w");
+                assert_eq!(word_cell.fg, Color::Cyan);
+                assert!(!word_cell.modifier.contains(Modifier::BOLD));
             }
         }
     }
@@ -3877,7 +3946,7 @@ mod tests {
             };
             assert!(g <= last_green, "green increased at {t:?}");
             last_green = g;
-            let (glyph, style) = working_indicator(t, true);
+            let (glyph, style) = working_dot(t, true);
             assert_eq!(glyph, "●");
             assert_eq!(style.fg, Some(pulse_rgb(t)));
         }
@@ -3885,22 +3954,23 @@ mod tests {
 
     #[test]
     fn fallback_indicator_toggles_slowly() {
+        let half = (PULSE_PERIOD.as_millis() / 2) as u64;
         for (ms, expected) in [
             (0u64, "●"),
-            (949, "●"),
-            (950, "◉"),
-            (1899, "◉"),
-            (1900, "●"),
-            (2850, "◉"),
+            (half - 1, "●"),
+            (half, "◉"),
+            (half * 2 - 1, "◉"),
+            (half * 2, "●"),
+            (half * 3, "◉"),
         ] {
-            let (glyph, style) = working_indicator(Duration::from_millis(ms), false);
+            let (glyph, style) = working_dot(Duration::from_millis(ms), false);
             assert_eq!(glyph, expected, "at {ms}ms");
-            assert_eq!(style.fg, Some(Color::Green));
+            assert_eq!(style.fg, Some(Color::Cyan));
         }
 
         let mut app = App::new(None, None);
         app.director_active = true;
-        app.anim_elapsed = Duration::from_millis(950);
+        app.anim_elapsed = Duration::from_millis(half);
         let txt = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(txt.contains("└ ◉ working ─"), "{txt}");
         app.anim_elapsed = Duration::ZERO;
@@ -3909,7 +3979,7 @@ mod tests {
     }
 
     #[test]
-    fn truecolor_working_indicator_pulses_rendered_cell_fg() {
+    fn truecolor_working_indicator_pulses_only_dot_while_word_stays_steady() {
         let mut app = App::new(None, None);
         app.director_active = true;
         app.truecolor = true;
@@ -3918,10 +3988,13 @@ mod tests {
             app.anim_elapsed = elapsed;
             let buf = render_app_buffer(&app, 120, 30);
             let (x, y) = find_substring_pos(&buf, "└ ● working").unwrap();
-            let cell = buf.cell((x + 2, y)).unwrap();
-            assert_eq!(cell.symbol(), "●");
-            assert_eq!(cell.fg, pulse_rgb(elapsed));
-            seen.push(cell.fg);
+            let dot_cell = buf.cell((x + 2, y)).unwrap();
+            assert_eq!(dot_cell.symbol(), "●");
+            assert_eq!(dot_cell.fg, pulse_rgb(elapsed));
+            seen.push(dot_cell.fg);
+            let word_cell = buf.cell((x + 4, y)).unwrap();
+            assert_eq!(word_cell.symbol(), "w");
+            assert_eq!(word_cell.fg, Color::Cyan);
         }
         assert_eq!(
             seen[0],
@@ -3955,15 +4028,16 @@ mod tests {
         assert!(idle.contains(" Message @director "));
         assert!(!idle.contains("[*] "));
 
-        // Idle with last_seen
+        // Idle with last_seen: Briefing keeps plain title and puts `Updated HH:MM` on first line;
+        // `@director` bottom border omits `last seen`.
         let ts = "2026-01-01T12:00:00Z";
         app.director_last_seen_at = Some(ts.to_string());
         let expected_hhmm = format_hhmm(ts);
         let idle_seen = buffer_to_string(&render_app_buffer(&app, 120, 30));
-        assert!(
-            idle_seen.contains(&format!("└ ○ idle · last seen {expected_hhmm} ─")),
-            "missing dot-separated last seen footer:\n{idle_seen}"
-        );
+        assert!(idle_seen.contains("┌ Briefing ─"));
+        assert!(idle_seen.contains(&format!("Updated {expected_hhmm}")));
+        assert!(idle_seen.contains("└ ○ idle ─"));
+        assert!(!idle_seen.contains("last seen"));
         assert!(idle_seen.contains("┌ @director ─"));
         assert!(!idle_seen.contains("@director · ○"));
         assert!(!idle_seen.contains("@director ("));
@@ -4595,11 +4669,8 @@ mod tests {
             .push(linked_build("gh-42-login", "active", Some("#42")));
         app.builds
             .push(linked_build("eng-123-auth", "active", Some("ENG-123")));
-        app.builds
-            .push(linked_build("t-40-merged", "merged", Some("T-40")));
         app.selected_build_slug = Some("t-31-dark".to_string());
         app.focus = FocusPane::Builds;
-        app.show_all_builds = true;
 
         let buf = render_app_buffer(&app, 120, 30);
         let frame = buffer_to_string(&buf);
@@ -4607,33 +4678,47 @@ mod tests {
             "T-31 Add dark mode",
             "#42 Fix login redirect",
             "ENG-123 Auth refactor",
-            "T-40 Old merged work",
         ] {
             assert!(frame.contains(label), "missing {label:?}:\n{frame}");
         }
-        for slug in ["t-31-dark", "gh-42-login", "eng-123-auth", "t-40-merged"] {
+        for slug in ["t-31-dark", "gh-42-login", "eng-123-auth"] {
             assert!(
                 !frame.contains(slug),
                 "raw slug {slug:?} rendered:\n{frame}"
             );
         }
 
-        // ID is muted Gray; title keeps its White styling.
+        // ID is muted Gray; title keeps its White styling (no row highlight bg, caret only).
         let (x, y) = find_substring_pos(&buf, "#42 Fix").unwrap();
         assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Gray);
         assert_eq!(buf.cell((x + 4, y)).unwrap().fg, Color::White);
 
-        // Selected + focused row keeps its background across the ID and title cells.
-        let (x, y) = find_substring_pos(&buf, "T-31 Add").unwrap();
-        let id_cell = buf.cell((x, y)).unwrap();
+        // Selected + focused row shows cyan `▸` caret with no row background highlight.
+        let (x, y) = find_substring_pos(&buf, "▸ T-31 Add").unwrap();
+        let caret_cell = buf.cell((x, y)).unwrap();
+        assert_eq!(caret_cell.symbol(), "▸");
+        assert_eq!(caret_cell.fg, Color::Cyan);
+        let id_cell = buf.cell((x + 2, y)).unwrap();
         assert_eq!(id_cell.fg, Color::Gray);
-        assert_eq!(id_cell.bg, Color::Rgb(35, 45, 60));
-        let title_cell = buf.cell((x + 5, y)).unwrap();
+        assert_eq!(id_cell.bg, Color::Reset);
+        let title_cell = buf.cell((x + 7, y)).unwrap();
         assert_eq!(title_cell.fg, Color::White);
-        assert!(title_cell.modifier.contains(Modifier::BOLD));
-        assert_eq!(title_cell.bg, Color::Rgb(35, 45, 60));
+        assert_eq!(title_cell.bg, Color::Reset);
 
-        // Terminal rows dim the ID along with the title.
+        // Unfocused Builds hides the `▸` caret completely.
+        app.focus = FocusPane::Briefing;
+        let unfocused = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(
+            !unfocused.contains("▸ T-31"),
+            "caret leaked when unfocused:\n{unfocused}"
+        );
+
+        // Sticky terminal row (selected while Builds is focused) dims ID + title.
+        app.builds
+            .push(linked_build("t-40-merged", "merged", Some("T-40")));
+        app.focus = FocusPane::Builds;
+        app.selected_build_slug = Some("t-40-merged".to_string());
+        let buf = render_app_buffer(&app, 120, 30);
         let (x, y) = find_substring_pos(&buf, "T-40 Old").unwrap();
         assert_eq!(buf.cell((x, y)).unwrap().fg, Color::DarkGray);
         assert_eq!(buf.cell((x + 5, y)).unwrap().fg, Color::DarkGray);

@@ -282,12 +282,19 @@ mod tests {
         assert!(!frame_120.contains("t-102-streaming-log-tailer"));
         assert!(frame_120.contains("Briefing"));
         assert!(frame_120.contains("NEEDS YOUR INPUT"));
-        // Presence moved off the top title onto the chat pane's bottom-left border (idle in showcase).
+        // Presence sits on the chat pane's bottom-left border (active in showcase); Briefing has plain title.
+        assert!(frame_120.contains("┌ Briefing ─"));
+        assert!(frame_120.contains("Updated "));
         assert!(frame_120.contains("┌ @director ─"));
         assert!(!frame_120.contains("@director · ○"));
         assert!(!frame_120.contains("@director · ●"));
-        assert!(frame_120.contains("└ ○ idle · last seen "));
+        assert!(frame_120.contains("└ ● working ─"));
+        assert!(!frame_120.contains("last seen"));
         assert!(!frame_120.contains("@director ("));
+        // Dark-tinted inline phase cards + dashed tails (no legend needed); footer shows `[/]: window` when Builds focused.
+        assert!(frame_120.contains("▎plan"));
+        assert!(frame_120.contains("╍ blocked ╍"));
+        assert!(frame_120.contains("[/]: window"));
 
         // Scripted keys: `j,Tab` changes build selection and focuses Briefing; `f` opens Feeds modal.
         let keys = parse_key_sequence("j,Tab").unwrap();
@@ -340,7 +347,7 @@ mod tests {
 
         // Select the first running agent inside the Feeds modal (`@coder:t-102-streaming-log-tailer`).
         let initial_running = app.active_turn_runs.len();
-        assert_eq!(initial_running, 8);
+        assert_eq!(initial_running, 9);
         let active_id = app.active_turn_runs[0].id.clone();
         app.feeds_open = true;
         app.selected_feed = data::FeedLoadTarget::Agent(active_id.clone());

@@ -21,3 +21,12 @@ Read only what your task touches. Every doc uses `[OPEN]` to mark unresolved des
 2. **Keep docs modular and current.** Each subsystem lives in its own focused file under `docs/design/` so agents do not have to load or merge-conflict on a monolithic spec. Implementation changes that alter documented behavior update the matching doc in the same change.
 3. **Respect the product/repo boundary.** Product code and shipped skills must never hardcode repository-specific policies, trackers, or verify scripts.
 4. **Name the product consistently.** Write `Autobuild` (one word) in prose and `autobuild` in code, paths, and config.
+
+## Tight loop / design sessions
+
+When the user asks for a **tight loop session** or **design session** (e.g., for the TUI or Web UI):
+
+1. **Isolate when a dispatcher is active.** Create a sibling git worktree off `main-v2` (outside `.autobuild/worktrees/`) so the running `ab up` dispatcher and `main-v2` working tree stay clean.
+2. **Stand up a fixtured live canvas.** Launch against fixtured/fake state (`ab ui --fixture` for TUI, `ab ui --web --fixture` + Vite for Web UI) that the user can view and interact with locally while giving real-time feedback.
+3. **Optimize for iteration speed over full plumbing.** Implement visual and interaction changes directly in the live loop without blocking on missing backend, data, or protocol features—stub or fixture whatever is needed to evaluate look and feel. Make changes shippable as-is when that is easy, without letting shippability slow down live exploration.
+4. **Wrap up cleanly.** When the look and feel are settled, land any changes that are ready to ship directly, update `docs/design/interface.md` as needed, and file tickets for follow-up features or clean re-implementation of quick-and-dirty stubs.

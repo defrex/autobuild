@@ -382,11 +382,14 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     assert!(!frame_120.contains("t-102-streaming-log-tailer"));
     assert!(frame_120.contains("Briefing"));
     assert!(frame_120.contains("NEEDS YOUR INPUT"));
-    // Presence moved off the top title onto the chat pane's bottom-left border (idle in showcase).
+    // Presence sits on the chat pane's bottom-left border (active in showcase); Briefing has plain title.
+    assert!(frame_120.contains("┌ Briefing ─"));
+    assert!(frame_120.contains("Updated "));
     assert!(frame_120.contains("┌ @director ─"));
     assert!(!frame_120.contains("@director · ○"));
     assert!(!frame_120.contains("@director · ●"));
-    assert!(frame_120.contains("└ ○ idle · last seen "));
+    assert!(frame_120.contains("└ ● working ─"));
+    assert!(!frame_120.contains("last seen"));
     assert!(!frame_120.contains("@director ("));
 
     // Scripted keys at 80x24: `j,Tab` changes build selection and moves focus to Briefing (stacked vertically on narrow width).
@@ -573,7 +576,7 @@ async fn web_ui_with_fixture_serves_all_endpoints_and_isolates_decoy_repo() {
     assert_eq!(ov_resp.status, 200);
     let ov = ov_resp.json();
     assert_eq!(ov["builds"].as_array().unwrap().len(), 13);
-    assert_eq!(ov["active_turn_runs"].as_array().unwrap().len(), 8);
+    assert_eq!(ov["active_turn_runs"].as_array().unwrap().len(), 9);
     let active_turn_id = ov["active_turn_runs"][0]["id"]
         .as_str()
         .unwrap()

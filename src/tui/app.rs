@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -66,6 +67,39 @@ impl GanttWindow {
             GanttWindow::Minutes(60) => "1h",
             GanttWindow::Minutes(240) => "4h",
             GanttWindow::Minutes(_) => "custom",
+        }
+    }
+
+    pub fn zoom_in_from(self, current_window_secs: i64) -> Self {
+        match self {
+            GanttWindow::Auto => {
+                let current_mins = (current_window_secs + 59) / 60;
+                Self::STEPS
+                    .iter()
+                    .rev()
+                    .find_map(|&w| match w {
+                        GanttWindow::Minutes(m) if m < current_mins => Some(w),
+                        _ => None,
+                    })
+                    .unwrap_or(Self::STEPS[0])
+            }
+            other => other.zoom_in(),
+        }
+    }
+
+    pub fn zoom_out_from(self, current_window_secs: i64) -> Self {
+        match self {
+            GanttWindow::Auto => {
+                let current_mins = current_window_secs / 60;
+                Self::STEPS
+                    .iter()
+                    .find_map(|&w| match w {
+                        GanttWindow::Minutes(m) if m > current_mins => Some(w),
+                        _ => None,
+                    })
+                    .unwrap_or(GanttWindow::Auto)
+            }
+            other => other.zoom_out(),
         }
     }
 
@@ -192,8 +226,8 @@ pub struct App {
     pub focus: FocusPane,
     pub previous_focus: FocusPane,
     pub zoom: ZoomPane,
-    pub show_all_builds: bool,
     pub gantt_window: GanttWindow,
+    pub gantt_scroll_offset_secs: i64,
     pub collapsed_branches: HashSet<String>,
     pub selected_build_slug: Option<String>,
 
@@ -276,8 +310,8 @@ impl App {
             focus: FocusPane::Builds,
             previous_focus: FocusPane::Builds,
             zoom: ZoomPane::None,
-            show_all_builds: false,
             gantt_window: GanttWindow::Auto,
+            gantt_scroll_offset_secs: 0,
             collapsed_branches: HashSet::new(),
             selected_build_slug: None,
             briefing_scroll: 0,
@@ -424,6 +458,109 @@ impl App {
         }
     }
 
+    pub fn gantt_max_age_secs(&self, rows: &[BuildTreeRow<'_>], now: DateTime<Utc>) -> i64 {
+        let mut max_age: i64 = 0;
+        let age_ceil = |raw: &str| -> Option<i64> {
+            let dt = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
+            let ms = (now - dt).num_milliseconds();
+            Some(if ms <= 0 { 0 } else { (ms + 999) / 1000 })
+        };
+        for row in rows {
+            let b = row.build;
+            if let Some(age) = age_ceil(&b.created_at) {
+                max_age = max_age.max(age);
+            }
+            if let Some(turns) = self.build_turn_runs.get(&b.id)
+                && let Some(first) = turns.first()
+                && let Some(age) = age_ceil(&first.started_at)
+            {
+                max_age = max_age.max(age);
+            }
+            for ts in &row.landed_timestamps {
+                if let Some(age) = age_ceil(ts) {
+                    max_age = max_age.max(age);
+                }
+            }
+        }
+        max_age
+    }
+
+    pub fn gantt_window_secs(&self, rows: &[BuildTreeRow<'_>], now: DateTime<Utc>) -> i64 {
+        if let GanttWindow::Minutes(m) = self.gantt_window {
+            return (m.max(1)) * 60;
+        }
+        let max_age = self.gantt_max_age_secs(rows, now);
+        const BUCKETS: &[i64] = &[10 * 60, 15 * 60, 20 * 60, 30 * 60, 45 * 60, 60 * 60];
+        for &b in BUCKETS {
+            if max_age <= b {
+                return b;
+            }
+        }
+        60 * 60
+    }
+
+    pub fn gantt_max_scroll_secs(&self, rows: &[BuildTreeRow<'_>], now: DateTime<Utc>) -> i64 {
+        (self.gantt_max_age_secs(rows, now) - self.gantt_window_secs(rows, now)).max(0)
+    }
+
+    pub fn gantt_effective_offset_secs(
+        &self,
+        rows: &[BuildTreeRow<'_>],
+        now: DateTime<Utc>,
+    ) -> i64 {
+        self.gantt_scroll_offset_secs
+            .clamp(0, self.gantt_max_scroll_secs(rows, now))
+    }
+
+    fn gantt_scroll_step_secs(window_secs: i64) -> i64 {
+        if window_secs <= 15 * 60 {
+            60
+        } else if window_secs <= 30 * 60 {
+            300
+        } else if window_secs <= 60 * 60 {
+            600
+        } else {
+            1800
+        }
+    }
+
+    fn clamp_gantt_scroll(&mut self, now: DateTime<Utc>) {
+        let max_scroll = {
+            let rows = self.visible_build_rows();
+            self.gantt_max_scroll_secs(&rows, now)
+        };
+        self.gantt_scroll_offset_secs = self.gantt_scroll_offset_secs.clamp(0, max_scroll);
+    }
+
+    pub fn scroll_gantt_left(&mut self) {
+        let now = Utc::now();
+        let rows = self.visible_build_rows();
+        let window_secs = self.gantt_window_secs(&rows, now);
+        let max_scroll = self.gantt_max_scroll_secs(&rows, now);
+        if max_scroll <= 0 {
+            self.gantt_scroll_offset_secs = 0;
+            return;
+        }
+        let step = Self::gantt_scroll_step_secs(window_secs);
+        self.gantt_scroll_offset_secs = (self.gantt_scroll_offset_secs + step).min(max_scroll);
+    }
+
+    pub fn scroll_gantt_right(&mut self) {
+        let now = Utc::now();
+        let rows = self.visible_build_rows();
+        let window_secs = self.gantt_window_secs(&rows, now);
+        let max_scroll = self.gantt_max_scroll_secs(&rows, now);
+        if max_scroll <= 0 {
+            self.gantt_scroll_offset_secs = 0;
+            return;
+        }
+        let step = Self::gantt_scroll_step_secs(window_secs);
+        self.gantt_scroll_offset_secs = self
+            .gantt_scroll_offset_secs
+            .min(max_scroll)
+            .saturating_sub(step);
+    }
+
     pub fn apply_agent_stream(
         &mut self,
         agent_turn: Option<TurnRun>,
@@ -444,17 +581,14 @@ impl App {
         }
     }
 
-    /// Builds shown in the top Gantt pane: active (non-merged, non-aborted) builds by default,
+    /// Builds shown in the top Gantt pane: active (non-merged, non-aborted) builds,
     /// plus the currently selected build if it transitioned to merged/aborted while the Builds
-    /// pane is focused, or all builds when `show_all_builds` is enabled (`a`).
+    /// pane is focused.
     pub fn visible_builds(&self) -> Vec<&Build> {
         let sticky_selected = !self.feeds_open && self.focus == FocusPane::Builds;
         self.builds
             .iter()
             .filter(|b| {
-                if self.show_all_builds {
-                    return true;
-                }
                 let is_done = matches!(b.status.as_str(), "merged" | "aborted");
                 if !is_done {
                     return true;
@@ -465,12 +599,10 @@ impl App {
     }
 
     /// Returns whether `build` acts as an integration branch (targeted by at least one
-    /// non-aborted child build, or a visible aborted child when `show_all_builds` is enabled).
+    /// non-aborted child build).
     pub fn is_integration_branch(&self, build: &Build) -> bool {
         self.builds.iter().any(|other| {
-            other.id != build.id
-                && other.target_branch == build.branch
-                && (other.status != "aborted" || self.show_all_builds)
+            other.id != build.id && other.target_branch == build.branch && other.status != "aborted"
         })
     }
 
@@ -715,8 +847,7 @@ impl App {
     }
 
     /// Channels shown in the Feeds modal sidebar: repo channels first, then build channels
-    /// for active builds (or all builds when `show_all_builds` is enabled, or the currently
-    /// selected build channel while Feed mode is open).
+    /// for active builds (or the currently selected build channel while Feed mode is open).
     pub fn visible_channels(&self) -> Vec<&TuiChannelSummary> {
         let active_build_channels: Vec<String> = self
             .builds
@@ -728,7 +859,7 @@ impl App {
         self.channels
             .iter()
             .filter(|c| {
-                if c.kind == "repo" || self.show_all_builds {
+                if c.kind == "repo" {
                     return true;
                 }
                 if self.feeds_open
@@ -950,13 +1081,6 @@ impl App {
                     self.toggle_zoom();
                     return AppAction::None;
                 }
-                KeyCode::Char('a') => {
-                    if self.focus == FocusPane::Builds {
-                        self.show_all_builds = !self.show_all_builds;
-                        self.reconcile_selected_build();
-                    }
-                    return AppAction::None;
-                }
                 KeyCode::Char(' ') => {
                     if self.focus == FocusPane::Builds
                         && let Some(slug) = self.selected_build_slug.clone()
@@ -970,13 +1094,25 @@ impl App {
                 }
                 KeyCode::Char('[') => {
                     if self.focus == FocusPane::Builds {
-                        self.gantt_window = self.gantt_window.zoom_in();
+                        let now = Utc::now();
+                        let cur_win = {
+                            let rows = self.visible_build_rows();
+                            self.gantt_window_secs(&rows, now)
+                        };
+                        self.gantt_window = self.gantt_window.zoom_in_from(cur_win);
+                        self.clamp_gantt_scroll(now);
                     }
                     return AppAction::None;
                 }
                 KeyCode::Char(']') => {
                     if self.focus == FocusPane::Builds {
-                        self.gantt_window = self.gantt_window.zoom_out();
+                        let now = Utc::now();
+                        let cur_win = {
+                            let rows = self.visible_build_rows();
+                            self.gantt_window_secs(&rows, now)
+                        };
+                        self.gantt_window = self.gantt_window.zoom_out_from(cur_win);
+                        self.clamp_gantt_scroll(now);
                     }
                     return AppAction::None;
                 }
@@ -1050,6 +1186,18 @@ impl App {
             }
             KeyCode::Down | KeyCode::Char('j') => self.move_down_main(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_up_main(1),
+            KeyCode::Left => {
+                if self.focus == FocusPane::Builds {
+                    self.scroll_gantt_left();
+                }
+                AppAction::None
+            }
+            KeyCode::Right => {
+                if self.focus == FocusPane::Builds {
+                    self.scroll_gantt_right();
+                }
+                AppAction::None
+            }
             KeyCode::PageDown => self.move_down_main(8),
             KeyCode::PageUp => self.move_up_main(8),
             KeyCode::Enter => {
@@ -1988,11 +2136,36 @@ mod tests {
             ));
             assert!(app.visible_builds().is_empty());
             assert_eq!(app.selected_build_slug, None);
-
-            // `show_all_builds` retains finished builds regardless of focus.
-            app.show_all_builds = true;
-            assert_eq!(app.visible_builds().len(), 2);
         }
+    }
+
+    #[test]
+    fn gantt_horizontal_scroll_only_moves_when_timeline_exceeds_window() {
+        let mut app = App::new(None, None);
+        let now = Utc::now();
+        let mut b = make_test_build("alpha", "active");
+        b.created_at = (now - chrono::Duration::minutes(14)).to_rfc3339();
+        app.builds = vec![b];
+        app.focus = FocusPane::Builds;
+
+        // Auto window fits 14m inside 15m -> Left/Right stay clamped at 0 (NOW).
+        app.handle_key(parse_key_sequence("Left").unwrap()[0]);
+        assert_eq!(app.gantt_scroll_offset_secs, 0);
+
+        // Zoom in (`[`) from Auto (15m) -> 5m window; now 14m overflows 5m.
+        app.handle_key(parse_key_sequence("[").unwrap()[0]);
+        assert_eq!(app.gantt_window, GanttWindow::Minutes(5));
+        app.handle_key(parse_key_sequence("Left").unwrap()[0]);
+        assert_eq!(app.gantt_scroll_offset_secs, 60);
+        app.handle_key(parse_key_sequence("Left").unwrap()[0]);
+        assert_eq!(app.gantt_scroll_offset_secs, 120);
+        app.handle_key(parse_key_sequence("Right").unwrap()[0]);
+        assert_eq!(app.gantt_scroll_offset_secs, 60);
+
+        // Zooming back out to 15m clamps scroll back to 0 (NOW).
+        app.handle_key(parse_key_sequence("]").unwrap()[0]);
+        assert_eq!(app.gantt_window, GanttWindow::Minutes(15));
+        assert_eq!(app.gantt_scroll_offset_secs, 0);
     }
 
     #[test]
