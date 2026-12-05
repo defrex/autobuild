@@ -727,10 +727,7 @@ pub fn launch_interactive_director(
 
     let mut summary_lines = Vec::new();
     for b in &builds {
-        summary_lines.push(format!(
-            "- `{}` [status={}, stage={}, verify={}, turns={}/{}] — {}",
-            b.slug, b.status, b.stage, b.verify_status, b.turns_used, b.turns_budget, b.summary
-        ));
+        summary_lines.push(format_active_build_line(b));
     }
     let builds_block = if summary_lines.is_empty() {
         "(no active builds)".to_string()
@@ -1230,6 +1227,20 @@ fn format_ready_tickets_section(ready_tickets: &[Ticket]) -> String {
     format!("\n\n## Ready Tickets (Unstarted)\n{}", lines.join("\n"))
 }
 
+/// Formats one `## Active Builds` line for Director prompts, including the linked ticket ID
+/// (when present) so the Director can resolve human ticket shorthand like "pause 31".
+fn format_active_build_line(b: &Build) -> String {
+    let ticket = b
+        .ticket_id
+        .as_deref()
+        .map(|id| format!(" (ticket: `{id}`)"))
+        .unwrap_or_default();
+    format!(
+        "- `{}`{ticket} [status={}, stage={}, verify={}, turns={}/{}] — {}",
+        b.slug, b.status, b.stage, b.verify_status, b.turns_used, b.turns_budget, b.summary
+    )
+}
+
 pub fn compose_reactive_director_prompt(
     repo_root: &Path,
     builds: &[Build],
@@ -1244,18 +1255,7 @@ pub fn compose_reactive_director_prompt(
     } else {
         builds
             .iter()
-            .map(|b| {
-                format!(
-                    "- `{}` [status={}, stage={}, verify={}, turns={}/{}] — {}",
-                    b.slug,
-                    b.status,
-                    b.stage,
-                    b.verify_status,
-                    b.turns_used,
-                    b.turns_budget,
-                    b.summary
-                )
-            })
+            .map(format_active_build_line)
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -2381,7 +2381,7 @@ mod tests {
 
         let skill = skills::load_skill(tmp.path(), "director").unwrap();
         assert!(prompt.starts_with(&skill));
-        assert!(prompt.contains("- `demo` [status=active, stage=coding"));
+        assert!(prompt.contains("- `demo` (ticket: `T-5`) [status=active, stage=coding"));
 
         let unread_section = extract_between(
             &prompt,
@@ -3041,5 +3041,56 @@ echo "OK:${{#p_arg}}"
         assert!(with.contains("- `T-50` [target: `main-v2`] — Ticket 50"));
         assert!(!with.contains("- `T-51`"));
         assert!(with.contains("... 3 more; run `ab ticket list --status ready` to view all"));
+    }
+
+    #[test]
+    fn format_active_build_line_includes_ticket_id_only_when_linked() {
+        for id in ["T-31", "#42", "ENG-123"] {
+            let mut b = sample_build();
+            b.ticket_id = Some(id.to_string());
+            assert_eq!(
+                format_active_build_line(&b),
+                format!(
+                    "- `demo` (ticket: `{id}`) [status=active, stage=coding, verify=none, turns=1/10] — Working"
+                )
+            );
+        }
+
+        let mut unlinked = sample_build();
+        unlinked.ticket_id = None;
+        let line = format_active_build_line(&unlinked);
+        assert_eq!(
+            line,
+            "- `demo` [status=active, stage=coding, verify=none, turns=1/10] — Working"
+        );
+        assert!(!line.contains("(ticket:"));
+    }
+
+    #[test]
+    fn compose_reactive_director_prompt_includes_ticket_id_for_linked_active_builds() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let linked = sample_build();
+        let mut adhoc = sample_build();
+        adhoc.id = "bld_adhoc".into();
+        adhoc.slug = "adhoc".into();
+        adhoc.ticket_id = None;
+        let builds = vec![linked, adhoc];
+
+        let prompt =
+            compose_reactive_director_prompt(tmp.path(), &builds, &[], None, &[], &[]).unwrap();
+        let active = extract_between(&prompt, "## Active Builds\n", "\n\n## Current Briefing");
+        let lines: Vec<&str> = active.lines().collect();
+        assert_eq!(lines.len(), 2, "unexpected Active Builds block: {active}");
+        assert!(
+            lines[0].starts_with("- `demo` (ticket: `T-5`) [status=active, stage=coding"),
+            "linked build line missing ticket id: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("- `adhoc` [status=active, stage=coding"),
+            "unlinked build line malformed: {}",
+            lines[1]
+        );
+        assert!(!lines[1].contains("(ticket:"));
     }
 }

@@ -274,10 +274,12 @@ mod tests {
         assert!(!frame_120.contains("Builds ("));
         assert!(!frame_120.contains("window:"));
         assert!(!frame_120.contains("[*] "));
-        assert!(frame_120.contains("t-105-observability-v2"));
+        // BUILD column shows `<ticket_id> <title>` rather than raw slugs.
+        assert!(frame_120.contains("◈ T-1 Observability v2"));
         assert!(frame_120.contains("COLLECTING"));
         assert!(frame_120.contains("QUEUED"));
-        assert!(frame_120.contains("t-102-streaming-log-tailer"));
+        assert!(frame_120.contains("├─T-4 Incremental transcript"));
+        assert!(!frame_120.contains("t-102-streaming-log-tailer"));
         assert!(frame_120.contains("Briefing"));
         assert!(frame_120.contains("NEEDS YOUR INPUT"));
         // Presence moved off the top title onto the chat pane's bottom-left border (idle in showcase).

@@ -366,9 +366,20 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     assert!(!frame_120.contains("Builds ("));
     assert!(!frame_120.contains("window:"));
     assert!(!frame_120.contains("[*] "));
-    assert!(frame_120.contains("t-105-observability-v2"));
-    assert!(frame_120.contains("COLLECTING"));
-    assert!(frame_120.contains("t-102-streaming-log-tailer"));
+    // BUILD column renders `<ticket_id> <title>` (truncated to the column) instead of raw slugs.
+    let builds_line = |needle: &str| {
+        frame_120
+            .lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("missing BUILD row {needle:?}:\n{frame_120}"))
+            .to_string()
+    };
+    let parent_row = builds_line("◈ T-1 Observability v2");
+    assert!(parent_row.contains("(1/3)"), "{parent_row}");
+    assert!(parent_row.contains("COLLECTING"), "{parent_row}");
+    let child_row = builds_line("├─T-4 Incremental transcript");
+    assert!(child_row.contains('…'), "{child_row}");
+    assert!(!frame_120.contains("t-102-streaming-log-tailer"));
     assert!(frame_120.contains("Briefing"));
     assert!(frame_120.contains("NEEDS YOUR INPUT"));
     // Presence moved off the top title onto the chat pane's bottom-left border (idle in showcase).
