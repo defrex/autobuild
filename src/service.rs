@@ -4,6 +4,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::board::lifecycle::RetryMode;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
@@ -1337,6 +1338,24 @@ impl Service {
         slug: Option<&str>,
         force: bool,
     ) -> Result<SpecialistJob> {
+        self.spawn_specialist_with(role, Some(prompt), thread_id, slug, force, false)
+    }
+
+    /// `ab spawn <role> [--prompt] [--thread] [--force] [--fresh]` (runtime.md §2, D2).
+    ///
+    /// Only the latest job `L` of `(build, role)` is a continuation candidate. When `L` is
+    /// `interrupted`, the new job continues it: `resume` when the pre-check passes (unless
+    /// `--fresh`), otherwise `fresh_continuation`. It reuses `L`'s assignment and thread unless
+    /// `--prompt`/`--thread` replace them. In every other case `--prompt` is required.
+    pub fn spawn_specialist_with(
+        &self,
+        role: &str,
+        prompt: Option<&str>,
+        thread_id: Option<i64>,
+        slug: Option<&str>,
+        force: bool,
+        fresh: bool,
+    ) -> Result<SpecialistJob> {
         self.require_lead_or_director_or_user("spawn a specialist")?;
         if !skills::is_valid_specialist(role) {
             bail!(
@@ -1350,20 +1369,61 @@ impl Service {
             .get_build_by_slug(&resolved)?
             .with_context(|| format!("build not found: {resolved}"))?;
         let write_access = skills::specialist_requires_write_access(role);
-        let job = board.enqueue_specialist_job(
-            &build.id,
-            role,
-            thread_id,
-            prompt,
-            write_access,
-            force,
-        )?;
+        let latest = board.latest_job_for_role(&build.id, role)?;
+        let (job, note) = match latest.filter(|l| l.status == "interrupted") {
+            Some(prev) => {
+                let assignment = prompt.unwrap_or(prev.prompt.as_str()).to_string();
+                let thread = thread_id.or(prev.thread_id);
+                let (mode, note) = if fresh {
+                    (RetryMode::FreshContinuation, String::new())
+                } else {
+                    match self.specialist_resume_precheck(&board, &build, role, &prev)? {
+                        Ok(()) => (RetryMode::Resume, String::new()),
+                        Err(reason) => (
+                            RetryMode::FreshContinuation,
+                            format!(" (not resumable: {reason})"),
+                        ),
+                    }
+                };
+                let job = board.enqueue_specialist_job_with_lineage(
+                    &build.id,
+                    role,
+                    thread,
+                    &assignment,
+                    write_access,
+                    force,
+                    Some((&prev.id, mode)),
+                    prompt.is_some(),
+                )?;
+                let verb = match mode {
+                    RetryMode::Resume => "resumes",
+                    _ => "continues",
+                };
+                (job, format!(" {verb} `{}`{note}", prev.id))
+            }
+            None => {
+                let Some(prompt) = prompt else {
+                    bail!(
+                        "--prompt is required: the latest `{role}` job is not interrupted, so there is nothing to continue"
+                    );
+                };
+                let job = board.enqueue_specialist_job(
+                    &build.id,
+                    role,
+                    thread_id,
+                    prompt,
+                    write_access,
+                    force,
+                )?;
+                (job, String::new())
+            }
+        };
         let ch = build_channel_id(&build.slug);
         let _ = board.post_message_with_options(
             &ch,
-            thread_id,
+            job.thread_id,
             &self.actor,
-            &format!("Queued specialist `{role}` ({}).", job.id),
+            &format!("Queued specialist `{role}` ({}){note}.", job.id),
             &[],
             PostOptions {
                 suppress_lead_wake: true,
@@ -1371,6 +1431,35 @@ impl Service {
             },
         );
         Ok(job)
+    }
+
+    /// Resume pre-check for continuing `prev` (linked turn, eligibility against the current
+    /// effective runner/model, worktree, chain depth and config).
+    fn specialist_resume_precheck(
+        &self,
+        board: &crate::board::Board,
+        build: &crate::board::Build,
+        role: &str,
+        prev: &SpecialistJob,
+    ) -> Result<std::result::Result<(), String>> {
+        let Some(turn_id) = prev.turn_id.as_deref() else {
+            return Ok(Err("no linked turn".into()));
+        };
+        let Some(turn) = board.get_turn_run(turn_id)? else {
+            return Ok(Err("linked turn is missing".into()));
+        };
+        let runner = self.config.resolve_role(role);
+        let ctx = crate::board::lifecycle::ResumeContext {
+            runner: runner.runner.clone(),
+            model: runner.model.clone(),
+            adapter_supports_resume: crate::runner::adapter_supports_resume(&runner),
+            workdir_exists: std::path::Path::new(&build.worktree_path).is_dir(),
+            resume_interrupted: self.config.runtime.resume_interrupted,
+            max_resume_chain: self.config.runtime.max_resume_chain,
+        };
+        Ok(crate::resume::turn_resume_plan(board, turn, &ctx, false)?
+            .map(|_| ())
+            .map_err(|r| r.to_string()))
     }
 
     pub fn timer_set(

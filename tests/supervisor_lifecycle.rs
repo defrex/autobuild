@@ -524,3 +524,69 @@ fn interrupted_specialist_resume_successor_resumes_its_session() {
     signal.trigger(CancelReason::Shutdown);
     handle.join().unwrap().unwrap();
 }
+
+#[test]
+fn ab_spawn_continues_only_the_latest_interrupted_job() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    init_repo(
+        &root,
+        "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n",
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director.ticket_create("D2", "d2", "ready", None).unwrap();
+    director
+        .build_start(&ticket.id, Some("dtwo"), None)
+        .unwrap();
+    let db = board_db_path(&root);
+    let set_status = |id: &str, status: &str| {
+        Board::open_and_init(&db)
+            .unwrap()
+            .conn()
+            .execute(
+                "UPDATE specialist_jobs SET status = ?2 WHERE id = ?1",
+                [id, status],
+            )
+            .unwrap();
+    };
+
+    let first = director
+        .spawn_specialist("coder", "original assignment", Some(1), Some("dtwo"), false)
+        .unwrap();
+    set_status(&first.id, "interrupted");
+
+    // No --prompt: reuse the interrupted job's assignment and thread. No linked turn means
+    // it cannot resume, so it is a fresh continuation.
+    let cont = director
+        .spawn_specialist_with("coder", None, None, Some("dtwo"), false, false)
+        .unwrap();
+    assert_eq!(cont.prompt, "original assignment");
+    assert_eq!(cont.thread_id, Some(1));
+    assert_eq!(cont.retry_of_job_id.as_deref(), Some(first.id.as_str()));
+    assert_eq!(cont.retry_mode.as_deref(), Some("fresh_continuation"));
+    assert!(!cont.assignment_updated);
+
+    // The continuation completes; now the latest job is not interrupted: --prompt is required.
+    set_status(&cont.id, "completed");
+    let err = director
+        .spawn_specialist_with("coder", None, None, Some("dtwo"), false, false)
+        .unwrap_err();
+    assert!(err.to_string().contains("--prompt is required"), "{err}");
+
+    // An older interrupted job never revives once a newer job exists (D2).
+    let fresh = director
+        .spawn_specialist_with("coder", Some("new work"), None, Some("dtwo"), false, false)
+        .unwrap();
+    assert_eq!(fresh.retry_of_job_id, None);
+
+    // --prompt on an interrupted latest job updates the assignment of the continuation.
+    set_status(&fresh.id, "interrupted");
+    let updated = director
+        .spawn_specialist_with("coder", Some("revised"), None, Some("dtwo"), false, true)
+        .unwrap();
+    assert_eq!(updated.prompt, "revised");
+    assert!(updated.assignment_updated);
+    assert_eq!(updated.retry_of_job_id.as_deref(), Some(fresh.id.as_str()));
+    assert_eq!(updated.retry_mode.as_deref(), Some("fresh_continuation"));
+}

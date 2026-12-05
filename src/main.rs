@@ -954,8 +954,16 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             thread,
             build,
             force,
+            fresh,
         } => {
-            let job = svc.spawn_specialist(&role, &prompt, thread, build.as_deref(), force)?;
+            let job = svc.spawn_specialist_with(
+                &role,
+                prompt.as_deref(),
+                thread,
+                build.as_deref(),
+                force,
+                fresh,
+            )?;
             if cli_json {
                 print_json(&job)?;
             } else {

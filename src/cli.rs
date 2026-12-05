@@ -239,9 +239,10 @@ pub enum Commands {
         /// Specialist role: planner, plan-reviewer, coder, code-reviewer, tester, reconciler
         role: String,
 
-        /// Clear assignment prompt for the specialist
+        /// Assignment prompt for the specialist. Optional when the latest job of this role was
+        /// interrupted (its assignment is reused); required otherwise
         #[arg(long)]
-        prompt: String,
+        prompt: Option<String>,
 
         /// Optional thread root message ID
         #[arg(long)]
@@ -254,6 +255,10 @@ pub enum Commands {
         /// Override the duplicate-spawn guard when an active job for the same role already exists
         #[arg(long)]
         force: bool,
+
+        /// Continue an interrupted job in a fresh session instead of resuming its native session
+        #[arg(long)]
+        fresh: bool,
     },
 
     /// Schedule or cancel self-wake timers
