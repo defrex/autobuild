@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -209,6 +210,14 @@ pub struct HitRegions {
     pub modal_pinned_pane: Option<Rect>,
     pub modal_pinned_max_scroll: u16,
     pub modal_composer_geometry: Option<ComposerGeometry>,
+    /// Channel whose composer produced `attachment_remove` and `modal_composer_geometry` in
+    /// this frame (`"general"` for the Dashboard composer, `None` when no composer was drawn).
+    /// Input pumped between renders can switch channels, so mouse handlers reject regions
+    /// whose owner no longer matches the visible composer.
+    pub composer_owner: Option<String>,
+    /// The Feeds view's `v receipt` / `^R receipt` / `v messages` border badge and the channel
+    /// it was rendered for.
+    pub receipt_toggle: Option<(Rect, String)>,
     pub issues_sidebar: Option<Rect>,
     pub issue_rows: Vec<(u16, String)>,
     pub issues_detail: Option<Rect>,
@@ -216,6 +225,9 @@ pub struct HitRegions {
 }
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
+
+/// Shared empty draft returned for channels (or agent selections) with no stored draft.
+static EMPTY_COMPOSER: LazyLock<Composer> = LazyLock::new(Composer::new);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppAction {
@@ -227,12 +239,17 @@ pub enum AppAction {
         draft: DirectorDraft,
     },
     /// Read an image (or text) from the OS clipboard off the UI thread (live mode only).
-    ReadClipboard,
+    /// `channel_id` is the draft the result lands in (`"general"` for the Dashboard).
+    ReadClipboard {
+        channel_id: String,
+    },
     /// Load a dropped/pasted local image path off the UI thread (live mode only). `raw` is the
     /// original pasted text, inserted verbatim if the path is not a readable image.
+    /// `channel_id` is the draft the result lands in (`"general"` for the Dashboard).
     IngestPath {
         path: PathBuf,
         raw: String,
+        channel_id: String,
     },
     Quit,
 }
@@ -308,16 +325,20 @@ pub struct App {
     // Single @director composer input (also shared when viewing `#general` in Feeds)
     pub composer: Composer,
     pub last_composer_width: usize,
-    // Inline composer for non-`#general` channels in the Feeds tab
-    pub feed_composer: Composer,
+    /// Per-channel drafts for non-`#general` channels in the Feeds tab, keyed by channel id.
+    /// Never holds `"general"`, which shares `composer` with the Dashboard.
+    pub channel_drafts: HashMap<String, Composer>,
     pub last_feed_composer_width: usize,
     pub status_notice: Option<String>,
     /// Renders `status_notice` as a warning instead of a success notice.
     pub status_notice_warn: bool,
     /// A `SendDirectorMessage` was returned and its result has not been applied yet.
     pub send_pending: bool,
-    /// Ingest outcomes that arrived while a send was pending; applied after it finishes.
-    pub deferred_ingest: Vec<IngestOutcome>,
+    /// Ingest outcomes that arrived while a send was pending, with their target channel;
+    /// applied after it finishes.
+    pub deferred_ingest: Vec<(String, IngestOutcome)>,
+    /// Target channel draft of each in-flight ingest request, keyed by the worker's job id.
+    pub ingest_targets: HashMap<u64, String>,
 
     // Mouse hover & double-click tracking
     pub hovered_build_slug: Option<String>,
@@ -410,12 +431,13 @@ impl App {
             issue_detail_max_scroll: 0,
             composer: Composer::new(),
             last_composer_width: 60,
-            feed_composer: Composer::new(),
+            channel_drafts: HashMap::new(),
             last_feed_composer_width: 60,
             status_notice: None,
             status_notice_warn: false,
             send_pending: false,
             deferred_ingest: Vec::new(),
+            ingest_targets: HashMap::new(),
             hovered_build_slug: None,
             hovered_feed_item: None,
             last_build_click: None,
@@ -572,25 +594,57 @@ impl App {
             && !(self.feed_receipt_view && self.active_channel_receipt().is_some())
     }
 
-    /// Returns the composer associated with the currently selected channel in Feeds
-    /// (`#general` shares the Dashboard composer; other channels use `feed_composer`).
-    pub fn active_feed_composer(&self) -> &Composer {
+    /// The draft for `channel_id` (`#general` shares the Dashboard composer). Channels
+    /// without a stored draft read as an empty composer.
+    pub fn draft_for(&self, channel_id: &str) -> &Composer {
+        if channel_id == "general" {
+            return &self.composer;
+        }
+        self.channel_drafts
+            .get(channel_id)
+            .unwrap_or_else(|| &*EMPTY_COMPOSER)
+    }
+
+    fn draft_for_mut(&mut self, channel_id: &str) -> &mut Composer {
+        if channel_id == "general" {
+            return &mut self.composer;
+        }
+        self.channel_drafts
+            .entry(channel_id.to_owned())
+            .or_default()
+    }
+
+    /// The Feeds-selected channel id, or `None` when an agent turn is selected.
+    fn selected_channel_id(&self) -> Option<&str> {
         match &self.selected_feed {
-            FeedLoadTarget::Channel(cid) if cid == "general" => &self.composer,
-            _ => &self.feed_composer,
+            FeedLoadTarget::Channel(cid) => Some(cid.as_str()),
+            FeedLoadTarget::Agent(_) => None,
         }
     }
 
-    fn active_feed_composer_mut(&mut self) -> (&mut Composer, usize) {
-        match &self.selected_feed {
-            FeedLoadTarget::Channel(cid) if cid == "general" => {
-                (&mut self.composer, self.last_feed_composer_width.max(8))
-            }
-            _ => (
-                &mut self.feed_composer,
-                self.last_feed_composer_width.max(8),
-            ),
+    /// The channel whose draft a paste or clipboard read targets right now: the Feeds-selected
+    /// channel while its composer is active, otherwise the Dashboard's `#general`.
+    fn paste_target(&self) -> String {
+        if self.is_feed_channel_composer_active()
+            && let Some(cid) = self.selected_channel_id()
+        {
+            return cid.to_owned();
         }
+        "general".to_owned()
+    }
+
+    /// Returns the composer associated with the currently selected channel in Feeds
+    /// (`#general` shares the Dashboard composer; other channels keep their own draft).
+    pub fn active_feed_composer(&self) -> &Composer {
+        self.selected_channel_id()
+            .map_or(&*EMPTY_COMPOSER, |cid| self.draft_for(cid))
+    }
+
+    /// The selected channel's draft and wrap width, or `None` when an agent turn is selected.
+    fn active_feed_composer_mut(&mut self) -> Option<(&mut Composer, usize)> {
+        let channel_id = self.selected_channel_id()?.to_owned();
+        let width = self.last_feed_composer_width.max(8);
+        Some((self.draft_for_mut(&channel_id), width))
     }
 
     /// Syncs layout-dependent bounds computed during the latest frame render so keyboard
@@ -1487,7 +1541,27 @@ impl App {
         }
     }
 
+    /// Flips the Verify Receipt inspector for the selected channel. Returns `false` (no-op)
+    /// when the channel has no receipt.
+    fn toggle_feed_receipt_view(&mut self) -> bool {
+        if self.active_channel_receipt().is_none() {
+            return false;
+        }
+        self.feed_receipt_view = !self.feed_receipt_view;
+        self.feed_scroll = 0;
+        self.feed_follow_bottom = !self.feed_receipt_view;
+        true
+    }
+
     fn handle_feeds_modal_key(&mut self, key: KeyEvent) -> AppAction {
+        // `Ctrl+R` toggles the Verify Receipt from any Feeds pane (sidebar, channel composer,
+        // receipt view) without typing into the composer or moving focus.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R'))
+        {
+            self.toggle_feed_receipt_view();
+            return AppAction::None;
+        }
         if self.is_feed_channel_composer_active() {
             return self.handle_feed_channel_input_key(key);
         }
@@ -1520,11 +1594,7 @@ impl App {
                     return AppAction::None;
                 }
                 KeyCode::Char('v') => {
-                    if self.active_channel_receipt().is_some() {
-                        self.feed_receipt_view = !self.feed_receipt_view;
-                        self.feed_scroll = 0;
-                        self.feed_follow_bottom = !self.feed_receipt_view;
-                    }
+                    self.toggle_feed_receipt_view();
                     return AppAction::None;
                 }
                 KeyCode::Char('r') => {
@@ -1635,16 +1705,17 @@ impl App {
             }
             return AppAction::None;
         }
+        let Some(channel_id) = self.selected_channel_id().map(str::to_owned) else {
+            return AppAction::None;
+        };
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
         {
-            return AppAction::ReadClipboard;
+            return AppAction::ReadClipboard { channel_id };
         }
-        let channel_id = match &self.selected_feed {
-            FeedLoadTarget::Channel(cid) => cid.clone(),
-            _ => return AppAction::None,
+        let Some((composer, width)) = self.active_feed_composer_mut() else {
+            return AppAction::None;
         };
-        let (composer, width) = self.active_feed_composer_mut();
         match composer.handle_key(key, width) {
             ComposerEvent::None => AppAction::None,
             ComposerEvent::Cancel => {
@@ -1662,25 +1733,18 @@ impl App {
         }
     }
 
-    /// Inserts raw pasted text into whichever channel composer is currently active.
-    pub fn insert_raw_paste(&mut self, raw: &str) {
-        if self.feeds_open {
-            let (composer, _) = self.active_feed_composer_mut();
-            composer.insert_str(raw);
-        } else {
-            self.composer.insert_str(raw);
-        }
+    /// Inserts raw pasted text into `channel_id`'s draft (the channel the paste started in).
+    pub fn insert_raw_paste(&mut self, channel_id: &str, raw: &str) {
+        self.draft_for_mut(channel_id).insert_str(raw);
     }
 
+    /// Applies a `SendChannelMessage` result. Only the sending channel's draft is cleared on
+    /// success, even if another channel was selected while the send was in flight.
     pub fn finish_channel_send(&mut self, channel_id: &str, result: Result<usize, String>) {
         self.send_pending = false;
         match result {
             Ok(images) => {
-                if channel_id == "general" {
-                    self.composer.clear();
-                } else {
-                    self.feed_composer.clear();
-                }
+                self.draft_for_mut(channel_id).clear();
                 self.feed_follow_bottom = true;
                 let msg = match images {
                     0 => format!("Sent to #{channel_id}"),
@@ -1696,8 +1760,8 @@ impl App {
                 );
             }
         }
-        for outcome in std::mem::take(&mut self.deferred_ingest) {
-            self.apply_ingest_outcome(outcome);
+        for (target, outcome) in std::mem::take(&mut self.deferred_ingest) {
+            self.apply_ingest_outcome_to(&target, outcome);
         }
     }
 
@@ -1941,7 +2005,9 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
         {
-            return AppAction::ReadClipboard;
+            return AppAction::ReadClipboard {
+                channel_id: "general".to_owned(),
+            };
         }
         match self.composer.handle_key(key, self.last_composer_width) {
             ComposerEvent::None => AppAction::None,
@@ -1992,8 +2058,8 @@ impl App {
                 );
             }
         }
-        for outcome in std::mem::take(&mut self.deferred_ingest) {
-            self.apply_ingest_outcome(outcome);
+        for (target, outcome) in std::mem::take(&mut self.deferred_ingest) {
+            self.apply_ingest_outcome_to(&target, outcome);
         }
     }
 
@@ -2010,41 +2076,67 @@ impl App {
         if !on_dashboard_input && !on_feed_input {
             return AppAction::None;
         }
+        let channel_id = self.paste_target();
         if text.is_empty() {
-            return AppAction::ReadClipboard;
+            return AppAction::ReadClipboard { channel_id };
         }
         if let Some(path) = attachments::lexical_image_path(text) {
             return AppAction::IngestPath {
                 path,
                 raw: text.to_string(),
+                channel_id,
             };
         }
-        if on_feed_input {
-            let (composer, _) = self.active_feed_composer_mut();
-            composer.insert_str(text);
-        } else {
-            self.composer.insert_str(text);
-        }
+        self.draft_for_mut(&channel_id).insert_str(text);
         AppAction::None
     }
 
-    /// Applies a finished clipboard/path ingest result to the draft. Outcomes still attach after
-    /// focus left the composer (the draft persists); while a send is pending they are deferred
-    /// so a successful send's `clear()` cannot drop them.
+    /// Test shim: applies an outcome to the currently visible composer (the Feeds-selected
+    /// channel while Feeds is open, otherwise `#general`).
+    #[cfg(test)]
     pub fn apply_ingest_outcome(&mut self, outcome: IngestOutcome) {
+        let target = match self.selected_channel_id() {
+            Some(cid) if self.feeds_open => cid.to_owned(),
+            _ => "general".to_owned(),
+        };
+        self.apply_ingest_outcome_to(&target, outcome);
+    }
+
+    /// Routes a finished ingest (worker job `id`) to the draft that requested it. A result
+    /// with no recorded target is dropped with a warning rather than guessed into whichever
+    /// draft is visible now.
+    pub fn apply_ingest_result(&mut self, id: u64, outcome: IngestOutcome) {
+        match self.ingest_targets.remove(&id) {
+            Some(target) => self.apply_ingest_outcome_to(&target, outcome),
+            None => {
+                // Every accepted submit records a target, so reaching this is a routing bug.
+                self.set_notice("Dropped clipboard result for an unknown paste", true);
+            }
+        }
+    }
+
+    /// Applies a finished clipboard/path ingest result to `channel_id`'s draft. Outcomes still
+    /// attach after focus left the composer or the user switched channels (the draft
+    /// persists); while a send is pending they are deferred so a successful send's `clear()`
+    /// cannot drop them.
+    fn apply_ingest_outcome_to(&mut self, channel_id: &str, outcome: IngestOutcome) {
         if self.send_pending {
-            self.deferred_ingest.push(outcome);
+            self.deferred_ingest.push((channel_id.to_owned(), outcome));
             return;
         }
-        let use_feed_composer = self.feeds_open
-            && !matches!(&self.selected_feed, FeedLoadTarget::Channel(cid) if cid == "general");
+        let visible = match self.selected_channel_id() {
+            Some(cid) if self.feeds_open => cid,
+            _ if self.feeds_open => "",
+            _ => "general",
+        };
+        let suffix = if channel_id == visible {
+            String::new()
+        } else {
+            format!(" to #{channel_id}")
+        };
         match outcome {
             IngestOutcome::Image { bytes, ext, name } => {
-                let composer = if use_feed_composer {
-                    &mut self.feed_composer
-                } else {
-                    &mut self.composer
-                };
+                let composer = self.draft_for_mut(channel_id);
                 let name = name.unwrap_or_else(|| composer.next_clipboard_name(ext));
                 let size = bytes.len();
                 match composer.add_attachment(PendingAttachment {
@@ -2053,18 +2145,17 @@ impl App {
                     bytes,
                 }) {
                     Ok(()) => {
-                        let msg = format!("Attached {name} ({})", attachments::human_size(size));
+                        let msg = format!(
+                            "Attached {name} ({}){suffix}",
+                            attachments::human_size(size)
+                        );
                         self.set_notice(msg, false);
                     }
                     Err(msg) => self.set_notice(msg, true),
                 }
             }
             IngestOutcome::Text(text) => {
-                if use_feed_composer {
-                    self.feed_composer.insert_str(&text);
-                } else {
-                    self.composer.insert_str(&text);
-                }
+                self.draft_for_mut(channel_id).insert_str(&text);
                 self.status_notice = None;
                 self.status_notice_warn = false;
             }
@@ -2080,11 +2171,23 @@ impl App {
         }
     }
 
-    /// Notice shown when an ingest request is accepted (`Ok`) or refused (`Err`).
-    pub fn note_ingest_submit(&mut self, result: Result<(), String>, clipboard: bool) {
+    /// Notice shown when an ingest request is accepted (`Ok(job id)`) or refused (`Err`). An
+    /// accepted request records `channel_id` as the draft its result lands in.
+    pub fn note_ingest_submit(
+        &mut self,
+        result: Result<u64, String>,
+        clipboard: bool,
+        channel_id: String,
+    ) {
         match result {
-            Ok(()) if clipboard => self.set_notice("Reading clipboard…", false),
-            Ok(()) => self.set_notice("Reading image…", false),
+            Ok(id) => {
+                self.ingest_targets.insert(id, channel_id);
+                if clipboard {
+                    self.set_notice("Reading clipboard…", false);
+                } else {
+                    self.set_notice("Reading image…", false);
+                }
+            }
             Err(msg) => self.set_notice(msg, true),
         }
     }
@@ -2229,7 +2332,8 @@ impl App {
             self.feed_scroll = 0;
             self.feed_follow_bottom = true;
             self.feed_pinned_scroll = 0;
-            self.feed_composer.clear();
+            // Drafts persist across switches; drop only empty entries so the map stays small.
+            self.channel_drafts.retain(|_, c| c.has_draft());
             return AppAction::SelectionChanged;
         }
         AppAction::None
@@ -2275,6 +2379,11 @@ impl App {
                 if let Some(&(_, idx)) =
                     hits.attachment_remove.iter().find(|(r, _)| r.contains(pos))
                 {
+                    // A chip drawn by a Feeds channel composer (stale frame after leaving
+                    // Feeds) must never remove from the Dashboard draft.
+                    if hits.composer_owner.as_deref() != Some("general") {
+                        return AppAction::None;
+                    }
                     // `×` removes that attachment, keeping text and cursor, focusing the composer.
                     self.composer.remove_attachment(idx);
                     if self.focus != FocusPane::DirectorInput {
@@ -2496,21 +2605,40 @@ impl App {
                     }
                     return AppAction::None;
                 }
+                // Hit regions come from the last frame; input pumped since may have switched
+                // channels, so only act on regions drawn for the still-selected channel.
+                let owner = hits
+                    .composer_owner
+                    .as_deref()
+                    .filter(|o| Some(*o) == self.selected_channel_id())
+                    .map(str::to_owned);
+                // The badge sits on the view's border, so it is checked before `modal_view`.
+                if let Some((r, cid)) = &hits.receipt_toggle
+                    && r.contains(pos)
+                {
+                    if Some(cid.as_str()) == self.selected_channel_id()
+                        && self.toggle_feed_receipt_view()
+                    {
+                        self.feed_modal_focus = FeedModalFocus::View;
+                    }
+                    return AppAction::None;
+                }
                 if let Some(&(_, idx)) =
                     hits.attachment_remove.iter().find(|(r, _)| r.contains(pos))
                 {
-                    let (composer, _) = self.active_feed_composer_mut();
-                    composer.remove_attachment(idx);
-                    self.feed_modal_focus = FeedModalFocus::View;
+                    if let Some(owner) = &owner {
+                        self.draft_for_mut(owner).remove_attachment(idx);
+                        self.feed_modal_focus = FeedModalFocus::View;
+                    }
                     return AppAction::None;
                 }
                 if hits.modal_view.is_some_and(|r| r.contains(pos)) {
                     self.feed_modal_focus = FeedModalFocus::View;
-                    if let Some(geom) = &hits.modal_composer_geometry
+                    if let Some(owner) = &owner
+                        && let Some(geom) = &hits.modal_composer_geometry
                         && geom.inner_rect.contains(pos)
                     {
-                        let (composer, _) = self.active_feed_composer_mut();
-                        composer.set_cursor_from_click(pos, geom);
+                        self.draft_for_mut(owner).set_cursor_from_click(pos, geom);
                     }
                     return AppAction::None;
                 }
@@ -3381,7 +3509,8 @@ mod tests {
             app.handle_paste("/tmp/does-not-need-to-exist.png"),
             AppAction::IngestPath {
                 path: PathBuf::from("/tmp/does-not-need-to-exist.png"),
-                raw: "/tmp/does-not-need-to-exist.png".to_string()
+                raw: "/tmp/does-not-need-to-exist.png".to_string(),
+                channel_id: "general".to_string(),
             }
         );
         assert_eq!(
@@ -3390,7 +3519,12 @@ mod tests {
             "path paste leaves the composer untouched"
         );
 
-        assert_eq!(app.handle_paste(""), AppAction::ReadClipboard);
+        assert_eq!(
+            app.handle_paste(""),
+            AppAction::ReadClipboard {
+                channel_id: "general".to_string()
+            }
+        );
         for ws in [" ", "\t", "\n", "  \n "] {
             let mut app = input_app();
             assert_eq!(app.handle_paste(ws), AppAction::None, "{ws:?}");
@@ -3412,7 +3546,12 @@ mod tests {
     #[test]
     fn ctrl_v_requests_clipboard_read() {
         let mut app = input_app();
-        assert_eq!(press(&mut app, "ctrl+v"), AppAction::ReadClipboard);
+        assert_eq!(
+            press(&mut app, "ctrl+v"),
+            AppAction::ReadClipboard {
+                channel_id: "general".to_string()
+            }
+        );
         assert_eq!(app.composer.text(), "");
     }
 
@@ -3644,6 +3783,7 @@ mod tests {
                 visual_lines: app.composer.wrap_lines(33),
             }),
             attachment_remove: vec![(Rect::new(65, 23, 2, 1), 0), (Rect::new(81, 23, 2, 1), 1)],
+            composer_owner: Some("general".to_string()),
             ..HitRegions::default()
         };
 
@@ -3898,5 +4038,475 @@ mod tests {
         app.issues_open = true;
         app.general_reply_state = ChannelReplyState::Replying;
         assert!(!app.visible_channel_replying());
+    }
+
+    // --- T-74: per-channel Feeds drafts and the receipt toggle -----------------------------
+
+    const CH_A: &str = "build-a";
+    const CH_B: &str = "build-b";
+
+    /// Feeds open on `#general` (sidebar focused) with `#build-a` and `#build-b` listed.
+    fn feeds_app() -> App {
+        let mut app = App::new(None);
+        app.apply_snapshot(make_test_snapshot(
+            vec![
+                make_test_build("a", "running"),
+                make_test_build("b", "running"),
+            ],
+            make_test_channels(&["a", "b"]),
+        ));
+        press(&mut app, "2");
+        assert!(app.feeds_open);
+        app.feed_modal_focus = FeedModalFocus::List;
+        app
+    }
+
+    /// Selects `cid` from the sidebar and focuses its composer with `i`.
+    fn focus_channel(app: &mut App, cid: &str) {
+        app.feed_modal_focus = FeedModalFocus::List;
+        app.select_feed_item(&FeedItem::Channel(cid.to_string()));
+        press(app, "i");
+        assert!(app.is_feed_channel_composer_active());
+    }
+
+    fn test_receipt() -> LoadedVerifyReceipt {
+        LoadedVerifyReceipt {
+            receipt: crate::board::VerifyReceipt {
+                id: "vfy_1".to_string(),
+                build_id: "bld_a".to_string(),
+                commit_sha: "1111111".to_string(),
+                tree_sha: "2222222".to_string(),
+                clean: true,
+                passed: true,
+                commands: Vec::new(),
+                log_path: "verify/vfy_1.log".to_string(),
+                created_at: "2026-01-01T12:00:00Z".to_string(),
+            },
+            log_lines: Vec::new(),
+            log_truncated: false,
+            log_error: None,
+        }
+    }
+
+    fn attachment_names(c: &Composer) -> Vec<&str> {
+        c.attachments()
+            .iter()
+            .map(|a| a.display_name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn feeds_channel_drafts_persist_across_switches() {
+        let mut app = feeds_app();
+        app.composer.insert_str("dash");
+
+        focus_channel(&mut app, CH_A);
+        press(&mut app, "a,a");
+        app.apply_ingest_outcome(png_outcome(Some("a.png")));
+        press(&mut app, "Left");
+        assert_eq!(app.active_feed_composer().cursor(), 1);
+
+        // Sidebar `j` moves from `#build-a` to `#build-b`, whose draft starts empty.
+        press(&mut app, "Tab");
+        assert_eq!(press(&mut app, "j"), AppAction::SelectionChanged);
+        assert_eq!(app.selected_feed, FeedLoadTarget::Channel(CH_B.to_string()));
+        assert!(app.active_feed_composer().is_empty());
+        assert!(!app.active_feed_composer().has_attachments());
+        press(&mut app, "i,b,b");
+
+        // Back to `#build-a`: text, attachment and cursor are intact; `#build-b` kept its own.
+        press(&mut app, "Tab,k");
+        let a = app.active_feed_composer();
+        assert_eq!(a.text(), "aa");
+        assert_eq!(attachment_names(a), vec!["a.png"]);
+        assert_eq!(a.cursor(), 1);
+        assert_eq!(app.draft_for(CH_B).text(), "bb");
+
+        // `#general` in Feeds still shares the Dashboard draft.
+        press(&mut app, "k");
+        assert_eq!(
+            app.selected_feed,
+            FeedLoadTarget::Channel("general".to_string())
+        );
+        assert_eq!(app.active_feed_composer().text(), "dash");
+        assert!(!app.channel_drafts.contains_key("general"));
+    }
+
+    #[test]
+    fn empty_drafts_are_pruned_on_switch() {
+        let mut app = feeds_app();
+        focus_channel(&mut app, CH_A);
+        press(&mut app, "x,Backspace");
+        assert!(app.channel_drafts.contains_key(CH_A));
+        focus_channel(&mut app, CH_B);
+        press(&mut app, "y");
+        focus_channel(&mut app, CH_A);
+        assert!(
+            app.channel_drafts.contains_key(CH_B),
+            "non-empty draft kept"
+        );
+        app.select_feed_item(&FeedItem::Channel("general".to_string()));
+        assert!(!app.channel_drafts.contains_key(CH_A), "empty draft pruned");
+        assert_eq!(app.draft_for(CH_B).text(), "y");
+    }
+
+    #[test]
+    fn active_feed_composer_mut_is_none_for_agent() {
+        let mut app = feeds_app();
+        app.selected_feed = FeedLoadTarget::Agent("trn_x".to_string());
+        assert!(app.active_feed_composer_mut().is_none());
+        assert!(app.active_feed_composer().is_empty());
+        assert!(app.channel_drafts.is_empty());
+    }
+
+    #[test]
+    fn ingest_lands_in_originating_channel() {
+        let mut app = feeds_app();
+
+        // Ctrl+V clipboard image, completing after a switch to `#build-b`.
+        focus_channel(&mut app, CH_A);
+        assert_eq!(
+            press(&mut app, "ctrl+v"),
+            AppAction::ReadClipboard {
+                channel_id: CH_A.to_string()
+            }
+        );
+        app.note_ingest_submit(Ok(7), true, CH_A.to_string());
+        focus_channel(&mut app, CH_B);
+        app.apply_ingest_result(7, png_outcome(Some("shot.png")));
+        assert_eq!(attachment_names(app.draft_for(CH_A)), vec!["shot.png"]);
+        assert!(!app.draft_for(CH_B).has_attachments());
+        let notice = app.status_notice.clone().unwrap();
+        assert!(
+            notice.starts_with("Attached shot.png") && notice.ends_with(" to #build-a"),
+            "{notice}"
+        );
+        assert!(!app.status_notice_warn);
+
+        // Dropped image path, also completing after a switch.
+        focus_channel(&mut app, CH_A);
+        assert_eq!(
+            app.handle_paste("/tmp/drop.png"),
+            AppAction::IngestPath {
+                path: PathBuf::from("/tmp/drop.png"),
+                raw: "/tmp/drop.png".to_string(),
+                channel_id: CH_A.to_string(),
+            }
+        );
+        app.note_ingest_submit(Ok(8), false, CH_A.to_string());
+        focus_channel(&mut app, CH_B);
+        app.apply_ingest_result(8, png_outcome(Some("drop.png")));
+        assert_eq!(
+            attachment_names(app.draft_for(CH_A)),
+            vec!["shot.png", "drop.png"]
+        );
+
+        // Text clipboard results land in the originating draft too.
+        focus_channel(&mut app, CH_A);
+        assert_eq!(
+            app.handle_paste(""),
+            AppAction::ReadClipboard {
+                channel_id: CH_A.to_string()
+            }
+        );
+        app.note_ingest_submit(Ok(9), true, CH_A.to_string());
+        focus_channel(&mut app, CH_B);
+        app.apply_ingest_result(9, IngestOutcome::Text("pasted".to_string()));
+        assert_eq!(app.draft_for(CH_A).text(), "pasted");
+        assert!(app.draft_for(CH_B).is_empty());
+        assert!(app.ingest_targets.is_empty());
+    }
+
+    #[test]
+    fn dashboard_ingest_targets_general_after_opening_feeds() {
+        let mut app = input_app();
+        app.apply_snapshot(make_test_snapshot(
+            Vec::new(),
+            make_test_channels(&["a", "b"]),
+        ));
+        assert_eq!(
+            press(&mut app, "ctrl+v"),
+            AppAction::ReadClipboard {
+                channel_id: "general".to_string()
+            }
+        );
+        app.note_ingest_submit(Ok(3), true, "general".to_string());
+        app.switch_tab(ScreenTab::Feeds);
+        focus_channel(&mut app, CH_A);
+        app.apply_ingest_result(3, png_outcome(Some("dash.png")));
+        assert_eq!(attachment_names(&app.composer), vec!["dash.png"]);
+        assert!(!app.draft_for(CH_A).has_attachments());
+        assert!(
+            app.status_notice
+                .as_deref()
+                .unwrap()
+                .ends_with(" to #general")
+        );
+    }
+
+    #[test]
+    fn unknown_ingest_id_is_dropped_with_warning() {
+        let mut app = feeds_app();
+        focus_channel(&mut app, CH_A);
+        press(&mut app, "h,i");
+        app.apply_ingest_result(99, png_outcome(Some("lost.png")));
+        app.apply_ingest_result(100, IngestOutcome::Text("lost".to_string()));
+        assert_eq!(app.draft_for(CH_A).text(), "hi");
+        assert!(!app.draft_for(CH_A).has_attachments());
+        assert!(app.composer.is_empty());
+        assert_eq!(
+            app.status_notice.as_deref(),
+            Some("Dropped clipboard result for an unknown paste")
+        );
+        assert!(app.status_notice_warn);
+        assert!(app.ingest_targets.is_empty());
+    }
+
+    #[test]
+    fn ingest_target_removed_after_result() {
+        let mut app = feeds_app();
+        focus_channel(&mut app, CH_A);
+        app.note_ingest_submit(Ok(1), true, CH_A.to_string());
+        app.note_ingest_submit(Ok(2), false, CH_A.to_string());
+        assert_eq!(app.status_notice.as_deref(), Some("Reading image…"));
+        assert_eq!(app.ingest_targets.len(), 2);
+        app.apply_ingest_result(1, IngestOutcome::Unavailable("timed out".to_string()));
+        assert_eq!(app.status_notice.as_deref(), Some("timed out"));
+        assert!(app.status_notice_warn);
+        app.apply_ingest_result(2, png_outcome(Some("ok.png")));
+        assert!(app.ingest_targets.is_empty());
+
+        // A refused submit records no target.
+        app.note_ingest_submit(Err("busy".to_string()), true, CH_A.to_string());
+        assert!(app.ingest_targets.is_empty());
+        assert_eq!(app.status_notice.as_deref(), Some("busy"));
+    }
+
+    #[test]
+    fn deferred_ingest_keeps_target() {
+        let mut app = feeds_app();
+        focus_channel(&mut app, CH_A);
+        assert_eq!(
+            press(&mut app, "ctrl+v"),
+            AppAction::ReadClipboard {
+                channel_id: CH_A.to_string()
+            }
+        );
+        app.note_ingest_submit(Ok(5), true, CH_A.to_string());
+
+        focus_channel(&mut app, CH_B);
+        press(&mut app, "h,i");
+        assert!(matches!(
+            press(&mut app, "Enter"),
+            AppAction::SendChannelMessage { .. }
+        ));
+        app.apply_ingest_result(5, png_outcome(Some("late.png")));
+        assert_eq!(app.deferred_ingest.len(), 1);
+        assert_eq!(app.deferred_ingest[0].0, CH_A);
+        assert!(
+            !app.draft_for(CH_A).has_attachments(),
+            "deferred while pending"
+        );
+
+        app.finish_channel_send(CH_B, Ok(0));
+        assert!(app.draft_for(CH_B).is_empty());
+        assert_eq!(attachment_names(app.draft_for(CH_A)), vec!["late.png"]);
+        assert!(app.deferred_ingest.is_empty());
+    }
+
+    #[test]
+    fn finish_channel_send_clears_only_sent_channel() {
+        let mut app = feeds_app();
+        focus_channel(&mut app, CH_A);
+        press(&mut app, "a,a");
+        let AppAction::SendChannelMessage { channel_id, .. } = press(&mut app, "Enter") else {
+            panic!("expected SendChannelMessage");
+        };
+        assert_eq!(channel_id, CH_A);
+        press(&mut app, "Tab,j,i,b,b");
+        assert_eq!(app.active_feed_composer().text(), "bb");
+
+        app.finish_channel_send(CH_A, Ok(0));
+        assert!(app.draft_for(CH_A).is_empty());
+        assert_eq!(app.draft_for(CH_B).text(), "bb");
+        assert_eq!(app.status_notice.as_deref(), Some("Sent to #build-a"));
+
+        // A failed send keeps the draft.
+        let mut app = feeds_app();
+        focus_channel(&mut app, CH_A);
+        press(&mut app, "a,Enter");
+        app.finish_channel_send(CH_A, Err("down".to_string()));
+        assert_eq!(app.draft_for(CH_A).text(), "a");
+    }
+
+    #[test]
+    fn insert_raw_paste_targets_given_channel() {
+        let mut app = feeds_app();
+        focus_channel(&mut app, CH_B);
+        app.insert_raw_paste(CH_A, "/tmp/raw.png");
+        assert_eq!(app.draft_for(CH_A).text(), "/tmp/raw.png");
+        assert!(app.draft_for(CH_B).is_empty());
+        app.insert_raw_paste("general", "g");
+        assert_eq!(app.composer.text(), "g");
+    }
+
+    #[test]
+    fn clipboard_names_are_numbered_per_channel() {
+        let mut app = feeds_app();
+        focus_channel(&mut app, CH_A);
+        app.apply_ingest_outcome(png_outcome(None));
+        focus_channel(&mut app, CH_B);
+        app.apply_ingest_outcome(png_outcome(None));
+        assert_eq!(attachment_names(app.draft_for(CH_A)), vec!["image-1.png"]);
+        assert_eq!(attachment_names(app.draft_for(CH_B)), vec!["image-1.png"]);
+    }
+
+    #[test]
+    fn ctrl_r_toggles_receipt_from_channel_composer() {
+        let mut app = feeds_app();
+        focus_channel(&mut app, CH_A);
+        app.loaded_channel_id = Some(CH_A.to_string());
+        app.loaded_channel_receipt = Some(test_receipt());
+        press(&mut app, "w,i,p");
+
+        assert_eq!(press(&mut app, "ctrl+r"), AppAction::None);
+        assert!(app.feed_receipt_view);
+        assert!(!app.feed_follow_bottom);
+        assert!(!app.is_feed_channel_composer_active());
+        assert_eq!(app.draft_for(CH_A).text(), "wip", "no `r` typed");
+        assert_eq!(app.feed_modal_focus, FeedModalFocus::View);
+
+        // Ctrl+R again returns to the active composer with the draft intact.
+        press(&mut app, "ctrl+r");
+        assert!(!app.feed_receipt_view);
+        assert!(app.feed_follow_bottom);
+        assert!(app.is_feed_channel_composer_active());
+        assert_eq!(app.draft_for(CH_A).text(), "wip");
+        press(&mut app, "!");
+        assert_eq!(app.draft_for(CH_A).text(), "wip!");
+
+        // From the sidebar, Ctrl+R and `v` both toggle.
+        press(&mut app, "Tab");
+        assert_eq!(app.feed_modal_focus, FeedModalFocus::List);
+        press(&mut app, "ctrl+r");
+        assert!(app.feed_receipt_view);
+        press(&mut app, "v");
+        assert!(!app.feed_receipt_view);
+
+        // Without a receipt Ctrl+R is a no-op and never reaches the composer.
+        app.loaded_channel_receipt = None;
+        press(&mut app, "i,ctrl+r");
+        assert!(!app.feed_receipt_view);
+        assert!(app.is_feed_channel_composer_active());
+        assert_eq!(app.draft_for(CH_A).text(), "wip!");
+    }
+
+    #[test]
+    fn stale_chip_click_after_channel_switch_is_ignored() {
+        let mut app = feeds_app();
+        for name in ["a1.png", "a2.png"] {
+            app.draft_for_mut(CH_A)
+                .add_attachment(pending(name))
+                .unwrap();
+        }
+        app.draft_for_mut(CH_B)
+            .add_attachment(pending("b1.png"))
+            .unwrap();
+        app.draft_for_mut(CH_B).insert_str("hello");
+        app.select_feed_item(&FeedItem::Channel(CH_A.to_string()));
+
+        // Hit regions of the last frame, which drew `#build-a`'s composer.
+        let text_rect = Rect::new(5, 20, 30, 2);
+        let mut hits = HitRegions {
+            modal_view: Some(Rect::new(0, 0, 80, 30)),
+            modal_composer_geometry: Some(ComposerGeometry {
+                inner_rect: text_rect,
+                text_width: 28,
+                prefix_width: 2,
+                scroll_y: 0,
+                visual_lines: app.draft_for(CH_A).wrap_lines(28),
+            }),
+            attachment_remove: vec![(Rect::new(10, 23, 2, 1), 0)],
+            composer_owner: Some(CH_A.to_string()),
+            ..HitRegions::default()
+        };
+
+        // Input pumped before the next render switches to `#build-b`.
+        app.select_feed_item(&FeedItem::Channel(CH_B.to_string()));
+        assert_eq!(click(&mut app, 10, 23, &hits), AppAction::None);
+        assert_eq!(attachment_names(app.draft_for(CH_B)), vec!["b1.png"]);
+        assert_eq!(app.draft_for(CH_A).attachments().len(), 2);
+
+        // A stale cursor click does not move `#build-b`'s cursor (focus still follows).
+        app.feed_modal_focus = FeedModalFocus::List;
+        assert_eq!(app.draft_for(CH_B).cursor(), 5);
+        click(&mut app, 7, 20, &hits);
+        assert_eq!(app.draft_for(CH_B).cursor(), 5);
+        assert_eq!(app.feed_modal_focus, FeedModalFocus::View);
+
+        // Once the frame is redrawn for `#build-b`, the chip applies to it.
+        hits.composer_owner = Some(CH_B.to_string());
+        click(&mut app, 10, 23, &hits);
+        assert!(!app.draft_for(CH_B).has_attachments());
+        assert_eq!(app.draft_for(CH_A).attachments().len(), 2);
+        click(&mut app, 7, 20, &hits);
+        assert_eq!(app.draft_for(CH_B).cursor(), 0);
+    }
+
+    #[test]
+    fn stale_receipt_badge_click_is_ignored() {
+        let mut app = feeds_app();
+        focus_channel(&mut app, CH_B);
+        press(&mut app, "h,i");
+        app.loaded_channel_id = Some(CH_B.to_string());
+        app.loaded_channel_receipt = Some(test_receipt());
+        app.feed_modal_focus = FeedModalFocus::List;
+
+        let badge = Rect::new(60, 29, 10, 1);
+        let mut hits = HitRegions {
+            modal_view: Some(Rect::new(0, 0, 80, 30)),
+            modal_composer_geometry: Some(ComposerGeometry {
+                inner_rect: Rect::new(0, 28, 80, 2),
+                text_width: 78,
+                prefix_width: 2,
+                scroll_y: 0,
+                visual_lines: app.draft_for(CH_B).wrap_lines(78),
+            }),
+            composer_owner: Some(CH_B.to_string()),
+            receipt_toggle: Some((badge, CH_A.to_string())),
+            ..HitRegions::default()
+        };
+
+        // Badge drawn for `#build-a`: swallowed, no toggle, no cursor placement.
+        assert_eq!(click(&mut app, 62, 29, &hits), AppAction::None);
+        assert!(!app.feed_receipt_view);
+        assert_eq!(app.draft_for(CH_B).cursor(), 2);
+        assert_eq!(app.feed_modal_focus, FeedModalFocus::List);
+
+        // Badge drawn for the selected channel toggles and focuses the view.
+        hits.receipt_toggle = Some((badge, CH_B.to_string()));
+        click(&mut app, 62, 29, &hits);
+        assert!(app.feed_receipt_view);
+        assert_eq!(app.feed_modal_focus, FeedModalFocus::View);
+        click(&mut app, 69, 29, &hits);
+        assert!(!app.feed_receipt_view);
+        assert!(app.is_feed_channel_composer_active());
+        assert_eq!(app.draft_for(CH_B).text(), "hi");
+    }
+
+    #[test]
+    fn dashboard_chip_click_ignores_feed_owned_hits() {
+        let mut app = App::new(None);
+        app.composer.add_attachment(pending("dash.png")).unwrap();
+        let mut hits = HitRegions {
+            attachment_remove: vec![(Rect::new(10, 20, 2, 1), 0)],
+            composer_owner: Some("build-x".to_string()),
+            ..HitRegions::default()
+        };
+        assert_eq!(click(&mut app, 10, 20, &hits), AppAction::None);
+        assert_eq!(attachment_names(&app.composer), vec!["dash.png"]);
+        hits.composer_owner = Some("general".to_string());
+        click(&mut app, 10, 20, &hits);
+        assert!(!app.composer.has_attachments());
     }
 }
