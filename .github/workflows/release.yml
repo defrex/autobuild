@@ -219,26 +219,29 @@ jobs:
           KIND: ${{ matrix.kind }}
         run: |
           set -euo pipefail
-          BIN="target/${TARGET}/release/ab"
-          test -x "${BIN}"
+          READELF_OUT="$(mktemp)"
+          trap 'rm -f "${READELF_OUT}"' EXIT
+          # `ab` and its companion ticket adapter ship together in every artifact.
+          for BIN_NAME in ab ab-tickets-github; do
+            BIN="target/${TARGET}/release/${BIN_NAME}"
+            test -x "${BIN}"
 
-          if [[ "${KIND}" == "darwin-arm64" ]]; then
-            "${BIN}" --version
-          elif [[ "${KIND}" == "darwin-x64" ]]; then
-            ARCHS="$(lipo -archs "${BIN}")"
-            echo "Built macOS architectures: ${ARCHS}"
-            printf '%s\n' "${ARCHS}" | grep -qw x86_64
-          elif [[ "${KIND}" == "linux-musl" ]]; then
-            READELF_OUT="$(mktemp)"
-            trap 'rm -f "${READELF_OUT}"' EXIT
-            readelf -l "${BIN}" > "${READELF_OUT}"
-            if grep -q INTERP "${READELF_OUT}"; then
-              echo "Error: expected static musl binary without PT_INTERP" >&2
-              cat "${READELF_OUT}" >&2
-              exit 1
+            if [[ "${KIND}" == "darwin-arm64" ]]; then
+              "${BIN}" --version
+            elif [[ "${KIND}" == "darwin-x64" ]]; then
+              ARCHS="$(lipo -archs "${BIN}")"
+              echo "Built macOS architectures for ${BIN_NAME}: ${ARCHS}"
+              printf '%s\n' "${ARCHS}" | grep -qw x86_64
+            elif [[ "${KIND}" == "linux-musl" ]]; then
+              readelf -l "${BIN}" > "${READELF_OUT}"
+              if grep -q INTERP "${READELF_OUT}"; then
+                echo "Error: expected static musl ${BIN_NAME} without PT_INTERP" >&2
+                cat "${READELF_OUT}" >&2
+                exit 1
+              fi
+              "${BIN}" --version
             fi
-            "${BIN}" --version
-          fi
+          done
 
       - name: Package release tarball
         env:
@@ -249,9 +252,11 @@ jobs:
           STAGE_DIR="$(mktemp -d)"
           trap 'rm -rf "${STAGE_DIR}"' EXIT
           mkdir -p dist
-          cp "target/${TARGET}/release/ab" "${STAGE_DIR}/ab"
-          chmod 0755 "${STAGE_DIR}/ab"
-          tar -C "${STAGE_DIR}" -czf "dist/autobuild-v${VERSION}-${TARGET}.tar.gz" ab
+          for BIN_NAME in ab ab-tickets-github; do
+            cp "target/${TARGET}/release/${BIN_NAME}" "${STAGE_DIR}/${BIN_NAME}"
+            chmod 0755 "${STAGE_DIR}/${BIN_NAME}"
+          done
+          tar -C "${STAGE_DIR}" -czf "dist/autobuild-v${VERSION}-${TARGET}.tar.gz" ab ab-tickets-github
 
       - name: Upload release tarball
         uses: actions/upload-artifact@v4
@@ -391,8 +396,8 @@ jobs:
             x86_64-unknown-linux-musl \
             aarch64-unknown-linux-musl; do
             mkdir -p "staged-binaries/${target}"
-            tar -xzf "release-tarballs/autobuild-v${VERSION}-${target}.tar.gz" -C "staged-binaries/${target}" ab
-            chmod 0755 "staged-binaries/${target}/ab"
+            tar -xzf "release-tarballs/autobuild-v${VERSION}-${target}.tar.gz" -C "staged-binaries/${target}" ab ab-tickets-github
+            chmod 0755 "staged-binaries/${target}/ab" "staged-binaries/${target}/ab-tickets-github"
           done
 
           node scripts/stage-npm-packages.mjs \
@@ -413,6 +418,14 @@ jobs:
             dist/npm/autobuild; do
             echo "Checking npm pack --dry-run for ${dir}..."
             npm pack --dry-run "${dir}"
+          done
+          for dir in \
+            dist/npm/autobuild-darwin-arm64 \
+            dist/npm/autobuild-darwin-x64 \
+            dist/npm/autobuild-linux-x64 \
+            dist/npm/autobuild-linux-arm64; do
+            test -x "${dir}/bin/ab"
+            test -x "${dir}/bin/ab-tickets-github"
           done
 
           SMOKE_DIR="$(mktemp -d)"

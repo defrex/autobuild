@@ -31,7 +31,10 @@ fn ab_github_is_a_default_workspace_member() {
 fn ab_tickets_github_is_a_default_workspace_member() {
     let manifest = root_manifest();
     let workspace = &manifest["workspace"];
-    assert!(has_member(&workspace["members"], "crates/ab-tickets-github"));
+    assert!(has_member(
+        &workspace["members"],
+        "crates/ab-tickets-github"
+    ));
     assert!(has_member(
         &workspace["default-members"],
         "crates/ab-tickets-github"
