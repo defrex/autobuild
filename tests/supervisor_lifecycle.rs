@@ -1311,4 +1311,58 @@ fn ab_up_drain_with_stuck_db_returns_by_the_deadline_keeping_the_lease() {
         lease, 1,
         "the supervisor lease is kept on an unfinished drain"
     );
+    drop(b);
+
+    // The next startup takes over from the dead holder and reconciles the unfinalized turn
+    // before its first dispatch: interrupted (the runner's shutdown footer, or orphaned),
+    // a resume successor, and the stale write lease released.
+    let mut next = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    next.startup().unwrap();
+    let b = Board::open_and_init(&db).unwrap();
+    let (ended, outcome, cause, status): (Option<String>, Option<String>, Option<String>, String) =
+        b.conn()
+            .query_row(
+                "SELECT t.ended_at, t.outcome, t.outcome_cause, j.status FROM specialist_jobs j
+             JOIN turn_runs t ON t.id = j.turn_id WHERE j.id = ?1",
+                [&job.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+    let hold: Option<String> = b
+        .conn()
+        .query_row(
+            "SELECT t.reconcile_hold FROM specialist_jobs j JOIN turn_runs t ON t.id = j.turn_id WHERE j.id = ?1",
+            [&job.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        ended.is_some(),
+        "next startup finalized the turn (hold: {hold:?})"
+    );
+    assert_eq!(outcome.as_deref(), Some("interrupted"));
+    assert!(
+        matches!(cause.as_deref(), Some("shutdown" | "orphaned")),
+        "cause {cause:?}"
+    );
+    assert_eq!(status, "interrupted");
+    let successors: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM specialist_jobs WHERE retry_of_job_id = ?1",
+            [&job.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(successors, 1, "one automatic successor");
+    let write: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM leases WHERE resource = 'worktree-write:stuck' AND holder = ?1",
+            [&job.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(write, 0, "stale write lease released");
+    next.shutdown_signal().trigger(CancelReason::Shutdown);
 }
