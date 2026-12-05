@@ -137,9 +137,10 @@ fn shutdown_and_eof_exit_ok() {
 
 #[test]
 fn config_errors_are_warnings_at_init_and_refuse_pr_calls() {
-    let mut opts = Opts::default();
-    opts.config =
-        json!({"merge_policy": "sometimes", "adapter": {"repo": "o/r", "merge_method": "fast"}});
+    let opts = Opts {
+        config: json!({"merge_policy": "sometimes", "adapter": {"repo": "o/r", "merge_method": "fast"}}),
+        ..Opts::default()
+    };
     let mut a = Adapter::start(MockForge::new(), opts);
     let r = a.result(
         "initialize",
@@ -669,8 +670,10 @@ fn validate_with(
     path: Option<&std::path::Path>,
     token: bool,
 ) -> Value {
-    let mut opts = Opts::default();
-    opts.config = json!({"merge_policy": policy, "adapter": {"repo": "o/r", "auto_merge": true}});
+    let mut opts = Opts {
+        config: json!({"merge_policy": policy, "adapter": {"repo": "o/r", "auto_merge": true}}),
+        ..Opts::default()
+    };
     if !token {
         opts.env.remove("GITHUB_TOKEN");
     }

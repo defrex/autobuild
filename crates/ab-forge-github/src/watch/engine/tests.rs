@@ -1028,3 +1028,31 @@ fn config_error_is_reported_once_without_requests() {
     let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
     assert_eq!(text.matches("config_error").count(), 1, "{text}");
 }
+
+#[test]
+fn host_link_of_another_pr_resets_and_prunes() {
+    let m = MockForge::new();
+    m.state().pulls.insert(7, pull(7, "ab/b", "h7"));
+    m.state().pulls.insert(8, pull(8, "ab/other", "h8"));
+    history(&m, 8);
+    let mut h = harness(m, vec![tb("b", "ab/b", None)]);
+    h.cycle();
+    h.events();
+    let pr7 = format!("https://api.github.com{BASE}/pulls/7");
+    assert!(h.watcher.cache().get(&pr7).is_some());
+    let inc = h.watcher.build("b").unwrap().binding.inc;
+    h.set_tracked(vec![tb("b", "ab/b", Some(8))]);
+    h.cycle();
+    let bw = h.watcher.build("b").unwrap();
+    assert_eq!(bw.binding.inc, inc, "incarnation retained for None → Some");
+    assert_eq!(bw.state.pr, Some(8));
+    assert!(!bw.state.discovered);
+    assert!(h.watcher.cache().get(&pr7).is_none(), "PR 7 URLs pruned");
+    let ev = h.events();
+    assert_eq!(ev[0]["params"]["pr"]["number"], 8);
+    assert_eq!(
+        review_ids(&ev),
+        vec!["review:1", "issue_comment:2"],
+        "Live after relink"
+    );
+}
