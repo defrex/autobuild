@@ -1488,7 +1488,9 @@ pub struct CompletionInput {
     pub duration_ms: i64,
     pub transcript_path: Option<String>,
     pub usage: Option<TurnUsage>,
-    /// Bounded transcript tail used in fallback notices.
+    /// Bounded transcript tail used in fallback notices. On the recovery paths it is the turn's
+    /// own transcript tail, set only for a failed/timed-out `lead:*` turn that escalates (T-85)
+    /// and a reactive `director` turn with persisted launch facts (T-58); empty otherwise.
     pub tail_excerpt: String,
     /// Launch/runner error text (spawn errors and runner I/O failures).
     pub error: Option<String>,
@@ -1810,7 +1812,9 @@ fn apply_coordinator_outcome_tx(
             summary.cursors_acked = true;
         }
         // ADR 009 lead escalation for every failed or timed-out lead turn (not a resume
-        // failure, D1). Skipped once the build is merged or aborted.
+        // failure, D1). Skipped once the build is merged or aborted. Recovery has no worker
+        // facts: the status comes from the footer and the snippet from the transcript tail
+        // (T-85), matching the live snippet.
         if adr009_failure && let Some(slug) = plan.turn.actor.strip_prefix("lead:") {
             let (status, snippet) = match &input.coordinator_failure {
                 Some(f) => (f.status.clone(), f.snippet.clone()),

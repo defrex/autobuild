@@ -389,7 +389,7 @@ impl Reconciler<'_> {
             board.set_turn_session_id(&turn.id, &session, SessionSource::Observed, self.guard)?;
         }
         let (tail_excerpt, primary_tail_excerpt) =
-            self.recovered_director_tails(board, turn, path.as_deref(), &classified);
+            self.recovered_coordinator_tails(board, turn, path.as_deref(), &classified);
         let input = CompletionInput {
             coordinator_failure: None,
             turn_id: turn.id.clone(),
@@ -426,23 +426,40 @@ impl Reconciler<'_> {
 }
 
 impl Reconciler<'_> {
-    /// T-58: transcript tails for a recovered failed/timed-out reactive Director turn, which the
-    /// completion transaction runs the ADR 009 transition for from its persisted launch facts:
-    /// the turn's own tail, plus (for a fallback attempt) the primary turn's tail. Empty for
-    /// every other turn (and for legacy rows, which requeue without a notice).
-    fn recovered_director_tails(
+    /// Transcript tails for a recovered failed/timed-out coordinator turn, which the completion
+    /// transaction runs the ADR 009 transition for without the worker's facts:
+    /// - `lead:*` (T-85): the turn's own tail, the same bounded tail the live worker quotes in
+    ///   the `#escalations` notice. Empty for a resume failure, which is retried fresh rather
+    ///   than escalated.
+    /// - reactive `director` (T-58), from its persisted launch facts: the turn's own tail, plus
+    ///   (for a fallback attempt) the primary turn's tail. Empty for legacy rows, which requeue
+    ///   without a notice.
+    ///
+    /// Empty for every other turn and outcome.
+    fn recovered_coordinator_tails(
         &self,
         board: &Board,
         turn: &TurnRun,
         path: Option<&Path>,
         classified: &Classified,
     ) -> (String, String) {
-        if turn.actor != "director"
-            || !matches!(
-                classified.outcome,
-                TurnOutcome::Failed | TurnOutcome::TimedOut
-            )
-        {
+        if !matches!(
+            classified.outcome,
+            TurnOutcome::Failed | TurnOutcome::TimedOut
+        ) {
+            return (String::new(), String::new());
+        }
+        if turn.actor.starts_with("lead:") {
+            // Mirrors the completion transaction's resume-failure gate (no escalation).
+            if turn.resumed_from_turn_id.is_some() && classified.outcome == TurnOutcome::Failed {
+                return (String::new(), String::new());
+            }
+            let tail = path
+                .map(|p| transcript_failure_tail(p, FAILURE_TAIL_MAX_BYTES))
+                .unwrap_or_default();
+            return (tail, String::new());
+        }
+        if turn.actor != "director" {
             return (String::new(), String::new());
         }
         let Some(facts) = turn

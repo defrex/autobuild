@@ -1705,8 +1705,8 @@ fn t58_fallback() -> DirectorFallbackConfig {
     }
 }
 
-/// The Director wrote a failure footer (`exit_code`, optionally timed out) after `line`, then its
-/// supervisor died before the completion commit.
+/// A coordinator (Director or Lead) wrote a failure footer (`exit_code`, optionally timed out)
+/// after `line`, then its supervisor died before the completion commit.
 fn failed_footer_before_completion(e: &Env, turn_id: &str, line: &str, timed_out: bool) {
     fs::write(
         e.transcript(turn_id),
@@ -1824,6 +1824,175 @@ fn startup_reconcile_failed_director_footer_legacy_row_requeues() {
     assert!(e.requeued(&wakes));
     assert!(e.board.get_runner_override("director").unwrap().is_none());
     assert!(general_system_notices(&e).is_empty());
+    no_stuck_rows(&e);
+}
+
+// --- T-85: recovered failed Lead turns escalate with the live transcript-tail snippet --------
+
+fn escalation_bodies(e: &Env) -> Vec<String> {
+    e.board
+        .conn()
+        .prepare("SELECT body FROM messages WHERE channel_id = 'escalations' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+impl Env {
+    /// Wakes are `done` (consumed, not requeued).
+    fn completed(&self, ids: &[i64]) -> bool {
+        ids.iter().all(|id| {
+            self.board
+                .conn()
+                .query_row(
+                    "SELECT status = 'done' FROM wakes WHERE id = ?1",
+                    params![id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+        })
+    }
+}
+
+/// The snippet the live worker would quote for this lead turn's footer: the supervisor's own
+/// `coordinator_failure` over the same transcript.
+fn live_lead_snippet(e: &Env, turn_id: &str, timed_out: bool) -> String {
+    let rel = format!("runs/{turn_id}.log");
+    let exit_code = if timed_out { 124 } else { 3 };
+    let out = crate::runner::TurnOutput {
+        exit_code,
+        timed_out,
+        duration_ms: 7,
+        transcript_rel_path: rel.clone(),
+        tail_excerpt: String::new(),
+        usage: Default::default(),
+        shutdown_interrupted: false,
+        classified: Classified::new(
+            if timed_out {
+                TurnOutcome::TimedOut
+            } else {
+                TurnOutcome::Failed
+            },
+            None,
+            Some(exit_code),
+        ),
+    };
+    crate::supervisor::coordinator_failure(&Ok(out), 30, e.dir.path(), &rel)
+        .expect("a failed turn yields failure facts")
+        .snippet
+}
+
+/// A Lead turn that crashed between its failure footer and the completion commit recovers with
+/// exactly the snippet the live path would post (status from the footer), completes its wakes,
+/// acks its cursor, and a second reconcile changes nothing.
+#[test]
+fn startup_reconcile_failed_lead_footer_escalates_with_live_snippet() {
+    for timed_out in [false, true] {
+        let mut e = env();
+        let wakes = e.coordinator_turn("lead:alpha", TURN, 600, Some("sess-L"), None);
+        let cursor0 = e.board.get_cursor("lead:alpha", "build-alpha").unwrap();
+        failed_footer_before_completion(&e, TURN, "LEAD BOOM", timed_out);
+        e.startup(&Fixture::new(), &RecordingSignaller::new());
+        let t = e.turn(TURN);
+        let want = if timed_out { "timed_out" } else { "failed" };
+        assert_eq!(t.outcome.as_deref(), Some(want));
+
+        let live = live_lead_snippet(&e, TURN, timed_out);
+        assert!(live.contains("LEAD BOOM"), "{live}");
+        let status = if timed_out {
+            "timed out (exit 124)"
+        } else {
+            "exit 3"
+        };
+        let expected = crate::board::failover::lead_failure_body(
+            "alpha",
+            TURN,
+            status,
+            &format!("runs/{TURN}.log"),
+            &live,
+        );
+        let bodies = escalation_bodies(&e);
+        assert_eq!(bodies, vec![expected], "timed_out={timed_out}");
+        assert!(e.completed(&wakes));
+        assert!(e.board.get_cursor("lead:alpha", "build-alpha").unwrap() > cursor0);
+        no_stuck_rows(&e);
+
+        // Rerun: already finalized, nothing duplicated or rewritten.
+        e.startup(&Fixture::new(), &RecordingSignaller::new());
+        e.tick(&Fixture::new(), &RecordingSignaller::new());
+        assert_eq!(escalation_bodies(&e), bodies);
+        assert_eq!(e.turn(TURN).outcome.as_deref(), Some(want));
+        no_stuck_rows(&e);
+    }
+}
+
+/// The resume-failure gate is `failed` only: a recovered resumed Lead turn that failed requeues
+/// for a fresh retry without escalating, while a resumed Lead turn that timed out still escalates
+/// with its transcript tail.
+#[test]
+fn startup_reconcile_resumed_lead_footer_escalates_only_on_timeout() {
+    // An earlier interrupted lead turn whose session the turn under test resumed.
+    fn resumed_lead_turn(e: &mut Env) -> Vec<i64> {
+        e.coordinator_turn("lead:alpha", "trn_prev", 500, Some("sess-L"), None);
+        shutdown_footer_before_completion(e, "trn_prev");
+        e.startup(&Fixture::new(), &RecordingSignaller::new());
+        e.coordinator_turn("lead:alpha", TURN, 600, Some("sess-L"), Some("trn_prev"))
+    }
+
+    let mut e = env();
+    let wakes = resumed_lead_turn(&mut e);
+    failed_footer_before_completion(&e, TURN, "LEAD BOOM", false);
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    assert_eq!(e.turn(TURN).outcome.as_deref(), Some("failed"));
+    assert!(e.requeued(&wakes));
+    assert_eq!(
+        escalations(&e),
+        0,
+        "a resume failure is retried, not escalated"
+    );
+    no_stuck_rows(&e);
+
+    let mut e = env();
+    let wakes = resumed_lead_turn(&mut e);
+    failed_footer_before_completion(&e, TURN, "LEAD BOOM", true);
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    assert_eq!(e.turn(TURN).outcome.as_deref(), Some("timed_out"));
+    let bodies = escalation_bodies(&e);
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert!(bodies[0].contains("timed out (exit 124)"), "{}", bodies[0]);
+    assert!(bodies[0].contains("LEAD BOOM"), "{}", bodies[0]);
+    assert!(e.completed(&wakes));
+    no_stuck_rows(&e);
+}
+
+/// Empty-stream coverage: a failed Lead footer with no stream output to quote escalates with an
+/// empty snippet (no fenced block), the same body the live path would post.
+#[test]
+fn startup_reconcile_failed_lead_footer_with_empty_stream_escalates_without_snippet() {
+    let mut e = env();
+    let wakes = e.coordinator_turn("lead:alpha", TURN, 600, Some("sess-L"), None);
+    fs::write(
+        e.transcript(TURN),
+        format!(
+            "# Autobuild Turn Transcript\n=== STREAM ===\n{}",
+            footer(None, false, 3)
+        ),
+    )
+    .unwrap();
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    assert_eq!(e.turn(TURN).outcome.as_deref(), Some("failed"));
+    assert_eq!(live_lead_snippet(&e, TURN, false), "");
+    let expected = crate::board::failover::lead_failure_body(
+        "alpha",
+        TURN,
+        "exit 3",
+        &format!("runs/{TURN}.log"),
+        "",
+    );
+    assert_eq!(escalation_bodies(&e), vec![expected]);
+    assert!(e.completed(&wakes));
     no_stuck_rows(&e);
 }
 
