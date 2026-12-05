@@ -832,12 +832,16 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 ignore_blockers,
             } => {
                 emit_config_warnings(&svc.repo_root, cli_json);
-                let b = svc.build_start_with_options(
+                let started = svc.build_start_detailed(
                     &ticket_id,
                     slug.as_deref(),
                     target.as_deref(),
                     &BuildStartOptions { ignore_blockers },
                 )?;
+                for w in &started.warnings {
+                    eprintln!("warning: {w}");
+                }
+                let b = started.build;
                 if cli_json {
                     print_json(&b)?;
                 } else {

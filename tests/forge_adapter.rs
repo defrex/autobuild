@@ -1628,7 +1628,7 @@ fn finalization_resumes_after_crash_between_effects() {
         assert!(journal(&root, "child").is_complete(), "{point}");
         assert!(!wt.exists(), "{point}");
         assert_eq!(
-            count_msgs(&root, "build-parent", "Child build `child` merged"),
+            count_msgs(&root, "build-parent", "Child `child` merged"),
             1,
             "{point}"
         );

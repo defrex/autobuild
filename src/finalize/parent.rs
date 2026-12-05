@@ -1,18 +1,26 @@
 //! Finalizer step 4: record a child landing on an active parent integration build and wake its
 //! Lead, exactly once (forge.md §5.2, A6).
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use anyhow::Result;
 use rusqlite::Transaction;
 
-use super::{ParentResult, Run, RunStatus, short};
+use super::{FinalizePoint, ParentResult, Run, RunStatus, fire, short};
 use crate::board::finalize::{
     BuildFinalization, FinalizeStep, STEP_DONE, STEP_PENDING, StepPost, cas_step_tx,
     complete_if_settled_tx, post_all_tx,
 };
+use crate::board::lifecycle::acquire_lease_tx;
 use crate::board::{Attachment, Board, Build, PostOptions, build_channel_id};
+use crate::git::{self, BoundedGit, FetchOutcome, InheritLock, sync::QUIET_GIT_CONFIG};
+use crate::worktree_lock::WorktreeLock;
 
 /// What the parent step publishes.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ParentPublish {
     /// `Some(sha)`: the parent's local HEAD is verified to be `sha`. `None`: the parent branch
     /// moved but the parent worktree was not (provably) updated.
@@ -23,8 +31,12 @@ pub struct ParentPublish {
     pub sync: Option<String>,
     /// `(resource, holder)` of the parent write lease this run holds (P-held only).
     pub held_lease: Option<(String, String)>,
+    /// Replaces the default wake headline (remote landings).
+    pub headline: Option<String>,
     /// Extra sentence for the parent Lead (e.g. the `git pull --ff-only` instruction).
     pub instruction: Option<String>,
+    /// Worktree lock still held in-process (P-held `Dirty`/`Diverged`): dropped after publish.
+    pub lock: Option<WorktreeLock>,
 }
 
 impl ParentPublish {
@@ -34,7 +46,9 @@ impl ParentPublish {
             variant: "local",
             sync: None,
             held_lease: None,
+            headline: None,
             instruction: None,
+            lock: None,
         }
     }
 
@@ -49,26 +63,443 @@ pub enum ParentSyncStep {
     Publish(ParentPublish),
 }
 
-/// Remote landing into an active parent. Without a parent-worktree sync the parent is never
-/// claimed to be at any SHA: verification is invalidated and the Lead is told to fast-forward.
+/// TTL of the parent write lease held by a finalizer run (`finalize-parent|<token>`).
+pub const PARENT_FENCE_TTL: i64 = 120;
+const PARENT_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const PARENT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A worktree lock held longer than this posts one `#escalations` notice.
+const LOCK_ESCALATE_SECS: i64 = 120;
+
+/// Why the parent worktree was not fast-forwarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    Busy,
+    Held,
+    Dirty,
+    Diverged,
+    FetchFailed(String),
+    MissingRemote,
+    GitFailed(String),
+    Unsupported,
+}
+
+impl SkipReason {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::Held => "held",
+            Self::Dirty => "dirty",
+            Self::Diverged => "diverged",
+            Self::FetchFailed(_) => "fetch_failed",
+            Self::MissingRemote => "missing_remote",
+            Self::GitFailed(_) => "git_failed",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    /// Reached after fence tx A acquired the parent lease (publish P-held).
+    pub fn is_held(&self) -> bool {
+        matches!(self, Self::Dirty | Self::Diverged | Self::GitFailed(_))
+    }
+
+    fn describe(&self, parent: &Build) -> String {
+        match self {
+            Self::Busy => format!("another writer holds `worktree-write:{}`", parent.slug),
+            Self::Held => "a parent turn is held for reconciliation".to_string(),
+            Self::Dirty => "the parent worktree has local changes".to_string(),
+            Self::Diverged => format!(
+                "the parent worktree HEAD is not an ancestor of `origin/{}`",
+                parent.branch
+            ),
+            Self::FetchFailed(e) => format!("fetching `origin/{}` failed: {e}", parent.branch),
+            Self::MissingRemote => format!("`origin` has no `{}` branch", parent.branch),
+            Self::GitFailed(e) => format!("`git merge --ff-only` failed: {e}"),
+            Self::Unsupported => {
+                "parent worktree sync is not supported on this platform".to_string()
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ParentSync {
+    Synced {
+        new_head: String,
+    },
+    Skipped {
+        reason: SkipReason,
+        lock: Option<WorktreeLock>,
+    },
+    LockHeld {
+        holder_info: String,
+    },
+    Stopped,
+    OwnershipLost(RunStatus),
+}
+
+static FORCE_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Test seam: make `parent_sync` behave as on a platform without worktree locks (debug builds).
+#[doc(hidden)]
+pub fn set_parent_sync_unsupported_for_tests(on: bool) {
+    FORCE_UNSUPPORTED.store(on, Ordering::SeqCst);
+}
+
+fn unsupported() -> bool {
+    !crate::worktree_lock::supported()
+        || (cfg!(debug_assertions) && FORCE_UNSUPPORTED.load(Ordering::SeqCst))
+}
+
+fn lock_escalate_secs() -> i64 {
+    if cfg!(debug_assertions)
+        && let Some(v) = std::env::var("AB_TEST_PARENT_LOCK_ESCALATE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    {
+        return v;
+    }
+    LOCK_ESCALATE_SECS
+}
+
+/// The holder of this run's parent lease: unique per executor run, never shared.
+pub fn parent_lease_holder(finalize_token: &str) -> String {
+    format!("finalize-parent|{finalize_token}")
+}
+
+pub fn parent_lease_resource(parent_slug: &str) -> String {
+    format!("worktree-write:{parent_slug}")
+}
+
+/// `fence_lease_tx` (c): our parent lease is unexpired; renews it by [`PARENT_FENCE_TTL`].
+fn renew_parent_lease_tx(
+    tx: &Transaction<'_>,
+    resource: &str,
+    holder: &str,
+    now: &str,
+) -> Result<bool> {
+    let expires = (chrono::Utc::now() + chrono::Duration::seconds(PARENT_FENCE_TTL)).to_rfc3339();
+    let n = tx.execute(
+        "UPDATE leases SET expires_at = ?3 WHERE resource = ?1 AND holder = ?2 AND expires_at > ?4",
+        rusqlite::params![resource, holder, expires, now],
+    )?;
+    Ok(n == 1)
+}
+
+/// Best-effort, holder-checked release of our parent lease (a no-op if it is gone).
+fn release_parent_lease(board: &mut Board, resource: &str, holder: &str) {
+    let _ = board.release_lease(resource, Some(holder));
+}
+
+/// Remote landing into an active parent (A6): fetch the parent branch and fast-forward the
+/// parent worktree under the parent lease **and** the parent worktree lock, then publish exactly
+/// once (P-held or P-free, forge.md §5.4).
 pub(super) fn sync_parent(
     run: &mut Run<'_, '_>,
     parent: &Build,
-    _j: &BuildFinalization,
+    j: &BuildFinalization,
 ) -> Result<ParentSyncStep> {
     if run.ctx.stopped() {
         return Ok(ParentSyncStep::Stop(RunStatus::Interrupted));
     }
-    Ok(ParentSyncStep::Publish(ParentPublish {
-        new_head: None,
-        variant: "p_free",
-        sync: Some("unsupported".to_string()),
-        held_lease: None,
-        instruction: Some(format!(
-            "The landing happened on the remote; run `git pull --ff-only` in the `{}` worktree before continuing.",
-            parent.slug
-        )),
-    }))
+    let resource = parent_lease_resource(&parent.slug);
+    let holder = parent_lease_holder(&run.claim.token);
+    let result = parent_sync(run, parent, &resource, &holder)?;
+    let remote_sha = j
+        .merged_sha
+        .as_deref()
+        .map(|s| format!("remote commit `{}`", short(s)))
+        .unwrap_or_else(|| "merge commit unknown".to_string());
+    let pr = j.pr_number.map(|n| format!(" PR #{n}")).unwrap_or_default();
+    let child = run.build.slug.clone();
+    Ok(match result {
+        ParentSync::Stopped => ParentSyncStep::Stop(RunStatus::Interrupted),
+        ParentSync::OwnershipLost(s) => ParentSyncStep::Stop(s),
+        ParentSync::LockHeld { holder_info } => ParentSyncStep::Retry {
+            backoff_secs: super::PARENT_LOCK_BACKOFF_SECS,
+            note: format!(
+                "parent worktree lock for `{}` held by {holder_info} (previous finalizer git child)",
+                parent.slug
+            ),
+        },
+        ParentSync::Synced { new_head } => ParentSyncStep::Publish(ParentPublish {
+            headline: Some(format!(
+                "@lead:{} Child build `{child}`{pr} merged into `{}` at `{}` (parent worktree fast-forwarded).",
+                parent.slug,
+                parent.branch,
+                short(&new_head)
+            )),
+            new_head: Some(new_head),
+            variant: "p_held",
+            sync: Some("synced".to_string()),
+            held_lease: Some((resource, holder)),
+            instruction: None,
+            lock: None,
+        }),
+        ParentSync::Skipped { reason, lock } => {
+            let held = reason.is_held();
+            ParentSyncStep::Publish(ParentPublish {
+                new_head: None,
+                variant: if held { "p_held" } else { "p_free" },
+                sync: Some(reason.name().to_string()),
+                held_lease: held.then_some((resource, holder)),
+                headline: Some(format!(
+                    "@lead:{} Child `{child}`{pr} merged into `{}` on the forge ({remote_sha}); the local parent worktree was **not** updated ({}).",
+                    parent.slug,
+                    parent.branch,
+                    reason.describe(parent)
+                )),
+                instruction: Some(format!(
+                    "Run `git pull --ff-only origin {}` in the parent worktree, then re-run `ab verify`.",
+                    parent.branch
+                )),
+                lock,
+            })
+        }
+    })
+}
+
+fn parent_sync(
+    run: &mut Run<'_, '_>,
+    parent: &Build,
+    resource: &str,
+    holder: &str,
+) -> Result<ParentSync> {
+    // 0. No worktree lock on this platform ⇒ never touch the lease or the worktree.
+    if unsupported() {
+        return Ok(ParentSync::Skipped {
+            reason: SkipReason::Unsupported,
+            lock: None,
+        });
+    }
+    let repo_root = run.env.repo_root.to_path_buf();
+    let stop = run.ctx.stop.clone();
+    let opts = BoundedGit::new(PARENT_FETCH_TIMEOUT).with_stop(stop.as_deref());
+
+    // 1. Fetch (only touches `refs/remotes`, serialized by Git's ref locks).
+    match git::fetch_origin_branch(&repo_root, &parent.branch, opts) {
+        FetchOutcome::Fetched => {}
+        FetchOutcome::Stopped => return Ok(ParentSync::Stopped),
+        FetchOutcome::MissingRemoteBranch => {
+            return Ok(ParentSync::Skipped {
+                reason: SkipReason::MissingRemote,
+                lock: None,
+            });
+        }
+        other => {
+            return Ok(ParentSync::Skipped {
+                reason: SkipReason::FetchFailed(other.reason()),
+                lock: None,
+            });
+        }
+    }
+
+    // 2. Fence tx A: claim + no held parent turn + acquire the parent lease, all in one tx.
+    let parent_id = parent.id.clone();
+    let (res, hold) = (resource.to_string(), holder.to_string());
+    let a = run.guarded(move |tx, _| {
+        let held: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM turn_runs WHERE build_id = ?1 AND ended_at IS NULL
+             AND reconcile_hold IS NOT NULL",
+            rusqlite::params![parent_id],
+            |r| r.get(0),
+        )?;
+        if held > 0 {
+            return Ok(Some(SkipReason::Held));
+        }
+        if !acquire_lease_tx(tx, &res, &hold, PARENT_FENCE_TTL)? {
+            return Ok(Some(SkipReason::Busy));
+        }
+        Ok(None)
+    })?;
+    match a {
+        Err(s) => return Ok(ParentSync::OwnershipLost(s)),
+        Ok(Some(reason)) => return Ok(ParentSync::Skipped { reason, lock: None }),
+        Ok(None) => {}
+    }
+
+    // 3. The worktree lock: a live Git child of an earlier executor still holds it ⇒ retry.
+    let lock = match WorktreeLock::try_acquire(&repo_root, &parent.slug) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            release_parent_lease(run.board, resource, holder);
+            maybe_escalate_stale_lock(run.board, &repo_root, &parent.slug, run.ctx.guard());
+            return Ok(ParentSync::LockHeld {
+                holder_info: WorktreeLock::holder_description(&repo_root, &parent.slug),
+            });
+        }
+        Err(e) => {
+            release_parent_lease(run.board, resource, holder);
+            return Err(e);
+        }
+    };
+
+    // 4. Under the lock: clean, and HEAD is an ancestor of the fetched tip.
+    let wt = PathBuf::from(&parent.worktree_path);
+    let tip = match git::run_git_bounded(
+        &repo_root,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/remotes/origin/{}^{{commit}}", parent.branch),
+        ],
+        BoundedGit::new(Duration::from_secs(10)),
+    ) {
+        Ok(o) if o.success() => o.stdout.trim().to_string(),
+        Ok(o) => {
+            return Ok(ParentSync::Skipped {
+                reason: SkipReason::GitFailed(format!(
+                    "cannot resolve fetched tip: {}",
+                    o.failure_text()
+                )),
+                lock: Some(lock),
+            });
+        }
+        Err(e) => {
+            return Ok(ParentSync::Skipped {
+                reason: SkipReason::GitFailed(format!("{e:#}")),
+                lock: Some(lock),
+            });
+        }
+    };
+    if !wt.is_dir() {
+        return Ok(ParentSync::Skipped {
+            reason: SkipReason::GitFailed(format!("parent worktree {} is missing", wt.display())),
+            lock: Some(lock),
+        });
+    }
+    match git::is_clean(&wt) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(ParentSync::Skipped {
+                reason: SkipReason::Dirty,
+                lock: Some(lock),
+            });
+        }
+        Err(e) => {
+            return Ok(ParentSync::Skipped {
+                reason: SkipReason::GitFailed(format!("{e:#}")),
+                lock: Some(lock),
+            });
+        }
+    }
+    let ancestor = git::run_git_bounded(
+        &wt,
+        &["merge-base", "--is-ancestor", "HEAD", &tip],
+        BoundedGit::new(Duration::from_secs(10)),
+    )?;
+    if !ancestor.success() {
+        return Ok(ParentSync::Skipped {
+            reason: SkipReason::Diverged,
+            lock: Some(lock),
+        });
+    }
+
+    // 5. Fence tx B (claim + our lease), then the fast-forward with the lock moved into the child.
+    fire(
+        run.ctx.hooks.as_ref(),
+        FinalizePoint::BeforeDestructiveGit(FinalizeStep::Parent),
+    )?;
+    let (res, hold) = (resource.to_string(), holder.to_string());
+    let b = run.guarded(move |tx, now| renew_parent_lease_tx(tx, &res, &hold, now))?;
+    match b {
+        Ok(true) => {}
+        Ok(false) => {
+            drop(lock);
+            return Ok(ParentSync::OwnershipLost(RunStatus::OwnershipLost));
+        }
+        Err(s) => {
+            drop(lock);
+            release_parent_lease(run.board, resource, holder);
+            return Ok(ParentSync::OwnershipLost(s));
+        }
+    }
+    let cmd = parent_git_command(&wt, &tip);
+    let git_opts = BoundedGit::new(PARENT_GIT_TIMEOUT).with_stop(stop.as_deref());
+    let out = git::run_bounded(
+        cmd,
+        git_opts,
+        Some(InheritLock {
+            lock,
+            holder: holder.to_string(),
+        }),
+    );
+    fire(run.ctx.hooks.as_ref(), FinalizePoint::ParentAfterGit)?;
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            return Ok(ParentSync::Skipped {
+                reason: SkipReason::GitFailed(format!("{e:#}")),
+                lock: None,
+            });
+        }
+    };
+    if out.stopped {
+        release_parent_lease(run.board, resource, holder);
+        return Ok(ParentSync::Stopped);
+    }
+    let head = git::head_sha(&wt).unwrap_or_else(|e| format!("unreadable ({e:#})"));
+    if !out.success() || head != tip {
+        let why = if out.success() {
+            "HEAD did not reach the fetched tip".to_string()
+        } else {
+            out.failure_text()
+        };
+        return Ok(ParentSync::Skipped {
+            reason: SkipReason::GitFailed(format!(
+                "{why}; observed HEAD `{}`, expected `{}`",
+                short(&head),
+                short(&tip)
+            )),
+            lock: None,
+        });
+    }
+    Ok(ParentSync::Synced { new_head: head })
+}
+
+/// The parent fast-forward command. Debug builds honour `AB_TEST_PARENT_GIT_CMD=<script>` (a
+/// stand-in that still inherits the lock fd).
+fn parent_git_command(wt: &Path, tip: &str) -> Command {
+    if cfg!(debug_assertions)
+        && let Some(script) = std::env::var_os("AB_TEST_PARENT_GIT_CMD")
+    {
+        let mut cmd = Command::new(script);
+        cmd.current_dir(wt);
+        return cmd;
+    }
+    let mut args: Vec<&str> = QUIET_GIT_CONFIG.to_vec();
+    args.extend(["merge", "--ff-only", "--quiet", tip]);
+    git::git_command(wt, &args)
+}
+
+/// Posts one deduplicated `#escalations` notice when `slug`'s worktree lock has been held longer
+/// than the escalation threshold (judged from the diagnostic `started_at`). Never signals the
+/// holder. Best effort.
+pub fn maybe_escalate_stale_lock(
+    board: &mut Board,
+    repo_root: &Path,
+    slug: &str,
+    guard: Option<&str>,
+) {
+    let Some(diag) = WorktreeLock::read_diag(repo_root, slug) else {
+        return;
+    };
+    let Ok(started) = chrono::DateTime::parse_from_rfc3339(&diag.started_at) else {
+        return;
+    };
+    let age = chrono::Utc::now().signed_duration_since(started.with_timezone(&chrono::Utc));
+    if age.num_seconds() < lock_escalate_secs() {
+        return;
+    }
+    let body = format!(
+        "@director The worktree lock for `{slug}` has been held for over {}s by pid {} (pgid {}, `{}`, since {}). Autobuild never signals it: inspect that process and kill its process group if it is stuck (`kill -TERM -{}`). Parent writers for `{slug}` stay refused until it exits.",
+        lock_escalate_secs(),
+        diag.pid,
+        diag.pgid,
+        diag.holder,
+        diag.started_at,
+        diag.pgid
+    );
+    let _ = board.post_guarded_dedup(guard, "escalations", &body);
 }
 
 /// The parent publish tx: landing bookkeeping + the wake post + the `parent_state` CAS, in the
@@ -121,10 +552,16 @@ pub(super) fn publish_parent_tx(
             now,
         )?;
         result.verify_invalidated = landing.verify_invalidated;
-        let mut parts = vec![format!(
-            "@lead:{} Child build `{child_slug}` merged into `{}` at `{sha_text}` ({}/{} child builds landed).",
-            parent.slug, parent.branch, landing.landed_children, landing.total_children
-        )];
+        let mut parts = vec![match &plan.headline {
+            Some(h) => format!(
+                "{h} ({}/{} child builds landed.)",
+                landing.landed_children, landing.total_children
+            ),
+            None => format!(
+                "@lead:{} Child build `{child_slug}` merged into `{}` at `{sha_text}` ({}/{} child builds landed).",
+                parent.slug, parent.branch, landing.landed_children, landing.total_children
+            ),
+        }];
         if let Some(i) = &plan.instruction {
             parts.push(i.clone());
         }

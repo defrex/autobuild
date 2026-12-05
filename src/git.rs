@@ -5,6 +5,16 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+pub mod bounded;
+pub mod sync;
+
+pub use bounded::{
+    BoundedGit, BoundedOutput, InheritLock, git_command, run_bounded, run_git_bounded,
+};
+pub use sync::{
+    FetchOutcome, FfResult, SyncMode, TargetSync, fetch_origin_branch, sync_target_from_origin,
+};
+
 /// Parsed entry from `git worktree list --porcelain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeInfo {
@@ -464,6 +474,18 @@ pub fn create_worktree(
     new_branch: &str,
     worktree_path: &Path,
 ) -> Result<String> {
+    create_worktree_from(repo_root, target_branch, new_branch, worktree_path, None)
+}
+
+/// [`create_worktree`] rooted on `start_point` (e.g. a fetched `origin/<target>` SHA) instead of
+/// the local target branch. The local-existence check stays on `target_branch`.
+pub fn create_worktree_from(
+    repo_root: &Path,
+    target_branch: &str,
+    new_branch: &str,
+    worktree_path: &Path,
+    start_point: Option<&str>,
+) -> Result<String> {
     if !branch_exists(repo_root, target_branch)? {
         bail!("target branch `{target_branch}` does not exist locally");
     }
@@ -477,7 +499,14 @@ pub fn create_worktree(
     let wt_str = worktree_path.to_str().context("non-UTF8 worktree path")?;
     let out = run_git(
         repo_root,
-        &["worktree", "add", "-b", new_branch, wt_str, target_branch],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            new_branch,
+            wt_str,
+            start_point.unwrap_or(target_branch),
+        ],
     )?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);

@@ -818,10 +818,10 @@ impl Run<'_, '_> {
 
     fn step_refresh(&mut self) -> Result<StepResult> {
         let build_id = self.build.id.clone();
-        let outcome = crate::finalize::refresh::refresh_target(self.env, &self.build, self.ctx)?;
+        let outcome = crate::finalize::refresh::refresh_target(self)?;
         let (state_done, warning) = match outcome {
-            refresh::RefreshStep::Interrupted => {
-                return Ok(StepResult::Stop(RunStatus::Interrupted));
+            refresh::RefreshStep::Interrupted(s) => {
+                return Ok(StepResult::Stop(s));
             }
             refresh::RefreshStep::Done { warning } => (true, warning),
         };

@@ -278,6 +278,41 @@ impl Board {
         Ok(Guarded::Done(id))
     }
 
+    /// [`Self::post_guarded`] that posts nothing when `channel` already has a message with the
+    /// exact same body (deduplicated notices). `Done(None)` ⇒ already posted.
+    pub fn post_guarded_dedup(
+        &mut self,
+        guard: Option<&str>,
+        channel: &str,
+        body: &str,
+    ) -> Result<Guarded<Option<i64>>> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(Guarded::Fenced);
+        }
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE channel_id = ?1 AND body = ?2)",
+            rusqlite::params![channel, body],
+            |r| r.get(0),
+        )?;
+        if exists {
+            return Ok(Guarded::Done(None));
+        }
+        let id = Self::post_message_with_options_tx(
+            &tx,
+            channel,
+            None,
+            "system",
+            body,
+            &[],
+            PostOptions::default(),
+            &now,
+        )?;
+        tx.commit()?;
+        Ok(Guarded::Done(Some(id)))
+    }
+
     /// Sets `pr_state = 'closed'` for a non-finished build (guarded).
     pub fn mark_forge_pr_closed(
         &mut self,

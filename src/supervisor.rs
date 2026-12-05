@@ -276,6 +276,8 @@ pub struct Supervisor {
     /// not), owned here so it survives worker restarts. Test observability only.
     watch_startup_failures: Arc<AtomicUsize>,
     process_registry: Arc<TurnProcessRegistry>,
+    /// Deduplicates "worktree lock held" launch refusals (slug + holder).
+    lock_refusals_logged: BoundedDedupSet,
 }
 
 impl Supervisor {
@@ -304,6 +306,7 @@ impl Supervisor {
             watch_backoff_reset_after: DEFAULT_WATCH_BACKOFF_RESET_AFTER,
             watch_startup_failures: Arc::new(AtomicUsize::new(0)),
             process_registry: TurnProcessRegistry::new(),
+            lock_refusals_logged: BoundedDedupSet::new(256),
         }
     }
 
@@ -1156,6 +1159,53 @@ impl Supervisor {
                 }),
                 review_turns_interval: self.config.runtime.review_turns_interval,
             };
+            // Worktree lock (forge.md §5.4, admission locking): a write specialist must also win
+            // the build's `flock`, so it never launches while a finalizer Git child (possibly
+            // orphaned by a dead or stopped executor) still runs in this worktree. Contention is
+            // treated like `WriteLeaseBusy`: the job stays queued and is retried next tick. The
+            // lock is held across the launch tx only; the running turn is then excluded by its
+            // `worktree-write` Board lease. Unix only (no lock elsewhere: unchanged behaviour).
+            #[cfg(unix)]
+            let _admission_lock = if job.write_access {
+                match crate::worktree_lock::WorktreeLock::try_acquire(&self.repo_root, &build.slug)
+                {
+                    Ok(Some(lock)) => {
+                        lock.mark_in_process("specialist-launch");
+                        Some(lock)
+                    }
+                    Ok(None) => {
+                        let who = crate::worktree_lock::WorktreeLock::holder_description(
+                            &self.repo_root,
+                            &build.slug,
+                        );
+                        if self
+                            .lock_refusals_logged
+                            .insert(format!("{}|{who}", build.slug))
+                        {
+                            self.log_sink.log(format!(
+                                "[ab up] specialist `{actor}` ({}) waits: worktree lock for `{}` held by {who}",
+                                job.id, build.slug
+                            ));
+                        }
+                        crate::finalize::parent::maybe_escalate_stale_lock(
+                            &mut board,
+                            &self.repo_root,
+                            &build.slug,
+                            self.holder.as_deref(),
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        self.log_sink.log(format!(
+                            "[ab up] specialist `{actor}` ({}) waits: worktree lock for `{}` unavailable: {err:#}",
+                            job.id, build.slug
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let attempt = match board.launch_turn_captured(&spec) {
                 Ok(attempt) => attempt,
                 Err(err) => {
@@ -1164,6 +1214,9 @@ impl Supervisor {
                     continue;
                 }
             };
+            // Admission only: the launch tx committed or refused; release the lock now.
+            #[cfg(unix)]
+            drop(_admission_lock);
             let turn_run = match attempt {
                 Ok(l) => l.turn,
                 Err(LaunchRefusal::Fenced) => {

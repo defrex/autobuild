@@ -214,6 +214,17 @@ pub struct MergeApproveOptions {
     pub auto: bool,
 }
 
+/// Timeout for the remote target fetch at `ab build start` and in the finalizer refresh step.
+pub const TARGET_SYNC_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// [`Service::build_start_detailed`] result.
+#[derive(Debug, Clone)]
+pub struct BuildStartOutcome {
+    pub build: Build,
+    /// Non-fatal warnings (printed to stderr by the CLI; JSON stdout is unchanged).
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MergeCompleteResponse {
     pub already_finalized: bool,
@@ -1001,6 +1012,20 @@ impl Service {
         target_branch: Option<&str>,
         opts: &BuildStartOptions,
     ) -> Result<Build> {
+        Ok(self
+            .build_start_detailed(ticket_id, slug, target_branch, opts)?
+            .build)
+    }
+
+    /// [`Self::build_start_with_options`] plus non-fatal warnings (e.g. the target could not be
+    /// synced from `origin`, forge.md §6). Warnings also appear in the kickoff post.
+    pub fn build_start_detailed(
+        &self,
+        ticket_id: &str,
+        slug: Option<&str>,
+        target_branch: Option<&str>,
+        opts: &BuildStartOptions,
+    ) -> Result<BuildStartOutcome> {
         self.require_director_or_user("start a build")?;
         let mut board = self.open_board()?;
         let external_client = if self.uses_external_ticket_source() {
@@ -1091,7 +1116,47 @@ impl Service {
         let branch = format!("ab/{derived_slug}");
         let wt_path = worktrees_dir(&self.repo_root).join(&derived_slug);
 
-        let head_sha = match git::create_worktree(&self.repo_root, target, &branch, &wt_path) {
+        // Remote target sync (forge.md §6): only with a forge, and never for an active
+        // integration-branch target (that branch lives in a local parent worktree). Runs after the
+        // ticket lease so racing starts fail fast, and before the worktree is created.
+        let mut sync_warnings = Vec::new();
+        let mut start_point = None;
+        if self.config.forge.is_enabled() && git::branch_exists(&self.repo_root, target)? {
+            let integration_target = match board.get_active_build_by_branch(target, None) {
+                Ok(b) => b.is_some(),
+                Err(err) => {
+                    let _ = board.release_lease(&lease_key, None);
+                    return Err(err);
+                }
+            };
+            if !integration_target {
+                match git::sync_target_from_origin(
+                    &self.repo_root,
+                    target,
+                    git::SyncMode::StartPoint,
+                    git::BoundedGit::new(TARGET_SYNC_TIMEOUT),
+                    &mut || Ok(true),
+                ) {
+                    Ok(sync) => {
+                        if sync.start_point != target {
+                            start_point = Some(sync.start_point);
+                        }
+                        sync_warnings = sync.warnings;
+                    }
+                    Err(err) => sync_warnings.push(format!(
+                        "could not sync `{target}` from `origin` ({err:#}); the new worktree is rooted on local `{target}`"
+                    )),
+                }
+            }
+        }
+
+        let head_sha = match git::create_worktree_from(
+            &self.repo_root,
+            target,
+            &branch,
+            &wt_path,
+            start_point.as_deref(),
+        ) {
             Ok(sha) => sha,
             Err(err) => {
                 let _ = board.release_lease(&lease_key, None);
@@ -1250,6 +1315,7 @@ impl Service {
                 unresolved_blockers.join(", ")
             ));
         }
+        warning_notes.extend(sync_warnings.iter().cloned());
         let warning_block = if warning_notes.is_empty() {
             String::new()
         } else {
@@ -1270,7 +1336,10 @@ impl Service {
             }],
         )?;
 
-        Ok(build)
+        Ok(BuildStartOutcome {
+            build,
+            warnings: sync_warnings,
+        })
     }
 
     pub fn build_list(&self, include_finished: bool) -> Result<Vec<Build>> {
@@ -2213,6 +2282,44 @@ impl Service {
             None
         };
 
+        // Parent worktree lock (forge.md §5.4): every parent writer also holds the `flock`, so
+        // a finalizer Git child that outlived its executor keeps this merge out. Refusal releases
+        // the merge and parent leases this call just acquired. Held in-process for the duration of
+        // the local merge (its Git children do not inherit it; see forge.md for that limit).
+        // Unix only; elsewhere behaviour is unchanged.
+        #[cfg(unix)]
+        let _parent_lock = match (&parent_build, &parent_write_lease) {
+            (Some(parent), Some(pw_lease)) => {
+                match crate::worktree_lock::WorktreeLock::try_acquire(&self.repo_root, &parent.slug)
+                {
+                    Ok(Some(lock)) => {
+                        lock.mark_in_process("merge-local");
+                        Some(lock)
+                    }
+                    Ok(None) => {
+                        let _ = board.release_lease(pw_lease, Some(&lease_holder));
+                        let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                        bail!(
+                            "cannot merge `{}` into `{}`: parent build `{}` worktree write lease (`{pw_lease}`) is currently held: its worktree lock is held by {}",
+                            build.slug,
+                            build.target_branch,
+                            parent.slug,
+                            crate::worktree_lock::WorktreeLock::holder_description(
+                                &self.repo_root,
+                                &parent.slug
+                            )
+                        );
+                    }
+                    Err(err) => {
+                        let _ = board.release_lease(pw_lease, Some(&lease_holder));
+                        let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                        return Err(err);
+                    }
+                }
+            }
+            _ => None,
+        };
+
         let commit_msg = format!(
             "Merge build {} ({})",
             build.slug,
@@ -2226,6 +2333,8 @@ impl Service {
             &commit_msg,
         );
 
+        #[cfg(unix)]
+        drop(_parent_lock);
         if let Some(pw_lease) = &parent_write_lease {
             let _ = board.release_lease(pw_lease, Some(&lease_holder));
         }
