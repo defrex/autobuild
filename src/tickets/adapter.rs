@@ -341,7 +341,7 @@ where
 /// The dedicated process group serves two purposes: terminal `SIGINT`/`SIGHUP` does not reach the
 /// adapter before the host sends a clean `shutdown`, and teardown can terminate the adapter *and*
 /// every descendant it spawned (which may hold the stdout/stderr pipes open) with one `killpg`.
-fn spawn_adapter_process(cmd: &AdapterCommand, repo_root: &Path) -> Result<Child> {
+fn spawn_adapter_process(cmd: &AdapterCommand, repo_root: &Path) -> Result<AdapterProcess> {
     let mut proc_cmd = Command::new(&cmd.program);
     proc_cmd
         .args(&cmd.args)
@@ -357,7 +357,7 @@ fn spawn_adapter_process(cmd: &AdapterCommand, repo_root: &Path) -> Result<Child
         proc_cmd.process_group(0);
     }
 
-    proc_cmd.spawn().map_err(|err| {
+    proc_cmd.spawn().map(AdapterProcess::new).map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
             anyhow!(
                 "ticket adapter executable `{}` not found on PATH or beside `ab`; install the adapter binary or set `[tickets].command = [...]` in autobuild.toml",
@@ -444,27 +444,174 @@ impl StdinWriter {
     }
 }
 
-/// Kills the adapter's whole process group (Unix) so descendants holding our pipes exit too.
+/// Exit observation result from [`AdapterProcess::peek_exit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaderState {
+    /// The leader has not exited yet.
+    Running,
+    /// The leader has exited (exit code, `None` when killed by a signal). On Unix it is still an
+    /// unreaped zombie unless [`AdapterProcess::terminate_and_reap`] already ran.
+    Exited(Option<i32>),
+}
+
+/// Sole owner of an adapter child process and of its process group.
 ///
-/// Callers invoke this after the leader has either exited or overstayed its grace period. While
-/// any group member survives, the kernel keeps the PGID allocated, so a reaped leader's PID cannot
-/// be recycled into an unrelated group; when no member survives the call is a harmless `ESRCH`.
-#[cfg(unix)]
-fn kill_process_group(leader_pid: u32) {
-    let Ok(pgid) = libc::pid_t::try_from(leader_pid) else {
-        return;
-    };
-    if pgid <= 1 {
-        return;
+/// **Cleanup-ownership invariant.** The leader is reaped in exactly one place,
+/// [`AdapterProcess::terminate_and_reap`], and only *after* its process group has been killed.
+/// Anything that merely wants to know whether the adapter exited (e.g. the watch dispatcher
+/// reporting `Disconnected`) uses [`AdapterProcess::peek_exit`], which on Unix calls
+/// `waitid(..., WEXITED | WNOHANG | WNOWAIT)` and therefore leaves the leader a zombie. An
+/// unreaped zombie keeps its PID allocated, and the adapter's PGID equals that PID, so no
+/// unrelated process or group can be assigned the ID while we may still `killpg` it. Once the
+/// leader is reaped (or found to have been reaped by someone else), the cached PID is never
+/// signalled again — repeated or late cleanup is a no-op.
+struct AdapterProcess {
+    child: Child,
+    /// `Some(code)` once the leader has been reaped; never signal the PID/PGID after that.
+    reaped: Option<Option<i32>>,
+    /// Number of `killpg` calls issued (test observability of the "never signal after reap" rule).
+    #[cfg(test)]
+    group_kills: usize,
+}
+
+impl AdapterProcess {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            reaped: None,
+            #[cfg(test)]
+            group_kills: 0,
+        }
     }
-    // SAFETY: `killpg` takes plain integer arguments and has no memory-safety preconditions.
-    unsafe {
-        libc::killpg(pgid, libc::SIGKILL);
+
+    #[cfg(test)]
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Reports whether the leader has exited **without reaping it** (Unix), so the PID/PGID stays
+    /// pinned until [`Self::terminate_and_reap`] has killed the group.
+    fn peek_exit(&mut self) -> LeaderState {
+        if let Some(code) = self.reaped {
+            return LeaderState::Exited(code);
+        }
+        self.peek_exit_platform()
+    }
+
+    #[cfg(unix)]
+    fn peek_exit_platform(&mut self) -> LeaderState {
+        let pid = libc::id_t::from(self.child.id());
+        loop {
+            // SAFETY: `siginfo_t` is plain old data; all-zero is a valid initial value, and with
+            // `WNOHANG` a zero `si_pid` afterwards means "no state change".
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `info` is a valid, writable `siginfo_t`; `WNOWAIT` leaves the child
+            // waitable (unreaped).
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                // SAFETY: the kernel filled `info` for a child state change (or left it zeroed).
+                let (si_pid, si_status) = unsafe { (info.si_pid(), info.si_status()) };
+                if si_pid == 0 {
+                    return LeaderState::Running;
+                }
+                let code = (info.si_code == libc::CLD_EXITED).then_some(si_status);
+                return LeaderState::Exited(code);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            // `ECHILD`: the leader is no longer our waitable child (e.g. reaped elsewhere because
+            // `SIGCHLD` is ignored). Its PID may already be recycled, so record it as reaped and
+            // never signal it again.
+            self.reaped = Some(None);
+            return LeaderState::Exited(None);
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn peek_exit_platform(&mut self) -> LeaderState {
+        // Non-Unix has no process-group kill and `Child::kill` uses a process handle, so reaping
+        // here cannot misdirect a later signal.
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                self.reaped = Some(status.code());
+                LeaderState::Exited(status.code())
+            }
+            Ok(None) => LeaderState::Running,
+            Err(_) => {
+                self.reaped = Some(None);
+                LeaderState::Exited(None)
+            }
+        }
+    }
+
+    /// Waits up to `grace` for the adapter to exit, then kills its whole process group (Unix) and
+    /// reaps the leader. Idempotent: after the first reap it returns the cached exit code and
+    /// sends no signal.
+    ///
+    /// The group is killed even when the leader exits on its own: a descendant that inherited the
+    /// adapter's stdout/stderr would otherwise keep the reader threads (and therefore teardown)
+    /// blocked indefinitely. The kill always happens while the leader is still unreaped (alive or
+    /// zombie), which pins the PGID.
+    fn terminate_and_reap(&mut self, grace: Duration) -> Option<i32> {
+        if let Some(code) = self.reaped {
+            return code;
+        }
+        let deadline = Instant::now() + grace;
+        while self.peek_exit_platform() == LeaderState::Running && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if let Some(code) = self.reaped {
+            // The leader vanished from under us (`ECHILD`); its PID is not ours to signal.
+            return code;
+        }
+        self.kill_group();
+        let code = self.child.wait().ok().and_then(|s| s.code());
+        self.reaped = Some(code);
+        code
+    }
+
+    /// Kills the adapter's whole process group (Unix) so descendants holding our pipes exit too.
+    /// Must only be called while the leader is unreaped (see the type-level invariant).
+    #[cfg(unix)]
+    fn kill_group(&mut self) {
+        debug_assert!(self.reaped.is_none(), "never signal a reaped leader's PGID");
+        #[cfg(test)]
+        {
+            self.group_kills += 1;
+        }
+        let Ok(pgid) = libc::pid_t::try_from(self.child.id()) else {
+            return;
+        };
+        if pgid <= 1 {
+            return;
+        }
+        // SAFETY: `killpg` takes plain integer arguments and has no memory-safety preconditions.
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn kill_group(&mut self) {
+        let _ = self.child.kill();
     }
 }
 
-#[cfg(not(unix))]
-fn kill_process_group(_leader_pid: u32) {}
+impl Drop for AdapterProcess {
+    /// Backstop so an early return or panic never leaks an unreaped leader or its group.
+    fn drop(&mut self) {
+        let _ = self.terminate_and_reap(Duration::ZERO);
+    }
+}
 
 /// Joins `handle` if it finishes before `deadline`; otherwise detaches it.
 fn join_with_deadline(handle: JoinHandle<()>, deadline: Instant) {
@@ -634,39 +781,6 @@ fn wait_for_rpc_response<R: DeserializeOwned>(
     }
 }
 
-/// Waits up to `grace` for the adapter to exit, then kills its whole process group (Unix) and
-/// reaps the leader.
-///
-/// The group is killed even when the leader exits on its own: a descendant that inherited the
-/// adapter's stdout/stderr would otherwise keep the reader threads (and therefore teardown)
-/// blocked indefinitely.
-fn reap_child_with_grace(child: &mut Child, grace: Duration) -> Option<i32> {
-    let deadline = Instant::now() + grace;
-    let pid = child.id();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                kill_process_group(pid);
-                return status.code();
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    // Kill the group while the leader is still unreaped so its PGID is pinned.
-                    kill_process_group(pid);
-                    let _ = child.kill();
-                    return child.wait().ok().and_then(|s| s.code());
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                kill_process_group(pid);
-                let _ = child.kill();
-                return None;
-            }
-        }
-    }
-}
-
 fn enforce_capability(adapter_name: &str, cap_name: &str, supported: bool) -> Result<()> {
     if supported {
         Ok(())
@@ -751,16 +865,19 @@ impl TicketAdapterClient {
             &Arc<Mutex<StderrRing>>,
         ) -> Result<R>,
     {
-        let mut child = spawn_adapter_process(&self.cmd, &self.repo_root)?;
-        let stdin = child
+        let mut process = spawn_adapter_process(&self.cmd, &self.repo_root)?;
+        let stdin = process
+            .child
             .stdin
             .take()
             .context("adapter child stdin unavailable")?;
-        let stdout = child
+        let stdout = process
+            .child
             .stdout
             .take()
             .context("adapter child stdout unavailable")?;
-        let stderr = child
+        let stderr = process
+            .child
             .stderr
             .take()
             .context("adapter child stderr unavailable")?;
@@ -825,7 +942,7 @@ impl TicketAdapterClient {
                 &stderr_ring,
                 None,
             );
-            let _ = reap_child_with_grace(&mut child, SHUTDOWN_GRACE);
+            let _ = process.terminate_and_reap(SHUTDOWN_GRACE);
         } else {
             let failure_grace = Duration::from_millis(250);
             let _ = send_request_line(
@@ -837,7 +954,7 @@ impl TicketAdapterClient {
                 Instant::now() + failure_grace,
             );
             stdin.close();
-            let _ = reap_child_with_grace(&mut child, failure_grace);
+            let _ = process.terminate_and_reap(failure_grace);
         }
 
         join_all_with_deadline([
@@ -1029,7 +1146,7 @@ pub struct TicketAdapterWatchHandle {
     init: InitializeResult,
     events_rx: mpsc::Receiver<WatchStreamItem>,
     stdin: Option<StdinWriter>,
-    child: Arc<Mutex<Option<Child>>>,
+    child: Arc<Mutex<Option<AdapterProcess>>>,
     stopping: Arc<AtomicBool>,
     dispatcher_thread: Option<JoinHandle<()>>,
     stdout_thread: Option<JoinHandle<()>>,
@@ -1050,16 +1167,19 @@ impl TicketAdapterWatchHandle {
         // Spawned in its own process group on Unix so terminal SIGINT does not kill the adapter
         // before Supervisor sends clean `watch.stop` + `shutdown`, and so teardown can kill any
         // descendants holding our pipes.
-        let mut child = spawn_adapter_process(&cmd, repo_root)?;
-        let stdin = child
+        let mut process = spawn_adapter_process(&cmd, repo_root)?;
+        let stdin = process
+            .child
             .stdin
             .take()
             .context("adapter watch child stdin unavailable")?;
-        let stdout = child
+        let stdout = process
+            .child
             .stdout
             .take()
             .context("adapter watch child stdout unavailable")?;
-        let stderr = child
+        let stderr = process
+            .child
             .stderr
             .take()
             .context("adapter watch child stderr unavailable")?;
@@ -1147,7 +1267,7 @@ impl TicketAdapterWatchHandle {
                     Instant::now() + failure_grace,
                 );
                 stdin.close();
-                let _ = reap_child_with_grace(&mut child, failure_grace);
+                let _ = process.terminate_and_reap(failure_grace);
                 join_all_with_deadline([
                     stdin.take_thread(),
                     Some(stdout_thread),
@@ -1157,7 +1277,9 @@ impl TicketAdapterWatchHandle {
             }
         };
 
-        let child_arc = Arc::new(Mutex::new(Some(child)));
+        // The watch handle's `stop_inner` is the single cleanup owner: it takes the process out of
+        // this slot and is the only caller of `terminate_and_reap`. The dispatcher only peeks.
+        let child_arc = Arc::new(Mutex::new(Some(process)));
         let stopping = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = mpsc::channel();
 
@@ -1214,16 +1336,19 @@ impl TicketAdapterWatchHandle {
                                 break;
                             }
                             let mut exit_code = None;
-                            // Poll briefly to observe exit code if the child is finishing after closing stdout.
+                            // Poll briefly to observe the exit code if the child is finishing after
+                            // closing stdout. `peek_exit` never reaps: the leader stays a zombie
+                            // (pinning its PGID) until `stop_inner` kills the group and reaps it,
+                            // however long the event consumer takes to call `stop()`.
                             for _ in 0..10 {
                                 if dispatch_stopping.load(Ordering::SeqCst) {
                                     return;
                                 }
                                 if let Ok(mut guard) = dispatch_child.lock()
-                                    && let Some(c) = guard.as_mut()
-                                    && let Ok(Some(status)) = c.try_wait()
+                                    && let Some(p) = guard.as_mut()
+                                    && let LeaderState::Exited(code) = p.peek_exit()
                                 {
-                                    exit_code = status.code();
+                                    exit_code = code;
                                     break;
                                 }
                                 thread::sleep(Duration::from_millis(20));
@@ -1267,6 +1392,11 @@ impl TicketAdapterWatchHandle {
         self.stop_inner();
     }
 
+    #[cfg(test)]
+    fn leader_pid(&self) -> Option<u32> {
+        self.child.lock().ok()?.as_ref().map(AdapterProcess::pid)
+    }
+
     fn stop_inner(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
         let mut stdin_thread = None;
@@ -1293,9 +1423,15 @@ impl TicketAdapterWatchHandle {
             stdin.close();
             stdin_thread = stdin.take_thread();
         }
-        let child = self.child.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(mut child) = child {
-            let _ = reap_child_with_grace(&mut child, SHUTDOWN_GRACE);
+        // Take the process out of the shared slot (the dispatcher can no longer peek at it) and
+        // terminate + reap it here — the single cleanup owner. A poisoned lock still yields the
+        // process so the group is never left behind.
+        let process = match self.child.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(mut process) = process {
+            let _ = process.terminate_and_reap(SHUTDOWN_GRACE);
         }
         join_all_with_deadline([
             stdin_thread,
@@ -1833,6 +1969,185 @@ exit 0
             "stop took {elapsed:?}"
         );
         assert_descendant_killed(&pid_file);
+    }
+
+    /// `waitid(WNOWAIT)` probe from the test side: `Some(true)` = exited but still unreaped,
+    /// `Some(false)` = still running (and ours), `None` = no longer our waitable child (reaped).
+    #[cfg(unix)]
+    fn probe_child(pid: u32) -> Option<bool> {
+        // SAFETY: zeroed `siginfo_t` is valid; WNOWAIT leaves the child state untouched.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                libc::id_t::from(pid),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: `info` was filled (or left zeroed) by the kernel.
+        Some(unsafe { info.si_pid() } != 0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn proc_state(pid: u32) -> Option<char> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Format: `pid (comm) S ...`; comm may contain spaces, so split after the last ')'.
+        stat.rsplit_once(')')?.1.trim_start().chars().next()
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(pid_file: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(raw) = fs::read_to_string(pid_file)
+                && let Ok(pid) = raw.trim().parse()
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "pid file never written");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observing_exit_leaves_leader_unreaped_until_group_cleanup_and_never_signals_after_reap() {
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("descendant.pid");
+        // Leader exits with 7 leaving a background descendant in its process group (stdio
+        // detached so nothing blocks on pipes).
+        let cmd = AdapterCommand {
+            program: PathBuf::from("sh"),
+            args: vec![
+                "-c".to_string(),
+                format!(
+                    "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}'; exit 7",
+                    pid_file.display()
+                ),
+            ],
+        };
+        let mut process = spawn_adapter_process(&cmd, tmp.path()).unwrap();
+        drop(process.child.stdin.take());
+        let leader = process.pid();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process.peek_exit() == LeaderState::Running {
+            assert!(Instant::now() < deadline, "leader never exited");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let descendant = wait_for_pid_file(&pid_file);
+
+        // Observing the exit did not reap: the leader is still a zombie we can wait on, so its
+        // PID (= the group's PGID) cannot be recycled, and peeking is repeatable.
+        assert_eq!(process.peek_exit(), LeaderState::Exited(Some(7)));
+        assert_eq!(probe_child(leader), Some(true));
+        #[cfg(target_os = "linux")]
+        assert_eq!(proc_state(leader), Some('Z'));
+        assert!(pid_alive(descendant), "peeking must not touch the group");
+        assert_eq!(process.group_kills, 0);
+
+        // Group cleanup kills the group while the leader is still unreaped, then reaps it.
+        assert_eq!(process.terminate_and_reap(Duration::ZERO), Some(7));
+        assert_eq!(process.group_kills, 1);
+        assert_eq!(
+            probe_child(leader),
+            None,
+            "leader must be reaped after cleanup"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pid_alive(descendant) {
+            assert!(
+                Instant::now() < deadline,
+                "descendant survived group cleanup"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Repeated / late cleanup returns the cached status and never signals the stale PGID.
+        assert_eq!(process.terminate_and_reap(SHUTDOWN_GRACE), Some(7));
+        assert_eq!(process.peek_exit(), LeaderState::Exited(Some(7)));
+        drop(process); // Drop backstop must not signal either (debug_assert in kill_group).
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_cleanup_of_running_adapter_kills_then_reaps_exactly_once() {
+        let tmp = TempDir::new().unwrap();
+        let cmd = AdapterCommand {
+            program: PathBuf::from("sh"),
+            args: vec!["-c".to_string(), "exec sleep 60".to_string()],
+        };
+        let mut process = spawn_adapter_process(&cmd, tmp.path()).unwrap();
+        let leader = process.pid();
+        assert_eq!(process.peek_exit(), LeaderState::Running);
+        assert_eq!(probe_child(leader), Some(false));
+        let started = Instant::now();
+        assert_eq!(process.terminate_and_reap(Duration::from_millis(100)), None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(process.group_kills, 1);
+        assert_eq!(probe_child(leader), None);
+        let _ = process.terminate_and_reap(Duration::ZERO);
+        assert_eq!(process.group_kills, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delayed_watch_stop_keeps_exited_leader_unreaped_until_group_cleanup() {
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("descendant.pid");
+        // After a healthy start the adapter spawns a detached-stdio descendant and exits with 5,
+        // so the dispatcher sees stdout EOF, observes the exit and reports `Disconnected`.
+        let script = format!(
+            r#"read l1; {SH_INIT_OK}; read l2; printf '{{"jsonrpc":"2.0","id":2,"result":{{"watching":true}}}}\n'; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}'; exit 5"#,
+            pid_file.display()
+        );
+        let handle = TicketAdapterWatchHandle::start(
+            tmp.path(),
+            &sh_cfg(&script),
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        let leader = handle.leader_pid().expect("watch owns the adapter process");
+        let item = handle
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        match item {
+            WatchStreamItem::Disconnected { exit_code, .. } => assert_eq!(exit_code, Some(5)),
+            other => panic!("expected Disconnected, got {other:?}"),
+        }
+        let descendant = wait_for_pid_file(&pid_file);
+
+        // Simulate a slow event consumer: well after the dispatcher reported the exit, the leader
+        // is still an unreaped zombie (PGID pinned) and the group has not been signalled.
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(probe_child(leader), Some(true));
+        #[cfg(target_os = "linux")]
+        assert_eq!(proc_state(leader), Some('Z'));
+        assert!(pid_alive(descendant));
+        assert_eq!(handle.leader_pid(), Some(leader));
+
+        // The delayed stop is the single cleanup owner: kills the still-pinned group, then reaps.
+        let started = Instant::now();
+        handle.stop();
+        assert!(started.elapsed() < SHUTDOWN_GRACE + Duration::from_secs(2));
+        assert_eq!(probe_child(leader), None, "stop must reap the leader");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pid_alive(descendant) {
+            assert!(Instant::now() < deadline, "descendant survived watch stop");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[cfg(unix)]
