@@ -4229,8 +4229,18 @@ echo "OK:${{#p_arg}}"
             None,
             "local ⇒ no section"
         );
+        // The SOPs themselves mention `## Forge` / `Linked PR`; check only the generated context.
+        let generated = |prompt: &str, marker: &str| -> String {
+            prompt
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("missing {marker}"))
+                .1
+                .to_string()
+        };
+        const LEAD_CTX: &str = "\n\n---\n\n## Current Build State";
+        const DIRECTOR_CTX: &str = "\n\n---\n\n## Active Builds";
         let lead = compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], None).unwrap();
-        assert!(!lead.contains("## Forge"));
+        assert!(!generated(&lead, LEAD_CTX).contains("## Forge"));
 
         for provider in ["github", "command"] {
             cfg.forge.provider = provider.to_string();
@@ -4257,7 +4267,7 @@ echo "OK:${{#p_arg}}"
             assert!(director.contains("## Forge\n- Provider:"), "{director}");
             assert!(director.contains("## Current Briefing"));
             assert!(
-                !director.contains("Linked PR"),
+                !generated(&director, DIRECTOR_CTX).contains("Linked PR"),
                 "Director gets PR facts on build lines, not in ## Forge"
             );
             // Unlinked build: pointer to the agent-led PR workflow inside the Forge block.
@@ -4302,8 +4312,9 @@ echo "OK:${{#p_arg}}"
         assert_eq!(crate::forge::prompt_context(&cfg), None);
         let lead =
             compose_lead_prompt_with(tmp.path(), &linked, None, &[], &[], &[], None).unwrap();
-        assert!(!lead.contains("## Forge"), "{lead}");
-        assert!(!lead.contains("Linked PR"), "{lead}");
+        let ctx_part = generated(&lead, LEAD_CTX);
+        assert!(!ctx_part.contains("## Forge"), "{ctx_part}");
+        assert!(!ctx_part.contains("Linked PR"), "{ctx_part}");
     }
 
     /// The specialist forge SOP gate (T-65, B1) rests on this: specialist prompts add no
