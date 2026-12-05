@@ -578,4 +578,30 @@ mod delivery {
             assert_eq!(shown, delivered);
         }
     }
+
+    /// (e) `max_resume_chain` through the real txs: repeated shutdown interruptions auto-resume
+    /// up to the cap, then the next turn is fresh and the chain restarts (cap=2: fresh, r1, r2,
+    /// fresh, r1). Cap 0 never resumes.
+    #[test]
+    fn chain_cap_resumes_up_to_the_cap_then_fresh() {
+        for (cap, expected) in [
+            (2u32, vec![false, true, true, false, true]),
+            (0, vec![false, false, false]),
+        ] {
+            let (_t, mut b) = board();
+            let mut c = ctx();
+            c.max_resume_chain = cap;
+            let mut prev: Option<Turn> = None;
+            let mut got = Vec::new();
+            for n in 0..expected.len() {
+                let resumable = coordinator_resume_plan(&b, "lead:x", &c).unwrap().is_ok();
+                let p = if resumable { prev.as_ref() } else { None };
+                got.push(p.is_some());
+                let (o, cause) = interrupted();
+                let t = turn(&mut b, "lead:x", &["build-x"], p, &[], o, cause, n + 1);
+                prev = Some(t);
+            }
+            assert_eq!(got, expected, "cap {cap}");
+        }
+    }
 }
