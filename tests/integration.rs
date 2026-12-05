@@ -5325,17 +5325,21 @@ fn ticket_update_transition_to_ready_posts_intake_and_wakes_reactive_director() 
 
 #[test]
 fn non_local_ticket_source_fails_closed_on_writes_and_allows_reads() {
-    for (source, extra_toml) in [
-        ("github", ""),
-        ("command", "command = [\"fake-adapter\"]\n"),
-    ] {
-        let tmp = init_temp_repo("main-v2");
-        let root = tmp.path().to_path_buf();
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let missing_bin = root.join("nonexistent-ticket-adapter-binary");
+    let missing_bin_str = missing_bin.display().to_string();
+
+    for source in ["github", "command"] {
+        let sub_tmp = init_temp_repo("main-v2");
+        let sub_root = sub_tmp.path().to_path_buf();
         write_config(
-            &root,
-            &format!("base_branch = \"main-v2\"\n\n[tickets]\nsource = \"{source}\"\n{extra_toml}"),
+            &sub_root,
+            &format!(
+                "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"{source}\"\ncommand = [\"{missing_bin_str}\"]\n"
+            ),
         );
-        let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+        let svc = Service::for_repo(sub_root.clone(), "director".into(), None).unwrap();
         svc.init(false).unwrap();
 
         // Seed a mirrored ticket directly into the Board mirror table.
@@ -5362,12 +5366,14 @@ fn non_local_ticket_source_fails_closed_on_writes_and_allows_reads() {
         board.upsert_mirrored_ticket(&mirrored).unwrap();
         drop(board);
 
-        // All write paths must fail closed without mutating DB or posting to #intake.
+        // Missing external adapter must fail cleanly on adapter-routed calls without mutating DB
+        // or posting to #intake.
         let create_err = svc
             .ticket_create("Should fail", "Spec", "ready", None)
             .unwrap_err();
         assert!(
-            create_err.to_string().contains("adapter host"),
+            create_err.to_string().contains("not found")
+                || create_err.to_string().contains(&missing_bin_str),
             "unexpected error for {source}: {create_err}"
         );
         assert!(
@@ -5376,6 +5382,8 @@ fn non_local_ticket_source_fails_closed_on_writes_and_allows_reads() {
         );
         assert!(svc.ticket_block("#42", "#42").is_err());
         assert!(svc.ticket_unblock("#42", "#42").is_err());
+        assert!(svc.ticket_list(None, false).is_err());
+        assert!(svc.ticket_show("#42").is_err());
 
         let board = svc.open_board().unwrap();
         assert!(
@@ -5384,15 +5392,10 @@ fn non_local_ticket_source_fails_closed_on_writes_and_allows_reads() {
                 .unwrap()
                 .is_empty()
         );
+        assert_eq!(board.get_ticket("#42").unwrap().unwrap(), mirrored);
         drop(board);
 
-        // Read paths must succeed against the mirror table.
-        let listed = svc.ticket_list(None, false).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, "#42");
-        assert_eq!(listed[0].title, "Mirrored issue");
-        let shown = svc.ticket_show("#42").unwrap();
-        assert_eq!(shown, mirrored);
+        // Offline status read path continues reading exclusively from the local Board mirror.
         let status = svc.status(false).unwrap();
         assert_eq!(status.open_tickets.len(), 1);
         assert_eq!(status.open_tickets[0].id, "#42");

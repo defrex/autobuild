@@ -13,6 +13,11 @@ CREATE TABLE IF NOT EXISTS channels (
 -- online migration rebuilds cannot drift. Indexes on `tickets` are created
 -- post-migration in `Board::migrate`.
 
+CREATE TABLE IF NOT EXISTS ticket_intake_announcements (
+    ticket_id TEXT PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE,
+    announced_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS builds (
     id TEXT PRIMARY KEY,
     slug TEXT NOT NULL UNIQUE,

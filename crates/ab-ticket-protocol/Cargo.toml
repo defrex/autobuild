@@ -1,0 +1,11 @@
+[package]
+name = "ab-ticket-protocol"
+version = "0.1.0"
+edition = "2024"
+description = "Shared stdio JSON-RPC 2.0 NDJSON wire protocol types and codec for Autobuild ticket adapters"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

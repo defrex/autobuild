@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/ab-ticket-protocol"]
+default-members = [".", "crates/ab-ticket-protocol"]
+
 [package]
 name = "autobuild"
 version = "2.0.0-alpha.1"
@@ -22,6 +26,7 @@ name = "ab"
 path = "src/main.rs"
 
 [dependencies]
+ab-ticket-protocol = { path = "crates/ab-ticket-protocol" }
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 chrono = { version = "0.4", features = ["serde"] }

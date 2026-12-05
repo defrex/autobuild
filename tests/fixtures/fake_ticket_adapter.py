@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Deterministic standalone fake stdio NDJSON ticket adapter for Autobuild 2.0 tests.
+
+Uses only Python 3 standard library modules and exercises cross-language JSON-RPC 2.0
+NDJSON interoperability over stdin/stdout (with stderr for diagnostics).
+Exits cleanly on `shutdown` OR `stdin` EOF.
+"""
+
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import sys
+import threading
+import time
+
+JSONRPC_VERSION = "2.0"
+MAX_NDJSON_LINE_BYTES = 64 * 1024 * 1024
+
+ERR_NOT_FOUND = -32001
+ERR_INVALID_INPUT = -32002
+ERR_UPSTREAM_ERROR = -32006
+
+
+class StdoutWriter:
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def send_json(self, obj):
+        line = json.dumps(obj, separators=(",", ":")) + "\n"
+        with self._lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    def send_raw_bytes(self, data: bytes):
+        with self._lock:
+            sys.stdout.flush()
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+
+
+def append_trace(trace_file, entry):
+    if not trace_file:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(trace_file)), exist_ok=True)
+    with open(trace_file, "a", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            f.write(entry + "\n")
+            f.flush()
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+def format_ts(seq: int) -> str:
+    base = datetime.datetime(2026, 12, 1, 0, 0, 0, tzinfo=datetime.timezone.utc)
+    dt = base + datetime.timedelta(seconds=seq)
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def normalize_id(raw: str) -> str:
+    s = raw.strip()
+    if s.startswith("gh#"):
+        s = s[3:]
+    if s.startswith("#"):
+        s = s[1:]
+    if s.isdigit():
+        return f"#{int(s)}"
+    return raw.strip()
+
+
+def merge_labels_ci(explicit, defaults):
+    out = []
+    seen = set()
+    for lbl in list(explicit or []) + list(defaults or []):
+        t = str(lbl).strip()
+        if not t:
+            continue
+        k = t.lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(t)
+    return out
+
+
+class StateStore:
+    def __init__(self, path: str, base_branch: str):
+        self.path = path
+        self.base_branch = base_branch
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.lock_path = path + ".lock"
+
+    def _default_state(self):
+        return {"next_id": 1, "ts_seq": 100, "tickets": {}}
+
+    def _read_unlocked(self):
+        if not os.path.exists(self.path):
+            return self._default_state()
+        with open(self.path, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+            if not raw:
+                return self._default_state()
+            return json.loads(raw)
+
+    def _write_unlocked(self, data):
+        tmp = f"{self.path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+    def _recompute_blockers(self, data):
+        tickets = data["tickets"]
+        for t in tickets.values():
+            unresolved = []
+            for bid in t.get("blocked_by", []):
+                bt = tickets.get(bid)
+                if bt is None or bt.get("status") != "done":
+                    unresolved.append(bid)
+            t["unresolved_blockers"] = unresolved
+            t["blockers_resolved"] = len(unresolved) == 0
+
+    def with_state(self, fn, write=False):
+        with open(self.lock_path, "a+", encoding="utf-8") as lock_f:
+            fcntl.flock(
+                lock_f.fileno(),
+                fcntl.LOCK_EX if write else fcntl.LOCK_SH,
+            )
+            try:
+                data = self._read_unlocked()
+                result = fn(data)
+                if write:
+                    self._recompute_blockers(data)
+                    self._write_unlocked(data)
+                return result
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+    def next_ts(self, data) -> str:
+        data["ts_seq"] = int(data.get("ts_seq", 100)) + 1
+        return format_ts(data["ts_seq"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Fake stdio NDJSON ticket adapter")
+    parser.add_argument("--state-file", required=True)
+    parser.add_argument("--events-file", default=None)
+    parser.add_argument("--trace-file", default=None)
+    parser.add_argument("--name", default="fake")
+    parser.add_argument("--version", default="0.1.0")
+    parser.add_argument("--protocol-version", type=int, default=1)
+    parser.add_argument("--disable-caps", default="")
+    parser.add_argument("--init-warning", action="append", default=[])
+    parser.add_argument("--fail-method", action="append", default=[])
+    parser.add_argument("--fail-code", type=int, default=ERR_UPSTREAM_ERROR)
+    parser.add_argument("--hang-method", action="append", default=[])
+    parser.add_argument("--timeout-after-write-method", default=None)
+    parser.add_argument("--timeout-after-write-status", default=None)
+    parser.add_argument("--validate-fail", action="store_true")
+    parser.add_argument("--crash-on-watch", action="store_true")
+    parser.add_argument("--crash-after-events", type=int, default=None)
+    parser.add_argument("--emit-stderr-lines", type=int, default=0)
+    parser.add_argument("--emit-malformed-line", action="store_true")
+    parser.add_argument("--emit-oversized-line", action="store_true")
+    args = parser.parse_args()
+
+    disabled = {c.strip() for c in args.disable_caps.split(",") if c.strip()}
+    caps = {
+        "watch": "watch" not in disabled,
+        "priority": "priority" not in disabled,
+        "assignees": "assignees" not in disabled,
+        "blockers": "blockers" not in disabled,
+        "integration_tree": "integration_tree" not in disabled,
+        "validate": "validate" not in disabled,
+    }
+
+    writer = StdoutWriter()
+    store = None
+    init_config = {}
+    base_branch = "main"
+    stop_watch_event = threading.Event()
+    watch_thread = None
+
+    def send_result(req_id, result):
+        writer.send_json({"jsonrpc": JSONRPC_VERSION, "id": req_id, "result": result})
+
+    def send_error(req_id, code, message, data=None):
+        err = {"code": code, "message": message}
+        if data is not None:
+            err["data"] = data
+        writer.send_json({"jsonrpc": JSONRPC_VERSION, "id": req_id, "error": err})
+
+    def send_notification(method, params):
+        writer.send_json({"jsonrpc": JSONRPC_VERSION, "method": method, "params": params})
+
+    def run_watch():
+        emitted = 0
+        if args.emit_stderr_lines > 0:
+            for i in range(args.emit_stderr_lines):
+                sys.stderr.write(f"fake-adapter stderr line {i}\n")
+            sys.stderr.flush()
+
+        if args.crash_on_watch:
+            sys.stderr.write("fake-adapter simulated watch crash\n")
+            sys.stderr.flush()
+            os._exit(42)
+
+        # Emit initial snapshot from state store
+        tickets = store.with_state(lambda d: list(d["tickets"].values()), write=False)
+        send_notification("event.snapshot", {"tickets": tickets, "diagnostics": []})
+        emitted += 1
+
+        if args.emit_malformed_line:
+            writer.send_raw_bytes(b"{not-valid-json\n")
+
+        if args.emit_oversized_line:
+            # Emit a line strictly exceeding MAX_NDJSON_LINE_BYTES (64 MiB),
+            # followed immediately by a valid notification to test recovery.
+            chunk = b"a" * (1024 * 1024)
+            with writer._lock:
+                sys.stdout.flush()
+                for _ in range(64):
+                    sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.write(b"extra-overflow-bytes\n")
+                sys.stdout.buffer.flush()
+
+        if args.crash_after_events is not None and emitted >= args.crash_after_events:
+            sys.stderr.write("fake-adapter crash-after-events triggered\n")
+            sys.stderr.flush()
+            os._exit(42)
+
+        offset = 0
+        while not stop_watch_event.is_set():
+            if args.events_file and os.path.exists(args.events_file):
+                try:
+                    with open(args.events_file, "r", encoding="utf-8") as ef:
+                        ef.seek(offset)
+                        lines = ef.readlines()
+                        offset = ef.tell()
+                except OSError:
+                    lines = []
+                for raw in lines:
+                    if stop_watch_event.is_set():
+                        return
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    ev = json.loads(line)
+                    kind = ev.get("kind")
+                    if kind == "crash":
+                        sys.stderr.write("fake-adapter crash requested via events file\n")
+                        sys.stderr.flush()
+                        os._exit(42)
+                    elif kind == "malformed":
+                        writer.send_raw_bytes(b"{bad json from queue\n")
+                    elif kind == "oversized":
+                        chunk = b"b" * (1024 * 1024)
+                        with writer._lock:
+                            sys.stdout.flush()
+                            for _ in range(64):
+                                sys.stdout.buffer.write(chunk)
+                            sys.stdout.buffer.write(b"overflow\n")
+                            sys.stdout.buffer.flush()
+                    elif kind == "snapshot_from_state":
+                        cur_tickets = store.with_state(
+                            lambda d: list(d["tickets"].values()), write=False
+                        )
+                        send_notification(
+                            "event.snapshot",
+                            {
+                                "tickets": cur_tickets,
+                                "diagnostics": ev.get("diagnostics", []),
+                            },
+                        )
+                        emitted += 1
+                    elif "method" in ev:
+                        send_notification(ev["method"], ev.get("params", {}))
+                        emitted += 1
+
+                    if args.crash_after_events is not None and emitted >= args.crash_after_events:
+                        sys.stderr.write("fake-adapter crash-after-events triggered\n")
+                        sys.stderr.flush()
+                        os._exit(42)
+
+            stop_watch_event.wait(0.03)
+
+    try:
+        while True:
+            raw_line = sys.stdin.readline()
+            if raw_line == "":
+                # Clean exit on stdin EOF (required when spawned in isolated process group).
+                append_trace(args.trace_file, "stdin_eof")
+                stop_watch_event.set()
+                break
+
+            line = raw_line.strip()
+            if not line:
+                continue
+
+            req = json.loads(line)
+            req_id = req.get("id")
+            method = req.get("method", "")
+            params = req.get("params") or {}
+            append_trace(args.trace_file, method)
+
+            if method in args.hang_method:
+                time.sleep(60)
+                continue
+
+            if method in args.fail_method:
+                send_error(req_id, args.fail_code, f"injected failure for {method}")
+                continue
+
+            if method == "initialize":
+                base_branch = params.get("base_branch") or "main"
+                init_config = params.get("config") or {}
+                store = StateStore(args.state_file, base_branch)
+                send_result(
+                    req_id,
+                    {
+                        "protocol_version": args.protocol_version,
+                        "name": args.name,
+                        "version": args.version,
+                        "capabilities": caps,
+                        "warnings": list(args.init_warning),
+                    },
+                )
+            elif method == "ticket.list":
+                status_filter = params.get("status")
+                include_closed = bool(params.get("include_closed", False))
+
+                def do_list(data):
+                    out = list(data["tickets"].values())
+                    if status_filter is not None:
+                        out = [t for t in out if t["status"] == status_filter]
+                    elif not include_closed:
+                        out = [t for t in out if t["status"] not in ("done", "closed")]
+                    return out
+
+                tickets = store.with_state(do_list, write=False)
+                send_result(req_id, {"tickets": tickets, "diagnostics": []})
+            elif method == "ticket.get":
+                tid = normalize_id(params.get("id", ""))
+                ticket = store.with_state(lambda d: d["tickets"].get(tid), write=False)
+                send_result(req_id, {"ticket": ticket, "diagnostics": []})
+            elif method == "ticket.create":
+                def do_create(data):
+                    nid = int(data.get("next_id", 1))
+                    data["next_id"] = nid + 1
+                    tid = f"#{nid}"
+                    ts = store.next_ts(data)
+                    labels = merge_labels_ci(
+                        params.get("labels", []), init_config.get("create_labels", [])
+                    )
+                    assignees = list(params.get("assignees") or [])
+                    if not assignees and init_config.get("create_assignee"):
+                        assignees = [init_config["create_assignee"]]
+                    blocked_by = [normalize_id(b) for b in (params.get("blocked_by") or [])]
+                    parent_id = params.get("parent_id")
+                    if parent_id is not None:
+                        parent_id = normalize_id(parent_id)
+                    ticket = {
+                        "id": tid,
+                        "title": params["title"],
+                        "body": params.get("body", ""),
+                        "status": params["status"],
+                        "target_branch": params.get("target_branch") or base_branch,
+                        "labels": labels,
+                        "priority": params.get("priority") or "normal",
+                        "assignees": assignees,
+                        "blocked_by": blocked_by,
+                        "blockers_resolved": True,
+                        "unresolved_blockers": [],
+                        "kind": params.get("kind") or "work",
+                        "parent_id": parent_id,
+                        "external_url": f"https://example.test/issues/{nid}",
+                        "created_at": ts,
+                        "updated_at": ts,
+                    }
+                    data["tickets"][tid] = ticket
+                    store._recompute_blockers(data)
+                    return data["tickets"][tid]
+
+                created = store.with_state(do_create, write=True)
+                send_result(req_id, {"ticket": created, "diagnostics": []})
+            elif method == "ticket.update":
+                tid = normalize_id(params.get("id", ""))
+
+                def do_update(data):
+                    t = data["tickets"].get(tid)
+                    if t is None:
+                        return None
+                    if "title" in params and params["title"] is not None:
+                        t["title"] = params["title"]
+                    if "body" in params and params["body"] is not None:
+                        t["body"] = params["body"]
+                    if "status" in params and params["status"] is not None:
+                        t["status"] = params["status"]
+                    if "target_branch" in params and params["target_branch"] is not None:
+                        t["target_branch"] = params["target_branch"]
+                    if "labels" in params and params["labels"] is not None:
+                        t["labels"] = list(params["labels"])
+                    if "priority" in params and params["priority"] is not None:
+                        t["priority"] = params["priority"]
+                    if "assignees" in params and params["assignees"] is not None:
+                        t["assignees"] = list(params["assignees"])
+                    if "kind" in params and params["kind"] is not None:
+                        t["kind"] = params["kind"]
+                    if "parent_id" in params:
+                        pid = params["parent_id"]
+                        t["parent_id"] = None if pid is None else normalize_id(pid)
+                    t["updated_at"] = store.next_ts(data)
+                    store._recompute_blockers(data)
+                    return dict(t)
+
+                updated = store.with_state(do_update, write=True)
+                if updated is None:
+                    send_error(req_id, ERR_NOT_FOUND, f"ticket not found: {tid}")
+                    continue
+
+                if args.timeout_after_write_method == method and (
+                    args.timeout_after_write_status is None
+                    or params.get("status") == args.timeout_after_write_status
+                ):
+                    # Mutated upstream state already persisted; now close abruptly without
+                    # replying to simulate an ambiguous transport failure after write.
+                    sys.stderr.write("fake-adapter simulated transport drop after write\n")
+                    sys.stderr.flush()
+                    os._exit(3)
+
+                send_result(req_id, {"ticket": updated, "diagnostics": []})
+            elif method == "ticket.add_blocker":
+                tid = normalize_id(params.get("id", ""))
+                bid = normalize_id(params.get("blocker_id", ""))
+
+                def do_add_blocker(data):
+                    t = data["tickets"].get(tid)
+                    if t is None:
+                        return None
+                    if bid not in t["blocked_by"]:
+                        t["blocked_by"].append(bid)
+                    t["updated_at"] = store.next_ts(data)
+                    store._recompute_blockers(data)
+                    return dict(t)
+
+                updated = store.with_state(do_add_blocker, write=True)
+                if updated is None:
+                    send_error(req_id, ERR_NOT_FOUND, f"ticket not found: {tid}")
+                else:
+                    send_result(req_id, {"ticket": updated})
+            elif method == "ticket.remove_blocker":
+                tid = normalize_id(params.get("id", ""))
+                bid = normalize_id(params.get("blocker_id", ""))
+
+                def do_rm_blocker(data):
+                    t = data["tickets"].get(tid)
+                    if t is None:
+                        return None
+                    t["blocked_by"] = [b for b in t["blocked_by"] if b != bid]
+                    t["updated_at"] = store.next_ts(data)
+                    store._recompute_blockers(data)
+                    return dict(t)
+
+                updated = store.with_state(do_rm_blocker, write=True)
+                if updated is None:
+                    send_error(req_id, ERR_NOT_FOUND, f"ticket not found: {tid}")
+                else:
+                    send_result(req_id, {"ticket": updated})
+            elif method == "ticket.validate":
+                if args.validate_fail:
+                    send_result(
+                        req_id,
+                        {
+                            "ok": False,
+                            "errors": ["token missing repo scope"],
+                            "warnings": ["check rate limits"],
+                        },
+                    )
+                else:
+                    send_result(
+                        req_id,
+                        {
+                            "ok": True,
+                            "errors": [],
+                            "warnings": ["fake adapter validation warning"],
+                        },
+                    )
+            elif method == "watch.start":
+                stop_watch_event.clear()
+                send_result(req_id, {"watching": True})
+                watch_thread = threading.Thread(target=run_watch, daemon=True)
+                watch_thread.start()
+            elif method == "watch.stop":
+                stop_watch_event.set()
+                if watch_thread is not None:
+                    watch_thread.join(timeout=2.0)
+                    watch_thread = None
+                send_result(req_id, {"watching": False})
+            elif method == "shutdown":
+                stop_watch_event.set()
+                if watch_thread is not None:
+                    watch_thread.join(timeout=2.0)
+                    watch_thread = None
+                send_result(req_id, {"ok": True})
+                break
+            else:
+                send_error(req_id, -32601, f"method not found: {method}")
+    finally:
+        stop_watch_event.set()
+        if watch_thread is not None:
+            watch_thread.join(timeout=2.0)
+
+
+if __name__ == "__main__":
+    main()

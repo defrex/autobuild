@@ -1,18 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use anyhow::{Context, Result, bail};
-use chrono::{Datelike, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use uuid::Uuid;
+
+use crate::config::TicketsConfig;
+use crate::tickets::intake::{format_intake_ready_body, is_ticket_ready_eligible_fields};
 
 use super::{
     AbortBuildStats, Attachment, Board, BoardChangeSnapshot, Build, BuildTelemetry, Channel,
     ChannelUnread, CommandResultRecord, CreateTicketOptions, IntegrationLandingUpdate, Lease,
-    MergeBuildOutcome, Message, PostOptions, SpecialistJob, Ticket, TicketMutationOutcome, Timer,
-    TurnRun, TurnUsage, UpdateTicketOptions, VerifyReceipt, Wake, build_channel_id,
-    dedup_case_insensitive, new_turn_id, normalize_channel_id, now_rfc3339,
-    turn_transcript_rel_path, validate_ticket_kind, validate_ticket_priority,
-    validate_ticket_status,
+    MergeBuildOutcome, Message, MirroredRemoveOutcome, MirroredUpsertOutcome, PostOptions,
+    SnapshotReconcileStats, SpecialistJob, Ticket, TicketMutationOutcome, Timer, TurnRun,
+    TurnUsage, UpdateTicketOptions, VerifyReceipt, Wake, build_channel_id, dedup_case_insensitive,
+    new_turn_id, normalize_channel_id, now_rfc3339, turn_transcript_rel_path, validate_ticket_kind,
+    validate_ticket_priority, validate_ticket_status,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -533,6 +536,35 @@ pub fn parse_mentions(body: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[allow(clippy::large_enum_variant)]
+enum UpsertTxResult {
+    Upserted {
+        previous: Option<Ticket>,
+        ticket: Ticket,
+    },
+    SkippedStale(Ticket),
+}
+
+fn is_strictly_older_rfc3339(incoming: &str, existing: &str) -> bool {
+    let Ok(inc) = DateTime::parse_from_rfc3339(incoming) else {
+        return false;
+    };
+    let Ok(ext) = DateTime::parse_from_rfc3339(existing) else {
+        return false;
+    };
+    inc.with_timezone(&Utc) < ext.with_timezone(&Utc)
+}
+
+fn timestamps_equal_rfc3339(incoming: &str, existing: &str) -> bool {
+    let Ok(inc) = DateTime::parse_from_rfc3339(incoming) else {
+        return false;
+    };
+    let Ok(ext) = DateTime::parse_from_rfc3339(existing) else {
+        return false;
+    };
+    inc.with_timezone(&Utc) == ext.with_timezone(&Utc)
 }
 
 fn row_to_channel(row: &Row<'_>) -> rusqlite::Result<Channel> {
@@ -1326,6 +1358,52 @@ impl Board {
     ///
     /// Rejects `source == "local"` and refuses to overwrite any existing `source == "local"` row.
     pub fn upsert_mirrored_ticket(&mut self, ticket: &Ticket) -> Result<Ticket> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let stored = match Self::upsert_mirrored_ticket_tx(&tx, ticket, false, &now)? {
+            UpsertTxResult::Upserted { ticket, .. } | UpsertTxResult::SkippedStale(ticket) => {
+                ticket
+            }
+        };
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    /// Upserts an external-adapter mirrored ticket projection only if its RFC 3339 `updated_at`
+    /// timestamp is not strictly older than the stored mirrored row's `updated_at`.
+    ///
+    /// Used by read write-throughs (`Service::ticket_list` / `Service::ticket_show`). This helper
+    /// intentionally skips `sync_intake_announcement`: the `ab up` Supervisor watch loop converges
+    /// `#intake` announcements authoritatively, so ad-hoc CLI reads must not post or race on
+    /// `#intake` announcements.
+    pub fn upsert_mirrored_ticket_if_fresh(
+        &mut self,
+        ticket: &Ticket,
+    ) -> Result<MirroredUpsertOutcome> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let outcome = match Self::upsert_mirrored_ticket_tx(&tx, ticket, true, &now)? {
+            UpsertTxResult::Upserted { ticket, .. } => MirroredUpsertOutcome {
+                ticket,
+                skipped_stale: false,
+                intake_announced: false,
+            },
+            UpsertTxResult::SkippedStale(existing) => MirroredUpsertOutcome {
+                ticket: existing,
+                skipped_stale: true,
+                intake_announced: false,
+            },
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    fn upsert_mirrored_ticket_tx(
+        tx: &Transaction<'_>,
+        ticket: &Ticket,
+        skip_if_older: bool,
+        now: &str,
+    ) -> Result<UpsertTxResult> {
         if ticket.id.trim().is_empty() {
             bail!("mirrored ticket id must not be empty");
         }
@@ -1342,26 +1420,69 @@ impl Board {
         validate_ticket_priority(&ticket.priority)?;
         validate_ticket_kind(&ticket.kind)?;
 
-        let labels_json = serde_json::to_string(&ticket.labels)?;
-        let assignees_json = serde_json::to_string(&ticket.assignees)?;
-        let blocked_by_json = serde_json::to_string(&ticket.blocked_by)?;
-        let unresolved_blockers_json = serde_json::to_string(&ticket.unresolved_blockers)?;
-
-        let tx = self.write_tx()?;
-        let existing_source: Option<String> = tx
+        let existing: Option<Ticket> = tx
             .query_row(
-                "SELECT source FROM tickets WHERE id = ?1",
+                "SELECT * FROM tickets WHERE id = ?1",
                 params![ticket.id],
-                |r| r.get(0),
+                row_to_ticket,
             )
             .optional()?;
-        if existing_source.as_deref() == Some("local") {
+        if existing.as_ref().is_some_and(|e| e.source == "local") {
             bail!(
                 "refusing to overwrite local ticket `{}` via upsert_mirrored_ticket",
                 ticket.id
             );
         }
 
+        if skip_if_older && let Some(prev) = &existing {
+            if is_strictly_older_rfc3339(&ticket.updated_at, &prev.updated_at) {
+                return Ok(UpsertTxResult::SkippedStale(prev.clone()));
+            }
+            // Equal-timestamp race guard during `abort_build`: between `abort_build` resetting the
+            // mirror to `ready` (preserving adapter `updated_at = T1`) and the adapter `ready`
+            // write-through (`T2`), an in-flight `in_progress@T1` watch event must not overwrite
+            // `ready@T1` and clear the abort suppression row when there is no active build/lease.
+            if timestamps_equal_rfc3339(&ticket.updated_at, &prev.updated_at)
+                && ticket.status == "in_progress"
+                && prev.status == "ready"
+            {
+                let has_active_build: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM builds
+                        WHERE ticket_id = ?1 AND status NOT IN ('merged', 'aborted')
+                    )",
+                    params![ticket.id],
+                    |r| r.get(0),
+                )?;
+                let has_active_lease: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM leases
+                        WHERE resource = ?1 AND expires_at > ?2
+                    )",
+                    params![format!("ticket:{}", ticket.id), now],
+                    |r| r.get(0),
+                )?;
+                let has_aborted_build: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM builds
+                        WHERE ticket_id = ?1 AND status = 'aborted'
+                    )",
+                    params![ticket.id],
+                    |r| r.get(0),
+                )?;
+                if !has_active_build && !has_active_lease && has_aborted_build {
+                    return Ok(UpsertTxResult::SkippedStale(prev.clone()));
+                }
+            }
+        }
+
+        let labels_json = serde_json::to_string(&ticket.labels)?;
+        let assignees_json = serde_json::to_string(&ticket.assignees)?;
+        let blocked_by_json = serde_json::to_string(&ticket.blocked_by)?;
+        let unresolved_blockers_json = serde_json::to_string(&ticket.unresolved_blockers)?;
+
+        // Always use ON CONFLICT DO UPDATE (never INSERT OR REPLACE) so `ON DELETE CASCADE`
+        // on `ticket_intake_announcements` never wipes ready-cycle deduplication rows.
         tx.execute(
             "INSERT INTO tickets (
                 id, title, body, status, target_branch,
@@ -1407,9 +1528,311 @@ impl Board {
                 ticket.updated_at
             ],
         )?;
+        let stored = tx
+            .query_row(
+                "SELECT * FROM tickets WHERE id = ?1",
+                params![ticket.id],
+                row_to_ticket,
+            )
+            .context("mirrored ticket missing immediately after upsert")?;
+        Ok(UpsertTxResult::Upserted {
+            previous: existing,
+            ticket: stored,
+        })
+    }
+
+    /// Atomically updates the `ticket_intake_announcements` ready-cycle deduplication state for
+    /// `ticket` and posts a single `#intake` notice when `ticket` enters an eligible `ready`
+    /// cycle.
+    ///
+    /// Pass `was_eligible_fields = Some(false)` when the caller knows the ticket transitioned from
+    /// an ineligible field state to an eligible one (e.g. a pre-upgrade or aborted `ready` ticket
+    /// that was missing `ready_labels`/`ready_assignee` and just received it), clearing any stale
+    /// suppression row so the newly eligible cycle announces once.
+    pub fn sync_intake_announcement(
+        &mut self,
+        ticket: &Ticket,
+        eligible_fields: bool,
+        was_eligible_fields: Option<bool>,
+        author: &str,
+        intake_wake: bool,
+    ) -> Result<bool> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let announced = Self::sync_intake_announcement_tx(
+            &tx,
+            ticket,
+            eligible_fields,
+            was_eligible_fields,
+            author,
+            intake_wake,
+            &now,
+        )?;
         tx.commit()?;
-        self.get_ticket(&ticket.id)?
-            .context("mirrored ticket missing immediately after upsert")
+        Ok(announced)
+    }
+
+    fn sync_intake_announcement_tx(
+        tx: &Transaction<'_>,
+        ticket: &Ticket,
+        eligible_fields: bool,
+        was_eligible_fields: Option<bool>,
+        author: &str,
+        intake_wake: bool,
+        now: &str,
+    ) -> Result<bool> {
+        let has_active_lease: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM leases
+                WHERE resource = ?1 AND expires_at > ?2
+            )",
+            params![format!("ticket:{}", ticket.id), now],
+            |r| r.get(0),
+        )?;
+
+        if !eligible_fields || has_active_lease {
+            tx.execute(
+                "DELETE FROM ticket_intake_announcements WHERE ticket_id = ?1",
+                params![ticket.id],
+            )?;
+            return Ok(false);
+        }
+
+        if was_eligible_fields == Some(false) {
+            tx.execute(
+                "DELETE FROM ticket_intake_announcements WHERE ticket_id = ?1",
+                params![ticket.id],
+            )?;
+        }
+
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO ticket_intake_announcements (ticket_id, announced_at)
+             VALUES (?1, ?2)",
+            params![ticket.id, now],
+        )?;
+        if inserted == 0 {
+            return Ok(false);
+        }
+
+        let body = format_intake_ready_body(ticket);
+        Self::post_message_with_options_tx(
+            tx,
+            "intake",
+            None,
+            author,
+            &body,
+            &[Attachment {
+                kind: "ticket".to_string(),
+                reference: ticket.id.clone(),
+            }],
+            PostOptions {
+                suppress_lead_wake: false,
+                suppress_director_wake: !intake_wake,
+                suppress_mentions: true,
+                director_wake_reason: Some("ticket_ready"),
+            },
+            now,
+        )?;
+        Ok(true)
+    }
+
+    /// Atomically applies a mirrored external ticket upsert (skipping stale projections whose
+    /// RFC 3339 `updated_at` is strictly older than the stored mirrored row) and reconciles its
+    /// `#intake` ready announcement inside one `BEGIN IMMEDIATE` transaction.
+    pub fn apply_mirrored_ticket_upsert(
+        &mut self,
+        ticket: &Ticket,
+        cfg: &TicketsConfig,
+        author: &str,
+    ) -> Result<MirroredUpsertOutcome> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let outcome = match Self::upsert_mirrored_ticket_tx(&tx, ticket, true, &now)? {
+            UpsertTxResult::SkippedStale(existing) => MirroredUpsertOutcome {
+                ticket: existing,
+                skipped_stale: true,
+                intake_announced: false,
+            },
+            UpsertTxResult::Upserted {
+                previous,
+                ticket: stored,
+            } => {
+                let eligible_fields = is_ticket_ready_eligible_fields(&stored, cfg);
+                let was_eligible_fields = previous
+                    .as_ref()
+                    .map(|p| is_ticket_ready_eligible_fields(p, cfg));
+                let intake_announced = Self::sync_intake_announcement_tx(
+                    &tx,
+                    &stored,
+                    eligible_fields,
+                    was_eligible_fields,
+                    author,
+                    cfg.intake_wake,
+                    &now,
+                )?;
+                MirroredUpsertOutcome {
+                    ticket: stored,
+                    skipped_stale: false,
+                    intake_announced,
+                }
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Atomically reconciles an authoritative `event.snapshot` from an external adapter against
+    /// the local `.autobuild/board.db` mirror.
+    ///
+    /// - Protects existing `source = 'local'` rows from overwrite or pruning.
+    /// - Skips strictly older projections (`skipped_stale`) while still counting their IDs as
+    ///   present so they are never pruned.
+    /// - Prunes vanished `source != 'local'` rows not referenced by `builds`; for FK-pinned
+    ///   vanished rows, clears `ticket_intake_announcements` and marks open (`triage`/`icebox`/
+    ///   `ready`) rows `closed` while preserving `updated_at`.
+    pub fn reconcile_mirrored_snapshot(
+        &mut self,
+        tickets: &[Ticket],
+        cfg: &TicketsConfig,
+    ) -> Result<SnapshotReconcileStats> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let mut stats = SnapshotReconcileStats::default();
+        let present_ids: HashSet<&str> = tickets.iter().map(|t| t.id.as_str()).collect();
+
+        for ticket in tickets {
+            let existing_source: Option<String> = tx
+                .query_row(
+                    "SELECT source FROM tickets WHERE id = ?1",
+                    params![ticket.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing_source.as_deref() == Some("local") {
+                stats.local_collision_ids.push(ticket.id.clone());
+                continue;
+            }
+            match Self::upsert_mirrored_ticket_tx(&tx, ticket, true, &now)? {
+                UpsertTxResult::SkippedStale(_) => {
+                    stats.skipped_stale += 1;
+                }
+                UpsertTxResult::Upserted {
+                    previous,
+                    ticket: stored,
+                } => {
+                    stats.upserted += 1;
+                    let eligible_fields = is_ticket_ready_eligible_fields(&stored, cfg);
+                    let was_eligible_fields = previous
+                        .as_ref()
+                        .map(|p| is_ticket_ready_eligible_fields(p, cfg));
+                    if Self::sync_intake_announcement_tx(
+                        &tx,
+                        &stored,
+                        eligible_fields,
+                        was_eligible_fields,
+                        "system",
+                        cfg.intake_wake,
+                        &now,
+                    )? {
+                        stats.announced_ids.push(stored.id);
+                    }
+                }
+            }
+        }
+
+        let existing_mirrored: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, status FROM tickets WHERE source != 'local' ORDER BY id ASC",
+            )?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        for (id, status) in existing_mirrored {
+            if present_ids.contains(id.as_str()) {
+                continue;
+            }
+            let has_build_refs: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM builds WHERE ticket_id = ?1)",
+                params![id],
+                |r| r.get(0),
+            )?;
+            if !has_build_refs {
+                tx.execute("DELETE FROM tickets WHERE id = ?1", params![id])?;
+                stats.pruned += 1;
+            } else {
+                tx.execute(
+                    "DELETE FROM ticket_intake_announcements WHERE ticket_id = ?1",
+                    params![id],
+                )?;
+                if matches!(status.as_str(), "triage" | "icebox" | "ready") {
+                    // Preserve adapter `updated_at` so a ticket reappearing with an older
+                    // upstream timestamp is not permanently skipped as stale.
+                    tx.execute(
+                        "UPDATE tickets SET status = 'closed' WHERE id = ?1",
+                        params![id],
+                    )?;
+                }
+                stats.fk_pinned_ids.push(id);
+            }
+        }
+
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    /// Applies an adapter-pushed `event.ticket_removed` notification to the local mirror without
+    /// breaking `builds.ticket_id` foreign keys or touching `source = 'local'` rows.
+    ///
+    /// When an FK-pinned row is open (`triage`/`icebox`/`ready`), it is marked `closed` while
+    /// preserving its existing `updated_at`.
+    pub fn apply_mirrored_ticket_removed(&mut self, id: &str) -> Result<MirroredRemoveOutcome> {
+        let tx = self.write_tx()?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT source, status FROM tickets WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((source, status)) = existing else {
+            tx.commit()?;
+            return Ok(MirroredRemoveOutcome::NotFound);
+        };
+        if source == "local" {
+            tx.commit()?;
+            return Ok(MirroredRemoveOutcome::IgnoredLocal);
+        }
+        let build_slugs: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT slug FROM builds WHERE ticket_id = ?1 ORDER BY slug ASC")?;
+            stmt.query_map(params![id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !build_slugs.is_empty() {
+            tx.execute(
+                "DELETE FROM ticket_intake_announcements WHERE ticket_id = ?1",
+                params![id],
+            )?;
+            let closed_open_ticket = if matches!(status.as_str(), "triage" | "icebox" | "ready") {
+                // Preserve adapter `updated_at` so a ticket reappearing later is not treated as stale.
+                tx.execute(
+                    "UPDATE tickets SET status = 'closed' WHERE id = ?1",
+                    params![id],
+                )?;
+                true
+            } else {
+                false
+            };
+            tx.commit()?;
+            return Ok(MirroredRemoveOutcome::PinnedByBuilds {
+                build_slugs,
+                closed_open_ticket,
+            });
+        }
+        tx.execute("DELETE FROM tickets WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(MirroredRemoveOutcome::Deleted)
     }
 
     /// Removes a mirrored ticket row if present.
@@ -1578,8 +2001,15 @@ impl Board {
                 )
                 .optional()?;
             tx.execute(
-                "UPDATE tickets SET status = 'in_progress', updated_at = ?2 WHERE id = ?1",
+                "UPDATE tickets
+                 SET status = 'in_progress',
+                     updated_at = CASE WHEN source = 'local' THEN ?2 ELSE updated_at END
+                 WHERE id = ?1",
                 params![tid, now],
+            )?;
+            tx.execute(
+                "DELETE FROM ticket_intake_announcements WHERE ticket_id = ?1",
+                params![tid],
             )?;
             if prev_status.as_deref() == Some("done") {
                 let _ = Self::recompute_local_dependents_tx(&tx, tid, &now)?;
@@ -1739,8 +2169,15 @@ impl Board {
         let mut newly_unblocked = Vec::new();
         if let Some(tid) = ticket_id {
             tx.execute(
-                "UPDATE tickets SET status = 'done', updated_at = ?2 WHERE id = ?1",
+                "UPDATE tickets
+                 SET status = 'done',
+                     updated_at = CASE WHEN source = 'local' THEN ?2 ELSE updated_at END
+                 WHERE id = ?1",
                 params![tid, now],
+            )?;
+            tx.execute(
+                "DELETE FROM ticket_intake_announcements WHERE ticket_id = ?1",
+                params![tid],
             )?;
             tx.execute(
                 "DELETE FROM leases WHERE resource = ?1",
@@ -1836,11 +2273,23 @@ impl Board {
 
             let updated = tx.execute(
                 "UPDATE tickets
-                 SET status = 'ready', updated_at = ?2
+                 SET status = 'ready',
+                     updated_at = CASE WHEN source = 'local' THEN ?2 ELSE updated_at END
                  WHERE id = ?1 AND status = 'in_progress'",
                 params![tid, now],
             )?;
             ticket_reset = updated > 0;
+            if ticket_reset {
+                // Consistent abort -> ready policy across local and external sources:
+                // suppress automatic #intake re-announcement after a manual/Director abort
+                // while leaving later ineligible -> eligible transitions able to announce.
+                tx.execute(
+                    "INSERT OR IGNORE INTO ticket_intake_announcements (ticket_id, announced_at)
+                     SELECT id, ?2 FROM tickets
+                     WHERE id = ?1 AND status = 'ready' AND blockers_resolved = 1",
+                    params![tid, now],
+                )?;
+            }
         }
 
         tx.commit()?;
@@ -2142,9 +2591,42 @@ impl Board {
         attachments: &[Attachment],
         options: PostOptions,
     ) -> Result<Message> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let msg_id = Self::post_message_with_options_tx(
+            &tx,
+            channel_id,
+            thread_id,
+            author,
+            body,
+            attachments,
+            options,
+            &now,
+        )?;
+        tx.commit()?;
+        self.get_message(msg_id)?
+            .context("message missing immediately after insert")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_message_with_options_tx(
+        tx: &Transaction<'_>,
+        channel_id: &str,
+        thread_id: Option<i64>,
+        author: &str,
+        body: &str,
+        attachments: &[Attachment],
+        options: PostOptions,
+        now: &str,
+    ) -> Result<i64> {
         let cid = normalize_channel_id(channel_id);
-        let channel = self
-            .get_channel(&cid)?
+        let channel = tx
+            .query_row(
+                "SELECT * FROM channels WHERE id = ?1",
+                params![cid],
+                row_to_channel,
+            )
+            .optional()?
             .with_context(|| format!("channel not found: #{cid}"))?;
         let mentions = if options.suppress_mentions {
             Vec::new()
@@ -2153,9 +2635,7 @@ impl Board {
         };
         let mentions_json = serde_json::to_string(&mentions)?;
         let attachments_json = serde_json::to_string(attachments)?;
-        let now = now_rfc3339();
 
-        let tx = self.write_tx()?;
         tx.execute(
             "INSERT INTO messages (channel_id, thread_id, author, body, mentions_json, attachments_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -2164,7 +2644,7 @@ impl Board {
         let msg_id = tx.last_insert_rowid();
 
         if author != "system" {
-            Self::advance_cursor_past_own_messages_tx(&tx, author, &cid)?;
+            Self::advance_cursor_past_own_messages_tx(tx, author, &cid)?;
         }
 
         // Determine wake targets triggered by this message.
@@ -2272,9 +2752,7 @@ impl Board {
             )?;
         }
 
-        tx.commit()?;
-        self.get_message(msg_id)?
-            .context("message missing immediately after insert")
+        Ok(msg_id)
     }
 
     pub fn get_message(&self, id: i64) -> Result<Option<Message>> {
@@ -5746,5 +6224,408 @@ Unquoted prose @lead:recovered\r\n";
         board.upsert_mirrored_ticket(&mirror2).unwrap();
         assert!(board.remove_mirrored_ticket("#43").unwrap());
         assert!(board.get_ticket("#43").unwrap().is_none());
+    }
+
+    fn sample_mirrored_ticket(id: &str, status: &str, updated_at: &str) -> Ticket {
+        Ticket {
+            id: id.to_string(),
+            title: format!("Ticket {id}"),
+            body: "Spec".to_string(),
+            status: status.to_string(),
+            target_branch: "main-v2".to_string(),
+            labels: vec!["ready-gate".to_string()],
+            priority: "normal".to_string(),
+            assignees: vec!["alice".to_string()],
+            blocked_by: Vec::new(),
+            blockers_resolved: true,
+            unresolved_blockers: Vec::new(),
+            kind: "work".to_string(),
+            parent_id: None,
+            external_url: Some(format!("https://example.test/issues/{id}")),
+            source: "github".to_string(),
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            updated_at: updated_at.to_string(),
+        }
+    }
+
+    #[test]
+    fn migration_backfills_intake_announcements_and_handles_missing_ready_label() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("board.db");
+
+        // Create a pre-T-24 DB (missing `ticket_intake_announcements`) with tickets covering
+        // all backfill states, then drop the table to simulate pre-T-24 upgrade.
+        {
+            let mut board = Board::open_and_init(&db_path).unwrap();
+            // T-1: ready, unblocked, unleased, HAS ready label
+            board
+                .create_ticket_with_options(
+                    "Pre-upgrade ready with label",
+                    "",
+                    "ready",
+                    "main-v2",
+                    &CreateTicketOptions {
+                        labels: vec!["autobuild-ready".into()],
+                        ..CreateTicketOptions::default()
+                    },
+                )
+                .unwrap();
+            // T-2: blocker (triage)
+            let blocker = board
+                .create_ticket("Blocker", "", "triage", "main-v2")
+                .unwrap();
+            // T-3: ready, BLOCKED by T-2
+            board
+                .create_ticket_with_options(
+                    "Pre-upgrade blocked ready",
+                    "",
+                    "ready",
+                    "main-v2",
+                    &CreateTicketOptions {
+                        labels: vec!["autobuild-ready".into()],
+                        blocked_by: vec![blocker.id.clone()],
+                        ..CreateTicketOptions::default()
+                    },
+                )
+                .unwrap();
+            // T-4: ready, unblocked, actively LEASED
+            let leased = board
+                .create_ticket_with_options(
+                    "Pre-upgrade leased ready",
+                    "",
+                    "ready",
+                    "main-v2",
+                    &CreateTicketOptions {
+                        labels: vec!["autobuild-ready".into()],
+                        ..CreateTicketOptions::default()
+                    },
+                )
+                .unwrap();
+            assert!(
+                board
+                    .acquire_lease(&format!("ticket:{}", leased.id), "build:x", 3600)
+                    .unwrap()
+            );
+            // T-5: ready, unblocked, unleased, MISSING required `ready_label` (Note 1 test)
+            board
+                .create_ticket("Pre-upgrade missing label", "", "ready", "main-v2")
+                .unwrap();
+
+            // Simulate pre-T-24 database state by dropping the new table.
+            board
+                .conn()
+                .execute("DROP TABLE ticket_intake_announcements", [])
+                .unwrap();
+        }
+
+        // Re-opening runs online migration and backfills unblocked unleased `ready` rows.
+        let mut board = Board::open_and_init(&db_path).unwrap();
+        let backfilled: HashSet<String> = {
+            let mut stmt = board
+                .conn()
+                .prepare("SELECT ticket_id FROM ticket_intake_announcements")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<HashSet<_>>>()
+                .unwrap()
+        };
+        assert!(backfilled.contains("T-1"));
+        assert!(!backfilled.contains("T-2"));
+        assert!(!backfilled.contains("T-3"));
+        assert!(!backfilled.contains("T-4"));
+        assert!(backfilled.contains("T-5"));
+
+        let cfg = TicketsConfig {
+            ready_labels: vec!["autobuild-ready".to_string()],
+            ..TicketsConfig::default()
+        };
+
+        // Editing pre-existing eligible ready ticket T-1 must NOT post to #intake.
+        let t1 = board.get_ticket("T-1").unwrap().unwrap();
+        assert!(
+            !board
+                .sync_intake_announcement(&t1, true, Some(true), "user", true)
+                .unwrap()
+        );
+        assert!(
+            board
+                .read_messages(Some("intake"), None, None, 20)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Unblocking pre-existing blocked ready ticket T-3 MUST post once.
+        let (t3_updated, t3_prev) = board
+            .remove_ticket_blocker_returning_previous("T-3", "T-2")
+            .unwrap();
+        let t3_was = is_ticket_ready_eligible_fields(&t3_prev, &cfg);
+        let t3_now = is_ticket_ready_eligible_fields(&t3_updated, &cfg);
+        assert!(!t3_was && t3_now);
+        assert!(
+            board
+                .sync_intake_announcement(&t3_updated, t3_now, Some(t3_was), "user", true)
+                .unwrap()
+        );
+
+        // Note 1: T-5 was backfilled despite missing `autobuild-ready`; updating it to add
+        // `autobuild-ready` transitions ineligible -> eligible and MUST clear the stale backfill
+        // row and announce ONCE, then subsequent edits must NOT re-post.
+        let t5_outcome = board
+            .update_ticket_with_options(
+                "T-5",
+                &UpdateTicketOptions {
+                    labels: Some(vec!["autobuild-ready".into()]),
+                    ..UpdateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        let t5_was = is_ticket_ready_eligible_fields(&t5_outcome.previous, &cfg);
+        let t5_now = is_ticket_ready_eligible_fields(&t5_outcome.ticket, &cfg);
+        assert!(!t5_was && t5_now);
+        assert!(
+            board
+                .sync_intake_announcement(&t5_outcome.ticket, t5_now, Some(t5_was), "user", true)
+                .unwrap()
+        );
+        // Editing T-5 again does NOT re-post.
+        assert!(
+            !board
+                .sync_intake_announcement(&t5_outcome.ticket, true, Some(true), "user", true)
+                .unwrap()
+        );
+
+        let intake_msgs = board.read_messages(Some("intake"), None, None, 20).unwrap();
+        assert_eq!(intake_msgs.len(), 2);
+        assert!(intake_msgs[0].body.contains("T-3"));
+        assert!(intake_msgs[1].body.contains("T-5"));
+    }
+
+    #[test]
+    fn abort_build_suppresses_reannounce_preserves_external_timestamp_and_guards_equal_ts_race() {
+        let dir = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        let cfg = TicketsConfig {
+            source: "github".to_string(),
+            ready_labels: vec!["ready-gate".to_string()],
+            ..TicketsConfig::default()
+        };
+
+        let t1 = "2026-12-01T10:00:00Z";
+        let t2 = "2026-12-01T10:00:05Z";
+        let t3 = "2026-12-01T10:00:10Z";
+        let t4 = "2026-12-01T10:00:15Z";
+
+        let ready_t1 = sample_mirrored_ticket("#10", "ready", t1);
+        let out = board
+            .apply_mirrored_ticket_upsert(&ready_t1, &cfg, "system")
+            .unwrap();
+        assert!(out.intake_announced);
+        assert_eq!(
+            board
+                .read_messages(Some("intake"), None, None, 20)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Start build: mirror moves to in_progress@t1, create_build keeps adapter updated_at (t1)
+        // and clears announcement row.
+        let in_prog_t1 = sample_mirrored_ticket("#10", "in_progress", t1);
+        board.upsert_mirrored_ticket(&in_prog_t1).unwrap();
+        board
+            .create_build(
+                "gh-10",
+                Some("#10"),
+                "main-v2",
+                "ab/gh-10",
+                "/tmp/gh-10",
+                None,
+                10,
+            )
+            .unwrap();
+        let after_start = board.get_ticket("#10").unwrap().unwrap();
+        assert_eq!(after_start.status, "in_progress");
+        assert_eq!(after_start.updated_at, t1);
+
+        // Abort build: resets to ready, keeps adapter updated_at (t1), inserts suppression row.
+        let stats = board
+            .abort_build("gh-10", "director", Some("cancel"))
+            .unwrap();
+        assert!(stats.ticket_reset);
+        let after_abort = board.get_ticket("#10").unwrap().unwrap();
+        assert_eq!(after_abort.status, "ready");
+        assert_eq!(after_abort.updated_at, t1);
+
+        // Note 2 equal-timestamp race: an in-flight `in_progress@t1` watch event arriving
+        // before adapter `ready@t2` write-through must be skipped as stale (keeping `ready`
+        // and keeping suppression intact!).
+        let race_res = board
+            .apply_mirrored_ticket_upsert(&in_prog_t1, &cfg, "system")
+            .unwrap();
+        assert!(race_res.skipped_stale);
+        assert!(!race_res.intake_announced);
+        assert_eq!(board.get_ticket("#10").unwrap().unwrap().status, "ready");
+
+        // Subsequent `ready@t2` from adapter must NOT re-post to #intake.
+        let ready_t2 = sample_mirrored_ticket("#10", "ready", t2);
+        let ready_res = board
+            .apply_mirrored_ticket_upsert(&ready_t2, &cfg, "system")
+            .unwrap();
+        assert!(!ready_res.skipped_stale);
+        assert!(!ready_res.intake_announced);
+        assert_eq!(
+            board
+                .read_messages(Some("intake"), None, None, 20)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Moving ready -> triage -> ready starts a new cycle and announces ONCE.
+        let triage_t3 = sample_mirrored_ticket("#10", "triage", t3);
+        let triage_res = board
+            .apply_mirrored_ticket_upsert(&triage_t3, &cfg, "system")
+            .unwrap();
+        assert!(!triage_res.intake_announced);
+
+        let ready_t4 = sample_mirrored_ticket("#10", "ready", t4);
+        let re_ready_res = board
+            .apply_mirrored_ticket_upsert(&ready_t4, &cfg, "system")
+            .unwrap();
+        assert!(re_ready_res.intake_announced);
+        assert_eq!(
+            board
+                .read_messages(Some("intake"), None, None, 20)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn stale_event_protection_timezone_comparison_and_snapshot_reconciliation_with_fk_pinned_preserve_updated_at()
+     {
+        let dir = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        let cfg = TicketsConfig {
+            source: "github".to_string(),
+            ..TicketsConfig::default()
+        };
+
+        // Local row must never be overwritten or pruned.
+        let local = board
+            .create_ticket("Local row", "", "ready", "main-v2")
+            .unwrap();
+
+        // Seed #20 at 12:00:00Z (same as 14:00:00+02:00).
+        let t20 = sample_mirrored_ticket("#20", "triage", "2026-12-01T12:00:00Z");
+        board
+            .apply_mirrored_ticket_upsert(&t20, &cfg, "system")
+            .unwrap();
+
+        // Incoming 13:59:59+02:00 == 11:59:59Z < 12:00:00Z -> strictly older -> skipped_stale!
+        let stale_tz = sample_mirrored_ticket("#20", "ready", "2026-12-01T13:59:59+02:00");
+        let stale_out = board
+            .apply_mirrored_ticket_upsert(&stale_tz, &cfg, "system")
+            .unwrap();
+        assert!(stale_out.skipped_stale);
+        assert!(!stale_out.intake_announced);
+        assert_eq!(board.get_ticket("#20").unwrap().unwrap().status, "triage");
+
+        // Seed #21 (unreferenced -> will be pruned) and #22 (FK-pinned by build -> closed, keeping updated_at).
+        let t21 = sample_mirrored_ticket("#21", "ready", "2026-12-01T12:00:00Z");
+        let t22 = sample_mirrored_ticket("#22", "ready", "2026-12-01T12:00:00Z");
+        board.upsert_mirrored_ticket(&t21).unwrap();
+        board.upsert_mirrored_ticket(&t22).unwrap();
+        board
+            .create_build(
+                "gh-22",
+                Some("#22"),
+                "main-v2",
+                "ab/gh-22",
+                "/tmp/gh-22",
+                None,
+                10,
+            )
+            .unwrap();
+        // Reset #22 to ready via abort_build so it is an open FK-pinned row.
+        board.abort_build("gh-22", "director", None).unwrap();
+        assert_eq!(
+            board.get_ticket("#22").unwrap().unwrap().updated_at,
+            "2026-12-01T12:00:00Z"
+        );
+
+        // Snapshot includes stale #20 (must NOT be pruned!), colliding local.id (skipped), and
+        // omits #21 (pruned) and #22 (FK-pinned open -> closed, updated_at preserved).
+        let colliding_local = sample_mirrored_ticket(&local.id, "ready", "2026-12-01T13:00:00Z");
+        let stats = board
+            .reconcile_mirrored_snapshot(&[stale_tz, colliding_local], &cfg)
+            .unwrap();
+        assert_eq!(stats.skipped_stale, 1);
+        assert_eq!(stats.pruned, 1);
+        assert_eq!(stats.local_collision_ids, vec![local.id.clone()]);
+        assert_eq!(stats.fk_pinned_ids, vec!["#22".to_string()]);
+
+        // #20 still present & unchanged; #21 deleted; local intact; #22 closed with original updated_at!
+        assert_eq!(board.get_ticket("#20").unwrap().unwrap().status, "triage");
+        assert!(board.get_ticket("#21").unwrap().is_none());
+        assert_eq!(
+            board.get_ticket(&local.id).unwrap().unwrap().source,
+            "local"
+        );
+        let t22_after = board.get_ticket("#22").unwrap().unwrap();
+        assert_eq!(t22_after.status, "closed");
+        assert_eq!(t22_after.updated_at, "2026-12-01T12:00:00Z");
+
+        // apply_mirrored_ticket_removed tests
+        assert_eq!(
+            board.apply_mirrored_ticket_removed("#999").unwrap(),
+            MirroredRemoveOutcome::NotFound
+        );
+        assert_eq!(
+            board.apply_mirrored_ticket_removed(&local.id).unwrap(),
+            MirroredRemoveOutcome::IgnoredLocal
+        );
+        assert_eq!(
+            board.apply_mirrored_ticket_removed("#20").unwrap(),
+            MirroredRemoveOutcome::Deleted
+        );
+        assert!(board.get_ticket("#20").unwrap().is_none());
+
+        // FK-pinned open ticket via apply_mirrored_ticket_removed also preserves updated_at (Note 3).
+        let t22_reopened = sample_mirrored_ticket("#22", "ready", "2026-12-01T12:05:00Z");
+        board.upsert_mirrored_ticket(&t22_reopened).unwrap();
+        assert_eq!(
+            board.apply_mirrored_ticket_removed("#22").unwrap(),
+            MirroredRemoveOutcome::PinnedByBuilds {
+                build_slugs: vec!["gh-22".to_string()],
+                closed_open_ticket: true,
+            }
+        );
+        let t22_closed = board.get_ticket("#22").unwrap().unwrap();
+        assert_eq!(t22_closed.status, "closed");
+        assert_eq!(t22_closed.updated_at, "2026-12-01T12:05:00Z");
+
+        // mark_build_merged_with_unblocked preserves non-local updated_at.
+        let t23 = sample_mirrored_ticket("#23", "in_progress", "2026-12-01T12:10:00Z");
+        board.upsert_mirrored_ticket(&t23).unwrap();
+        let b23 = board
+            .create_build(
+                "gh-23",
+                Some("#23"),
+                "main-v2",
+                "ab/gh-23",
+                "/tmp/gh-23",
+                None,
+                10,
+            )
+            .unwrap();
+        board
+            .mark_build_merged_with_unblocked(&b23.id, "director", "deadbeef")
+            .unwrap();
+        let t23_done = board.get_ticket("#23").unwrap().unwrap();
+        assert_eq!(t23_done.status, "done");
+        assert_eq!(t23_done.updated_at, "2026-12-01T12:10:00Z");
     }
 }

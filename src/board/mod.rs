@@ -212,7 +212,15 @@ impl Board {
     }
 
     fn migrate_inner(&mut self) -> Result<()> {
+        let now = now_rfc3339();
         let tx = self.write_tx()?;
+        // Detect whether `ticket_intake_announcements` is being added for the first time
+        // BEFORE `SCHEMA_SQL` creates it so pre-upgrade ready tickets can be backfilled once.
+        let announcements_table_missing: bool = !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ticket_intake_announcements')",
+            [],
+            |r| r.get(0),
+        )?;
         tx.execute_batch(&tickets_table_ddl("tickets", true))
             .context("failed to ensure tickets table")?;
         tx.execute_batch(SCHEMA_SQL)
@@ -225,6 +233,26 @@ impl Board {
             [],
         )
         .context("failed to create idx_tickets_parent_id")?;
+        if announcements_table_missing {
+            // Backfill unblocked, unleased `ready` tickets so upgrading from a pre-T-24 DB
+            // never re-announces already-ready tickets on edits or initial snapshots, while
+            // leaving blocked or actively leased tickets unbackfilled so later unblocking
+            // still announces once.
+            tx.execute(
+                "INSERT OR IGNORE INTO ticket_intake_announcements (ticket_id, announced_at)
+                 SELECT id, COALESCE(NULLIF(updated_at, ''), ?1)
+                 FROM tickets
+                 WHERE status = 'ready'
+                   AND blockers_resolved = 1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM leases
+                       WHERE resource = 'ticket:' || tickets.id
+                         AND expires_at > ?1
+                   )",
+                rusqlite::params![now],
+            )
+            .context("failed to backfill ticket_intake_announcements")?;
+        }
         let missing = Self::missing_turn_run_columns(&tx)?;
         for (col, decl) in missing {
             tx.execute(
@@ -275,18 +303,20 @@ impl Board {
         tx.execute("ALTER TABLE tickets_new RENAME TO tickets", [])
             .context("failed to rename tickets_new to tickets")?;
 
-        let mut fk_stmt = tx.prepare("PRAGMA foreign_key_check(builds)")?;
-        let violations: Vec<(String, i64, String, i64)> = fk_stmt
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(fk_stmt);
-        if !violations.is_empty() {
-            bail!(
-                "tickets migration failed PRAGMA foreign_key_check(builds): {} violation(s) ({violations:?})",
-                violations.len()
-            );
+        for fk_table in ["builds", "ticket_intake_announcements"] {
+            let mut fk_stmt = tx.prepare(&format!("PRAGMA foreign_key_check({fk_table})"))?;
+            let violations: Vec<(String, i64, String, i64)> = fk_stmt
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(fk_stmt);
+            if !violations.is_empty() {
+                bail!(
+                    "tickets migration failed PRAGMA foreign_key_check({fk_table}): {} violation(s) ({violations:?})",
+                    violations.len()
+                );
+            }
         }
         Ok(())
     }
@@ -317,6 +347,7 @@ impl Board {
     fn schema_is_current(conn: &Connection) -> Result<bool> {
         let has_core_schema: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'counters')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ticket_intake_announcements')
                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_turn_runs_started')
                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_tickets_parent_id')",
             [],
@@ -544,6 +575,34 @@ pub struct TicketMutationOutcome {
 pub struct MergeBuildOutcome {
     pub build: Build,
     pub newly_unblocked: Vec<Ticket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirroredUpsertOutcome {
+    pub ticket: Ticket,
+    pub skipped_stale: bool,
+    pub intake_announced: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotReconcileStats {
+    pub upserted: usize,
+    pub skipped_stale: usize,
+    pub pruned: usize,
+    pub announced_ids: Vec<String>,
+    pub fk_pinned_ids: Vec<String>,
+    pub local_collision_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirroredRemoveOutcome {
+    NotFound,
+    IgnoredLocal,
+    Deleted,
+    PinnedByBuilds {
+        build_slugs: Vec<String>,
+        closed_open_ticket: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -91,6 +91,10 @@ pub enum Commands {
         /// Overwrite existing vendored skills in `.agents/skills/ab-*` and replace existing non-symlink entries in `.claude/skills/ab-*`
         #[arg(long)]
         overwrite_skills: bool,
+
+        /// Validate the configured ticket source / external adapter after initialization
+        #[arg(long)]
+        validate: bool,
     },
 
     /// Start the local reactive supervisor daemon (with foreground TUI by default)
@@ -206,7 +210,7 @@ pub enum Commands {
         timeout: u64,
     },
 
-    /// Manage local bootstrap tickets
+    /// Manage tickets (local Board or configured external adapter)
     Ticket {
         #[command(subcommand)]
         cmd: TicketCmd,
@@ -297,15 +301,15 @@ pub enum TicketCmd {
         /// User-visible label (repeatable)
         #[arg(long = "label")]
         labels: Vec<String>,
-        /// Ticket priority: urgent, high, normal, low
-        #[arg(long, default_value = "normal")]
-        priority: String,
+        /// Ticket priority: urgent, high, normal, low (defaults to `normal` locally)
+        #[arg(long)]
+        priority: Option<String>,
         /// Assigned user handle (repeatable)
         #[arg(long = "assignee")]
         assignees: Vec<String>,
         /// Ticket kind: work (default) or node (integration-branch parent)
-        #[arg(long, default_value = "work")]
-        kind: String,
+        #[arg(long)]
+        kind: Option<String>,
         /// Optional parent `node` ticket ID
         #[arg(long)]
         parent: Option<String>,
@@ -368,6 +372,8 @@ pub enum TicketCmd {
         #[arg(long = "by")]
         by: String,
     },
+    /// Validate the configured ticket source / external adapter
+    Validate,
 }
 
 #[derive(Debug, Subcommand)]
@@ -913,11 +919,60 @@ mod tests {
                 assert_eq!(status, "icebox");
                 assert_eq!(target.as_deref(), Some("main-v2"));
                 assert_eq!(labels, vec!["backend", "core"]);
-                assert_eq!(priority, "high");
+                assert_eq!(priority.as_deref(), Some("high"));
                 assert_eq!(assignees, vec!["alice", "bob"]);
-                assert_eq!(kind, "work");
+                assert_eq!(kind.as_deref(), Some("work"));
                 assert_eq!(parent.as_deref(), Some("T-1"));
                 assert_eq!(blocked_by, vec!["T-2", "T-3"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Plain create omits priority and kind so adapters without those capabilities succeed
+        match parse_cli(&["ab", "ticket", "create", "Plain title"])
+            .unwrap()
+            .command
+        {
+            Commands::Ticket {
+                cmd:
+                    TicketCmd::Create {
+                        title,
+                        priority,
+                        kind,
+                        ..
+                    },
+            } => {
+                assert_eq!(title, "Plain title");
+                assert_eq!(priority, None);
+                assert_eq!(kind, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Validate subcommand and `ab init --validate`
+        assert!(matches!(
+            parse_cli(&["ab", "ticket", "validate"]).unwrap().command,
+            Commands::Ticket {
+                cmd: TicketCmd::Validate
+            }
+        ));
+        match parse_cli(&["ab", "init", "--validate"]).unwrap().command {
+            Commands::Init {
+                overwrite_skills,
+                validate,
+            } => {
+                assert!(!overwrite_skills);
+                assert!(validate);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_cli(&["ab", "init"]).unwrap().command {
+            Commands::Init {
+                overwrite_skills,
+                validate,
+            } => {
+                assert!(!overwrite_skills);
+                assert!(!validate);
             }
             other => panic!("unexpected command: {other:?}"),
         }

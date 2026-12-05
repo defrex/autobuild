@@ -71,6 +71,7 @@ poll_interval_seconds = 30       # hint passed to polling adapters (e.g. github)
 - `source = "github"` resolves the companion `ab-tickets-github` binary in the same directory as the running `ab` binary first, then on `PATH` (unless `command` overrides it).
 - `poll_interval_seconds` must be `>= 5` (validated in `Config::validate`).
 - `create_labels` and `ready_labels` entries must be non-empty and trimmed (`entry == entry.trim()`).
+- `ready_assignee` is compared literally (case-insensitively) against mirrored `assignees` handles during core `#intake` eligibility checks, so external sources should configure a literal user handle today (see the `[OPEN]` identity-resolution note in §3.1 / §5.4).
 - Unknown-key warnings (`config_warnings_from_bytes`) recognize `[tickets]` and `[tickets.github]` and emit targeted 1.x → 2.0 migration hints for camelCase 1.x keys (`createLabels` → `create_labels`, `readyLabels` → `ready_labels`, `readyAssignee` → `ready_assignee`, `createAssignee` → `create_assignee`, `readyState` / `claimedState` / `doneState` → canonical 2.0 statuses or `[tickets.github].state_labels`).
 
 ---
@@ -78,6 +79,10 @@ poll_interval_seconds = 30       # hint passed to polling adapters (e.g. github)
 ## 3. Out-of-Process Stdio NDJSON Adapter Protocol
 
 Autobuild core communicates with external ticket adapters over **line-delimited JSON-RPC 2.0 (NDJSON)** on `stdin` (core → adapter) and `stdout` (adapter → core). Each JSON message is a single UTF-8 line terminated by `\n`. `stderr` is reserved for human-readable adapter logs captured by the supervisor log sink or surfaced on CLI errors.
+
+- **Line-size cap & oversized-line recovery:** NDJSON messages are bounded by `MAX_NDJSON_LINE_BYTES` (**64 MiB**). Full `event.snapshot` payloads must fit within this cap. In streaming watch mode, if an adapter emits a line exceeding 64 MiB, core drains and discards bytes through the next `\n` (or EOF), logs a deduplicated `ProtocolError`, and keeps the watch session alive on the next line. Short-lived CLI RPCs fail cleanly and terminate the child on oversized lines.
+- **Lenient additive decoding:** Core protocol deserialization ignores unknown JSON fields (never `deny_unknown_fields`) and defaults omitted optional/collection fields (such as `diagnostics`, `warnings`, `errors`, `labels`, `assignees`, `blocked_by`, `priority`, `kind`, and `blockers_resolved`) so minimal spec-shaped payloads and future additive protocol extensions decode cleanly.
+- **Clean exit on `stdin` EOF:** Watch-mode adapter processes are spawned in their own process group on Unix (`process_group(0)`) so terminal `SIGINT`/`SIGHUP` signals do not race `ab up`'s graceful `watch.stop` + `shutdown` sequence. Because orphaned watch children only receive `stdin` EOF if `ab up` is `SIGKILL`ed or crashes, adapters **MUST** exit cleanly when `stdin` reaches EOF.
 
 ### 3.1 Handshake & Capabilities (`initialize`)
 
@@ -127,7 +132,9 @@ The adapter validates its config and replies:
 }
 ```
 
-- **Capability enforcement:** If a caller requests an operation requiring an unsupported capability (e.g., setting `--assignees` or `--parent` on an adapter that declares `assignees: false` or `integration_tree: false`), Autobuild core rejects the request cleanly with an error naming the adapter before mutating anything.
+- **Capability enforcement:** If a caller requests a mutating operation requiring an unsupported capability (e.g., setting `--assignees` or `--parent` on an adapter that declares `assignees: false` or `integration_tree: false`), Autobuild core rejects the request cleanly with an error naming the adapter before mutating anything.
+- **Graceful validation degradation (`validate: false`):** If an adapter declares `capabilities.validate = false`, `ab ticket validate` and `ab init --validate` skip the `ticket.validate` RPC after a successful `initialize` handshake and return `ok: true` alongside an actionable warning noting that deep validation is unsupported.
+- **`[OPEN]` Handshake identity resolution:** A follow-up ticket may add an optional `authenticated_user: Option<String>` field to `InitializeResult` (backward-compatible under lenient additive decoding) so core `#intake` eligibility can resolve `[tickets].ready_assignee = "me"` for external adapters.
 
 ### 3.2 Request / Response RPC Methods (Core → Adapter)
 
@@ -158,11 +165,11 @@ The adapter validates its config and replies:
 While watching (`watch.start` active), the adapter pushes JSON-RPC notifications (no `id` field) on `stdout`:
 
 - **`event.snapshot`**: `{ tickets: Ticket[], diagnostics?: string[] }`
-  - Emitted after initial sync (and optionally on periodic reconciliation) so core can reconcile its local mirror cleanly, including removing tickets no longer present upstream.
+  - Emitted after initial sync (and optionally on periodic reconciliation) so core can reconcile its local mirror cleanly. Snapshots are authoritative for `source != 'local'` rows: mirrored rows absent from the snapshot are pruned unless referenced by `builds.ticket_id`, in which case their `ticket_intake_announcements` row is cleared and open rows (`triage`/`icebox`/`ready`) are marked `closed` while preserving their existing `updated_at` (`in_progress`, `done`, and `closed` rows are left untouched). Existing `source = 'local'` rows are never overwritten or pruned.
 - **`event.ticket_upserted`**: `{ ticket: Ticket }`
   - Emitted whenever a ticket is created or changed upstream.
 - **`event.ticket_removed`**: `{ id: string, reason?: string }`
-  - Emitted when a ticket is deleted, transferred out of scope, or quarantined (e.g., malformed multi-state labels).
+  - Emitted when a ticket is deleted, transferred out of scope, or quarantined (e.g., malformed multi-state labels). Applies the same `source = 'local'` protection and FK-pinned `closed` handling (preserving `updated_at`) as snapshot pruning.
 - **`event.diagnostic`**: `{ level: "info" | "warn" | "error", code: string, message: string }`
   - Emitted for operational issues (malformed labels, stale reopen past timeline window, unassigned ready issues under `ready_assignee`, rate-limit cooldown entered/cleared).
 
@@ -198,23 +205,31 @@ The `tickets` table is migrated online (in a `BEGIN IMMEDIATE` transaction prese
   - `external_url TEXT`
   - `source TEXT NOT NULL DEFAULT 'local'`
 
-For `source = "local"`, `Board` computes `blockers_resolved` / `unresolved_blockers` directly from referenced `tickets` rows and validates cycles/node rules inside SQLite transactions. For external adapters, `Board::upsert_mirrored_ticket` stores the adapter's authoritative projection verbatim.
+For `source = "local"`, `Board` computes `blockers_resolved` / `unresolved_blockers` directly from referenced `tickets` rows and validates cycles/node rules inside SQLite transactions. For external adapters, `Board::upsert_mirrored_ticket` stores the adapter's authoritative projection verbatim (always using `ON CONFLICT(id) DO UPDATE`, never `INSERT OR REPLACE`, so foreign-key cascades never clear `ticket_intake_announcements`).
+
+- **Intake deduplication table (`ticket_intake_announcements`):** Stores `(ticket_id TEXT PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE, announced_at TEXT NOT NULL)` to track whether an `#intake` notice has been posted for a ticket's current `ready` cycle across restarts and repeated snapshots. On first migration adding the table, existing unblocked, unleased `status = 'ready'` tickets are backfilled so pre-upgrade tickets are never re-announced on edits or initial snapshots.
+- **Stale-event protection & adapter timestamp isolation:** Watch events (`event.snapshot`, `event.ticket_upserted`) and read write-throughs (`ticket_list`, `ticket_show`) parse RFC 3339 `updated_at` timestamps as UTC instants and skip incoming projections strictly older (`<`) than the stored mirrored row (`skipped_stale`), while still counting stale IDs as present during snapshot reconciliation so they are never pruned. Build lifecycle mutations (`create_build`, `mark_build_merged_with_unblocked`, `abort_build`) and FK-pinned `closed` transitions never overwrite `updated_at` on `source != 'local'` rows with local wall-clock time so clock skew cannot poison stale-event comparisons. Additionally, an incoming `in_progress` event whose timestamp equals (`==`) a mirrored `ready` row on a ticket with an aborted build and no active build/lease is skipped as stale so an in-flight poll racing `abort_build` cannot overwrite `ready` or clear abort suppression (without switching the general `<` rule to `<=`).
 
 ### 4.2 Build Lifecycle Synchronization
 
 | Autobuild Action | Ticket Transition |
 |---|---|
-| `ab build start <id>` | Fetches fresh ticket from adapter (validating it exists and isn't leased), transitions ticket status → `in_progress`, mirrors into `board.db`, and pins the spec in `#build-<slug>`. |
-| `ab merge approve <slug>` | After Git merge commits and Build is marked `merged`, transitions linked ticket → `done` via the adapter (recording any adapter error as a non-fatal post-merge warning rather than rolling back a landed Git merge). |
-| `ab build abort <slug>` | After Build is marked `aborted`, resets an `in_progress` linked ticket → `ready` via the adapter (recording any adapter failure as a warning). |
+| `ab build start <id>` | Fetches fresh ticket from adapter (normalizing ID and failing with an explicit mixed-source error if the ID only exists as a leftover `source = 'local'` row), mirrors into `board.db`, acquires `ticket:<id>` lease, creates worktree, and transitions ticket status → `in_progress`. Definitive RPC failures roll back worktree, branch, and lease cleanly; ambiguous timeout/transport failures attempt a short-timeout best-effort revert to the pre-start status before rollback and surface any revert warning clearly. |
+| `ab merge approve <slug>` | After Git merge commits and Build is marked `merged`, transitions linked ticket → `done` via the adapter and mirrors the result. Any adapter failure never fails or rolls back the landed merge: it is recorded in `MergeApproveResponse.warnings` (serialized in JSON and printed to CLI stderr) and posted as a system warning to `#merges`. |
+| `ab build abort <slug>` | After Build is marked `aborted` and mirrored status resets `in_progress` → `ready` (preserving adapter `updated_at` and suppressing `#intake` re-announcement), resets the linked ticket → `ready` via the adapter and mirrors the result. Any adapter failure is recorded in `BuildAbortResponse.warnings` without failing the committed abort. |
+
+When an external source is active, `Supervisor`'s reactive Director ready-ticket prompt filters out leftover `source = 'local'` rows so stale local tickets are not proposed for dispatch under an external tracker.
 
 ### 4.3 `#intake` Notifications & Reactive Director Wakes
 
-When a ticket transitions into eligible **`ready`** state (either via `ab ticket create/update` or via an adapter-pushed `event.snapshot` / `event.ticket_upserted` where the previous mirrored state was absent or not eligible-ready):
+When a ticket transitions into eligible **`ready`** state (either via `ab ticket create/update/unblock`, `ab merge approve` unblocking a downstream local ticket, or via an adapter-pushed `event.snapshot` / `event.ticket_upserted`):
 
-- **Eligibility check:** `status == "ready"`, carries every label in `[tickets].ready_labels` (case-insensitive), matches `[tickets].ready_assignee` if configured, has `blockers_resolved == true`, and does not already hold an active `ticket:<id>` build lease.
-- **Deduplication:** Core diffs incoming adapter events against the mirrored `tickets` table (and tracks whether an intake notice was already posted for the ticket's current `ready` cycle) so restarts, snapshots, and repeated polls never spam `#intake`.
-- **Routing:** Core posts a concise intake notice to `#intake` (authored by `system` for adapter-pushed events, or the calling actor for CLI writes) with a `ticket:<id>` attachment.
+- **Eligibility check:** `status == "ready"`, carries every label in `[tickets].ready_labels` (case-insensitive), matches `[tickets].ready_assignee` literally (case-insensitive) if configured, has `blockers_resolved == true`, and does not already hold an active `ticket:<id>` build lease.
+- **Deduplication & ready-cycle rules:** Core atomically reconciles `ticket_intake_announcements` inside the same `BEGIN IMMEDIATE` transaction as the `#intake` post so restarts, snapshots, and edits to already-eligible `ready` tickets never spam `#intake`:
+  - Becoming ineligible (leaving `ready`, losing required labels/assignee, becoming blocked, or acquiring a `ticket:<id>` lease) deletes the announcement row so the next eligible `ready` cycle announces once.
+  - Transitioning from an ineligible field state to an eligible field state always clears any stale backfill or abort-suppression row before `INSERT OR IGNORE`, ensuring tickets that later gain required `ready_labels`/`ready_assignee` still announce once.
+  - **`abort -> ready` policy (consistent across local and external sources):** `ab build abort` resets an `in_progress` ticket to `ready` and records a suppression row in `ticket_intake_announcements` so aborting a build does **not** auto-re-announce to `#intake` (preventing unwanted reactive Director re-dispatch). Moving the ticket out of `ready` and back into `ready` starts a new cycle and announces once.
+- **Routing:** Core posts a concise intake notice to `#intake` (authored by `system` for adapter-pushed events and unblocked merge dependents, or the calling actor for CLI writes) with a `ticket:<id>` attachment.
   - When `[tickets].intake_wake = true` (default), the `#intake` post enqueues a `ticket_ready` Wake for `director` (respecting `[director].mode`).
   - When `[tickets].intake_wake = false`, the notice is recorded in `#intake` without waking `director`.
   - Tickets in **`triage`** or **`icebox`** are mirrored silently into `.autobuild/board.db` (immediately visible in `ab ticket list`, TUI, and Web UI) without posting to `#intake` or waking `director`.
@@ -265,7 +280,7 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
   - `"me"` resolves once per adapter process via memoized `GET /user`.
   - Written logins are validated via memoized `GET /repos/{owner}/{repo}/assignees/{login}` and verified post-write.
   - On `ticket.create`, if no explicit `assignees` are supplied and `create_assignee` is configured, it is applied automatically.
-  - When `ready_assignee` is configured, ready eligibility filters to issues assigned to that user, and watch polls emit a bounded `event.diagnostic` naming up to 10 unassigned `ready` issues carrying `ready_labels`.
+  - When `ready_assignee` is configured, ready eligibility filters to issues assigned to that user, and watch polls emit a bounded `event.diagnostic` naming up to 10 unassigned `ready` issues carrying `ready_labels`. (`[OPEN]`: core `#intake` eligibility currently compares `ready_assignee` literally against mirrored `assignees`; configure a literal login for external sources until `InitializeResult` exposes an optional resolved `authenticated_user`.)
 - **Blockers (`blockers: true`):**
   - Stored via GitHub's native issue dependencies endpoints:
     - Read: `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by`
@@ -292,7 +307,7 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 ## 6. CLI, TUI & Web UI Surface
 
 - **CLI (`ab ticket`):**
-  - `ab ticket create <title> [--body <text>] [--status triage|icebox|ready|...] [--target <branch>] [--label <l>...] [--priority urgent|high|normal|low] [--assignee <u>...] [--kind work|node] [--parent <id>] [--blocked-by <id>...]`
+  - `ab ticket create <title> [--body <text>] [--status triage|icebox|ready|...] [--target <branch>] [--label <l>...] [--priority urgent|high|normal|low] [--assignee <u>...] [--kind work|node] [--parent <id>] [--blocked-by <id>...]` (`--priority` and `--kind` are optional and omitted on the wire unless explicitly provided, defaulting locally to `normal` / `work` so plain creation succeeds against adapters declaring `priority: false` or `integration_tree: false`)
   - `ab ticket list [--status <status>] [--all]` (default omits `done`/`closed`; `--status icebox` lists parked items cleanly)
   - `ab ticket show <id>` (displays status, priority, labels, assignees, blockers, kind/parent, external URL, and body)
   - `ab ticket update <id> [--title ...] [--body ...] [--status ...] [--target ...] [--labels <csv>] [--priority ...] [--assignees <csv>] [--kind work|node] [--parent <id> | --clear-parent]`
