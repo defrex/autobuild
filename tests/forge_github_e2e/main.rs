@@ -557,15 +557,24 @@ fn pr_lifecycle_discovery_etag_ci_reviews_and_director_merge() {
     assert_eq!(count_msgs(&root, "build-feat", "CI failed"), 1);
     assert_eq!(count_msgs(&root, "build-feat", "CI passed"), 1);
 
-    // 4. A human review wakes the Lead; a bot comment is recorded but suppressed.
+    // 4. A human review wakes the Lead; a bot comment, and an agent-tagged comment from the
+    // human's own login (forge.md §7.1), are recorded but suppressed.
     {
         let mut st = h.mock.state();
-        st.issue_comments.get_mut(&1).unwrap().push(comment(
+        let comments = st.issue_comments.get_mut(&1).unwrap();
+        comments.push(comment(
             501,
             "Automated coverage report",
             "ci-bot[bot]",
             "Bot",
             "2026-01-02T00:00:00Z",
+        ));
+        comments.push(comment(
+            502,
+            "🤖 Autobuild · lead · feat\nAddressed in abc1234",
+            "alice",
+            "User",
+            "2026-01-02T12:00:00Z",
         ));
         st.reviews.insert(
             1,
@@ -592,11 +601,17 @@ fn pr_lifecycle_discovery_etag_ci_reviews_and_director_merge() {
         &root,
         "review:1:issue_comment:501"
     )));
+    assert!(wait_until(WAIT, || seen_key(
+        &root,
+        "review:1:issue_comment:502"
+    )));
     h.settle();
     for ch in ["build-feat", "merges", "escalations", "general"] {
         assert_eq!(count_msgs(&root, ch, "ci-bot"), 0, "{ch}");
         assert_eq!(count_msgs(&root, ch, "coverage report"), 0, "{ch}");
+        assert_eq!(count_msgs(&root, ch, "Addressed in"), 0, "{ch}");
     }
+    assert_eq!(wakes_from(&root, "lead:feat", "Addressed in"), 0);
     assert_eq!(count_msgs(&root, "build-feat", "Please rename foo"), 1);
 
     let main_before = run_git(&root, &["rev-parse", "main"]);

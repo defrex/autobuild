@@ -2591,12 +2591,36 @@ fn pr_review_wakes_lead_suppresses_bots_and_neutralizes_mentions() {
             "https://forge.example/@lead:other",
         ),
     );
+    // forge.md §7.1: an agent-tagged post from the human's own login.
+    let mut agent = review_event(
+        "r4",
+        "alice",
+        false,
+        "agent self-post",
+        "https://forge.example/r4",
+    );
+    agent["params"]["agent_authored"] = json!(true);
+    append_jsonl(&events, &agent);
     assert!(wait_until(Duration::from_secs(20), || count_msgs(
         &root,
         "build-feat",
         "mallory"
     ) == 1));
     sentinel(&root, &events, "f4-sentinel");
+    for ch in ["build-feat", "director", "escalations"] {
+        assert_eq!(
+            count_msgs(&root, ch, "agent self-post"),
+            0,
+            "agent-authored suppressed in #{ch}"
+        );
+    }
+    // Every Lead wake is attributable to a human post (r1, r3): none from r4.
+    assert_eq!(
+        wake_count(&root, "lead:feat") - lead0,
+        wakes_from(&root, "lead:feat", "please rename") + wakes_from(&root, "lead:feat", "mallory"),
+    );
+    assert_eq!(wakes_from(&root, "lead:feat", "please rename"), 1);
+    assert!(board(&root).forge_event_seen("review:42:r4").unwrap());
     assert_eq!(
         count_msgs(&root, "build-feat", "bot noise"),
         0,

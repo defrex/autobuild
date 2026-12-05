@@ -363,6 +363,10 @@ pub struct EventPrReview {
     pub state: Option<ReviewState>,
     pub author: String,
     pub author_is_bot: bool,
+    /// The body carries the Autobuild agent attribution on its first line
+    /// (`docs/design/forge.md` §7.1). Additive: absent decodes as `false`.
+    /// Hosts record such events without posting or waking anyone.
+    pub agent_authored: bool,
     pub body_excerpt: String,
     pub url: Option<String>,
 }
@@ -626,6 +630,18 @@ mod tests {
         };
         assert_eq!(r.state, Some(ReviewState::ChangesRequested));
         assert_eq!(r.kind, ReviewKind::Review);
+        assert!(!r.agent_authored, "absent agent_authored decodes as false");
+
+        let ev = round_trip_event(
+            EVENT_PR_REVIEW,
+            json!({"branch": "ab/x", "pr_number": 42, "event_id": "r2", "kind": "comment",
+                   "author": "alice", "author_is_bot": false, "agent_authored": true,
+                   "body_excerpt": "Fixed"}),
+        );
+        let ForgeEvent::PrReview(r) = ev else {
+            panic!()
+        };
+        assert!(r.agent_authored);
 
         let ev = round_trip_event(
             EVENT_PR_MERGED,

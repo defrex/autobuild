@@ -379,8 +379,11 @@ fn route_pr_review(
             .unwrap_or_else(|| build.branch.clone()),
         ev.event_id
     );
-    // Bot activity is recorded without a post, so toggling the setting later never replays it.
-    let posts = if ctx.config.forge.github.ignore_bot_comments && ev.author_is_bot {
+    // Agent-authored posts (forge.md §7.1, always) and suppressed bot activity are recorded
+    // without a post or wake, so a replay or toggling the bot setting later never surfaces them.
+    let silent =
+        ev.agent_authored || (ctx.config.forge.github.ignore_bot_comments && ev.author_is_bot);
+    let posts = if silent {
         Vec::new()
     } else {
         let state = ev
