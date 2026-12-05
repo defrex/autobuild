@@ -12,6 +12,7 @@ use super::*;
 use crate::board::lifecycle::{
     LaunchSpec, ProcessIdentity, PromptDelivery, SessionSource, SpecialistLaunch,
 };
+use crate::board::now_rfc3339;
 use crate::supervisor::orphan::RecordingSignaller;
 use crate::supervisor::orphan::tests::{Entry, Fixture, ME, TURN, p};
 
@@ -256,6 +257,66 @@ fn reconcile_proven_dead_without_footer_is_orphaned_and_appends_footer() {
         "write lease released"
     );
     assert!(sig.sent().is_empty());
+}
+
+/// Moves `turn_id`'s `started_at` back by `secs` (keeps nanosecond RFC 3339 precision).
+fn backdate(e: &Env, turn_id: &str, secs: i64) {
+    let started = (Utc::now() - chrono::TimeDelta::seconds(secs)).to_rfc3339();
+    e.board
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET started_at = ?2 WHERE id = ?1",
+            params![turn_id, started],
+        )
+        .unwrap();
+}
+
+/// The reconciliation footer and the finalized `turn_runs` row agree on the wall-clock
+/// duration and end time, and `ended_at − started_at == duration_ms`.
+fn assert_footer_matches_row(e: &Env, turn_id: &str, min_ms: i64) {
+    let t = e.turn(turn_id);
+    let footer = read_authoritative_footer(&e.transcript(turn_id))
+        .unwrap()
+        .expect("reconciliation footer");
+    let dur = t.duration_ms.expect("turn_runs.duration_ms written");
+    assert!(dur >= min_ms, "duration_ms {dur} < {min_ms}");
+    assert_eq!(footer.duration_ms as i64, dur);
+    assert_eq!(Some(footer.ended.as_str()), t.ended_at.as_deref());
+    let ts = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+    assert_eq!(
+        (ts(t.ended_at.as_deref().unwrap()) - ts(&t.started_at)).num_milliseconds(),
+        dur
+    );
+    let text = fs::read_to_string(e.transcript(turn_id)).unwrap();
+    assert!(!text.contains("duration_ms=0\n"), "{text}");
+}
+
+#[test]
+fn reconcile_proven_dead_footer_and_row_share_wall_clock_duration() {
+    let mut e = env();
+    e.coder_turn(TURN, 500, Some("sess-1"));
+    backdate(&e, TURN, 90);
+    let fx = Fixture::new();
+    let report = e.startup(&fx, &RecordingSignaller::new());
+    assert_eq!(report.finalized.len(), 1, "{report:?}");
+    assert_footer_matches_row(&e, TURN, 90_000);
+}
+
+#[test]
+fn append_footer_if_missing_round_trips_duration_and_end() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("t.log");
+    fs::write(&path, "# Autobuild Turn Transcript\n=== STREAM ===\nout|x").unwrap();
+    let ended = "2026-12-05T01:02:03.456789+00:00";
+    assert!(append_footer_if_missing(&path, "orphaned", 90_123, ended).unwrap());
+    let f = read_authoritative_footer(&path).unwrap().unwrap();
+    assert_eq!(f.interrupted.as_deref(), Some("orphaned"));
+    assert_eq!(f.exit_code, -1);
+    assert!(!f.timed_out);
+    assert_eq!(f.duration_ms, 90_123);
+    assert_eq!(f.ended, ended);
+    // A complete footer is never appended twice.
+    assert!(!append_footer_if_missing(&path, "orphaned", 1, ended).unwrap());
 }
 
 /// (name, override now, turn launched on, expected successor mode, expected reason)
@@ -638,6 +699,23 @@ fn assume_dead_applies_to_unverifiable_without_resume() {
         text.contains("interrupted: assumed-dead (manual: director)"),
         "{text}"
     );
+}
+
+#[test]
+fn assume_dead_writes_wall_clock_duration_to_row_and_footer() {
+    let mut e = env();
+    let fx = Fixture::new();
+    held(&mut e, &fx);
+    backdate(&e, TURN, 90);
+    e.board
+        .insert_reconcile_requests(&[TURN.to_string()], "director", "box was wiped")
+        .unwrap();
+    let report = e.tick(&fx, &RecordingSignaller::new());
+    assert_eq!(report.applied.len(), 1, "{report:?}");
+    let t = e.turn(TURN);
+    assert_eq!(t.outcome_cause.as_deref(), Some("assumed-dead"));
+    assert!(t.duration_ms.is_some_and(|d| d > 0), "{:?}", t.duration_ms);
+    assert_footer_matches_row(&e, TURN, 90_000);
 }
 
 /// #749 (a), fixture variant: a verified live member that WOULD die on TERM refuses the batch

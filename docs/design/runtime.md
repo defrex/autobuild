@@ -214,7 +214,7 @@ Every turn produces:
     ```
     - `interrupted:` is written for a shutdown or lease-loss cancel.
     - A timeout or liveness cancel writes `timed_out=true` plus a `cancel:` line. Plain wall-clock expiry writes `timed_out=true` with no `cancel:` line.
-    - Reconciliation appends its own block when no complete footer exists: `interrupted: orphaned`, or `interrupted: assumed-dead (manual: <actor>)`, with `exit_code: -1 timed_out=false`.
+    - Reconciliation appends its own block when no complete footer exists: `interrupted: orphaned`, or `interrupted: assumed-dead (manual: <actor>)`, with `exit_code: -1 timed_out=false`. Its `duration_ms` is the wall-clock time from the turn's launch (`started_at`) to its reconciliation, and its `ended` is the reconciliation time; both are identical to the finalized `turn_runs` row (`duration_ms`, `ended_at`). For a turn orphaned by a supervisor crash this **includes supervisor downtime**, so it is an upper bound on how long the agent actually ran, not a measured run time.
     - **Authoritative footer.** The authoritative footer is the **last** `=== FOOTER ===` block that has exactly one `exit_code:` line and one valid `ended:` line, has its known keys only in grammar order, and ends with `\n` with nothing after it. A truncated or garbled last block is ignored, and legacy v1 footers still parse.
     - **Outcome precedence** (shared by live workers and reconciliation):
       1. `interrupted:` present → `interrupted`, with that cause. This holds even with `timed_out=true` or a non-zero exit, since a shutdown kill produces both.
@@ -276,7 +276,7 @@ Turns that Autobuild **interrupts** resume their native CLI session instead, so 
   `codex exec resume` rejects some `exec` flags (`-s/--sandbox`, `-C/--cd`, `--add-dir`, `-p/--profile`, `--oss`, `--local-provider`, `--color`). Role args containing them make the resumed invocation fail, which triggers the single fresh retry. Args are never filtered.
   
   Resumed turns use the same model, env contract, cwd, and `turn_timeout_seconds` as a fresh turn. They get a **continuation prompt** instead of the full rebuilt prompt, made of:
-  - an interruption notice: the old turn ID, the cause, the elapsed time, the new `AB_TURN_ID`, and a reminder to check `git status`/`git diff` for uncommitted work first;
+  - an interruption notice: the old turn ID, the cause, how long the interrupted turn ran (`turn_runs.duration_ms`; for a reconciled turn this wall-clock span includes any supervisor downtime) and when it ended, the new `AB_TURN_ID`, and a reminder to check `git status`/`git diff` for uncommitted work first;
   - `## Updated Assignment`, when `ab spawn` supplied a new `--prompt`;
   - the Board delta the session has not yet seen.
   

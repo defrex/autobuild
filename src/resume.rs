@@ -144,6 +144,8 @@ pub struct ChannelDelta {
 pub struct ContinuationInput<'a> {
     pub prev_turn_id: &'a str,
     pub cause: Option<&'a str>,
+    /// How long the interrupted turn ran (`turn_runs.duration_ms`).
+    pub elapsed_ms: Option<i64>,
     pub ended_at: Option<&'a str>,
     pub new_turn_id: &'a str,
     pub updated_assignment: Option<&'a str>,
@@ -183,12 +185,16 @@ pub fn compose_continuation_prompt(input: &ContinuationInput<'_>) -> String {
     let mut out = String::new();
     out.push_str("# Autobuild: session resumed\n\n");
     out.push_str(&format!(
-        "Your previous turn `{}` was interrupted{}{}. This is a new turn: `AB_TURN_ID={}`.\n",
+        "Your previous turn `{}` was interrupted{}{}{}. This is a new turn: `AB_TURN_ID={}`.\n",
         input.prev_turn_id,
         input.cause.map(|c| format!(" ({c})")).unwrap_or_default(),
         input
+            .elapsed_ms
+            .map(|ms| format!(" after {}", crate::duration_fmt::format_elapsed_ms(ms)))
+            .unwrap_or_default(),
+        input
             .ended_at
-            .map(|t| format!(" at {t}"))
+            .map(|t| format!(" (ended {t})"))
             .unwrap_or_default(),
         input.new_turn_id
     ));
