@@ -4237,7 +4237,6 @@ commands = [
         .env("AB_BUILD", "stale-build")
         .env("AB_BUILD_BRANCH", "ab/stale")
         .env("AB_TARGET_BRANCH", "stale-target")
-        .env("AB_REPO_ROOT", "/nonexistent/stale-repo")
         .output()
         .expect("spawn ab verify child-1");
     assert!(
@@ -4277,7 +4276,6 @@ commands = [
         .env("AB_BUILD", "stale-build")
         .env("AB_BUILD_BRANCH", "ab/stale")
         .env("AB_TARGET_BRANCH", "stale-target")
-        .env("AB_REPO_ROOT", "/nonexistent/stale-repo")
         .output()
         .expect("spawn ab verify parent");
     assert!(
@@ -4414,7 +4412,6 @@ runner = "cmd:{script}"
         .env("AB_BUILD", "stale-build")
         .env("AB_BUILD_BRANCH", "ab/stale")
         .env("AB_TARGET_BRANCH", "stale-target")
-        .env("AB_REPO_ROOT", "/nonexistent/stale-repo")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()

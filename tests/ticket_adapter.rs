@@ -1498,6 +1498,7 @@ fn hostile_parent_ab_env_never_reaches_live_board_or_adapter_children() {
             .env("AB_BUILD", "stale-build")
             .env("AB_BUILD_BRANCH", "ab/stale")
             .env("AB_TARGET_BRANCH", "stale-target")
+            .env("AB_ACTOR", "coder:stale")
             .env("AB_ROLE", "coder")
             .env("AB_TURN_ID", "trn_stale")
             .env("AB_SOME_FUTURE_VAR", "leak")

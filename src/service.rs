@@ -141,12 +141,42 @@ pub struct BriefingResponse {
     pub briefing: Option<String>,
 }
 
+/// Reads an environment variable, treating unset, empty, and non-UTF-8 values as absent.
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Resolves the acting identity for an environment-derived [`Service`].
+///
+/// Empty values count as unset. Without `AB_ACTOR` the actor is `user`, but a process carrying an
+/// Autobuild turn identity (`AB_TURN_ID` or `AB_ROLE`) may never act as `user`, whether by default
+/// or via an explicit `AB_ACTOR=user`.
+pub(crate) fn resolve_actor(
+    ab_actor: Option<&str>,
+    ab_turn_id: Option<&str>,
+    ab_role: Option<&str>,
+) -> Result<String> {
+    let non_empty = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(str::to_string);
+    let actor = non_empty(ab_actor).unwrap_or_else(|| "user".to_string());
+    if actor == "user" && (non_empty(ab_turn_id).is_some() || non_empty(ab_role).is_some()) {
+        bail!(
+            "refusing to act as `user`: this process carries an Autobuild turn identity \
+             (AB_TURN_ID/AB_ROLE). Agent turns may not post as the human."
+        );
+    }
+    Ok(actor)
+}
+
 impl Service {
     pub fn from_env(cwd: &Path) -> Result<Self> {
         let repo_root = git::resolve_main_repo_root(cwd)?;
+        let actor = resolve_actor(
+            env_nonempty("AB_ACTOR").as_deref(),
+            env_nonempty("AB_TURN_ID").as_deref(),
+            env_nonempty("AB_ROLE").as_deref(),
+        )?;
+        let build_context = env_nonempty("AB_BUILD");
         let config = Config::load(&repo_root)?;
-        let actor = std::env::var("AB_ACTOR").unwrap_or_else(|_| "user".to_string());
-        let build_context = std::env::var("AB_BUILD").ok().filter(|s| !s.is_empty());
         Ok(Self {
             repo_root,
             config,
@@ -1864,4 +1894,48 @@ pub fn parse_duration_seconds(input: &str) -> Result<i64> {
     }
     s.parse::<i64>()
         .with_context(|| format!("invalid duration `{input}` (use e.g. `30s`, `5m`, `1h`)"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_actor;
+
+    #[test]
+    fn resolve_actor_defaults_to_user_without_turn_markers() {
+        assert_eq!(resolve_actor(None, None, None).unwrap(), "user");
+        assert_eq!(resolve_actor(Some(""), Some(""), Some("")).unwrap(), "user");
+    }
+
+    #[test]
+    fn resolve_actor_uses_explicit_actor() {
+        assert_eq!(
+            resolve_actor(Some("coder:x"), Some("trn_1"), Some("coder")).unwrap(),
+            "coder:x"
+        );
+        assert_eq!(
+            resolve_actor(Some("director"), None, Some("director")).unwrap(),
+            "director"
+        );
+    }
+
+    #[test]
+    fn resolve_actor_refuses_default_user_inside_turn() {
+        let err = resolve_actor(None, Some("trn_1"), None).unwrap_err();
+        assert!(
+            err.to_string().contains("refusing to act as `user`"),
+            "{err}"
+        );
+        assert!(resolve_actor(None, None, Some("coder")).is_err());
+    }
+
+    #[test]
+    fn resolve_actor_treats_empty_actor_as_unset() {
+        assert!(resolve_actor(Some(""), Some("trn_1"), None).is_err());
+    }
+
+    #[test]
+    fn resolve_actor_refuses_explicit_user_inside_turn() {
+        assert!(resolve_actor(Some("user"), None, Some("coder")).is_err());
+        assert!(resolve_actor(Some("user"), Some("trn_1"), None).is_err());
+    }
 }

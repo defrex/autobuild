@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -69,14 +70,148 @@ fn git_stdout(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Resolves the main repository root (even when invoked from inside a linked Git worktree).
+/// Why an inherited `AB_REPO_ROOT` was refused for the current directory.
+#[derive(Debug)]
+pub enum MismatchReason {
+    /// `AB_REPO_ROOT` names a path that does not exist.
+    NotFound,
+    /// `AB_REPO_ROOT` could not be resolved to a directory for another reason (permission
+    /// denied, symlink loop, a non-directory path component, a regular file, ...).
+    Inaccessible(std::io::Error),
+    /// The current directory belongs to a different Git repository.
+    DifferentRepo { cwd_repo_root: PathBuf },
+    /// The current directory is not inside any Git repository and is not `AB_REPO_ROOT` itself.
+    NotAGitRepo { discovery_error: String },
+    /// The current directory is outside Git and could not itself be resolved.
+    CwdInaccessible(std::io::Error),
+}
+
+/// Typed error returned when an inherited `AB_REPO_ROOT` does not match the repository of the
+/// current directory. Raised before any configuration load, board open, or file write so a
+/// process that inherited an Autobuild turn's environment in a scratch directory cannot touch the
+/// live board.
+#[derive(Debug)]
+pub struct RepoRootMismatchError {
+    pub env_root: PathBuf,
+    pub cwd: PathBuf,
+    pub reason: MismatchReason,
+}
+
+impl fmt::Display for RepoRootMismatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason = match &self.reason {
+            MismatchReason::NotFound => "AB_REPO_ROOT does not exist".to_string(),
+            MismatchReason::Inaccessible(err) => {
+                format!("AB_REPO_ROOT could not be resolved: {err}")
+            }
+            MismatchReason::DifferentRepo { cwd_repo_root } => format!(
+                "current directory belongs to repository {}",
+                cwd_repo_root.display()
+            ),
+            MismatchReason::NotAGitRepo { discovery_error } => {
+                let first = discovery_error
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("git discovery failed");
+                format!("current directory is not in a git repository ({first})")
+            }
+            MismatchReason::CwdInaccessible(err) => {
+                format!("current directory could not be resolved: {err}")
+            }
+        };
+        write!(
+            f,
+            "refusing to run: inherited AB_REPO_ROOT={} does not match the repository at the \
+             current directory {} ({reason}). This usually means ab inherited an Autobuild agent \
+             turn's environment in a scratch directory. To use a board here, run with \
+             AB_REPO_ROOT unset or set to this directory (e.g. AB_REPO_ROOT=\"$PWD\" ab init). \
+             AB_REPO_ROOT=\"$PWD\" only works if this directory is the root of its own git \
+             repository or is not inside any git repository. Inside another repo's tree, use an \
+             independent temp dir (mktemp -d) or run git init here first. To use {}, run from \
+             inside that repository.",
+            self.env_root.display(),
+            self.cwd.display(),
+            self.env_root.display(),
+        )
+    }
+}
+
+impl std::error::Error for RepoRootMismatchError {}
+
+/// Resolves the main repository root (even when invoked from inside a linked Git worktree),
+/// honoring an inherited `AB_REPO_ROOT` only when it matches the current directory's repository.
 pub fn resolve_main_repo_root(start: &Path) -> Result<PathBuf> {
-    if let Ok(env_root) = std::env::var("AB_REPO_ROOT") {
-        let p = PathBuf::from(env_root);
-        if p.exists() {
-            return Ok(p);
+    resolve_main_repo_root_with(start, std::env::var_os("AB_REPO_ROOT").as_deref())
+}
+
+/// Pure form of [`resolve_main_repo_root`] taking the `AB_REPO_ROOT` value explicitly.
+///
+/// 1. `env_root` unset or empty: discover the main root from `start` via Git.
+/// 2. `env_root` cannot be resolved to a directory: refuse.
+/// 3. `start` is inside a Git repository: allow only if its main root is `env_root`.
+/// 4. `start` is outside Git: allow only if `start` is `env_root` itself (explicit opt-in for a
+///    non-Git scratch board).
+///
+/// Comparisons use canonical paths; on success `env_root` is returned verbatim.
+pub fn resolve_main_repo_root_with(start: &Path, env_root: Option<&OsStr>) -> Result<PathBuf> {
+    let Some(env_root) = env_root.filter(|v| !v.is_empty()) else {
+        return discover_main_repo_root(start);
+    };
+    let env_path = PathBuf::from(env_root);
+    let refuse = |reason: MismatchReason| -> anyhow::Error {
+        RepoRootMismatchError {
+            env_root: env_path.clone(),
+            cwd: start.to_path_buf(),
+            reason,
+        }
+        .into()
+    };
+
+    let canonical_env = match env_path.canonicalize() {
+        Ok(p) => p,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(refuse(MismatchReason::NotFound));
+        }
+        Err(err) => return Err(refuse(MismatchReason::Inaccessible(err))),
+    };
+    if !canonical_env.is_dir() {
+        return Err(refuse(MismatchReason::Inaccessible(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "not a directory",
+        ))));
+    }
+
+    match discover_main_repo_root(start) {
+        Ok(cwd_root) => {
+            let canonical_cwd_root = cwd_root.canonicalize().unwrap_or_else(|_| cwd_root.clone());
+            if canonical_cwd_root == canonical_env {
+                Ok(env_path)
+            } else {
+                Err(refuse(MismatchReason::DifferentRepo {
+                    cwd_repo_root: cwd_root,
+                }))
+            }
+        }
+        Err(discovery_err) => {
+            let canonical_start = match start.canonicalize() {
+                Ok(p) => p,
+                Err(err) => return Err(refuse(MismatchReason::CwdInaccessible(err))),
+            };
+            if canonical_start == canonical_env {
+                Ok(env_path)
+            } else {
+                Err(refuse(MismatchReason::NotAGitRepo {
+                    discovery_error: format!("{discovery_err:#}"),
+                }))
+            }
         }
     }
+}
+
+/// Discovers the main repository root from `start` using Git's common directory, ignoring the
+/// environment.
+fn discover_main_repo_root(start: &Path) -> Result<PathBuf> {
     let common_dir = git_stdout(start, &["rev-parse", "--git-common-dir"])?;
     let common_path = {
         let raw = PathBuf::from(&common_dir);
@@ -464,6 +599,202 @@ mod tests {
         git_ok(root, &["add", "."]);
         git_ok(root, &["commit", "-m", "initial"]);
         tmp
+    }
+
+    fn mismatch(err: &anyhow::Error) -> &RepoRootMismatchError {
+        err.downcast_ref::<RepoRootMismatchError>()
+            .unwrap_or_else(|| panic!("expected RepoRootMismatchError, got: {err:#}"))
+    }
+
+    fn canon(p: &Path) -> PathBuf {
+        p.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn repo_root_unset_or_empty_env_discovers_from_cwd() {
+        let repo = init_repo();
+        let sub = repo.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        for env in [None, Some(OsStr::new(""))] {
+            let got = resolve_main_repo_root_with(&sub, env).unwrap();
+            assert_eq!(canon(&got), canon(repo.path()));
+        }
+    }
+
+    #[test]
+    fn repo_root_env_matching_repo_root_or_subdir_is_returned_verbatim() {
+        let repo = init_repo();
+        let sub = repo.path().join("a/b");
+        fs::create_dir_all(&sub).unwrap();
+        // A non-canonical spelling of the root must come back exactly as given.
+        let spelled = repo.path().join("a/..");
+        for cwd in [repo.path(), sub.as_path()] {
+            let got = resolve_main_repo_root_with(cwd, Some(spelled.as_os_str())).unwrap();
+            assert_eq!(got, spelled);
+        }
+    }
+
+    #[test]
+    fn repo_root_env_allows_linked_worktrees_inside_and_outside_root() {
+        let repo = init_repo();
+        let root = repo.path();
+        let inside = root.join(".autobuild/worktrees/x");
+        fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        git_ok(
+            root,
+            &["worktree", "add", "-b", "ab/x", inside.to_str().unwrap()],
+        );
+        let outside_tmp = TempDir::new().unwrap();
+        let outside = outside_tmp.path().join("wt");
+        git_ok(
+            root,
+            &["worktree", "add", "-b", "ab/y", outside.to_str().unwrap()],
+        );
+        let inside_sub = inside.join("deeper");
+        fs::create_dir(&inside_sub).unwrap();
+        for cwd in [&inside, &inside_sub, &outside] {
+            let got = resolve_main_repo_root_with(cwd, Some(root.as_os_str()))
+                .unwrap_or_else(|e| panic!("{}: {e:#}", cwd.display()));
+            assert_eq!(got, root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_root_env_through_symlink_is_allowed() {
+        let repo = init_repo();
+        let links = TempDir::new().unwrap();
+        let link = links.path().join("live");
+        std::os::unix::fs::symlink(repo.path(), &link).unwrap();
+        let got = resolve_main_repo_root_with(repo.path(), Some(link.as_os_str())).unwrap();
+        assert_eq!(got, link);
+    }
+
+    #[test]
+    fn repo_root_env_for_different_repo_is_refused() {
+        let live = init_repo();
+        let scratch = init_repo();
+        let err =
+            resolve_main_repo_root_with(scratch.path(), Some(live.path().as_os_str())).unwrap_err();
+        match &mismatch(&err).reason {
+            MismatchReason::DifferentRepo { cwd_repo_root } => {
+                assert_eq!(canon(cwd_repo_root), canon(scratch.path()));
+            }
+            other => panic!("unexpected reason {other:?}"),
+        }
+        let text = err.to_string();
+        assert!(
+            text.contains("refusing to run: inherited AB_REPO_ROOT="),
+            "{text}"
+        );
+        assert!(
+            text.contains("current directory belongs to repository"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn repo_root_env_with_nested_repo_inside_env_root_is_refused() {
+        let live = init_repo();
+        let nested = live.path().join("target/tmp/scratch");
+        fs::create_dir_all(&nested).unwrap();
+        git_ok(&nested, &["init", "-b", "main"]);
+        let err = resolve_main_repo_root_with(&nested, Some(live.path().as_os_str())).unwrap_err();
+        assert!(
+            matches!(mismatch(&err).reason, MismatchReason::DifferentRepo { .. }),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn repo_root_env_equal_to_non_git_cwd_is_allowed() {
+        let scratch = TempDir::new().unwrap();
+        let got =
+            resolve_main_repo_root_with(scratch.path(), Some(scratch.path().as_os_str())).unwrap();
+        assert_eq!(got, scratch.path());
+    }
+
+    #[test]
+    fn repo_root_env_different_from_non_git_cwd_is_refused() {
+        let live = init_repo();
+        let scratch = TempDir::new().unwrap();
+        let err =
+            resolve_main_repo_root_with(scratch.path(), Some(live.path().as_os_str())).unwrap_err();
+        assert!(
+            matches!(mismatch(&err).reason, MismatchReason::NotAGitRepo { .. }),
+            "{err:#}"
+        );
+        assert!(
+            err.to_string()
+                .contains("current directory is not in a git repository ("),
+            "{err}"
+        );
+        // A non-git subdirectory of the env root is not an opt-in either.
+        let sub = scratch.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let err = resolve_main_repo_root_with(&sub, Some(scratch.path().as_os_str())).unwrap_err();
+        assert!(
+            matches!(mismatch(&err).reason, MismatchReason::NotAGitRepo { .. }),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn repo_root_env_nonexistent_is_refused_as_not_found() {
+        let repo = init_repo();
+        let missing = repo.path().join("does-not-exist");
+        let err = resolve_main_repo_root_with(repo.path(), Some(missing.as_os_str())).unwrap_err();
+        assert!(
+            matches!(mismatch(&err).reason, MismatchReason::NotFound),
+            "{err:#}"
+        );
+        assert!(
+            err.to_string().contains("(AB_REPO_ROOT does not exist)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn repo_root_env_beneath_regular_file_is_inaccessible_not_missing() {
+        let repo = init_repo();
+        let file = repo.path().join("shared.txt");
+        // `file/child` fails to resolve with ENOTDIR, deterministically and even as root.
+        let beneath = file.join("child");
+        let err = resolve_main_repo_root_with(repo.path(), Some(beneath.as_os_str())).unwrap_err();
+        assert!(
+            matches!(mismatch(&err).reason, MismatchReason::Inaccessible(_)),
+            "{err:#}"
+        );
+        let inaccessible_text = err.to_string();
+        assert!(
+            inaccessible_text.contains("AB_REPO_ROOT could not be resolved:"),
+            "{inaccessible_text}"
+        );
+        assert!(
+            !inaccessible_text.contains("does not exist"),
+            "{inaccessible_text}"
+        );
+
+        // A regular file itself resolves, but is not a usable repository root.
+        let err = resolve_main_repo_root_with(repo.path(), Some(file.as_os_str())).unwrap_err();
+        assert!(
+            matches!(mismatch(&err).reason, MismatchReason::Inaccessible(_)),
+            "{err:#}"
+        );
+        assert!(
+            err.to_string()
+                .contains("AB_REPO_ROOT could not be resolved: not a directory"),
+            "{err}"
+        );
+
+        let missing = repo.path().join("does-not-exist");
+        let not_found = resolve_main_repo_root_with(repo.path(), Some(missing.as_os_str()))
+            .unwrap_err()
+            .to_string();
+        assert_ne!(
+            not_found.replace(&missing.display().to_string(), ""),
+            inaccessible_text.replace(&beneath.display().to_string(), "")
+        );
     }
 
     #[test]
