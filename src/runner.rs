@@ -3295,11 +3295,45 @@ echo "OK:${{#p_arg}}"
         assert!(!lines[1].contains("(ticket:"));
     }
 
-    /// Test-only identity of a recorded descendant: PID plus `ps` start time, so cleanup never
-    /// signals a recycled PID.
+    /// A descendant published by [`recording_descendant`]: its PID and, on Linux, the kernel
+    /// start time (`/proc/<pid>/stat` field 22, in clock ticks) the shell read from itself before
+    /// any test code ran, so the identity predates any chance of PID reuse.
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy)]
+    struct Descendant {
+        pid: u32,
+        starttime: Option<u64>,
+    }
+
+    /// Start time (field 22) parsed from a `/proc/<pid>/stat` line.
+    #[cfg(unix)]
+    fn stat_starttime(stat: &str) -> Option<u64> {
+        // Fields after the `)` that closes `comm` start at field 3 (state); starttime is field 22.
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn proc_starttime(pid: u32) -> Option<u64> {
+        stat_starttime(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    }
+
+    /// Test-only cleanup guard for a recorded descendant.
+    ///
+    /// On Linux it pins the process with a pidfd (`pidfd_open`) and keeps it only if the start
+    /// time read *after* opening matches the one the descendant published. The process therefore
+    /// held that PID continuously from publication until the pidfd was opened, and
+    /// `pidfd_send_signal` on drop can never reach a recycled PID. If the process is already gone,
+    /// nothing is signalled.
+    ///
+    /// Elsewhere (or on kernels without pidfds) it falls back to a best-effort `ps -o lstart`
+    /// comparison. That fallback has one-second precision and a check-then-kill race, so it
+    /// narrows PID-reuse risk but cannot rule it out.
     #[cfg(unix)]
     struct KillOnDrop {
         pid: u32,
+        #[cfg(target_os = "linux")]
+        pidfd: Option<std::os::fd::OwnedFd>,
         lstart: Option<String>,
     }
 
@@ -3313,12 +3347,66 @@ echo "OK:${{#p_arg}}"
         (!s.is_empty()).then_some(s)
     }
 
+    #[cfg(target_os = "linux")]
+    enum PidfdPin {
+        Pinned(std::os::fd::OwnedFd),
+        /// The published process no longer holds this PID (exited, possibly recycled).
+        Gone,
+        /// pidfds unavailable (e.g. ENOSYS); use the best-effort fallback.
+        Unsupported,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pidfd_pin(pid: u32, starttime: u64) -> PidfdPin {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return PidfdPin::Gone;
+        };
+        // SAFETY: plain syscall with integer arguments; a non-negative return is a new fd we own.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0) };
+        if fd < 0 {
+            return match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => PidfdPin::Gone,
+                _ => PidfdPin::Unsupported,
+            };
+        }
+        // SAFETY: `fd` is a freshly opened, otherwise unowned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        if proc_starttime(pid) == Some(starttime) {
+            PidfdPin::Pinned(fd)
+        } else {
+            PidfdPin::Gone
+        }
+    }
+
     #[cfg(unix)]
     impl KillOnDrop {
-        fn new(pid: u32) -> Self {
+        fn new(d: Descendant) -> Self {
+            #[cfg(target_os = "linux")]
+            if let Some(st) = d.starttime {
+                match pidfd_pin(d.pid, st) {
+                    PidfdPin::Pinned(fd) => {
+                        return Self {
+                            pid: d.pid,
+                            pidfd: Some(fd),
+                            lstart: None,
+                        };
+                    }
+                    PidfdPin::Gone => {
+                        return Self {
+                            pid: d.pid,
+                            pidfd: None,
+                            lstart: None,
+                        };
+                    }
+                    PidfdPin::Unsupported => {}
+                }
+            }
             Self {
-                pid,
-                lstart: ps_lstart(pid),
+                pid: d.pid,
+                #[cfg(target_os = "linux")]
+                pidfd: None,
+                lstart: ps_lstart(d.pid),
             }
         }
     }
@@ -3326,6 +3414,21 @@ echo "OK:${{#p_arg}}"
     #[cfg(unix)]
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
+            #[cfg(target_os = "linux")]
+            if let Some(fd) = &self.pidfd {
+                use std::os::fd::AsRawFd;
+                // SAFETY: valid pidfd; null siginfo and zero flags as documented.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    );
+                }
+                return;
+            }
             if self.lstart.is_some() && ps_lstart(self.pid) == self.lstart {
                 let _ = Command::new("kill")
                     .args(["-KILL", &self.pid.to_string()])
@@ -3334,15 +3437,59 @@ echo "OK:${{#p_arg}}"
         }
     }
 
-    /// Waits for a descendant to publish its PID via atomic rename.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_on_drop_signals_only_the_published_process_identity() {
+        assert_eq!(
+            stat_starttime("123 (a) b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 19"),
+            Some(777),
+            "comm containing `) ` must not shift fields"
+        );
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let real = proc_starttime(pid).unwrap();
+
+        // A mismatched start time means "not our process": nothing is signalled.
+        drop(KillOnDrop::new(Descendant {
+            pid,
+            starttime: Some(real + 1),
+        }));
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "wrong identity was killed"
+        );
+
+        // The matching identity is pinned by pidfd and killed on drop.
+        let guard = KillOnDrop::new(Descendant {
+            pid,
+            starttime: Some(real),
+        });
+        assert!(guard.pidfd.is_some(), "pidfd pinned on Linux");
+        drop(guard);
+        let status = child.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    /// Waits for a descendant to publish its PID (and, on Linux, its `/proc` stat line) via
+    /// atomic rename.
     #[cfg(unix)]
-    fn wait_for_pid_file(path: &Path, within: Duration) -> u32 {
+    fn wait_for_pid_file(path: &Path, within: Duration) -> Descendant {
         let start = Instant::now();
         loop {
-            if let Ok(s) = fs::read_to_string(path)
-                && let Ok(pid) = s.trim().parse::<u32>()
-            {
-                return pid;
+            if let Ok(s) = fs::read_to_string(path) {
+                let mut lines = s.lines();
+                if let Some(Ok(pid)) = lines.next().map(|l| l.trim().parse::<u32>()) {
+                    let starttime = lines.next().and_then(stat_starttime);
+                    #[cfg(target_os = "linux")]
+                    assert!(
+                        starttime.is_some(),
+                        "no stat line in {}: {s}",
+                        path.display()
+                    );
+                    return Descendant { pid, starttime };
+                }
             }
             assert!(
                 start.elapsed() < within,
@@ -3483,11 +3630,14 @@ echo "OK:${{#p_arg}}"
         }
     }
 
-    /// Shell snippet that starts a background descendant which records its own PID atomically.
+    /// Shell snippet that starts a background descendant which records its own PID (and, where
+    /// `/proc` exists, its own stat line for the start-time identity) atomically.
     #[cfg(unix)]
     fn recording_descendant(pid_file: &Path, prefix: &str, body: &str) -> String {
         let p = pid_file.display();
-        format!("{prefix} sh -c 'echo $$ > \"{p}.tmp\" && mv \"{p}.tmp\" \"{p}\"; {body}' &")
+        format!(
+            "{prefix} sh -c '{{ echo $$; cat /proc/$$/stat 2>/dev/null; }} > \"{p}.tmp\" && mv \"{p}.tmp\" \"{p}\"; {body}' &"
+        )
     }
 
     #[cfg(unix)]
@@ -3509,8 +3659,9 @@ echo "OK:${{#p_arg}}"
         let start = Instant::now();
         let out = run_headless_turn(&req).unwrap();
         let elapsed = start.elapsed();
-        let pid = wait_for_pid_file(&pid_file, Duration::from_secs(5));
-        let _guard = KillOnDrop::new(pid);
+        let desc = wait_for_pid_file(&pid_file, Duration::from_secs(5));
+        let pid = desc.pid;
+        let _guard = KillOnDrop::new(desc);
         assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
         assert!(out.timed_out);
         assert_eq!(out.exit_code, 124);
@@ -3535,8 +3686,9 @@ echo "OK:${{#p_arg}}"
         let start = Instant::now();
         let out = run_headless_turn(&req).unwrap();
         let elapsed = start.elapsed();
-        let pid = wait_for_pid_file(&pid_file, Duration::from_secs(5));
-        let _guard = KillOnDrop::new(pid);
+        let desc = wait_for_pid_file(&pid_file, Duration::from_secs(5));
+        let pid = desc.pid;
+        let _guard = KillOnDrop::new(desc);
         assert!(elapsed >= Duration::from_millis(1900), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         assert!(out.timed_out);
@@ -3570,8 +3722,9 @@ echo "OK:${{#p_arg}}"
         let start = Instant::now();
         let out = run_headless_turn(&req).unwrap();
         let elapsed = start.elapsed();
-        let pid = wait_for_pid_file(&pid_file, Duration::from_secs(5));
-        let guard = KillOnDrop::new(pid);
+        let desc = wait_for_pid_file(&pid_file, Duration::from_secs(5));
+        let pid = desc.pid;
+        let guard = KillOnDrop::new(desc);
         assert!(elapsed < Duration::from_secs(1 + 2 + 2), "{elapsed:?}");
         assert!(out.timed_out);
         let path = artifacts_dir(tmp.path()).join(&out.transcript_rel_path);
