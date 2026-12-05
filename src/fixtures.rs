@@ -812,6 +812,18 @@ fn populate_showcase(
     )?;
     let slug_ready = "t-104-sqlite-wal-checkpoint";
     let ready_sha = "e5f60718293a4b5c6d7e8f901234567890abcdef";
+    // Forge PR linkage (TUI badge / Web link): an open PR on the coding build.
+    board.apply_forge_pr_observation(
+        None,
+        &b_code.id,
+        &crate::board::forge::PrObservation {
+            url: Some("https://github.com/example/autobuild/pull/42"),
+            number: Some(42),
+            state: Some("open"),
+            head_sha: Some("c3d4e5f60718293a4b5c6d7e8f901234567890ab"),
+        },
+    )?;
+
     let b_ready = board.create_build(
         slug_ready,
         Some(&t104.id),
@@ -831,6 +843,16 @@ fn populate_showcase(
         Some("Verified, reviewed, and acceptance-tested; awaiting merge approval in #merges"),
         None,
         Some(ready_sha),
+    )?;
+    board.apply_forge_pr_observation(
+        None,
+        &b_ready.id,
+        &crate::board::forge::PrObservation {
+            url: Some("https://github.com/example/autobuild/pull/57"),
+            number: Some(57),
+            state: Some("draft"),
+            head_sha: Some(ready_sha),
+        },
     )?;
     let ch_ready = build_channel_id(slug_ready);
     board.set_pinned_summary(

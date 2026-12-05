@@ -631,10 +631,20 @@ fn build_gantt_row(
         String::new()
     };
 
-    let reserved =
+    let mut reserved =
         display_width(&tree_prefix) + display_width(branch_glyph) + display_width(&count_suffix);
-    let label_budget = slug_w.saturating_sub(reserved).max(6);
     let (label_id, label_text) = build_label_source(app, b);
+    // Compact `#42` PR suffix, only when the full label still fits beside it (the label never
+    // loses text to the badge).
+    let full_label_w = label_id.map_or(0, |t| display_width(t) + 1) + display_width(label_text);
+    let pr_suffix = pr_badge(b).and_then(|(_, style)| {
+        let text = format!(" #{}", b.pr_number.unwrap_or_default());
+        (reserved + full_label_w + display_width(&text) <= slug_w).then_some((text, style))
+    });
+    if let Some((text, _)) = &pr_suffix {
+        reserved += display_width(text);
+    }
+    let label_budget = slug_w.saturating_sub(reserved).max(6);
     let (id_part, rest_part) = fit_build_label(label_id, label_text, label_budget);
     let used = reserved + display_width(&id_part) + display_width(&rest_part);
     let label_pad = " ".repeat(slug_w.saturating_sub(used));
@@ -686,9 +696,14 @@ fn build_gantt_row(
         Span::styled(id_part, id_style),
         Span::styled(rest_part, slug_style),
         Span::styled(count_suffix, apply_bg(Style::default().fg(Color::DarkGray))),
+    ];
+    if let Some((text, style)) = pr_suffix {
+        spans.push(Span::styled(text, apply_bg(style)));
+    }
+    spans.extend([
         Span::styled(label_pad, apply_bg(Style::default())),
         Span::styled(" ", apply_bg(Style::default())),
-    ];
+    ]);
 
     if let Some(actor) = &status.active_actor {
         let dot_color = GanttPhase::from_actor(actor).color();
@@ -3011,7 +3026,30 @@ fn build_feed_header_lines(
     ]
 }
 
+/// Linked-PR badge text and style (`PR #42 open`): open=Green, draft=DarkGray, merged=Magenta,
+/// closed=Red.
+fn pr_badge(build: &Build) -> Option<(String, Style)> {
+    let n = build.pr_number?;
+    let state = build.pr_state.as_deref().unwrap_or("linked");
+    let color = match state {
+        "open" => Color::Green,
+        "draft" => Color::DarkGray,
+        "merged" => Color::Magenta,
+        "closed" => Color::Red,
+        _ => Color::Gray,
+    };
+    Some((format!("PR #{n} {state}"), Style::default().fg(color)))
+}
+
 fn build_header_line_1(build: &Build, max_width: usize) -> Line<'static> {
+    let pr = pr_badge(build);
+    let with_pr = |mut spans: Vec<Span<'static>>| -> Vec<Span<'static>> {
+        if let Some((text, style)) = &pr {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(text.clone(), *style));
+        }
+        spans
+    };
     let make_right = |with_labels: bool, compact_status: bool| -> Vec<Span<'static>> {
         let mut spans = vec![Span::styled(" · ", Style::default().fg(Color::DarkGray))];
         if with_labels {
@@ -3061,6 +3099,16 @@ fn build_header_line_1(build: &Build, max_width: usize) -> Line<'static> {
             Span::styled(target, Style::default().fg(Color::Gray)),
         ]
     };
+
+    // Tier 0: everything plus the PR badge (the first thing dropped under width pressure).
+    if pr.is_some() {
+        let mut tier0 = make_left(build.branch.clone(), build.target_branch.clone());
+        tier0.extend(with_pr(make_right(true, false)));
+        let line0 = Line::from(tier0);
+        if line0.width() <= max_width {
+            return line0;
+        }
+    }
 
     // Tier 1: Full branch -> target + labeled stage & turns
     let mut tier1 = make_left(build.branch.clone(), build.target_branch.clone());
@@ -4010,6 +4058,48 @@ mod tests {
             rendered.contains("ending_marker_xyz"),
             "follow_bottom clipped the tail of the final wrapped block:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn build_header_pr_badge_colors_and_drops_first_under_width_pressure() {
+        let mut b = sample_build("feat", "active", "coding", None, None, "none");
+        let plain = line_text(&build_header_line_1(&b, 120));
+        assert!(!plain.contains("PR #"), "{plain}");
+
+        for (state, color) in [
+            ("open", Color::Green),
+            ("draft", Color::DarkGray),
+            ("merged", Color::Magenta),
+            ("closed", Color::Red),
+        ] {
+            b.pr_number = Some(42);
+            b.pr_state = Some(state.to_string());
+            let line = build_header_line_1(&b, 120);
+            let badge = line
+                .spans
+                .iter()
+                .find(|s| s.content.contains("PR #42"))
+                .unwrap_or_else(|| panic!("{state}: {}", line_text(&line)));
+            assert_eq!(badge.content, format!("PR #42 {state}"));
+            assert_eq!(badge.style.fg, Some(color), "{state}");
+            assert!(line.width() <= 120);
+        }
+
+        // Narrow: the badge is dropped before stage/turns are.
+        b.pr_state = Some("open".into());
+        let without_pr_w = {
+            let mut nb = b.clone();
+            nb.pr_number = None;
+            build_header_line_1(&nb, 200).width()
+        };
+        let narrow = build_header_line_1(&b, without_pr_w);
+        let text = line_text(&narrow);
+        assert!(!text.contains("PR #42"), "{text}");
+        assert!(text.contains("coding") && text.contains("turns"), "{text}");
+        for w in [52, 30, 20] {
+            let l = build_header_line_1(&b, w);
+            assert!(l.width() <= w, "{w}: {}", line_text(&l));
+        }
     }
 
     #[test]
