@@ -1720,6 +1720,11 @@ struct RunningSupervisor {
 
 impl RunningSupervisor {
     fn start(root: &Path) -> Self {
+        Self::start_with_log(root, None)
+    }
+
+    /// With `log`, supervisor log lines are also appended to that file.
+    fn start_with_log(root: &Path, log: Option<PathBuf>) -> Self {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
         let stop = Arc::new(AtomicBool::new(false));
@@ -1727,7 +1732,17 @@ impl RunningSupervisor {
         let root = root.to_path_buf();
         let handle = thread::spawn(move || {
             let cfg = autobuild::config::Config::load(&root).unwrap();
-            let mut sup = autobuild::supervisor::Supervisor::new(root.clone(), cfg);
+            let mut sup = match log {
+                Some(path) => autobuild::supervisor::Supervisor::with_log_sink(
+                    root.clone(),
+                    cfg,
+                    autobuild::supervisor::SupervisorLogSink::buffered(
+                        Arc::new(autobuild::supervisor::SupervisorLogBuffer::new(2000)),
+                        path,
+                    ),
+                ),
+                None => autobuild::supervisor::Supervisor::new(root.clone(), cfg),
+            };
             sup.set_watch_backoff_for_tests(
                 Duration::from_millis(50),
                 Duration::from_millis(400),
@@ -1886,4 +1901,464 @@ fn journal_opt(root: &Path, slug: &str) -> Option<autobuild::board::finalize::Bu
     let b = board(root);
     let build = b.get_build_by_slug(slug).ok()??;
     b.get_build_finalization(&build.id).ok()?
+}
+
+// --- Phase 7 routing F-tests ---------------------------------------------------------------------
+
+fn wake_count(root: &Path, target: &str) -> i64 {
+    board(root)
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE target = ?1",
+            [target],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Wakes for `target` caused by a message whose body contains `needle`.
+fn wakes_from(root: &Path, target: &str, needle: &str) -> i64 {
+    board(root)
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes w JOIN messages m ON m.id = w.message_id
+             WHERE w.target = ?1 AND instr(m.body, ?2) > 0",
+            rusqlite::params![target, needle],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn diag_event(level: &str, code: &str, message: &str) -> Value {
+    json!({"notify": "event.diagnostic", "params": {"level": level, "code": code, "message": message}})
+}
+
+/// Emits a uniquely tagged `#escalations` diagnostic and waits for it: every event appended
+/// before it has been routed.
+fn sentinel(root: &Path, events: &Path, tag: &str) {
+    // A distinct error code per sentinel so outage dedupe never swallows it.
+    append_jsonl(events, &diag_event("error", "rate_limited", tag));
+    assert!(
+        wait_until(Duration::from_secs(20), || count_msgs(
+            root,
+            "escalations",
+            tag
+        ) == 1),
+        "sentinel {tag} never routed"
+    );
+    append_jsonl(events, &diag_event("info", "upstream_recovered", "ok"));
+}
+
+fn second_build(root: &Path, slug: &str) -> autobuild::board::Build {
+    let d = svc(root, "director", None);
+    let t = d.ticket_create("Second", "Body", "ready", None).unwrap();
+    d.build_start(&t.id, Some(slug), None).unwrap()
+}
+
+fn tracked_of(v: &Value) -> Vec<(String, Option<u64>)> {
+    let mut out: Vec<(String, Option<u64>)> = v["params"]["tracked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["slug"].as_str().unwrap().to_string(),
+                t["pr_number"].as_u64(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// F1.
+#[test]
+fn handshake_and_set_tracked_follow_board_changes() {
+    let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&[]);
+    forge_supervised_config(&root, &[]);
+    second_build(&root, "two");
+    let _sup = RunningSupervisor::start(&root);
+    assert!(wait_until(Duration::from_secs(20), || !traced_requests(
+        &trace,
+        "watch.start"
+    )
+    .is_empty()));
+    let init = traced_requests(&trace, "initialize")
+        .into_iter()
+        .last()
+        .unwrap();
+    let p = &init["params"];
+    assert_eq!(p["protocol_version"], 1);
+    assert_eq!(p["base_branch"], "main");
+    assert!(p["repo_root"].as_str().is_some());
+    for k in ["merge_policy", "poll_interval_seconds"] {
+        assert!(!p["config"][k].is_null(), "{k}: {p}");
+    }
+    for k in [
+        "merge_method",
+        "auto_merge",
+        "delete_branch_on_merge",
+        "ignore_bot_comments",
+    ] {
+        assert!(!p["config"]["adapter"][k].is_null(), "{k}: {p}");
+    }
+    let start = traced_requests(&trace, "watch.start")
+        .into_iter()
+        .last()
+        .unwrap();
+    assert_eq!(
+        tracked_of(&start),
+        vec![("feat".into(), Some(42)), ("two".into(), None)]
+    );
+
+    let d = svc(&root, "director", None);
+    d.build_update_detailed(
+        Some("two"),
+        None,
+        None,
+        None,
+        None,
+        Some(PrLinkArg::Set {
+            url: Some("https://forge.example/o/r/pull/7".into()),
+            number: Some(7),
+        }),
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(20), || {
+        traced_requests(&trace, "watch.set_tracked")
+            .iter()
+            .any(|v| tracked_of(v).contains(&("two".into(), Some(7))))
+    }));
+    d.build_abort("two", Some("test")).unwrap();
+    assert!(wait_until(Duration::from_secs(20), || {
+        traced_requests(&trace, "watch.set_tracked")
+            .last()
+            .is_some_and(|v| tracked_of(v) == vec![("feat".into(), Some(42))])
+    }));
+
+    // provider = local: no adapter process is ever spawned.
+    let (_tmp2, root2) = repo_with_build("loc");
+    let trace2 = root2.join("forge-trace.jsonl");
+    let runner = root2.join("noop.sh");
+    fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
+    run_cmd_chmod(&runner);
+    write_config(
+        &root2,
+        &format!(
+            "base_branch = \"main\"\n[director]\nmode = \"interactive\"\n[runtime]\npoll_interval_ms = 50\n[roles.default]\nrunner = \"cmd:{}\"\n[verify]\ncommands = [\"true\"]\n",
+            runner.display()
+        ),
+    );
+    let sup2 = RunningSupervisor::start(&root2);
+    thread::sleep(Duration::from_millis(600));
+    drop(sup2);
+    assert!(!trace2.exists(), "provider=local never spawns an adapter");
+}
+
+fn pr_updated_event(branch: &str, number: u64, head: &str, base: &str, changes: &[&str]) -> Value {
+    json!({"notify": "event.pr_updated", "params": {
+        "branch": branch,
+        "pr": {"number": number, "url": format!("https://forge.example/o/r/pull/{number}"),
+               "title": "T", "state": "open", "head_branch": branch, "base_branch": base,
+               "head_sha": head, "mergeable": true, "merged": false},
+        "changes": changes}})
+}
+
+/// F2.
+#[test]
+fn pr_updated_auto_attaches_by_branch_and_dedupes_actionable_changes() {
+    let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&[]);
+    let events = forge_supervised_config(&root, &[]);
+    second_build(&root, "two");
+    let wakes0 = wake_count(&root, "lead:two");
+    let _sup = RunningSupervisor::start(&root);
+
+    append_jsonl(
+        &events,
+        &pr_updated_event("ab/two", 7, "aaaa1111", "main", &[]),
+    );
+    assert!(wait_until(Duration::from_secs(20), || {
+        board(&root)
+            .get_build_by_slug("two")
+            .unwrap()
+            .is_some_and(|b| b.pr_number == Some(7))
+    }));
+    let b = board(&root).get_build_by_slug("two").unwrap().unwrap();
+    assert_eq!(
+        b.pr_url.as_deref(),
+        Some("https://forge.example/o/r/pull/7")
+    );
+    assert_eq!(b.pr_state.as_deref(), Some("open"));
+    assert_eq!(b.pr_head_sha.as_deref(), Some("aaaa1111"));
+
+    for _ in 0..2 {
+        append_jsonl(
+            &events,
+            &pr_updated_event(
+                "ab/two",
+                7,
+                "aaaa1111",
+                "main",
+                &["merge_conflict_detected"],
+            ),
+        );
+    }
+    append_jsonl(
+        &events,
+        &pr_updated_event("ab/two", 7, "aaaa1111", "develop", &["base_changed"]),
+    );
+    sentinel(&root, &events, "f2-sentinel");
+    assert_eq!(count_msgs(&root, "build-two", "merge conflict detected"), 1);
+    assert_eq!(count_msgs(&root, "build-two", "@lead:two"), 2);
+    assert_eq!(count_msgs(&root, "build-two", "base branch changed"), 1);
+    assert_eq!(
+        wake_count(&root, "lead:two") - wakes0,
+        2,
+        "one wake per actionable post"
+    );
+}
+
+fn ci_event(state: &str, head: &str, checks: &[(&str, &str)]) -> Value {
+    let failed: Vec<Value> = checks
+        .iter()
+        .map(|(n, u)| json!({"name": n, "url": u, "conclusion": "failure"}))
+        .collect();
+    json!({"notify": "event.ci_status", "params": {
+        "branch": "ab/feat", "pr_number": 42, "head_sha": head, "state": state,
+        "summary": "s", "failed_checks": failed}})
+}
+
+/// F3.
+#[test]
+fn ci_status_failed_passed_dedup_and_ready_to_merge_merges_post() {
+    let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&[]);
+    let events = forge_supervised_config(&root, &[]);
+    let checks = [
+        ("lint", "https://ci.example/1"),
+        ("test", "https://ci.example/2"),
+    ];
+    {
+        let _sup = RunningSupervisor::start(&root);
+        append_jsonl(&events, &ci_event("pending", "head1", &[]));
+        append_jsonl(&events, &ci_event("failed", "head1", &checks));
+        append_jsonl(&events, &ci_event("failed", "head1", &checks));
+        append_jsonl(&events, &ci_event("passed", "head1", &[]));
+        sentinel(&root, &events, "f3-a");
+        assert_eq!(count_msgs(&root, "build-feat", "CI failed"), 1);
+        let failed = svc(&root, "director", None)
+            .msg_read("build-feat", None, None, 100)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.body.contains("CI failed"))
+            .unwrap()
+            .body;
+        for needle in [
+            "lint",
+            "https://ci.example/1",
+            "test",
+            "https://ci.example/2",
+        ] {
+            assert!(failed.contains(needle), "{failed}");
+        }
+        assert_eq!(count_msgs(&root, "build-feat", "CI passed"), 1);
+        assert_eq!(count_msgs(&root, "build-feat", "pending"), 0);
+        assert_eq!(count_msgs(&root, "merges", "CI passed"), 0);
+
+        board(&root)
+            .conn()
+            .execute(
+                "UPDATE builds SET status = 'ready_to_merge' WHERE slug = 'feat'",
+                [],
+            )
+            .unwrap();
+        append_jsonl(&events, &ci_event("passed", "head2", &[]));
+        sentinel(&root, &events, "f3-b");
+        assert_eq!(count_msgs(&root, "merges", "@director CI passed"), 1);
+    }
+    let before = svc(&root, "director", None)
+        .msg_read("build-feat", None, None, 500)
+        .unwrap()
+        .len();
+    let merges_before = count_msgs(&root, "merges", "CI passed");
+    // Restart and replay the whole events file (no cursor): persistent dedupe.
+    let _ = fs::remove_file(root.join("forge-events.cursor"));
+    let _sup = RunningSupervisor::start(&root);
+    sentinel(&root, &events, "f3-c");
+    assert_eq!(
+        svc(&root, "director", None)
+            .msg_read("build-feat", None, None, 500)
+            .unwrap()
+            .len(),
+        before
+    );
+    assert_eq!(count_msgs(&root, "merges", "CI passed"), merges_before);
+}
+
+fn review_event(event_id: &str, author: &str, bot: bool, excerpt: &str, url: &str) -> Value {
+    json!({"notify": "event.pr_review", "params": {
+        "branch": "ab/feat", "pr_number": 42, "event_id": event_id, "kind": "review",
+        "state": "changes_requested", "author": author, "author_is_bot": bot,
+        "body_excerpt": excerpt, "url": url}})
+}
+
+/// F4.
+#[test]
+fn pr_review_wakes_lead_suppresses_bots_and_neutralizes_mentions() {
+    let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&[]);
+    let events = forge_supervised_config(&root, &[]);
+    let lead0 = wake_count(&root, "lead:feat");
+    let _sup = RunningSupervisor::start(&root);
+
+    append_jsonl(
+        &events,
+        &review_event(
+            "r1",
+            "alice",
+            false,
+            "please rename",
+            "https://forge.example/r1",
+        ),
+    );
+    assert!(wait_until(Duration::from_secs(20), || count_msgs(
+        &root,
+        "build-feat",
+        "please rename"
+    ) == 1));
+    let body = svc(&root, "director", None)
+        .msg_read("build-feat", None, None, 100)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.body.contains("please rename"))
+        .unwrap()
+        .body;
+    for needle in ["alice", "changes requested", "https://forge.example/r1"] {
+        assert!(body.contains(needle), "{body}");
+    }
+    assert_eq!(wake_count(&root, "lead:feat") - lead0, 1);
+
+    append_jsonl(
+        &events,
+        &review_event("r2", "ci-bot", true, "bot noise", "https://x"),
+    );
+    append_jsonl(
+        &events,
+        &review_event(
+            "r1",
+            "alice",
+            false,
+            "please rename",
+            "https://forge.example/r1",
+        ),
+    );
+    append_jsonl(
+        &events,
+        &review_event(
+            "r3",
+            "mallory @director",
+            false,
+            "ping @director @lead:other",
+            "https://forge.example/@lead:other",
+        ),
+    );
+    assert!(wait_until(Duration::from_secs(20), || count_msgs(
+        &root,
+        "build-feat",
+        "mallory"
+    ) == 1));
+    sentinel(&root, &events, "f4-sentinel");
+    assert_eq!(
+        count_msgs(&root, "build-feat", "bot noise"),
+        0,
+        "bots suppressed"
+    );
+    assert_eq!(
+        count_msgs(&root, "build-feat", "please rename"),
+        1,
+        "dedupe"
+    );
+    assert_eq!(wakes_from(&root, "director", "mallory"), 0);
+    assert_eq!(wake_count(&root, "lead:other"), 0);
+    let hostile = svc(&root, "director", None)
+        .msg_read("build-feat", None, None, 100)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.body.contains("mallory"))
+        .unwrap()
+        .body;
+    assert_eq!(
+        autobuild::board::queries::parse_mentions(&hostile),
+        vec!["lead:feat".to_string()],
+        "{hostile}"
+    );
+}
+
+/// F16.
+#[test]
+fn diagnostics_dedupe_outage_alerts_to_escalations() {
+    let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&[]);
+    let events = forge_supervised_config(&root, &[]);
+    let log = root.join("sup-test.log");
+    let _sup = RunningSupervisor::start_with_log(&root, Some(log.clone()));
+    for _ in 0..3 {
+        append_jsonl(
+            &events,
+            &diag_event("error", "upstream_unreachable", "net down"),
+        );
+    }
+    append_jsonl(
+        &events,
+        &diag_event("error", "auth_error", "token @director expired"),
+    );
+    append_jsonl(&events, &diag_event("info", "rate_limit_note", "info only"));
+    assert!(wait_until(Duration::from_secs(20), || count_msgs(
+        &root,
+        "escalations",
+        "auth_error"
+    ) == 1));
+    assert_eq!(count_msgs(&root, "escalations", "upstream_unreachable"), 1);
+    assert_eq!(count_msgs(&root, "escalations", "info only"), 0);
+    let auth = svc(&root, "director", None)
+        .msg_read("escalations", None, None, 100)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.body.contains("auth_error"))
+        .unwrap()
+        .body;
+    assert!(
+        !autobuild::board::queries::parse_mentions(&auth).contains(&"director".to_string()),
+        "@director in a diagnostic is neutralized: {auth}"
+    );
+    append_jsonl(&events, &diag_event("info", "upstream_recovered", "back"));
+    assert!(wait_until(Duration::from_secs(20), || count_msgs(
+        &root,
+        "escalations",
+        "recovered"
+    ) == 1));
+    let rec = svc(&root, "director", None)
+        .msg_read("escalations", None, None, 100)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.body.contains("recovered"))
+        .unwrap()
+        .body;
+    assert!(
+        rec.contains("upstream_unreachable") || rec.contains("unreachable"),
+        "{rec}"
+    );
+    assert!(rec.contains("auth"), "{rec}");
+    append_jsonl(
+        &events,
+        &diag_event("error", "upstream_unreachable", "net down again"),
+    );
+    assert!(wait_until(Duration::from_secs(20), || count_msgs(
+        &root,
+        "escalations",
+        "upstream_unreachable"
+    ) == 2));
+    assert!(
+        wait_until(Duration::from_secs(5), || fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("info only")),
+        "info diagnostics are logged"
+    );
 }
