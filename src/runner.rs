@@ -530,7 +530,8 @@ pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
 /// Runs a single non-interactive agent turn with explicit launch mode, cancellation and hooks.
 ///
 /// The turn runs in its own process group (Linux: with a parent-death `SIGKILL` on the leader).
-/// It ends when the leader exits (the leftover group is then killed), when the wall-clock
+/// It ends when the leader exits (after a bounded pipe drain of at most [`PIPE_DRAIN_GRACE`],
+/// the leftover group is killed and the leader's status kept), when the wall-clock
 /// timeout expires, or when `ctl.cancel` is requested (`SIGTERM` → grace → `SIGKILL`). Every
 /// ending that reaches the footer writes one complete footer block (grammar v2).
 pub fn run_headless_turn_with(req: &TurnRequest, ctl: &TurnControl) -> Result<TurnOutput> {
@@ -577,7 +578,9 @@ fn wait_threads_until(handles: &[&thread::JoinHandle<()>], until: Instant) -> bo
     }
 }
 
-/// Bounded grace for pipe reader / stdin writer threads after a process-group kill.
+/// Pipe-drain grace (ruling #1102). After the leader exits, descendants still holding
+/// stdout/stderr get until `min(leader_exit + PIPE_DRAIN_GRACE, deadline)` before the group is
+/// killed; also the bounded grace for reader / stdin writer threads after a process-group kill.
 pub const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Upper bound on how long a turn worker can still run once its leader has exited (or been
@@ -1058,6 +1061,9 @@ fn run_turn_process<W: Write + Send + 'static>(
     // Wall-clock expiry is the runner's own deadline, not a cancel request: its footer carries
     // `timed_out=true` without a `cancel:` line (the cause defaults to `timeout`).
     let mut wall_clock_expired = false;
+    // Set when the drain after the leader's exit was cut short (grace, deadline or supervisor
+    // shutdown) before the group kill; the footer then records `pipe_drain_timeout=true`.
+    let mut pre_kill_drain: Option<DrainOutcome> = None;
     let leader_code: Option<i32>;
     // Shutdown attribution (T-29 #797) is decided when the leader's exit (or its kill) is
     // observed: supervisor shutdown had begun (the process registry is closing, or a shutdown /
@@ -1087,6 +1093,29 @@ fn run_turn_process<W: Write + Send + 'static>(
         }
         if let LeaderState::Exited(_) = child.peek_exit() {
             shutdown_at_exit = shutdown_begun();
+            // Leader exit is the turn's completion signal (ruling #1102). A descendant still
+            // holding stdout/stderr gets until min(exit + PIPE_DRAIN_GRACE, deadline) to let go
+            // while the leader stays unreaped (pinning the PGID); then the group is killed.
+            // Grace first: the leader's status stands, footer `pipe_drain_timeout=true`.
+            // Deadline first: the turn really hit its deadline and ends `timed_out`.
+            let grace_end = Instant::now() + PIPE_DRAIN_GRACE;
+            let deadline_first = deadline <= grace_end;
+            let pre_kill = drain_until_deadline_or_shutdown(
+                &[&out_handle, &err_handle],
+                grace_end.min(deadline),
+                registry_closing_since,
+            );
+            if pre_kill != DrainOutcome::Drained {
+                pre_kill_drain = Some(pre_kill);
+            }
+            if pre_kill == DrainOutcome::Deadline && deadline_first {
+                stop_flag.store(true, Ordering::Release);
+                wall_clock_expired = true;
+                cancelled = Some(CancelRequest {
+                    reason: CancelReason::Timeout,
+                    deadline: None,
+                });
+            }
             deregister();
             leader_code = child.terminate_and_reap(Duration::ZERO);
             break;
@@ -1133,9 +1162,11 @@ fn run_turn_process<W: Write + Send + 'static>(
         join_deadline,
         registry_closing_since,
     );
-    let pipe_drain_timeout = drain != DrainOutcome::Drained;
-    let shutdown_drain =
-        pipe_drain_timeout && (drain == DrainOutcome::Shutdown || shutdown_at_exit);
+    let pipe_drain_timeout = pre_kill_drain.is_some() || drain != DrainOutcome::Drained;
+    let shutdown_drain = pipe_drain_timeout
+        && (drain == DrainOutcome::Shutdown
+            || pre_kill_drain == Some(DrainOutcome::Shutdown)
+            || shutdown_at_exit);
     stop_flag.store(true, Ordering::Release);
     if let Some(h) = &stdin_handle {
         wait_threads_until(&[h], Instant::now() + PIPE_DRAIN_GRACE);
@@ -4486,19 +4517,21 @@ echo "OK:${{#p_arg}}"
         assert!(is_shutdown_interruption(&err), "{err:#}");
     }
 
+    /// Ruling #1102: after the leader exits, a pipe-holding descendant gets `PIPE_DRAIN_GRACE`
+    /// (deadline well past it). Then the group is killed and the leader's status stands.
     #[cfg(unix)]
     #[test]
-    fn leader_exit_with_pipe_holding_descendant_drains_only_until_deadline() {
+    fn leader_exit_with_pipe_holder_kills_after_grace() {
         let tmp = tempfile::TempDir::new().unwrap();
         let pid_file = tmp.path().join("bg.pid");
         let req = sh_req(
             tmp.path(),
-            "trn_drain_deadline",
+            "trn_drain_grace",
             format!(
                 "{} echo leader-done; exit 0",
                 recording_descendant(&pid_file, "", "exec sleep 30")
             ),
-            2,
+            30,
         );
         let start = Instant::now();
         let out = run_headless_turn(&req).unwrap();
@@ -4506,10 +4539,54 @@ echo "OK:${{#p_arg}}"
         let desc = wait_for_pid_file(&pid_file, Duration::from_secs(5));
         let pid = desc.pid;
         let _guard = KillOnDrop::new(desc);
-        assert!(elapsed >= Duration::from_millis(1900), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(
+            elapsed >= PIPE_DRAIN_GRACE - Duration::from_millis(100),
+            "the pipe holder must get the grace: {elapsed:?}"
+        );
+        assert!(
+            elapsed < PIPE_DRAIN_GRACE + Duration::from_secs(2),
+            "the drain must stop at the grace, not the deadline: {elapsed:?}"
+        );
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.classified.outcome, TurnOutcome::Succeeded);
+        let raw =
+            fs::read_to_string(artifacts_dir(tmp.path()).join(&out.transcript_rel_path)).unwrap();
+        assert!(raw.contains("out| leader-done\n"), "{raw}");
+        assert!(raw.contains("timed_out=false"), "{raw}");
+        assert!(raw.contains("pipe_drain_timeout=true"), "{raw}");
+        assert_terminated(pid, Duration::from_secs(5));
+    }
+
+    /// Ruling #1102: when the turn deadline falls inside the post-exit grace, the deadline wins
+    /// and the turn really is `timed_out`.
+    #[cfg(unix)]
+    #[test]
+    fn leader_exit_with_pipe_holder_times_out_when_deadline_inside_grace() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pid_file = tmp.path().join("bg.pid");
+        // The leader exits ~1.5s into a 3s turn, so the deadline lands inside the 2s grace
+        // (with 1.5s of slack for a slow leader to still exit before the deadline).
+        let req = sh_req(
+            tmp.path(),
+            "trn_drain_deadline",
+            format!(
+                "{} sleep 1.5; echo leader-done; exit 0",
+                recording_descendant(&pid_file, "", "exec sleep 30")
+            ),
+            3,
+        );
+        let start = Instant::now();
+        let out = run_headless_turn(&req).unwrap();
+        let elapsed = start.elapsed();
+        let desc = wait_for_pid_file(&pid_file, Duration::from_secs(5));
+        let pid = desc.pid;
+        let _guard = KillOnDrop::new(desc);
+        assert!(elapsed >= Duration::from_millis(2900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(4500), "{elapsed:?}");
         assert!(out.timed_out);
         assert_eq!(out.exit_code, 124);
+        assert_eq!(out.classified.outcome, TurnOutcome::TimedOut);
         let raw =
             fs::read_to_string(artifacts_dir(tmp.path()).join(&out.transcript_rel_path)).unwrap();
         assert!(raw.contains("out| leader-done\n"), "{raw}");
