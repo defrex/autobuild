@@ -87,7 +87,8 @@ Immutable, tamper-evident records written strictly by `ab verify`.
 
 ### `leases`
 Atomic TTL-backed locks enforced in SQLite transactions.
-- `resource TEXT PRIMARY KEY` (e.g., `ticket:T-1`, `merge:main-v2`, `turn:lead:sqlite-board`, `worktree-write:sqlite-board`, `director:interactive`)
+- `resource TEXT PRIMARY KEY` (e.g., `ticket:T-1`, `merge:main-v2`, `turn:lead:sqlite-board`, `worktree-write:sqlite-board`, `director:interactive`, `director:fallback-hold`)
+- `director:fallback-hold` gates reactive Director dispatch after a give-up (see [`runtime.md`](runtime.md) §2). Its `holder` is `timer:<id>` naming the cooldown timer, and its `expires_at` equals that timer's `fire_at` (`retry_at`). `ab runner override|clear director` and `ab runner clear --all` delete it, cancel the timer, and enqueue a `fallback_hold_lifted` Director wake.
 - `holder TEXT NOT NULL`
 - `expires_at TEXT NOT NULL`
 - `acquired_at TEXT NOT NULL`
@@ -97,7 +98,7 @@ Reactive trigger queue and self-scheduled future wakes.
 - `wakes`:
   - `id INTEGER PRIMARY KEY AUTOINCREMENT`
   - `target TEXT NOT NULL` (e.g., `lead:sqlite-board` or `director`)
-  - `reason TEXT NOT NULL` (`mention` | `specialist_done` | `timer` | `budget_alert` | `user_message` | `build_created`)
+  - `reason TEXT NOT NULL` (`mention` | `specialist_done` | `timer` | `budget_alert` | `user_message` | `build_created` | `lead_turn_failed` | `fallback_hold_lifted` | ...)
   - `channel_id TEXT REFERENCES channels(id)`
   - `message_id INTEGER REFERENCES messages(id)`
   - `status TEXT NOT NULL` (`pending` | `running` | `done`)
@@ -133,8 +134,24 @@ Execution queue for Specialists spawned by a Build Lead, plus full telemetry for
   - `exit_code INTEGER`, `duration_ms INTEGER`, `transcript_path TEXT` (populated immediately on turn start as `runs/<turn_id>.log` so live UI tailers can stream while `ended_at IS NULL`)
   - `input_tokens INTEGER`, `output_tokens INTEGER`, `cached_tokens INTEGER`, `total_tokens INTEGER` (nullable additive telemetry columns, migrated online via double-checked `PRAGMA table_info` + `BEGIN IMMEDIATE` `ALTER TABLE` for existing databases)
   - `outcome TEXT` (`succeeded` | `failed` | `timed_out` | `interrupted`; nullable while running), `runner_session_id TEXT` (native CLI session/thread ID, persisted mid-turn when first observed), `resumed_from_turn_id TEXT REFERENCES turn_runs(id)` (nullable additive columns, migrated online; see [`runtime.md`](runtime.md) §2 and [ADR 010](../decisions/010-interrupted-turn-resume.md))
+  - `override_scope TEXT` (nullable, additive): the runner-override scope the turn launched with (`NULL` when it used `autobuild.toml`). Dispatch inserts the row inside the launch-capture transaction (`Board::begin_turn_launch`).
 - `actor_cursors`:
   - `actor TEXT NOT NULL`, `channel_id TEXT NOT NULL`, `last_read_message_id INTEGER NOT NULL DEFAULT 0` (`PRIMARY KEY (actor, channel_id)`)
+
+### `runner_overrides` (ADR 009)
+Ephemeral Director-driven runner overrides; see [`runtime.md`](runtime.md) §2 for resolution and failover semantics.
+- `scope TEXT PRIMARY KEY` (`director`, `default`, or a build-scoped role)
+- `runner TEXT NOT NULL`, `model TEXT`, `args_json TEXT` (replace config wholesale)
+- `expires_at TEXT` (`NULL` = no expiry for an activated row)
+- `set_by TEXT NOT NULL` (`director` | `user` | `system`), `reason TEXT NOT NULL DEFAULT ''`, `created_at TEXT NOT NULL`
+- `source_turn_id TEXT`: for a system Director failover row, the failed primary turn (its transcript supplies the primary snippet if the fallback also fails)
+- `activated_at TEXT`: `NULL` **only** while a system failover row is pending its first fallback launch; human/Director rows are activated at creation
+- `pending_ttl_seconds INTEGER`: the `fallback_cooldown_seconds` snapshot taken at failover; kept after activation for audit
+- `CHECK (activated_at IS NOT NULL OR (set_by = 'system' AND pending_ttl_seconds IS NOT NULL AND expires_at IS NULL))`
+- **Active** at `now`: `activated_at IS NULL OR expires_at IS NULL OR expires_at > now`. **Prunable**: `activated_at IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= now`. Pending rows are therefore never pruned; activated rows follow ordinary expiry.
+- **Activation** happens inside the first Director launch-capture transaction that selects the pending row: `activated_at = launch time`, `expires_at = activated_at + pending_ttl_seconds`, guarded by a compare-and-swap on the scope revision. Activation does **not** bump the revision.
+- **Revisions:** `counters` row `runner_override_rev:<scope>` is bumped by every set/clear (human or system failover) of that scope, never by pruning, activation, or give-up expiry alignment.
+- **Migration:** fresh databases create the table with its `CHECK`. A table from an intermediate development build lacking `activated_at`/`pending_ttl_seconds` is rebuilt transactionally (legacy rows get `activated_at = created_at`) so the `CHECK` is installed; the backfill never runs on an already-current table.
 
 ---
 
@@ -162,7 +179,8 @@ Every command below is implemented over a clean internal Rust service layer (`au
 | `ab init` | `user` | Initializes `.autobuild/board.db`, default channels, starter `autobuild.toml`, and vendored skills in `.agents/skills/ab-*`; syncs relative `.claude/skills/ab-*` symlinks when `.claude` exists or any role uses `runner = "claude"`; and emits non-fatal warnings if leftover 1.x skill artifacts are detected. |
 | `ab up` | `user` | Starts the local supervisor daemon (runs reactive `lead` wakes, `specialist_jobs`, `timers`; respects `director` mode). |
 | `ab director` | `user` | Launches the configured native interactive CLI (`claude`, `codex`, `agy`) with `AB_ACTOR=director` and the `director` skill loaded. |
-| `ab status` | `user`, `director` | Renders concise overview of all active/recent Builds, running turns, pending merges, and escalations. |
+| `ab status` | `user`, `director` | Renders concise overview of all active/recent Builds, running turns, pending merges, and escalations, plus active runner overrides (including a pending Director failover row) and any Director fallback hold. JSON adds `runner_overrides` and `director_fallback_hold` (`{ until, timer_id }`). |
+| `ab runner override <scope> --runner <r> [--model <m>] [--arg <a>]... [--ttl <dur>] [--reason <text>]` / `ab runner clear <scope> \| --all` / `ab runner list` | `director`, `user` | Sets, clears, or lists ephemeral runner overrides (ADR 009) in one `IMMEDIATE` transaction with a wake-free `#general` notice. Touching `director` (or `--all`) lifts an active Director fallback hold and supersedes a pending failover row. JSON outputs include `hold_lifted` and `superseded_pending`. |
 | `ab inbox` | `director`, `user` | Shows unread messages across `#merges`, `#escalations`, `#intake`, and `#general`, plus any non-repo messages referenced by pending wakes (e.g., `@director` mentions in `#build-<slug>`). With `--ack`, advances repo-channel read cursors and completes pending wakes without mutating non-repo cursors. |
 | `ab wait --for <actor> [--timeout <s>]` | `director`, `user` | Blocks until a new Wake or unread message arrives for `<actor>` (or timeout expires), printing the trigger so an interactive Director can monitor live builds without polling loops. |
 | `ab ticket create\|list\|show\|update\|block\|unblock\|validate` | `user`, `director` | Manages tickets via the configured source (`local` SQLite Board or out-of-process stdio adapter such as `ab-tickets-github`), supporting `icebox`, `create_labels`, priority, assignees, blockers, and integration trees (see [`design/tickets.md`](tickets.md)). |

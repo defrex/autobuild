@@ -37,6 +37,7 @@ The default native TUI (`src/tui/`) treats the **Director** as the primary human
   - **Closed slot-ownership `STATUS` vocabulary:** Active running agents show green text (slot held) with a phase-colored `●` dot (`● planner`, `● review`, `● coder`, `● tester`, `● lead`, `● reconcile`); other states encode who owes the next move: cyan `QUEUED`, amber `COLLECTING` / `WAITING` / `PAUSED`, red `BLOCKED`, dim `MERGED` / `ABORTED`.
   - **Wall-clock Gantt timeline (`right = NOW`):** Phase-colored bars from real `turn_runs` (`● plan`, `● review`, `● code`, `● test`), blocked/wait tails (`▒` / `░`), and `[` / `]` timeline window zoom (`5m`..`4h` / `auto`).
 - **Responsive Director surface (bottom):** Renders side-by-side when terminal width `>= 96` (`46%` Briefing | `54%` `@director` chat + composer) and stacks vertically on narrower terminals.
+  - **Runner overrides line:** When runner overrides (ADR 009) or a Director fallback hold are active, the top of the Briefing pane shows a compact line such as `overrides: coder→codex 42m · director→codex (system, pending)` and `Director fallback hold until <retry_at> (timer <id>), retry in 28m`; both are hidden when empty. A pending Director failover row renders as `(system, pending)` because its cooldown only starts at the first fallback launch. The `@agent` feed's turn detail line appends `· override: <scope>` for turns launched on an override.
   - **Briefing pane:** Renders `#general`'s `pinned_summary`, highlighting `NEEDS YOUR INPUT` (numbered action items), optional `FYI` sections maintained by the Director via `ab briefing set` strictly for non-obvious, high-signal items not already shown in the Builds pane (omitting `FYI` by default during normal build progress), and CommonMark + GFM inline Markdown (`**bold**`, `*italic*`, `~~strikethrough~~`, `` `code` ``, `[links](url)`, and `@mentions`) via `pulldown-cmark` so the user sees what needs attention without scanning chat logs.
   - **`@director` chat & inline composer:** Shows live `#general` conversation with full CommonMark + GFM Markdown rendering via `pulldown-cmark` (headings, inline styles, links, lists & tasklists, blockquotes, fenced/indented code blocks, horizontal rules, GFM tables, and Board-routed `@mentions`) with an auto-expanding, word-wrapping multi-line composer (`Message @director`) directly below the chat column. This is the single human message input in the TUI; sending posts as `user` to `#general` and wakes `director`. The chat pane's top border shows only `@director` (plus ` · ZOOM` when zoomed).
   - **Director presence (bottom-left of the chat pane):** Sits on the chat pane's bottom-left border, directly above the composer, so a freshly sent message's pickup is visible where the user's eyes already are. It is styled independently of the muted bottom-right `↑/↓ scroll · G bottom` hints.
@@ -123,7 +124,7 @@ All endpoints live under `/api/` and are backed by the internal Rust `Service` /
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/api/overview` | `GET` | Repo metadata, `director.mode`, all active + recent `builds`, per-build `build_telemetry` aggregates, `tickets`, `channels` (with `user` unread/attention counts), active `turn_runs`, and pending wake counts. |
+| `/api/overview` | `GET` | Repo metadata, `director.mode`, all active + recent `builds`, per-build `build_telemetry` aggregates, `tickets`, `channels` (with `user` unread/attention counts), active `turn_runs` (each with `override_scope`), pending wake counts, active `runner_overrides`, and `director_fallback_hold`. |
 | `/api/builds/:slug` | `GET` | Detailed `Build`, linked `Ticket`, recent `VerifyReceipt`s, `specialist_jobs`, and `turn_runs` for the build. |
 | `/api/channels/:id/messages` | `GET` | Messages for a channel or thread (`?thread=&since=&limit=`) plus `pinned_summary`. |
 | `/api/channels/:id/messages` | `POST` | Post a message or thread reply as `user` (`{ body, thread_id? }`), returning the persisted `Message` and triggering Board wakes. |
@@ -141,6 +142,14 @@ All endpoints live under `/api/` and are backed by the internal Rust `Service` /
 - `total_duration_ms` (`integer`): sum of recorded `duration_ms` across the build's turns (`0` when no durations are recorded yet; in-flight turns with `NULL` `duration_ms` contribute `0` until completed).
 - `input_tokens`, `output_tokens`, `cached_tokens`, `total_tokens` (`integer | null`): sum of non-null reported token counts for that metric across the build's turns, or `null` when no turn for that build reported that token metric.
 - Builds with zero `turn_runs` rows are omitted from `build_telemetry` (consumers treat absent entries as `turn_count: 0`, `total_duration_ms: 0`, and unknown/`null` token totals).
+
+### `/api/overview` Runner Override Fields
+
+- `runner_overrides` (`RunnerOverride[]`): active overrides ordered by scope. Each row has `scope`, `runner`, `model`, `args`, `expires_at`, `set_by`, `reason`, `created_at`, `source_turn_id`, `activated_at`, and `pending_ttl_seconds`. A row with `activated_at: null` is a **pending** system Director failover override: it has no `expires_at` yet, and its `pending_ttl_seconds` cooldown starts when the first fallback turn launches.
+- `director_fallback_hold` (`{ until, timer_id } | null`): the active Director give-up hold. Reactive Director dispatch is paused until `until` (`retry_at`), when the cooldown timer `timer_id` fires.
+- `TurnRun.override_scope` (`string | null`): the override scope a turn launched with.
+- The Web overview renders a "Runner overrides" strip (hidden when there are no overrides and no hold) and an `override: <scope>` badge on repo-level running agents. Build detail and the TurnInspector show the scope next to the runner. The overrides digest in the change snapshot covers every column plus the hold lease, so set/clear/activation/expiry refresh SSE consumers.
+- CLI JSON: `ab runner override|clear` return `hold_lifted` and `superseded_pending` (true when the change replaced or cleared a pending failover row).
 
 ---
 

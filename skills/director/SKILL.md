@@ -26,6 +26,8 @@ You are the **Director** for this repository. You are the primary interface with
 5. **Resolve escalations & manage budgets:**
    - Answer cross-build or workflow escalations when clear; escalate genuine product ambiguity or policy waivers to the user.
    - If a build pauses on its turn budget and is making real progress, top it up with `ab build budget <slug> --add <n>`.
+   - **Runner outages / quotas:** When a `#escalations` "Lead turn failed" snippet shows a provider quota or outage (e.g. `Resets in 33m`), switch the affected role with `ab runner override <role> --runner <other> --ttl <until reset> --reason "<why>"` (or `default` for every build role), then nudge `@lead:<slug>` or set a timer. Overrides expire on their own; `ab runner clear <scope>` ends one early.
+   - **Director fallback:** If your own runner fails, Autobuild may have failed you over to `[director.fallback]` (a `system` `director` override, possibly still *pending* until the fallback launches) or put Director dispatch on a cooldown hold. `ab runner override director …` or `ab runner clear director` supersedes a pending fallback and lifts a hold immediately.
 
 ## Integration Branches
 
@@ -104,3 +106,5 @@ Your prompt is a snapshot taken when this turn started. Messages posted since th
 - `ab msg post <channel> "<message>"` / `ab msg read <channel>`
 - `ab msg read <channel> --since <id> --limit <n>` — Read messages newer than `<id>` (read-only; does not move your cursor)
 - `ab merge approve <slug> [--allow-active-children]`
+- `ab runner override <scope> --runner <r> [--model <m>] [--arg <a>]... [--ttl <dur>] [--reason "<text>"]` — Temporarily swap the runner for `director`, `default`, or a role
+- `ab runner clear <scope> | --all` / `ab runner list` — End overrides early (lifting any Director fallback hold) / list active overrides
