@@ -23,7 +23,7 @@ Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]` so unknown keys r
 | `[roles.*]` `alternates = [...]` | *(Not yet in 2.0)* | Drop for now; track quota/5xx fallback support as a future 2.0 enhancement. |
 | `[policy]` (`stallRounds`, `maxVerifyAttempts`, `maxReconcileAttempts`, `maxReviewRounds`, `harvestThreshold`) | `[runtime]` `default_turns_budget = 25` + Lead SOP judgment | Replaced by per-build turn budgets and agent-led Lead judgment (no harvest daemon in 2.0). |
 | `[[merge]]` (`from = "leaf" mode = "auto"`, `from = "node" mode = "consent"`) | Director SOP policy (and `AGENTS.md`) | Merge authority belongs to the Director. Document repo-specific consent rules (e.g., ask user via Briefing `NEEDS YOUR INPUT` before merging integration branches) where `ab init --overwrite-skills` won't clobber them (see §3). |
-| `[tickets]` (`source = "file"`, `readyState`, `createState`) | Built-in SQLite Board tickets (`.autobuild/board.db`) | 2.0 stores local tickets in SQLite via `ab ticket ...` rather than markdown files in `.autobuild/tickets/`. |
+| `[tickets]` (`source = "file"`, `createLabels`, `readyLabels`, `createAssignee`, `readyAssignee`, `readyState` / `claimedState` / `doneState`) | `[tickets]` (`source = "local"` default, `create_labels`, `ready_labels`, `create_assignee`, `ready_assignee`, `intake_wake`, `poll_interval_seconds`, `[tickets.github]`) | 2.0 stores local tickets in `.autobuild/board.db` via `ab ticket ...` rather than markdown files in `.autobuild/tickets/`. `source = "file"` is **rejected by config validation** — remove `source = "file"` (or set `source = "local"`). Rename 1.x `camelCase` keys (`createLabels` → `create_labels`, `readyLabels` → `ready_labels`, `createAssignee` → `create_assignee`, `readyAssignee` → `ready_assignee`); replace `readyState`/`claimedState`/`doneState` with canonical 2.0 statuses (`triage`, `icebox`, `ready`, `in_progress`, `done`, `closed`) or `[tickets.github].state_labels`. |
 | `[finalize]` `steps = []` | *(Dropped)* | No separate finalize phase in 2.0. |
 
 ---
@@ -41,9 +41,10 @@ Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]` so unknown keys r
    - Inspect `.agents/skills/.ab-pristine/` to see if any warned 1.x `ab-*` skills had local customizations before manually removing the leftover 1.x `ab-*` entries and `.agents/skills/.ab-pristine/`.
    - Migrate custom acceptance skills and update `AGENTS.md`.
 5. **Migrate local file tickets (if using `source = "file"`):**
+   - First remove `source = "file"` (or switch to `source = "local"`) in `autobuild.toml` — config validation rejects `source = "file"` before `ab ticket create` can run.
    - Inspect `.autobuild/tickets/triage/*.md` (and `ready/*.md` if any).
    - **Gotcha:** In 1.x's file tracker, rejected proposals stay inside `triage/` with `"rejected"` in their TOML `labels` array — map those to `--status closed` instead of `--status triage`!
-   - Import via `ab ticket create "<title>" --body "<body>" --status <triage|ready|closed>`, preserving original ID/labels/dependencies in the body footer. Leave `.autobuild/tickets/` and `.autobuild/autobuild.sqlite` intact as backups until the team is confident on 2.0.
+   - Import via `ab ticket create "<title>" --body "<body>" --status <triage|icebox|ready|closed> [--label <l>...] [--priority <p>] [--assignee <a>...] [--kind <work|node>] [--parent <id>] [--blocked-by <id>...]`, preserving any original IDs in the body footer if helpful. Leave `.autobuild/tickets/` and `.autobuild/autobuild.sqlite` intact as backups until the team is confident on 2.0.
 6. **Clean stale `.ab/` scratch:** Remove leftover 1.x harvest/context JSON files in `.ab/`, keeping `.ab/.gitignore`.
 7. **Verify end-to-end:**
    - Run `ab status` and `ab ui --dump-frame 120x34` against the live `.autobuild/board.db`.

@@ -3809,4 +3809,44 @@ mod tests {
         assert!(tiny_multi[0].width() <= 32);
         assert_eq!(spans_text(&tiny_multi[1].spans), "─".repeat(32));
     }
+
+    #[test]
+    fn render_header_excludes_icebox_tickets_from_pipeline_counts() {
+        let mut app = App::new(None, None);
+        let mk_ticket = |id: &str, status: &str| crate::board::Ticket {
+            id: id.to_string(),
+            title: format!("Ticket {id}"),
+            body: String::new(),
+            status: status.to_string(),
+            target_branch: "main-v2".to_string(),
+            labels: Vec::new(),
+            priority: "normal".to_string(),
+            assignees: Vec::new(),
+            blocked_by: Vec::new(),
+            blockers_resolved: true,
+            unresolved_blockers: Vec::new(),
+            kind: "work".to_string(),
+            parent_id: None,
+            external_url: None,
+            source: "local".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        app.tickets = vec![
+            mk_ticket("T-1", "in_progress"),
+            mk_ticket("T-2", "ready"),
+            mk_ticket("T-3", "ready"),
+            mk_ticket("T-4", "triage"),
+            mk_ticket("T-5", "icebox"),
+            mk_ticket("T-6", "icebox"),
+            mk_ticket("T-7", "done"),
+            mk_ticket("T-8", "closed"),
+        ];
+        let txt = buffer_to_string(&render_app_buffer(&app, 120, 24));
+        let header = txt.lines().next().unwrap_or("");
+        assert!(
+            header.contains("1 active · 2 queued · 1 triage"),
+            "expected header to exclude icebox/done/closed, got: {header:?}"
+        );
+    }
 }

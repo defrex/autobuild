@@ -284,20 +284,42 @@ pub enum Commands {
 
 #[derive(Debug, Subcommand)]
 pub enum TicketCmd {
-    /// Create a local ticket
+    /// Create a ticket
     Create {
         title: String,
         #[arg(long, default_value = "")]
         body: String,
+        /// Lifecycle status: triage, icebox, ready, in_progress, done, closed
         #[arg(long, default_value = "ready")]
         status: String,
         #[arg(long)]
         target: Option<String>,
+        /// User-visible label (repeatable)
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Ticket priority: urgent, high, normal, low
+        #[arg(long, default_value = "normal")]
+        priority: String,
+        /// Assigned user handle (repeatable)
+        #[arg(long = "assignee")]
+        assignees: Vec<String>,
+        /// Ticket kind: work (default) or node (integration-branch parent)
+        #[arg(long, default_value = "work")]
+        kind: String,
+        /// Optional parent `node` ticket ID
+        #[arg(long)]
+        parent: Option<String>,
+        /// Prerequisite blocker ticket ID (repeatable)
+        #[arg(long = "blocked-by")]
+        blocked_by: Vec<String>,
     },
-    /// List tickets
+    /// List tickets (hides `done` and `closed` by default unless `--all` or `--status` is passed)
     List {
         #[arg(long)]
         status: Option<String>,
+        /// Include `done` and `closed` tickets when no `--status` filter is specified
+        #[arg(long)]
+        all: bool,
     },
     /// Show a ticket
     Show { id: String },
@@ -308,10 +330,43 @@ pub enum TicketCmd {
         title: Option<String>,
         #[arg(long)]
         body: Option<String>,
+        /// Lifecycle status: triage, icebox, ready, in_progress, done, closed
         #[arg(long)]
         status: Option<String>,
         #[arg(long)]
         target: Option<String>,
+        /// Replace labels with a comma-separated list (pass `""` to clear)
+        #[arg(long)]
+        labels: Option<String>,
+        /// Ticket priority: urgent, high, normal, low
+        #[arg(long)]
+        priority: Option<String>,
+        /// Replace assignees with a comma-separated list (pass `""` to clear)
+        #[arg(long)]
+        assignees: Option<String>,
+        /// Ticket kind: work or node
+        #[arg(long)]
+        kind: Option<String>,
+        /// Set parent `node` ticket ID
+        #[arg(long, conflicts_with = "clear_parent")]
+        parent: Option<String>,
+        /// Clear parent ticket ID
+        #[arg(long = "clear-parent", conflicts_with = "parent")]
+        clear_parent: bool,
+    },
+    /// Mark a ticket as blocked by another ticket
+    Block {
+        id: String,
+        /// Prerequisite blocker ticket ID
+        #[arg(long = "by")]
+        by: String,
+    },
+    /// Remove a blocker from a ticket
+    Unblock {
+        id: String,
+        /// Prerequisite blocker ticket ID to remove
+        #[arg(long = "by")]
+        by: String,
     },
 }
 
@@ -800,5 +855,174 @@ mod tests {
                 "expected invalid args to fail: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn ticket_cli_flag_parsing_and_conflicts() {
+        // Create with all metadata flags
+        match parse_cli(&[
+            "ab",
+            "ticket",
+            "create",
+            "Ship primitives",
+            "--body",
+            "Details",
+            "--status",
+            "icebox",
+            "--target",
+            "main-v2",
+            "--label",
+            "backend",
+            "--label",
+            "core",
+            "--priority",
+            "high",
+            "--assignee",
+            "alice",
+            "--assignee",
+            "bob",
+            "--kind",
+            "work",
+            "--parent",
+            "T-1",
+            "--blocked-by",
+            "T-2",
+            "--blocked-by",
+            "T-3",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Ticket {
+                cmd:
+                    TicketCmd::Create {
+                        title,
+                        body,
+                        status,
+                        target,
+                        labels,
+                        priority,
+                        assignees,
+                        kind,
+                        parent,
+                        blocked_by,
+                    },
+            } => {
+                assert_eq!(title, "Ship primitives");
+                assert_eq!(body, "Details");
+                assert_eq!(status, "icebox");
+                assert_eq!(target.as_deref(), Some("main-v2"));
+                assert_eq!(labels, vec!["backend", "core"]);
+                assert_eq!(priority, "high");
+                assert_eq!(assignees, vec!["alice", "bob"]);
+                assert_eq!(kind, "work");
+                assert_eq!(parent.as_deref(), Some("T-1"));
+                assert_eq!(blocked_by, vec!["T-2", "T-3"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // List with --all and --status
+        match parse_cli(&["ab", "ticket", "list", "--all"])
+            .unwrap()
+            .command
+        {
+            Commands::Ticket {
+                cmd: TicketCmd::List { status, all },
+            } => {
+                assert_eq!(status, None);
+                assert!(all);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Update with CSV metadata + --clear-parent
+        match parse_cli(&[
+            "ab",
+            "ticket",
+            "update",
+            "T-5",
+            "--status",
+            "icebox",
+            "--labels",
+            "a,b",
+            "--priority",
+            "urgent",
+            "--assignees",
+            "",
+            "--kind",
+            "node",
+            "--clear-parent",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Ticket {
+                cmd:
+                    TicketCmd::Update {
+                        id,
+                        status,
+                        labels,
+                        priority,
+                        assignees,
+                        kind,
+                        parent,
+                        clear_parent,
+                        ..
+                    },
+            } => {
+                assert_eq!(id, "T-5");
+                assert_eq!(status.as_deref(), Some("icebox"));
+                assert_eq!(labels.as_deref(), Some("a,b"));
+                assert_eq!(priority.as_deref(), Some("urgent"));
+                assert_eq!(assignees.as_deref(), Some(""));
+                assert_eq!(kind.as_deref(), Some("node"));
+                assert_eq!(parent, None);
+                assert!(clear_parent);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // --parent and --clear-parent must conflict
+        assert!(
+            parse_cli(&[
+                "ab",
+                "ticket",
+                "update",
+                "T-5",
+                "--parent",
+                "T-1",
+                "--clear-parent",
+            ])
+            .is_err()
+        );
+
+        // Block and unblock
+        match parse_cli(&["ab", "ticket", "block", "T-2", "--by", "T-1"])
+            .unwrap()
+            .command
+        {
+            Commands::Ticket {
+                cmd: TicketCmd::Block { id, by },
+            } => {
+                assert_eq!(id, "T-2");
+                assert_eq!(by, "T-1");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_cli(&["ab", "ticket", "unblock", "T-2", "--by", "T-1"])
+            .unwrap()
+            .command
+        {
+            Commands::Ticket {
+                cmd: TicketCmd::Unblock { id, by },
+            } => {
+                assert_eq!(id, "T-2");
+                assert_eq!(by, "T-1");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(parse_cli(&["ab", "ticket", "block", "T-2"]).is_err());
+        assert!(parse_cli(&["ab", "ticket", "unblock", "T-2"]).is_err());
     }
 }

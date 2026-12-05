@@ -519,6 +519,7 @@ impl Supervisor {
                                             &[],
                                             PostOptions {
                                                 suppress_lead_wake: true,
+                                                ..PostOptions::default()
                                             },
                                         ) {
                                             Ok(msg) => Some(msg.id),
@@ -568,6 +569,7 @@ impl Supervisor {
                                     &[],
                                     PostOptions {
                                         suppress_lead_wake: true,
+                                        ..PostOptions::default()
                                     },
                                 ) {
                                     Ok(msg) => Some(msg.id),

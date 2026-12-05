@@ -8,15 +8,10 @@ CREATE TABLE IF NOT EXISTS channels (
     created_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS tickets (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    body TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL CHECK (status IN ('triage', 'ready', 'in_progress', 'done', 'closed')),
-    target_branch TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
+-- The `tickets` table DDL lives in a single source of truth in `src/board/mod.rs`
+-- (`TICKETS_TABLE_COLUMNS_SQL` / `tickets_table_ddl`) so fresh DB creation and
+-- online migration rebuilds cannot drift. Indexes on `tickets` are created
+-- post-migration in `Board::migrate`.
 
 CREATE TABLE IF NOT EXISTS builds (
     id TEXT PRIMARY KEY,

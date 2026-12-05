@@ -6,13 +6,142 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
+
+/// Single source of truth for the `tickets` table columns and constraints (used by both
+/// fresh DB creation and online migration rebuilds).
+const TICKETS_TABLE_COLUMNS_SQL: &str = "\
+    id TEXT PRIMARY KEY,\n\
+    title TEXT NOT NULL,\n\
+    body TEXT NOT NULL DEFAULT '',\n\
+    status TEXT NOT NULL CHECK (status IN ('triage', 'icebox', 'ready', 'in_progress', 'done', 'closed')),\n\
+    target_branch TEXT NOT NULL,\n\
+    labels_json TEXT NOT NULL DEFAULT '[]',\n\
+    priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('urgent', 'high', 'normal', 'low')),\n\
+    assignees_json TEXT NOT NULL DEFAULT '[]',\n\
+    blocked_by_json TEXT NOT NULL DEFAULT '[]',\n\
+    blockers_resolved INTEGER NOT NULL DEFAULT 1,\n\
+    unresolved_blockers_json TEXT NOT NULL DEFAULT '[]',\n\
+    kind TEXT NOT NULL DEFAULT 'work' CHECK (kind IN ('work', 'node')),\n\
+    parent_id TEXT,\n\
+    external_url TEXT,\n\
+    source TEXT NOT NULL DEFAULT 'local',\n\
+    created_at TEXT NOT NULL,\n\
+    updated_at TEXT NOT NULL";
+
+/// Canonical `tickets` column order paired with SQL default expressions used when migrating
+/// older databases whose `tickets` table is missing additive columns.
+const TICKETS_COLUMNS: &[(&str, &str)] = &[
+    ("id", "''"),
+    ("title", "''"),
+    ("body", "''"),
+    ("status", "'triage'"),
+    ("target_branch", "''"),
+    ("labels_json", "'[]'"),
+    ("priority", "'normal'"),
+    ("assignees_json", "'[]'"),
+    ("blocked_by_json", "'[]'"),
+    ("blockers_resolved", "1"),
+    ("unresolved_blockers_json", "'[]'"),
+    ("kind", "'work'"),
+    ("parent_id", "NULL"),
+    ("external_url", "NULL"),
+    ("source", "'local'"),
+    ("created_at", "''"),
+    ("updated_at", "''"),
+];
+
+const TICKETS_REQUIRED_ADDITIVE_COLUMNS: &[&str] = &[
+    "labels_json",
+    "priority",
+    "assignees_json",
+    "blocked_by_json",
+    "blockers_resolved",
+    "unresolved_blockers_json",
+    "kind",
+    "parent_id",
+    "external_url",
+    "source",
+];
+
+fn tickets_table_ddl(table_name: &str, if_not_exists: bool) -> String {
+    let ine = if if_not_exists { "IF NOT EXISTS " } else { "" };
+    format!("CREATE TABLE {ine}{table_name} (\n{TICKETS_TABLE_COLUMNS_SQL}\n);")
+}
+
+pub const TICKET_STATUSES: &[&str] =
+    &["triage", "icebox", "ready", "in_progress", "done", "closed"];
+pub const TICKET_PRIORITIES: &[&str] = &["urgent", "high", "normal", "low"];
+pub const TICKET_KINDS: &[&str] = &["work", "node"];
+
+pub fn validate_ticket_status(status: &str) -> Result<()> {
+    if TICKET_STATUSES.contains(&status) {
+        Ok(())
+    } else {
+        bail!(
+            "invalid ticket status `{status}`; expected one of: {}",
+            TICKET_STATUSES.join(", ")
+        )
+    }
+}
+
+pub fn validate_ticket_priority(priority: &str) -> Result<()> {
+    if TICKET_PRIORITIES.contains(&priority) {
+        Ok(())
+    } else {
+        bail!(
+            "invalid ticket priority `{priority}`; expected one of: {}",
+            TICKET_PRIORITIES.join(", ")
+        )
+    }
+}
+
+pub fn validate_ticket_kind(kind: &str) -> Result<()> {
+    if TICKET_KINDS.contains(&kind) {
+        Ok(())
+    } else {
+        bail!(
+            "invalid ticket kind `{kind}`; expected one of: {}",
+            TICKET_KINDS.join(", ")
+        )
+    }
+}
+
+/// Trims, rejects blank entries, and deduplicates `values` case-insensitively while preserving
+/// first-seen order and casing.
+pub fn dedup_case_insensitive(values: &[String], field: &str) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(values.len());
+    let mut seen = HashSet::new();
+    for raw in values {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("{field} entry must not be empty or blank");
+        }
+        let key = trimmed.to_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Unions explicit caller labels with extra default labels (e.g. `[tickets].create_labels`),
+/// deduplicating case-insensitively while preserving caller labels and casing first.
+pub fn merge_labels_case_insensitive(
+    explicit: &[String],
+    defaults: &[String],
+) -> Result<Vec<String>> {
+    let mut combined = Vec::with_capacity(explicit.len() + defaults.len());
+    combined.extend_from_slice(explicit);
+    combined.extend_from_slice(defaults);
+    dedup_case_insensitive(&combined, "label")
+}
 
 const TURN_RUN_TOKEN_COLUMNS: &[(&str, &str)] = &[
     ("input_tokens", "INTEGER"),
@@ -72,9 +201,30 @@ impl Board {
         if Self::schema_is_current(&self.conn)? {
             return Ok(());
         }
+        // `PRAGMA foreign_keys` is a no-op inside an active transaction, so toggle it outside
+        // `BEGIN IMMEDIATE` and unconditionally restore `ON` before returning.
+        self.conn.pragma_update(None, "foreign_keys", "OFF")?;
+        let res = self.migrate_inner();
+        let fk_res = self.conn.pragma_update(None, "foreign_keys", "ON");
+        res?;
+        fk_res?;
+        Ok(())
+    }
+
+    fn migrate_inner(&mut self) -> Result<()> {
         let tx = self.write_tx()?;
+        tx.execute_batch(&tickets_table_ddl("tickets", true))
+            .context("failed to ensure tickets table")?;
         tx.execute_batch(SCHEMA_SQL)
             .context("failed to apply Board SQLite schema")?;
+        if Self::tickets_needs_migration(&tx)? {
+            Self::rebuild_tickets_table_tx(&tx)?;
+        }
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tickets_parent_id ON tickets(parent_id)",
+            [],
+        )
+        .context("failed to create idx_tickets_parent_id")?;
         let missing = Self::missing_turn_run_columns(&tx)?;
         for (col, decl) in missing {
             tx.execute(
@@ -87,17 +237,98 @@ impl Board {
         Ok(())
     }
 
+    fn rebuild_tickets_table_tx(tx: &Transaction<'_>) -> Result<()> {
+        tx.execute("DROP TABLE IF EXISTS tickets_new", [])
+            .context("failed to drop stale tickets_new table")?;
+        tx.execute_batch(&tickets_table_ddl("tickets_new", false))
+            .context("failed to create tickets_new table")?;
+
+        let mut stmt = tx.prepare("PRAGMA table_info(tickets)")?;
+        let existing_cols: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        drop(stmt);
+
+        let col_names: Vec<&str> = TICKETS_COLUMNS.iter().map(|(c, _)| *c).collect();
+        let select_exprs: Vec<&str> = TICKETS_COLUMNS
+            .iter()
+            .map(|(col, default_expr)| {
+                if existing_cols.contains(*col) {
+                    *col
+                } else {
+                    *default_expr
+                }
+            })
+            .collect();
+
+        let copy_sql = format!(
+            "INSERT INTO tickets_new ({}) SELECT {} FROM tickets",
+            col_names.join(", "),
+            select_exprs.join(", ")
+        );
+        tx.execute(&copy_sql, [])
+            .context("failed to copy rows into tickets_new")?;
+        // Never rename `tickets -> tickets_old`: under SQLite >= 3.26, renaming a referenced
+        // parent table rewrites `builds`'s `REFERENCES tickets(id)` DDL to `tickets_old`.
+        tx.execute("DROP TABLE tickets", [])
+            .context("failed to drop legacy tickets table")?;
+        tx.execute("ALTER TABLE tickets_new RENAME TO tickets", [])
+            .context("failed to rename tickets_new to tickets")?;
+
+        let mut fk_stmt = tx.prepare("PRAGMA foreign_key_check(builds)")?;
+        let violations: Vec<(String, i64, String, i64)> = fk_stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(fk_stmt);
+        if !violations.is_empty() {
+            bail!(
+                "tickets migration failed PRAGMA foreign_key_check(builds): {} violation(s) ({violations:?})",
+                violations.len()
+            );
+        }
+        Ok(())
+    }
+
+    fn tickets_needs_migration(conn: &Connection) -> Result<bool> {
+        let ddl: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tickets'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(ddl) = ddl else {
+            return Ok(false);
+        };
+        if !ddl.contains("'icebox'") {
+            return Ok(true);
+        }
+        let mut stmt = conn.prepare("PRAGMA table_info(tickets)")?;
+        let existing: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(TICKETS_REQUIRED_ADDITIVE_COLUMNS
+            .iter()
+            .any(|col| !existing.contains(*col)))
+    }
+
     fn schema_is_current(conn: &Connection) -> Result<bool> {
         let has_core_schema: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'counters')
-                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_turn_runs_started')",
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_turn_runs_started')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_tickets_parent_id')",
             [],
             |r| r.get(0),
         )?;
         if !has_core_schema {
             return Ok(false);
         }
-        Ok(Self::missing_turn_run_columns(conn)?.is_empty())
+        if !Self::missing_turn_run_columns(conn)?.is_empty() {
+            return Ok(false);
+        }
+        Ok(!Self::tickets_needs_migration(conn)?)
     }
 
     fn missing_turn_run_columns(conn: &Connection) -> Result<Vec<(&'static str, &'static str)>> {
@@ -203,6 +434,13 @@ pub struct Channel {
 pub struct PostOptions {
     /// Suppress enqueuing any wake targeting `lead:<slug>` for this message.
     pub suppress_lead_wake: bool,
+    /// Suppress enqueuing any wake targeting `director` for this message.
+    pub suppress_director_wake: bool,
+    /// Skip `parse_mentions` on the body so untrusted content (such as ticket titles) cannot
+    /// inject `@lead:*` or `@director` mentions or wakes.
+    pub suppress_mentions: bool,
+    /// Optional override for the default repo-channel director wake reason.
+    pub director_wake_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,15 +461,89 @@ pub struct Message {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_ticket_priority() -> String {
+    "normal".to_string()
+}
+
+fn default_ticket_kind() -> String {
+    "work".to_string()
+}
+
+fn default_ticket_source() -> String {
+    "local".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticket {
     pub id: String,
     pub title: String,
     pub body: String,
     pub status: String,
     pub target_branch: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default = "default_ticket_priority")]
+    pub priority: String,
+    #[serde(default)]
+    pub assignees: Vec<String>,
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    #[serde(default = "default_true")]
+    pub blockers_resolved: bool,
+    #[serde(default)]
+    pub unresolved_blockers: Vec<String>,
+    #[serde(default = "default_ticket_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub external_url: Option<String>,
+    #[serde(default = "default_ticket_source")]
+    pub source: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateTicketOptions {
+    pub labels: Vec<String>,
+    pub priority: Option<String>,
+    pub assignees: Vec<String>,
+    pub blocked_by: Vec<String>,
+    pub kind: Option<String>,
+    pub parent_id: Option<String>,
+    pub external_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateTicketOptions {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub status: Option<String>,
+    pub target_branch: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub priority: Option<String>,
+    pub assignees: Option<Vec<String>>,
+    pub kind: Option<String>,
+    pub parent_id: Option<Option<String>>,
+    pub external_url: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TicketMutationOutcome {
+    pub previous: Ticket,
+    pub ticket: Ticket,
+    pub newly_unblocked: Vec<Ticket>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MergeBuildOutcome {
+    pub build: Build,
+    pub newly_unblocked: Vec<Ticket>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

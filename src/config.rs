@@ -27,6 +27,7 @@ pub struct Config {
     pub director: DirectorConfig,
     pub runtime: RuntimeConfig,
     pub ui: UiConfig,
+    pub tickets: TicketsConfig,
     pub commands: CommandsConfig,
     pub verify: VerifyConfig,
     pub roles: BTreeMap<String, RoleConfig>,
@@ -64,6 +65,7 @@ impl Default for Config {
             director: DirectorConfig::default(),
             runtime: RuntimeConfig::default(),
             ui: UiConfig::default(),
+            tickets: TicketsConfig::default(),
             commands: CommandsConfig::default(),
             verify: VerifyConfig::default(),
             roles,
@@ -140,6 +142,43 @@ impl Default for UiConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TicketsConfig {
+    pub source: String,
+    pub command: Option<Vec<String>>,
+    pub create_labels: Vec<String>,
+    pub ready_labels: Vec<String>,
+    pub create_assignee: Option<String>,
+    pub ready_assignee: Option<String>,
+    pub intake_wake: bool,
+    pub poll_interval_seconds: u64,
+    pub github: GitHubTicketsConfig,
+}
+
+impl Default for TicketsConfig {
+    fn default() -> Self {
+        Self {
+            source: "local".to_string(),
+            command: None,
+            create_labels: Vec::new(),
+            ready_labels: Vec::new(),
+            create_assignee: None,
+            ready_assignee: None,
+            intake_wake: true,
+            poll_interval_seconds: 30,
+            github: GitHubTicketsConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitHubTicketsConfig {
+    pub repo: Option<String>,
+    pub state_labels: BTreeMap<String, String>,
+}
+
 pub const DEPRECATED_UI_ENABLED_NOTICE: &str =
     "[ui].enabled is deprecated and ignored; use `web = true` to enable the Web UI";
 
@@ -148,6 +187,7 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "director",
     "runtime",
     "ui",
+    "tickets",
     "commands",
     "verify",
     "roles",
@@ -161,6 +201,18 @@ const KNOWN_RUNTIME_KEYS: &[&str] = &[
     "lease_ttl_seconds",
 ];
 const KNOWN_UI_KEYS: &[&str] = &["tui", "web", "host", "port"];
+const KNOWN_TICKETS_KEYS: &[&str] = &[
+    "source",
+    "command",
+    "create_labels",
+    "ready_labels",
+    "create_assignee",
+    "ready_assignee",
+    "intake_wake",
+    "poll_interval_seconds",
+    "github",
+];
+const KNOWN_TICKETS_GITHUB_KEYS: &[&str] = &["repo", "state_labels"];
 const KNOWN_COMMANDS_KEYS: &[&str] = &["setup"];
 const KNOWN_VERIFY_KEYS: &[&str] = &["command", "commands"];
 const KNOWN_ROLE_KEYS: &[&str] = &[
@@ -227,10 +279,6 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                     "unknown section `merge` in autobuild.toml (1.x); `[[merge]]` is unused in 2.0 (merge authority belongs to the Director)"
                         .to_string()
                 }
-                "tickets" => {
-                    "unknown section `[tickets]` in autobuild.toml (1.x); unused in 2.0 (tickets are stored in `.autobuild/board.db`)"
-                        .to_string()
-                }
                 "finalize" => {
                     "unknown section `[finalize]` in autobuild.toml (1.x); unused in 2.0"
                         .to_string()
@@ -283,6 +331,52 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                             format!("unknown key `ui.{subkey}` in autobuild.toml"),
                         );
                     }
+                }
+            }
+            "tickets" => {
+                for (subkey, subval) in sorted_table_entries(section) {
+                    if subkey == "github" {
+                        if let Some(gh_table) = subval.as_table() {
+                            for (gh_key, _) in sorted_table_entries(gh_table) {
+                                if !KNOWN_TICKETS_GITHUB_KEYS.contains(&gh_key) {
+                                    push_unique_warning(
+                                        &mut warnings,
+                                        &mut seen,
+                                        format!(
+                                            "unknown key `tickets.github.{gh_key}` in autobuild.toml"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if KNOWN_TICKETS_KEYS.contains(&subkey) {
+                        continue;
+                    }
+                    let msg = match subkey {
+                        "createLabels" => {
+                            "unknown key `tickets.createLabels` in autobuild.toml (1.x); use `tickets.create_labels`"
+                                .to_string()
+                        }
+                        "readyLabels" => {
+                            "unknown key `tickets.readyLabels` in autobuild.toml (1.x); use `tickets.ready_labels`"
+                                .to_string()
+                        }
+                        "createAssignee" => {
+                            "unknown key `tickets.createAssignee` in autobuild.toml (1.x); use `tickets.create_assignee`"
+                                .to_string()
+                        }
+                        "readyAssignee" => {
+                            "unknown key `tickets.readyAssignee` in autobuild.toml (1.x); use `tickets.ready_assignee`"
+                                .to_string()
+                        }
+                        "readyState" | "claimedState" | "doneState" => format!(
+                            "unknown key `tickets.{subkey}` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`"
+                        ),
+                        other => format!("unknown key `tickets.{other}` in autobuild.toml"),
+                    };
+                    push_unique_warning(&mut warnings, &mut seen, msg);
                 }
             }
             "commands" => {
@@ -470,6 +564,77 @@ impl Config {
             bail!("autobuild.toml: runtime.lease_ttl_seconds must be <= {MAX_LEASE_TTL_SECONDS}");
         }
         parse_bind_host(&self.ui.host).context("autobuild.toml: ui.host is invalid")?;
+
+        if self.tickets.source == "file" {
+            bail!(
+                "autobuild.toml: tickets.source = \"file\" is a 1.x setting and is no longer supported in 2.0; remove `source = \"file\"` (or set `source = \"local\"`) and see docs/notes/upgrade-1x-to-2x.md for migrating `.autobuild/tickets/` to the SQLite Board"
+            );
+        }
+        if !matches!(self.tickets.source.as_str(), "local" | "github" | "command") {
+            bail!(
+                "autobuild.toml: invalid tickets.source `{}` (expected \"local\", \"github\", or \"command\")",
+                self.tickets.source
+            );
+        }
+        if let Some(cmd) = &self.tickets.command
+            && (cmd.is_empty() || cmd[0].trim().is_empty())
+        {
+            bail!(
+                "autobuild.toml: tickets.command must contain a non-empty executable in element 0"
+            );
+        }
+        if self.tickets.source == "command" && self.tickets.command.is_none() {
+            bail!("autobuild.toml: tickets.command is required when tickets.source = \"command\"");
+        }
+        for label in &self.tickets.create_labels {
+            if label.is_empty() || label != label.trim() {
+                bail!(
+                    "autobuild.toml: tickets.create_labels entries must be non-empty and trimmed (got `{label}`)"
+                );
+            }
+        }
+        for label in &self.tickets.ready_labels {
+            if label.is_empty() || label != label.trim() {
+                bail!(
+                    "autobuild.toml: tickets.ready_labels entries must be non-empty and trimmed (got `{label}`)"
+                );
+            }
+        }
+        if let Some(a) = &self.tickets.create_assignee
+            && (a.is_empty() || a != a.trim())
+        {
+            bail!(
+                "autobuild.toml: tickets.create_assignee must be non-empty and trimmed (got `{a}`)"
+            );
+        }
+        if let Some(a) = &self.tickets.ready_assignee
+            && (a.is_empty() || a != a.trim())
+        {
+            bail!(
+                "autobuild.toml: tickets.ready_assignee must be non-empty and trimmed (got `{a}`)"
+            );
+        }
+        if let Some(repo) = &self.tickets.github.repo
+            && (repo.is_empty() || repo != repo.trim())
+        {
+            bail!(
+                "autobuild.toml: tickets.github.repo must be non-empty and trimmed (got `{repo}`)"
+            );
+        }
+        for (state_key, label_val) in &self.tickets.github.state_labels {
+            if label_val.is_empty() || label_val != label_val.trim() {
+                bail!(
+                    "autobuild.toml: tickets.github.state_labels.{state_key} must be non-empty and trimmed (got `{label_val}`)"
+                );
+            }
+        }
+        if self.tickets.poll_interval_seconds < 5 {
+            bail!(
+                "autobuild.toml: tickets.poll_interval_seconds must be >= 5 (got {})",
+                self.tickets.poll_interval_seconds
+            );
+        }
+
         Ok(())
     }
 
@@ -734,6 +899,9 @@ mod tests {
                 },
             );
         }
+        let mut state_labels = BTreeMap::new();
+        state_labels.insert("icebox".to_string(), "autobuild:icebox".to_string());
+        state_labels.insert("ready".to_string(), "autobuild:ready".to_string());
         let full = Config {
             base_branch: "main-v2".to_string(),
             director: DirectorConfig {
@@ -744,6 +912,20 @@ mod tests {
             },
             runtime: RuntimeConfig::default(),
             ui: UiConfig::default(),
+            tickets: TicketsConfig {
+                source: "github".to_string(),
+                command: Some(vec!["ab-tickets-github".to_string()]),
+                create_labels: vec!["autobuild".to_string()],
+                ready_labels: vec!["autobuild-ready".to_string()],
+                create_assignee: Some("me".to_string()),
+                ready_assignee: Some("me".to_string()),
+                intake_wake: true,
+                poll_interval_seconds: 30,
+                github: GitHubTicketsConfig {
+                    repo: Some("owner/name".to_string()),
+                    state_labels,
+                },
+            },
             commands: CommandsConfig {
                 setup: Some("echo setup".to_string()),
             },
@@ -802,8 +984,14 @@ from = "leaf"
 mode = "auto"
 
 [tickets]
-source = "file"
+source = "local"
+createLabels = ["autobuild"]
+readyLabels = ["ready"]
+createAssignee = "me"
+readyAssignee = "me"
 readyState = "ready"
+claimedState = "in-progress"
+doneState = "done"
 
 [finalize]
 steps = []
@@ -828,10 +1016,116 @@ steps = []
                 "unknown key `roles.default.runtime` in autobuild.toml (1.x); use `runner` (and \"agy\" instead of \"antigravity\")",
                 "unknown role `roles.plan-review` in autobuild.toml (1.x); use `[roles.plan-reviewer]`",
                 "unknown key `roles.plan-review.runtime` in autobuild.toml (1.x); use `runner` (and \"agy\" instead of \"antigravity\")",
-                "unknown section `[tickets]` in autobuild.toml (1.x); unused in 2.0 (tickets are stored in `.autobuild/board.db`)",
+                "unknown key `tickets.claimedState` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`",
+                "unknown key `tickets.createAssignee` in autobuild.toml (1.x); use `tickets.create_assignee`",
+                "unknown key `tickets.createLabels` in autobuild.toml (1.x); use `tickets.create_labels`",
+                "unknown key `tickets.doneState` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`",
+                "unknown key `tickets.readyAssignee` in autobuild.toml (1.x); use `tickets.ready_assignee`",
+                "unknown key `tickets.readyLabels` in autobuild.toml (1.x); use `tickets.ready_labels`",
+                "unknown key `tickets.readyState` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`",
                 "unknown section `[verify.acceptance]` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)",
                 "unknown key `verify.steps` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)",
                 "unknown section `[verify.unit]` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)",
+            ]
+        );
+    }
+
+    #[test]
+    fn tickets_config_defaults_and_validation() {
+        // Direct TicketsConfig::default() check (NB7).
+        let def = TicketsConfig::default();
+        assert_eq!(def.source, "local");
+        assert_eq!(def.command, None);
+        assert!(def.create_labels.is_empty());
+        assert!(def.ready_labels.is_empty());
+        assert_eq!(def.create_assignee, None);
+        assert_eq!(def.ready_assignee, None);
+        assert!(def.intake_wake);
+        assert_eq!(def.poll_interval_seconds, 30);
+        assert_eq!(def.github, GitHubTicketsConfig::default());
+
+        // Omitting [tickets] yields exact defaults.
+        let omitted =
+            Config::from_toml_bytes(b"base_branch = \"main\"\n", Path::new("autobuild.toml"))
+                .unwrap();
+        assert_eq!(omitted.tickets, TicketsConfig::default());
+
+        // 1.x source = "file" produces targeted upgrade error pointing to upgrade-1x-to-2x.md (B2).
+        let file_err = Config::from_toml_bytes(
+            b"base_branch = \"main\"\n[tickets]\nsource = \"file\"\n",
+            Path::new("autobuild.toml"),
+        )
+        .unwrap_err();
+        let file_msg = file_err.to_string();
+        assert!(file_msg.contains("1.x"), "unexpected error: {file_msg}");
+        assert!(
+            file_msg.contains("\"local\""),
+            "unexpected error: {file_msg}"
+        );
+        assert!(
+            file_msg.contains("docs/notes/upgrade-1x-to-2x.md"),
+            "unexpected error: {file_msg}"
+        );
+
+        // Unknown source rejected.
+        assert!(
+            Config::from_toml_bytes(
+                b"base_branch = \"main\"\n[tickets]\nsource = \"jira\"\n",
+                Path::new("autobuild.toml")
+            )
+            .is_err()
+        );
+
+        // source = "command" requires non-empty command[0].
+        for bad_cmd in [
+            "base_branch = \"main\"\n[tickets]\nsource = \"command\"\n",
+            "base_branch = \"main\"\n[tickets]\nsource = \"command\"\ncommand = []\n",
+            "base_branch = \"main\"\n[tickets]\nsource = \"command\"\ncommand = [\"   \"]\n",
+            "base_branch = \"main\"\n[tickets]\nsource = \"local\"\ncommand = []\n",
+        ] {
+            assert!(
+                Config::from_toml_bytes(bad_cmd.as_bytes(), Path::new("autobuild.toml")).is_err(),
+                "expected command validation failure for:\n{bad_cmd}"
+            );
+        }
+
+        // Valid source = "command" & source = "github".
+        let cmd_cfg = Config::from_toml_bytes(
+            b"base_branch = \"main\"\n[tickets]\nsource = \"command\"\ncommand = [\"my-adapter\", \"--stdio\"]\npoll_interval_seconds = 5\n",
+            Path::new("autobuild.toml"),
+        )
+        .unwrap();
+        assert_eq!(cmd_cfg.tickets.source, "command");
+        assert_eq!(cmd_cfg.tickets.poll_interval_seconds, 5);
+
+        // Blank/untrimmed labels, assignees, repo, state_labels, and poll_interval_seconds < 5 rejected.
+        for bad_toml in [
+            "base_branch = \"main\"\n[tickets]\ncreate_labels = [\"\"]\n",
+            "base_branch = \"main\"\n[tickets]\ncreate_labels = [\" autobuild\"]\n",
+            "base_branch = \"main\"\n[tickets]\nready_labels = [\"ready \"]\n",
+            "base_branch = \"main\"\n[tickets]\ncreate_assignee = \"\"\n",
+            "base_branch = \"main\"\n[tickets]\ncreate_assignee = \" alice\"\n",
+            "base_branch = \"main\"\n[tickets]\nready_assignee = \"bob \"\n",
+            "base_branch = \"main\"\n[tickets.github]\nrepo = \" owner/repo\"\n",
+            "base_branch = \"main\"\n[tickets.github]\nstate_labels = { ready = \"\" }\n",
+            "base_branch = \"main\"\n[tickets.github]\nstate_labels = { ready = \" ready\" }\n",
+            "base_branch = \"main\"\n[tickets]\npoll_interval_seconds = 4\n",
+        ] {
+            assert!(
+                Config::from_toml_bytes(bad_toml.as_bytes(), Path::new("autobuild.toml")).is_err(),
+                "expected validation failure for:\n{bad_toml}"
+            );
+        }
+
+        // Unknown [tickets] and [tickets.github] typos emit generic warnings.
+        let typo_warnings = config_warnings_from_bytes(
+            b"base_branch = \"main\"\n[tickets]\nunknown_key = true\n[tickets.github]\nunknown_gh = 1\n",
+        );
+        assert_eq!(
+            typo_warnings,
+            vec![
+                "unknown key `tickets.github.unknown_gh` in autobuild.toml",
+                "unknown key `tickets.unknown_key` in autobuild.toml",
             ]
         );
     }

@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use serde::Serialize;
 
-use autobuild::board::Attachment;
+use autobuild::board::{Attachment, CreateTicketOptions, Ticket, UpdateTicketOptions};
 use autobuild::cli::{
     BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, TicketCmd, TimerCmd, UpUiFlags,
     resolve_up_ui,
@@ -46,6 +46,67 @@ fn emit_config_warnings(repo_root: &Path, cli_json: bool) {
     }
     for warning in config_warnings(repo_root) {
         eprintln!("warning: {warning}");
+    }
+}
+
+fn parse_csv_list(raw: &str, flag: &str) -> Result<Vec<String>> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for segment in raw.split(',') {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            bail!("invalid {flag} list `{raw}`: empty item between commas");
+        }
+        out.push(trimmed.to_string());
+    }
+    Ok(out)
+}
+
+fn format_ticket_list_line(t: &Ticket) -> String {
+    let kind_part = if t.kind == "node" { " | node" } else { "" };
+    let mut line = format!(
+        "{} [{} | {}{} -> {}] {}",
+        t.id, t.status, t.priority, kind_part, t.target_branch, t.title
+    );
+    if !t.labels.is_empty() {
+        line.push_str(&format!(" [labels: {}]", t.labels.join(", ")));
+    }
+    if !t.unresolved_blockers.is_empty() {
+        line.push_str(&format!(" [blocked: {}]", t.unresolved_blockers.join(", ")));
+    }
+    line
+}
+
+fn print_ticket_show(t: &Ticket) {
+    println!("{} — {}", t.id, t.title);
+    println!(
+        "  status: {} | priority: {} | kind: {} | target: {}",
+        t.status, t.priority, t.kind, t.target_branch
+    );
+    if let Some(parent_id) = &t.parent_id {
+        println!("  parent: {parent_id}");
+    }
+    if !t.labels.is_empty() {
+        println!("  labels: {}", t.labels.join(", "));
+    }
+    if !t.assignees.is_empty() {
+        println!("  assignees: {}", t.assignees.join(", "));
+    }
+    if !t.blocked_by.is_empty() {
+        let state = if t.blockers_resolved {
+            "all resolved".to_string()
+        } else {
+            format!("unresolved: {}", t.unresolved_blockers.join(", "))
+        };
+        println!("  blocked_by: {} ({state})", t.blocked_by.join(", "));
+    }
+    if let Some(url) = &t.external_url {
+        println!("  url: {url}");
+    }
+    if !t.body.is_empty() {
+        println!("\n{}", t.body);
     }
 }
 
@@ -487,26 +548,44 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 body,
                 status,
                 target,
+                labels,
+                priority,
+                assignees,
+                kind,
+                parent,
+                blocked_by,
             } => {
-                let t = svc.ticket_create(&title, &body, &status, target.as_deref())?;
+                let opts = CreateTicketOptions {
+                    labels,
+                    priority: Some(priority),
+                    assignees,
+                    blocked_by,
+                    kind: Some(kind),
+                    parent_id: parent,
+                    external_url: None,
+                };
+                let t = svc.ticket_create_with_options(
+                    &title,
+                    &body,
+                    &status,
+                    target.as_deref(),
+                    opts,
+                )?;
                 if cli_json {
                     print_json(&t)?;
                 } else {
-                    println!(
-                        "Created ticket {} [{} -> {}]: {}",
-                        t.id, t.status, t.target_branch, t.title
-                    );
+                    println!("Created ticket {}", format_ticket_list_line(&t));
                 }
             }
-            TicketCmd::List { status } => {
-                let list = svc.ticket_list(status.as_deref())?;
+            TicketCmd::List { status, all } => {
+                let list = svc.ticket_list(status.as_deref(), all)?;
                 if cli_json {
                     print_json(&list)?;
                 } else if list.is_empty() {
                     println!("(no tickets)");
                 } else {
                     for t in &list {
-                        println!("{} [{} -> {}] {}", t.id, t.status, t.target_branch, t.title);
+                        println!("{}", format_ticket_list_line(t));
                     }
                 }
             }
@@ -515,10 +594,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 if cli_json {
                     print_json(&t)?;
                 } else {
-                    println!(
-                        "{} — {} [{} -> {}]\n\n{}",
-                        t.id, t.title, t.status, t.target_branch, t.body
-                    );
+                    print_ticket_show(&t);
                 }
             }
             TicketCmd::Update {
@@ -527,21 +603,59 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 body,
                 status,
                 target,
+                labels,
+                priority,
+                assignees,
+                kind,
+                parent,
+                clear_parent,
             } => {
-                let t = svc.ticket_update(
-                    &id,
-                    title.as_deref(),
-                    body.as_deref(),
-                    status.as_deref(),
-                    target.as_deref(),
-                )?;
+                let parsed_labels = match labels.as_deref() {
+                    Some(raw) => Some(parse_csv_list(raw, "--labels")?),
+                    None => None,
+                };
+                let parsed_assignees = match assignees.as_deref() {
+                    Some(raw) => Some(parse_csv_list(raw, "--assignees")?),
+                    None => None,
+                };
+                let parent_opt = if clear_parent {
+                    Some(None)
+                } else {
+                    parent.map(Some)
+                };
+                let opts = UpdateTicketOptions {
+                    title,
+                    body,
+                    status,
+                    target_branch: target,
+                    labels: parsed_labels,
+                    priority,
+                    assignees: parsed_assignees,
+                    kind,
+                    parent_id: parent_opt,
+                    external_url: None,
+                };
+                let t = svc.ticket_update_with_options(&id, opts)?;
                 if cli_json {
                     print_json(&t)?;
                 } else {
-                    println!(
-                        "Updated ticket {} [{} -> {}]: {}",
-                        t.id, t.status, t.target_branch, t.title
-                    );
+                    println!("Updated ticket {}", format_ticket_list_line(&t));
+                }
+            }
+            TicketCmd::Block { id, by } => {
+                let t = svc.ticket_block(&id, &by)?;
+                if cli_json {
+                    print_json(&t)?;
+                } else {
+                    println!("Blocked ticket {}", format_ticket_list_line(&t));
+                }
+            }
+            TicketCmd::Unblock { id, by } => {
+                let t = svc.ticket_unblock(&id, &by)?;
+                if cli_json {
+                    print_json(&t)?;
+                } else {
+                    println!("Unblocked ticket {}", format_ticket_list_line(&t));
                 }
             }
         },

@@ -36,6 +36,16 @@ export interface Ticket {
   body: string;
   status: string;
   target_branch: string;
+  labels: string[];
+  priority: string;
+  assignees: string[];
+  blocked_by: string[];
+  blockers_resolved: boolean;
+  unresolved_blockers: string[];
+  kind: string;
+  parent_id: string | null;
+  external_url: string | null;
+  source: string;
   created_at: string;
   updated_at: string;
 }

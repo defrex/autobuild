@@ -689,6 +689,7 @@ fn populate_showcase(
         &[],
         PostOptions {
             suppress_lead_wake: true,
+            ..PostOptions::default()
         },
     )?;
 
@@ -1525,6 +1526,7 @@ fn spawn_simulator(
                             &[],
                             PostOptions {
                                 suppress_lead_wake: true,
+                                ..PostOptions::default()
                             },
                         );
                     }

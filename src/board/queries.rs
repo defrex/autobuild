@@ -1,15 +1,18 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use anyhow::{Context, Result, bail};
 use chrono::{Datelike, Duration as ChronoDuration, Utc};
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
 use uuid::Uuid;
 
 use super::{
     AbortBuildStats, Attachment, Board, BoardChangeSnapshot, Build, BuildTelemetry, Channel,
-    ChannelUnread, CommandResultRecord, IntegrationLandingUpdate, Lease, Message, PostOptions,
-    SpecialistJob, Ticket, Timer, TurnRun, TurnUsage, VerifyReceipt, Wake, build_channel_id,
-    new_turn_id, normalize_channel_id, now_rfc3339, turn_transcript_rel_path,
+    ChannelUnread, CommandResultRecord, CreateTicketOptions, IntegrationLandingUpdate, Lease,
+    MergeBuildOutcome, Message, PostOptions, SpecialistJob, Ticket, TicketMutationOutcome, Timer,
+    TurnRun, TurnUsage, UpdateTicketOptions, VerifyReceipt, Wake, build_channel_id,
+    dedup_case_insensitive, new_turn_id, normalize_channel_id, now_rfc3339,
+    turn_transcript_rel_path, validate_ticket_kind, validate_ticket_priority,
+    validate_ticket_status,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,12 +546,32 @@ fn row_to_channel(row: &Row<'_>) -> rusqlite::Result<Channel> {
 }
 
 fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<Ticket> {
+    let labels_json: String = row.get("labels_json")?;
+    let assignees_json: String = row.get("assignees_json")?;
+    let blocked_by_json: String = row.get("blocked_by_json")?;
+    let blockers_resolved: i64 = row.get("blockers_resolved")?;
+    let unresolved_blockers_json: String = row.get("unresolved_blockers_json")?;
+    let labels: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
+    let assignees: Vec<String> = serde_json::from_str(&assignees_json).unwrap_or_default();
+    let blocked_by: Vec<String> = serde_json::from_str(&blocked_by_json).unwrap_or_default();
+    let unresolved_blockers: Vec<String> =
+        serde_json::from_str(&unresolved_blockers_json).unwrap_or_default();
     Ok(Ticket {
         id: row.get("id")?,
         title: row.get("title")?,
         body: row.get("body")?,
         status: row.get("status")?,
         target_branch: row.get("target_branch")?,
+        labels,
+        priority: row.get("priority")?,
+        assignees,
+        blocked_by,
+        blockers_resolved: blockers_resolved != 0,
+        unresolved_blockers,
+        kind: row.get("kind")?,
+        parent_id: row.get("parent_id")?,
+        external_url: row.get("external_url")?,
+        source: row.get("source")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -682,6 +705,175 @@ fn row_to_turn_run(row: &Row<'_>) -> rusqlite::Result<TurnRun> {
 impl Board {
     // --- Tickets ---
 
+    fn dedup_exact_non_empty(values: &[String], field: &str) -> Result<Vec<String>> {
+        let mut out = Vec::with_capacity(values.len());
+        let mut seen = HashSet::new();
+        for raw in values {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("{field} entry must not be empty or blank");
+            }
+            if seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    fn validate_parent_tx(
+        tx: &Transaction<'_>,
+        ticket_id: &str,
+        parent_id: &str,
+    ) -> Result<String> {
+        let pid = parent_id.trim();
+        if pid.is_empty() {
+            bail!("parent_id must not be empty");
+        }
+        if pid == ticket_id {
+            bail!("ticket `{ticket_id}` cannot be its own parent");
+        }
+        let parent_row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT kind, parent_id FROM tickets WHERE id = ?1",
+                params![pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((parent_kind, mut cursor)) = parent_row else {
+            bail!("parent ticket not found: {pid}");
+        };
+        if parent_kind != "node" {
+            bail!("parent ticket `{pid}` must have kind `node` (found `{parent_kind}`)");
+        }
+        let mut visited = HashSet::new();
+        visited.insert(pid.to_string());
+        while let Some(ancestor) = cursor {
+            if ancestor == ticket_id {
+                bail!(
+                    "integration tree cycle detected: setting parent of `{ticket_id}` to `{pid}` creates a cycle"
+                );
+            }
+            if !visited.insert(ancestor.clone()) {
+                break;
+            }
+            cursor = tx
+                .query_row(
+                    "SELECT parent_id FROM tickets WHERE id = ?1",
+                    params![ancestor],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+        }
+        Ok(pid.to_string())
+    }
+
+    /// Returns `true` if making `ticket_id` blocked by `blocker_id` creates a direct or
+    /// transitive blocker cycle (i.e. `ticket_id` is reachable by following `blocked_by` edges
+    /// starting at `blocker_id`).
+    fn would_create_blocker_cycle_tx(
+        tx: &Transaction<'_>,
+        ticket_id: &str,
+        blocker_id: &str,
+    ) -> Result<bool> {
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        queue.push_back(blocker_id.to_string());
+        while let Some(curr) = queue.pop_front() {
+            if curr == ticket_id {
+                return Ok(true);
+            }
+            if !visited.insert(curr.clone()) {
+                continue;
+            }
+            let blockers_json: Option<String> = tx
+                .query_row(
+                    "SELECT blocked_by_json FROM tickets WHERE id = ?1",
+                    params![curr],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(json) = blockers_json {
+                let next: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+                for bid in next {
+                    queue.push_back(bid);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn compute_unresolved_blockers_tx(
+        tx: &Transaction<'_>,
+        blocked_by: &[String],
+    ) -> Result<Vec<String>> {
+        let mut unresolved = Vec::new();
+        for bid in blocked_by {
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM tickets WHERE id = ?1",
+                    params![bid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if status.as_deref() != Some("done") {
+                unresolved.push(bid.clone());
+            }
+        }
+        Ok(unresolved)
+    }
+
+    /// Recomputes `blockers_resolved` and `unresolved_blockers` for every `source = 'local'`
+    /// ticket whose exact `blocked_by` list contains `changed_ticket_id`, returning any
+    /// tickets that transitioned from `blockers_resolved == false` to `true`.
+    fn recompute_local_dependents_tx(
+        tx: &Transaction<'_>,
+        changed_ticket_id: &str,
+        now: &str,
+    ) -> Result<Vec<Ticket>> {
+        let mut stmt = tx.prepare(
+            "SELECT * FROM tickets
+             WHERE source = 'local' AND blocked_by_json != '[]'
+             ORDER BY id ASC",
+        )?;
+        let candidates: Vec<Ticket> = stmt
+            .query_map([], row_to_ticket)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let mut newly_unblocked = Vec::new();
+        for mut dep in candidates {
+            if !dep.blocked_by.iter().any(|b| b == changed_ticket_id) {
+                continue;
+            }
+            let next_unresolved = Self::compute_unresolved_blockers_tx(tx, &dep.blocked_by)?;
+            let next_resolved = next_unresolved.is_empty();
+            if next_resolved != dep.blockers_resolved || next_unresolved != dep.unresolved_blockers
+            {
+                let unresolved_json = serde_json::to_string(&next_unresolved)?;
+                tx.execute(
+                    "UPDATE tickets
+                     SET blockers_resolved = ?2, unresolved_blockers_json = ?3, updated_at = ?4
+                     WHERE id = ?1",
+                    params![
+                        dep.id,
+                        if next_resolved { 1 } else { 0 },
+                        unresolved_json,
+                        now
+                    ],
+                )?;
+                let flipped_resolved = !dep.blockers_resolved && next_resolved;
+                dep.blockers_resolved = next_resolved;
+                dep.unresolved_blockers = next_unresolved;
+                dep.updated_at = now.to_string();
+                if flipped_resolved {
+                    newly_unblocked.push(dep);
+                }
+            }
+        }
+        Ok(newly_unblocked)
+    }
+
     pub fn create_ticket(
         &mut self,
         title: &str,
@@ -689,6 +881,43 @@ impl Board {
         status: &str,
         target_branch: &str,
     ) -> Result<Ticket> {
+        self.create_ticket_with_options(
+            title,
+            body,
+            status,
+            target_branch,
+            &CreateTicketOptions::default(),
+        )
+    }
+
+    pub fn create_ticket_with_options(
+        &mut self,
+        title: &str,
+        body: &str,
+        status: &str,
+        target_branch: &str,
+        opts: &CreateTicketOptions,
+    ) -> Result<Ticket> {
+        validate_ticket_status(status)?;
+        let priority = opts.priority.as_deref().unwrap_or("normal");
+        validate_ticket_priority(priority)?;
+        let kind = opts.kind.as_deref().unwrap_or("work");
+        validate_ticket_kind(kind)?;
+
+        let labels = dedup_case_insensitive(&opts.labels, "label")?;
+        let assignees = dedup_case_insensitive(&opts.assignees, "assignee")?;
+        let blocked_by = Self::dedup_exact_non_empty(&opts.blocked_by, "blocked_by")?;
+        let external_url = match opts.external_url.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    bail!("external_url must not be empty");
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         tx.execute(
@@ -702,10 +931,62 @@ impl Board {
             |r| r.get(0),
         )?;
         let id = format!("T-{seq}");
+
+        let parent_id = match opts.parent_id.as_deref() {
+            Some(pid) => Some(Self::validate_parent_tx(&tx, &id, pid)?),
+            None => None,
+        };
+
+        for bid in &blocked_by {
+            if bid == &id {
+                bail!("ticket `{id}` cannot block itself");
+            }
+            let exists: Option<i64> = tx
+                .query_row("SELECT 1 FROM tickets WHERE id = ?1", params![bid], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if exists.is_none() {
+                bail!("blocker ticket not found: {bid}");
+            }
+            if Self::would_create_blocker_cycle_tx(&tx, &id, bid)? {
+                bail!("blocker cycle detected: `{id}` cannot be blocked by `{bid}`");
+            }
+        }
+
+        let unresolved_blockers = Self::compute_unresolved_blockers_tx(&tx, &blocked_by)?;
+        let blockers_resolved = unresolved_blockers.is_empty();
+
+        let labels_json = serde_json::to_string(&labels)?;
+        let assignees_json = serde_json::to_string(&assignees)?;
+        let blocked_by_json = serde_json::to_string(&blocked_by)?;
+        let unresolved_blockers_json = serde_json::to_string(&unresolved_blockers)?;
+
         tx.execute(
-            "INSERT INTO tickets (id, title, body, status, target_branch, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![id, title, body, status, target_branch, now],
+            "INSERT INTO tickets (
+                id, title, body, status, target_branch,
+                labels_json, priority, assignees_json,
+                blocked_by_json, blockers_resolved, unresolved_blockers_json,
+                kind, parent_id, external_url, source,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'local', ?15, ?15)",
+            params![
+                id,
+                title,
+                body,
+                status,
+                target_branch,
+                labels_json,
+                priority,
+                assignees_json,
+                blocked_by_json,
+                if blockers_resolved { 1 } else { 0 },
+                unresolved_blockers_json,
+                kind,
+                parent_id,
+                external_url,
+                now
+            ],
         )?;
         tx.commit()?;
         self.get_ticket(&id)?
@@ -753,24 +1034,31 @@ impl Board {
         status: Option<&str>,
         target_branch: Option<&str>,
     ) -> Result<Ticket> {
-        let (ticket, _previous_status) =
-            self.update_ticket_returning_previous(id, title, body, status, target_branch)?;
-        Ok(ticket)
+        let outcome = self.update_ticket_with_options(
+            id,
+            &UpdateTicketOptions {
+                title: title.map(ToString::to_string),
+                body: body.map(ToString::to_string),
+                status: status.map(ToString::to_string),
+                target_branch: target_branch.map(ToString::to_string),
+                ..UpdateTicketOptions::default()
+            },
+        )?;
+        Ok(outcome.ticket)
     }
 
     /// Atomically updates a ticket inside a `BEGIN IMMEDIATE` transaction and returns
-    /// `(updated_ticket, previous_status)` so callers can reliably detect status transitions
-    /// (such as `triage` -> `ready`) without TOCTOU races.
-    pub fn update_ticket_returning_previous(
+    /// the pre-update snapshot (`previous`), the updated ticket, and any newly unblocked
+    /// local dependents so callers can reliably detect eligibility transitions without
+    /// TOCTOU races.
+    pub fn update_ticket_with_options(
         &mut self,
         id: &str,
-        title: Option<&str>,
-        body: Option<&str>,
-        status: Option<&str>,
-        target_branch: Option<&str>,
-    ) -> Result<(Ticket, String)> {
+        opts: &UpdateTicketOptions,
+    ) -> Result<TicketMutationOutcome> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+
         let existing = tx
             .query_row(
                 "SELECT * FROM tickets WHERE id = ?1",
@@ -779,15 +1067,184 @@ impl Board {
             )
             .optional()?
             .with_context(|| format!("ticket not found: {id}"))?;
-        let previous_status = existing.status.clone();
+
+        let next_title = opts.title.as_deref().unwrap_or(&existing.title);
+        let next_body = opts.body.as_deref().unwrap_or(&existing.body);
+        let next_status = match opts.status.as_deref() {
+            Some(s) => {
+                validate_ticket_status(s)?;
+                s
+            }
+            None => existing.status.as_str(),
+        };
+        let next_target_branch = opts
+            .target_branch
+            .as_deref()
+            .unwrap_or(&existing.target_branch);
+        let next_priority = match opts.priority.as_deref() {
+            Some(p) => {
+                validate_ticket_priority(p)?;
+                p
+            }
+            None => existing.priority.as_str(),
+        };
+        let next_kind = match opts.kind.as_deref() {
+            Some(k) => {
+                validate_ticket_kind(k)?;
+                k
+            }
+            None => existing.kind.as_str(),
+        };
+        let next_labels = match &opts.labels {
+            Some(l) => dedup_case_insensitive(l, "label")?,
+            None => existing.labels.clone(),
+        };
+        let next_assignees = match &opts.assignees {
+            Some(a) => dedup_case_insensitive(a, "assignee")?,
+            None => existing.assignees.clone(),
+        };
+
+        if existing.kind == "node" && next_kind == "work" {
+            let mut stmt =
+                tx.prepare("SELECT id FROM tickets WHERE parent_id = ?1 ORDER BY id ASC")?;
+            let children: Vec<String> = stmt
+                .query_map(params![id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            if !children.is_empty() {
+                bail!(
+                    "cannot demote node ticket `{id}` to `work`: child ticket(s) still reference it as parent: {}",
+                    children.join(", ")
+                );
+            }
+        }
+
+        let next_parent_id = match &opts.parent_id {
+            None => existing.parent_id.clone(),
+            Some(None) => None,
+            Some(Some(pid)) => Some(Self::validate_parent_tx(&tx, id, pid)?),
+        };
+
+        let next_external_url = match &opts.external_url {
+            None => existing.external_url.clone(),
+            Some(None) => None,
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    bail!("external_url must not be empty");
+                }
+                Some(trimmed.to_string())
+            }
+        };
+
+        let labels_json = serde_json::to_string(&next_labels)?;
+        let assignees_json = serde_json::to_string(&next_assignees)?;
+
         tx.execute(
-            "UPDATE tickets SET title = ?2, body = ?3, status = ?4, target_branch = ?5, updated_at = ?6 WHERE id = ?1",
+            "UPDATE tickets
+             SET title = ?2,
+                 body = ?3,
+                 status = ?4,
+                 target_branch = ?5,
+                 labels_json = ?6,
+                 priority = ?7,
+                 assignees_json = ?8,
+                 kind = ?9,
+                 parent_id = ?10,
+                 external_url = ?11,
+                 updated_at = ?12
+             WHERE id = ?1",
             params![
                 id,
-                title.unwrap_or(&existing.title),
-                body.unwrap_or(&existing.body),
-                status.unwrap_or(&existing.status),
-                target_branch.unwrap_or(&existing.target_branch),
+                next_title,
+                next_body,
+                next_status,
+                next_target_branch,
+                labels_json,
+                next_priority,
+                assignees_json,
+                next_kind,
+                next_parent_id,
+                next_external_url,
+                now
+            ],
+        )?;
+
+        let newly_unblocked = if next_status != existing.status {
+            Self::recompute_local_dependents_tx(&tx, id, &now)?
+        } else {
+            Vec::new()
+        };
+
+        let ticket = tx
+            .query_row(
+                "SELECT * FROM tickets WHERE id = ?1",
+                params![id],
+                row_to_ticket,
+            )
+            .context("ticket missing after update")?;
+        tx.commit()?;
+        Ok(TicketMutationOutcome {
+            previous: existing,
+            ticket,
+            newly_unblocked,
+        })
+    }
+
+    pub fn add_ticket_blocker(&mut self, id: &str, blocker_id: &str) -> Result<Ticket> {
+        let bid = blocker_id.trim();
+        if bid.is_empty() {
+            bail!("blocker ticket id must not be empty");
+        }
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+
+        let existing = tx
+            .query_row(
+                "SELECT * FROM tickets WHERE id = ?1",
+                params![id],
+                row_to_ticket,
+            )
+            .optional()?
+            .with_context(|| format!("ticket not found: {id}"))?;
+
+        if bid == id {
+            bail!("ticket `{id}` cannot block itself");
+        }
+        let blocker_exists: Option<i64> = tx
+            .query_row("SELECT 1 FROM tickets WHERE id = ?1", params![bid], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if blocker_exists.is_none() {
+            bail!("blocker ticket not found: {bid}");
+        }
+
+        let mut blocked_by = existing.blocked_by.clone();
+        if !blocked_by.iter().any(|b| b == bid) {
+            if Self::would_create_blocker_cycle_tx(&tx, id, bid)? {
+                bail!("blocker cycle detected: `{id}` cannot be blocked by `{bid}`");
+            }
+            blocked_by.push(bid.to_string());
+        }
+
+        let unresolved = Self::compute_unresolved_blockers_tx(&tx, &blocked_by)?;
+        let resolved = unresolved.is_empty();
+        let blocked_by_json = serde_json::to_string(&blocked_by)?;
+        let unresolved_json = serde_json::to_string(&unresolved)?;
+
+        tx.execute(
+            "UPDATE tickets
+             SET blocked_by_json = ?2,
+                 blockers_resolved = ?3,
+                 unresolved_blockers_json = ?4,
+                 updated_at = ?5
+             WHERE id = ?1",
+            params![
+                id,
+                blocked_by_json,
+                if resolved { 1 } else { 0 },
+                unresolved_json,
                 now
             ],
         )?;
@@ -797,9 +1254,199 @@ impl Board {
                 params![id],
                 row_to_ticket,
             )
-            .context("ticket missing after update")?;
+            .context("ticket missing after adding blocker")?;
         tx.commit()?;
-        Ok((updated, previous_status))
+        Ok(updated)
+    }
+
+    pub fn remove_ticket_blocker(&mut self, id: &str, blocker_id: &str) -> Result<Ticket> {
+        let (updated, _previous) = self.remove_ticket_blocker_returning_previous(id, blocker_id)?;
+        Ok(updated)
+    }
+
+    /// Atomically removes a blocker inside a `BEGIN IMMEDIATE` transaction and returns
+    /// `(updated_ticket, previous_ticket)` so callers can reliably detect eligibility
+    /// transitions without TOCTOU races.
+    pub fn remove_ticket_blocker_returning_previous(
+        &mut self,
+        id: &str,
+        blocker_id: &str,
+    ) -> Result<(Ticket, Ticket)> {
+        let bid = blocker_id.trim();
+        if bid.is_empty() {
+            bail!("blocker ticket id must not be empty");
+        }
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+
+        let existing = tx
+            .query_row(
+                "SELECT * FROM tickets WHERE id = ?1",
+                params![id],
+                row_to_ticket,
+            )
+            .optional()?
+            .with_context(|| format!("ticket not found: {id}"))?;
+
+        let mut blocked_by = existing.blocked_by.clone();
+        blocked_by.retain(|b| b != bid);
+
+        let unresolved = Self::compute_unresolved_blockers_tx(&tx, &blocked_by)?;
+        let resolved = unresolved.is_empty();
+        let blocked_by_json = serde_json::to_string(&blocked_by)?;
+        let unresolved_json = serde_json::to_string(&unresolved)?;
+
+        tx.execute(
+            "UPDATE tickets
+             SET blocked_by_json = ?2,
+                 blockers_resolved = ?3,
+                 unresolved_blockers_json = ?4,
+                 updated_at = ?5
+             WHERE id = ?1",
+            params![
+                id,
+                blocked_by_json,
+                if resolved { 1 } else { 0 },
+                unresolved_json,
+                now
+            ],
+        )?;
+        let updated = tx
+            .query_row(
+                "SELECT * FROM tickets WHERE id = ?1",
+                params![id],
+                row_to_ticket,
+            )
+            .context("ticket missing after removing blocker")?;
+        tx.commit()?;
+        Ok((updated, existing))
+    }
+
+    /// Upserts an external-adapter mirrored ticket projection verbatim into the local Board table.
+    ///
+    /// Rejects `source == "local"` and refuses to overwrite any existing `source == "local"` row.
+    pub fn upsert_mirrored_ticket(&mut self, ticket: &Ticket) -> Result<Ticket> {
+        if ticket.id.trim().is_empty() {
+            bail!("mirrored ticket id must not be empty");
+        }
+        if ticket.source.trim().is_empty() {
+            bail!("mirrored ticket source must not be empty");
+        }
+        if ticket.source == "local" {
+            bail!(
+                "upsert_mirrored_ticket requires a non-local source (got `local` for `{}`)",
+                ticket.id
+            );
+        }
+        validate_ticket_status(&ticket.status)?;
+        validate_ticket_priority(&ticket.priority)?;
+        validate_ticket_kind(&ticket.kind)?;
+
+        let labels_json = serde_json::to_string(&ticket.labels)?;
+        let assignees_json = serde_json::to_string(&ticket.assignees)?;
+        let blocked_by_json = serde_json::to_string(&ticket.blocked_by)?;
+        let unresolved_blockers_json = serde_json::to_string(&ticket.unresolved_blockers)?;
+
+        let tx = self.write_tx()?;
+        let existing_source: Option<String> = tx
+            .query_row(
+                "SELECT source FROM tickets WHERE id = ?1",
+                params![ticket.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_source.as_deref() == Some("local") {
+            bail!(
+                "refusing to overwrite local ticket `{}` via upsert_mirrored_ticket",
+                ticket.id
+            );
+        }
+
+        tx.execute(
+            "INSERT INTO tickets (
+                id, title, body, status, target_branch,
+                labels_json, priority, assignees_json,
+                blocked_by_json, blockers_resolved, unresolved_blockers_json,
+                kind, parent_id, external_url, source,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                body = excluded.body,
+                status = excluded.status,
+                target_branch = excluded.target_branch,
+                labels_json = excluded.labels_json,
+                priority = excluded.priority,
+                assignees_json = excluded.assignees_json,
+                blocked_by_json = excluded.blocked_by_json,
+                blockers_resolved = excluded.blockers_resolved,
+                unresolved_blockers_json = excluded.unresolved_blockers_json,
+                kind = excluded.kind,
+                parent_id = excluded.parent_id,
+                external_url = excluded.external_url,
+                source = excluded.source,
+                created_at = excluded.created_at,
+                updated_at = excluded.updated_at",
+            params![
+                ticket.id,
+                ticket.title,
+                ticket.body,
+                ticket.status,
+                ticket.target_branch,
+                labels_json,
+                ticket.priority,
+                assignees_json,
+                blocked_by_json,
+                if ticket.blockers_resolved { 1 } else { 0 },
+                unresolved_blockers_json,
+                ticket.kind,
+                ticket.parent_id,
+                ticket.external_url,
+                ticket.source,
+                ticket.created_at,
+                ticket.updated_at
+            ],
+        )?;
+        tx.commit()?;
+        self.get_ticket(&ticket.id)?
+            .context("mirrored ticket missing immediately after upsert")
+    }
+
+    /// Removes a mirrored ticket row if present.
+    ///
+    /// Refuses to remove `source == "local"` rows and fails cleanly if any `builds` row still
+    /// references `ticket_id = id`.
+    pub fn remove_mirrored_ticket(&mut self, id: &str) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let existing_source: Option<String> = tx
+            .query_row(
+                "SELECT source FROM tickets WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(source) = existing_source else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if source == "local" {
+            bail!("refusing to remove local ticket `{id}` via remove_mirrored_ticket");
+        }
+        let mut stmt =
+            tx.prepare("SELECT slug FROM builds WHERE ticket_id = ?1 ORDER BY slug ASC")?;
+        let referencing: Vec<String> = stmt
+            .query_map(params![id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        if !referencing.is_empty() {
+            bail!(
+                "cannot remove mirrored ticket `{id}`: referenced by build(s): {}",
+                referencing.join(", ")
+            );
+        }
+        let deleted = tx.execute("DELETE FROM tickets WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(deleted > 0)
     }
 
     // --- Leases ---
@@ -923,10 +1570,20 @@ impl Board {
             params![ch_id, id, now],
         )?;
         if let Some(tid) = ticket_id {
+            let prev_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM tickets WHERE id = ?1",
+                    params![tid],
+                    |r| r.get(0),
+                )
+                .optional()?;
             tx.execute(
                 "UPDATE tickets SET status = 'in_progress', updated_at = ?2 WHERE id = ?1",
                 params![tid, now],
             )?;
+            if prev_status.as_deref() == Some("done") {
+                let _ = Self::recompute_local_dependents_tx(&tx, tid, &now)?;
+            }
         }
         tx.commit()?;
         self.get_build_by_slug(slug)?
@@ -1053,6 +1710,17 @@ impl Board {
         approved_by: &str,
         merged_sha: &str,
     ) -> Result<Build> {
+        Ok(self
+            .mark_build_merged_with_unblocked(build_id, approved_by, merged_sha)?
+            .build)
+    }
+
+    pub fn mark_build_merged_with_unblocked(
+        &mut self,
+        build_id: &str,
+        approved_by: &str,
+        merged_sha: &str,
+    ) -> Result<MergeBuildOutcome> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         tx.execute(
@@ -1068,6 +1736,7 @@ impl Board {
             params![build_id],
             |r| r.get(0),
         )?;
+        let mut newly_unblocked = Vec::new();
         if let Some(tid) = ticket_id {
             tx.execute(
                 "UPDATE tickets SET status = 'done', updated_at = ?2 WHERE id = ?1",
@@ -1077,10 +1746,16 @@ impl Board {
                 "DELETE FROM leases WHERE resource = ?1",
                 params![format!("ticket:{tid}")],
             )?;
+            newly_unblocked = Self::recompute_local_dependents_tx(&tx, &tid, &now)?;
         }
         tx.commit()?;
-        self.get_build_by_slug(build_id)?
-            .context("build missing after merge")
+        let build = self
+            .get_build_by_slug(build_id)?
+            .context("build missing after merge")?;
+        Ok(MergeBuildOutcome {
+            build,
+            newly_unblocked,
+        })
     }
 
     pub fn abort_build(
@@ -1471,7 +2146,11 @@ impl Board {
         let channel = self
             .get_channel(&cid)?
             .with_context(|| format!("channel not found: #{cid}"))?;
-        let mentions = parse_mentions(body);
+        let mentions = if options.suppress_mentions {
+            Vec::new()
+        } else {
+            parse_mentions(body)
+        };
         let mentions_json = serde_json::to_string(&mentions)?;
         let attachments_json = serde_json::to_string(attachments)?;
         let now = now_rfc3339();
@@ -1517,12 +2196,16 @@ impl Board {
             && author != "director"
             && !wake_targets.iter().any(|(t, _)| t == "director")
         {
-            let reason = if author == "user" {
+            let reason = options.director_wake_reason.unwrap_or(if author == "user" {
                 "user_message"
             } else {
                 "channel_activity"
-            };
+            });
             wake_targets.push(("director".to_string(), reason.to_string()));
+        }
+
+        if options.suppress_director_wake {
+            wake_targets.retain(|(t, _)| t != "director");
         }
 
         if let Some(slug) = cid.strip_prefix("build-") {
@@ -2480,7 +3163,11 @@ impl Board {
         let mut tickets_h = Fnv1a128::new();
         {
             let mut stmt = self.conn().prepare(
-                "SELECT id, title, body, status, target_branch, created_at, updated_at
+                "SELECT id, title, body, status, target_branch,
+                        labels_json, priority, assignees_json, blocked_by_json,
+                        blockers_resolved, unresolved_blockers_json,
+                        kind, parent_id, external_url, source,
+                        created_at, updated_at
                  FROM tickets
                  ORDER BY id ASC",
             )?;
@@ -2493,6 +3180,16 @@ impl Board {
                 tickets_h.hash_str(&row.get::<_, String>(4)?);
                 tickets_h.hash_str(&row.get::<_, String>(5)?);
                 tickets_h.hash_str(&row.get::<_, String>(6)?);
+                tickets_h.hash_str(&row.get::<_, String>(7)?);
+                tickets_h.hash_str(&row.get::<_, String>(8)?);
+                tickets_h.hash_i64(row.get(9)?);
+                tickets_h.hash_str(&row.get::<_, String>(10)?);
+                tickets_h.hash_str(&row.get::<_, String>(11)?);
+                tickets_h.hash_opt_str(row.get::<_, Option<String>>(12)?.as_deref());
+                tickets_h.hash_opt_str(row.get::<_, Option<String>>(13)?.as_deref());
+                tickets_h.hash_str(&row.get::<_, String>(14)?);
+                tickets_h.hash_str(&row.get::<_, String>(15)?);
+                tickets_h.hash_str(&row.get::<_, String>(16)?);
             }
         }
 
@@ -2947,6 +3644,7 @@ mod tests {
                 &[],
                 PostOptions {
                     suppress_lead_wake: true,
+                    ..PostOptions::default()
                 },
             )
             .unwrap();
@@ -4368,5 +5066,685 @@ Unquoted prose @lead:recovered\r\n";
                 "expected parse_mentions empty for `{invalid}`"
             );
         }
+    }
+
+    fn seed_legacy_pre_t23_db(db_path: &std::path::Path) {
+        let conn = rusqlite::Connection::open(db_path).expect("open legacy db");
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tickets (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL CHECK (status IN ('triage', 'ready', 'in_progress', 'done', 'closed')),
+                target_branch TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE builds (
+                id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE,
+                ticket_id TEXT REFERENCES tickets(id),
+                target_branch TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('active', 'waiting', 'blocked', 'ready_to_merge', 'merged', 'aborted')),
+                stage TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                head_sha TEXT,
+                verify_receipt_id TEXT,
+                verify_sha TEXT,
+                verify_status TEXT NOT NULL DEFAULT 'none' CHECK (verify_status IN ('none', 'passed', 'failed', 'dirty')),
+                blocked_reason TEXT,
+                turns_used INTEGER NOT NULL DEFAULT 0,
+                turns_budget INTEGER NOT NULL,
+                merge_approved_by TEXT,
+                merge_approved_sha TEXT,
+                merge_approved_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE counters (
+                name TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
+            );
+            INSERT INTO counters (name, value) VALUES ('ticket', 2);
+            INSERT INTO tickets (id, title, body, status, target_branch, created_at, updated_at)
+            VALUES
+                ('T-1', 'Legacy active ticket', 'Body 1', 'in_progress', 'main-v2', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                ('T-2', 'Legacy ready ticket', 'Body 2', 'ready', 'main-v2', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');
+            INSERT INTO builds (
+                id, slug, ticket_id, target_branch, branch, worktree_path,
+                status, stage, summary, verify_status, turns_used, turns_budget, created_at, updated_at
+            ) VALUES (
+                'bld_legacy1', 'legacy-build', 'T-1', 'main-v2', 'ab/legacy-build', '/tmp/legacy-build',
+                'active', 'coding', 'In flight', 'none', 1, 20, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+            );
+            "#,
+        )
+        .expect("seed legacy pre-T-23 schema");
+    }
+
+    #[test]
+    fn legacy_tickets_table_migrates_online_preserving_rows_and_build_fks() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("board.db");
+        seed_legacy_pre_t23_db(&db);
+
+        let mut board = Board::open_and_init(&db).expect("migrate legacy db");
+
+        // PRAGMA foreign_keys must be restored to ON after migration.
+        let fk_on: i64 = board
+            .conn()
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_on, 1);
+
+        // Existing rows preserved with canonical defaults.
+        let t1 = board.get_ticket("T-1").unwrap().expect("T-1 preserved");
+        assert_eq!(t1.title, "Legacy active ticket");
+        assert_eq!(t1.status, "in_progress");
+        assert_eq!(t1.priority, "normal");
+        assert_eq!(t1.kind, "work");
+        assert_eq!(t1.source, "local");
+        assert!(t1.labels.is_empty());
+        assert!(t1.assignees.is_empty());
+        assert!(t1.blocked_by.is_empty());
+        assert!(t1.blockers_resolved);
+        assert!(t1.unresolved_blockers.is_empty());
+        assert_eq!(t1.parent_id, None);
+        assert_eq!(t1.external_url, None);
+
+        // Linked build preserved and `builds` DDL still references `tickets(id)` (not `tickets_old`).
+        let b = board
+            .get_build_by_slug("legacy-build")
+            .unwrap()
+            .expect("legacy build preserved");
+        assert_eq!(b.ticket_id.as_deref(), Some("T-1"));
+        let builds_ddl: String = board
+            .conn()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'builds'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            builds_ddl.contains("REFERENCES tickets(id)"),
+            "builds FK DDL corrupted: {builds_ddl}"
+        );
+        assert!(!builds_ddl.contains("tickets_old"));
+
+        // New `icebox` status now allowed on migrated DB.
+        let t3 = board
+            .create_ticket("Parked idea", "Later", "icebox", "main-v2")
+            .unwrap();
+        assert_eq!(t3.id, "T-3");
+        assert_eq!(t3.status, "icebox");
+
+        // Repeated opens are idempotent.
+        drop(board);
+        let board2 = Board::open_and_init(&db).expect("idempotent reopen");
+        assert_eq!(board2.list_tickets(None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn fresh_and_migrated_tickets_schemas_are_identical() {
+        let dir = TempDir::new().unwrap();
+        let fresh_db = dir.path().join("fresh.db");
+        let legacy_db = dir.path().join("legacy.db");
+        seed_legacy_pre_t23_db(&legacy_db);
+
+        let fresh = Board::open_and_init(&fresh_db).unwrap();
+        let migrated = Board::open_and_init(&legacy_db).unwrap();
+
+        let table_info = |b: &Board| -> Vec<(String, String, i64, Option<String>, i64)> {
+            let mut stmt = b.conn().prepare("PRAGMA table_info(tickets)").unwrap();
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        assert_eq!(table_info(&fresh), table_info(&migrated));
+
+        let normalized_ddl = |b: &Board| -> String {
+            let sql: String = b
+                .conn()
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tickets'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            sql.replace("CREATE TABLE \"tickets\"", "CREATE TABLE tickets")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(normalized_ddl(&fresh), normalized_ddl(&migrated));
+
+        let index_names = |b: &Board| -> Vec<String> {
+            let mut stmt = b.conn().prepare("PRAGMA index_list(tickets)").unwrap();
+            let mut names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            names.sort();
+            names
+        };
+        assert_eq!(index_names(&fresh), index_names(&migrated));
+        assert!(
+            index_names(&migrated)
+                .iter()
+                .any(|n| n == "idx_tickets_parent_id"),
+            "missing idx_tickets_parent_id: {:?}",
+            index_names(&migrated)
+        );
+
+        // CHECK constraints enforced identically on both fresh and migrated DBs.
+        for b in [&fresh, &migrated] {
+            assert!(
+                b.conn()
+                    .execute(
+                        "INSERT INTO tickets (id, title, body, status, target_branch, created_at, updated_at)
+                         VALUES ('BAD-S', 'x', '', 'bogus', 'main', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                        [],
+                    )
+                    .is_err()
+            );
+            assert!(
+                b.conn()
+                    .execute(
+                        "INSERT INTO tickets (id, title, body, status, target_branch, priority, created_at, updated_at)
+                         VALUES ('BAD-P', 'x', '', 'ready', 'main', 'critical', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                        [],
+                    )
+                    .is_err()
+            );
+            assert!(
+                b.conn()
+                    .execute(
+                        "INSERT INTO tickets (id, title, body, status, target_branch, kind, created_at, updated_at)
+                         VALUES ('BAD-K', 'x', '', 'ready', 'main', 'epic', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                        [],
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn simultaneous_legacy_tickets_migration_is_race_free() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("board.db");
+        seed_legacy_pre_t23_db(&db);
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let db_path = db.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let board = Board::open_and_init(&db_path).expect("concurrent open_and_init");
+                assert_eq!(board.list_tickets(None).unwrap().len(), 2);
+                assert!(board.get_build_by_slug("legacy-build").unwrap().is_some());
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread succeeded");
+        }
+    }
+
+    #[test]
+    fn local_ticket_metadata_priority_labels_assignees_and_digest() {
+        let (_dir, mut board) = temp_board();
+        let t = board
+            .create_ticket_with_options(
+                "Metadata ticket",
+                "Spec",
+                "ready",
+                "main-v2",
+                &CreateTicketOptions {
+                    labels: vec!["Backend".into(), "backend".into(), "API".into()],
+                    priority: Some("high".into()),
+                    assignees: vec!["Alice".into(), "alice".into()],
+                    ..CreateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(t.labels, vec!["Backend", "API"]);
+        assert_eq!(t.priority, "high");
+        assert_eq!(t.assignees, vec!["Alice"]);
+        assert_eq!(t.kind, "work");
+        assert_eq!(t.source, "local");
+
+        let d0 = board.change_snapshot("user").unwrap().tickets_digest;
+
+        board
+            .update_ticket_with_options(
+                &t.id,
+                &UpdateTicketOptions {
+                    priority: Some("urgent".into()),
+                    ..UpdateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        let d1 = board.change_snapshot("user").unwrap().tickets_digest;
+        assert_ne!(d0, d1);
+
+        board
+            .update_ticket_with_options(
+                &t.id,
+                &UpdateTicketOptions {
+                    labels: Some(vec!["ops".into()]),
+                    ..UpdateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        let d2 = board.change_snapshot("user").unwrap().tickets_digest;
+        assert_ne!(d1, d2);
+
+        board
+            .update_ticket_with_options(
+                &t.id,
+                &UpdateTicketOptions {
+                    assignees: Some(vec!["bob".into()]),
+                    ..UpdateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        let d3 = board.change_snapshot("user").unwrap().tickets_digest;
+        assert_ne!(d2, d3);
+
+        board
+            .update_ticket_with_options(
+                &t.id,
+                &UpdateTicketOptions {
+                    kind: Some("node".into()),
+                    ..UpdateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        let d4 = board.change_snapshot("user").unwrap().tickets_digest;
+        assert_ne!(d3, d4);
+
+        board
+            .update_ticket_with_options(
+                &t.id,
+                &UpdateTicketOptions {
+                    external_url: Some(Some("https://example.com/t/1".into())),
+                    ..UpdateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        let d5 = board.change_snapshot("user").unwrap().tickets_digest;
+        assert_ne!(d4, d5);
+    }
+
+    #[test]
+    fn local_ticket_blockers_resolution_cycles_and_reopen() {
+        let (_dir, mut board) = temp_board();
+        let t1 = board
+            .create_ticket("Blocker 1", "", "ready", "main-v2")
+            .unwrap();
+        let t2 = board
+            .create_ticket("Dependent 2", "", "ready", "main-v2")
+            .unwrap();
+        let t3 = board
+            .create_ticket("Downstream 3", "", "ready", "main-v2")
+            .unwrap();
+
+        // Create tickets up to T-10 so we verify T-1 never substring-matches T-10.
+        for i in 4..=10 {
+            let _ = board
+                .create_ticket(&format!("Filler {i}"), "", "triage", "main-v2")
+                .unwrap();
+        }
+        let t10 = board.get_ticket("T-10").unwrap().unwrap();
+        let t_on_10 = board
+            .create_ticket_with_options(
+                "Depends only on T-10",
+                "",
+                "ready",
+                "main-v2",
+                &CreateTicketOptions {
+                    blocked_by: vec![t10.id.clone()],
+                    ..CreateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(!t_on_10.blockers_resolved);
+
+        // Self-block & missing blocker rejected.
+        assert!(board.add_ticket_blocker(&t1.id, &t1.id).is_err());
+        assert!(board.add_ticket_blocker(&t1.id, "T-999").is_err());
+
+        // T-2 blocked by T-1; idempotent add.
+        let t2_b = board.add_ticket_blocker(&t2.id, &t1.id).unwrap();
+        assert_eq!(t2_b.blocked_by, vec!["T-1"]);
+        assert!(!t2_b.blockers_resolved);
+        assert_eq!(t2_b.unresolved_blockers, vec!["T-1"]);
+        let t2_b2 = board.add_ticket_blocker(&t2.id, &t1.id).unwrap();
+        assert_eq!(t2_b2.blocked_by, vec!["T-1"]);
+
+        // 2-node cycle (T-1 blocked by T-2) rejected.
+        let cyc2 = board.add_ticket_blocker(&t1.id, &t2.id).unwrap_err();
+        assert!(cyc2.to_string().contains("cycle"));
+
+        // 3-node cycle (T-3 blocked by T-2, then T-1 blocked by T-3) rejected.
+        board.add_ticket_blocker(&t3.id, &t2.id).unwrap();
+        let cyc3 = board.add_ticket_blocker(&t1.id, &t3.id).unwrap_err();
+        assert!(cyc3.to_string().contains("cycle"));
+
+        // Non-`done` statuses (`closed`, `icebox`, `triage`, `in_progress`) do NOT resolve T-2.
+        for st in ["icebox", "triage", "in_progress", "closed"] {
+            let outcome = board
+                .update_ticket_with_options(
+                    &t1.id,
+                    &UpdateTicketOptions {
+                        status: Some(st.into()),
+                        ..UpdateTicketOptions::default()
+                    },
+                )
+                .unwrap();
+            assert!(outcome.newly_unblocked.is_empty());
+            let cur = board.get_ticket(&t2.id).unwrap().unwrap();
+            assert!(
+                !cur.blockers_resolved,
+                "status `{st}` must not resolve blocker"
+            );
+        }
+
+        // Transitioning T-1 -> done resolves T-2 and does NOT touch T-10 dependent.
+        let done_out = board
+            .update_ticket_with_options(
+                &t1.id,
+                &UpdateTicketOptions {
+                    status: Some("done".into()),
+                    ..UpdateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(done_out.newly_unblocked.len(), 1);
+        assert_eq!(done_out.newly_unblocked[0].id, t2.id);
+        let t2_resolved = board.get_ticket(&t2.id).unwrap().unwrap();
+        assert!(t2_resolved.blockers_resolved);
+        assert!(t2_resolved.unresolved_blockers.is_empty());
+        assert!(
+            !board
+                .get_ticket(&t_on_10.id)
+                .unwrap()
+                .unwrap()
+                .blockers_resolved
+        );
+
+        // Reopening T-1 (done -> ready) un-resolves T-2.
+        board
+            .update_ticket(&t1.id, None, None, Some("ready"), None)
+            .unwrap();
+        let t2_reblocked = board.get_ticket(&t2.id).unwrap().unwrap();
+        assert!(!t2_reblocked.blockers_resolved);
+        assert_eq!(t2_reblocked.unresolved_blockers, vec!["T-1"]);
+
+        // Removing blocker (idempotent) resolves T-2.
+        let t2_unblocked = board.remove_ticket_blocker(&t2.id, &t1.id).unwrap();
+        assert!(t2_unblocked.blocked_by.is_empty());
+        assert!(t2_unblocked.blockers_resolved);
+        let t2_unblocked2 = board.remove_ticket_blocker(&t2.id, &t1.id).unwrap();
+        assert!(t2_unblocked2.blockers_resolved);
+
+        // mark_build_merged_with_unblocked transitions T-2 -> done and unblocks T-3 in same tx.
+        let b2 = board
+            .create_build(
+                "build-t2",
+                Some(&t2.id),
+                "main-v2",
+                "ab/build-t2",
+                "/tmp/build-t2",
+                None,
+                10,
+            )
+            .unwrap();
+        let merge_out = board
+            .mark_build_merged_with_unblocked(&b2.id, "director", "deadbeef")
+            .unwrap();
+        assert_eq!(merge_out.build.status, "merged");
+        assert_eq!(merge_out.newly_unblocked.len(), 1);
+        assert_eq!(merge_out.newly_unblocked[0].id, t3.id);
+        assert!(board.get_ticket(&t3.id).unwrap().unwrap().blockers_resolved);
+    }
+
+    #[test]
+    fn local_ticket_integration_tree_validation() {
+        let (_dir, mut board) = temp_board();
+        let node_a = board
+            .create_ticket_with_options(
+                "Node A",
+                "",
+                "ready",
+                "main-v2",
+                &CreateTicketOptions {
+                    kind: Some("node".into()),
+                    ..CreateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        let node_b = board
+            .create_ticket_with_options(
+                "Node B",
+                "",
+                "ready",
+                "main-v2",
+                &CreateTicketOptions {
+                    kind: Some("node".into()),
+                    parent_id: Some(node_a.id.clone()),
+                    ..CreateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        let node_c = board
+            .create_ticket_with_options(
+                "Node C",
+                "",
+                "ready",
+                "main-v2",
+                &CreateTicketOptions {
+                    kind: Some("node".into()),
+                    parent_id: Some(node_b.id.clone()),
+                    ..CreateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        let work = board
+            .create_ticket("Work item", "", "ready", "main-v2")
+            .unwrap();
+
+        // Missing parent, non-node parent, self-parent, 2-node & 3-node cycles all rejected.
+        assert!(
+            board
+                .create_ticket_with_options(
+                    "Bad missing",
+                    "",
+                    "ready",
+                    "main-v2",
+                    &CreateTicketOptions {
+                        parent_id: Some("T-999".into()),
+                        ..CreateTicketOptions::default()
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            board
+                .create_ticket_with_options(
+                    "Bad work parent",
+                    "",
+                    "ready",
+                    "main-v2",
+                    &CreateTicketOptions {
+                        parent_id: Some(work.id.clone()),
+                        ..CreateTicketOptions::default()
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            board
+                .update_ticket_with_options(
+                    &node_a.id,
+                    &UpdateTicketOptions {
+                        parent_id: Some(Some(node_a.id.clone())),
+                        ..UpdateTicketOptions::default()
+                    },
+                )
+                .is_err()
+        );
+        // 2-node cycle: A -> B -> A
+        assert!(
+            board
+                .update_ticket_with_options(
+                    &node_a.id,
+                    &UpdateTicketOptions {
+                        parent_id: Some(Some(node_b.id.clone())),
+                        ..UpdateTicketOptions::default()
+                    },
+                )
+                .is_err()
+        );
+        // 3-node cycle: A -> C -> B -> A
+        assert!(
+            board
+                .update_ticket_with_options(
+                    &node_a.id,
+                    &UpdateTicketOptions {
+                        parent_id: Some(Some(node_c.id.clone())),
+                        ..UpdateTicketOptions::default()
+                    },
+                )
+                .is_err()
+        );
+
+        // Demoting node_b while node_c references it fails naming node_c.
+        let demote_err = board
+            .update_ticket_with_options(
+                &node_b.id,
+                &UpdateTicketOptions {
+                    kind: Some("work".into()),
+                    ..UpdateTicketOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(demote_err.to_string().contains(&node_c.id));
+
+        // Clearing node_c's parent allows demoting node_b -> work.
+        board
+            .update_ticket_with_options(
+                &node_c.id,
+                &UpdateTicketOptions {
+                    parent_id: Some(None),
+                    ..UpdateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        let demoted = board
+            .update_ticket_with_options(
+                &node_b.id,
+                &UpdateTicketOptions {
+                    kind: Some("work".into()),
+                    ..UpdateTicketOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(demoted.ticket.kind, "work");
+    }
+
+    #[test]
+    fn mirrored_ticket_upsert_and_remove() {
+        let (_dir, mut board) = temp_board();
+        let local = board
+            .create_ticket("Local ticket", "Body", "ready", "main-v2")
+            .unwrap();
+
+        let mirror = Ticket {
+            id: "#42".to_string(),
+            title: "GitHub Issue 42".to_string(),
+            body: "Issue spec".to_string(),
+            status: "ready".to_string(),
+            target_branch: "main-v2".to_string(),
+            labels: vec!["autobuild".into(), "backend".into()],
+            priority: "high".to_string(),
+            assignees: vec!["octocat".into()],
+            blocked_by: vec!["other/repo#7".into()],
+            blockers_resolved: false,
+            unresolved_blockers: vec!["other/repo#7".into()],
+            kind: "work".to_string(),
+            parent_id: Some("#10".into()),
+            external_url: Some("https://github.com/org/repo/issues/42".into()),
+            source: "github".to_string(),
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            updated_at: "2026-12-01T00:00:00Z".to_string(),
+        };
+
+        // Verbatim upsert succeeds even with foreign parent_id & blockers not in DB.
+        let stored = board.upsert_mirrored_ticket(&mirror).unwrap();
+        assert_eq!(stored, mirror);
+
+        // Update in place.
+        let mut updated_mirror = mirror.clone();
+        updated_mirror.status = "icebox".to_string();
+        updated_mirror.blockers_resolved = true;
+        updated_mirror.unresolved_blockers.clear();
+        let stored2 = board.upsert_mirrored_ticket(&updated_mirror).unwrap();
+        assert_eq!(stored2, updated_mirror);
+
+        // Rejects source == "local".
+        let mut bad_local = mirror.clone();
+        bad_local.id = "#99".to_string();
+        bad_local.source = "local".to_string();
+        assert!(board.upsert_mirrored_ticket(&bad_local).is_err());
+
+        // Refuses to overwrite existing local ticket even with non-local source.
+        let mut overwrite_local = mirror.clone();
+        overwrite_local.id = local.id.clone();
+        assert!(board.upsert_mirrored_ticket(&overwrite_local).is_err());
+
+        // Refuses to remove local ticket via remove_mirrored_ticket.
+        assert!(board.remove_mirrored_ticket(&local.id).is_err());
+
+        // Missing ID returns Ok(false).
+        assert!(!board.remove_mirrored_ticket("#999").unwrap());
+
+        // Referenced mirrored ticket cannot be removed while build references it.
+        board
+            .create_build(
+                "gh-42",
+                Some("#42"),
+                "main-v2",
+                "ab/gh-42",
+                "/tmp/gh-42",
+                None,
+                10,
+            )
+            .unwrap();
+        let ref_err = board.remove_mirrored_ticket("#42").unwrap_err();
+        assert!(ref_err.to_string().contains("gh-42"));
+
+        // Unreferenced mirrored ticket removes cleanly.
+        let mut mirror2 = mirror.clone();
+        mirror2.id = "#43".to_string();
+        board.upsert_mirrored_ticket(&mirror2).unwrap();
+        assert!(board.remove_mirrored_ticket("#43").unwrap());
+        assert!(board.get_ticket("#43").unwrap().is_none());
     }
 }

@@ -5322,3 +5322,615 @@ fn ticket_update_transition_to_ready_posts_intake_and_wakes_reactive_director() 
     assert!(captured.contains(&t3.id));
     assert!(captured.contains("Promoted from triage"));
 }
+
+#[test]
+fn non_local_ticket_source_fails_closed_on_writes_and_allows_reads() {
+    for (source, extra_toml) in [
+        ("github", ""),
+        ("command", "command = [\"fake-adapter\"]\n"),
+    ] {
+        let tmp = init_temp_repo("main-v2");
+        let root = tmp.path().to_path_buf();
+        write_config(
+            &root,
+            &format!("base_branch = \"main-v2\"\n\n[tickets]\nsource = \"{source}\"\n{extra_toml}"),
+        );
+        let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+        svc.init(false).unwrap();
+
+        // Seed a mirrored ticket directly into the Board mirror table.
+        let mut board = svc.open_board().unwrap();
+        let mirrored = autobuild::board::Ticket {
+            id: "#42".to_string(),
+            title: "Mirrored issue".to_string(),
+            body: "Synced from external tracker".to_string(),
+            status: "ready".to_string(),
+            target_branch: "main-v2".to_string(),
+            labels: vec!["backend".into()],
+            priority: "high".to_string(),
+            assignees: vec!["alice".into()],
+            blocked_by: Vec::new(),
+            blockers_resolved: true,
+            unresolved_blockers: Vec::new(),
+            kind: "work".to_string(),
+            parent_id: None,
+            external_url: Some("https://github.com/org/repo/issues/42".into()),
+            source: source.to_string(),
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            updated_at: "2026-12-01T00:00:00Z".to_string(),
+        };
+        board.upsert_mirrored_ticket(&mirrored).unwrap();
+        drop(board);
+
+        // All write paths must fail closed without mutating DB or posting to #intake.
+        let create_err = svc
+            .ticket_create("Should fail", "Spec", "ready", None)
+            .unwrap_err();
+        assert!(
+            create_err.to_string().contains("adapter host"),
+            "unexpected error for {source}: {create_err}"
+        );
+        assert!(
+            svc.ticket_update("#42", Some("Mutated"), None, None, None)
+                .is_err()
+        );
+        assert!(svc.ticket_block("#42", "#42").is_err());
+        assert!(svc.ticket_unblock("#42", "#42").is_err());
+
+        let board = svc.open_board().unwrap();
+        assert!(
+            board
+                .read_messages(Some("intake"), None, None, 20)
+                .unwrap()
+                .is_empty()
+        );
+        drop(board);
+
+        // Read paths must succeed against the mirror table.
+        let listed = svc.ticket_list(None, false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "#42");
+        assert_eq!(listed[0].title, "Mirrored issue");
+        let shown = svc.ticket_show("#42").unwrap();
+        assert_eq!(shown, mirrored);
+        let status = svc.status(false).unwrap();
+        assert_eq!(status.open_tickets.len(), 1);
+        assert_eq!(status.open_tickets[0].id, "#42");
+    }
+}
+
+#[test]
+fn ticket_create_labels_assignee_intake_gating_mentions_and_best_effort() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+
+[tickets]
+source = "local"
+create_labels = ["autobuild", "triage-pool"]
+ready_labels = ["autobuild-ready"]
+create_assignee = "default-dev"
+ready_assignee = "alice"
+intake_wake = true
+
+[verify]
+commands = ["true"]
+"#,
+    );
+    let svc = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    svc.init(false).unwrap();
+
+    // 1. create_labels union preserves caller label casing first; create_assignee applies when omitted.
+    let t_def = svc
+        .ticket_create_with_options(
+            "Default assignee ticket",
+            "Spec",
+            "triage",
+            None,
+            autobuild::board::CreateTicketOptions {
+                labels: vec!["Backend".into(), "AUTOBUILD".into()],
+                ..autobuild::board::CreateTicketOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(t_def.labels, vec!["Backend", "AUTOBUILD", "triage-pool"]);
+    assert_eq!(t_def.assignees, vec!["default-dev"]);
+
+    // Explicit assignee suppresses create_assignee.
+    let t_explicit = svc
+        .ticket_create_with_options(
+            "Explicit assignee ticket",
+            "Spec",
+            "icebox",
+            None,
+            autobuild::board::CreateTicketOptions {
+                assignees: vec!["alice".into()],
+                ..autobuild::board::CreateTicketOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(t_explicit.assignees, vec!["alice"]);
+
+    // Neither triage nor icebox posted to #intake.
+    let board = svc.open_board().unwrap();
+    assert!(
+        board
+            .read_messages(Some("intake"), None, None, 20)
+            .unwrap()
+            .is_empty()
+    );
+    drop(board);
+
+    // 2. Ready ticket missing ready_labels or ready_assignee or blocked does NOT post to #intake.
+    let blocker = svc
+        .ticket_create("Blocker prereq", "Spec", "triage", None)
+        .unwrap();
+    let t_gated = svc
+        .ticket_create_with_options(
+            "Inject `code` @lead:other-build @director",
+            "Spec",
+            "ready",
+            None,
+            autobuild::board::CreateTicketOptions {
+                labels: vec!["AUTOBUILD-READY".into()],
+                assignees: vec!["bob".into()],
+                blocked_by: vec![blocker.id.clone()],
+                ..autobuild::board::CreateTicketOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(!t_gated.blockers_resolved);
+    let board = svc.open_board().unwrap();
+    assert!(
+        board
+            .read_messages(Some("intake"), None, None, 20)
+            .unwrap()
+            .is_empty()
+    );
+    drop(board);
+
+    // Fix assignee -> still blocked -> still no #intake notice.
+    svc.ticket_update_with_options(
+        &t_gated.id,
+        autobuild::board::UpdateTicketOptions {
+            assignees: Some(vec!["Alice".into()]),
+            ..autobuild::board::UpdateTicketOptions::default()
+        },
+    )
+    .unwrap();
+    let board = svc.open_board().unwrap();
+    assert!(
+        board
+            .read_messages(Some("intake"), None, None, 20)
+            .unwrap()
+            .is_empty()
+    );
+    drop(board);
+
+    // Unblock via ticket_unblock -> becomes eligible -> posts ONCE to #intake with ticket_ready wake
+    // and ZERO parsed mentions / ZERO wakes for lead:other-build (NB5).
+    svc.ticket_unblock(&t_gated.id, &blocker.id).unwrap();
+    let board = svc.open_board().unwrap();
+    let intake_msgs = board.read_messages(Some("intake"), None, None, 20).unwrap();
+    assert_eq!(intake_msgs.len(), 1);
+    assert!(intake_msgs[0].mentions.is_empty());
+    assert!(intake_msgs[0].body.contains(&t_gated.id));
+    assert!(
+        intake_msgs[0]
+            .body
+            .contains("``Inject `code` @lead:other-build @director``")
+    );
+    assert!(
+        board
+            .list_pending_wakes(Some("lead:other-build"))
+            .unwrap()
+            .is_empty()
+    );
+    let dir_wakes = board.list_pending_wakes(Some("director")).unwrap();
+    assert_eq!(dir_wakes.len(), 1);
+    assert_eq!(dir_wakes[0].reason, "ticket_ready");
+    drop(board);
+
+    // Subsequent update while already eligible does NOT duplicate #intake post.
+    svc.ticket_update_with_options(
+        &t_gated.id,
+        autobuild::board::UpdateTicketOptions {
+            priority: Some("urgent".into()),
+            ..autobuild::board::UpdateTicketOptions::default()
+        },
+    )
+    .unwrap();
+    let board = svc.open_board().unwrap();
+    assert_eq!(
+        board
+            .read_messages(Some("intake"), None, None, 20)
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(board);
+
+    // 3. intake_wake = false posts to #intake with zero director wakes.
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+
+[tickets]
+source = "local"
+intake_wake = false
+
+[verify]
+commands = ["true"]
+"#,
+    );
+    let svc_no_wake = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let mut board = svc_no_wake.open_board().unwrap();
+    let wake_ids: Vec<i64> = board
+        .list_pending_wakes(Some("director"))
+        .unwrap()
+        .iter()
+        .map(|w| w.id)
+        .collect();
+    board.complete_wakes(&wake_ids).unwrap();
+    drop(board);
+
+    let _t_quiet = svc_no_wake
+        .ticket_create("Quiet ready ticket", "Spec", "ready", None)
+        .unwrap();
+    let board = svc_no_wake.open_board().unwrap();
+    assert_eq!(
+        board
+            .read_messages(Some("intake"), None, None, 20)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        board
+            .list_pending_wakes(Some("director"))
+            .unwrap()
+            .is_empty()
+    );
+    drop(board);
+
+    // 4. Merge approve unblocks downstream ticket and posts to #intake; deleting #intake channel
+    //    never fails ticket_create or merge_approve (B3).
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+
+[tickets]
+source = "local"
+intake_wake = true
+
+[verify]
+commands = ["true"]
+"#,
+    );
+    fs::write(root.join(".gitignore"), ".autobuild/\n.agents/\n.claude/\n").unwrap();
+    run_git(&root, &["add", "autobuild.toml", ".gitignore"]);
+    run_git(&root, &["commit", "-m", "Commit autobuild config"]);
+    let dir_svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let t_up = dir_svc
+        .ticket_create("Upstream task", "Spec", "ready", None)
+        .unwrap();
+    let t_down = dir_svc
+        .ticket_create_with_options(
+            "Downstream task",
+            "Spec",
+            "ready",
+            None,
+            autobuild::board::CreateTicketOptions {
+                blocked_by: vec![t_up.id.clone()],
+                ..autobuild::board::CreateTicketOptions::default()
+            },
+        )
+        .unwrap();
+    let t_down2 = dir_svc
+        .ticket_create_with_options(
+            "Second downstream task",
+            "Spec",
+            "ready",
+            None,
+            autobuild::board::CreateTicketOptions {
+                blocked_by: vec![t_down.id.clone()],
+                ..autobuild::board::CreateTicketOptions::default()
+            },
+        )
+        .unwrap();
+
+    // Happy-path merge approve unblocks t_down and posts it to #intake with a `ticket_ready` wake.
+    let b_up = dir_svc
+        .build_start(&t_up.id, Some("upstream-task"), None)
+        .unwrap();
+    let wt = PathBuf::from(&b_up.worktree_path);
+    fs::write(wt.join("upstream.txt"), "done\n").unwrap();
+    run_git(&wt, &["add", "upstream.txt"]);
+    run_git(&wt, &["commit", "-m", "Add upstream"]);
+    dir_svc.verify_build(Some(&b_up.slug)).unwrap();
+
+    let merged_up = dir_svc.merge_approve(&b_up.slug, None, false).unwrap();
+    assert_eq!(merged_up.build.status, "merged");
+    let t_down_after = dir_svc.ticket_show(&t_down.id).unwrap();
+    assert!(t_down_after.blockers_resolved);
+    let board = dir_svc.open_board().unwrap();
+    let intake_after_merge = board.read_messages(Some("intake"), None, None, 20).unwrap();
+    assert!(
+        intake_after_merge
+            .iter()
+            .any(|m| m.author == "system" && m.body.contains(&t_down.id)),
+        "expected system #intake notice for unblocked {}, got: {intake_after_merge:?}",
+        t_down.id
+    );
+    assert!(
+        board
+            .list_pending_wakes(Some("director"))
+            .unwrap()
+            .iter()
+            .any(|w| w.reason == "ticket_ready" && w.channel_id.as_deref() == Some("intake"))
+    );
+    drop(board);
+
+    // Delete #intake channel to verify B3 best-effort resilience on merge_approve & ticket_create.
+    let b_down = dir_svc
+        .build_start(&t_down.id, Some("downstream-task"), None)
+        .unwrap();
+    let wt2 = PathBuf::from(&b_down.worktree_path);
+    fs::write(wt2.join("downstream.txt"), "done\n").unwrap();
+    run_git(&wt2, &["add", "downstream.txt"]);
+    run_git(&wt2, &["commit", "-m", "Add downstream"]);
+    dir_svc.verify_build(Some(&b_down.slug)).unwrap();
+
+    let board = dir_svc.open_board().unwrap();
+    board
+        .conn()
+        .execute("DELETE FROM channels WHERE id = 'intake'", [])
+        .unwrap();
+    drop(board);
+
+    let merged = dir_svc
+        .merge_approve(&b_down.slug, None, false)
+        .expect("merge_approve must succeed even when #intake is missing");
+    assert_eq!(merged.build.status, "merged");
+    assert!(!wt2.exists(), "worktree cleanup must still complete");
+
+    // Second downstream ticket was unblocked in DB, and #merges notice still posted.
+    let t_down2_after = dir_svc.ticket_show(&t_down2.id).unwrap();
+    assert!(t_down2_after.blockers_resolved);
+    let board = dir_svc.open_board().unwrap();
+    let merges_msgs = board.read_messages(Some("merges"), None, None, 20).unwrap();
+    assert!(
+        merges_msgs
+            .iter()
+            .any(|m| m.body.contains("Merged `downstream-task`"))
+    );
+    drop(board);
+
+    // ticket_create also succeeds when #intake channel is missing.
+    let t_resilient = dir_svc
+        .ticket_create("Resilient ready ticket", "Spec", "ready", None)
+        .expect("ticket_create must succeed even when #intake is missing");
+    assert_eq!(t_resilient.status, "ready");
+}
+
+#[test]
+fn build_start_warns_on_icebox_and_blocked_tickets_and_status_excludes_icebox() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let init_svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    init_svc.init(false).unwrap();
+    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+
+    let blocker = svc
+        .ticket_create("Open blocker", "Spec", "ready", None)
+        .unwrap();
+    let icebox_blocked = svc
+        .ticket_create_with_options(
+            "Parked blocked ticket",
+            "Spec",
+            "icebox",
+            None,
+            autobuild::board::CreateTicketOptions {
+                blocked_by: vec![blocker.id.clone()],
+                ..autobuild::board::CreateTicketOptions::default()
+            },
+        )
+        .unwrap();
+    let _done = svc
+        .ticket_create("Done item", "Spec", "done", None)
+        .unwrap();
+    let _closed = svc
+        .ticket_create("Closed item", "Spec", "closed", None)
+        .unwrap();
+
+    // StatusResponse.open_tickets excludes icebox, done, and closed.
+    let st = svc.status(false).unwrap();
+    let open_ids: Vec<&str> = st.open_tickets.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(open_ids, vec![blocker.id.as_str()]);
+
+    // Starting build on icebox + blocked ticket succeeds and includes warning in #build-<slug> (NB9).
+    let b = svc
+        .build_start(&icebox_blocked.id, Some("parked-blocked"), None)
+        .unwrap();
+    let board = svc.open_board().unwrap();
+    let msgs = board
+        .read_messages(Some(&format!("build-{}", b.slug)), None, None, 10)
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].body.contains("> **Warning:**"));
+    assert!(msgs[0].body.contains("icebox"));
+    assert!(msgs[0].body.contains(&blocker.id));
+}
+
+#[test]
+fn cli_ticket_primitives_end_to_end_human_and_json() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path();
+
+    let init = isolated_ab_cmd(root).args(["init"]).output().unwrap();
+    assert!(init.status.success());
+
+    // Create a node ticket (JSON).
+    let node_out = isolated_ab_cmd(root)
+        .args([
+            "ticket",
+            "create",
+            "Auth epic",
+            "--body",
+            "Parent integration node",
+            "--status",
+            "ready",
+            "--kind",
+            "node",
+            "--priority",
+            "high",
+            "--label",
+            "auth",
+            "--assignee",
+            "alice",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        node_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    let node_json: serde_json::Value = serde_json::from_slice(&node_out.stdout).unwrap();
+    assert_eq!(node_json["id"], "T-1");
+    assert_eq!(node_json["kind"], "node");
+    assert_eq!(node_json["priority"], "high");
+    assert_eq!(node_json["labels"], serde_json::json!(["auth"]));
+    assert_eq!(node_json["assignees"], serde_json::json!(["alice"]));
+
+    // Create child ticket blocked by T-1 and an icebox + closed ticket.
+    let child_out = isolated_ab_cmd(root)
+        .args([
+            "ticket",
+            "create",
+            "Login endpoint",
+            "--status",
+            "ready",
+            "--parent",
+            "T-1",
+            "--blocked-by",
+            "T-1",
+            "--label",
+            "api",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        child_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&child_out.stderr)
+    );
+    let child_stdout = String::from_utf8_lossy(&child_out.stdout);
+    assert!(child_stdout.contains("[labels: api]"));
+    assert!(child_stdout.contains("[blocked: T-1]"));
+
+    assert!(
+        isolated_ab_cmd(root)
+            .args(["ticket", "create", "Someday idea", "--status", "icebox"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        isolated_ab_cmd(root)
+            .args(["ticket", "create", "Archived work", "--status", "closed"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Default `ab ticket list --json` hides closed/done but includes icebox.
+    let list_def = isolated_ab_cmd(root)
+        .args(["ticket", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_def.status.success());
+    let list_def_val: serde_json::Value = serde_json::from_slice(&list_def.stdout).unwrap();
+    assert_eq!(list_def_val.as_array().unwrap().len(), 3);
+
+    // `ab ticket list --all --json` includes closed.
+    let list_all = isolated_ab_cmd(root)
+        .args(["ticket", "list", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_all.status.success());
+    let list_all_val: serde_json::Value = serde_json::from_slice(&list_all.stdout).unwrap();
+    assert_eq!(list_all_val.as_array().unwrap().len(), 4);
+
+    // `ab ticket list --status icebox` lists only parked items.
+    let list_icebox = isolated_ab_cmd(root)
+        .args(["ticket", "list", "--status", "icebox", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_icebox.status.success());
+    let icebox_val: serde_json::Value = serde_json::from_slice(&list_icebox.stdout).unwrap();
+    assert_eq!(icebox_val.as_array().unwrap().len(), 1);
+    assert_eq!(icebox_val[0]["status"], "icebox");
+
+    // `ab ticket show T-2` displays rich metadata in human mode.
+    let show_human = isolated_ab_cmd(root)
+        .args(["ticket", "show", "T-2"])
+        .output()
+        .unwrap();
+    assert!(show_human.status.success());
+    let show_txt = String::from_utf8_lossy(&show_human.stdout);
+    assert!(show_txt.contains("parent: T-1"));
+    assert!(show_txt.contains("labels: api"));
+    assert!(show_txt.contains("blocked_by: T-1 (unresolved: T-1)"));
+
+    // Update with `--labels ""` and `--clear-parent`, then unblock & block.
+    let upd_out = isolated_ab_cmd(root)
+        .args([
+            "ticket",
+            "update",
+            "T-2",
+            "--labels",
+            "",
+            "--clear-parent",
+            "--priority",
+            "urgent",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        upd_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&upd_out.stderr)
+    );
+    let upd_val: serde_json::Value = serde_json::from_slice(&upd_out.stdout).unwrap();
+    assert_eq!(upd_val["labels"], serde_json::json!([]));
+    assert!(upd_val["parent_id"].is_null());
+    assert_eq!(upd_val["priority"], "urgent");
+
+    let unblk = isolated_ab_cmd(root)
+        .args(["ticket", "unblock", "T-2", "--by", "T-1", "--json"])
+        .output()
+        .unwrap();
+    assert!(unblk.status.success());
+    let unblk_val: serde_json::Value = serde_json::from_slice(&unblk.stdout).unwrap();
+    assert_eq!(unblk_val["blockers_resolved"], true);
+    assert_eq!(unblk_val["blocked_by"], serde_json::json!([]));
+
+    let blk = isolated_ab_cmd(root)
+        .args(["ticket", "block", "T-2", "--by", "T-3", "--json"])
+        .output()
+        .unwrap();
+    assert!(blk.status.success());
+    let blk_val: serde_json::Value = serde_json::from_slice(&blk.stdout).unwrap();
+    assert_eq!(blk_val["blockers_resolved"], false);
+    assert_eq!(blk_val["unresolved_blockers"], serde_json::json!(["T-3"]));
+}

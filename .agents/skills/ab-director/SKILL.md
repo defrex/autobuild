@@ -72,7 +72,11 @@ FYI
 - `ab briefing set "<text>" | --file <path> | --stdin | --clear` — Update or clear the Director Briefing (call only when content changes)
 - `ab inbox [--ack]` — Unread messages in `#general`, `#intake`, `#merges`, `#escalations`
 - `ab wait --for director --timeout 120` — Wait for incoming merge requests or escalations
-- `ab ticket create "<title>" --body "<spec>" --status ready`
+- `ab ticket create "<title>" --body "<spec>" --status <triage|icebox|ready> [--label <l>] [--priority <urgent|high|normal|low>] [--assignee <a>] [--kind <work|node>] [--parent <id>] [--blocked-by <id>]`
+- `ab ticket update <id> [--status <status>] [--labels <csv>] [--priority <p>] [--assignees <csv>] [--kind <work|node>] [--parent <id> | --clear-parent]`
+- `ab ticket list [--status <status>] [--all]` — List tickets (`done`/`closed` are hidden by default unless `--all` is passed; `--status icebox` lists parked tickets)
+- `ab ticket show <id>` — Show full ticket metadata, blockers, and spec
+- `ab ticket block <id> --by <blocker_id>` / `ab ticket unblock <id> --by <blocker_id>` — Manage prerequisite ticket blockers
 - `ab build start <ticket_id> [--slug <slug>] [--target <branch>]`
 - `ab build show <slug>` / `ab build budget <slug> --add 10`
 - `ab build abort <slug> [--reason "<text>"]` — Tear down an active or blocked build and reset its ticket to `ready`

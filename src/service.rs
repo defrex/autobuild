@@ -8,8 +8,9 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::board::{
-    Attachment, Board, Build, Channel, Message, PostOptions, REPO_CHANNELS, SpecialistJob, Ticket,
-    Timer, TurnRun, VerifyReceipt, Wake, build_channel_id, normalize_channel_id,
+    Attachment, Board, Build, Channel, CreateTicketOptions, Message, PostOptions, REPO_CHANNELS,
+    SpecialistJob, Ticket, Timer, TurnRun, UpdateTicketOptions, VerifyReceipt, Wake,
+    build_channel_id, merge_labels_case_insensitive, normalize_channel_id, validate_ticket_status,
 };
 use crate::config::{CONFIG_FILE, Config, artifacts_dir, board_db_path, worktrees_dir};
 use crate::git;
@@ -242,7 +243,7 @@ impl Service {
         let open_tickets = board
             .list_tickets(None)?
             .into_iter()
-            .filter(|t| !matches!(t.status.as_str(), "done" | "closed"))
+            .filter(|t| !matches!(t.status.as_str(), "done" | "closed" | "icebox"))
             .collect();
         let director_mode = match self.config.director.mode {
             crate::config::DirectorMode::Interactive => "interactive",
@@ -337,21 +338,89 @@ impl Service {
 
     // --- Tickets ---
 
-    fn announce_ticket_ready(&self, board: &mut Board, ticket: &Ticket) {
+    fn require_local_ticket_source(&self) -> Result<()> {
+        if self.config.tickets.source == "local" {
+            Ok(())
+        } else {
+            bail!(
+                "tickets.source = `{}` requires the ticket adapter host, which is not yet implemented; ticket writes are currently supported only for `source = \"local\"`",
+                self.config.tickets.source
+            )
+        }
+    }
+
+    pub fn is_ticket_ready_eligible(&self, board: &Board, ticket: &Ticket) -> Result<bool> {
+        if ticket.status != "ready" || !ticket.blockers_resolved {
+            return Ok(false);
+        }
+        for required_label in &self.config.tickets.ready_labels {
+            let req_lower = required_label.to_lowercase();
+            if !ticket.labels.iter().any(|l| l.to_lowercase() == req_lower) {
+                return Ok(false);
+            }
+        }
+        if let Some(required_assignee) = &self.config.tickets.ready_assignee {
+            let req_lower = required_assignee.to_lowercase();
+            if !ticket
+                .assignees
+                .iter()
+                .any(|a| a.to_lowercase() == req_lower)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(board
+            .get_active_lease(&format!("ticket:{}", ticket.id))?
+            .is_none())
+    }
+
+    fn post_intake_ready(
+        &self,
+        board: &mut Board,
+        ticket: &Ticket,
+        author: &str,
+    ) -> Result<Message> {
+        let safe_title = markdown_inline_code(&ticket.title);
         let msg = format!(
             "Ticket {} is ready: {} (target: `{}`)",
-            ticket.id, ticket.title, ticket.target_branch
+            ticket.id, safe_title, ticket.target_branch
         );
-        let _ = board.post_message(
+        board.post_message_with_options(
             "intake",
             None,
-            &self.actor,
+            author,
             &msg,
             &[Attachment {
                 kind: "ticket".to_string(),
                 reference: ticket.id.clone(),
             }],
-        );
+            PostOptions {
+                suppress_lead_wake: false,
+                suppress_director_wake: !self.config.tickets.intake_wake,
+                suppress_mentions: true,
+                director_wake_reason: Some("ticket_ready"),
+            },
+        )
+    }
+
+    fn maybe_post_intake_ready(&self, board: &mut Board, ticket: &Ticket, author: &str) {
+        match self.is_ticket_ready_eligible(board, ticket) {
+            Ok(true) => {
+                if let Err(err) = self.post_intake_ready(board, ticket, author) {
+                    eprintln!(
+                        "warning: failed to post #intake ready notice for {}: {err:#}",
+                        ticket.id
+                    );
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!(
+                    "warning: failed to evaluate #intake eligibility for {}: {err:#}",
+                    ticket.id
+                );
+            }
+        }
     }
 
     pub fn ticket_create(
@@ -361,18 +430,49 @@ impl Service {
         status: &str,
         target_branch: Option<&str>,
     ) -> Result<Ticket> {
+        self.ticket_create_with_options(
+            title,
+            body,
+            status,
+            target_branch,
+            CreateTicketOptions::default(),
+        )
+    }
+
+    pub fn ticket_create_with_options(
+        &self,
+        title: &str,
+        body: &str,
+        status: &str,
+        target_branch: Option<&str>,
+        mut opts: CreateTicketOptions,
+    ) -> Result<Ticket> {
+        self.require_local_ticket_source()?;
+        opts.labels =
+            merge_labels_case_insensitive(&opts.labels, &self.config.tickets.create_labels)?;
+        if opts.assignees.is_empty()
+            && let Some(default_assignee) = &self.config.tickets.create_assignee
+        {
+            opts.assignees = vec![default_assignee.clone()];
+        }
         let mut board = self.open_board()?;
         let target = target_branch.unwrap_or(&self.config.base_branch);
-        let ticket = board.create_ticket(title, body, status, target)?;
-        if ticket.status == "ready" {
-            self.announce_ticket_ready(&mut board, &ticket);
-        }
+        let ticket = board.create_ticket_with_options(title, body, status, target, &opts)?;
+        self.maybe_post_intake_ready(&mut board, &ticket, &self.actor);
         Ok(ticket)
     }
 
-    pub fn ticket_list(&self, status: Option<&str>) -> Result<Vec<Ticket>> {
+    pub fn ticket_list(&self, status: Option<&str>, include_closed: bool) -> Result<Vec<Ticket>> {
         let board = self.open_board()?;
-        board.list_tickets(status)
+        if let Some(s) = status {
+            validate_ticket_status(s)?;
+            return board.list_tickets(Some(s));
+        }
+        let mut tickets = board.list_tickets(None)?;
+        if !include_closed {
+            tickets.retain(|t| !matches!(t.status.as_str(), "done" | "closed"));
+        }
+        Ok(tickets)
     }
 
     pub fn ticket_show(&self, id: &str) -> Result<Ticket> {
@@ -390,13 +490,55 @@ impl Service {
         status: Option<&str>,
         target_branch: Option<&str>,
     ) -> Result<Ticket> {
+        self.ticket_update_with_options(
+            id,
+            UpdateTicketOptions {
+                title: title.map(ToString::to_string),
+                body: body.map(ToString::to_string),
+                status: status.map(ToString::to_string),
+                target_branch: target_branch.map(ToString::to_string),
+                ..UpdateTicketOptions::default()
+            },
+        )
+    }
+
+    pub fn ticket_update_with_options(
+        &self,
+        id: &str,
+        opts: UpdateTicketOptions,
+    ) -> Result<Ticket> {
+        self.require_local_ticket_source()?;
         let mut board = self.open_board()?;
-        let (ticket, previous_status) =
-            board.update_ticket_returning_previous(id, title, body, status, target_branch)?;
-        if previous_status != "ready" && ticket.status == "ready" {
-            self.announce_ticket_ready(&mut board, &ticket);
+        let outcome = board.update_ticket_with_options(id, &opts)?;
+        let was_eligible = self
+            .is_ticket_ready_eligible(&board, &outcome.previous)
+            .unwrap_or(false);
+        if !was_eligible {
+            self.maybe_post_intake_ready(&mut board, &outcome.ticket, &self.actor);
         }
-        Ok(ticket)
+        for dep in &outcome.newly_unblocked {
+            self.maybe_post_intake_ready(&mut board, dep, "system");
+        }
+        Ok(outcome.ticket)
+    }
+
+    pub fn ticket_block(&self, id: &str, blocker_id: &str) -> Result<Ticket> {
+        self.require_local_ticket_source()?;
+        let mut board = self.open_board()?;
+        board.add_ticket_blocker(id, blocker_id)
+    }
+
+    pub fn ticket_unblock(&self, id: &str, blocker_id: &str) -> Result<Ticket> {
+        self.require_local_ticket_source()?;
+        let mut board = self.open_board()?;
+        let (updated, previous) = board.remove_ticket_blocker_returning_previous(id, blocker_id)?;
+        let was_eligible = self
+            .is_ticket_ready_eligible(&board, &previous)
+            .unwrap_or(false);
+        if !was_eligible {
+            self.maybe_post_intake_ready(&mut board, &updated, &self.actor);
+        }
+        Ok(updated)
     }
 
     // --- Builds ---
@@ -487,8 +629,27 @@ impl Service {
         )?;
 
         let ch = build_channel_id(&build.slug);
+        let mut warning_notes = Vec::new();
+        if ticket.status == "icebox" {
+            warning_notes.push(format!(
+                "ticket `{}` was started while parked in `icebox` status",
+                ticket.id
+            ));
+        }
+        if !ticket.blockers_resolved {
+            warning_notes.push(format!(
+                "ticket `{}` has unresolved blocker(s): {}",
+                ticket.id,
+                ticket.unresolved_blockers.join(", ")
+            ));
+        }
+        let warning_block = if warning_notes.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n> **Warning:** {}", warning_notes.join("; "))
+        };
         let kickoff = format!(
-            "@lead Build started for ticket **{} — {}**.\n\nTarget branch: `{}`\nBuild branch: `{}`\n\n### Ticket Spec\n{}",
+            "@lead Build started for ticket **{} — {}**.\n\nTarget branch: `{}`\nBuild branch: `{}`{warning_block}\n\n### Ticket Spec\n{}",
             ticket.id, ticket.title, target, branch, ticket.body
         );
         board.post_message(
@@ -796,6 +957,7 @@ impl Service {
             &[],
             PostOptions {
                 suppress_lead_wake: true,
+                ..PostOptions::default()
             },
         );
         Ok(job)
@@ -871,7 +1033,10 @@ impl Service {
                 kind: "receipt".to_string(),
                 reference: receipt.id.clone(),
             }],
-            PostOptions { suppress_lead_wake },
+            PostOptions {
+                suppress_lead_wake,
+                ..PostOptions::default()
+            },
         );
         Ok(receipt)
     }
@@ -1014,13 +1179,15 @@ impl Service {
             }
         };
 
-        let updated = match board.mark_build_merged(&build.id, &self.actor, &merged_sha) {
-            Ok(b) => b,
-            Err(err) => {
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                return Err(err);
-            }
-        };
+        let merge_outcome =
+            match board.mark_build_merged_with_unblocked(&build.id, &self.actor, &merged_sha) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                    return Err(err);
+                }
+            };
+        let updated = merge_outcome.build;
         let _ = git::remove_worktree(&self.repo_root, &wt);
         let _ = git::delete_branch(&self.repo_root, &build.branch);
         let _ = board.release_lease(&merge_lease, Some(&lease_holder));
@@ -1087,6 +1254,13 @@ impl Service {
             }
         }
 
+        // Best-effort #intake notifications for any downstream local tickets unblocked by this
+        // merge run strictly after cleanup, #merges/#build-<slug> notices, and parent integration
+        // updates so an intake failure can never disrupt a landed merge.
+        for dep in &merge_outcome.newly_unblocked {
+            self.maybe_post_intake_ready(&mut board, dep, "system");
+        }
+
         Ok(MergeApproveResponse {
             build: updated,
             merged_sha,
@@ -1149,6 +1323,37 @@ impl Service {
             }],
         )?;
         Ok(landing.verify_invalidated)
+    }
+}
+
+/// Wraps untrusted text as a single-line CommonMark-safe inline code span so backticks,
+/// newlines, or `@mentions` inside ticket titles cannot break formatting or trigger visual
+/// mention highlighting.
+fn markdown_inline_code(raw: &str) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+        .collect();
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for ch in single_line.chars() {
+        if ch == '`' {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    let needs_pad = single_line.starts_with('`')
+        || single_line.ends_with('`')
+        || (single_line.starts_with(' ')
+            && single_line.ends_with(' ')
+            && !single_line.trim().is_empty());
+    if needs_pad {
+        format!("{fence} {single_line} {fence}")
+    } else {
+        format!("{fence}{single_line}{fence}")
     }
 }
 

@@ -177,6 +177,13 @@
   color: var(--sky);
 }
 
+.pill--ticket-icebox {
+  background: transparent;
+  border-style: dashed;
+  border-color: var(--border-default);
+  color: var(--text-muted);
+}
+
 .pill--ticket-in_progress {
   background: var(--amber-bg);
   border-color: var(--amber-border);
@@ -187,6 +194,53 @@
   background: var(--emerald-bg);
   border-color: var(--emerald-border);
   color: var(--emerald);
+}
+
+.pill--ticket-node {
+  background: var(--violet-bg);
+  border-color: var(--violet-border);
+  color: var(--violet);
+  font-size: 10.5px;
+  padding: 1px 6px;
+}
+
+.pill--priority {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.pill--priority-urgent {
+  background: var(--rose-bg);
+  border-color: var(--rose-border);
+  color: var(--rose);
+}
+
+.pill--priority-high {
+  background: var(--amber-bg);
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+
+.pill--priority-low {
+  background: transparent;
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.pill--ticket-blocked {
+  background: var(--rose-bg);
+  border-color: var(--rose-border);
+  color: var(--rose);
+  font-size: 11px;
+}
+
+.pill--ticket-unblocked {
+  background: transparent;
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
 }
 
 .pill--job-running {
@@ -899,6 +953,13 @@
   font-weight: 700;
 }
 
+.tickets-panel__toggles {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
 .tickets-list {
   display: flex;
   flex-direction: column;
@@ -912,8 +973,28 @@
   border-bottom: none;
 }
 
+.ticket-row--icebox {
+  opacity: 0.68;
+}
+
+.ticket-row--icebox .ticket-row__title,
+.ticket-row--icebox .ticket-row__id {
+  color: var(--text-muted);
+}
+
+.ticket-row__header {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.ticket-row__header:hover {
+  background: var(--bg-hover);
+}
+
 .ticket-row__summary {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -924,8 +1005,21 @@
   text-align: left;
 }
 
-.ticket-row__summary:hover {
-  background: var(--bg-hover);
+.ticket-row__ext-link {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 10px 6px 6px;
+  margin-right: 6px;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  text-decoration: none;
+}
+
+.ticket-row__ext-link:hover {
+  color: var(--sky);
+  background: var(--bg-elevated);
 }
 
 .ticket-row__left {
@@ -949,11 +1043,49 @@
   white-space: nowrap;
 }
 
+.ticket-row__parent {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex: 0 0 auto;
+}
+
 .ticket-row__right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.ticket-row__chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ticket-label {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  background: rgba(148, 163, 184, 0.14);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.ticket-assignee {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: var(--sky-bg);
+  border: 1px solid var(--sky-border);
+  color: var(--sky);
 }
 
 .ticket-row__branch {
@@ -965,9 +1097,31 @@
 }
 
 .ticket-row__body {
-  padding: 8px 16px 14px 40px;
+  padding: 10px 16px 14px 40px;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ticket-row__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ticket-meta__label {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.ticket-meta__link {
+  color: var(--sky);
+  text-decoration: underline;
+  word-break: break-all;
 }
 
 /* --- Channel View --- */

@@ -2404,3 +2404,136 @@ async fn overview_includes_build_telemetry_aggregates() {
     assert!(!telemetry.contains_key(&build_empty.id));
     assert_eq!(telemetry.len(), 2);
 }
+
+#[tokio::test]
+async fn ticket_primitives_exposed_in_overview_build_detail_and_sse_events() {
+    let repo = init_temp_git_repo();
+    let svc = Service::for_repo(repo.path().to_path_buf(), "director".into(), None).unwrap();
+
+    let node = svc
+        .ticket_create_with_options(
+            "Epic node",
+            "Integration parent",
+            "ready",
+            None,
+            autobuild::board::CreateTicketOptions {
+                kind: Some("node".into()),
+                priority: Some("high".into()),
+                labels: vec!["epic".into()],
+                assignees: vec!["alice".into()],
+                ..autobuild::board::CreateTicketOptions::default()
+            },
+        )
+        .unwrap();
+
+    let child = svc
+        .ticket_create_with_options(
+            "Child work",
+            "Child spec",
+            "ready",
+            None,
+            autobuild::board::CreateTicketOptions {
+                priority: Some("urgent".into()),
+                labels: vec!["backend".into()],
+                assignees: vec!["bob".into()],
+                parent_id: Some(node.id.clone()),
+                blocked_by: vec![node.id.clone()],
+                external_url: Some("https://github.com/org/repo/issues/99".into()),
+                ..autobuild::board::CreateTicketOptions::default()
+            },
+        )
+        .unwrap();
+
+    let build = svc
+        .build_start(&child.id, Some("child-work"), None)
+        .unwrap();
+
+    let server = start_test_server(repo.path());
+
+    // Verify all canonical fields on GET /api/overview.
+    let ov_res = http_request(server.addr, "GET", "/api/overview", &[], None).await;
+    assert_eq!(ov_res.status, 200);
+    let ov = ov_res.json();
+    let tickets = ov["tickets"].as_array().expect("tickets array");
+    let child_ov = tickets
+        .iter()
+        .find(|t| t["id"] == child.id)
+        .expect("child ticket in overview");
+    assert_eq!(child_ov["priority"], "urgent");
+    assert_eq!(child_ov["labels"], json!(["backend"]));
+    assert_eq!(child_ov["assignees"], json!(["bob"]));
+    assert_eq!(child_ov["blocked_by"], json!([node.id]));
+    assert_eq!(child_ov["blockers_resolved"], false);
+    assert_eq!(child_ov["unresolved_blockers"], json!([node.id]));
+    assert_eq!(child_ov["kind"], "work");
+    assert_eq!(child_ov["parent_id"], node.id);
+    assert_eq!(
+        child_ov["external_url"],
+        "https://github.com/org/repo/issues/99"
+    );
+    assert_eq!(child_ov["source"], "local");
+
+    // Verify canonical fields on GET /api/builds/{slug}.
+    let b_res = http_request(
+        server.addr,
+        "GET",
+        &format!("/api/builds/{}", build.slug),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(b_res.status, 200);
+    let b_json = b_res.json();
+    assert_eq!(b_json["ticket"]["id"], child.id);
+    assert_eq!(b_json["ticket"]["priority"], "urgent");
+    assert_eq!(b_json["ticket"]["parent_id"], node.id);
+    assert_eq!(
+        b_json["ticket"]["external_url"],
+        "https://github.com/org/repo/issues/99"
+    );
+
+    // Connect SSE and verify mutating priority/labels/blockers emits `board_update` with "tickets".
+    let (status, _, mut sse) = SseClient::connect(server.addr, "/api/events").await;
+    assert_eq!(status, 200);
+
+    svc.ticket_update_with_options(
+        &node.id,
+        autobuild::board::UpdateTicketOptions {
+            priority: Some("low".into()),
+            labels: Some(vec!["epic".into(), "tracked".into()]),
+            ..autobuild::board::UpdateTicketOptions::default()
+        },
+    )
+    .unwrap();
+
+    async fn wait_for_tickets_event(sse: &mut SseClient) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(ev) = sse.next_event(Duration::from_secs(3)).await
+                && ev.event == "board_update"
+            {
+                let val: Value = serde_json::from_str(&ev.data).unwrap();
+                if val["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r == "tickets")
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    assert!(
+        wait_for_tickets_event(&mut sse).await,
+        "expected SSE tickets event after priority/labels update"
+    );
+
+    svc.ticket_unblock(&child.id, &node.id).unwrap();
+    assert!(
+        wait_for_tickets_event(&mut sse).await,
+        "expected SSE tickets event after blocker removal"
+    );
+}
