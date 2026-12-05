@@ -2401,10 +2401,11 @@ impl Service {
             None
         };
 
-        // Parent worktree lock (forge.md §5.4): every parent writer also holds the `flock`, so
+        // Parent worktree lock (forge.md §5.1.6): every parent writer also holds the `flock`, so
         // a finalizer Git child that outlived its executor keeps this merge out. Refusal releases
         // the merge and parent leases this call just acquired. Held in-process for the duration of
-        // the local merge (its Git children do not inherit it; see forge.md for that limit).
+        // the local merge and **shared** with every Git child of the merge (T-72), so a SIGKILLed
+        // CLI still excludes parent writers until its in-flight Git child exits.
         // Unix only; elsewhere behaviour is unchanged.
         #[cfg(unix)]
         let _parent_lock = match (&parent_build, &parent_write_lease) {
@@ -2445,11 +2446,16 @@ impl Service {
             build.ticket_id.as_deref().unwrap_or("untracked")
         );
 
-        let merge_result = git::merge_branch_locally(
+        #[cfg(unix)]
+        let merge_lock = _parent_lock.as_ref();
+        #[cfg(not(unix))]
+        let merge_lock = None;
+        let merge_result = git::merge_branch_locally_with_lock(
             &self.repo_root,
             &build.target_branch,
             &build.branch,
             &commit_msg,
+            merge_lock,
         );
 
         #[cfg(unix)]

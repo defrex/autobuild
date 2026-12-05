@@ -275,6 +275,125 @@ fn spawn_failure_is_propagated_and_releases_the_lock() {
     assert!(eventually_free(root));
 }
 
+// --- T-72: sharing the lock with a sequence of children (local merge into a parent) ---------
+
+/// Kills and reaps a test child on every exit path.
+struct ChildGuard(Option<std::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// The child inherits the lock fd (in its own process group), the caller keeps its fd, and after
+/// the reap the diagnostics name the caller again.
+#[cfg(target_os = "linux")]
+#[test]
+fn sharing_lock_child_inherits_and_executor_keeps_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let lock = WorktreeLock::try_acquire(root, "parent").unwrap().unwrap();
+    let lock_path = lock.path().canonicalize().unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(
+            "for f in /proc/$$/fd/*; do [ \"$(readlink \"$f\")\" = \"$1\" ] && echo inherited; done; \
+             echo \"$$ $(ps -o pgid= -p $$ | tr -d ' ')\"",
+        )
+        .arg("sh")
+        .arg(&lock_path);
+    let out =
+        git::run_bounded_sharing_lock(cmd, BoundedGit::new(Duration::from_secs(10)), &lock, "test")
+            .unwrap();
+    assert!(out.success(), "{out:?}");
+    assert!(!out.stdout_overflow);
+    let text = String::from_utf8(out.stdout.clone()).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("inherited"), "{text}");
+    let ids = pids(lines.next().unwrap());
+    assert_eq!(ids[0] as u32, out.pid);
+    assert_eq!(ids[0], ids[1], "the child leads its own process group");
+
+    // The caller kept its fd: still held, and the diagnostics name us again.
+    assert!(WorktreeLock::try_acquire(root, "parent").unwrap().is_none());
+    let diag = WorktreeLock::read_diag(root, "parent").unwrap();
+    assert_eq!(diag.pid, std::process::id());
+    assert_eq!(diag.holder, "test");
+    drop(lock);
+    assert!(eventually_free(root), "lock never released");
+}
+
+/// A shared child keeps the lock after the caller's fd is gone (the CLI died mid-child).
+#[test]
+fn sharing_lock_child_keeps_lock_after_executor_drops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let started = root.join("started");
+    let release = root.join("release");
+    let lock = WorktreeLock::try_acquire(root, "parent").unwrap().unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(format!(
+        "echo $$ > {s}.tmp; mv {s}.tmp {s}; i=0; until [ -e {r} ] || [ $i -ge 1500 ]; do sleep 0.02; i=$((i+1)); done",
+        s = started.display(),
+        r = release.display()
+    ));
+    let mut guard = ChildGuard(Some(
+        git::bounded::spawn_with_shared_lock(cmd, &lock, "test").unwrap(),
+    ));
+    let child_pid = guard.0.as_ref().unwrap().id();
+    let reported: u32 = wait_for_file(&started, Duration::from_secs(10))
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(reported, child_pid);
+    let diag = WorktreeLock::read_diag(root, "parent").unwrap();
+    assert_eq!((diag.pid, diag.pgid), (child_pid, child_pid));
+    assert_eq!(diag.holder, "test");
+
+    // The caller's fd closes (as when the CLI is SIGKILLed): the child still holds the lock.
+    drop(lock);
+    assert!(WorktreeLock::try_acquire(root, "parent").unwrap().is_none());
+
+    fs::write(&release, "").unwrap();
+    let status = guard.0.take().unwrap().wait().unwrap();
+    assert!(status.success());
+    assert!(eventually_free(root), "lock never released");
+}
+
+/// Complete-capture stdout: an overflow is flagged and the bytes are a plain prefix (never a
+/// rendered head/tail with an omission marker); under the limit the bytes are exact.
+#[test]
+fn complete_capture_overflow_is_flagged_not_rendered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let lock = WorktreeLock::try_acquire(root, "parent").unwrap().unwrap();
+    let limit = 4096;
+    let mut opts = BoundedGit::new(Duration::from_secs(10));
+    opts.capture_limit = limit;
+
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(
+        "head -c 6000 /dev/zero | tr '\\0' a; printf MIDDLETOKEN; head -c 6000 /dev/zero | tr '\\0' b",
+    );
+    let out = git::run_bounded_sharing_lock(cmd, opts, &lock, "test").unwrap();
+    assert!(out.success(), "{out:?}");
+    assert!(out.stdout_overflow);
+    assert!(out.stdout.len() <= limit);
+    assert!(out.stdout.iter().all(|b| *b == b'a'), "a plain prefix");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("bytes omitted") && !text.contains("MIDDLETOKEN"));
+
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg("printf 'a\\377b\\000c'");
+    let out = git::run_bounded_sharing_lock(cmd, opts, &lock, "test").unwrap();
+    assert!(!out.stdout_overflow);
+    assert_eq!(out.stdout, b"a\xffb\0c");
+}
+
 // --- sync_target_from_origin -------------------------------------------------------------------
 
 struct Origin {

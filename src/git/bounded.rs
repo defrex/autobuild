@@ -443,34 +443,176 @@ pub fn run_bounded(
     opts: BoundedGit<'_>,
     inherit_lock: Option<InheritLock>,
 ) -> Result<BoundedOutput> {
+    let pass = match inherit_lock {
+        Some(il) => LockPass::HandOff(il),
+        None => LockPass::None,
+    };
+    let run = run_bounded_inner(cmd, opts, pass, StdoutMode::HeadTail)?;
+    Ok(BoundedOutput {
+        code: run.code,
+        stdout: match run.stdout {
+            StdoutOut::Text(s) => s,
+            StdoutOut::Raw { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),
+        },
+        stderr: run.stderr,
+        timed_out: run.timed_out,
+        stopped: run.stopped,
+        pid: run.pid,
+    })
+}
+
+/// Result of [`run_bounded_sharing_lock`]: stdout is the **complete** raw byte stream (never
+/// rendered, never head/tail-truncated), or a prefix of it with `stdout_overflow` set when the
+/// child wrote more than the capture limit. stderr is the usual lossy head/tail capture, for
+/// diagnostics only.
+#[derive(Debug, Clone)]
+pub struct RawBoundedOutput {
+    /// Exit code; `None` when killed by a signal (including our own timeout/stop kill).
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    /// The child wrote more than the capture limit: `stdout` is incomplete and must not be parsed.
+    pub stdout_overflow: bool,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub stopped: bool,
+    /// The child's pid; `0` when a stop was already requested and nothing was spawned.
+    pub pid: u32,
+}
+
+impl RawBoundedOutput {
+    /// Timeout and stop beat any exit code (a killed child can still report `0`).
+    pub fn success(&self) -> bool {
+        !self.timed_out && !self.stopped && self.code == Some(0)
+    }
+}
+
+/// [`run_bounded`] for a caller that runs a **sequence** of Git children under one
+/// [`WorktreeLock`] (the local merge CLI into a parent, forge.md §5.1.6): the lock fd is made
+/// inheritable in the child only, the child gets its own process group and no parent-death signal
+/// (as in a hand-off), and the lock's diagnostics name the child while it runs. Unlike a hand-off
+/// the caller **keeps** its fd, so the lock stays held between children; after the child is
+/// reaped the diagnostics name the caller again (`mark_in_process(holder)`). If the caller dies
+/// mid-child, the child (and every descendant that keeps the fd) keeps the lock until it exits.
+///
+/// stdout is captured completely up to `opts.capture_limit` bytes; beyond that the rest is drained
+/// and discarded and `stdout_overflow` is set. stderr uses the default head/tail capture.
+pub fn run_bounded_sharing_lock(
+    cmd: Command,
+    opts: BoundedGit<'_>,
+    lock: &WorktreeLock,
+    holder: &str,
+) -> Result<RawBoundedOutput> {
+    let run = run_bounded_inner(
+        cmd,
+        opts,
+        LockPass::Share { lock, holder },
+        StdoutMode::Complete,
+    );
+    // Whatever happened (spawn failure, stop before spawn, normal reap), the caller is the
+    // in-process holder again.
+    lock.mark_in_process(holder);
+    let run = run?;
+    let (stdout, stdout_overflow) = match run.stdout {
+        StdoutOut::Raw { bytes, overflow } => (bytes, overflow),
+        StdoutOut::Text(s) => (s.into_bytes(), false),
+    };
+    Ok(RawBoundedOutput {
+        code: run.code,
+        stdout,
+        stdout_overflow,
+        stderr: run.stderr,
+        timed_out: run.timed_out,
+        stopped: run.stopped,
+        pid: run.pid,
+    })
+}
+
+/// How a spawn passes a [`WorktreeLock`] to its child.
+enum LockPass<'a> {
+    None,
+    /// The child inherits the fd and the executor's copy is closed right after spawn.
+    HandOff(InheritLock),
+    /// The child inherits the fd and the caller keeps its own copy.
+    Share {
+        lock: &'a WorktreeLock,
+        holder: &'a str,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum StdoutMode {
+    HeadTail,
+    Complete,
+}
+
+enum StdoutOut {
+    Text(String),
+    Raw { bytes: Vec<u8>, overflow: bool },
+}
+
+struct InnerRun {
+    code: Option<i32>,
+    stdout: StdoutOut,
+    stderr: String,
+    timed_out: bool,
+    stopped: bool,
+    pid: u32,
+}
+
+fn run_bounded_inner(
+    cmd: Command,
+    opts: BoundedGit<'_>,
+    pass: LockPass<'_>,
+    mode: StdoutMode,
+) -> Result<InnerRun> {
     // A stop raised before spawn is reported deterministically (a fast child could otherwise
     // exit before the first poll and hide it). Nothing is spawned; a lock hand-off is dropped.
     if opts.stop_requested() {
-        drop(inherit_lock);
-        return Ok(BoundedOutput {
+        drop(pass);
+        return Ok(InnerRun {
             code: None,
-            stdout: String::new(),
+            stdout: match mode {
+                StdoutMode::HeadTail => StdoutOut::Text(String::new()),
+                StdoutMode::Complete => StdoutOut::Raw {
+                    bytes: Vec::new(),
+                    overflow: false,
+                },
+            },
             stderr: String::new(),
             timed_out: false,
             stopped: true,
             pid: 0,
         });
     }
-    let child = spawn_piped(cmd, inherit_lock)?;
+    let child = spawn_piped(cmd, pass)?;
     let mut group = GroupChild::new(child);
     let pid = group.pid();
-    let out_cap = Capture::new(opts.capture_limit);
-    let err_cap = Capture::new(opts.capture_limit);
-    let out_h = group
-        .child
-        .stdout
-        .take()
-        .map(|s| spawn_drain(s, out_cap.clone()));
-    let err_h = group
-        .child
-        .stderr
-        .take()
-        .map(|s| spawn_drain(s, err_cap.clone()));
+    enum OutCap {
+        HeadTail(Capture),
+        Complete(CompleteCapture),
+    }
+    let out_cap = match mode {
+        StdoutMode::HeadTail => OutCap::HeadTail(Capture::new(opts.capture_limit)),
+        StdoutMode::Complete => OutCap::Complete(CompleteCapture::new(opts.capture_limit)),
+    };
+    let err_cap = Capture::new(match mode {
+        StdoutMode::HeadTail => opts.capture_limit,
+        StdoutMode::Complete => CAPTURE_LIMIT,
+    });
+    let out_h = group.child.stdout.take().map(|s| match &out_cap {
+        OutCap::HeadTail(c) => {
+            let c = c.clone();
+            spawn_drain(s, move |b| c.push(b))
+        }
+        OutCap::Complete(c) => {
+            let c = c.clone();
+            spawn_drain(s, move |b| c.push(b))
+        }
+    });
+    let err_h = group.child.stderr.take().map(|s| {
+        let c = err_cap.clone();
+        spawn_drain(s, move |b| c.push(b))
+    });
 
     let deadline = Instant::now() + opts.timeout;
     let (mut timed_out, mut stopped) = (false, false);
@@ -499,9 +641,15 @@ pub fn run_bounded(
         // A timed-out join detaches the thread; its partial buffer is still readable below.
         let _ = proc_group::join_until(h, join_deadline);
     }
-    Ok(BoundedOutput {
+    Ok(InnerRun {
         code,
-        stdout: out_cap.render(),
+        stdout: match out_cap {
+            OutCap::HeadTail(c) => StdoutOut::Text(c.render()),
+            OutCap::Complete(c) => {
+                let (bytes, overflow) = c.take();
+                StdoutOut::Raw { bytes, overflow }
+            }
+        },
         stderr: err_cap.render(),
         timed_out,
         stopped,
@@ -510,51 +658,46 @@ pub fn run_bounded(
 }
 
 /// The spawn half of [`run_bounded`]: own process group, piped stdout/stderr, null stdin, and,
-/// with `inherit_lock`, the lock fd made inheritable **in the child only** (`pre_exec` clears
-/// `FD_CLOEXEC`, preserving the other fd flags). After a successful spawn the lock's diagnostics
-/// are written and the executor's fd is closed (`WorktreeLock`'s drop: close only, never
-/// `LOCK_UN`), so the child's process tree is the sole holder. A spawn or `pre_exec` failure is
-/// returned as an error and the lock is released with our fd.
-fn spawn_piped(mut cmd: Command, inherit_lock: Option<InheritLock>) -> Result<std::process::Child> {
+/// with a lock pass, the lock fd made inheritable **in the child only**
+/// ([`WorktreeLock::inherit_in_child`]). A lock-carrying child gets no parent-death signal. After
+/// a successful spawn the lock's diagnostics name the child; a hand-off then closes the
+/// executor's fd (`WorktreeLock`'s drop: close only, never `LOCK_UN`), so the child's process
+/// tree is the sole holder, while a share keeps the caller's fd. A spawn or `pre_exec` failure is
+/// returned as an error (a hand-off lock is then released with our fd).
+fn spawn_piped(mut cmd: Command, pass: LockPass<'_>) -> Result<std::process::Child> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // A lock-carrying child must outlive a killed executor (the kernel then keeps the lock held
     // until it exits), so it gets no parent-death signal.
-    proc_group::configure_group(&mut cmd, inherit_lock.is_none());
+    proc_group::configure_group(&mut cmd, matches!(pass, LockPass::None));
     #[cfg(unix)]
-    if let Some(il) = &inherit_lock {
-        use std::os::unix::process::CommandExt;
-        let fd = il.lock.raw_fd();
-        // SAFETY: the closure runs in the forked child before `exec` and only calls the
-        // async-signal-safe `fcntl`; `fd` stays open in the parent until after `spawn` returns.
-        unsafe {
-            cmd.pre_exec(move || {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+    match &pass {
+        LockPass::None => {}
+        LockPass::HandOff(il) => il.lock.inherit_in_child(&mut cmd),
+        LockPass::Share { lock, .. } => lock.inherit_in_child(&mut cmd),
     }
     let program = format!("{:?}", cmd.get_program());
     let child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn {program}"))?;
-    if let Some(il) = inherit_lock {
-        let pid = child.id();
-        let _ = il.lock.write_diag(&LockDiag {
-            pid,
-            pgid: pid,
-            started_at: crate::board::now_rfc3339(),
-            holder: il.holder,
-        });
-        // Close the executor's copy: from here on only the child (and its descendants) hold it.
-        drop(il.lock);
+    let pid = child.id();
+    let diag = |holder: String| LockDiag {
+        pid,
+        pgid: pid,
+        started_at: crate::board::now_rfc3339(),
+        holder,
+    };
+    match pass {
+        LockPass::None => {}
+        LockPass::HandOff(il) => {
+            let _ = il.lock.write_diag(&diag(il.holder));
+            // Close the executor's copy: from here on only the child (and its descendants) hold it.
+            drop(il.lock);
+        }
+        LockPass::Share { lock, holder } => {
+            let _ = lock.write_diag(&diag(holder.to_string()));
+        }
     }
     Ok(child)
 }
@@ -566,7 +709,50 @@ pub fn spawn_with_inherited_lock(
     cmd: Command,
     inherit_lock: InheritLock,
 ) -> Result<std::process::Child> {
-    spawn_piped(cmd, Some(inherit_lock))
+    spawn_piped(cmd, LockPass::HandOff(inherit_lock))
+}
+
+/// Test seam: [`run_bounded_sharing_lock`]'s production spawn + lock share, without the wait
+/// loop. Returns once the child is running; the caller keeps `lock` (and may drop it while the
+/// child runs) and owns (and must reap) the child, which runs in its own process group.
+#[doc(hidden)]
+pub fn spawn_with_shared_lock(
+    cmd: Command,
+    lock: &WorktreeLock,
+    holder: &str,
+) -> Result<std::process::Child> {
+    spawn_piped(cmd, LockPass::Share { lock, holder })
+}
+
+/// Complete capture up to `limit` bytes: past the limit the rest is drained and discarded (so the
+/// child never blocks on a full pipe) and `overflow` is set. Never rendered or truncated in the
+/// middle: callers either parse every byte or refuse.
+#[derive(Clone)]
+struct CompleteCapture(Arc<Mutex<(Vec<u8>, usize, bool)>>);
+
+impl CompleteCapture {
+    fn new(limit: usize) -> Self {
+        Self(Arc::new(Mutex::new((Vec::new(), limit, false))))
+    }
+
+    fn push(&self, bytes: &[u8]) {
+        let Ok(mut c) = self.0.lock() else { return };
+        let (buf, limit, overflow) = &mut *c;
+        let room = limit.saturating_sub(buf.len());
+        let take = room.min(bytes.len());
+        buf.extend_from_slice(&bytes[..take]);
+        if take < bytes.len() {
+            *overflow = true;
+        }
+    }
+
+    fn take(&self) -> (Vec<u8>, bool) {
+        match self.0.lock() {
+            Ok(mut c) => (std::mem::take(&mut c.0), c.2),
+            // A poisoned capture cannot be trusted to be complete.
+            Err(_) => (Vec::new(), true),
+        }
+    }
 }
 
 /// Head + tail capture that drops the middle once `limit` is exceeded.
@@ -631,13 +817,16 @@ impl Capture {
     }
 }
 
-fn spawn_drain<R: Read + Send + 'static>(mut r: R, cap: Capture) -> thread::JoinHandle<()> {
+fn spawn_drain<R: Read + Send + 'static>(
+    mut r: R,
+    push: impl Fn(&[u8]) + Send + 'static,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
             match r.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => cap.push(&buf[..n]),
+                Ok(n) => push(&buf[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }

@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -9,10 +10,11 @@ pub mod bounded;
 pub mod sync;
 
 pub use bounded::{
-    BoundedGit, BoundedOutput, GitStopped, InheritLock, LOCAL_GIT_TIMEOUT, branch_exists_bounded,
-    delete_branch_bounded, find_worktree_for_branch_bounded, git_command, git_command_with_stop,
-    head_sha_bounded, is_clean_bounded, is_git_stopped, list_worktrees_bounded,
-    remove_worktree_bounded, run_bounded, run_git_bounded,
+    BoundedGit, BoundedOutput, GitStopped, InheritLock, LOCAL_GIT_TIMEOUT, RawBoundedOutput,
+    branch_exists_bounded, delete_branch_bounded, find_worktree_for_branch_bounded, git_command,
+    git_command_with_stop, head_sha_bounded, is_clean_bounded, is_git_stopped,
+    list_worktrees_bounded, remove_worktree_bounded, run_bounded, run_bounded_sharing_lock,
+    run_git_bounded,
 };
 pub use sync::{
     FetchOutcome, FfResult, SyncMode, TargetSync, fetch_origin_branch, sync_target_from_origin,
@@ -374,25 +376,34 @@ pub fn parse_status_porcelain_z(raw: &[u8]) -> Result<Vec<StatusEntry>> {
 /// `--untracked-files=all` overrides a repository's `status.showUntrackedFiles=no` and lists
 /// untracked files individually (nested repositories/worktrees still appear as one `dir/` entry).
 pub fn status_entries(dir: &Path) -> Result<Vec<StatusEntry>> {
+    status_entries_with(LocalGit::unlocked(), dir)
+}
+
+fn status_entries_with(git: LocalGit<'_>, dir: &Path) -> Result<Vec<StatusEntry>> {
     let args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
-    let out = run_git(dir, &args)?;
-    if !out.status.success() {
+    let out = git.probe(dir, &args)?;
+    let stdout = out.complete_stdout()?;
+    if !out.success() {
         bail!(
             "`git {}` failed in {} (status {}): {}",
             args.join(" "),
             dir.display(),
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            out.stderr.trim()
         );
     }
-    parse_status_porcelain_z(&out.stdout)
+    parse_status_porcelain_z(stdout)
 }
 
 /// Changes in `dir` that block merging into it: every status entry except **untracked**
 /// Autobuild-managed artifacts (see [`crate::managed_paths::is_pristine_managed_artifact`]).
 /// Tracked, staged, deleted, or typechanged entries always block, even on managed paths.
 pub fn merge_blocking_changes(dir: &Path) -> Result<Vec<StatusEntry>> {
-    Ok(status_entries(dir)?
+    merge_blocking_changes_with(LocalGit::unlocked(), dir)
+}
+
+fn merge_blocking_changes_with(git: LocalGit<'_>, dir: &Path) -> Result<Vec<StatusEntry>> {
+    Ok(status_entries_with(git, dir)?
         .into_iter()
         .filter(|e| {
             !(e.is_untracked() && crate::managed_paths::is_pristine_managed_artifact(dir, &e.path))
@@ -522,17 +533,23 @@ pub fn create_worktree_from(
 }
 
 pub fn remove_worktree(repo_root: &Path, worktree_path: &Path) -> Result<()> {
+    remove_worktree_with(LocalGit::unlocked(), repo_root, worktree_path)
+}
+
+fn remove_worktree_with(git: LocalGit<'_>, repo_root: &Path, worktree_path: &Path) -> Result<()> {
     if !worktree_path.exists() {
-        let _ = run_git(repo_root, &["worktree", "prune"]);
+        let _ = git.probe(repo_root, &["worktree", "prune"]);
         return Ok(());
     }
     let wt_str = worktree_path.to_str().context("non-UTF8 worktree path")?;
-    let out = run_git(repo_root, &["worktree", "remove", "--force", wt_str])?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("failed to remove worktree `{wt_str}`: {}", stderr.trim());
+    let out = git.write(repo_root, &["worktree", "remove", "--force", wt_str])?;
+    if !out.success() {
+        bail!(
+            "failed to remove worktree `{wt_str}`: {}",
+            out.stderr_text()
+        );
     }
-    let _ = run_git(repo_root, &["worktree", "prune"]);
+    let _ = git.probe(repo_root, &["worktree", "prune"]);
     Ok(())
 }
 
@@ -598,17 +615,21 @@ pub fn parse_worktree_list_porcelain(output: &str) -> Vec<WorktreeInfo> {
 
 /// Lists all Git worktrees registered for `repo_root`.
 pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
-    let out = run_git(repo_root, &["worktree", "list", "--porcelain"])?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    list_worktrees_with(LocalGit::unlocked(), repo_root)
+}
+
+fn list_worktrees_with(git: LocalGit<'_>, repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
+    let out = git.probe(repo_root, &["worktree", "list", "--porcelain"])?;
+    let stdout = out.complete_stdout()?;
+    if !out.success() {
         bail!(
             "`git worktree list --porcelain` failed in {} (status {}): {}",
             repo_root.display(),
             out.status,
-            stderr.trim()
+            out.stderr.trim()
         );
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
+    let raw = String::from_utf8_lossy(stdout);
     Ok(parse_worktree_list_porcelain(&raw))
 }
 
@@ -619,7 +640,15 @@ pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
 /// - Otherwise prunes stale worktree metadata and returns `Ok(None)` so a temporary worktree
 ///   fallback can proceed cleanly.
 pub fn find_worktree_for_branch(repo_root: &Path, branch: &str) -> Result<Option<PathBuf>> {
-    let entries = list_worktrees(repo_root)?;
+    find_worktree_for_branch_with(LocalGit::unlocked(), repo_root, branch)
+}
+
+fn find_worktree_for_branch_with(
+    git: LocalGit<'_>,
+    repo_root: &Path,
+    branch: &str,
+) -> Result<Option<PathBuf>> {
+    let entries = list_worktrees_with(git, repo_root)?;
     for entry in entries {
         if entry.branch.as_deref() != Some(branch) {
             continue;
@@ -632,7 +661,7 @@ pub fn find_worktree_for_branch(repo_root: &Path, branch: &str) -> Result<Option
                     entry.path.display()
                 );
             }
-            let _ = run_git(repo_root, &["worktree", "prune"]);
+            let _ = git.probe(repo_root, &["worktree", "prune"]);
             return Ok(None);
         }
         return Ok(Some(entry.path));
@@ -640,45 +669,335 @@ pub fn find_worktree_for_branch(repo_root: &Path, branch: &str) -> Result<Option
     Ok(None)
 }
 
+// --- Local merge Git runner (T-72, forge.md §5.1.6/§5.1.7) ------------------------------------
+
+/// Bound for the locked local merge's **write** children (`merge`, `merge --abort`,
+/// `worktree add`, `worktree remove`): long enough for the repository's own merge hooks.
+pub const LOCAL_MERGE_GIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Complete-stdout cap for the locked local merge's children. Output beyond it is an explicit
+/// error (never parsed truncated).
+pub const LOCAL_MERGE_STDOUT_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Lock diagnostics holder for the local merge CLI and its Git children.
+const LOCAL_MERGE_HOLDER: &str = "merge-local";
+
+/// Config for every locked local-merge child: no detached auto-gc, no background maintenance and
+/// no fsmonitor daemon, the known long-lived descendants that would otherwise inherit the lock.
+/// Hooks deliberately stay enabled: this is the user's own landing merge.
+const LOCAL_MERGE_NO_AUTO: &[&str] = &[
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "core.fsmonitor=false",
+];
+
+/// The only way the local merge path spawns Git.
+///
+/// - `lock: None` (the target is not an active parent, or non-Unix): today's unbounded
+///   `Command::output()` exactly; no timeout, no overflow.
+/// - `lock: Some`: a probe-free command (no `core.sshCommand` probe: local operations need no SSH
+///   environment) with [`LOCAL_MERGE_NO_AUTO`], run through [`run_bounded_sharing_lock`], so the
+///   child inherits the parent worktree lock (own process group, no parent-death signal, the
+///   lock's diagnostics name it while it runs) while the CLI keeps its own fd between children.
+#[derive(Clone, Copy)]
+struct LocalGit<'a> {
+    lock: Option<&'a crate::worktree_lock::WorktreeLock>,
+    /// Bound for read probes (`rev-parse`, `show-ref`, `status`, `worktree list/prune`).
+    probe_timeout: Duration,
+    /// Bound for write children (see [`LOCAL_MERGE_GIT_TIMEOUT`]).
+    write_timeout: Duration,
+    stdout_limit: usize,
+    /// Test shim for the `git` program (unit tests only).
+    #[cfg(test)]
+    program: Option<&'a OsStr>,
+}
+
+impl<'a> LocalGit<'a> {
+    fn new(lock: Option<&'a crate::worktree_lock::WorktreeLock>) -> Self {
+        Self {
+            lock,
+            probe_timeout: LOCAL_GIT_TIMEOUT,
+            write_timeout: LOCAL_MERGE_GIT_TIMEOUT,
+            stdout_limit: LOCAL_MERGE_STDOUT_LIMIT,
+            #[cfg(test)]
+            program: None,
+        }
+    }
+
+    fn unlocked() -> Self {
+        Self::new(None)
+    }
+
+    fn program(&self) -> &OsStr {
+        #[cfg(test)]
+        if let Some(p) = self.program {
+            return p;
+        }
+        OsStr::new("git")
+    }
+
+    /// A read probe whose outcome is decided: a stop is [`GitStopped`] and a timeout an error,
+    /// so a killed child's exit code is never read as "missing"/"false"/"clean".
+    fn probe(&self, dir: &Path, args: &[&str]) -> Result<GitOut> {
+        self.run(dir, args, self.probe_timeout)?.decided()
+    }
+
+    /// A write child. A timeout or stop is reported as a non-success [`GitOut`] (the caller's
+    /// failure path, e.g. merge abort and verification, still runs).
+    fn write(&self, dir: &Path, args: &[&str]) -> Result<GitOut> {
+        self.run(dir, args, self.write_timeout)
+    }
+
+    fn run(&self, dir: &Path, args: &[&str], timeout: Duration) -> Result<GitOut> {
+        let what = args.join(" ");
+        let context = || format!("failed to run `git {what}` in {}", dir.display());
+        let Some(lock) = self.lock else {
+            let out = Command::new(self.program())
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .with_context(context)?;
+            return Ok(GitOut {
+                code: out.status.code(),
+                status: out.status.to_string(),
+                stdout: out.stdout,
+                stdout_overflow: false,
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                timed_out: false,
+                stopped: false,
+                what,
+                dir: dir.to_path_buf(),
+                timeout,
+                limit: self.stdout_limit,
+            });
+        };
+        let mut cmd = Command::new(self.program());
+        cmd.current_dir(dir).args(LOCAL_MERGE_NO_AUTO).args(args);
+        let mut opts = BoundedGit::new(timeout);
+        opts.capture_limit = self.stdout_limit;
+        let o =
+            run_bounded_sharing_lock(cmd, opts, lock, LOCAL_MERGE_HOLDER).with_context(context)?;
+        Ok(GitOut {
+            status: match o.code {
+                Some(c) => format!("exit status: {c}"),
+                None => "killed by a signal".to_string(),
+            },
+            code: o.code,
+            stdout: o.stdout,
+            stdout_overflow: o.stdout_overflow,
+            stderr: o.stderr,
+            timed_out: o.timed_out,
+            stopped: o.stopped,
+            what,
+            dir: dir.to_path_buf(),
+            timeout,
+            limit: self.stdout_limit,
+        })
+    }
+}
+
+/// One local-merge Git child's result.
+struct GitOut {
+    code: Option<i32>,
+    /// Human exit status (`exit status: N`).
+    status: String,
+    stdout: Vec<u8>,
+    stdout_overflow: bool,
+    stderr: String,
+    timed_out: bool,
+    stopped: bool,
+    what: String,
+    dir: PathBuf,
+    timeout: Duration,
+    limit: usize,
+}
+
+impl GitOut {
+    /// Timeout and stop beat any exit code, including `0`.
+    fn success(&self) -> bool {
+        !self.timed_out && !self.stopped && self.code == Some(0)
+    }
+
+    /// Outcome order for probes: stopped, then timed out; only then may the exit code be read.
+    fn decided(self) -> Result<Self> {
+        if self.stopped {
+            return Err(GitStopped.into());
+        }
+        if self.timed_out {
+            bail!(
+                "`git {}` in {} timed out after {:?}",
+                self.what,
+                self.dir.display(),
+                self.timeout
+            );
+        }
+        Ok(self)
+    }
+
+    /// The complete stdout, or an explicit error when it exceeded the capture limit.
+    fn complete_stdout(&self) -> Result<&[u8]> {
+        if self.stdout_overflow {
+            bail!(
+                "`git {}` output in {} exceeded {} bytes; refusing to parse truncated output",
+                self.what,
+                self.dir.display(),
+                self.limit
+            );
+        }
+        Ok(&self.stdout)
+    }
+
+    /// Lossy stdout for error messages only.
+    fn diag_stdout(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.stdout).trim().to_string();
+        if self.stdout_overflow {
+            text.push_str(" [output truncated]");
+        }
+        text
+    }
+
+    /// Trimmed stderr, followed by the timeout/stop when the child was killed.
+    fn stderr_text(&self) -> String {
+        let mut text = self.stderr.trim().to_string();
+        let killed = if self.timed_out {
+            Some(format!(
+                "`git {}` timed out after {:?}",
+                self.what, self.timeout
+            ))
+        } else if self.stopped {
+            Some(format!("`git {}` stopped", self.what))
+        } else {
+            None
+        };
+        if let Some(k) = killed {
+            if !text.is_empty() {
+                text.push_str("; ");
+            }
+            text.push_str(&k);
+        }
+        text
+    }
+
+    /// [`Self::stderr_text`], or the exit status when there is none.
+    fn failure_text(&self) -> String {
+        let text = self.stderr_text();
+        if text.is_empty() {
+            self.status.clone()
+        } else {
+            text
+        }
+    }
+}
+
+/// [`git_stdout`] through `git`: the parse refuses truncated output.
+fn git_stdout_with(git: LocalGit<'_>, dir: &Path, args: &[&str]) -> Result<String> {
+    let out = git.probe(dir, args)?;
+    let stdout = out.complete_stdout()?;
+    if !out.success() {
+        bail!(
+            "`git {}` failed in {} (status {}): {}",
+            args.join(" "),
+            dir.display(),
+            out.status,
+            out.stderr.trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(stdout).trim().to_string())
+}
+
+fn head_sha_with(git: LocalGit<'_>, dir: &Path) -> Result<String> {
+    git_stdout_with(git, dir, &["rev-parse", "HEAD"])
+}
+
+/// The branch checked out in `dir`, for merge routing.
+///
+/// Unlocked: any failure reads as `None` (today's behaviour). Locked: only a clean exit 0 is
+/// decided; a stop, timeout, overflow, spawn failure or any non-zero exit (including 128, e.g. an
+/// unborn HEAD) is an error that refuses the merge rather than silently misrouting it.
+fn current_branch_opt_with(git: LocalGit<'_>, dir: &Path) -> Result<Option<String>> {
+    let res = git_stdout_with(git, dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    if git.lock.is_none() {
+        return Ok(res.ok());
+    }
+    res.map(Some)
+}
+
+/// `refs/heads/<branch>` existence. Unlocked: any failure is "missing" (today's behaviour).
+/// Locked: strict (0 = exists, 1 = missing, anything else is an error).
+fn branch_exists_with(git: LocalGit<'_>, repo_root: &Path, branch: &str) -> Result<bool> {
+    let refname = format!("refs/heads/{branch}");
+    let out = git.probe(repo_root, &["show-ref", "--verify", "--quiet", &refname])?;
+    if git.lock.is_none() {
+        return Ok(out.success());
+    }
+    match out.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "`git show-ref` failed for `{branch}` ({}): {}",
+            out.status,
+            out.failure_text()
+        ),
+    }
+}
+
 /// Whether `git_ref` resolves in `dir`. `Ok(false)` only for Git's ordinary "no such ref" status
 /// (`rev-parse -q --verify` exits 1); failing to run Git or any other exit status is an error, so
 /// callers can tell a probe failure apart from a missing ref.
+#[cfg(test)]
 fn git_ref_exists(dir: &Path, git_ref: &str) -> Result<bool> {
-    let out = run_git(dir, &["rev-parse", "-q", "--verify", git_ref])?;
-    match out.status.code() {
+    git_ref_exists_with(LocalGit::unlocked(), dir, git_ref)
+}
+
+/// [`git_ref_exists`] through `git` (a timeout or stop is an error, never "missing").
+fn git_ref_exists_with(git: LocalGit<'_>, dir: &Path, git_ref: &str) -> Result<bool> {
+    let out = git.probe(dir, &["rev-parse", "-q", "--verify", git_ref])?;
+    match out.code {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
         _ => bail!(
             "`git rev-parse -q --verify {git_ref}` in {} failed ({}): {}",
             dir.display(),
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            out.stderr.trim()
         ),
     }
 }
 
-fn in_progress_git_op(dir: &Path) -> Option<&'static str> {
+/// The in-progress Git operation in `dir`, if any. Fails closed: an undecided probe is an error
+/// ("could not determine ..."), never "no operation".
+fn in_progress_git_op_with(git: LocalGit<'_>, dir: &Path) -> Result<Option<&'static str>> {
     for (git_ref, label) in [
         ("MERGE_HEAD", "has an in-progress git merge"),
         ("REBASE_HEAD", "has an in-progress git rebase"),
         ("CHERRY_PICK_HEAD", "has an in-progress git cherry-pick"),
         ("REVERT_HEAD", "has an in-progress git revert"),
     ] {
-        if matches!(git_ref_exists(dir, git_ref), Ok(true)) {
-            return Some(label);
+        let exists = git_ref_exists_with(git, dir, git_ref).with_context(|| {
+            format!(
+                "could not determine whether {} has an in-progress git operation",
+                dir.display()
+            )
+        })?;
+        if exists {
+            return Ok(Some(label));
         }
     }
-    None
+    Ok(None)
 }
 
-fn merge_in_existing_worktree(
+fn merge_in_existing_worktree_with(
+    git: LocalGit<'_>,
     wt_path: &Path,
     target_branch: &str,
     source_branch: &str,
     commit_message: &str,
     is_root: bool,
 ) -> Result<String> {
-    if let Some(op_detail) = in_progress_git_op(wt_path) {
+    if let Some(op_detail) = in_progress_git_op_with(git, wt_path)? {
         return Err(DirtyTargetWorktreeError {
             branch: target_branch.to_string(),
             worktree_path: wt_path.to_path_buf(),
@@ -686,7 +1005,7 @@ fn merge_in_existing_worktree(
         }
         .into());
     }
-    let blocking = merge_blocking_changes(wt_path)?;
+    let blocking = merge_blocking_changes_with(git, wt_path)?;
     if !blocking.is_empty() {
         let scope = if is_root { " (main checkout)" } else { "" };
         let detail = format!(
@@ -701,28 +1020,42 @@ fn merge_in_existing_worktree(
         .into());
     }
 
-    let pre_merge_head = head_sha(wt_path)?;
-    let out = run_git(
+    let pre_merge_head = head_sha_with(git, wt_path)?;
+    let out = git.write(
         wt_path,
         &["merge", "--no-edit", "-m", commit_message, source_branch],
     )?;
-    if !out.status.success() {
+    if !out.success() {
         // Probe MERGE_HEAD *before* aborting: when Git refuses up front (e.g. untracked files
         // would be overwritten) no merge exists and `merge --abort` would itself fail. Never parse
         // `merge --abort` stderr (locale-dependent). A probe failure still attempts the abort.
-        let merge_started = git_ref_exists(wt_path, "MERGE_HEAD");
+        let merge_started = git_ref_exists_with(git, wt_path, "MERGE_HEAD");
         let abort_ok = matches!(merge_started, Ok(false))
-            || run_git(wt_path, &["merge", "--abort"]).is_ok_and(|o| o.status.success());
-        // Always verify, whichever path was taken (fail closed).
-        let restored_clean = merge_blocking_changes(wt_path).is_ok_and(|b| b.is_empty());
-        let restored_head = head_sha(wt_path).ok().as_deref() == Some(pre_merge_head.as_str());
+            || git
+                .write(wt_path, &["merge", "--abort"])
+                .is_ok_and(|o| o.success());
+        // Always verify, whichever path was taken (fail closed). Both checks are deliberately
+        // lossy: a probe that fails, times out or overflows here already means "did not cleanly
+        // restore", which is what the error then reports.
+        let restored_clean = merge_blocking_changes_with(git, wt_path).is_ok_and(|b| b.is_empty());
+        let restored_head =
+            head_sha_with(git, wt_path).ok().as_deref() == Some(pre_merge_head.as_str());
         let restored = abort_ok && restored_clean && restored_head;
         let state = format!("clean={restored_clean}, head_restored={restored_head}");
+        // A killed merge (timeout/stop) may have updated the index before recording MERGE_HEAD
+        // (e.g. inside `pre-merge-commit`): say so rather than "git refused".
+        let no_merge_head = if out.timed_out || out.stopped {
+            "git merge was killed before recording MERGE_HEAD"
+        } else {
+            "git refused the merge before starting it"
+        };
         let abort_status = match (&merge_started, restored) {
-            (Ok(false), true) => "git refused the merge before starting it; worktree verified clean at pre-merge HEAD".to_string(),
-            (Ok(false), false) => format!(
-                "git refused the merge before starting it, but worktree is not clean at pre-merge HEAD ({state})"
-            ),
+            (Ok(false), true) => {
+                format!("{no_merge_head}; worktree verified clean at pre-merge HEAD")
+            }
+            (Ok(false), false) => {
+                format!("{no_merge_head}, but worktree is not clean at pre-merge HEAD ({state})")
+            }
             (_, true) => "aborted cleanly; worktree verified clean at pre-merge HEAD".to_string(),
             (Ok(true), false) => {
                 format!("merge --abort did not cleanly restore worktree ({state})")
@@ -731,16 +1064,14 @@ fn merge_in_existing_worktree(
                 "merge --abort did not cleanly restore worktree ({state}; MERGE_HEAD probe failed: {probe_err:#})"
             ),
         };
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
         bail!(
             "merge of `{source_branch}` into `{target_branch}` in worktree {} conflicted or failed ({abort_status}): {} {}",
             wt_path.display(),
-            stdout.trim(),
-            stderr.trim()
+            out.diag_stdout(),
+            out.stderr_text()
         );
     }
-    head_sha(wt_path)
+    head_sha_with(git, wt_path)
 }
 
 /// Safely merges `source_branch` into local `target_branch`.
@@ -751,19 +1082,62 @@ pub fn merge_branch_locally(
     source_branch: &str,
     commit_message: &str,
 ) -> Result<String> {
+    merge_branch_locally_with_lock(
+        repo_root,
+        target_branch,
+        source_branch,
+        commit_message,
+        None,
+    )
+}
+
+/// [`merge_branch_locally`] while holding a parent worktree lock (forge.md §5.1.6, T-72).
+///
+/// With `lock`, **every** Git child of the merge (branch/ref/HEAD probes, `status`,
+/// `worktree list/prune/add/remove`, `merge`, `merge --abort`) inherits the lock fd while the
+/// caller keeps its own ([`run_bounded_sharing_lock`]), so a SIGKILLed caller still excludes
+/// other parent writers until its in-flight Git child exits. Locked children are bounded
+/// ([`LOCAL_GIT_TIMEOUT`] for probes, [`LOCAL_MERGE_GIT_TIMEOUT`] for writes), run with auto-gc,
+/// maintenance and fsmonitor disabled (hooks stay enabled), and their parsed stdout is complete or
+/// the merge is refused ([`LOCAL_MERGE_STDOUT_LIMIT`]). Without `lock`, this is
+/// [`merge_branch_locally`].
+pub fn merge_branch_locally_with_lock(
+    repo_root: &Path,
+    target_branch: &str,
+    source_branch: &str,
+    commit_message: &str,
+    lock: Option<&crate::worktree_lock::WorktreeLock>,
+) -> Result<String> {
+    merge_branch_locally_with(
+        LocalGit::new(lock),
+        repo_root,
+        target_branch,
+        source_branch,
+        commit_message,
+    )
+}
+
+fn merge_branch_locally_with(
+    git: LocalGit<'_>,
+    repo_root: &Path,
+    target_branch: &str,
+    source_branch: &str,
+    commit_message: &str,
+) -> Result<String> {
     if target_branch == source_branch {
         bail!("cannot merge branch `{source_branch}` into itself");
     }
-    if !branch_exists(repo_root, target_branch)? {
+    if !branch_exists_with(git, repo_root, target_branch)? {
         bail!("target branch `{target_branch}` does not exist locally");
     }
-    if !branch_exists(repo_root, source_branch)? {
+    if !branch_exists_with(git, repo_root, source_branch)? {
         bail!("source branch `{source_branch}` does not exist locally");
     }
 
     // Case 1: target_branch is checked out directly in repo_root.
-    if current_branch(repo_root).ok().as_deref() == Some(target_branch) {
-        return merge_in_existing_worktree(
+    if current_branch_opt_with(git, repo_root)?.as_deref() == Some(target_branch) {
+        return merge_in_existing_worktree_with(
+            git,
             repo_root,
             target_branch,
             source_branch,
@@ -774,13 +1148,14 @@ pub fn merge_branch_locally(
 
     // Case 2: target_branch is already checked out in an existing linked worktree
     // (e.g., an active parent Integration Branch worktree or another clean linked worktree).
-    if let Some(wt_path) = find_worktree_for_branch(repo_root, target_branch)? {
+    if let Some(wt_path) = find_worktree_for_branch_with(git, repo_root, target_branch)? {
         let canon_root = repo_root
             .canonicalize()
             .unwrap_or_else(|_| repo_root.to_path_buf());
         let canon_wt = wt_path.canonicalize().unwrap_or_else(|_| wt_path.clone());
         let is_root = canon_wt == canon_root;
-        return merge_in_existing_worktree(
+        return merge_in_existing_worktree_with(
+            git,
             &wt_path,
             target_branch,
             source_branch,
@@ -795,34 +1170,35 @@ pub fn merge_branch_locally(
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     ));
     let wt_str = tmp_wt.to_str().context("non-UTF8 temp merge worktree")?;
-    let add = run_git(repo_root, &["worktree", "add", wt_str, target_branch])?;
-    if !add.status.success() {
-        let stderr = String::from_utf8_lossy(&add.stderr);
+    let add = git.write(repo_root, &["worktree", "add", wt_str, target_branch])?;
+    if !add.success() {
+        // A killed `worktree add` may have left a partial worktree behind.
+        if add.timed_out || add.stopped {
+            let _ = remove_worktree_with(git, repo_root, &tmp_wt);
+        }
         bail!(
             "failed to attach temporary merge worktree for `{target_branch}`: {}",
-            stderr.trim()
+            add.failure_text()
         );
     }
 
     let merge_res = (|| -> Result<String> {
-        let out = run_git(
+        let out = git.write(
             &tmp_wt,
             &["merge", "--no-edit", "-m", commit_message, source_branch],
         )?;
-        if !out.status.success() {
-            let _ = run_git(&tmp_wt, &["merge", "--abort"]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.success() {
+            let _ = git.write(&tmp_wt, &["merge", "--abort"]);
             bail!(
                 "merge of `{source_branch}` into `{target_branch}` conflicted or failed: {} {}",
-                stdout.trim(),
-                stderr.trim()
+                out.diag_stdout(),
+                out.stderr_text()
             );
         }
-        head_sha(&tmp_wt)
+        head_sha_with(git, &tmp_wt)
     })();
 
-    let _ = remove_worktree(repo_root, &tmp_wt);
+    let _ = remove_worktree_with(git, repo_root, &tmp_wt);
     merge_res
 }
 
@@ -1621,5 +1997,481 @@ bare
             PathBuf::from("../../.agents/skills/ab-coder")
         );
         assert!(merge_blocking_changes(root).unwrap().is_empty());
+    }
+
+    // --- T-72: locked local merge (children share the parent worktree lock) ---
+
+    #[cfg(target_os = "linux")]
+    mod locked {
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::time::{Duration, Instant};
+
+        use tempfile::TempDir;
+
+        use super::super::*;
+        use super::{git_ok, init_repo};
+        use crate::worktree_lock::WorktreeLock;
+
+        /// A lock held by this test (outside the repository), with its resolved path.
+        fn test_lock(dir: &Path) -> (WorktreeLock, PathBuf) {
+            let lock = WorktreeLock::try_acquire_path(&dir.join("parent.lock"))
+                .unwrap()
+                .expect("fresh lock");
+            let path = lock.path().canonicalize().unwrap();
+            (lock, path)
+        }
+
+        fn write_exec(path: &Path, body: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// A `git` shim that logs each subcommand (leading `-c k=v` pairs stripped in a copy of
+        /// argv only), applies `cases` (a `case "$sub" in` body), then execs real Git with the
+        /// **original** argv.
+        fn shim(dir: &Path, cases: &str) -> (PathBuf, PathBuf) {
+            let log = dir.join("shim.log");
+            let path = dir.join("git-shim");
+            write_exec(
+                &path,
+                &format!(
+                    "#!/bin/sh\nsub=$(while [ \"$1\" = -c ]; do shift 2; done; printf '%s' \"$*\")\n\
+                     printf '%s\\n' \"$sub\" >> '{log}'\ncase \"$sub\" in\n{cases}\nesac\nexec git \"$@\"\n",
+                    log = log.display()
+                ),
+            );
+            (path, log)
+        }
+
+        fn log_text(log: &Path) -> String {
+            fs::read_to_string(log).unwrap_or_default()
+        }
+
+        /// `main-v2` at the root, `ab/parent` in a linked worktree with its own commit, and
+        /// `ab/child-<name>` branches (one commit each, branched before that commit), so every
+        /// child merge is non-fast-forward.
+        struct Repo {
+            tmp: TempDir,
+            parent_wt: PathBuf,
+        }
+
+        impl Repo {
+            fn root(&self) -> &Path {
+                self.tmp.path()
+            }
+        }
+
+        fn repo_with_children(children: &[&str]) -> Repo {
+            let tmp = init_repo();
+            let root = tmp.path();
+            let parent_wt = root.join(".autobuild/worktrees/parent");
+            create_worktree(root, "main-v2", "ab/parent", &parent_wt).unwrap();
+            for name in children {
+                let wt = root.join(format!(".autobuild/worktrees/child-{name}"));
+                create_worktree(root, "ab/parent", &format!("ab/child-{name}"), &wt).unwrap();
+                fs::write(wt.join(format!("{name}.txt")), format!("{name}\n")).unwrap();
+                git_ok(&wt, &["add", "."]);
+                git_ok(&wt, &["commit", "-m", name]);
+            }
+            fs::write(parent_wt.join("parent.txt"), "parent\n").unwrap();
+            git_ok(&parent_wt, &["add", "."]);
+            git_ok(&parent_wt, &["commit", "-m", "parent"]);
+            Repo { tmp, parent_wt }
+        }
+
+        fn set_hook(root: &Path, hooks: &Path, name: &str, body: &str) {
+            fs::create_dir_all(hooks).unwrap();
+            write_exec(&hooks.join(name), body);
+            git_ok(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        }
+
+        #[test]
+        fn locked_merge_hook_inherits_lock_with_auto_children_disabled() {
+            let repo = repo_with_children(&["a", "b"]);
+            let root = repo.root();
+            let aux = TempDir::new().unwrap();
+            let (lock, lock_path) = test_lock(aux.path());
+            let report = aux.path().join("hook.txt");
+            set_hook(
+                root,
+                &aux.path().join("hooks"),
+                "pre-merge-commit",
+                &format!(
+                    "#!/bin/sh\nfd=no\nfor f in /proc/$$/fd/*; do [ \"$(readlink \"$f\")\" = '{lock}' ] && fd=yes; done\n\
+                     echo \"fd=$fd gc=$(git config gc.auto) maint=$(git config maintenance.auto) fsm=$(git config core.fsmonitor)\" > '{report}'\n",
+                    lock = lock_path.display(),
+                    report = report.display()
+                ),
+            );
+
+            // Control: the lock-free path neither shares the lock nor changes Git's config.
+            merge_branch_locally(root, "ab/parent", "ab/child-a", "Merge a").unwrap();
+            assert_eq!(
+                fs::read_to_string(&report).unwrap().trim(),
+                "fd=no gc= maint= fsm="
+            );
+
+            let sha = merge_branch_locally_with_lock(
+                root,
+                "ab/parent",
+                "ab/child-b",
+                "Merge b",
+                Some(&lock),
+            )
+            .unwrap();
+            assert_eq!(head_sha(&repo.parent_wt).unwrap(), sha);
+            assert_eq!(
+                fs::read_to_string(&report).unwrap().trim(),
+                "fd=yes gc=0 maint=false fsm=false"
+            );
+            // The caller still holds its own fd after the children are reaped.
+            assert!(
+                WorktreeLock::try_acquire_path(&lock_path)
+                    .unwrap()
+                    .is_none()
+            );
+            let diag: crate::worktree_lock::LockDiag =
+                serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+            assert_eq!(diag.pid, std::process::id(), "diag names the caller again");
+            assert_eq!(diag.holder, "merge-local");
+        }
+
+        #[test]
+        fn locked_status_keeps_non_utf8_paths_and_refuses_them() {
+            use std::os::unix::ffi::OsStrExt;
+            let repo = repo_with_children(&["a"]);
+            let root = repo.root();
+            let aux = TempDir::new().unwrap();
+            let (lock, _) = test_lock(aux.path());
+            let name = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
+            fs::write(repo.parent_wt.join(name), "x").unwrap();
+            let git = LocalGit::new(Some(&lock));
+            let entries = status_entries_with(git, &repo.parent_wt).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].path.as_os_str().as_bytes(), b"bad\xff.txt");
+
+            let pre = head_sha(&repo.parent_wt).unwrap();
+            let err = merge_branch_locally_with_lock(
+                root,
+                "ab/parent",
+                "ab/child-a",
+                "Merge a",
+                Some(&lock),
+            )
+            .unwrap_err();
+            assert!(
+                err.downcast_ref::<DirtyTargetWorktreeError>().is_some(),
+                "{err:#}"
+            );
+            assert_eq!(head_sha(&repo.parent_wt).unwrap(), pre);
+        }
+
+        #[test]
+        fn locked_status_overflow_refuses_instead_of_parsing_a_prefix() {
+            let repo = repo_with_children(&["a"]);
+            let root = repo.root();
+            let aux = TempDir::new().unwrap();
+            let (lock, _) = test_lock(aux.path());
+            // ~800 non-blocking managed artifacts, then one real blocker sorting after them.
+            let managed = repo.parent_wt.join(".autobuild/a");
+            fs::create_dir_all(&managed).unwrap();
+            for i in 0..800 {
+                fs::write(managed.join(format!("{i:04}")), "").unwrap();
+            }
+            fs::write(repo.parent_wt.join(".b-blocker.txt"), "x").unwrap();
+            let pre = head_sha(&repo.parent_wt).unwrap();
+
+            let small = LocalGit {
+                stdout_limit: 4 * 1024,
+                ..LocalGit::new(Some(&lock))
+            };
+            let err = merge_branch_locally_with(small, root, "ab/parent", "ab/child-a", "Merge a")
+                .unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("exceeded") && text.contains("refusing to parse truncated output"),
+                "{text}"
+            );
+            assert!(err.downcast_ref::<DirtyTargetWorktreeError>().is_none());
+            assert_eq!(head_sha(&repo.parent_wt).unwrap(), pre);
+            assert!(!git_ref_exists(&repo.parent_wt, "MERGE_HEAD").unwrap());
+
+            // Control: the default limit parses everything and names the blocker.
+            let err = merge_branch_locally_with_lock(
+                root,
+                "ab/parent",
+                "ab/child-a",
+                "Merge a",
+                Some(&lock),
+            )
+            .unwrap_err();
+            let dirty = err
+                .downcast_ref::<DirtyTargetWorktreeError>()
+                .unwrap_or_else(|| panic!("expected a dirty refusal: {err:#}"));
+            assert!(dirty.detail.contains(".b-blocker.txt"), "{}", dirty.detail);
+            assert_eq!(head_sha(&repo.parent_wt).unwrap(), pre);
+        }
+
+        #[test]
+        fn locked_worktree_list_overflow_never_routes_to_a_temp_worktree() {
+            let repo = init_repo();
+            let root = repo.path();
+            git_ok(root, &["branch", "release"]);
+            git_ok(root, &["branch", "feature"]);
+            for i in 0..20 {
+                let wt = root.join(format!(".autobuild/worktrees/w{i:02}"));
+                create_worktree(root, "main-v2", &format!("ab/w{i:02}"), &wt).unwrap();
+            }
+            let aux = TempDir::new().unwrap();
+            let (lock, _) = test_lock(aux.path());
+            let before = list_worktrees(root).unwrap().len();
+            let small = LocalGit {
+                stdout_limit: 2 * 1024,
+                ..LocalGit::new(Some(&lock))
+            };
+            let err = find_worktree_for_branch_with(small, root, "release").unwrap_err();
+            assert!(format!("{err:#}").contains("exceeded"), "{err:#}");
+
+            let err =
+                merge_branch_locally_with(small, root, "release", "feature", "Merge").unwrap_err();
+            assert!(format!("{err:#}").contains("exceeded"), "{err:#}");
+            assert_eq!(list_worktrees(root).unwrap().len(), before);
+            let temp = fs::read_dir(root.join(".autobuild/worktrees"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with("_merge-"))
+                .count();
+            assert_eq!(temp, 0, "no temporary merge worktree was created");
+        }
+
+        #[test]
+        fn locked_merge_timeout_never_succeeds_and_reports_truthfully() {
+            let repo = repo_with_children(&["a"]);
+            let root = repo.root();
+            let aux = TempDir::new().unwrap();
+            let (lock, _) = test_lock(aux.path());
+            set_hook(
+                root,
+                &aux.path().join("hooks"),
+                "pre-merge-commit",
+                "#!/bin/sh\nsleep 30\n",
+            );
+            let pre = head_sha(&repo.parent_wt).unwrap();
+            let git = LocalGit {
+                write_timeout: Duration::from_secs(1),
+                ..LocalGit::new(Some(&lock))
+            };
+            let started = Instant::now();
+            let err = merge_branch_locally_with(git, root, "ab/parent", "ab/child-a", "Merge a")
+                .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the hook was killed"
+            );
+            let text = format!("{err:#}");
+            assert!(text.contains("timed out after 1s"), "{text}");
+            assert!(!text.contains("git refused the merge"), "{text}");
+            // Truthful either way: a "verified clean" claim must hold; otherwise it says not clean.
+            if text.contains("verified clean at pre-merge HEAD") {
+                assert_eq!(head_sha(&repo.parent_wt).unwrap(), pre);
+                assert!(merge_blocking_changes(&repo.parent_wt).unwrap().is_empty());
+            } else {
+                assert!(
+                    text.contains("did not cleanly restore") || text.contains("is not clean"),
+                    "{text}"
+                );
+                assert!(
+                    head_sha(&repo.parent_wt).unwrap() != pre
+                        || !merge_blocking_changes(&repo.parent_wt).unwrap().is_empty()
+                        || text.contains("did not cleanly restore"),
+                    "a 'not clean' report must match the worktree: {text}"
+                );
+            }
+        }
+
+        #[test]
+        fn locked_abort_timeout_is_not_reported_as_a_clean_abort() {
+            let repo = repo_with_children(&["a"]);
+            let root = repo.root();
+            // Conflict: the child and the parent both edit shared.txt.
+            let child_wt = root.join(".autobuild/worktrees/child-a");
+            fs::write(child_wt.join("shared.txt"), "child\n").unwrap();
+            git_ok(&child_wt, &["commit", "-am", "child edit"]);
+            fs::write(repo.parent_wt.join("shared.txt"), "parent edit\n").unwrap();
+            git_ok(&repo.parent_wt, &["commit", "-am", "parent edit"]);
+            let aux = TempDir::new().unwrap();
+            let (lock, _) = test_lock(aux.path());
+            let (program, log) = shim(aux.path(), "'merge --abort') sleep 30; exit 1;;");
+            let git = LocalGit {
+                write_timeout: Duration::from_secs(1),
+                program: Some(program.as_os_str()),
+                ..LocalGit::new(Some(&lock))
+            };
+            let err = merge_branch_locally_with(git, root, "ab/parent", "ab/child-a", "Merge a")
+                .unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("merge --abort did not cleanly restore"),
+                "{text}"
+            );
+            assert!(!text.contains("aborted cleanly"), "{text}");
+            assert!(log_text(&log).contains("merge --abort"));
+            // Leave the fixture as Git would after a manual abort.
+            git_ok(&repo.parent_wt, &["merge", "--abort"]);
+        }
+
+        #[test]
+        fn undecided_in_progress_probe_refuses_before_merging() {
+            let repo = repo_with_children(&["a"]);
+            let root = repo.root();
+            let aux = TempDir::new().unwrap();
+            let (lock, _) = test_lock(aux.path());
+            let (program, log) = shim(
+                aux.path(),
+                "'rev-parse -q --verify REBASE_HEAD') exit 128;;",
+            );
+            for git in [
+                LocalGit {
+                    program: Some(program.as_os_str()),
+                    ..LocalGit::new(Some(&lock))
+                },
+                LocalGit {
+                    program: Some(program.as_os_str()),
+                    ..LocalGit::unlocked()
+                },
+            ] {
+                let _ = fs::remove_file(&log);
+                let err =
+                    merge_branch_locally_with(git, root, "ab/parent", "ab/child-a", "Merge a")
+                        .unwrap_err();
+                assert!(err.to_string().contains("could not determine"), "{err:#}");
+                assert!(
+                    !log_text(&log).contains("merge --no-edit"),
+                    "{}",
+                    log_text(&log)
+                );
+            }
+        }
+
+        #[test]
+        fn in_progress_git_op_cases() {
+            let repo = init_repo();
+            let root = repo.path();
+            let aux = TempDir::new().unwrap();
+            let (lock, _) = test_lock(aux.path());
+            for git in [LocalGit::new(Some(&lock)), LocalGit::unlocked()] {
+                assert_eq!(in_progress_git_op_with(git, root).unwrap(), None);
+            }
+            let head = head_sha(root).unwrap();
+            fs::write(root.join(".git/MERGE_HEAD"), format!("{head}\n")).unwrap();
+            for git in [LocalGit::new(Some(&lock)), LocalGit::unlocked()] {
+                assert_eq!(
+                    in_progress_git_op_with(git, root).unwrap(),
+                    Some("has an in-progress git merge")
+                );
+            }
+            fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
+            let (program, _) = shim(aux.path(), "'rev-parse -q --verify MERGE_HEAD') exit 128;;");
+            let git = LocalGit {
+                program: Some(program.as_os_str()),
+                ..LocalGit::new(Some(&lock))
+            };
+            let err = in_progress_git_op_with(git, root).unwrap_err();
+            assert!(err.to_string().contains("could not determine"), "{err:#}");
+        }
+
+        #[test]
+        fn locked_git_ref_exists_distinguishes_missing_refs_from_probe_failures() {
+            let repo = init_repo();
+            let root = repo.path();
+            let aux = TempDir::new().unwrap();
+            let (lock, _) = test_lock(aux.path());
+            let git = LocalGit::new(Some(&lock));
+            assert!(git_ref_exists_with(git, root, "HEAD").unwrap());
+            assert!(!git_ref_exists_with(git, root, "MERGE_HEAD").unwrap());
+            assert!(git_ref_exists_with(git, &root.join("does-not-exist"), "HEAD").is_err());
+        }
+
+        #[test]
+        fn locked_probe_timeout_is_an_error_not_missing() {
+            let repo = init_repo();
+            let root = repo.path();
+            let aux = TempDir::new().unwrap();
+            let (lock, _) = test_lock(aux.path());
+            let (program, _) = shim(aux.path(), "show-ref*) sleep 30;;");
+            let git = LocalGit {
+                probe_timeout: Duration::from_secs(1),
+                program: Some(program.as_os_str()),
+                ..LocalGit::new(Some(&lock))
+            };
+            let err = branch_exists_with(git, root, "main-v2").unwrap_err();
+            assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+            let err = branch_exists_with(git, root, "nope").unwrap_err();
+            assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        }
+
+        #[test]
+        fn locked_current_branch_failure_refuses_instead_of_misrouting() {
+            let repo = repo_with_children(&["a", "b"]);
+            let root = repo.root();
+            let aux = TempDir::new().unwrap();
+            let (lock, _) = test_lock(aux.path());
+            let (program, log) = shim(
+                aux.path(),
+                "'rev-parse --abbrev-ref HEAD') echo boom >&2; exit 128;;",
+            );
+            let locked = LocalGit {
+                program: Some(program.as_os_str()),
+                ..LocalGit::new(Some(&lock))
+            };
+            assert!(current_branch_opt_with(locked, root).is_err());
+            let pre = head_sha(&repo.parent_wt).unwrap();
+            let err = merge_branch_locally_with(locked, root, "ab/parent", "ab/child-a", "Merge a")
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("rev-parse --abbrev-ref HEAD"),
+                "{err:#}"
+            );
+            assert!(!log_text(&log).contains("merge --no-edit"));
+            assert_eq!(head_sha(&repo.parent_wt).unwrap(), pre);
+
+            // Lock-free: today's lossy routing falls through to the linked worktree (case 2).
+            let unlocked = LocalGit {
+                program: Some(program.as_os_str()),
+                ..LocalGit::unlocked()
+            };
+            assert_eq!(current_branch_opt_with(unlocked, root).unwrap(), None);
+            let sha =
+                merge_branch_locally_with(unlocked, root, "ab/parent", "ab/child-b", "Merge b")
+                    .unwrap();
+            assert_eq!(head_sha(&repo.parent_wt).unwrap(), sha);
+        }
+
+        #[test]
+        fn git_out_success_requires_an_undisturbed_zero_exit() {
+            let out = |code, timed_out, stopped| GitOut {
+                code,
+                status: String::new(),
+                stdout: Vec::new(),
+                stdout_overflow: false,
+                stderr: String::new(),
+                timed_out,
+                stopped,
+                what: "x".into(),
+                dir: PathBuf::from("/"),
+                timeout: Duration::from_secs(1),
+                limit: 1,
+            };
+            assert!(out(Some(0), false, false).success());
+            assert!(!out(Some(0), true, false).success());
+            assert!(!out(Some(0), false, true).success());
+            assert!(!out(Some(1), false, false).success());
+            assert!(!out(None, false, false).success());
+            assert!(out(Some(0), true, false).decided().is_err());
+            let stopped = out(Some(0), false, true).decided().err().unwrap();
+            assert!(crate::git::is_git_stopped(&stopped));
+        }
     }
 }

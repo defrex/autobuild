@@ -21,6 +21,16 @@
 //! parent fast-forwards run with hooks, auto-gc, maintenance and fsmonitor disabled so a plain
 //! `--ff-only` has no such descendant.
 //!
+//! There are two ways to hand the lock to a Git child (both via [`WorktreeLock::inherit_in_child`]):
+//! - **hand-off** (the parent sync's ff, `git::run_bounded`): the executor closes its own fd right
+//!   after spawn, so the child's process tree is the sole holder;
+//! - **share** (the local merge CLI into a parent, `git::run_bounded_sharing_lock`, T-72): the CLI
+//!   keeps its fd across its sequence of Git children, and each child also holds the description,
+//!   so a SIGKILLed CLI still excludes writers until its in-flight Git child exits. Local-merge
+//!   hooks stay enabled (only auto-gc, maintenance and fsmonitor are off), so a hook descendant
+//!   that closes its inherited fds is not covered, and one that escapes the group (`setsid`)
+//!   keeps the lock after Git exits while the diagnostics name the CLI (see forge.md §5.1.6).
+//!
 //! ## Fork-window self-refusals (T-76)
 //!
 //! `std` opens the lock file with `O_CLOEXEC`, but between a sibling thread's `fork` and its
@@ -190,6 +200,30 @@ impl WorktreeLock {
     pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
         use std::os::unix::io::AsRawFd;
         self.file.as_raw_fd()
+    }
+
+    /// Makes this lock's fd inheritable by the child `cmd` spawns, **in the child only**: a
+    /// `pre_exec` clears `FD_CLOEXEC` (preserving the other fd flags) after `fork`, so this
+    /// process's fd stays `O_CLOEXEC` and sibling threads' children never inherit it. The caller
+    /// must keep this lock (its fd) open until `cmd`'s `spawn` has returned.
+    #[cfg(unix)]
+    pub(crate) fn inherit_in_child(&self, cmd: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+        let fd = self.raw_fd();
+        // SAFETY: the closure runs in the forked child before `exec` and only calls the
+        // async-signal-safe `fcntl`; `fd` stays open in the parent until after `spawn` returns.
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 
     /// Replaces the diagnostic record (best effort; the record is informational only).
