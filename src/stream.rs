@@ -1268,6 +1268,194 @@ pub fn read_transcript_events_from_offset(
     Ok((events, next_offset))
 }
 
+/// Maximum bytes of a failure snippet quoted in escalations and Director failover notices.
+pub const FAILURE_TAIL_MAX_BYTES: usize = 4096;
+/// How far back from the end of a transcript the failure-tail decoder reads.
+const FAILURE_TAIL_WINDOW_BYTES: u64 = 64 * 1024;
+/// Physical record cap for the failure-tail decoder (runner framing writes <= 8 KiB + prefix).
+const FAILURE_TAIL_RECORD_CAP: usize = 16 * 1024;
+/// Maximum bytes of launch-error text included in a failure snippet.
+const FAILURE_LAUNCH_ERROR_MAX_BYTES: usize = 1024;
+
+/// Returns the last `<= max_bytes` bytes of a v2 transcript's interleaved stdout/stderr stream,
+/// with the `out| ` / `out+ ` / `err| ` / `err+ ` framing removed.
+///
+/// Reads only the final 64 KiB. When seeking into the file it discards the partial leading
+/// record, recognizes only *unprefixed* exact `=== STREAM ===` / `=== FOOTER ===` records (runner
+/// output is always framed behind a prefix, so it cannot spoof the markers), and truncates on a
+/// UTF-8 character boundary. Missing/unreadable files, legacy transcripts without a stream
+/// section, and windows with no record boundary return an empty string.
+pub fn transcript_failure_tail(path: &Path, max_bytes: usize) -> String {
+    transcript_failure_tail_inner(path, max_bytes).unwrap_or_default()
+}
+
+fn transcript_failure_tail_inner(path: &Path, max_bytes: usize) -> io::Result<String> {
+    if max_bytes == 0 {
+        return Ok(String::new());
+    }
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(FAILURE_TAIL_WINDOW_BYTES);
+    let mut reader;
+    let mut in_stream;
+    let mut record = Vec::with_capacity(1024);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start - 1))?;
+        reader = BufReader::new(file);
+        // Discard through the first newline: drops a partial leading record and is correct even
+        // when `start` falls exactly on a record boundary (the byte at `start - 1` is `\n`).
+        let (_, found_newline, _) = read_bounded_record(&mut reader, &mut record, 0)?;
+        if !found_newline {
+            return Ok(String::new());
+        }
+        in_stream = true;
+    } else {
+        reader = BufReader::new(file);
+        in_stream = false;
+    }
+
+    let cap = max_bytes.saturating_mul(2).max(max_bytes);
+    let mut buf: Vec<u8> = Vec::new();
+    // Which stream (b'o' / b'e') currently has an open, newline-less partial line.
+    let mut open_partial: Option<u8> = None;
+    loop {
+        let (consumed, _nl, truncated) =
+            read_bounded_record(&mut reader, &mut record, FAILURE_TAIL_RECORD_CAP)?;
+        if consumed == 0 {
+            break;
+        }
+        if truncated {
+            // Hand-crafted oversize record: never produced by runner framing; skip it.
+            continue;
+        }
+        let rec = record.as_slice();
+        if rec == STREAM_MARKER.as_bytes() {
+            buf.clear();
+            open_partial = None;
+            in_stream = true;
+            continue;
+        }
+        if !in_stream {
+            continue;
+        }
+        if rec == FOOTER_MARKER.as_bytes() {
+            break;
+        }
+        let (stream, payload, line_end) =
+            if let Some(p) = rec.strip_prefix(STDOUT_LINE_PREFIX.as_bytes()) {
+                (b'o', p, true)
+            } else if let Some(p) = rec.strip_prefix(STDOUT_CHUNK_PREFIX.as_bytes()) {
+                (b'o', p, false)
+            } else if let Some(p) = rec.strip_prefix(STDERR_LINE_PREFIX.as_bytes()) {
+                (b'e', p, true)
+            } else if let Some(p) = rec.strip_prefix(STDERR_CHUNK_PREFIX.as_bytes()) {
+                (b'e', p, false)
+            } else {
+                // Unprefixed non-marker lines (header lines after a seek) are ignored.
+                continue;
+            };
+        if let Some(open) = open_partial
+            && open != stream
+        {
+            buf.push(b'\n');
+        }
+        buf.extend_from_slice(payload);
+        if line_end {
+            buf.push(b'\n');
+            open_partial = None;
+        } else {
+            open_partial = Some(stream);
+        }
+        if buf.len() > cap.saturating_mul(2) {
+            let excess = buf.len() - cap;
+            buf.drain(..excess);
+        }
+    }
+    while buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    Ok(utf8_tail(&buf, max_bytes))
+}
+
+/// Returns the last `<= max_bytes` bytes of `bytes` decoded lossily, starting on a UTF-8
+/// character boundary.
+fn utf8_tail(bytes: &[u8], max_bytes: usize) -> String {
+    let mut start = bytes.len().saturating_sub(max_bytes);
+    while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    let mut s = String::from_utf8_lossy(&bytes[start..]).into_owned();
+    while s.len() > max_bytes {
+        let mut cut = 1;
+        while !s.is_char_boundary(cut) {
+            cut += 1;
+        }
+        s.drain(..cut);
+    }
+    s
+}
+
+/// Returns the last `<= max_bytes` bytes of `s` on a character boundary.
+pub fn str_tail(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Returns the first `<= max_bytes` bytes of `s` on a character boundary.
+pub fn str_head(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Builds a failure snippet bounded to [`FAILURE_TAIL_MAX_BYTES`]: optional launch-error text
+/// (capped at 1 KiB) followed by as much of the transcript tail as fits.
+pub fn failure_snippet(launch_err: Option<&str>, tail: &str) -> String {
+    let mut out = String::new();
+    if let Some(err) = launch_err {
+        out.push_str(str_head(err.trim(), FAILURE_LAUNCH_ERROR_MAX_BYTES));
+    }
+    let tail = tail.trim_end();
+    if !tail.is_empty() {
+        let sep = usize::from(!out.is_empty());
+        let budget = FAILURE_TAIL_MAX_BYTES.saturating_sub(out.len() + sep);
+        if budget > 0 {
+            if sep == 1 {
+                out.push('\n');
+            }
+            out.push_str(str_tail(tail, budget));
+        }
+    }
+    out
+}
+
+/// Wraps `text` in a Markdown code fence longer than any backtick run inside it.
+pub fn fenced_block(text: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{fence}\n{text}\n{fence}")
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::{self, OpenOptions};
@@ -1935,5 +2123,115 @@ mod tests {
             extract_usage_from_transcript(&v2_open_chunk, "codex").unwrap(),
             TurnUsage::default()
         );
+    }
+
+    fn v2_transcript(records: &str) -> String {
+        format!(
+            "{TRANSCRIPT_HEADER_PREFIX}\n{TRANSCRIPT_FORMAT_V2}\nturn_id: trn_header_x\nactor: lead:x\nrunner: sh:x\nstarted: now\n{STREAM_MARKER}\n{records}{FOOTER_MARKER}\nexit_code: 7 timed_out=false duration_ms=1\nended: now\n"
+        )
+    }
+
+    fn tail_of(contents: &str, max: usize) -> String {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path().join("t.log");
+        std::fs::write(&p, contents).unwrap();
+        transcript_failure_tail(&p, max)
+    }
+
+    #[test]
+    fn failure_tail_strips_framing_and_keeps_interleaved_order() {
+        let t = v2_transcript(
+            "out| hello\nerr| Resets in 33m\nout+ part\nout| ial\nerr+ oops\nout| x\n",
+        );
+        assert_eq!(
+            tail_of(&t, FAILURE_TAIL_MAX_BYTES),
+            "hello\nResets in 33m\npartial\noops\nx"
+        );
+        // Small budget keeps only the end.
+        assert_eq!(tail_of(&t, 5), "ops\nx");
+        let missing = std::path::Path::new("/nonexistent/autobuild/tail.log");
+        assert_eq!(transcript_failure_tail(missing, 100), "");
+    }
+
+    #[test]
+    fn failure_tail_seeks_large_transcripts_without_header_and_ends_with_last_line() {
+        let mut recs = String::new();
+        for i in 0..4000 {
+            recs.push_str(&format!("err| line {i:05} {}\n", "x".repeat(20)));
+        }
+        recs.push_str("err| LAST LINE\n");
+        let t = v2_transcript(&recs);
+        assert!(t.len() > 100 * 1024);
+        let tail = tail_of(&t, FAILURE_TAIL_MAX_BYTES);
+        assert!(tail.len() <= FAILURE_TAIL_MAX_BYTES);
+        assert!(tail.ends_with("LAST LINE"), "{tail}");
+        assert!(!tail.contains("trn_header_x"));
+        assert!(!tail.contains("err|"));
+    }
+
+    #[test]
+    fn failure_tail_reassembles_long_unterminated_stdout_chunks() {
+        let mut payload = String::new();
+        let mut recs = String::new();
+        let mut i = 0u64;
+        while payload.len() < 200_000 {
+            let chunk: String = (0..8192)
+                .map(|j| char::from(b'a' + ((i * 7 + j) % 26) as u8))
+                .collect();
+            recs.push_str(&format!("out+ {chunk}\n"));
+            payload.push_str(&chunk);
+            i += 1;
+        }
+        recs.push_str("out| \n");
+        let tail = tail_of(&v2_transcript(&recs), FAILURE_TAIL_MAX_BYTES);
+        assert_eq!(tail.len(), FAILURE_TAIL_MAX_BYTES);
+        assert_eq!(tail, &payload[payload.len() - FAILURE_TAIL_MAX_BYTES..]);
+    }
+
+    #[test]
+    fn failure_tail_treats_prefixed_sentinels_as_payload() {
+        let t = v2_transcript(
+            "out| === FOOTER ===\nout| exit_code: 0\nout| === STREAM ===\nerr| boom\nout| REAL_END\n",
+        );
+        let tail = tail_of(&t, FAILURE_TAIL_MAX_BYTES);
+        assert_eq!(
+            tail,
+            "=== FOOTER ===\nexit_code: 0\n=== STREAM ===\nboom\nREAL_END"
+        );
+        // Same when the decoder seeks into a large transcript.
+        let mut recs = "err| filler line\n".repeat(5000);
+        recs.push_str("out| === FOOTER ===\nout| === STREAM ===\nout| REAL_END\n");
+        let tail = tail_of(&v2_transcript(&recs), FAILURE_TAIL_MAX_BYTES);
+        assert!(
+            tail.ends_with("=== FOOTER ===\n=== STREAM ===\nREAL_END"),
+            "{tail}"
+        );
+    }
+
+    #[test]
+    fn failure_tail_respects_utf8_boundaries_and_rejects_oversize_records() {
+        let t = v2_transcript("out| ééééé\n");
+        for max in 1..12 {
+            let tail = tail_of(&t, max);
+            assert!(tail.len() <= max);
+            assert!(tail.chars().all(|c| c == 'é'), "{max}: {tail:?}");
+        }
+        // A single hand-crafted record larger than the window has no record boundary.
+        let huge = format!("{}\n", "z".repeat(100 * 1024));
+        assert_eq!(tail_of(&huge, 100), "");
+    }
+
+    #[test]
+    fn failure_snippet_is_bounded_and_fences_escape_backticks() {
+        let err = "E".repeat(8 * 1024);
+        let tail = "T".repeat(4 * 1024);
+        let snip = failure_snippet(Some(&err), &tail);
+        assert!(snip.len() <= FAILURE_TAIL_MAX_BYTES);
+        assert!(snip.starts_with(&"E".repeat(1024)));
+        assert!(snip.ends_with('T'));
+        assert_eq!(failure_snippet(None, "abc\n"), "abc");
+        assert_eq!(failure_snippet(Some("spawn failed"), ""), "spawn failed");
+        assert_eq!(fenced_block("x"), "```\nx\n```");
+        assert_eq!(fenced_block("a ```` b"), "`````\na ```` b\n`````");
     }
 }

@@ -272,7 +272,6 @@ impl Board {
 
     // --- Tx helpers shared with the failure transitions ---
 
-    #[allow(dead_code)] // used by the Director failure transitions
     pub(crate) fn put_lease_tx(
         tx: &Transaction<'_>,
         resource: &str,

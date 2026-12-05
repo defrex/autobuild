@@ -10,17 +10,24 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
+use crate::board::failover::{DirectorFailure, LeadFailure, TurnCompletion};
 use crate::board::overrides::LaunchRequest;
 use crate::board::{
     Board, Build, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, SpecialistJob,
     build_channel_id, new_turn_id, now_rfc3339, turn_transcript_rel_path,
 };
 use crate::config::{
-    CONFIG_FILE, Config, DirectorMode, TicketsConfig, board_db_path, config_warnings_from_bytes,
+    CONFIG_FILE, Config, DirectorMode, TicketsConfig, artifacts_dir, board_db_path,
+    config_warnings_from_bytes,
 };
+use crate::process::TurnProcessRegistry;
 use crate::runner::{
-    TurnRequest, compose_lead_prompt, compose_reactive_director_prompt, compose_specialist_prompt,
-    run_headless_turn,
+    TurnOutput, TurnRequest, compose_lead_prompt, compose_reactive_director_prompt,
+    compose_specialist_prompt, run_headless_turn,
+};
+use crate::runner_overrides::EffectiveRunner;
+use crate::stream::{
+    FAILURE_TAIL_MAX_BYTES, failure_snippet, fenced_block, str_head, transcript_failure_tail,
 };
 use crate::tickets::adapter::{
     DEFAULT_RPC_TIMEOUT, TicketAdapterWatchHandle, WatchStreamItem, WatchUnsupportedError,
@@ -214,6 +221,7 @@ pub struct Supervisor {
     ticket_watch: Option<TicketWatchWorker>,
     watch_backoff_bounds: (Duration, Duration),
     watch_backoff_reset_after: Duration,
+    process_registry: Arc<TurnProcessRegistry>,
 }
 
 impl Supervisor {
@@ -233,6 +241,7 @@ impl Supervisor {
             ticket_watch: None,
             watch_backoff_bounds: (DEFAULT_WATCH_MIN_BACKOFF, DEFAULT_WATCH_MAX_BACKOFF),
             watch_backoff_reset_after: DEFAULT_WATCH_BACKOFF_RESET_AFTER,
+            process_registry: TurnProcessRegistry::new(),
         }
     }
 
@@ -316,6 +325,11 @@ impl Supervisor {
                 ));
             }
         }
+    }
+
+    /// Registry of live headless-turn process groups owned by this supervisor.
+    pub fn process_registry(&self) -> Arc<TurnProcessRegistry> {
+        Arc::clone(&self.process_registry)
     }
 
     pub fn active_count(&self) -> usize {
@@ -466,14 +480,27 @@ impl Supervisor {
             let poll = self.current_poll_interval();
             sleep_fn(poll);
         }
+        // Children run in their own process groups (no longer receiving the terminal's Ctrl-C),
+        // so terminate live turn groups explicitly: SIGTERM now (and refuse new registrations),
+        // wait briefly for workers, then SIGKILL stragglers and let their workers deregister.
+        // Turn groups are signalled before the ticket watch is joined so adapter teardown
+        // latency never delays turn termination.
+        self.process_registry.begin_shutdown();
         // Stop ticket adapter watch worker cleanly on shutdown.
         self.stop_ticket_watch();
-        // Wait briefly for in-flight workers to wrap up cleanly on shutdown.
         for _ in 0..50 {
             if self.active_count() == 0 {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
+        }
+        if self.active_count() > 0 {
+            self.process_registry.kill_remaining();
+            let grace = crate::runner::PIPE_DRAIN_GRACE + Duration::from_secs(1);
+            let start = std::time::Instant::now();
+            while self.active_count() > 0 && start.elapsed() < grace {
+                thread::sleep(Duration::from_millis(50));
+            }
         }
         Ok(())
     }
@@ -612,6 +639,7 @@ impl Supervisor {
                 runner: runner_cfg,
                 timeout_seconds: self.config.runtime.turn_timeout_seconds,
                 override_scope,
+                process_registry: Some(Arc::clone(&self.process_registry)),
             };
 
             let counter = Arc::clone(&self.active_workers);
@@ -802,6 +830,7 @@ impl Supervisor {
             if w.target == "director" {
                 if self.config.director.mode == DirectorMode::Interactive
                     || board.get_active_lease("director:interactive")?.is_some()
+                    || board.director_fallback_hold()?.is_some()
                 {
                     continue;
                 }
@@ -1051,6 +1080,7 @@ impl Supervisor {
             runner: runner_cfg,
             timeout_seconds: self.config.runtime.turn_timeout_seconds,
             override_scope,
+            process_registry: Some(Arc::clone(&self.process_registry)),
         };
 
         let counter = Arc::clone(&self.active_workers);
@@ -1062,12 +1092,32 @@ impl Supervisor {
             "[ab up] waking `{target}` ({} coalesced wake(s))",
             wake_ids.len()
         ));
+        let repo_root = self.repo_root.clone();
+        let timeout_seconds = req.timeout_seconds;
+        let slug = build.slug.clone();
         thread::spawn(move || {
             let res = run_headless_turn(&req);
             match Board::open_and_init(&db_path_clone) {
                 Ok(mut b) => {
-                    match res {
-                        Ok(out) => {
+                    // Lead cursor behaviour is unchanged: any turn that ran advances it (before
+                    // the turn lease is released, so the next Lead turn never re-reads).
+                    if res.is_ok() {
+                        if last_seen > cursor
+                            && let Err(err) = b.set_cursor(&target, &ch, last_seen)
+                        {
+                            log_sink.log(format!(
+                                "[ab up] failed to advance cursor for `{target}` on `#{ch}`: {err:#}"
+                            ));
+                        }
+                        if let Err(err) = b.advance_cursor_past_own_messages(&target, &ch) {
+                            log_sink.log(format!(
+                                "[ab up] failed to advance cursor past own messages for `{target}` on `#{ch}`: {err:#}"
+                            ));
+                        }
+                    }
+                    match turn_failure(&res, timeout_seconds, &repo_root, &transcript_rel) {
+                        None => {
+                            let out = res.as_ref().expect("success implies Ok");
                             if let Err(err) = b.finish_turn_run(
                                 &turn_run.id,
                                 Some(out.exit_code),
@@ -1080,49 +1130,46 @@ impl Supervisor {
                                     turn_run.id
                                 ));
                             }
-                            if last_seen > cursor
-                                && let Err(err) = b.set_cursor(&target, &ch, last_seen)
-                            {
+                            if let Err(err) = b.complete_wakes(&wake_ids) {
                                 log_sink.log(format!(
-                                    "[ab up] failed to advance cursor for `{target}` on `#{ch}`: {err:#}"
+                                    "[ab up] failed to complete wakes for `{target}`: {err:#}"
                                 ));
                             }
-                            if let Err(err) = b.advance_cursor_past_own_messages(&target, &ch) {
+                            if let Err(err) = b.release_lease(&lease_key, Some(&lease_holder)) {
                                 log_sink.log(format!(
-                                    "[ab up] failed to advance cursor past own messages for `{target}` on `#{ch}`: {err:#}"
-                                ));
-                            }
-                        }
-                        Err(err) => {
-                            if let Err(e) = b.finish_turn_run(&turn_run.id, Some(-1), 0, None, None)
-                            {
-                                log_sink.log(format!(
-                                    "[ab up] failed to finish turn_run `{}`: {e:#}",
-                                    turn_run.id
-                                ));
-                            }
-                            if let Err(e) = b.post_message(
-                                "escalations",
-                                None,
-                                "system",
-                                &format!("Failed to run turn for `{target}`: {err}"),
-                                &[],
-                            ) {
-                                log_sink.log(format!(
-                                    "[ab up] failed to post escalation for `{target}`: {e:#}"
+                                    "[ab up] failed to release lease `{lease_key}`: {err:#}"
                                 ));
                             }
                         }
-                    }
-                    if let Err(err) = b.complete_wakes(&wake_ids) {
-                        log_sink.log(format!(
-                            "[ab up] failed to complete wakes for `{target}`: {err:#}"
-                        ));
-                    }
-                    if let Err(err) = b.release_lease(&lease_key, Some(&lease_holder)) {
-                        log_sink.log(format!(
-                            "[ab up] failed to release lease `{lease_key}`: {err:#}"
-                        ));
+                        Some(fail) => {
+                            let mut body = format!(
+                                "@director Lead turn failed for build `{slug}` (turn `{}`): {}. Transcript: `.autobuild/artifacts/{transcript_rel}`",
+                                turn_run.id, fail.status
+                            );
+                            if !fail.snippet.is_empty() {
+                                body.push_str(&format!("\n\n{}", fenced_block(&fail.snippet)));
+                            }
+                            let completion = fail.completion(&turn_run.id, &res);
+                            let outcome = with_retries(|| {
+                                b.lead_turn_failed(&LeadFailure {
+                                    completion,
+                                    slug: &slug,
+                                    wake_ids: &wake_ids,
+                                    lease_key: &lease_key,
+                                    lease_holder: &lease_holder,
+                                    body: &body,
+                                })
+                            });
+                            match outcome {
+                                Ok(o) => log_sink.log(format!(
+                                    "[ab up] `{target}` turn `{}` failed ({}): {o:?}",
+                                    turn_run.id, fail.status
+                                )),
+                                Err(err) => log_sink.log(format!(
+                                    "[ab up] failed to record lead failure for `{target}`: {err:#}"
+                                )),
+                            }
+                        }
                     }
                 }
                 Err(err) => {
@@ -1227,8 +1274,9 @@ impl Supervisor {
             }
         };
         let turn_run = capture.turn_run;
-        let override_scope = capture.effective.override_scope().map(str::to_string);
-        let runner_cfg = capture.effective.runner;
+        let effective = capture.effective;
+        let override_scope = effective.override_scope().map(str::to_string);
+        let runner_cfg = effective.runner.clone();
 
         let req = TurnRequest {
             turn_id: turn_run.id.clone(),
@@ -1241,8 +1289,10 @@ impl Supervisor {
             repo_root: self.repo_root.clone(),
             prompt,
             runner: runner_cfg,
-            timeout_seconds: self.config.runtime.turn_timeout_seconds,
+            // [D4] The liveness deadline applies to EVERY reactive headless Director turn.
+            timeout_seconds: self.config.reactive_director_timeout_seconds(),
             override_scope,
+            process_registry: Some(Arc::clone(&self.process_registry)),
         };
 
         let counter = Arc::clone(&self.active_workers);
@@ -1251,64 +1301,96 @@ impl Supervisor {
         let log_sink = self.log_sink.clone();
 
         log_sink.log(format!(
-            "[ab up] waking reactive `director` ({} coalesced wake(s))",
-            wake_ids.len()
+            "[ab up] waking reactive `director` ({} coalesced wake(s)) on `{}`{}",
+            wake_ids.len(),
+            req.runner.runner,
+            if effective.is_director_fallback() {
+                " (fallback)"
+            } else {
+                ""
+            }
         ));
+        let repo_root = self.repo_root.clone();
+        let timeout_seconds = req.timeout_seconds;
+        // [D6] In-flight turns keep the fallback/cooldown they launched with.
+        let fallback = self.config.director.fallback.clone();
+        let cooldown_seconds = self.config.director.fallback_cooldown_seconds;
         thread::spawn(move || {
             let res = run_headless_turn(&req);
             match Board::open_and_init(&db_path_clone) {
-                Ok(mut b) => {
-                    match res {
-                        Ok(out) => {
-                            if let Err(err) = b.finish_turn_run(
-                                &turn_run.id,
-                                Some(out.exit_code),
-                                out.duration_ms,
-                                Some(&out.transcript_rel_path),
-                                Some(&out.usage),
-                            ) {
+                Ok(mut b) => match turn_failure(&res, timeout_seconds, &repo_root, &transcript_rel)
+                {
+                    None => {
+                        let out = res.as_ref().expect("success implies Ok");
+                        if let Err(err) = b.finish_turn_run(
+                            &turn_run.id,
+                            Some(out.exit_code),
+                            out.duration_ms,
+                            Some(&out.transcript_rel_path),
+                            Some(&out.usage),
+                        ) {
+                            log_sink.log(format!(
+                                "[ab up] failed to finish turn_run `{}`: {err:#}",
+                                turn_run.id
+                            ));
+                        }
+                        for (ch, id) in new_cursors {
+                            if let Err(err) = b.set_cursor(&target, &ch, id) {
                                 log_sink.log(format!(
-                                    "[ab up] failed to finish turn_run `{}`: {err:#}",
-                                    turn_run.id
+                                    "[ab up] failed to advance cursor for `{target}` on `#{ch}`: {err:#}"
                                 ));
                             }
-                            for (ch, id) in new_cursors {
-                                if let Err(err) = b.set_cursor(&target, &ch, id) {
-                                    log_sink.log(format!(
-                                        "[ab up] failed to advance cursor for `{target}` on `#{ch}`: {err:#}"
-                                    ));
-                                }
-                            }
-                            for &ch in REPO_CHANNELS {
-                                if let Err(err) = b.advance_cursor_past_own_messages(&target, ch) {
-                                    log_sink.log(format!(
-                                        "[ab up] failed to advance cursor past own messages for `{target}` on `#{ch}`: {err:#}"
-                                    ));
-                                }
-                            }
                         }
-                        Err(err) => {
-                            if let Err(e) = b.finish_turn_run(&turn_run.id, Some(-1), 0, None, None)
-                            {
+                        for &ch in REPO_CHANNELS {
+                            if let Err(err) = b.advance_cursor_past_own_messages(&target, ch) {
                                 log_sink.log(format!(
-                                    "[ab up] failed to finish turn_run `{}`: {e:#}",
-                                    turn_run.id
+                                    "[ab up] failed to advance cursor past own messages for `{target}` on `#{ch}`: {err:#}"
                                 ));
                             }
-                            log_sink.log(format!("[ab up] reactive director failed: {err}"));
+                        }
+                        if let Err(err) = b.complete_wakes(&wake_ids) {
+                            log_sink.log(format!(
+                                "[ab up] failed to complete wakes for `{target}`: {err:#}"
+                            ));
+                        }
+                        if let Err(err) = b.release_lease(&lease_key, Some(&lease_holder)) {
+                            log_sink.log(format!(
+                                "[ab up] failed to release lease `{lease_key}`: {err:#}"
+                            ));
                         }
                     }
-                    if let Err(err) = b.complete_wakes(&wake_ids) {
-                        log_sink.log(format!(
-                            "[ab up] failed to complete wakes for `{target}`: {err:#}"
-                        ));
+                    Some(fail) => {
+                        // [D5] A failed Director turn never advances cursors.
+                        let primary_snippet = effective
+                            .is_director_fallback()
+                            .then(|| primary_failure_snippet(&b, &repo_root, &effective));
+                        let completion = fail.completion(&turn_run.id, &res);
+                        let outcome = with_retries(|| {
+                            b.director_turn_failed(&DirectorFailure {
+                                completion,
+                                wake_ids: &wake_ids,
+                                lease_key: &lease_key,
+                                lease_holder: &lease_holder,
+                                status: &fail.status,
+                                snippet: &fail.snippet,
+                                primary_snippet: primary_snippet.as_deref(),
+                                launch: &effective,
+                                fallback: fallback.as_ref(),
+                                cooldown_seconds,
+                            })
+                        });
+                        match outcome {
+                            Ok(o) => log_sink.log(format!(
+                                "[ab up] reactive director turn `{}` failed ({}): {o:?}",
+                                turn_run.id, fail.status
+                            )),
+                            Err(err) => log_sink.log(format!(
+                                "[ab up] failed to record director failure for turn `{}`: {err:#}",
+                                turn_run.id
+                            )),
+                        }
                     }
-                    if let Err(err) = b.release_lease(&lease_key, Some(&lease_holder)) {
-                        log_sink.log(format!(
-                            "[ab up] failed to release lease `{lease_key}`: {err:#}"
-                        ));
-                    }
-                }
+                },
                 Err(err) => {
                     log_sink.log(format!(
                         "[ab up] failed to open board after reactive `director` turn finished: {err:#}"
@@ -1688,6 +1770,108 @@ fn run_ticket_watch_loop(
             }
         }
     }
+}
+
+/// Facts about an unsuccessful turn (any non-success: launch error, non-zero exit, timeout).
+struct TurnFailureInfo {
+    status: String,
+    snippet: String,
+}
+
+impl TurnFailureInfo {
+    fn completion<'a>(&self, turn_id: &'a str, res: &'a Result<TurnOutput>) -> TurnCompletion<'a> {
+        match res {
+            Ok(out) => TurnCompletion {
+                turn_id,
+                exit_code: out.exit_code,
+                duration_ms: out.duration_ms,
+                transcript_path: Some(&out.transcript_rel_path),
+                usage: Some(&out.usage),
+            },
+            Err(_) => TurnCompletion {
+                turn_id,
+                exit_code: -1,
+                duration_ms: 0,
+                transcript_path: None,
+                usage: None,
+            },
+        }
+    }
+}
+
+/// Classifies nothing: returns `None` only for `exit 0` without timeout; every other outcome is a
+/// failure with a status line and a bounded (<= 4 KiB) snippet.
+fn turn_failure(
+    res: &Result<TurnOutput>,
+    timeout_seconds: u64,
+    repo_root: &Path,
+    transcript_rel: &str,
+) -> Option<TurnFailureInfo> {
+    let tail_of = |rel: &str| {
+        transcript_failure_tail(&artifacts_dir(repo_root).join(rel), FAILURE_TAIL_MAX_BYTES)
+    };
+    match res {
+        Ok(out) if out.exit_code == 0 && !out.timed_out => None,
+        Ok(out) => {
+            let status = if out.timed_out {
+                format!(
+                    "timed out after {timeout_seconds}s (exit {})",
+                    out.exit_code
+                )
+            } else {
+                format!("exit {}", out.exit_code)
+            };
+            Some(TurnFailureInfo {
+                status,
+                snippet: failure_snippet(None, &tail_of(&out.transcript_rel_path)),
+            })
+        }
+        Err(err) => {
+            let full = format!("{err:#}");
+            let first = full.lines().next().unwrap_or("").trim();
+            Some(TurnFailureInfo {
+                status: format!("launch error: {}", str_head(first, 300)),
+                snippet: failure_snippet(Some(&full), &tail_of(transcript_rel)),
+            })
+        }
+    }
+}
+
+/// Primary failure snippet for a failed fallback attempt, from launch-time provenance (the
+/// selected override's `source_turn_id`), falling back to the override's recorded reason.
+fn primary_failure_snippet(board: &Board, repo_root: &Path, effective: &EffectiveRunner) -> String {
+    let Some(sel) = effective.selected_override.as_ref() else {
+        return String::new();
+    };
+    let tail = sel
+        .source_turn_id
+        .as_deref()
+        .and_then(|id| board.get_turn_run(id).ok().flatten())
+        .and_then(|t| t.transcript_path)
+        .map(|rel| {
+            transcript_failure_tail(&artifacts_dir(repo_root).join(rel), FAILURE_TAIL_MAX_BYTES)
+        })
+        .unwrap_or_default();
+    if tail.trim().is_empty() {
+        failure_snippet(Some(&sel.reason), "")
+    } else {
+        failure_snippet(None, &tail)
+    }
+}
+
+/// Retries a Board transition a few times (e.g. on transient SQLite busy errors).
+fn with_retries<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut last = None;
+    for attempt in 0..3 {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                last = Some(e);
+                thread::sleep(Duration::from_millis(100 * (attempt + 1)));
+            }
+        }
+    }
+    Err(last.expect("at least one attempt"))
 }
 
 #[cfg(test)]

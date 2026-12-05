@@ -562,3 +562,1397 @@ fn interactive_capture_failure_releases_interactive_lease_and_leaves_pending_row
     assert!(row.is_pending());
     assert_eq!(row.expires_at, None);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Checkpoint 2: Lead-failure escalation, reactive Director failover, process teardown.
+// ---------------------------------------------------------------------------------------------
+
+const PRIMARY_FAIL: &str = "sh:cat >/dev/null; echo PRIMARY_DOWN >&2; exit 3";
+
+/// A reactive-Director config. `director_extra` lines go under `[director]`; `fallback` (if any)
+/// becomes `[director.fallback]`. TOML literal strings, so runners must not contain `'`.
+fn reactive_config(primary: &str, fallback: Option<&str>, director_extra: &str) -> String {
+    let mut cfg = format!(
+        "base_branch = \"main-v2\"\n\
+         [director]\nmode = \"reactive\"\nrunner = '{primary}'\n{director_extra}\n"
+    );
+    if let Some(fb) = fallback {
+        cfg.push_str(&format!("[director.fallback]\nrunner = '{fb}'\n"));
+    }
+    cfg.push_str(
+        "[runtime]\nmax_concurrent_turns = 2\ndefault_turns_budget = 20\n\
+         turn_timeout_seconds = 30\npoll_interval_ms = 50\n\
+         [verify]\ncommands = [\"true\"]\n\
+         [roles.default]\nrunner = \"sh:cat >/dev/null\"\n",
+    );
+    cfg
+}
+
+fn setup_repo(config: &str) -> (TempDir, std::path::PathBuf, Service) {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(&root, config);
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    user.init(false).unwrap();
+    (tmp, root, user)
+}
+
+#[derive(Debug, Clone)]
+struct DirTurn {
+    id: String,
+    runner: String,
+    override_scope: Option<String>,
+    exit_code: Option<i32>,
+    started_at: String,
+    ended_at: Option<String>,
+}
+
+fn director_turns(board: &Board) -> Vec<DirTurn> {
+    let mut stmt = board
+        .conn()
+        .prepare(
+            "SELECT id, runner, override_scope, exit_code, started_at, ended_at
+               FROM turn_runs WHERE actor = 'director' ORDER BY rowid",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok(DirTurn {
+            id: r.get(0)?,
+            runner: r.get(1)?,
+            override_scope: r.get(2)?,
+            exit_code: r.get(3)?,
+            started_at: r.get(4)?,
+            ended_at: r.get(5)?,
+        })
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+fn ts(s: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .unwrap_or_else(|e| panic!("bad timestamp {s}: {e}"))
+        .with_timezone(&chrono::Utc)
+}
+
+fn pending_director_timers(board: &Board) -> Vec<autobuild::board::Timer> {
+    board
+        .list_timers(Some("pending"))
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.target == "director")
+        .collect()
+}
+
+/// Ticks until the Director has no running turn and the predicate holds (monotonic, bounded).
+fn tick_until<F: FnMut(&Board) -> bool>(
+    sup: &mut Supervisor,
+    root: &Path,
+    mut pred: F,
+    what: &str,
+) {
+    let board = open_board(root);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        sup.tick_once().unwrap();
+        if sup.active_count() == 0 && pred(&board) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let turns = director_turns(&board);
+    panic!(
+        "timed out waiting for: {what}; director turns: {turns:?}; wakes: {:?}; notices: {:?}",
+        wakes(&board, "director"),
+        general_system_notices(&board)
+    );
+}
+
+/// Waits (without ticking) until the in-flight worker finished recording its outcome.
+fn wait_workers_done(sup: &Supervisor) {
+    let start = Instant::now();
+    while sup.active_count() > 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "worker never finished"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn director_nonzero_exit_fails_over_ttl_starts_at_fallback_launch_and_routes_during_cooldown() {
+    let side = TempDir::new().unwrap();
+    let f = side.path().join("f.txt");
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        PRIMARY_FAIL,
+        Some(&format!("sh:cat > {}", f.display())),
+        "fallback_cooldown_seconds = 900",
+    ));
+    user.msg_post("general", "hello director XYZZY", None, &[])
+        .unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    tick_until(
+        &mut sup,
+        &root,
+        |b| director_turns(b).len() == 2 && director_turns(b)[1].ended_at.is_some(),
+        "fallback turn to complete",
+    );
+    let board = open_board(&root);
+    let turns = director_turns(&board);
+    assert_eq!(turns[0].runner, PRIMARY_FAIL);
+    assert_eq!(turns[0].override_scope, None);
+    assert_eq!(turns[0].exit_code, Some(3));
+    assert_eq!(turns[1].runner, format!("sh:cat > {}", f.display()));
+    assert_eq!(turns[1].override_scope.as_deref(), Some("director"));
+    assert_eq!(turns[1].exit_code, Some(0));
+
+    let row = board.get_runner_override("director").unwrap().unwrap();
+    assert_eq!(row.set_by, "system");
+    assert_eq!(row.source_turn_id.as_deref(), Some(turns[0].id.as_str()));
+    assert_eq!(row.pending_ttl_seconds, Some(900));
+    let activated = row
+        .activated_at
+        .clone()
+        .expect("activated at fallback launch");
+    assert_eq!(
+        activated, turns[1].started_at,
+        "TTL starts at fallback launch"
+    );
+    assert_eq!(
+        ts(row.expires_at.as_deref().unwrap()) - ts(&activated),
+        chrono::Duration::seconds(900)
+    );
+    assert!(ts(&activated) >= ts(turns[0].ended_at.as_deref().unwrap()));
+    assert!(
+        fs::read_to_string(&f)
+            .unwrap()
+            .contains("hello director XYZZY")
+    );
+
+    let notices = general_system_notices(&board);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("Director failing over to"),
+        "{}",
+        notices[0]
+    );
+    assert!(notices[0].contains("PRIMARY_DOWN"), "{}", notices[0]);
+    assert!(notices[0].contains("exit 3"), "{}", notices[0]);
+    assert!(
+        wakes(&board, "director").iter().all(|(_, s)| s == "done"),
+        "{:?}",
+        wakes(&board, "director")
+    );
+
+    // Cooldown routing: the next wake goes straight to the fallback without a new failover.
+    user.msg_post("general", "second message QWERTY", None, &[])
+        .unwrap();
+    tick_until(
+        &mut sup,
+        &root,
+        |b| director_turns(b).len() == 3 && director_turns(b)[2].ended_at.is_some(),
+        "cooldown-routed turn",
+    );
+    let turns = director_turns(&board);
+    assert_eq!(turns[2].runner, turns[1].runner);
+    assert_eq!(turns[2].override_scope.as_deref(), Some("director"));
+    assert_eq!(turns[2].exit_code, Some(0));
+    assert!(fs::read_to_string(&f).unwrap().contains("QWERTY"));
+    let row2 = board.get_runner_override("director").unwrap().unwrap();
+    assert_eq!(
+        row2.activated_at, row.activated_at,
+        "activation happens once"
+    );
+    assert_eq!(row2.expires_at, row.expires_at);
+    assert_eq!(general_system_notices(&board).len(), 1);
+}
+
+#[test]
+fn director_liveness_timeout_fails_over_including_pipe_holding_descendant() {
+    for (label, primary) in [
+        ("hung leader", "sh:cat >/dev/null; sleep 30"),
+        (
+            "leader exits but descendant holds pipes",
+            "sh:cat >/dev/null; sleep 30 & exit 0",
+        ),
+    ] {
+        let side = TempDir::new().unwrap();
+        let f = side.path().join("f.txt");
+        let (_tmp, root, user) = setup_repo(&reactive_config(
+            primary,
+            Some(&format!("sh:cat > {}", f.display())),
+            "fallback_after_seconds = 1",
+        ));
+        user.msg_post("general", "are you there", None, &[])
+            .unwrap();
+        let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+        tick_until(
+            &mut sup,
+            &root,
+            |b| director_turns(b).len() == 2 && director_turns(b)[1].ended_at.is_some(),
+            label,
+        );
+        let board = open_board(&root);
+        let turns = director_turns(&board);
+        assert_ne!(turns[0].exit_code, Some(0), "{label}");
+        assert_eq!(
+            turns[1].override_scope.as_deref(),
+            Some("director"),
+            "{label}"
+        );
+        assert_eq!(turns[1].exit_code, Some(0), "{label}");
+        let lag = ts(&turns[1].started_at) - ts(&turns[0].started_at);
+        assert!(
+            lag < chrono::Duration::seconds(5),
+            "{label}: fallback started {lag} after primary"
+        );
+        let notices = general_system_notices(&board);
+        assert!(
+            notices[0].contains("timed out after 1s"),
+            "{label}: {}",
+            notices[0]
+        );
+        assert!(fs::read_to_string(&f).unwrap().contains("are you there"));
+    }
+}
+
+#[test]
+fn fallback_failure_gives_up_on_one_retry_at_and_human_set_or_clear_lifts_the_hold() {
+    for clear_args in [
+        vec!["runner", "clear", "director"],
+        vec!["runner", "clear", "--all"],
+    ] {
+        let side = TempDir::new().unwrap();
+        let ok = side.path().join("primary-ok");
+        let primary = format!(
+            "sh:cat >/dev/null; if [ -f {} ]; then exit 0; fi; echo PRIMARY_DOWN >&2; exit 3",
+            ok.display()
+        );
+        let (_tmp, root, user) = setup_repo(&reactive_config(
+            &primary,
+            Some("sh:cat >/dev/null; echo FB_DOWN >&2; exit 5"),
+            "fallback_cooldown_seconds = 3600",
+        ));
+        user.msg_post("general", "first", None, &[]).unwrap();
+        let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+        tick_until(
+            &mut sup,
+            &root,
+            |b| b.director_fallback_hold().unwrap().is_some(),
+            "give-up hold",
+        );
+        let board = open_board(&root);
+        let turns = director_turns(&board);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].exit_code, Some(5));
+        let hold = board.director_fallback_hold().unwrap().unwrap();
+        let timers = pending_director_timers(&board);
+        assert_eq!(timers.len(), 1);
+        let row = board.get_runner_override("director").unwrap().unwrap();
+        assert_eq!(timers[0].fire_at, hold.expires_at);
+        assert_eq!(row.expires_at.as_deref(), Some(hold.expires_at.as_str()));
+        assert_eq!(hold.holder, format!("timer:{}", timers[0].id));
+        let notices = general_system_notices(&board);
+        let down = notices.last().unwrap();
+        assert!(down.starts_with("Director is down"), "{down}");
+        assert!(
+            down.contains("PRIMARY_DOWN") && down.contains("FB_DOWN"),
+            "{down}"
+        );
+        assert!(
+            wakes(&board, "director").iter().all(|(_, s)| s == "done"),
+            "give-up completes wakes"
+        );
+
+        // While held, new wakes are not dispatched.
+        user.msg_post("general", "during hold", None, &[]).unwrap();
+        wait_until_idle(&mut sup, 40);
+        assert_eq!(director_turns(&board).len(), 2, "hold gates dispatch");
+        assert_eq!(
+            wakes(&board, "director").last().unwrap(),
+            &("user_message".to_string(), "pending".to_string())
+        );
+
+        // Early recovery: a human clear lifts the hold and cancels the timer.
+        fs::write(&ok, "").unwrap();
+        let cleared = ab_json(&root, "user", &clear_args);
+        assert_eq!(cleared["hold_lifted"], true, "{clear_args:?}: {cleared}");
+        assert!(board.director_fallback_hold().unwrap().is_none());
+        assert!(pending_director_timers(&board).is_empty());
+        assert!(
+            wakes(&board, "director")
+                .iter()
+                .any(|(r, _)| r == "fallback_hold_lifted")
+        );
+        tick_until(
+            &mut sup,
+            &root,
+            |b| director_turns(b).len() == 3 && director_turns(b)[2].ended_at.is_some(),
+            "post-recovery turn",
+        );
+        let turns = director_turns(&board);
+        assert_eq!(turns[2].runner, primary);
+        assert_eq!(turns[2].override_scope, None);
+        assert_eq!(turns[2].exit_code, Some(0));
+        assert!(
+            wakes(&board, "director").iter().all(|(_, s)| s == "done"),
+            "{:?}",
+            wakes(&board, "director")
+        );
+    }
+}
+
+#[test]
+fn human_set_lifts_hold_and_the_new_runner_handles_queued_wakes() {
+    let side = TempDir::new().unwrap();
+    let h = side.path().join("h.txt");
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        PRIMARY_FAIL,
+        Some("sh:cat >/dev/null; exit 5"),
+        "fallback_cooldown_seconds = 3600",
+    ));
+    user.msg_post("general", "first", None, &[]).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    tick_until(
+        &mut sup,
+        &root,
+        |b| b.director_fallback_hold().unwrap().is_some(),
+        "give-up hold",
+    );
+    user.msg_post("general", "queued during hold", None, &[])
+        .unwrap();
+    let human = format!("sh:cat > {}", h.display());
+    let set = user
+        .runner_override("director", &human, None, &[], None, Some("manual"))
+        .unwrap();
+    assert!(set.hold_lifted);
+    tick_until(
+        &mut sup,
+        &root,
+        |b| director_turns(b).len() == 3 && director_turns(b)[2].ended_at.is_some(),
+        "human runner turn",
+    );
+    let board = open_board(&root);
+    let t = &director_turns(&board)[2];
+    assert_eq!(t.runner, human);
+    assert_eq!(t.exit_code, Some(0));
+    assert!(
+        fs::read_to_string(&h)
+            .unwrap()
+            .contains("queued during hold")
+    );
+}
+
+#[test]
+fn director_without_fallback_gives_up_with_hold_and_no_override() {
+    for (label, primary, extra) in [
+        (
+            "non-zero exit",
+            PRIMARY_FAIL,
+            "fallback_cooldown_seconds = 600",
+        ),
+        (
+            "liveness timeout",
+            "sh:cat >/dev/null; sleep 30",
+            "fallback_cooldown_seconds = 600\nfallback_after_seconds = 1",
+        ),
+    ] {
+        let (_tmp, root, user) = setup_repo(&reactive_config(primary, None, extra));
+        user.msg_post("general", "hi", None, &[]).unwrap();
+        let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+        tick_until(
+            &mut sup,
+            &root,
+            |b| b.director_fallback_hold().unwrap().is_some(),
+            label,
+        );
+        let board = open_board(&root);
+        assert_eq!(director_turns(&board).len(), 1, "{label}");
+        assert!(
+            board.get_runner_override("director").unwrap().is_none(),
+            "{label}"
+        );
+        let hold = board.director_fallback_hold().unwrap().unwrap();
+        let timers = pending_director_timers(&board);
+        assert_eq!(timers.len(), 1, "{label}");
+        assert_eq!(timers[0].fire_at, hold.expires_at);
+        let lead = ts(&hold.expires_at) - chrono::Utc::now();
+        assert!(
+            lead > chrono::Duration::seconds(500) && lead <= chrono::Duration::seconds(600),
+            "{label}: {lead}"
+        );
+        let notices = general_system_notices(&board);
+        assert_eq!(notices.len(), 1, "{label}: {notices:?}");
+        assert!(notices[0].starts_with("Director is down"), "{label}");
+        if label == "liveness timeout" {
+            assert!(notices[0].contains("timed out after 1s"), "{}", notices[0]);
+        }
+        assert!(wakes(&board, "director").iter().all(|(_, s)| s == "done"));
+    }
+}
+
+#[test]
+fn failing_human_director_override_is_replaced_by_system_failover() {
+    let side = TempDir::new().unwrap();
+    let f = side.path().join("f.txt");
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        "sh:cat >/dev/null",
+        Some(&format!("sh:cat > {}", f.display())),
+        "",
+    ));
+    let human = "sh:cat >/dev/null; echo HUMAN_DOWN >&2; exit 4";
+    user.runner_override("director", human, None, &[], Some("2h"), Some("try it"))
+        .unwrap();
+    user.msg_post("general", "go", None, &[]).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    tick_until(
+        &mut sup,
+        &root,
+        |b| director_turns(b).len() == 2 && director_turns(b)[1].ended_at.is_some(),
+        "fallback after human override failed",
+    );
+    let board = open_board(&root);
+    let turns = director_turns(&board);
+    assert_eq!(turns[0].runner, human);
+    assert_eq!(turns[0].override_scope.as_deref(), Some("director"));
+    assert_eq!(turns[1].exit_code, Some(0));
+    let row = board.get_runner_override("director").unwrap().unwrap();
+    assert_eq!(row.set_by, "system");
+    let notices = general_system_notices(&board);
+    let fo = notices.last().unwrap();
+    assert!(fo.contains("HUMAN_DOWN"), "{fo}");
+    assert!(
+        fo.contains(&format!("Replaced `{human}` set by `user`")),
+        "{fo}"
+    );
+}
+
+#[test]
+fn cooldown_shorter_than_fallback_turn_expires_after_success_and_config_resumes() {
+    let side = TempDir::new().unwrap();
+    let ok = side.path().join("primary-ok");
+    let f = side.path().join("f.txt");
+    let primary = format!(
+        "sh:cat >/dev/null; if [ -f {} ]; then exit 0; fi; exit 3",
+        ok.display()
+    );
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        &primary,
+        Some(&format!("sh:cat > {}; sleep 2", f.display())),
+        "fallback_cooldown_seconds = 1",
+    ));
+    user.msg_post("general", "one", None, &[]).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    tick_until(
+        &mut sup,
+        &root,
+        |b| director_turns(b).len() == 2 && director_turns(b)[1].ended_at.is_some(),
+        "slow fallback turn",
+    );
+    let board = open_board(&root);
+    let turns = director_turns(&board);
+    assert_eq!(
+        turns[1].exit_code,
+        Some(0),
+        "an expired TTL never fails a running turn"
+    );
+    assert!(
+        ts(turns[1].ended_at.as_deref().unwrap())
+            > ts(&turns[1].started_at) + chrono::Duration::seconds(1)
+    );
+    tick_until(
+        &mut sup,
+        &root,
+        |b| b.get_runner_override("director").unwrap().is_none(),
+        "expired failover row pruned",
+    );
+    assert!(
+        general_system_notices(&board)
+            .last()
+            .unwrap()
+            .contains("expired")
+    );
+    fs::write(&ok, "").unwrap();
+    user.msg_post("general", "two", None, &[]).unwrap();
+    tick_until(
+        &mut sup,
+        &root,
+        |b| director_turns(b).len() == 3 && director_turns(b)[2].ended_at.is_some(),
+        "config runner resumes",
+    );
+    let t = &director_turns(&board)[2];
+    assert_eq!(t.runner, primary);
+    assert_eq!(t.override_scope, None);
+    assert_eq!(t.exit_code, Some(0));
+}
+
+#[test]
+fn hot_reloaded_cooldown_applies_to_fallback_launched_after_reload() {
+    let both_fail = |cooldown: u64| {
+        reactive_config(
+            PRIMARY_FAIL,
+            Some("sh:cat >/dev/null; exit 5"),
+            &format!("fallback_cooldown_seconds = {cooldown}"),
+        )
+    };
+    let (_tmp, root, user) = setup_repo(&both_fail(1800));
+    user.msg_post("general", "hi", None, &[]).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    assert_eq!(sup.tick_once().unwrap(), 1, "primary launched");
+    wait_workers_done(&sup);
+    let board = open_board(&root);
+    let pending = board.get_runner_override("director").unwrap().unwrap();
+    assert!(pending.is_pending());
+    assert_eq!(pending.pending_ttl_seconds, Some(1800));
+
+    // Reload before the fallback launches: the fallback turn snapshots the new cooldown [D6].
+    fs::write(root.join("autobuild.toml"), both_fail(60)).unwrap();
+    tick_until(
+        &mut sup,
+        &root,
+        |b| b.director_fallback_hold().unwrap().is_some(),
+        "give-up after reload",
+    );
+    let row = board.get_runner_override("director").unwrap().unwrap();
+    assert_eq!(
+        row.pending_ttl_seconds,
+        Some(1800),
+        "row keeps its creation TTL"
+    );
+    let activated = ts(row.activated_at.as_deref().unwrap());
+    let hold = board.director_fallback_hold().unwrap().unwrap();
+    let retry_at = ts(&hold.expires_at);
+    assert_eq!(
+        row.expires_at.as_deref(),
+        Some(hold.expires_at.as_str()),
+        "rewritten to retry_at"
+    );
+    assert!(retry_at < activated + chrono::Duration::seconds(1800));
+    let left = retry_at - chrono::Utc::now();
+    assert!(
+        left > chrono::Duration::seconds(30) && left <= chrono::Duration::seconds(60),
+        "retry_at ≈ now+60, got {left}"
+    );
+    assert_eq!(pending_director_timers(&board)[0].fire_at, hold.expires_at);
+}
+
+#[test]
+fn human_override_set_during_failing_turn_supersedes_failover() {
+    for clear in [false, true] {
+        let side = TempDir::new().unwrap();
+        let gate = side.path().join("gate");
+        let h = side.path().join("h.txt");
+        let ok = side.path().join("ok");
+        let started = side.path().join("started");
+        // `started` is written only after the `ok` check, so the test can mutate the selection
+        // (and create `ok` for the retry) without racing the first turn's check.
+        let primary = format!(
+            "sh:cat >/dev/null; if [ -f {ok} ]; then exit 0; fi; touch {started}; while [ ! -f {gate} ]; do sleep 0.05; done; exit 3",
+            ok = ok.display(),
+            started = started.display(),
+            gate = gate.display()
+        );
+        let (_tmp, root, user) = setup_repo(&reactive_config(
+            &primary,
+            Some("sh:cat >/dev/null; echo FALLBACK_RAN"),
+            "",
+        ));
+        user.runner_override("lead", "codex", None, &[], None, None)
+            .unwrap();
+        if clear {
+            // Seed a director row so the clear changes the revision.
+            user.runner_override("director", &primary, None, &[], None, None)
+                .unwrap();
+        }
+        user.msg_post("general", "msg", None, &[]).unwrap();
+        let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+        assert_eq!(sup.tick_once().unwrap(), 1);
+        wait_until(
+            Duration::from_secs(30),
+            || started.exists(),
+            "primary past its ok check",
+        );
+        let human = format!("sh:cat > {}", h.display());
+        if clear {
+            user.runner_clear(Some("director"), false).unwrap();
+            fs::write(&ok, "").unwrap();
+        } else {
+            user.runner_override("director", &human, None, &[], None, None)
+                .unwrap();
+        }
+        fs::write(&gate, "").unwrap();
+        tick_until(
+            &mut sup,
+            &root,
+            |b| director_turns(b).len() == 2 && director_turns(b)[1].ended_at.is_some(),
+            "retry on current selection",
+        );
+        let board = open_board(&root);
+        let turns = director_turns(&board);
+        assert_eq!(turns[0].exit_code, Some(3));
+        assert_eq!(turns[1].exit_code, Some(0));
+        let row = board.get_runner_override("director").unwrap();
+        if clear {
+            assert!(row.is_none());
+            assert_eq!(turns[1].runner, primary);
+            assert_eq!(turns[1].override_scope, None);
+        } else {
+            assert_eq!(row.unwrap().set_by, "user");
+            assert_eq!(turns[1].runner, human);
+            assert!(fs::read_to_string(&h).unwrap().contains("msg"));
+        }
+        let notices = general_system_notices(&board);
+        let sup_notice = notices.last().unwrap();
+        assert!(
+            sup_notice.contains("changed during the turn"),
+            "{sup_notice}"
+        );
+        assert!(!notices.iter().any(|n| n.contains("failing over")));
+        assert!(board.director_fallback_hold().unwrap().is_none());
+    }
+}
+
+#[test]
+fn success_with_quota_like_output_never_fails_over() {
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        "sh:cat >/dev/null; echo \"rate limit exceeded; Resets in 33m\" >&2; exit 0",
+        Some("sh:cat >/dev/null"),
+        "",
+    ));
+    user.msg_post("general", "hi", None, &[]).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    wait_until_idle(&mut sup, 60);
+    let board = open_board(&root);
+    let turns = director_turns(&board);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].exit_code, Some(0));
+    assert!(board.get_runner_override("director").unwrap().is_none());
+    assert!(general_system_notices(&board).is_empty());
+}
+
+#[test]
+fn pending_failover_row_activates_at_late_dispatch_after_restart_or_late_tick() {
+    for restart in [false, true] {
+        let side = TempDir::new().unwrap();
+        let f = side.path().join("f.txt");
+        let fallback = format!("sh:cat > {}", f.display());
+        let (_tmp, root, user) = setup_repo(&reactive_config(
+            PRIMARY_FAIL,
+            Some(&fallback),
+            "fallback_cooldown_seconds = 2",
+        ));
+        user.msg_post("general", "late LATEMSG", None, &[]).unwrap();
+        let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+        assert_eq!(sup.tick_once().unwrap(), 1);
+        wait_workers_done(&sup);
+        let board = open_board(&root);
+        let pending = board.get_runner_override("director").unwrap().unwrap();
+        assert!(pending.is_pending());
+        if restart {
+            drop(sup);
+            sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+        }
+        // Longer than the cooldown (monotonic): a pending row is never pruned and its TTL has
+        // not started.
+        thread::sleep(Duration::from_secs(3));
+        let mut b = open_board(&root);
+        assert!(b.prune_expired_runner_overrides().unwrap().is_empty());
+        let still = board.get_runner_override("director").unwrap().unwrap();
+        assert!(still.is_pending(), "restart={restart}");
+        assert_eq!(
+            board.active_runner_override("director").unwrap(),
+            Some(still)
+        );
+        // One tick launches the fallback; waiting on the worker (not ticking) means no prune can
+        // race the row read below.
+        assert_eq!(sup.tick_once().unwrap(), 1, "late fallback dispatch");
+        wait_workers_done(&sup);
+        let turns = director_turns(&board);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].runner, fallback, "restart={restart}");
+        assert_eq!(turns[1].exit_code, Some(0));
+        let row = board.get_runner_override("director").unwrap().unwrap();
+        let activated = row.activated_at.clone().unwrap();
+        assert_eq!(activated, turns[1].started_at);
+        assert!(ts(&activated) - ts(&pending.created_at) >= chrono::Duration::seconds(3));
+        assert_eq!(
+            ts(row.expires_at.as_deref().unwrap()) - ts(&activated),
+            chrono::Duration::seconds(2)
+        );
+        assert!(fs::read_to_string(&f).unwrap().contains("LATEMSG"));
+
+        // Once the activated row expires, new input dispatches on the primary again.
+        tick_until(
+            &mut sup,
+            &root,
+            |b| b.get_runner_override("director").unwrap().is_none(),
+            "activated failover row expires",
+        );
+        user.msg_post("general", "after expiry", None, &[]).unwrap();
+        tick_until(
+            &mut sup,
+            &root,
+            |b| director_turns(b).len() >= 3 && director_turns(b)[2].ended_at.is_some(),
+            "post-expiry primary turn",
+        );
+        let turns = director_turns(&board);
+        assert_eq!(turns[2].runner, PRIMARY_FAIL, "restart={restart}");
+        assert_eq!(turns[2].override_scope, None);
+    }
+}
+
+#[test]
+fn human_set_or_clear_before_fallback_dispatch_wins_over_pending_row() {
+    for clear in [false, true] {
+        let side = TempDir::new().unwrap();
+        let ok = side.path().join("ok");
+        let h = side.path().join("h.txt");
+        let primary = format!(
+            "sh:cat >/dev/null; if [ -f {} ]; then exit 0; fi; exit 3",
+            ok.display()
+        );
+        let (_tmp, root, user) = setup_repo(&reactive_config(
+            &primary,
+            Some("sh:cat >/dev/null; echo FALLBACK"),
+            "",
+        ));
+        user.msg_post("general", "msg BEFORE", None, &[]).unwrap();
+        let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+        assert_eq!(sup.tick_once().unwrap(), 1);
+        wait_workers_done(&sup);
+        let board = open_board(&root);
+        assert!(
+            board
+                .get_runner_override("director")
+                .unwrap()
+                .unwrap()
+                .is_pending()
+        );
+        let human = format!("sh:cat > {}", h.display());
+        if clear {
+            let out = user.runner_clear(Some("director"), false).unwrap();
+            assert_eq!(out.cleared.len(), 1);
+            fs::write(&ok, "").unwrap();
+        } else {
+            let out = user
+                .runner_override("director", &human, None, &[], None, None)
+                .unwrap();
+            assert!(out.superseded_pending);
+        }
+        let notices = general_system_notices(&board);
+        assert!(
+            notices
+                .last()
+                .unwrap()
+                .contains("superseded pending Director fallback")
+                || clear,
+            "{notices:?}"
+        );
+        tick_until(
+            &mut sup,
+            &root,
+            |b| director_turns(b).len() == 2 && director_turns(b)[1].ended_at.is_some(),
+            "dispatch after human change",
+        );
+        let turns = director_turns(&board);
+        assert_eq!(turns[1].exit_code, Some(0));
+        if clear {
+            assert_eq!(turns[1].runner, primary);
+            assert!(board.get_runner_override("director").unwrap().is_none());
+        } else {
+            assert_eq!(turns[1].runner, human);
+            assert!(fs::read_to_string(&h).unwrap().contains("msg BEFORE"));
+            assert_eq!(
+                board
+                    .get_runner_override("director")
+                    .unwrap()
+                    .unwrap()
+                    .set_by,
+                "user"
+            );
+        }
+    }
+}
+
+#[test]
+fn run_until_shutdown_with_slow_poll_completes_failover_before_reading_output() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let side = TempDir::new().unwrap();
+    let f = side.path().join("f.txt");
+    let marker = side.path().join("done");
+    let (_tmp, root, user) = setup_repo(
+        &reactive_config(
+            PRIMARY_FAIL,
+            Some(&format!(
+                "sh:cat > {}; touch {}",
+                f.display(),
+                marker.display()
+            )),
+            "",
+        )
+        .replace("poll_interval_ms = 50", "poll_interval_ms = 1500"),
+    );
+    user.msg_post("general", "slow poll SLOWMSG", None, &[])
+        .unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    let cfg = Config::load(&root).unwrap();
+    let root2 = root.clone();
+    let handle = thread::spawn(move || {
+        let mut sup = Supervisor::new(root2, cfg);
+        sup.run_until_shutdown(flag).unwrap();
+    });
+    let board = open_board(&root);
+    wait_until(
+        Duration::from_secs(60),
+        || {
+            let t = director_turns(&board);
+            marker.exists() && t.len() == 2 && t[1].exit_code.is_some()
+        },
+        "fallback turn completion",
+    );
+    shutdown.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    assert!(fs::read_to_string(&f).unwrap().contains("SLOWMSG"));
+    let turns = director_turns(&board);
+    assert_eq!(turns[1].exit_code, Some(0));
+    assert!(ts(&turns[1].started_at) >= ts(turns[0].ended_at.as_deref().unwrap()));
+}
+
+#[test]
+fn interactive_director_activates_pending_row_and_never_fails_over() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root, _user) = setup_repo(BASE_CONFIG);
+    let side = TempDir::new().unwrap();
+    let bin = side.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let marker = side.path().join("ran.txt");
+    for (name, code) in [("claude", 3), ("codex", 0)] {
+        let p = bin.join(name);
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho {name} >> {}\nexit {code}\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let board = open_board(&root);
+    board
+        .conn()
+        .execute_batch(
+            "INSERT INTO runner_overrides (scope, runner, set_by, reason, created_at, source_turn_id, pending_ttl_seconds)
+                 VALUES ('director', 'codex', 'system', 'auto-failover', '2026-01-01T00:00:00+00:00', 'trn_p', 60);
+             INSERT INTO counters (name, value) VALUES ('runner_override_rev:director', 1);",
+        )
+        .unwrap();
+
+    let before = chrono::Utc::now();
+    let out = isolated_ab_cmd(&root, "user")
+        .env("PATH", &path)
+        .arg("director")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "codex\n");
+    let row = board.get_runner_override("director").unwrap().unwrap();
+    let activated = ts(row.activated_at.as_deref().expect("activated"));
+    assert!(activated >= before - chrono::Duration::seconds(1));
+    assert_eq!(
+        ts(row.expires_at.as_deref().unwrap()) - activated,
+        chrono::Duration::seconds(60)
+    );
+    assert_eq!(
+        board.runner_override_rev("director").unwrap(),
+        1,
+        "activation never bumps"
+    );
+
+    // Interactive failure on the configured runner never writes a failover row.
+    board
+        .conn()
+        .execute("DELETE FROM runner_overrides", [])
+        .unwrap();
+    let out = isolated_ab_cmd(&root, "user")
+        .env("PATH", &path)
+        .arg("director")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "codex\nclaude\n");
+    assert!(board.get_runner_override("director").unwrap().is_none());
+    assert!(board.director_fallback_hold().unwrap().is_none());
+    assert!(general_system_notices(&board).is_empty());
+    assert!(director_turns(&board).is_empty());
+}
+
+// --- Lead-failure escalation ------------------------------------------------------------------
+
+fn lead_failure_case(
+    lead_runner: &str,
+    runtime_override: Option<&str>,
+) -> (TempDir, Board, String) {
+    let mut cfg = format!("{BASE_CONFIG}[roles.lead]\nrunner = '{lead_runner}'\n");
+    if let Some(r) = runtime_override {
+        cfg = cfg.replace("turn_timeout_seconds = 30", r);
+    }
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(&root, &cfg);
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let t = director
+        .ticket_create("Lead", "Spec", "ready", None)
+        .unwrap();
+    director.build_start(&t.id, Some("lfail"), None).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    let board = open_board(&root);
+    tick_until(
+        &mut sup,
+        &root,
+        |b| {
+            b.read_messages(Some("escalations"), None, None, 10)
+                .unwrap()
+                .iter()
+                .any(|m| m.body.contains("Lead turn failed"))
+        },
+        "lead escalation",
+    );
+    wait_until_idle(&mut sup, 40);
+    let lead_turn = turn_rows(&board)
+        .into_iter()
+        .find(|r| r.0 == "lead:lfail")
+        .unwrap();
+    let _ = lead_turn;
+    let turn_id: String = board
+        .conn()
+        .query_row(
+            "SELECT id FROM turn_runs WHERE actor = 'lead:lfail' ORDER BY rowid LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    (tmp, board, turn_id)
+}
+
+fn escalations(board: &Board) -> Vec<String> {
+    board
+        .read_messages(Some("escalations"), None, None, 100)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.body)
+        .collect()
+}
+
+#[test]
+fn lead_nonzero_exit_escalates_once_to_director_without_mention_wakes() {
+    let (_tmp, board, turn_id) = lead_failure_case(
+        "sh:cat >/dev/null; echo \"Resets in 33m @lead:lfail @coder\" >&2; exit 7",
+        None,
+    );
+    let esc = escalations(&board);
+    assert_eq!(esc.len(), 1, "{esc:?}");
+    let body = &esc[0];
+    for needle in [
+        "@director",
+        "`lfail`",
+        turn_id.as_str(),
+        "exit 7",
+        "Resets in 33m",
+    ] {
+        assert!(body.contains(needle), "missing {needle}: {body}");
+    }
+    assert_eq!(
+        wakes(&board, "director"),
+        vec![("lead_turn_failed".to_string(), "pending".to_string())]
+    );
+    let lead_wakes = wakes(&board, "lead:lfail");
+    assert!(
+        lead_wakes.iter().all(|(_, s)| s == "done"),
+        "failed turn's wakes complete; stderr mentions never wake: {lead_wakes:?}"
+    );
+    assert!(board.get_active_lease("turn:lead:lfail").unwrap().is_none());
+    let msg = board
+        .read_messages(Some("escalations"), None, None, 10)
+        .unwrap()
+        .remove(0);
+    assert!(msg.mentions.is_empty(), "{:?}", msg.mentions);
+}
+
+#[test]
+fn lead_failure_snippet_is_bounded_tail_ending_with_last_line() {
+    let (_tmp, board, _) = lead_failure_case(
+        "sh:cat >/dev/null; i=0; while [ $i -lt 2500 ]; do echo \"noise line $i padding padding padding\" >&2; i=$((i+1)); done; echo LAST_LINE_MARK >&2; exit 2",
+        None,
+    );
+    let body = &escalations(&board)[0];
+    assert!(body.len() <= 4096 + 600, "body len {}", body.len());
+    let fence_start = body.find("```").expect("fenced snippet");
+    let snippet = &body[fence_start..];
+    assert!(snippet.len() <= 4096 + 16, "snippet len {}", snippet.len());
+    let inner = snippet.trim_end().trim_end_matches('`').trim_end();
+    assert!(inner.ends_with("LAST_LINE_MARK"), "{inner}");
+    assert!(!snippet.contains("noise line 0 "), "tail, not head");
+}
+
+#[test]
+fn lead_timeout_and_launch_error_escalate_with_status() {
+    let (_tmp, board, _) = lead_failure_case(
+        "sh:cat >/dev/null; sleep 30",
+        Some("turn_timeout_seconds = 1"),
+    );
+    let body = &escalations(&board)[0];
+    assert!(body.contains("timed out after 1s"), "{body}");
+
+    let (_tmp, board, _) = lead_failure_case("cmd:/nonexistent/autobuild-missing-lead-xyz", None);
+    let body = &escalations(&board)[0];
+    assert!(body.contains("launch error"), "{body}");
+}
+
+#[test]
+fn successful_lead_turn_never_escalates() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(&root, BASE_CONFIG);
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let t = director.ticket_create("Ok", "Spec", "ready", None).unwrap();
+    director.build_start(&t.id, Some("lok"), None).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    wait_until_idle(&mut sup, 60);
+    let board = open_board(&root);
+    assert!(
+        turn_rows(&board)
+            .iter()
+            .any(|r| r.0 == "lead:lok" && r.4 == Some(0))
+    );
+    assert!(
+        escalations(&board)
+            .iter()
+            .all(|b| !b.contains("Lead turn failed"))
+    );
+    assert!(
+        wakes(&board, "director")
+            .iter()
+            .all(|(r, _)| r != "lead_turn_failed")
+    );
+}
+
+// --- Shutdown teardown -------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn pid_terminated(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let s = String::from_utf8_lossy(&out.stdout);
+        s.trim().is_empty() || s.trim().starts_with('Z')
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_until_shutdown_terminates_live_turn_groups_and_empties_registry() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let side = TempDir::new().unwrap();
+    let pid_file = side.path().join("pid");
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(
+        &root,
+        &format!(
+            "{BASE_CONFIG}[roles.lead]\nrunner = 'sh:cat >/dev/null; sleep 60 & echo $! > {p}.tmp && mv {p}.tmp {p}; wait'\n",
+            p = pid_file.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let t = director.ticket_create("Sd", "Spec", "ready", None).unwrap();
+    director.build_start(&t.id, Some("sd"), None).unwrap();
+
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    let registry = sup.process_registry();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        sup.run_until_shutdown(flag).unwrap();
+        sup.active_count()
+    });
+    wait_until(
+        Duration::from_secs(30),
+        || fs::read_to_string(&pid_file).is_ok_and(|s| s.trim().parse::<u32>().is_ok()),
+        "descendant pid file",
+    );
+    let pid: u32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(registry.len(), 1);
+    let start = Instant::now();
+    shutdown.store(true, Ordering::SeqCst);
+    let remaining = handle.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(
+        remaining, 0,
+        "workers finished before run_until_shutdown returned"
+    );
+    assert!(registry.is_empty());
+    assert!(registry.is_closing());
+    wait_until(
+        Duration::from_secs(10),
+        || pid_terminated(pid),
+        "descendant terminated",
+    );
+}
+
+// --- Plan v3 6c additions: 7 (failing variant), 9b, 10 (GaveUp restart), 12 ---------------------
+
+#[test]
+fn fallback_failing_after_its_row_expired_mid_turn_gives_up_without_recreating_it() {
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        PRIMARY_FAIL,
+        Some("sh:cat >/dev/null; sleep 3; echo FB_DOWN >&2; exit 4"),
+        "fallback_cooldown_seconds = 1",
+    ));
+    user.msg_post("general", "seven", None, &[]).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    let board = open_board(&root);
+    let mut snap = None;
+    tick_until(
+        &mut sup,
+        &root,
+        |b| {
+            // Capture hold + timers together the moment give-up is observed (the 1 s hold
+            // expires soon after).
+            if let Some(hold) = b.director_fallback_hold().unwrap() {
+                snap = Some((hold, pending_director_timers(b)));
+                true
+            } else {
+                false
+            }
+        },
+        "give-up after the fallback outlived its TTL",
+    );
+    let (hold, timers) = snap.unwrap();
+    let turns = director_turns(&board);
+    assert_eq!(turns.len(), 2, "no primary turn while the fallback ran");
+    assert_eq!(turns[1].override_scope.as_deref(), Some("director"));
+    assert_eq!(turns[1].exit_code, Some(4));
+    assert!(
+        board.get_runner_override("director").unwrap().is_none(),
+        "pruned mid-turn and not recreated by give-up"
+    );
+    let notices = general_system_notices(&board);
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n.starts_with("Runner override expired"))
+            .count(),
+        1,
+        "{notices:?}"
+    );
+    let down = notices
+        .iter()
+        .find(|n| n.starts_with("Director is down"))
+        .expect("give-up notice");
+    assert!(
+        down.contains("PRIMARY_DOWN") && down.contains("FB_DOWN"),
+        "provenance survives pruning: {down}"
+    );
+    assert_eq!(timers.len(), 1);
+    assert_eq!(timers[0].fire_at, hold.expires_at);
+}
+
+#[test]
+fn human_clear_during_fallback_turn_supersedes_give_up_and_primary_runs_next() {
+    let side = TempDir::new().unwrap();
+    let ok = side.path().join("ok");
+    let started = side.path().join("fb-started");
+    let gate = side.path().join("gate");
+    let primary = format!(
+        "sh:cat >/dev/null; if [ -f {} ]; then exit 0; fi; echo PRIMARY_DOWN >&2; exit 3",
+        ok.display()
+    );
+    let fallback = format!(
+        "sh:cat >/dev/null; touch {}; while [ ! -f {} ]; do sleep 0.05; done; echo FB_DOWN >&2; exit 4",
+        started.display(),
+        gate.display()
+    );
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        &primary,
+        Some(&fallback),
+        "fallback_cooldown_seconds = 3600",
+    ));
+    user.msg_post("general", "nine-b", None, &[]).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    let board = open_board(&root);
+    let start = Instant::now();
+    while !started.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "fallback never started"
+        );
+        sup.tick_once().unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+    let cleared = user.runner_clear(Some("director"), false).unwrap();
+    assert!(!cleared.hold_lifted);
+    fs::write(&ok, "").unwrap();
+    fs::write(&gate, "").unwrap();
+    tick_until(
+        &mut sup,
+        &root,
+        |b| director_turns(b).len() == 3 && director_turns(b)[2].ended_at.is_some(),
+        "retry on the primary after supersession",
+    );
+    let turns = director_turns(&board);
+    assert_eq!(turns[1].exit_code, Some(4));
+    assert_eq!(turns[2].runner, primary);
+    assert_eq!(turns[2].override_scope, None);
+    assert_eq!(turns[2].exit_code, Some(0));
+    assert!(board.get_runner_override("director").unwrap().is_none());
+    assert!(board.director_fallback_hold().unwrap().is_none());
+    assert!(pending_director_timers(&board).is_empty());
+    let notices = general_system_notices(&board);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("changed during the turn")),
+        "{notices:?}"
+    );
+    assert!(!notices.iter().any(|n| n.starts_with("Director is down")));
+    assert!(wakes(&board, "director").iter().all(|(_, s)| s == "done"));
+}
+
+#[test]
+fn committed_give_up_survives_restart_and_keeps_wakes_pending_until_retry_at() {
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        PRIMARY_FAIL,
+        Some("sh:cat >/dev/null; exit 5"),
+        "fallback_cooldown_seconds = 3600",
+    ));
+    user.msg_post("general", "first", None, &[]).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    tick_until(
+        &mut sup,
+        &root,
+        |b| b.director_fallback_hold().unwrap().is_some(),
+        "give-up hold",
+    );
+    drop(sup);
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    user.msg_post("general", "after restart", None, &[])
+        .unwrap();
+    wait_until_idle(&mut sup, 40);
+    let board = open_board(&root);
+    assert_eq!(director_turns(&board).len(), 2, "no retry before retry_at");
+    assert!(board.director_fallback_hold().unwrap().is_some());
+    assert_eq!(pending_director_timers(&board).len(), 1);
+    assert_eq!(
+        wakes(&board, "director").last().unwrap(),
+        &("user_message".to_string(), "pending".to_string())
+    );
+}
+
+/// Board-state fingerprint for the no-classification test: everything except IDs/timestamps.
+fn failover_fingerprint(board: &Board) -> String {
+    let row = board.get_runner_override("director").unwrap();
+    let row = row.map(|r| {
+        (
+            r.scope,
+            r.runner,
+            r.model,
+            r.args,
+            r.set_by,
+            r.pending_ttl_seconds,
+            r.activated_at.is_some(),
+            r.expires_at.is_some(),
+        )
+    });
+    let turns: Vec<_> = director_turns(board)
+        .into_iter()
+        .map(|t| (t.runner, t.override_scope, t.exit_code))
+        .collect();
+    format!(
+        "{row:?} {turns:?} {:?} notices={} hold={} timers={}",
+        wakes(board, "director"),
+        general_system_notices(board).len(),
+        board.director_fallback_hold().unwrap().is_some(),
+        pending_director_timers(board).len()
+    )
+}
+
+#[test]
+fn failure_handling_never_classifies_error_text() {
+    let mut prints = Vec::new();
+    for text in [
+        "429 quota exceeded. Resets in 33m",
+        "segfault (core dumped)",
+    ] {
+        let (_tmp, root, user) = setup_repo(&reactive_config(
+            &format!("sh:cat >/dev/null; echo \"{text}\" >&2; exit 3"),
+            Some("sh:cat >/dev/null"),
+            "fallback_cooldown_seconds = 900",
+        ));
+        user.msg_post("general", "classify me", None, &[]).unwrap();
+        let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+        tick_until(
+            &mut sup,
+            &root,
+            |b| director_turns(b).len() == 2 && director_turns(b)[1].ended_at.is_some(),
+            text,
+        );
+        let board = open_board(&root);
+        let fp = failover_fingerprint(&board);
+        prints.push(fp.replace(text, "<TEXT>"));
+        assert!(general_system_notices(&board)[0].contains(text));
+    }
+    assert_eq!(prints[0], prints[1]);
+
+    let mut lead_prints = Vec::new();
+    for text in [
+        "429 quota exceeded. Resets in 33m",
+        "segfault (core dumped)",
+    ] {
+        let (_tmp, board, _) = lead_failure_case(
+            &format!("sh:cat >/dev/null; echo \"{text}\" >&2; exit 3"),
+            None,
+        );
+        let esc = escalations(&board);
+        assert_eq!(esc.len(), 1);
+        assert!(esc[0].contains(text));
+        lead_prints.push((esc.len(), wakes(&board, "director")));
+    }
+    assert_eq!(lead_prints[0], lead_prints[1]);
+}

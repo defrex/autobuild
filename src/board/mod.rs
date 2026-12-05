@@ -1,3 +1,4 @@
+pub mod failover;
 pub mod overrides;
 pub mod queries;
 
