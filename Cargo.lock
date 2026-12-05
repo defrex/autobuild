@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "ab-forge-protocol"
+version = "0.1.0"
+dependencies = [
+ "ab-ticket-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ab-github"
 version = "0.1.0"
 dependencies = [
@@ -133,6 +142,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 name = "autobuild"
 version = "2.0.0-alpha.1"
 dependencies = [
+ "ab-forge-protocol",
  "ab-ticket-protocol",
  "anyhow",
  "axum",

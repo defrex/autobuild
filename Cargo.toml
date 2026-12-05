@@ -1,7 +1,14 @@
 [workspace]
-members = [".", "crates/ab-github", "crates/ab-ticket-protocol", "crates/ab-tickets-github"]
+members = [
+    ".",
+    "crates/ab-forge-protocol",
+    "crates/ab-github",
+    "crates/ab-ticket-protocol",
+    "crates/ab-tickets-github",
+]
 default-members = [
     ".",
+    "crates/ab-forge-protocol",
     "crates/ab-github",
     "crates/ab-ticket-protocol",
     "crates/ab-tickets-github",
@@ -31,6 +38,7 @@ name = "ab"
 path = "src/main.rs"
 
 [dependencies]
+ab-forge-protocol = { path = "crates/ab-forge-protocol" }
 ab-ticket-protocol = { path = "crates/ab-ticket-protocol" }
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
