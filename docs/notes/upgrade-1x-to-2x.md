@@ -13,7 +13,7 @@ Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]` so unknown keys r
 | Autobuild 1.x | Autobuild 2.0 | Notes / Caveats |
 |---|---|---|
 | `baseBranch = "main"` | `base_branch = "main"` | `camelCase` → `snake_case`. |
-| `capacity = 5` | `[runtime]` `max_concurrent_turns = 5` | 1.x capped concurrent builds/jobs; 2.0 caps concurrent agent turns across all builds. |
+| `capacity = 5` | `[runtime]` `max_concurrent_turns = 5` | 1.x capped concurrent builds/jobs; 2.0 caps concurrent IC (specialist) turns across all builds; Director/Lead turns are uncapped (ADR 016). |
 | `[commands]` `setup = "..."` | `[commands]` `setup = "..."` | Identical — executed automatically on `ab build start` inside the new worktree. |
 | `[commands]` `lint`, `type-check`, `unit`, `integration`, ... + `[verify]` `steps = [[...], ...]` + `[verify.<name>]` (`kind = "check"`) | `[verify]` `commands = ["...", "..."]` | 2.0 runs a flat sequential command list. No named `[commands].*` indirection, no parallel groups, and no built-in `paths = [...]` globs yet. |
 | `[verify.<name>]` `paths = [...]` | Repo-local path-guarded wrapper script in `[verify].commands` | Until 2.0 adds native path filters, monorepos with slow secondary stacks (e.g. Rust/Tauri beside JS) should wrap those checks in a script checking `git diff` against `AB_TARGET_BRANCH` / `base_branch`. |
