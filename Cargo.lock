@@ -3,6 +3,19 @@
 version = 4
 
 [[package]]
+name = "ab-forge-github"
+version = "0.1.0"
+dependencies = [
+ "ab-forge-protocol",
+ "ab-github",
+ "axum",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ab-forge-protocol"
 version = "0.1.0"
 dependencies = [

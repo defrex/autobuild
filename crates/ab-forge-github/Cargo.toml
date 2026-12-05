@@ -1,0 +1,26 @@
+[package]
+name = "ab-forge-github"
+version = "0.1.0"
+edition = "2024"
+description = "First-party GitHub forge adapter for Autobuild (stdio NDJSON JSON-RPC companion binary)"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ab-forge-github"
+path = "src/main.rs"
+
+[dependencies]
+ab-forge-protocol = { path = "../ab-forge-protocol" }
+ab-github = { path = "../ab-github" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+ab-github = { path = "../ab-github", features = ["test-support"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tempfile = "3"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "macros"] }

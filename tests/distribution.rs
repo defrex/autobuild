@@ -43,24 +43,30 @@ const PLATFORM_TARGETS: [(&str, &str, &str, &str, &str); 4] = [
     ),
 ];
 
-/// The companion GitHub Issues ticket adapter shipped beside `ab`.
-const COMPANION: &str = "ab-tickets-github";
+/// The companion adapters shipped beside `ab`: the GitHub Issues ticket
+/// adapter and the GitHub forge (pull request) adapter.
+const COMPANIONS: [&str; 2] = ["ab-tickets-github", "ab-forge-github"];
 
-fn write_stub_companion(path: &Path) {
+/// A stub companion named `name` that prints `<name> 0.0.0-stub` for `--version`.
+fn write_stub_companion(path: &Path, name: &str) {
     fs::write(
         path,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"ab-tickets-github 0.0.0-stub\"; exit 0; fi\nexit 2\n",
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"{name} 0.0.0-stub\"; exit 0; fi\nexit 2\n"
+        ),
     )
     .expect("write stub companion");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod stub companion");
 }
 
-/// A directory holding a copy of `ab` plus a stub companion, laid out like a
-/// build's `target/<triple>/release` directory.
+/// A directory holding a copy of `ab` plus every stub companion, laid out like
+/// a build's `target/<triple>/release` directory.
 fn bin_dir_with_companion(dir: &Path) -> PathBuf {
     fs::create_dir_all(dir).expect("create bin dir");
     fs::copy(ab_bin(), dir.join("ab")).expect("copy ab");
-    write_stub_companion(&dir.join(COMPANION));
+    for name in COMPANIONS {
+        write_stub_companion(&dir.join(name), name);
+    }
     dir.join("ab")
 }
 
@@ -508,22 +514,37 @@ fn static_manifests_adr_and_workflow_contract() {
         !wf.contains("CARGO_TARGET_") || !wf.contains("_LINKER"),
         "release.yml must not override CARGO_TARGET_*_LINKER"
     );
-    // `ab` and the companion adapter are verified, packaged and extracted together.
-    assert!(wf.contains("for BIN_NAME in ab ab-tickets-github; do"));
+    // `ab` and its companion adapters are verified, packaged and extracted together.
+    assert!(wf.contains("for BIN_NAME in ab ab-tickets-github ab-forge-github; do"));
     assert!(
-        wf.matches("for BIN_NAME in ab ab-tickets-github; do")
+        wf.matches("for BIN_NAME in ab ab-tickets-github ab-forge-github; do")
             .count()
             >= 2,
-        "both the verify and package steps must loop over ab and ab-tickets-github"
+        "both the verify and package steps must loop over ab and every companion adapter"
+    );
+    assert!(
+        workflow_run_block(&wf, "Verify built binary")
+            .contains("for BIN_NAME in ab ab-tickets-github ab-forge-github; do"),
+        "the verify step must loop over ab and every companion adapter"
+    );
+    assert!(
+        workflow_run_block(&wf, "Package release tarball")
+            .contains("for BIN_NAME in ab ab-tickets-github ab-forge-github; do"),
+        "the package step must loop over ab and every companion adapter"
     );
     assert!(wf.contains(
-        "tar -C \"${STAGE_DIR}\" -czf \"dist/autobuild-v${VERSION}-${TARGET}.tar.gz\" ab ab-tickets-github"
+        "tar -C \"${STAGE_DIR}\" -czf \"dist/autobuild-v${VERSION}-${TARGET}.tar.gz\" ab ab-tickets-github ab-forge-github"
     ));
-    assert!(wf.contains("-C \"staged-binaries/${target}\" ab ab-tickets-github"));
+    assert!(wf.contains("-C \"staged-binaries/${target}\" ab ab-tickets-github ab-forge-github"));
     assert!(wf.contains(
-        "chmod 0755 \"staged-binaries/${target}/ab\" \"staged-binaries/${target}/ab-tickets-github\""
+        "chmod 0755 \"staged-binaries/${target}/ab\" \"staged-binaries/${target}/ab-tickets-github\" \"staged-binaries/${target}/ab-forge-github\""
     ));
-    assert!(wf.contains("test -x \"${dir}/bin/ab-tickets-github\""));
+    for companion in COMPANIONS {
+        assert!(
+            wf.contains(&format!("test -x \"${{dir}}/bin/{companion}\"")),
+            "release.yml must `test -x` the staged {companion} in every platform package"
+        );
+    }
     assert!(wf.contains("readelf -l"));
     assert!(wf.contains("INTERP"));
     assert!(wf.contains("lipo -archs"));
@@ -635,27 +656,39 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
         assert!(pkg_dir.join("LICENSE").is_file());
         assert!(pkg_dir.join("README.md").is_file());
         assert_executable(&pkg_dir.join("bin/ab"));
-        assert_executable(&pkg_dir.join("bin").join(COMPANION));
+        for companion in COMPANIONS {
+            assert_executable(&pkg_dir.join("bin").join(companion));
+        }
         assert_eq!(
             pkg["files"],
-            serde_json::json!(["bin/ab", "bin/ab-tickets-github", "LICENSE", "README.md"])
+            serde_json::json!([
+                "bin/ab",
+                "bin/ab-tickets-github",
+                "bin/ab-forge-github",
+                "LICENSE",
+                "README.md"
+            ])
         );
-        assert!(
-            fs::read_to_string(pkg_dir.join("README.md"))
-                .unwrap()
-                .contains(COMPANION)
-        );
+        let readme = fs::read_to_string(pkg_dir.join("README.md")).unwrap();
+        for companion in COMPANIONS {
+            assert!(
+                readme.contains(companion),
+                "{subdir} README missing {companion}"
+            );
+        }
 
         if target == host_target {
-            let companion_out = Command::new(pkg_dir.join("bin").join(COMPANION))
-                .arg("--version")
-                .output()
-                .expect("run staged companion");
-            assert_ok(&companion_out, "staged ab-tickets-github --version");
-            assert_eq!(
-                String::from_utf8_lossy(&companion_out.stdout).trim(),
-                "ab-tickets-github 0.0.0-stub"
-            );
+            for companion in COMPANIONS {
+                let companion_out = Command::new(pkg_dir.join("bin").join(companion))
+                    .arg("--version")
+                    .output()
+                    .expect("run staged companion");
+                assert_ok(&companion_out, &format!("staged {companion} --version"));
+                assert_eq!(
+                    String::from_utf8_lossy(&companion_out.stdout).trim(),
+                    format!("{companion} 0.0.0-stub")
+                );
+            }
             assert!(
                 pkg.get("private").is_none(),
                 "host package {npm_pkg} with real binary must NOT set private: true"
@@ -748,20 +781,61 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
         }
     }
 
-    // Strict CI mode: fails when any companion is missing, naming the targets
+    // Strict CI mode: fails when any companion is missing, naming each
+    // missing (companion, target) pair. Each companion goes missing for a
+    // different target: ab-tickets-github for PLATFORM_TARGETS[1] and
+    // ab-forge-github for PLATFORM_TARGETS[2].
     let artifacts_dir = work_tmp.path().join("artifacts");
     for (target, _, _, _, _) in PLATFORM_TARGETS {
         let dir = artifacts_dir.join(target);
         fs::create_dir_all(&dir).expect("create artifact target dir");
         fs::copy(ab_bin(), dir.join("ab")).expect("copy binary to artifacts dir");
-    }
-    let (missing_companion_target, _, _, _, _) = PLATFORM_TARGETS[1];
-    for (target, _, _, _, _) in PLATFORM_TARGETS {
-        if target != missing_companion_target {
-            write_stub_companion(&artifacts_dir.join(target).join(COMPANION));
+        for companion in COMPANIONS {
+            write_stub_companion(&dir.join(companion), companion);
         }
     }
-    let no_companion = node_cmd()
+    let missing_pairs: Vec<(&str, &str)> = COMPANIONS
+        .iter()
+        .enumerate()
+        .map(|(i, companion)| (*companion, PLATFORM_TARGETS[i + 1].0))
+        .collect();
+
+    // One missing companion at a time: strict mode fails and names that pair.
+    for &(companion, missing_target) in &missing_pairs {
+        let companion_path = artifacts_dir.join(missing_target).join(companion);
+        fs::remove_file(&companion_path).expect("remove stub companion");
+        let no_companion = node_cmd()
+            .current_dir(work_tmp.path())
+            .arg(&stage_script)
+            .args(["--version", &version])
+            .arg("--artifacts-dir")
+            .arg(&artifacts_dir)
+            .arg("--out-dir")
+            .arg(work_tmp.path().join(format!("strict-no-{companion}")))
+            .output()
+            .expect("strict mode missing companion");
+        assert!(
+            !no_companion.status.success(),
+            "strict mode must fail when {companion} is missing for {missing_target}"
+        );
+        let stderr = String::from_utf8_lossy(&no_companion.stderr);
+        assert!(
+            stderr.contains(companion) && stderr.contains(missing_target),
+            "strict mode must name the target missing its companion; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("{companion} ({missing_target})")),
+            "strict mode must name the missing ({companion}, {missing_target}) pair; stderr: {stderr}"
+        );
+        write_stub_companion(&companion_path, companion);
+    }
+
+    // Every companion missing (each for its own target): strict mode names every pair.
+    for &(companion, missing_target) in &missing_pairs {
+        fs::remove_file(artifacts_dir.join(missing_target).join(companion))
+            .expect("remove stub companion");
+    }
+    let no_companions = node_cmd()
         .current_dir(work_tmp.path())
         .arg(&stage_script)
         .args(["--version", &version])
@@ -770,15 +844,17 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
         .arg("--out-dir")
         .arg(work_tmp.path().join("strict-no-companion"))
         .output()
-        .expect("strict mode missing companion");
-    assert!(!no_companion.status.success());
-    let stderr = String::from_utf8_lossy(&no_companion.stderr);
-    assert!(
-        stderr.contains(COMPANION) && stderr.contains(missing_companion_target),
-        "strict mode must name the target missing its companion; stderr: {stderr}"
-    );
+        .expect("strict mode missing companions");
+    assert!(!no_companions.status.success());
+    let stderr = String::from_utf8_lossy(&no_companions.stderr);
+    for &(companion, missing_target) in &missing_pairs {
+        assert!(
+            stderr.contains(&format!("{companion} ({missing_target})")),
+            "strict mode must name the missing ({companion}, {missing_target}) pair; stderr: {stderr}"
+        );
+    }
 
-    // Dry-run stages a placeholder companion (and marks the package private)
+    // Dry-run stages placeholder companions (and marks those packages private)
     let dry_no_companion = work_tmp.path().join("dry-no-companion");
     let dry = node_cmd()
         .current_dir(work_tmp.path())
@@ -793,24 +869,35 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
     assert_ok(&dry, "dry-run missing companion");
     for (target, _, subdir, _, _) in PLATFORM_TARGETS {
         let pkg_dir = dry_no_companion.join(subdir);
-        let companion = pkg_dir.join("bin").join(COMPANION);
-        assert_executable(&companion);
-        let placeholder = fs::read_to_string(&companion)
-            .map(|c| c.contains("placeholder"))
-            .unwrap_or(false);
-        assert_eq!(placeholder, target == missing_companion_target, "{target}");
+        for companion in COMPANIONS {
+            let companion_path = pkg_dir.join("bin").join(companion);
+            assert_executable(&companion_path);
+            let placeholder = fs::read_to_string(&companion_path)
+                .map(|c| c.contains("placeholder"))
+                .unwrap_or(false);
+            assert_eq!(
+                placeholder,
+                missing_pairs.contains(&(companion, target)),
+                "{companion} for {target}"
+            );
+        }
         let pkg: JsonValue =
             serde_json::from_str(&fs::read_to_string(pkg_dir.join("package.json")).unwrap())
                 .unwrap();
         assert_eq!(
             pkg.get("private").is_some(),
-            target == missing_companion_target,
+            missing_pairs.iter().any(|&(_, t)| t == target),
             "{target}"
         );
     }
 
     // Strict CI mode: succeeds when all 4 targets (with companions) are provided
-    write_stub_companion(&artifacts_dir.join(missing_companion_target).join(COMPANION));
+    for &(companion, missing_target) in &missing_pairs {
+        write_stub_companion(
+            &artifacts_dir.join(missing_target).join(companion),
+            companion,
+        );
+    }
     let strict_ok_dir = work_tmp.path().join("strict-ok");
     let strict_ok = node_cmd()
         .current_dir(work_tmp.path())
@@ -837,8 +924,9 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
             pkg.get("private").is_none(),
             "strict mode must NOT set private: true on {subdir}"
         );
-        let companion = strict_ok_dir.join(subdir).join("bin").join(COMPANION);
-        assert_mode_0755(&companion);
+        for companion in COMPANIONS {
+            assert_mode_0755(&strict_ok_dir.join(subdir).join("bin").join(companion));
+        }
         assert_mode_0755(&strict_ok_dir.join(subdir).join("bin/ab"));
     }
 
@@ -875,6 +963,7 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
                 vec![
                     "bin/ab",
                     "bin/ab-tickets-github",
+                    "bin/ab-forge-github",
                     "LICENSE",
                     "README.md",
                     "package.json",
@@ -1394,7 +1483,10 @@ fn release_tarball_round_trip_includes_companion() {
     let wf = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
         .expect("read release.yml");
     let script = workflow_run_block(&wf, "Package release tarball");
-    assert!(script.contains("ab ab-tickets-github"), "{script}");
+    assert!(
+        script.contains("ab ab-tickets-github ab-forge-github"),
+        "{script}"
+    );
 
     let work = TempDir::new().expect("work tempdir");
     let target = "x86_64-unknown-linux-musl";
@@ -1403,11 +1495,13 @@ fn release_tarball_round_trip_includes_companion() {
     bin_dir_with_companion(&release_dir);
     // Builds leave group/other-writable or restrictive modes; packaging normalizes them.
     fs::set_permissions(release_dir.join("ab"), fs::Permissions::from_mode(0o775)).unwrap();
-    fs::set_permissions(
-        release_dir.join(COMPANION),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
+    for companion in COMPANIONS {
+        fs::set_permissions(
+            release_dir.join(companion),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
 
     let out = Command::new("bash")
         .arg("-c")
@@ -1436,7 +1530,7 @@ fn release_tarball_round_trip_includes_companion() {
         .map(str::to_string)
         .collect();
     names.sort();
-    assert_eq!(names, vec!["ab".to_string(), COMPANION.to_string()]);
+    assert_eq!(names, vec!["ab", "ab-forge-github", "ab-tickets-github"]);
 
     // Extract the way the npm job does, into a fresh directory.
     let extract = work.path().join("extracted");
@@ -1446,11 +1540,13 @@ fn release_tarball_round_trip_includes_companion() {
         .arg(&tarball)
         .arg("-C")
         .arg(&extract)
-        .args(["ab", COMPANION])
+        .arg("ab")
+        .args(COMPANIONS)
         .output()
         .expect("extract tarball");
     assert_ok(&out, "tar -xzf");
-    for name in ["ab", COMPANION] {
+    assert_mode_0755(&extract.join("ab"));
+    for name in COMPANIONS {
         assert_mode_0755(&extract.join(name));
     }
     let ab_out = support::sanitized_command(extract.join("ab"))
@@ -1459,13 +1555,15 @@ fn release_tarball_round_trip_includes_companion() {
         .expect("run extracted ab");
     assert_ok(&ab_out, "extracted ab --version");
     assert!(String::from_utf8_lossy(&ab_out.stdout).starts_with("ab "));
-    let companion_out = Command::new(extract.join(COMPANION))
-        .arg("--version")
-        .output()
-        .expect("run extracted companion");
-    assert_ok(&companion_out, "extracted ab-tickets-github --version");
-    assert_eq!(
-        String::from_utf8_lossy(&companion_out.stdout).trim(),
-        "ab-tickets-github 0.0.0-stub"
-    );
+    for companion in COMPANIONS {
+        let companion_out = Command::new(extract.join(companion))
+            .arg("--version")
+            .output()
+            .expect("run extracted companion");
+        assert_ok(&companion_out, &format!("extracted {companion} --version"));
+        assert_eq!(
+            String::from_utf8_lossy(&companion_out.stdout).trim(),
+            format!("{companion} 0.0.0-stub")
+        );
+    }
 }

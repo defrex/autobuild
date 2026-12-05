@@ -1,0 +1,412 @@
+//! `pr.get` and `pr.merge` (forge.md §6.3).
+//!
+//! `pr.merge` applies one reconciliation function, in a fixed merged-first
+//! order, to **every** fetch of the PR: the pre-check and each re-fetch after
+//! a PUT `409`/`405`/`422` or a GraphQL error. A PR that is already merged
+//! always yields `already_merged` (with a diagnostic when it landed at a head
+//! other than the verified one) and nothing further is sent.
+
+use ab_forge_protocol::{PrGetParams, PrGetResult, PrMergeParams, PrMergeResult, PrMergeStatus};
+use ab_github::{GitHubApiError, Method, RestOutcome, RestRequest, encode_path_segment};
+use serde_json::{Value, json};
+
+use crate::config::MERGE_METHODS;
+use crate::ctx::{Ctx, Repo};
+use crate::error::AdapterError;
+use crate::model::{PullInfo, parse_pr_url, pull_from_json};
+
+const AUTO_MERGE_MUTATION: &str = "mutation($id:ID!,$oid:GitObjectID!,$m:PullRequestMergeMethod!){\
+enablePullRequestAutoMerge(input:{pullRequestId:$id, expectedHeadOid:$oid, mergeMethod:$m}){\
+pullRequest{ number autoMergeRequest{ enabledAt } } } }";
+
+/// `GET /repos/{o}/{r}/pulls/{n}`; `Ok(None)` on 404/410.
+pub fn get_pull(repo: &Repo<'_>, number: u64) -> Result<Option<PullInfo>, GitHubApiError> {
+    match repo
+        .client
+        .get_json::<Value>(&format!("{}/pulls/{number}", repo.base()))
+    {
+        Ok(v) => pull_from_json(&v)
+            .map(Some)
+            .map_err(|message| GitHubApiError::Decode { message }),
+        Err(e) if matches!(e.status(), Some(404 | 410)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Resolves a `pr_url` to a number in this repository.
+fn number_from_url(repo: &Repo<'_>, url: &str) -> Result<u64, AdapterError> {
+    let parsed = parse_pr_url(url).ok_or_else(|| {
+        AdapterError::invalid_input(
+            "malformed PR URL; expected https://github.com/{owner}/{repo}/pull/{number}",
+        )
+    })?;
+    if !parsed.owner.eq_ignore_ascii_case(repo.slug.owner())
+        || !parsed.repo.eq_ignore_ascii_case(repo.slug.name())
+    {
+        return Err(AdapterError::invalid_input(format!(
+            "PR URL belongs to another repository (this adapter serves {})",
+            repo.slug
+        )));
+    }
+    Ok(parsed.number)
+}
+
+/// `pr.get`: by `pr_number` > `pr_url` > `branch`.
+pub fn pr_get(ctx: &Ctx, p: PrGetParams) -> Result<PrGetResult, AdapterError> {
+    let repo = ctx.gate()?;
+    let number = match (p.pr_number, p.pr_url.as_deref(), p.branch.as_deref()) {
+        (Some(n), _, _) => n,
+        (None, Some(url), _) => number_from_url(&repo, url)?,
+        (None, None, Some(branch)) if !branch.trim().is_empty() => {
+            match find_by_branch(&repo, branch).map_err(|e| ctx.map_err(&e))? {
+                Some(n) => n,
+                None => {
+                    return Ok(PrGetResult {
+                        pr: None,
+                        diagnostics: vec![format!("no pull request found for branch `{branch}`")],
+                    });
+                }
+            }
+        }
+        _ => {
+            return Err(AdapterError::invalid_input(
+                "pr.get needs one of pr_number, pr_url or branch",
+            ));
+        }
+    };
+    match get_pull(&repo, number).map_err(|e| ctx.map_err(&e))? {
+        Some(pr) => Ok(PrGetResult {
+            pr: Some(pr.wire),
+            diagnostics: Vec::new(),
+        }),
+        None => Ok(PrGetResult {
+            pr: None,
+            diagnostics: vec![format!("pull request #{number} not found in {}", repo.slug)],
+        }),
+    }
+}
+
+/// The newest open PR for `{owner}:{branch}`, else the newest of any state
+/// (`state=all`, so already-merged PRs are found by `ab merge complete`).
+fn find_by_branch(repo: &Repo<'_>, branch: &str) -> Result<Option<u64>, GitHubApiError> {
+    let req = RestRequest::get(format!("{}/pulls", repo.base()))
+        .query("state", "all")
+        .query("head", format!("{}:{branch}", repo.slug.owner()))
+        .query("sort", "updated")
+        .query("direction", "desc")
+        .query("per_page", "10");
+    let body = match repo.client.rest(req)? {
+        RestOutcome::Modified(resp) => resp.body,
+        RestOutcome::NotModified { .. } => {
+            return Err(GitHubApiError::Decode {
+                message: "unexpected 304 Not Modified for an unconditional request".into(),
+            });
+        }
+    };
+    let items = body.as_array().cloned().unwrap_or_default();
+    let number = |v: &Value| v.get("number").and_then(Value::as_u64);
+    Ok(items
+        .iter()
+        .find(|v| v.get("state").and_then(Value::as_str) == Some("open"))
+        .and_then(number)
+        .or_else(|| items.first().and_then(number)))
+}
+
+/// A terminal `pr.merge` outcome.
+type Outcome = Result<PrMergeResult, AdapterError>;
+
+/// The fixed-order reconciliation (steps 4–5 only on the pre-check).
+fn reconcile(pr: &PullInfo, head_sha: &str, precheck: bool) -> Result<(), Outcome> {
+    let w = &pr.wire;
+    if w.merged {
+        let mut res = PrMergeResult {
+            status: PrMergeStatus::AlreadyMerged,
+            merge_commit_sha: w.merge_commit_sha.clone(),
+            message: None,
+            diagnostics: Vec::new(),
+        };
+        if w.head_sha != head_sha {
+            let d = format!(
+                "PR #{} was merged at head {}, which differs from the verified head {head_sha}",
+                w.number, w.head_sha
+            );
+            res.message = Some(d.clone());
+            res.diagnostics.push(d);
+        }
+        return Err(Ok(res));
+    }
+    if w.state == ab_forge_protocol::PrState::Closed {
+        return Err(Err(AdapterError::not_mergeable(format!(
+            "PR #{} is closed",
+            w.number
+        ))));
+    }
+    if w.head_sha != head_sha {
+        return Err(Err(AdapterError::sha_mismatch(&w.head_sha, head_sha)));
+    }
+    if precheck {
+        if w.state == ab_forge_protocol::PrState::Draft {
+            return Err(Err(AdapterError::not_mergeable(format!(
+                "PR #{} is a draft; mark it ready for review first",
+                w.number
+            ))));
+        }
+        if w.mergeable == Some(false) {
+            return Err(Err(AdapterError::not_mergeable(format!(
+                "PR #{} has a merge conflict with {}",
+                w.number, w.base_branch
+            ))));
+        }
+    }
+    Ok(())
+}
+
+/// Re-fetches after a failed mutation and reconciles (steps 1–3).
+fn refetch(ctx: &Ctx, repo: &Repo<'_>, number: u64, head_sha: &str) -> Result<PullInfo, Outcome> {
+    match get_pull(repo, number) {
+        Ok(Some(pr)) => reconcile(&pr, head_sha, false).map(|()| pr),
+        Ok(None) => Err(Err(AdapterError::not_found(format!(
+            "pull request #{number} not found in {}",
+            repo.slug
+        )))),
+        Err(e) => Err(Err(ctx.map_err(&e))),
+    }
+}
+
+/// `pr.merge`.
+pub fn pr_merge(ctx: &Ctx, p: PrMergeParams) -> Outcome {
+    let repo = ctx.gate()?;
+    let number = match (p.pr_number, p.pr_url.as_deref()) {
+        (Some(n), _) => n,
+        (None, Some(url)) => number_from_url(&repo, url)?,
+        (None, None) => {
+            return Err(AdapterError::invalid_input(
+                "pr.merge needs pr_number or pr_url",
+            ));
+        }
+    };
+    let head_sha = p.head_sha.trim().to_owned();
+    if head_sha.is_empty() {
+        return Err(AdapterError::invalid_input(
+            "pr.merge needs a non-empty head_sha",
+        ));
+    }
+    let method = p
+        .method
+        .as_deref()
+        .map(|m| m.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| ctx.cfg.merge_method.clone());
+    if !MERGE_METHODS.contains(&method.as_str()) {
+        return Err(AdapterError::invalid_input(format!(
+            "unknown merge method `{method}`; expected auto, merge, squash or rebase"
+        )));
+    }
+    let auto_merge = p.auto_merge.unwrap_or(ctx.cfg.auto_merge);
+    let delete = p.delete_branch.unwrap_or(ctx.cfg.delete_branch_on_merge);
+
+    // 1. Pre-check.
+    let mut pr = match get_pull(&repo, number).map_err(|e| ctx.map_err(&e))? {
+        Some(pr) => pr,
+        None => {
+            return Err(AdapterError::not_found(format!(
+                "pull request #{number} not found in {}",
+                repo.slug
+            )));
+        }
+    };
+    if let Err(outcome) = reconcile(&pr, &head_sha, true) {
+        return outcome;
+    }
+    // 2. Method.
+    let mut diagnostics = Vec::new();
+    let method = if method == "auto" {
+        resolve_auto_method(ctx, &repo, &mut diagnostics)?
+    } else {
+        method
+    };
+    // 3. PUT.
+    let put = RestRequest::new(Method::Put, format!("{}/pulls/{number}/merge", repo.base()))
+        .json(json!({ "sha": head_sha, "merge_method": method }));
+    let gated_message = match repo.client.rest(put) {
+        Ok(RestOutcome::Modified(resp)) => {
+            let merge_commit_sha = resp
+                .body
+                .get("sha")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if delete {
+                delete_head_branch(&repo, &pr, &mut diagnostics);
+            }
+            return Ok(PrMergeResult {
+                status: PrMergeStatus::Merged,
+                merge_commit_sha,
+                message: None,
+                diagnostics,
+            });
+        }
+        Ok(RestOutcome::NotModified { .. }) => {
+            return Err(AdapterError::upstream(
+                "unexpected 304 Not Modified from the merge endpoint",
+            ));
+        }
+        Err(e) => match e.status() {
+            Some(code @ (405 | 409 | 422)) if !e.is_rate_limited() => {
+                let message = e.message().unwrap_or("merge refused").to_owned();
+                pr = match refetch(ctx, &repo, number, &head_sha) {
+                    Ok(pr) => pr,
+                    Err(outcome) => return with_diagnostics(outcome, diagnostics),
+                };
+                match code {
+                    409 => {
+                        return Err(AdapterError::sha_mismatch(&pr.wire.head_sha, &head_sha));
+                    }
+                    422 => {
+                        return Err(AdapterError::not_mergeable(format!(
+                            "GitHub refused the merge: {message}"
+                        )));
+                    }
+                    _ => message,
+                }
+            }
+            _ => return Err(ctx.map_err(&e)),
+        },
+    };
+    // Gated (405): branch protection or a merge queue.
+    if !auto_merge {
+        return Err(AdapterError::not_mergeable(format!(
+            "GitHub refused the merge (branch protection or merge queue): {gated_message}; set `[forge.github].auto_merge = true` or pass --auto to queue it"
+        )));
+    }
+    let Some(node_id) = pr.node_id.clone() else {
+        return Err(AdapterError::upstream(
+            "pull request has no node_id; cannot enable auto-merge",
+        ));
+    };
+    let variables = json!({
+        "id": node_id,
+        "oid": head_sha,
+        "m": method.to_ascii_uppercase(),
+    });
+    match repo.client.graphql(AUTO_MERGE_MUTATION, variables) {
+        Ok(_) => Ok(PrMergeResult {
+            status: PrMergeStatus::Queued,
+            merge_commit_sha: None,
+            message: Some(format!(
+                "auto-merge enabled for PR #{number}; it lands when GitHub's requirements pass"
+            )),
+            diagnostics,
+        }),
+        Err(e @ GitHubApiError::GraphQl(_)) => {
+            if let Err(outcome) = refetch(ctx, &repo, number, &head_sha) {
+                return with_diagnostics(outcome, diagnostics);
+            }
+            Err(AdapterError::not_mergeable(format!(
+                "GitHub refused to enable auto-merge: {}",
+                e.message().unwrap_or("unknown GraphQL error")
+            )))
+        }
+        Err(e) => Err(ctx.map_err(&e)),
+    }
+}
+
+fn with_diagnostics(outcome: Outcome, diagnostics: Vec<String>) -> Outcome {
+    outcome.map(|mut res| {
+        res.diagnostics.extend(diagnostics);
+        res
+    })
+}
+
+/// `auto` → the first allowed of squash > merge > rebase (cached repo GET).
+fn resolve_auto_method(
+    ctx: &Ctx,
+    repo: &Repo<'_>,
+    diagnostics: &mut Vec<String>,
+) -> Result<String, AdapterError> {
+    let cached = ctx
+        .repo_meta
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let meta = match cached {
+        Some(meta) => meta,
+        None => {
+            let meta: Value = repo
+                .client
+                .get_json(&repo.base())
+                .map_err(|e| ctx.map_err(&e))?;
+            *ctx.repo_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(meta.clone());
+            meta
+        }
+    };
+    let flags = [
+        ("allow_squash_merge", "squash"),
+        ("allow_merge_commit", "merge"),
+        ("allow_rebase_merge", "rebase"),
+    ];
+    let known: Vec<(bool, &str)> = flags
+        .iter()
+        .filter_map(|(k, m)| meta.get(*k).and_then(Value::as_bool).map(|b| (b, *m)))
+        .collect();
+    if known.is_empty() {
+        diagnostics.push(
+            "repository merge settings are not visible to this token; using merge method `merge`"
+                .into(),
+        );
+        return Ok("merge".into());
+    }
+    known
+        .iter()
+        .find(|(allowed, _)| *allowed)
+        .map(|(_, m)| (*m).to_owned())
+        .ok_or_else(|| {
+            AdapterError::not_mergeable(
+                "the repository allows no merge method (squash, merge and rebase are all disabled)",
+            )
+        })
+}
+
+/// Best-effort remote head deletion after a `200` merge. Never fails it.
+fn delete_head_branch(repo: &Repo<'_>, pr: &PullInfo, diagnostics: &mut Vec<String>) {
+    let full = repo.slug.to_string();
+    match pr.head_repo.as_deref() {
+        Some(head) if head.eq_ignore_ascii_case(&full) => {}
+        Some(_) => {
+            diagnostics.push(format!(
+                "head branch `{}` lives in a fork; not deleting it",
+                pr.wire.head_branch
+            ));
+            return;
+        }
+        None => {
+            diagnostics.push(format!(
+                "head repository of PR #{} is gone; not deleting `{}`",
+                pr.wire.number, pr.wire.head_branch
+            ));
+            return;
+        }
+    }
+    if pr.wire.head_branch.is_empty() {
+        return;
+    }
+    let path = pr
+        .wire
+        .head_branch
+        .split('/')
+        .map(encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let req = RestRequest::new(
+        Method::Delete,
+        format!("{}/git/refs/heads/{path}", repo.base()),
+    );
+    match repo.client.rest(req) {
+        Ok(_) => {}
+        Err(e) if matches!(e.status(), Some(404 | 422)) && !e.is_rate_limited() => {}
+        Err(e) => diagnostics.push(format!(
+            "merged, but deleting remote branch `{}` failed: {e}",
+            pr.wire.head_branch
+        )),
+    }
+}
