@@ -1096,6 +1096,243 @@ fn executor_sigstop_during_parent_git_keeps_writers_out() {
     executor_death_during_parent_git(Death::Stop);
 }
 
+// --- T-72: the local-merge CLI killed mid-merge ------------------------------------------------
+
+/// Cleanup for [`local_merge_cli_sigkill_mid_merge_keeps_parent_writers_out`], built right after
+/// the CLI is spawned. `Drop` never panics (problems are only logged) and never signals the
+/// harness's process group: a group is signalled only after a live `getpgid` check shows it is
+/// Git's own group or the test-owned CLI group.
+struct MergeGuard {
+    cli: Option<std::process::Child>,
+    cli_pgid: i32,
+    harness_pgid: i32,
+    release: PathBuf,
+    marker: PathBuf,
+}
+
+impl MergeGuard {
+    /// Runtime refusal (not only a debug assertion) of the harness group and pgids <= 1.
+    fn safe_killpg(&self, pg: i32) -> bool {
+        if pg <= 1 || pg == self.harness_pgid {
+            eprintln!("MergeGuard: refusing to signal process group {pg}");
+            return false;
+        }
+        // SAFETY: plain signal to a validated, test-created process group.
+        unsafe { libc::killpg(pg, libc::SIGKILL) == 0 }
+    }
+}
+
+impl Drop for MergeGuard {
+    fn drop(&mut self) {
+        // 1. Release the hook (it also exits on its own after ~120s).
+        if let Err(e) = fs::write(&self.release, "") {
+            eprintln!("MergeGuard: could not write the release file: {e}");
+        }
+        // 2. A CLI still owned here is killed by pid and reaped.
+        if let Some(mut cli) = self.cli.take() {
+            let _ = cli.kill();
+            let _ = cli.wait();
+        }
+        // 3. The Git child (not our child: observed via pid_dead, never reaped here).
+        let git_pid = fs::read_to_string(&self.marker)
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse::<i32>().ok())
+            .filter(|p| *p > 1);
+        let Some(git_pid) = git_pid else { return };
+        if !pid_dead(git_pid) {
+            // SAFETY: `getpgid` has no memory-safety preconditions.
+            let g = unsafe { libc::getpgid(git_pid) };
+            let grouped = g > 1 && (g == git_pid || g == self.cli_pgid) && self.safe_killpg(g);
+            if !grouped {
+                // SAFETY: plain signal to the fixture's Git pid.
+                unsafe {
+                    libc::kill(git_pid, libc::SIGKILL);
+                }
+            }
+        }
+        if !wait_until(Duration::from_secs(5), || pid_dead(git_pid)) {
+            eprintln!("MergeGuard: git pid {git_pid} still alive after cleanup");
+        }
+    }
+}
+
+/// T-72 acceptance: `ab merge approve --local` into an active parent is SIGKILLed while its
+/// `git merge` child is mid-merge (blocked in `pre-merge-commit`). The orphaned Git child still
+/// holds the parent worktree lock, so write-specialist launch and parent sync stay excluded until
+/// it exits, even with every Board lease expired.
+#[test]
+fn local_merge_cli_sigkill_mid_merge_keeps_parent_writers_out() {
+    use std::os::unix::process::CommandExt;
+
+    let aux = TempDir::new().unwrap();
+    let fx = fixture_with(SUPERVISED_TOML, true);
+    let root = fx.root.clone();
+
+    // 1. A parent-only commit makes child2's merge non-fast-forward (a real merge commit).
+    fs::write(fx.parent_wt.join("parent.txt"), "parent\n").unwrap();
+    git(&fx.parent_wt, &["add", "parent.txt"]);
+    git(&fx.parent_wt, &["commit", "-q", "-m", "parent only"]);
+    let job = enqueue_parent_coder(&root);
+
+    // `pre-merge-commit` blocks the first merge mid-merge: it records its own pid, Git's pid
+    // (its parent) and Git's pgid, then waits for the release file (self-watchdog ~120s).
+    let marker = aux.path().join("hook.marker");
+    let release = aux.path().join("hook.release");
+    let hooks = aux.path().join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-merge-commit");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n[ -e '{m}' ] && exit 0\nexec >>'{out}' 2>&1\n\
+             echo \"$$ $PPID $(ps -o pgid= -p $PPID | tr -d ' ')\" > '{m}.tmp' && mv '{m}.tmp' '{m}'\n\
+             i=0; until [ -e '{r}' ] || [ $i -ge 2400 ]; do sleep 0.05; i=$((i+1)); done\nexit 0\n",
+            m = marker.display(),
+            r = release.display(),
+            out = aux.path().join("hook.out").display(),
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(
+        &root,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+
+    // 2. The real CLI, in a process group the test owns; the guard exists before any assertion.
+    // SAFETY: `getpgrp` has no preconditions.
+    let harness_pgid = unsafe { libc::getpgrp() };
+    let cli = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root)
+        .args(["merge", "approve", "child2", "--local"])
+        .env("AB_ACTOR", "director")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let cli_pid = cli.id() as i32;
+    let mut guard = MergeGuard {
+        cli: Some(cli),
+        cli_pgid: cli_pid,
+        harness_pgid,
+        release: release.clone(),
+        marker: marker.clone(),
+    };
+    assert_ne!(cli_pid, harness_pgid, "the CLI leads a test-owned group");
+
+    // 3. Synchronize (recorded, not asserted yet: the negative control must fail at step 5).
+    assert!(
+        wait_until(Duration::from_secs(30), || marker.exists()),
+        "the merge never reached pre-merge-commit"
+    );
+    let ids: Vec<i32> = fs::read_to_string(&marker)
+        .unwrap()
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    let (git_pid, git_pgid) = (ids[1], ids[2]);
+    let diag_switched = wait_until(Duration::from_secs(10), || {
+        WorktreeLock::read_diag(&root, "parent").is_some_and(|d| {
+            d.pid == git_pid as u32 && d.pgid == git_pid as u32 && d.holder == "merge-local"
+        })
+    });
+
+    // 4. SIGKILL the CLI by pid only; its Git child survives mid-merge. Then the leases "expire",
+    // so only the kernel lock can exclude.
+    let mut cli = guard.cli.take().unwrap();
+    cli.kill().unwrap();
+    cli.wait().unwrap();
+    assert!(pid_dead(cli_pid));
+    assert!(!pid_dead(git_pid), "git is still mid-merge");
+    let mut b = board(&root);
+    b.expire_lease_for_tests("merge:ab/parent").unwrap();
+    b.expire_lease_for_tests("worktree-write:parent").unwrap();
+    drop(b);
+
+    // 5. Exclusion while the orphaned Git child lives.
+    assert!(
+        WorktreeLock::try_acquire(&root, "parent")
+            .unwrap()
+            .is_none(),
+        "the orphaned git merge must still hold the parent worktree lock"
+    );
+    let log_path = aux.path().join("supervisor.log");
+    let buffer = Arc::new(autobuild::supervisor::SupervisorLogBuffer::new(1000));
+    let mut sup = autobuild::supervisor::Supervisor::with_log_sink(
+        root.clone(),
+        autobuild::config::Config::load(&root).unwrap(),
+        autobuild::supervisor::SupervisorLogSink::buffered(buffer, log_path.clone()),
+    );
+    sup.startup().unwrap();
+    for _ in 0..3 {
+        sup.tick_once().unwrap();
+    }
+    assert_eq!(coder_turns(&root), 0, "no parent write specialist launches");
+    assert_eq!(job_status(&root, &job), "queued");
+    let out = run_exec(&root, None).unwrap();
+    assert_eq!(out.status, RunStatus::Pending, "{out:?}");
+    let j = journal(&root);
+    assert_eq!(j.parent_state, "pending");
+    assert!(
+        j.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("parent worktree lock"),
+        "{:?}",
+        j.last_error
+    );
+    assert!(parent_wakes(&root).is_empty());
+
+    // 6. Diagnostics and process groups.
+    assert!(
+        diag_switched,
+        "the lock diagnostics named the Git child while it ran"
+    );
+    let log = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        log.contains(&format!("pid {git_pid}")),
+        "the refusal names the Git child: {log}"
+    );
+    assert_eq!(git_pid, git_pgid, "git leads its own process group");
+    assert_ne!(git_pgid, cli_pid);
+    assert_ne!(git_pgid, harness_pgid);
+
+    // 7. Release: Git finishes (or dies on SIGPIPE; either way it exits) and the lock frees.
+    fs::write(&release, "").unwrap();
+    assert!(
+        wait_until(Duration::from_secs(30), || pid_dead(git_pid)),
+        "git never exited after the release"
+    );
+    assert!(lock_free_eventually(&root));
+
+    // Parent sync now acquires the lock and decides on the worktree itself (the parent-only
+    // commit, plus whatever the orphaned merge recorded, makes it a non-lock skip). The journal's
+    // `last_error` still carries the earlier refusal, so assert on the decided outcome instead.
+    board(&root)
+        .conn()
+        .execute("UPDATE build_finalizations SET next_attempt_at = NULL", [])
+        .unwrap();
+    let out = run_exec(&root, None).unwrap();
+    assert_eq!(out.status, RunStatus::Completed, "{out:?}");
+    assert!(
+        matches!(out.parent_sync.as_deref(), Some("diverged" | "dirty")),
+        "{out:?}"
+    );
+    assert_eq!(journal(&root).parent_state, "done");
+
+    // The queued write specialist launches.
+    sup.tick_once().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || coder_turns(&root) == 1),
+        "the parent coder launches once the lock is free"
+    );
+    drop(guard);
+}
+
 /// T-76 fixture for Supervisor admission escalation tests: the child's parent step is completed
 /// first (lock free), so no finalizer pass contends for the lock and only admission can escalate.
 fn admission_fixture() -> Fx {
