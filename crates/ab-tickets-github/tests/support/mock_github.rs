@@ -125,7 +125,8 @@ pub struct MockRepo {
     pub viewer: Option<String>,
     /// Logins `GET /assignees/{login}` accepts (case-insensitive).
     pub assignable: Vec<String>,
-    /// Accept assignee writes but keep none (GitHub's silent drop).
+    /// Accept assignee writes but ignore them, keeping the issue's existing
+    /// assignees (GitHub's silent drop for under-privileged tokens).
     pub drop_assignee_writes: bool,
     /// Dependency POST registers the edge but answers 422.
     pub dependency_post_race: bool,
@@ -768,11 +769,12 @@ impl MockRepo {
     }
 
     /// The assignees GitHub keeps from a write: assignable logins only, or
-    /// none at all with `drop_assignee_writes`.
+    /// `None` (the write is ignored, existing assignees kept) with
+    /// `drop_assignee_writes`.
     fn accepted_assignees(&self, body: &Value) -> Option<Vec<String>> {
         let sent = body.get("assignees").and_then(Value::as_array)?;
         if self.drop_assignee_writes {
-            return Some(Vec::new());
+            return None;
         }
         Some(
             sent.iter()

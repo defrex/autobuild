@@ -46,11 +46,34 @@ pub fn missing_logins(wanted: &[String], got: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// `-32004` naming the logins GitHub silently dropped.
-pub fn dropped_assignees(op: &str, issue: &Issue, dropped: &[String]) -> AdapterError {
+/// Verifies GitHub applied an assignee write exactly: the returned set must
+/// equal the sent set (case-insensitive). Dropped additions and ignored
+/// removals or clears are both `-32004`, since GitHub silently ignores
+/// assignee writes it does not permit.
+pub fn verify_assignees(op: &str, issue: &Issue, sent: &[String]) -> Result<(), AdapterError> {
+    let got = issue.assignee_logins();
+    let dropped = missing_logins(sent, &got);
+    let kept = missing_logins(&got, sent);
+    if dropped.is_empty() && kept.is_empty() {
+        Ok(())
+    } else {
+        Err(assignee_mismatch(op, issue, &dropped, &kept))
+    }
+}
+
+/// `-32004` naming the logins GitHub silently dropped and those it failed
+/// to remove.
+fn assignee_mismatch(op: &str, issue: &Issue, dropped: &[String], kept: &[String]) -> AdapterError {
+    let mut what = Vec::new();
+    if !dropped.is_empty() {
+        what.push(format!("dropped assignee(s) {}", dropped.join(", ")));
+    }
+    if !kept.is_empty() {
+        what.push(format!("did not remove assignee(s) {}", kept.join(", ")));
+    }
     AdapterError::auth(format!(
-        "github {op}: GitHub dropped assignee(s) {} on {} ({}); the token needs triage/push access and the users must be assignable",
-        dropped.join(", "),
+        "github {op}: GitHub {} on {} ({}); the token needs triage/push access and the users must be assignable",
+        what.join(" and "),
         fmt_id(issue.number),
         issue.html_url
     ))
@@ -215,6 +238,39 @@ mod tests {
             let e = check_login_form(bad).unwrap_err();
             assert_eq!(e.code, ab_ticket_protocol::ERR_INVALID_INPUT, "{bad}");
         }
+    }
+
+    #[test]
+    fn verify_assignees_requires_exact_set() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let with = |logins: &[&str]| {
+            let mut i = ready(1, &[], logins);
+            i.html_url = "https://github.com/o/r/issues/1".into();
+            i
+        };
+        assert!(verify_assignees("update", &with(&["Alice"]), &s(&["alice"])).is_ok());
+        assert!(verify_assignees("update", &with(&[]), &s(&[])).is_ok());
+        let e = verify_assignees("update", &with(&["octocat"]), &s(&[])).unwrap_err();
+        assert_eq!(e.code, ab_ticket_protocol::ERR_AUTH_OR_PERMISSION);
+        assert!(
+            e.message
+                .contains("did not remove assignee(s) octocat on #1"),
+            "{}",
+            e.message
+        );
+        let e = verify_assignees("update", &with(&["alice", "bob"]), &s(&["alice"])).unwrap_err();
+        assert!(
+            e.message.contains("did not remove assignee(s) bob on #1"),
+            "{}",
+            e.message
+        );
+        let e = verify_assignees("update", &with(&["bob"]), &s(&["alice"])).unwrap_err();
+        assert!(
+            e.message
+                .contains("dropped assignee(s) alice and did not remove assignee(s) bob on #1"),
+            "{}",
+            e.message
+        );
     }
 
     #[test]

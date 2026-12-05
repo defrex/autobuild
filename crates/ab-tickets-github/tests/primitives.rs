@@ -378,6 +378,54 @@ fn a4_dropped_assignees_are_auth_errors() {
 }
 
 #[test]
+fn a4b_ignored_clear_is_auth_error() {
+    let mut m = MockRepo::new();
+    m.add_open("x", &[]);
+    m.assign(1, &["octocat"]);
+    m.drop_assignee_writes = true;
+    let mut t = start(m);
+    let (code, msg, _) = t.err("ticket.update", json!({"id": "#1", "assignees": []}));
+    assert_eq!(code, ERR_AUTH_OR_PERMISSION);
+    assert!(
+        msg.contains("did not remove assignee(s) octocat on #1")
+            && msg.contains("https://github.com/octo/widgets/issues/1"),
+        "{msg}"
+    );
+    let p = t.m().requests("PATCH", "/issues/1");
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].body, Some(json!({"assignees": []})));
+}
+
+#[test]
+fn a4c_ignored_subset_replacement_is_auth_error() {
+    let mut m = MockRepo::new();
+    m.assignable
+        .extend(["alice".to_string(), "bob".to_string()]);
+    m.add_open("x", &[]);
+    m.assign(1, &["alice", "bob"]);
+    m.drop_assignee_writes = true;
+    let mut t = start(m);
+    let (code, msg, _) = t.err("ticket.update", json!({"id": "#1", "assignees": ["alice"]}));
+    assert_eq!(code, ERR_AUTH_OR_PERMISSION);
+    assert!(
+        msg.contains("did not remove assignee(s) bob on #1"),
+        "{msg}"
+    );
+    assert!(!msg.contains("dropped"), "{msg}");
+
+    // A replacement that neither adds nor removes as asked names both sides.
+    let (code, msg, _) = t.err(
+        "ticket.update",
+        json!({"id": "#1", "assignees": ["octocat"]}),
+    );
+    assert_eq!(code, ERR_AUTH_OR_PERMISSION);
+    assert!(
+        msg.contains("dropped assignee(s) octocat and did not remove assignee(s) alice, bob on #1"),
+        "{msg}"
+    );
+}
+
+#[test]
 fn a5_me_failures() {
     let mut m = MockRepo::new();
     m.viewer = None;

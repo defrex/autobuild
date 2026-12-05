@@ -15,7 +15,7 @@ use ab_ticket_protocol::{
 };
 use serde_json::json;
 
-use crate::assignees::{check_login_form, dropped_assignees, missing_logins};
+use crate::assignees::{check_login_form, verify_assignees};
 use crate::error::AdapterError;
 use crate::github::{GitHubRepo, is_http};
 use crate::ids::{fmt_id, parse_id};
@@ -161,10 +161,7 @@ impl Ctx {
             return Err(dropped_labels(op, &resp));
         }
         if let Some(sent) = &patch.assignees {
-            let missing = missing_logins(sent, &resp.assignee_logins());
-            if !missing.is_empty() {
-                return Err(dropped_assignees(op, &resp, &missing));
-            }
+            verify_assignees(op, &resp, sent)?;
         }
         Ok(resp)
     }
@@ -374,10 +371,7 @@ impl Ctx {
                 created.html_url
             )));
         }
-        let missing = missing_logins(&assignees, &created.assignee_logins());
-        if !missing.is_empty() {
-            return Err(dropped_assignees("create", &created, &missing));
-        }
+        verify_assignees("create", &created, &assignees)?;
         let left_in = if staged || status.is_closed() {
             Status::Triage
         } else {
