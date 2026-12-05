@@ -1784,9 +1784,25 @@ pub fn compose_lead_prompt(
             .rev()
             .take(10)
             .map(|j| {
+                let status = if j.status == "interrupted" {
+                    format!(
+                        "interrupted (resumable — ab spawn {}; --fresh to restart)",
+                        j.role
+                    )
+                } else {
+                    j.status.clone()
+                };
+                let lineage = match (j.retry_mode.as_deref(), j.retry_of_job_id.as_deref()) {
+                    (Some("resume"), Some(prev)) => format!(" ↻ resumes {prev}"),
+                    (Some("fresh_retry"), Some(prev)) => {
+                        format!(" ⟲ fresh retry of {prev} (resume failed)")
+                    }
+                    (Some(_), Some(prev)) => format!(" → fresh continuation of {prev}"),
+                    _ => String::new(),
+                };
                 format!(
-                    "- {} role=`{}` status=`{}` exit={:?}",
-                    j.id, j.role, j.status, j.exit_code
+                    "- {} role=`{}` status=`{status}` exit={:?}{lineage}",
+                    j.id, j.role, j.exit_code
                 )
             })
             .collect::<Vec<_>>()
