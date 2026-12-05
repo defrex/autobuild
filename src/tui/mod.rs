@@ -1369,7 +1369,7 @@ mod tests {
     #[test]
     fn feed_mode_pins_channel_summary_above_scrollable_messages_across_scroll_positions() {
         use crate::board::CommandResultRecord;
-        use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
         use tempfile::TempDir;
 
         let dir = TempDir::new().unwrap();
@@ -1565,9 +1565,29 @@ mod tests {
             "MSG-01 missing after `g`:\n{msg_rows_top:?}"
         );
 
-        // 5. `G` jumps back to bottom, and mouse ScrollDown from near-bottom re-enables follow_bottom.
-        app.handle_key(parse_key_sequence("G").unwrap()[0]);
-        assert!(app.feed_follow_bottom);
+        // Regression (T-32): `G` / Shift+G no longer jump to bottom; both are no-ops in the View.
+        assert!(app.feed_max_scroll > 0);
+        for g in [
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+        ] {
+            app.handle_key(g);
+            assert_eq!(app.feed_scroll, 0, "{g:?} must not scroll the feed");
+            assert!(!app.feed_follow_bottom, "{g:?} must not re-enable follow");
+        }
+
+        // 5. PageDown returns to bottom, and mouse ScrollDown from near-bottom re-enables
+        //    follow_bottom.
+        for _ in 0..20 {
+            if app.feed_follow_bottom {
+                break;
+            }
+            app.handle_key(parse_key_sequence("PageDown").unwrap()[0]);
+        }
+        assert!(
+            app.feed_follow_bottom,
+            "PageDown should reach the feed bottom"
+        );
         let (buf_back, hits_back) = render_test_frame(&mut app, 100, 28);
         let rows_back = pane_inner_rows(&buf_back, view_rect);
         assert!(
@@ -2062,7 +2082,7 @@ mod tests {
                 "missing GFM table header rule `┼` after scrolling @director chat at {w}x{h}:\n{build_mid}"
             );
 
-            // Scroll `@director` chat to top via mouse wheel up, then back to bottom via `G`.
+            // Scroll `@director` chat to top via mouse wheel up, then back to bottom via PageDown.
             for _ in 0..30 {
                 app.handle_mouse(
                     MouseEvent {
@@ -2105,11 +2125,21 @@ mod tests {
             }
 
             app.focus = FocusPane::DirectorChat;
-            app.handle_key(parse_key_sequence("G").unwrap()[0]);
+            let page_down = parse_key_sequence("PageDown").unwrap()[0];
+            for _ in 0..40 {
+                if app.director_chat_follow_bottom {
+                    break;
+                }
+                app.handle_key(page_down);
+            }
+            assert!(
+                app.director_chat_follow_bottom,
+                "PageDown should reach @director chat bottom at {w}x{h}"
+            );
             let (build_back_bottom, _) = render_app_text(&app, w, h);
             assert!(
                 build_back_bottom.contains("DIRECTOR_CHAT_BOTTOM_MARKER"),
-                "`G` should jump @director chat back to bottom at {w}x{h}:\n{build_back_bottom}"
+                "PageDown should return @director chat to bottom at {w}x{h}:\n{build_back_bottom}"
             );
 
             // 2. Feed mode: open `#build-t-20-markdown-demo` (Enter on the single build).
@@ -2174,12 +2204,21 @@ mod tests {
                 "ANSI CSI params leaked from fenced code block at {w}x{h}:\n{feed_mid}"
             );
 
-            // Jump back to bottom with `G`.
-            app.handle_key(parse_key_sequence("G").unwrap()[0]);
+            // Return to bottom with PageDown.
+            for _ in 0..40 {
+                if app.feed_follow_bottom {
+                    break;
+                }
+                app.handle_key(page_down);
+            }
+            assert!(
+                app.feed_follow_bottom,
+                "PageDown should reach Feed bottom at {w}x{h}"
+            );
             let (feed_end, _) = render_app_text(&app, w, h);
             assert!(
                 feed_end.contains("FEED_REPLY_BOTTOM_MARKER"),
-                "`G` should jump Feed back to bottom at {w}x{h}:\n{feed_end}"
+                "PageDown should return Feed to bottom at {w}x{h}:\n{feed_end}"
             );
         }
 

@@ -1155,17 +1155,6 @@ impl App {
                     }
                     return AppAction::None;
                 }
-                KeyCode::Char('G') => {
-                    match self.focus {
-                        FocusPane::Briefing => self.briefing_scroll = self.briefing_max_scroll,
-                        FocusPane::DirectorChat => {
-                            self.director_chat_follow_bottom = true;
-                            self.director_chat_scroll = self.director_chat_max_scroll;
-                        }
-                        _ => {}
-                    }
-                    return AppAction::None;
-                }
                 _ => {}
             }
         }
@@ -1271,12 +1260,6 @@ impl App {
                     if self.feed_modal_focus == FeedModalFocus::View {
                         self.feed_follow_bottom = false;
                         self.feed_scroll = 0;
-                    }
-                    return AppAction::None;
-                }
-                KeyCode::Char('G') => {
-                    if self.feed_modal_focus == FeedModalFocus::View {
-                        self.feed_follow_bottom = true;
                     }
                     return AppAction::None;
                 }
@@ -2050,6 +2033,38 @@ mod tests {
 
     fn key_with(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         make_key(code, modifiers)
+    }
+
+    /// T-32: `G` (headless) and Shift+G (real terminals) no longer jump to bottom in the
+    /// Briefing or `@director` chat panes; both fall through as no-ops.
+    #[test]
+    fn shift_g_is_not_bound_in_main_scroll_panes() {
+        let g_keys = [
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+        ];
+
+        let mut app = App::new(None, None);
+        app.focus = FocusPane::Briefing;
+        app.briefing_max_scroll = 20;
+        app.briefing_scroll = 3;
+        for g in g_keys {
+            assert_eq!(app.handle_key(g), AppAction::None);
+            assert_eq!(app.briefing_scroll, 3, "{g:?} must not scroll Briefing");
+            assert_eq!(app.focus, FocusPane::Briefing);
+        }
+
+        let mut app = App::new(None, None);
+        app.focus = FocusPane::DirectorChat;
+        app.director_chat_max_scroll = 20;
+        app.director_chat_follow_bottom = false;
+        app.director_chat_scroll = 3;
+        for g in g_keys {
+            assert_eq!(app.handle_key(g), AppAction::None);
+            assert_eq!(app.director_chat_scroll, 3, "{g:?} must not scroll chat");
+            assert!(!app.director_chat_follow_bottom, "{g:?} must not follow");
+            assert_eq!(app.focus, FocusPane::DirectorChat);
+        }
     }
 
     #[test]

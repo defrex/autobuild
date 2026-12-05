@@ -1282,7 +1282,7 @@ fn render_director_chat_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mu
         Padding::horizontal(1)
     };
     let pane_hints = if focused && app.director_chat_max_scroll > 0 {
-        "↑/↓ scroll · G bottom"
+        "↑/↓ scroll"
     } else {
         ""
     };
@@ -1754,7 +1754,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
 
             let mut hint_parts: Vec<&str> = Vec::new();
             if focused && app.feed_max_scroll > 0 {
-                hint_parts.push("↑/↓ scroll · G bottom");
+                hint_parts.push("↑/↓ scroll");
             }
             if active_receipt.is_some() {
                 hint_parts.push(if show_receipt {
@@ -1889,7 +1889,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 "r raw"
             };
             let pane_hints = if focused && app.feed_max_scroll > 0 {
-                format!("↑/↓ scroll · G bottom · {raw_hint}")
+                format!("↑/↓ scroll · {raw_hint}")
             } else {
                 raw_hint.to_string()
             };
@@ -4000,7 +4000,7 @@ mod tests {
         assert!(!zoomed.contains("Builds ("));
     }
 
-    const SCROLL_HINTS: &str = "↑/↓ scroll · G bottom";
+    const SCROLL_HINTS: &str = "↑/↓ scroll";
 
     /// Returns the chat pane's bottom border row (directly above the composer title) and its y.
     fn chat_footer_row(buf: &ratatui::buffer::Buffer) -> (String, u16) {
@@ -4213,12 +4213,21 @@ mod tests {
             "{footer}"
         );
 
+        // 24 cols (22 available): compact presence 8 + gap 1 + padded hints 12 = 21 still fits.
+        let buf = render_app_buffer(&app, 24, 30);
+        let (footer, _) = chat_footer_row(&buf);
+        assert!(footer.contains(" ○ idle "), "w=24: {footer}");
+        assert!(
+            footer.contains(&format!(" {SCROLL_HINTS} ")),
+            "w=24: {footer}"
+        );
+
         // ~20 cols: presence kept, hints dropped entirely (no partial fragments).
-        for width in [20u16, 24] {
+        for width in [20u16, 22] {
             let buf = render_app_buffer(&app, width, 30);
             let (footer, _) = chat_footer_row(&buf);
             assert!(footer.contains(" ○ idle "), "w={width}: {footer}");
-            for frag in ["↑", "scroll", "bottom", "last seen"] {
+            for frag in ["↑", "scroll", "last seen"] {
                 assert!(!footer.contains(frag), "w={width}: `{frag}` in {footer}");
             }
         }
