@@ -923,8 +923,16 @@ impl Supervisor {
             // The finalizer runs against a config snapshot: restart it on reload.
             f.stop_and_join();
             self.start_finalizer();
-            // The forge watch holds the old finalizer's nudge sender: restart it too.
-            self.stop_forge_watch();
+            // The forge watch holds the old finalizer's nudge sender: restart it too
+            // (`sync_forge_watch` respawns it unless the provider switched to local).
+            if self.forge_watch.is_some() {
+                self.stop_forge_watch();
+                if !self.config.forge.is_enabled() {
+                    self.log_sink.log(
+                        "[ab up] stopped forge adapter watch (forge.provider switched to local)",
+                    );
+                }
+            }
         }
         self.sync_ticket_watch();
         self.sync_forge_watch();

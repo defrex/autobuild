@@ -2547,3 +2547,89 @@ fn forge_routing_and_finalizer_respect_supervisor_ownership() {
     assert!(!wt.exists());
     assert_eq!(count_msgs(&root, "build-feat", "CI failed"), 1);
 }
+
+fn pid_alive(pid: i32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        // SAFETY: signal 0 only probes existence.
+        Err(_) => unsafe { libc::kill(pid, 0) == 0 },
+    }
+}
+
+/// F15.
+#[test]
+fn watch_restarts_with_backoff_recovers_from_oversized_line_and_hot_reloads() {
+    let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&[]);
+    let pid_file = root.join("forge.pid");
+    let events = forge_supervised_config(&root, &["--pid-file", pid_file.to_str().unwrap()]);
+    let log = root.join("sup-f15.log");
+    let _sup = RunningSupervisor::start_with_log(&root, Some(log.clone()));
+    assert!(wait_until(Duration::from_secs(20), || !traced_requests(
+        &trace,
+        "watch.start"
+    )
+    .is_empty()));
+
+    // Crash ⇒ a second handshake, then routing resumes.
+    append_jsonl(&events, &json!({"action": "crash"}));
+    append_jsonl(
+        &events,
+        &ci_event("failed", "h1", &[("lint", "https://ci/1")]),
+    );
+    assert!(wait_until(Duration::from_secs(20), || traced_requests(
+        &trace,
+        "initialize"
+    )
+    .len()
+        >= 2));
+    assert!(wait_until(Duration::from_secs(20), || count_msgs(
+        &root,
+        "build-feat",
+        "CI failed on PR #42 at `h1`"
+    ) == 1));
+
+    // Oversized line ⇒ protocol error logged, the next event still processed.
+    append_jsonl(&events, &json!({"action": "oversized_line"}));
+    append_jsonl(
+        &events,
+        &ci_event("failed", "h2", &[("lint", "https://ci/1")]),
+    );
+    assert!(wait_until(Duration::from_secs(30), || count_msgs(
+        &root,
+        "build-feat",
+        "at `h2`"
+    ) == 1));
+    assert!(wait_until(Duration::from_secs(5), || {
+        let l = fs::read_to_string(&log).unwrap_or_default();
+        l.contains("oversized") || l.contains("protocol error")
+    }));
+
+    // Hot reload: a changed poll interval restarts the watch with the new init config.
+    let mut cfg = fs::read_to_string(root.join("autobuild.toml")).unwrap();
+    cfg.push_str("poll_interval_seconds = 17\n");
+    write_config(&root, &cfg);
+    assert!(wait_until(Duration::from_secs(20), || {
+        traced_requests(&trace, "initialize")
+            .iter()
+            .any(|v| v["params"]["config"]["poll_interval_seconds"] == 17)
+    }));
+
+    // Switch to provider = local ⇒ the adapter is gone.
+    let pid: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let local = cfg.split("\n[forge]").next().unwrap().to_string();
+    write_config(&root, &local);
+    assert!(
+        wait_until(Duration::from_secs(20), || fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("stopped forge adapter watch")),
+        "{local}\n---\n{}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pid_alive(pid)));
+}
