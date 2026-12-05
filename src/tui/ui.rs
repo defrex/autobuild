@@ -7516,6 +7516,37 @@ mod tests {
     }
 
     #[test]
+    fn briefing_indented_paragraph_continuation_stays_clickable_on_both_surfaces() {
+        // Regression (d): the indented line continues the marker's paragraph (indented code
+        // cannot interrupt a paragraph), so the marker is body text and T-42 stays a link.
+        for (briefing, color) in [
+            ("FYI\n    [T-42](ticket:T-42)\n", Color::Cyan),
+            ("NEEDS YOUR INPUT\n    [T-42](ticket:T-42)\n", Color::Red),
+        ] {
+            let app = briefing_app(briefing);
+            for surface in PinnedSurface::ALL {
+                let (buf, hits) = render_pinned(&app, surface, Rect::new(0, 0, 62, 12));
+                assert_eq!(
+                    link_texts(&buf, &hits, &surface.owner()),
+                    pairs(&[("T-42", "T-42")]),
+                    "{surface:?} {briefing:?}"
+                );
+                let text = buffer_to_string(&buf);
+                assert!(!text.contains("ticket:"), "{surface:?}:\n{text}");
+                let y = hits.ticket_links[0].rect.y;
+                for x in 0..buf.area.width {
+                    let cell = buf.cell((x, y)).unwrap();
+                    assert!(
+                        !(cell.fg == color && cell.modifier.contains(Modifier::BOLD)),
+                        "{surface:?}: heading cell on row {y}: {:?}",
+                        row_text(&buf, y)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn briefing_wrapped_link_scroll_and_narrow_panes_record_exact_visible_cells() {
         let app = briefing_app("FYI\n- see [a deliberately long label](ticket:T-9)");
         for surface in PinnedSurface::ALL {

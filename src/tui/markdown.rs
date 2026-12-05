@@ -332,9 +332,85 @@ fn briefing_marker_ineligible_lines(text: &str) -> Vec<bool> {
     mask
 }
 
+/// Events whose presence may legitimately differ between the full parse and a section's
+/// own parse: containers opened before a cut (or reopened after it) and line breaks.
+fn is_section_context_event(event: &Event<'_>) -> bool {
+    matches!(
+        event,
+        Event::SoftBreak
+            | Event::HardBreak
+            | Event::Start(Tag::Paragraph | Tag::List(_) | Tag::Item | Tag::BlockQuote(_))
+            | Event::End(
+                TagEnd::Paragraph | TagEnd::List(_) | TagEnd::Item | TagEnd::BlockQuote(_)
+            )
+    )
+}
+
+/// True when parsing `text[region]` on its own yields the same leaf events (text, code,
+/// links, code/HTML blocks, headings, tables, …) at the same source offsets as the full parse
+/// `full` does for that region, i.e. cutting the briefing at the region's edges does not
+/// change how its lines are interpreted.
+fn region_parses_like_full<'a>(
+    text: &'a str,
+    full: &[(Event<'a>, Range<usize>)],
+    region: Range<usize>,
+) -> bool {
+    let mut expected = full.iter().filter(|(_, r)| region.contains(&r.start));
+    let mut actual = Parser::new_ext(&text[region.clone()], parser_options())
+        .into_offset_iter()
+        .filter(|(event, _)| !is_section_context_event(event));
+    loop {
+        match (expected.next(), actual.next()) {
+            (None, None) => return true,
+            (Some((want, want_range)), Some((got, got_range)))
+                if *want == got
+                    && want_range.start == got_range.start + region.start
+                    && want_range.end == got_range.end + region.start => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Line indices of the marker lines the briefing is split at. A marker line is a cut only
+/// when it is eligible (see [`briefing_marker_ineligible_lines`]) and every resulting section
+/// body parses on its own exactly as it does inside the full document: e.g. in
+/// `FYI\n    [T-42](ticket:T-42)` the indented line continues the `FYI` paragraph, but on
+/// its own it would be an indented code block, so `FYI` stays body text. A section that
+/// diverges drops the cut that starts it (the preamble drops the first cut) and the check
+/// repeats until every section agrees.
+fn briefing_cuts(text: &str, lines: &[Range<usize>]) -> Vec<usize> {
+    let ineligible = briefing_marker_ineligible_lines(text);
+    let mut cuts: Vec<usize> = (0..lines.len())
+        .filter(|&i| !ineligible[i] && briefing_marker(&text[lines[i].clone()]).is_some())
+        .collect();
+    if cuts.is_empty() {
+        return cuts;
+    }
+    let full: Vec<(Event<'_>, Range<usize>)> = Parser::new_ext(text, parser_options())
+        .into_offset_iter()
+        .filter(|(event, _)| !is_section_context_event(event))
+        .collect();
+    'check: while !cuts.is_empty() {
+        let mut start = 0usize;
+        for k in 0..cuts.len() {
+            if !region_parses_like_full(text, &full, start..lines[cuts[k]].start) {
+                cuts.remove(k.saturating_sub(1));
+                continue 'check;
+            }
+            start = lines[cuts[k]].end;
+        }
+        if !region_parses_like_full(text, &full, start..text.len()) {
+            cuts.pop();
+            continue 'check;
+        }
+        break;
+    }
+    cuts
+}
+
 /// Renders the Director's `#general` briefing: CommonMark block context is kept across the
-/// whole text, which is split into sections at eligible marker lines (see
-/// [`briefing_marker_ineligible_lines`]). Marker lines render as Red (`NEEDS…`) or Cyan
+/// whole text, which is split into sections at marker lines whose cut keeps every section
+/// parsing as in the full document (see [`briefing_cuts`]). Marker lines render as Red (`NEEDS…`) or Cyan
 /// (`FYI…`) bold headings, and each section body as indented Markdown (White with Yellow
 /// ordered-list markers under `NEEDS`, Gray elsewhere), pre-wrapped to `width`.
 pub(crate) fn render_briefing_linked(text: &str, width: usize) -> LinkedLines {
@@ -353,15 +429,12 @@ pub(crate) fn render_briefing_linked(text: &str, width: usize) -> LinkedLines {
     }
 
     let lines = source_line_ranges(text);
-    let ineligible = briefing_marker_ineligible_lines(text);
     let mut out = LinkedLines::default();
     let mut section = BriefingSection::Preamble;
     let mut heading: Option<usize> = None;
     let mut body_start = 0usize;
-    for (idx, range) in lines.iter().enumerate() {
-        if ineligible[idx] {
-            continue;
-        }
+    for idx in briefing_cuts(text, &lines) {
+        let range = &lines[idx];
         let Some(next) = briefing_marker(&text[range.clone()]) else {
             continue;
         };
@@ -3600,6 +3673,46 @@ mod tests {
     }
 
     #[test]
+    fn briefing_cut_never_turns_paragraph_continuation_into_code() {
+        // Regression (d): indented code cannot interrupt a paragraph, so the indented line
+        // continues the marker's paragraph and the marker stays body text.
+        for (input, color) in [
+            ("FYI\n    [T-42](ticket:T-42)\n", Color::Cyan),
+            ("NEEDS YOUR INPUT\n    [T-42](ticket:T-42)\n", Color::Red),
+            ("FYI\n    [T-42](ticket:T-42)", Color::Cyan),
+            (
+                &crlf("NEEDS YOUR INPUT\n    [T-42](ticket:T-42)\n"),
+                Color::Red,
+            ),
+        ] {
+            let out = render_briefing_linked(input, 80);
+            assert_eq!(out.targets, vec!["T-42"], "{input:?}");
+            assert_segs_match(&out, &[("T-42", "T-42")]);
+            assert!(!has_heading(&out, color), "{input:?}");
+            assert!(!briefing_text(&out).contains("ticket:"), "{input:?}");
+        }
+
+        // An earlier, safe cut is kept.
+        let out = render_briefing_linked(
+            "NEEDS YOUR INPUT\n1. a\n\nFYI\n    [T-42](ticket:T-42)\n",
+            80,
+        );
+        assert_eq!(out.targets, vec!["T-42"]);
+        assert_segs_match(&out, &[("T-42", "T-42")]);
+        assert!(has_heading(&out, Color::Red));
+        assert!(!has_heading(&out, Color::Cyan));
+
+        // Ordinary continuation lines still split under the heading.
+        let out = render_briefing_linked("FYI\nThe build [T-7](ticket:T-7) merged.\n- b", 80);
+        assert_eq!(
+            lines_text(&out.lines),
+            vec!["FYI", "  The build T-7 merged.", "  • b"]
+        );
+        assert!(has_heading(&out, Color::Cyan));
+        assert_segs_match(&out, &[("T-7", "T-7")]);
+    }
+
+    #[test]
     fn briefing_sections_never_change_full_document_link_detection() {
         let corpus = [
             "NEEDS YOUR INPUT\n1. x\nFYI `\n[T-42](ticket:T-42)\n`",
@@ -3617,6 +3730,13 @@ mod tests {
             "    FYI [T-42](ticket:T-42)\n",
             "NEEDS YOUR INPUT\n1. x\n\n       FYI [T-42](ticket:T-42)\n",
             "<div>\nFYI [T-42](ticket:T-42)\n</div>\n",
+            // Cuts that would change how the following lines parse.
+            "FYI\n    [T-42](ticket:T-42)\n",
+            "NEEDS YOUR INPUT\n    [T-42](ticket:T-42)\n",
+            "NEEDS YOUR INPUT\n1. a\n\nFYI\n    [T-42](ticket:T-42)\n",
+            "10. x\n\n    FYI\n\n    [T-1](ticket:T-1)",
+            "FYI\n<foo>\n[T-1](ticket:T-1)",
+            "NEEDS INPUT\n1. [x]\nFYI\n- y\n\n[x]: ticket:T-1",
         ];
         for input in corpus {
             let full = render_markdown_linked(input, "", 80, MarkdownOptions::default());
