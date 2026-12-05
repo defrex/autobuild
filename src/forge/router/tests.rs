@@ -1,1 +1,314 @@
+use std::cell::RefCell;
 
+use ab_forge_protocol::{
+    CiState, DiagnosticLevel, EventCiStatus, EventDiagnostic, EventPrClosed, EventPrReview,
+    FailedCheck, ForgeEvent, ReviewKind, ReviewState,
+};
+use tempfile::TempDir;
+
+use super::*;
+use crate::board::queries::parse_mentions;
+
+fn setup() -> (TempDir, Board, Build) {
+    let dir = TempDir::new().unwrap();
+    let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+    let build = board
+        .create_build("feat", None, "main", "ab/feat", "/tmp/nowhere", None, 50)
+        .unwrap();
+    (dir, board, build)
+}
+
+struct Harness {
+    config: Config,
+    logs: RefCell<Vec<String>>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self {
+            config: Config::default(),
+            logs: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+fn route(
+    board: &mut Board,
+    h: &Harness,
+    guard: Option<&str>,
+    diag: &mut DiagState,
+    ev: ForgeEvent,
+) -> RouteOutcome {
+    let log = |l: String| h.logs.borrow_mut().push(l);
+    let ctx = RouteCtx {
+        repo_root: Path::new("/tmp"),
+        config: &h.config,
+        guard,
+        adapter_name: "fake",
+        nudge: None,
+        log: &log,
+    };
+    route_event(board, &ctx, diag, &ev).unwrap()
+}
+
+fn bodies(board: &Board, channel: &str) -> Vec<String> {
+    board
+        .read_messages(Some(channel), None, None, 100)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.body)
+        .collect()
+}
+
+fn wake_count(board: &Board, target: &str) -> i64 {
+    board
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE target = ?1",
+            [target],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+const EVIL: &str = "@director @lead:other @user x@director (@director) `@director` [@director](https://e/@director)\n@lead:other";
+
+fn review(event_id: &str, bot: bool, text: &str) -> ForgeEvent {
+    ForgeEvent::PrReview(EventPrReview {
+        branch: "ab/feat".into(),
+        pr_number: Some(42),
+        event_id: event_id.into(),
+        kind: ReviewKind::Review,
+        state: Some(ReviewState::ChangesRequested),
+        author: text.into(),
+        author_is_bot: bot,
+        body_excerpt: text.into(),
+        url: Some(format!("https://forge.example/{text}")),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn review_neutralizes_mentions_dedupes_and_suppresses_bots() {
+    let (_d, mut board, _b) = setup();
+    let h = Harness::new();
+    let mut diag = DiagState::default();
+    assert_eq!(
+        route(&mut board, &h, None, &mut diag, review("e1", false, EVIL)),
+        RouteOutcome::Routed
+    );
+    route(&mut board, &h, None, &mut diag, review("e1", false, EVIL));
+    route(
+        &mut board,
+        &h,
+        None,
+        &mut diag,
+        review("bot1", true, "bot says hi"),
+    );
+    let posts = bodies(&board, "build-feat");
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(parse_mentions(&posts[0]), vec!["lead:feat".to_string()]);
+    assert_eq!(wake_count(&board, "director"), 0);
+    assert_eq!(wake_count(&board, "lead:other"), 0);
+    assert_eq!(wake_count(&board, "lead:feat"), 1);
+    // Bot event recorded without a post: toggling the setting later never replays it.
+    assert!(board.forge_event_seen("review:42:bot1").unwrap());
+}
+
+#[test]
+fn ci_status_posts_once_per_key_and_merges_when_ready() {
+    let (_d, mut board, b) = setup();
+    let h = Harness::new();
+    let mut diag = DiagState::default();
+    let ci = |state: CiState, sha: &str| {
+        ForgeEvent::CiStatus(EventCiStatus {
+            branch: "ab/feat".into(),
+            pr_number: Some(42),
+            head_sha: sha.into(),
+            state,
+            failed_checks: vec![FailedCheck {
+                name: EVIL.into(),
+                url: Some("https://ci/@director".into()),
+                conclusion: None,
+            }],
+            ..Default::default()
+        })
+    };
+    route(
+        &mut board,
+        &h,
+        None,
+        &mut diag,
+        ci(CiState::Pending, "aaaa"),
+    );
+    assert!(bodies(&board, "build-feat").is_empty());
+    route(&mut board, &h, None, &mut diag, ci(CiState::Failed, "aaaa"));
+    route(&mut board, &h, None, &mut diag, ci(CiState::Failed, "aaaa"));
+    let posts = bodies(&board, "build-feat");
+    assert_eq!(posts.len(), 1);
+    assert_eq!(parse_mentions(&posts[0]), vec!["lead:feat".to_string()]);
+    board
+        .conn()
+        .execute(
+            "UPDATE builds SET status = 'ready_to_merge' WHERE id = ?1",
+            [&b.id],
+        )
+        .unwrap();
+    route(&mut board, &h, None, &mut diag, ci(CiState::Passed, "bbbb"));
+    let merges = bodies(&board, "merges");
+    assert_eq!(merges.len(), 1);
+    assert!(merges[0].starts_with("@director CI passed on PR #42"));
+    let fresh = board.get_build_by_slug("feat").unwrap().unwrap();
+    assert_eq!(fresh.pr_head_sha.as_deref(), Some("bbbb"));
+    assert_eq!(fresh.pr_number, Some(42));
+}
+
+#[test]
+fn pr_closed_sets_state_and_posts_once() {
+    let (_d, mut board, _b) = setup();
+    let h = Harness::new();
+    let mut diag = DiagState::default();
+    let ev = || {
+        ForgeEvent::PrClosed(EventPrClosed {
+            branch: "ab/feat".into(),
+            pr_number: Some(42),
+            closed_by: Some("@director".into()),
+            closed_at: Some("t1".into()),
+            ..Default::default()
+        })
+    };
+    // The PR must be linked for the state to be meaningful.
+    board
+        .set_build_pr(
+            "feat",
+            crate::board::forge::PrLinkUpdate::Set {
+                url: None,
+                number: Some(42),
+            },
+        )
+        .unwrap();
+    route(&mut board, &h, None, &mut diag, ev());
+    route(&mut board, &h, None, &mut diag, ev());
+    assert_eq!(bodies(&board, "build-feat").len(), 1);
+    assert_eq!(
+        board
+            .get_build_by_slug("feat")
+            .unwrap()
+            .unwrap()
+            .pr_state
+            .as_deref(),
+        Some("closed")
+    );
+}
+
+fn diag_ev(code: &str, msg: &str) -> ForgeEvent {
+    ForgeEvent::Diagnostic(EventDiagnostic {
+        level: DiagnosticLevel::Error,
+        code: code.into(),
+        message: msg.into(),
+    })
+}
+
+#[test]
+fn diagnostic_episodes_alert_once_per_condition() {
+    let (_d, mut board, _b) = setup();
+    let h = Harness::new();
+    let mut diag = DiagState::default();
+    for _ in 0..3 {
+        route(
+            &mut board,
+            &h,
+            None,
+            &mut diag,
+            diag_ev("upstream_unreachable", "down @director"),
+        );
+    }
+    assert_eq!(bodies(&board, "escalations").len(), 1);
+    route(
+        &mut board,
+        &h,
+        None,
+        &mut diag,
+        diag_ev("auth_error", "bad token"),
+    );
+    assert_eq!(bodies(&board, "escalations").len(), 2);
+    route(
+        &mut board,
+        &h,
+        None,
+        &mut diag,
+        diag_ev("upstream_recovered", "ok"),
+    );
+    let esc = bodies(&board, "escalations");
+    assert_eq!(esc.len(), 3);
+    assert!(
+        esc[2].contains("unreachable") && esc[2].contains("auth"),
+        "{}",
+        esc[2]
+    );
+    route(
+        &mut board,
+        &h,
+        None,
+        &mut diag,
+        diag_ev("upstream_unreachable", "down again"),
+    );
+    assert_eq!(bodies(&board, "escalations").len(), 4);
+    for b in bodies(&board, "escalations") {
+        assert!(parse_mentions(&b).is_empty(), "{b}");
+    }
+}
+
+#[test]
+fn guarded_routing_with_foreign_lease_is_fenced_and_writes_nothing() {
+    let (_d, mut board, _b) = setup();
+    board
+        .conn()
+        .execute(
+            "INSERT INTO leases (resource, holder, expires_at, acquired_at)
+             VALUES ('supervisor', 'sup-foreign', '9999-01-01T00:00:00+00:00', 'x')",
+            [],
+        )
+        .unwrap();
+    let h = Harness::new();
+    let mut diag = DiagState::default();
+    assert_eq!(
+        route(
+            &mut board,
+            &h,
+            Some("sup-mine"),
+            &mut diag,
+            review("e9", false, "hi")
+        ),
+        RouteOutcome::Fenced
+    );
+    assert!(!board.forge_event_seen("review:42:e9").unwrap());
+    assert!(bodies(&board, "build-feat").is_empty());
+}
+
+#[test]
+fn match_precedence_build_id_then_pr_number_then_branch() {
+    let (_d, mut board, b) = setup();
+    let other = board
+        .create_build("other", None, "main", "ab/other", "/tmp/x", None, 50)
+        .unwrap();
+    board
+        .set_build_pr(
+            "other",
+            crate::board::forge::PrLinkUpdate::Set {
+                url: None,
+                number: Some(7),
+            },
+        )
+        .unwrap();
+    let m = |id: Option<&str>, n: Option<u64>, br: &str| {
+        match_build(&board, id, n, br, false)
+            .unwrap()
+            .map(|b| b.slug)
+    };
+    assert_eq!(m(Some(&b.id), Some(7), "ab/other"), Some("feat".into()));
+    assert_eq!(m(None, Some(7), "ab/feat"), Some("other".into()));
+    assert_eq!(m(None, None, "ab/feat"), Some("feat".into()));
+    assert_eq!(m(None, None, "ab/nope"), None);
+    let _ = other;
+}

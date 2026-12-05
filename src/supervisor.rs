@@ -39,6 +39,7 @@ use crate::tickets::protocol::AdapterEvent;
 use crate::tickets::{convert_snapshot_tickets, wire_ticket_to_board};
 
 pub mod finalizer;
+pub mod forge_watch;
 pub mod health_check;
 pub mod lifecycle;
 pub mod orphan;
@@ -268,6 +269,7 @@ pub struct Supervisor {
     log_sink: SupervisorLogSink,
     ticket_watch: Option<TicketWatchWorker>,
     finalizer: Option<finalizer::FinalizerWorker>,
+    forge_watch: Option<forge_watch::ForgeWatchWorker>,
     watch_backoff_bounds: (Duration, Duration),
     watch_backoff_reset_after: Duration,
     /// Count of real ticket adapter watch startup failures (deduplicated or
@@ -297,6 +299,7 @@ impl Supervisor {
             log_sink,
             ticket_watch: None,
             finalizer: None,
+            forge_watch: None,
             watch_backoff_bounds: (DEFAULT_WATCH_MIN_BACKOFF, DEFAULT_WATCH_MAX_BACKOFF),
             watch_backoff_reset_after: DEFAULT_WATCH_BACKOFF_RESET_AFTER,
             watch_startup_failures: Arc::new(AtomicUsize::new(0)),
@@ -327,6 +330,74 @@ impl Supervisor {
     pub fn stop_ticket_watch(&mut self) {
         if let Some(mut worker) = self.ticket_watch.take() {
             worker.stop_and_join();
+        }
+    }
+
+    /// Stops and joins the forge watch worker, if running.
+    pub fn stop_forge_watch(&mut self) {
+        if let Some(mut worker) = self.forge_watch.take() {
+            worker.stop_and_join();
+        }
+    }
+
+    /// Starts, restarts (config change) or stops (provider = local) the forge watch.
+    fn sync_forge_watch(&mut self) {
+        if !self.config.forge.is_enabled() {
+            if self.forge_watch.is_some() {
+                self.stop_forge_watch();
+                self.log_sink
+                    .log("[ab up] stopped forge adapter watch (forge.provider switched to local)");
+            }
+            return;
+        }
+        let Some(holder) = self.holder.clone() else {
+            return;
+        };
+        let desired_key = forge_watch::ForgeWatchConfigKey {
+            base_branch: self.config.base_branch.clone(),
+            forge: self.config.forge.clone(),
+        };
+        if self
+            .forge_watch
+            .as_ref()
+            .is_some_and(|w| w.config_key == desired_key)
+        {
+            return;
+        }
+        if self.forge_watch.is_some() {
+            self.stop_forge_watch();
+            self.log_sink
+                .log("[ab up] restarting forge adapter watch after config change");
+        }
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let params = forge_watch::ForgeWatchParams {
+            repo_root: self.repo_root.clone(),
+            config: self.config.clone(),
+            log_sink: self.log_sink.clone(),
+            stop_signal: Arc::clone(&stop_signal),
+            stop_flag: Arc::clone(&stop_flag),
+            backoff_bounds: self.watch_backoff_bounds,
+            reset_after: self.watch_backoff_reset_after,
+            holder,
+            fenced: Arc::clone(&self.fenced),
+            nudge: self.finalizer.as_ref().map(|f| f.nudger()),
+        };
+        match thread::Builder::new()
+            .name("ab-forge-watch".to_string())
+            .spawn(move || forge_watch::run_forge_watch_loop(params))
+        {
+            Ok(handle) => {
+                self.forge_watch = Some(forge_watch::ForgeWatchWorker {
+                    config_key: desired_key,
+                    stop_signal,
+                    stop_flag,
+                    handle: Some(handle),
+                });
+            }
+            Err(err) => self.log_sink.log(format!(
+                "[ab up] warning: failed to spawn forge watch thread: {err}"
+            )),
         }
     }
 
@@ -785,6 +856,7 @@ impl Supervisor {
             ));
         }
         self.stop_ticket_watch();
+        self.stop_forge_watch();
         if let Some(f) = self.finalizer.take() {
             f.stop_and_join();
         }
@@ -848,8 +920,11 @@ impl Supervisor {
             // The finalizer runs against a config snapshot: restart it on reload.
             f.stop_and_join();
             self.start_finalizer();
+            // The forge watch holds the old finalizer's nudge sender: restart it too.
+            self.stop_forge_watch();
         }
         self.sync_ticket_watch();
+        self.sync_forge_watch();
 
         let db_path = board_db_path(&self.repo_root);
         let mut board = Board::open_and_init(&db_path)?;
@@ -1998,6 +2073,7 @@ fn finish_turn(
 impl Drop for Supervisor {
     fn drop(&mut self) {
         self.stop_ticket_watch();
+        self.stop_forge_watch();
     }
 }
 
@@ -2013,11 +2089,14 @@ impl std::fmt::Display for LeaseLost {
 
 impl std::error::Error for LeaseLost {}
 
-fn is_watch_stopped(stop_signal: &(Mutex<bool>, Condvar)) -> bool {
+pub(crate) fn is_watch_stopped(stop_signal: &(Mutex<bool>, Condvar)) -> bool {
     stop_signal.0.lock().map(|g| *g).unwrap_or(true)
 }
 
-fn wait_watch_interruptible(stop_signal: &(Mutex<bool>, Condvar), duration: Duration) -> bool {
+pub(crate) fn wait_watch_interruptible(
+    stop_signal: &(Mutex<bool>, Condvar),
+    duration: Duration,
+) -> bool {
     let (lock, cvar) = stop_signal;
     let Ok(guard) = lock.lock() else {
         return true;
@@ -2032,7 +2111,7 @@ fn wait_watch_interruptible(stop_signal: &(Mutex<bool>, Condvar), duration: Dura
     *guard
 }
 
-fn wait_until_watch_stopped(stop_signal: &(Mutex<bool>, Condvar)) {
+pub(crate) fn wait_until_watch_stopped(stop_signal: &(Mutex<bool>, Condvar)) {
     let (lock, cvar) = stop_signal;
     let Ok(mut guard) = lock.lock() else {
         return;

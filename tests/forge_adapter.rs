@@ -1701,3 +1701,180 @@ fn merge_approve_refuses_held_turns_including_parent() {
         "merged"
     );
 }
+
+// --- Phase 7: supervisor forge watch + routing ---
+
+struct RunningSupervisor {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RunningSupervisor {
+    fn start(root: &Path) -> Self {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let root = root.to_path_buf();
+        let handle = thread::spawn(move || {
+            let cfg = autobuild::config::Config::load(&root).unwrap();
+            let mut sup = autobuild::supervisor::Supervisor::new(root.clone(), cfg);
+            sup.set_watch_backoff_for_tests(
+                Duration::from_millis(50),
+                Duration::from_millis(400),
+                Duration::from_secs(2),
+            );
+            let _ = sup.run_until_shutdown(flag);
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for RunningSupervisor {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Forge config with an events file plus a no-op `cmd:` runner and interactive Director.
+fn forge_supervised_config(root: &Path, extra: &[&str]) -> PathBuf {
+    let events = root.join("forge-events.jsonl");
+    let cursor = root.join("forge-events.cursor");
+    let state = root.join("forge-state.json");
+    let trace = root.join("forge-trace.jsonl");
+    let runner = root.join("noop.sh");
+    fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
+    run_cmd_chmod(&runner);
+    let mut args = vec![
+        "--events-file",
+        events.to_str().unwrap(),
+        "--events-cursor-file",
+        cursor.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    let cmd = forge_cmd(&state, &trace, &args);
+    write_config(
+        root,
+        &format!(
+            "base_branch = \"main\"\n[director]\nmode = \"interactive\"\n[runtime]\npoll_interval_ms = 50\n[roles.default]\nrunner = \"cmd:{}\"\n[verify]\ncommands = [\"true\"]\n\n[forge]\nprovider = \"command\"\ncommand = {}\n",
+            runner.display(),
+            toml_string_array(&cmd)
+        ),
+    );
+    events
+}
+
+fn run_cmd_chmod(p: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perm = fs::metadata(p).unwrap().permissions();
+    perm.set_mode(0o755);
+    fs::set_permissions(p, perm).unwrap();
+}
+
+fn pr_merged_event(slug_branch: &str, sha: &str) -> Value {
+    json!({"notify": "event.pr_merged", "params": {
+        "branch": slug_branch, "target_branch": "main", "pr_number": 42,
+        "pr_url": "https://forge.example/o/r/pull/42",
+        "merge_commit_sha": sha, "merged_by": "octo@director"}})
+}
+
+/// F9.
+#[test]
+fn event_pr_merged_auto_finalizes_idempotently() {
+    let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&[]);
+    let events = forge_supervised_config(&root, &[]);
+    let wt = PathBuf::from(
+        &svc(&root, "director", None)
+            .build_show(Some("feat"))
+            .unwrap()
+            .build
+            .worktree_path,
+    );
+    let sup = RunningSupervisor::start(&root);
+    append_jsonl(&events, &pr_merged_event("ab/feat", "abcabcabcabc"));
+    assert!(wait_until(Duration::from_secs(20), || {
+        board(&root)
+            .get_build_by_slug("feat")
+            .unwrap()
+            .is_some_and(|b| b.status == "merged")
+            && journal(&root, "feat").is_complete()
+    }));
+    assert!(!wt.exists());
+    let b = board(&root).get_build_by_slug("feat").unwrap().unwrap();
+    assert_eq!(b.merge_approved_by.as_deref(), Some("forge:octo＠director"));
+    assert_eq!(count_msgs(&root, "merges", "Merged `feat` (PR #42)"), 1);
+    let director_wakes: i64 = board(&root)
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE target = 'director'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        director_wakes, 0,
+        "informational notice must not wake the Director"
+    );
+
+    // Duplicates are silent; a sentinel diagnostic proves they were routed.
+    append_jsonl(&events, &pr_merged_event("ab/feat", "abcabcabcabc"));
+    append_jsonl(&events, &pr_merged_event("ab/feat", "abcabcabcabc"));
+    append_jsonl(
+        &events,
+        &json!({"notify": "event.diagnostic", "params": {"level": "error", "code": "upstream_unreachable", "message": "sentinel"}}),
+    );
+    assert!(wait_until(Duration::from_secs(20), || count_msgs(
+        &root,
+        "escalations",
+        "sentinel"
+    ) == 1));
+    drop(sup);
+    assert_eq!(count_msgs(&root, "merges", "Merged `feat`"), 1);
+    let res = svc(&root, "director", None)
+        .merge_complete("feat", false)
+        .unwrap();
+    assert!(res.already_finalized);
+}
+
+/// F7.
+#[test]
+fn merge_approve_queued_then_event_pr_merged_finalizes() {
+    let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&["--merge-mode", "queued"]);
+    let res = svc(&root, "director", None)
+        .merge_approve_with("feat", &approve_opts(None, true, false))
+        .unwrap();
+    assert_eq!(res.outcome, "queued");
+    assert_eq!(res.merged_sha, None);
+    let b = board(&root).get_build_by_slug("feat").unwrap().unwrap();
+    assert_ne!(b.status, "merged");
+    assert_eq!(b.merge_approved_by.as_deref(), Some("director"));
+    assert!(
+        board(&root)
+            .get_active_lease("merge:main")
+            .unwrap()
+            .is_none()
+    );
+
+    let events = forge_supervised_config(&root, &["--merge-mode", "queued"]);
+    let _sup = RunningSupervisor::start(&root);
+    append_jsonl(&events, &pr_merged_event("ab/feat", "f00df00df00d"));
+    assert!(wait_until(Duration::from_secs(20), || {
+        journal_opt(&root, "feat").is_some_and(|j| j.is_complete())
+    }));
+    let b = board(&root).get_build_by_slug("feat").unwrap().unwrap();
+    assert_eq!(b.status, "merged");
+    assert_eq!(b.merge_approved_by.as_deref(), Some("director"));
+    assert_eq!(count_msgs(&root, "merges", "Merged `feat` (PR #42)"), 1);
+}
+
+fn journal_opt(root: &Path, slug: &str) -> Option<autobuild::board::finalize::BuildFinalization> {
+    let b = board(root);
+    let build = b.get_build_by_slug(slug).ok()??;
+    b.get_build_finalization(&build.id).ok()?
+}
