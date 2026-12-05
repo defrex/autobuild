@@ -61,6 +61,6 @@ External ticket sources attach to `ab` as **out-of-process child processes** spe
 
 ## Deferred (`[OPEN]`)
 
-- **Out-of-process forge adapters (GitHub PR creation/merge):** Still deferred; will follow a similar process boundary when prioritized.
+- **Out-of-process forge adapters (GitHub PR creation/merge):** Decided separately in [ADR 015](015-forge-adapters.md) and [`docs/design/forge.md`](../design/forge.md) (decoupled `[forge]` / `ab-forge-github` binary sharing an internal `crates/ab-github` library with `ab-tickets-github`).
 - **Ticket search (`ticket.search` RPC / `ab ticket search`):** Can be added as an optional negotiated capability on the stdio protocol once core CRUD + watch are proven.
 - **Adapter daemon socket multiplexing:** Initially, CLI commands spawn a short-lived adapter invocation while `ab up` keeps a long-lived watching process; if startup latency becomes noticeable for high-frequency CLI use, `ab` can optionally route CLI RPCs through the supervisor's running adapter without changing the stdio protocol.

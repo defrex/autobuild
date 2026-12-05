@@ -114,7 +114,6 @@ Moving coordination into agents trades deterministic rigidity for adaptability. 
 
 ## 5. Post-Bootstrap Roadmap (`[OPEN]`)
 
-The local-first core (SQLite Board, reactive Director + Briefing workflow, opt-in interactive Director, reactive Build Leads, local Git merges, native TUI, and opt-in local Web UI) is self-hosting. The out-of-process stdio NDJSON ticket adapter protocol and first-party GitHub Issues adapter (`ab-tickets-github`) are decided in [`design/tickets.md`](design/tickets.md) and [`decisions/008-ticket-adapters.md`](decisions/008-ticket-adapters.md). Remaining post-bootstrap extensions:
-- **External forge adapters:** GitHub PR creation/merge via out-of-process boundaries.
-- **Additional ticket adapters:** Linear, webhook-backed server adapters, and custom tracker adapters over the same stdio NDJSON protocol.
+The local-first core (SQLite Board, reactive Director + Briefing workflow, opt-in interactive Director, reactive Build Leads, local Git merges, native TUI, and opt-in local Web UI) is self-hosting. Both out-of-process stdio NDJSON adapter boundaries are now decided: ticket adapters + `ab-tickets-github` in [`design/tickets.md`](design/tickets.md) / [`decisions/008-ticket-adapters.md`](decisions/008-ticket-adapters.md), and forge adapters + `ab-forge-github` in [`design/forge.md`](design/forge.md) / [`decisions/015-forge-adapters.md`](decisions/015-forge-adapters.md). Remaining post-bootstrap extensions:
+- **Additional ticket & forge adapters:** Linear, GitLab/Gitea/Forgejo, webhook-backed server adapters, and custom bridges over the same stdio NDJSON protocols.
 - **MCP server facade:** Exposing the Board's internal Rust service layer over MCP for non-shell agent environments.

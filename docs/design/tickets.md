@@ -241,7 +241,7 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 
 ## 5. First-Party GitHub Issues Adapter (`ab-tickets-github`)
 
-`ab-tickets-github` is a standalone Rust binary in this workspace implementing the §3 stdio NDJSON protocol against GitHub's REST (`2022-11-28`) and GraphQL APIs, adapting proven semantics from Autobuild 1.0's GitHub ticket source.
+`ab-tickets-github` is a standalone Rust binary in this workspace implementing the §3 stdio NDJSON protocol against GitHub's REST (`2022-11-28`) and GraphQL APIs, adapting proven semantics from Autobuild 1.0's GitHub ticket source. It shares the internal workspace library `crates/ab-github` (repository resolution, credential precedence, ETag HTTP transport, and rate-limit tracking) with `ab-forge-github` ([`design/forge.md`](forge.md) §6.1) while remaining an independently configured and packaged companion binary (never linked into core `ab`).
 
 ### 5.1 Repository Resolution & Authentication
 - **Repository:** `[tickets.github].repo` (`owner/name`) if set; otherwise inferred from `git remote get-url origin` (supporting HTTPS and SSH GitHub URLs). Non-GitHub remotes fail clearly during `initialize` / `ticket.validate`.

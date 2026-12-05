@@ -379,7 +379,7 @@ Autobuild 2.0 does **not** rebuild 1.x's per-role `alternates` failover chain or
   2. Atomically marks the Build `aborted` (recording actor/reason in `summary` and clearing `blocked_reason`), cancels queued `specialist_jobs`, drains pending `lead:<slug>` wakes, cancels pending timers targeting `lead:<slug>` or `#build-<slug>`, releases the build-held `ticket:<id>` lease, and resets an `in_progress` linked ticket back to `ready`.
   3. Removes the Git worktree (`.autobuild/worktrees/<slug>`) and local branch (`ab/<slug>`) if present, recording any post-commit cleanup failures as warnings without rolling back committed Board state.
   4. Posts audit notices to `#build-<slug>` and `#general`. Message routing (`post_message`) suppresses new lead wakes for `merged` or `aborted` builds; if an already-running specialist completes after abort and directly enqueues a `specialist_done` wake, the supervisor drains it without launching a turn.
-- **Post-Bootstrap Forge:** GitHub pull request creation and merge will layer onto this exact seam once Autobuild 2.0 is self-hosting.
+- **Forge PR Landing & Auto-Finalization:** GitHub Pull Request merging, external-merge auto-finalization, and inbound PR event waking layer onto this seam via the out-of-process forge adapter protocol specified in [`design/forge.md`](forge.md) and [`decisions/015-forge-adapters.md`](../decisions/015-forge-adapters.md).
 
 ---
 
@@ -458,6 +458,7 @@ runner = "codex"
 ## 7. `[OPEN]` Post-Bootstrap Extensions
 
 - **Out-of-process ticket adapters (decided):** Specified in [`design/tickets.md`](tickets.md) and [`decisions/008-ticket-adapters.md`](../decisions/008-ticket-adapters.md) (stdio JSON-RPC 2.0 NDJSON bridge with adapter-owned ingestion pushing events to the `ab up` supervisor, starting with `ab-tickets-github`).
-- **Out-of-process custom runners & forge adapters (`[OPEN]`):** Define analogous out-of-process contracts for custom agent runners and GitHub PR creation/merge once ticket adapters stabilize.
+- **Out-of-process forge adapters (decided):** Specified in [`design/forge.md`](forge.md) and [`decisions/015-forge-adapters.md`](../decisions/015-forge-adapters.md) (stdio JSON-RPC 2.0 NDJSON push bridge with `ab-forge-github`, agent + `gh` outbound PR workflow, consistent `ab merge approve` + `--local` fallback, and deterministic auto-finalization on `event.pr_merged`).
+- **Out-of-process custom runners (`[OPEN]`):** Define an analogous out-of-process contract for custom agent runners once needed.
 - **Native CLI session resume (decided):** Limited to interrupted turns (timeout, shutdown, or crash). See §2 and [`decisions/010-interrupted-turn-resume.md`](../decisions/010-interrupted-turn-resume.md). General resume of completed turns as a prompt-cache optimization is not planned.
 - **Mid-turn message staleness (`[OPEN]`):** Deciding whether to add a deterministic unseen-message guard on irreversible commands, or live mid-turn injection, waits on how well the skill-level check works in practice. See §1 "Messages Arriving Mid-Turn" and [`decisions/011-mid-turn-messages.md`](../decisions/011-mid-turn-messages.md).
