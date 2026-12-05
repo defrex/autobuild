@@ -45,6 +45,14 @@ Following [ADR 004](004-implementation-stack.md) and Autobuild 2.0's light-touch
   - When `[forge].provider == "local"`, the build has no linked PR (e.g., an integration-branch child merging locally into `ab/<parent>`), or `--local` is passed (e.g., GitHub outage fallback), `ab merge approve` executes the existing local Git worktree merge.
 - **Deterministic auto-finalization on `event.pr_merged`:** Whenever a tracked PR is confirmed merged externally (human clicked Merge, Merge Queue landed it, or direct `gh pr merge`), the Supervisor runs the same idempotent finalization routine deterministically (cancel queued jobs/wakes/timers, mark build `merged`, safely remove worktree and local branch, release leases, transition linked ticket → `done`, best-effort refresh target ref, update parent integration branch if applicable) and posts an informational notice to `#merges` and `#build-<slug>` so Director stays informed without requiring a manual cleanup turn.
 - **`ab merge complete <slug>`** provides a manual Director/User fallback to run the same finalization if a PR merged while `ab up` was offline.
+- **Durable, resumable finalization (implementation decision, T-63):** "Idempotent" is realized as **commit + journal + executor** rather than as one best-effort routine.
+  - One transaction marks the build `merged`, drains pending work, and inserts a `build_finalizations` journal row that holds the durable inputs.
+  - Each post-commit effect (cleanup, ticket, refresh, parent, intake, notices) is an idempotent step. Its Board side is a compare-and-set in the same guarded transaction as its posts, so a crash leaves either nothing or a resumable row. The Supervisor resumes rows at startup and from a finalizer thread; CLI retries resume them too.
+  - Cleanup fails closed: any open turn defers it, and the Supervisor cancels or tombstones only its own turns.
+  - Why: a crash between "merged" and cleanup must never silently lose an effect or post twice. Kernel- and Board-level fencing is cheaper to reason about than best-effort retries.
+- **Parent integration sync is fenced by a kernel lock (implementation decision, T-63):** fast-forwarding an active parent's worktree after a remote landing holds a per-run `worktree-write:<parent>` lease plus a worktree `flock` that the Git child inherits. So a Git child that outlives its executor (SIGKILL/SIGSTOP) still excludes every other parent writer: write-specialist launch and the local merge CLI. Exclusion never relies on pid liveness or TTLs. Any unsafe case (busy, held, dirty, diverged, offline) skips the sync and wakes the parent Lead with a `git pull --ff-only` instruction.
+  - Documented limits: a descendant that closes inherited fds, and the local-merge CLI path, whose own Git children do not inherit the lock.
+  - Details: [`design/forge.md`](../design/forge.md) §5.1.
 
 ### 4. Shared Internal GitHub Crate (`crates/ab-github`) & Companion Packaging
 
@@ -59,6 +67,8 @@ Following [ADR 004](004-implementation-stack.md) and Autobuild 2.0's light-touch
 - **Clean multi-style support:** Supports both autonomous Director-merged PRs and human-in-the-loop PR review workflows out of the box, with guaranteed deterministic cleanup whenever a PR lands.
 
 ## Deferred (`[OPEN]`)
+
+- **Local-merge Git children and the worktree lock:** the local merge CLI holds the parent worktree `flock` in-process, so its Git children do not inherit it. Extending inheritance to that path, as the parent sync does, is a follow-up.
 
 - **Out-of-process `pr.open` RPC:** Agents use `gh pr create` directly for richer descriptions and template support. An optional `pr.open` capability can be added additively to `ab-forge-protocol` later if non-`gh` forges (GitLab, Gitea, Forgejo) need a uniform creation CLI.
 - **Additional first-party forge adapters (GitLab, Gitea/Forgejo, Bitbucket):** Follow-up binaries speaking the same `ab-forge-protocol` NDJSON contract.
