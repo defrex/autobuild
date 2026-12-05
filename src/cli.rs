@@ -426,6 +426,26 @@ pub enum BuildCmd {
         #[arg(long)]
         add: i64,
     },
+    /// Resolve held (unverifiable) orphaned turns of a build, or the Director's, as assumed dead
+    /// (Director / User). Refuses (exit 3) if any held turn has a verified live process.
+    #[command(group(
+        clap::ArgGroup::new("reconcile_target")
+            .required(true)
+            .multiple(false)
+            .args(["slug", "director"])
+    ))]
+    Reconcile {
+        slug: Option<String>,
+        /// Target the held reactive Director turn instead of a build
+        #[arg(long)]
+        director: bool,
+        /// Required: declare the held turns dead (there is no bare form)
+        #[arg(long, required = true)]
+        assume_dead: bool,
+        /// Required: why you are sure the processes are gone (recorded and posted)
+        #[arg(long, required = true)]
+        reason: String,
+    },
     /// Abort an active or blocked build and clean up its worktree, branch, and queued work (Director / User)
     Abort {
         slug: String,

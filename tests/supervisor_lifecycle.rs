@@ -1391,6 +1391,16 @@ fn starttime(pid: i32) -> Option<u64> {
         .ok()
 }
 
+/// Kills and reaps a direct child on every path.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// SIGKILLs every recorded orphan on drop (only while its start time still matches), so the
 /// real SIGKILL test never leaks processes, whatever path it takes.
 #[cfg(target_os = "linux")]
@@ -1569,4 +1579,192 @@ fn crash_restart_no_overlapping_writer() {
         "overlap=0"
     );
     sup.shutdown_signal().trigger(CancelReason::Shutdown);
+}
+
+// --- `ab build reconcile --assume-dead` (#728, #736 §A, #749) ----------------------------------
+
+fn reconcile_repo() -> (TempDir, std::path::PathBuf, String) {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    init_repo(
+        &root,
+        "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd:/bin/true\"\n",
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director.ticket_create("R", "r", "ready", None).unwrap();
+    let build = director
+        .build_start(&ticket.id, Some("held"), None)
+        .unwrap();
+    (repo, root, build.id)
+}
+
+/// Seeds an open, held lead turn recorded by a supervisor on `host` with `pgid`/`starttime`.
+fn seed_held_turn(
+    root: &Path,
+    build_id: &str,
+    turn: &str,
+    host: &str,
+    pgid: i64,
+    start: Option<i64>,
+) {
+    let holder = autobuild::supervisor::lifecycle::SupervisorHolder {
+        hostname: host.into(),
+        boot_id: None,
+        pid: 1,
+        starttime: None,
+        nonce: "n".into(),
+    }
+    .encode();
+    let mut b = Board::open_and_init(&board_db_path(root)).unwrap();
+    b.conn()
+        .execute(
+            "INSERT INTO turn_runs (id, actor, build_id, runner, started_at, supervisor_holder, proc_pgid, proc_starttime)
+             VALUES (?1, 'lead:held', ?2, 'cmd:/bin/true', '2026-01-01T00:00:00Z', ?3, ?4, ?5)",
+            rusqlite::params![turn, build_id, holder, pgid, start],
+        )
+        .unwrap();
+    assert!(b.place_hold(turn, "seeded unverifiable", None).unwrap());
+}
+
+fn table_counts(root: &Path) -> (i64, i64, i64) {
+    let b = Board::open_and_init(&board_db_path(root)).unwrap();
+    let q = |sql: &str| -> i64 { b.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+    (
+        q("SELECT COUNT(*) FROM reconcile_requests"),
+        q("SELECT COUNT(*) FROM messages"),
+        q("SELECT COUNT(*) FROM turn_runs WHERE ended_at IS NULL"),
+    )
+}
+
+#[test]
+fn assume_dead_cli_refuses_non_director_actors_and_is_a_noop_without_holds() {
+    let (_repo, root, build_id) = reconcile_repo();
+    // No hold: nothing to do, nothing written or posted.
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let before = table_counts(&root);
+    let res = director
+        .build_reconcile_assume_dead(Some("held"), false, "why", Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(res.status, autobuild::service::ReconcileStatus::NothingToDo);
+    assert_eq!(table_counts(&root), before);
+    seed_held_turn(&root, &build_id, "trn_h1", "other-host", 4242, Some(1));
+    for actor in ["lead:held", "coder:held"] {
+        let svc = Service::for_repo(root.clone(), actor.into(), None).unwrap();
+        let err = svc
+            .build_reconcile_assume_dead(Some("held"), false, "why", Duration::from_secs(1))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("permission denied"), "{err:#}");
+    }
+    assert_eq!(table_counts(&root).0, 0, "no request row");
+}
+
+#[test]
+fn assume_dead_cli_queues_without_supervisor_and_next_startup_applies_it() {
+    let (_repo, root, build_id) = reconcile_repo();
+    // Recorded on another host: Unverifiable (never proven dead), so overridable.
+    seed_held_turn(&root, &build_id, "trn_h2", "other-host", 4242, Some(1));
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let res = user
+        .build_reconcile_assume_dead(
+            Some("held"),
+            false,
+            "host decommissioned",
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(res.status, autobuild::service::ReconcileStatus::Queued);
+    assert_eq!(res.turns.len(), 1);
+    assert!(res.turns[0].classification.starts_with("unverifiable"));
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    sup.startup().unwrap();
+    let b = Board::open_and_init(&board_db_path(&root)).unwrap();
+    let (status, cause): (String, Option<String>) = b
+        .conn()
+        .query_row(
+            "SELECT r.status, t.outcome_cause FROM reconcile_requests r JOIN turn_runs t ON t.id = r.turn_id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "applied");
+    assert_eq!(cause.as_deref(), Some("assumed-dead"));
+    let audit: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE body LIKE '%host decommissioned%' AND channel_id IN ('build-held', 'escalations')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        audit, 2,
+        "one audit post each in #build-held and #escalations"
+    );
+    let holds: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM leases WHERE holder LIKE 'orphan-hold:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(holds, 0);
+    sup.shutdown_signal().trigger(CancelReason::Shutdown);
+}
+
+/// #749 (a) CLI variant: a live tagged child makes the preflight exit 3 with no request row and
+/// no post (real CLI parsing, `AB_ACTOR=director`).
+#[cfg(target_os = "linux")]
+#[test]
+fn assume_dead_cli_preflight_refuses_live_child_with_exit_3() {
+    let (_repo, root, build_id) = reconcile_repo();
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("600").env("AB_TURN_ID", "trn_live");
+    let child = ChildGuard(sleeper.spawn().unwrap());
+    let pid = child.0.id() as i32;
+    let start = starttime(pid).map(|s| s as i64);
+    let host = autobuild::supervisor::lifecycle::SupervisorHolder::current().hostname;
+    seed_held_turn(&root, &build_id, "trn_live", &host, pid as i64, start);
+    let before = table_counts(&root);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
+        cmd.env_remove(k);
+    }
+    let out = cmd
+        .current_dir(&root)
+        .env("AB_REPO_ROOT", &root)
+        .env("AB_ACTOR", "director")
+        .args([
+            "build",
+            "reconcile",
+            "held",
+            "--assume-dead",
+            "--reason",
+            "sure",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout: {stdout} stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains(&format!("live pid {pid}")), "{stdout}");
+    assert_eq!(table_counts(&root), before, "no request row, no post");
+    // A bare form does not exist.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
+        cmd.env_remove(k);
+    }
+    let out = cmd
+        .current_dir(&root)
+        .env("AB_REPO_ROOT", &root)
+        .env("AB_ACTOR", "director")
+        .args(["build", "reconcile", "held", "--reason", "sure"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "--assume-dead is required");
 }

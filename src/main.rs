@@ -834,6 +834,75 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     );
                 }
             }
+            BuildCmd::Reconcile {
+                slug,
+                director,
+                assume_dead: _,
+                reason,
+            } => {
+                use autobuild::service::ReconcileStatus;
+                let res = svc.build_reconcile_assume_dead(
+                    slug.as_deref(),
+                    director,
+                    &reason,
+                    std::time::Duration::from_secs(20),
+                )?;
+                if cli_json {
+                    print_json(&res)?;
+                } else {
+                    for t in &res.turns {
+                        println!(
+                            "held turn {} ({}): host={} pgid={} starttime={} boot_id={} hold=\"{}\" -> {}",
+                            t.turn_id,
+                            t.actor,
+                            t.host.as_deref().unwrap_or("-"),
+                            t.pgid.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                            t.starttime
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                            t.boot_id.as_deref().unwrap_or("-"),
+                            t.hold_reason,
+                            t.classification
+                        );
+                        for (pid, start) in &t.live_members {
+                            println!("  live pid {pid} (starttime {start})");
+                        }
+                    }
+                    match res.status {
+                        ReconcileStatus::NothingToDo => {
+                            println!("no held turns for {}; nothing to do", res.target)
+                        }
+                        ReconcileStatus::RefusedLive => println!(
+                            "refused: verified live process(es) still belong to the held turn(s); nothing was written"
+                        ),
+                        ReconcileStatus::Queued => {
+                            println!("queued; will apply when ab up starts")
+                        }
+                        ReconcileStatus::Applied => println!(
+                            "applied: held turn(s) of {} reconciled as assumed-dead",
+                            res.target
+                        ),
+                        ReconcileStatus::Refused => println!(
+                            "refused by the supervisor: {}",
+                            res.result.as_deref().unwrap_or("")
+                        ),
+                        ReconcileStatus::Superseded => println!(
+                            "resolved by normal reconciliation: {}",
+                            res.result.as_deref().unwrap_or("")
+                        ),
+                        ReconcileStatus::Pending => println!(
+                            "still pending after 20s (batch {}); the supervisor will process it",
+                            res.batch_id.as_deref().unwrap_or("-")
+                        ),
+                    }
+                }
+                if matches!(
+                    res.status,
+                    ReconcileStatus::RefusedLive | ReconcileStatus::Refused
+                ) {
+                    std::process::exit(3);
+                }
+            }
             BuildCmd::Abort { slug, reason } => {
                 let res = svc.build_abort(&slug, reason.as_deref())?;
                 if cli_json {

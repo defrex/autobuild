@@ -108,6 +108,49 @@ pub struct BuildDetailResponse {
     pub specialist_jobs: Vec<SpecialistJob>,
 }
 
+/// One held turn as printed by the `ab build reconcile` preflight.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReconcileTurnView {
+    pub turn_id: String,
+    pub actor: String,
+    pub host: Option<String>,
+    pub pgid: Option<i64>,
+    pub starttime: Option<i64>,
+    pub boot_id: Option<String>,
+    pub hold_reason: String,
+    pub classification: String,
+    /// Verified live `(pid, starttime)` pairs.
+    pub live_members: Vec<(u32, i64)>,
+}
+
+/// Result of `ab build reconcile --assume-dead`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileStatus {
+    /// No held turn for the target: nothing written or posted (exit 0).
+    NothingToDo,
+    /// The preflight found a verified live member: no request written (exit 3).
+    RefusedLive,
+    /// No live supervisor: the requests apply when `ab up` starts (exit 0).
+    Queued,
+    Applied,
+    /// The supervisor refused the batch (exit 3).
+    Refused,
+    /// Normal reconciliation resolved the turn(s) first (exit 0).
+    Superseded,
+    /// Still pending after the poll window.
+    Pending,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReconcileResponse {
+    pub target: String,
+    pub turns: Vec<ReconcileTurnView>,
+    pub status: ReconcileStatus,
+    pub batch_id: Option<String>,
+    pub result: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildAbortResponse {
     pub build: Build,
@@ -1111,6 +1154,125 @@ impl Service {
             &[],
         )?;
         Ok(updated)
+    }
+
+    /// `ab build reconcile <slug> | --director --assume-dead --reason ...` (runtime.md §1): an
+    /// advisory read-only preflight, then one pending request per held turn for the supervisor's
+    /// authoritative R1. Polls up to `poll` for the result. Never writes reconciliation state.
+    pub fn build_reconcile_assume_dead(
+        &self,
+        slug: Option<&str>,
+        director: bool,
+        reason: &str,
+        poll: std::time::Duration,
+    ) -> Result<ReconcileResponse> {
+        use crate::board::lifecycle::HoldScope;
+        use crate::supervisor::orphan::{ProcClassifier, RealProcFs, TurnClass, TurnIdentity};
+        self.require_director_or_user("reconcile held turns")?;
+        let reason = reason.trim();
+        if reason.is_empty() {
+            bail!("--reason must not be empty");
+        }
+        let mut board = self.open_board()?;
+        let (target, held) = match (slug, director) {
+            (Some(_), true) | (None, false) => {
+                bail!("pass exactly one of <slug> or --director")
+            }
+            (Some(slug), false) => {
+                let build = board
+                    .get_build_by_slug(slug)?
+                    .with_context(|| format!("build `{slug}` not found"))?;
+                let held = board.held_turns(HoldScope::Build(&build.id))?;
+                (build.slug, held)
+            }
+            (None, true) => (
+                "director".to_string(),
+                board.held_turns(HoldScope::Director)?,
+            ),
+        };
+        let mut response = ReconcileResponse {
+            target,
+            turns: Vec::new(),
+            status: ReconcileStatus::NothingToDo,
+            batch_id: None,
+            result: None,
+        };
+        if held.is_empty() {
+            return Ok(response);
+        }
+        let procfs = RealProcFs;
+        let classifier = ProcClassifier::new(&procfs);
+        let mut any_live = false;
+        for turn in &held {
+            let id = TurnIdentity::from_turn(turn);
+            let class = classifier.classify_turn(&id);
+            let (classification, live) = match &class {
+                TurnClass::AnyVerifiedAlive { members, .. } => {
+                    any_live = true;
+                    (
+                        "alive".to_string(),
+                        members.iter().map(|m| (m.pid, m.starttime)).collect(),
+                    )
+                }
+                TurnClass::Unverifiable(r) => {
+                    (format!("unverifiable: {}", r.join("; ")), Vec::new())
+                }
+                TurnClass::ProvenDead => ("proven dead".to_string(), Vec::new()),
+            };
+            response.turns.push(ReconcileTurnView {
+                turn_id: turn.id.clone(),
+                actor: turn.actor.clone(),
+                host: id.host.clone(),
+                pgid: turn.proc_pgid,
+                starttime: turn.proc_starttime,
+                boot_id: turn.proc_boot_id.clone(),
+                hold_reason: turn.reconcile_hold.clone().unwrap_or_default(),
+                classification,
+                live_members: live,
+            });
+        }
+        if any_live {
+            response.status = ReconcileStatus::RefusedLive;
+            return Ok(response);
+        }
+        let ids: Vec<String> = held.iter().map(|t| t.id.clone()).collect();
+        let (batch, reqs) = board.insert_reconcile_requests(&ids, &self.actor, reason)?;
+        response.batch_id = Some(batch.clone());
+        let supervisor_live = board
+            .observe_supervisor_lease()?
+            .and_then(|l| crate::supervisor::lifecycle::SupervisorHolder::parse(&l.holder))
+            .is_some_and(|h| {
+                h.hostname == crate::supervisor::lifecycle::hostname()
+                    && crate::supervisor::lifecycle::probe_same_host(&h)
+                        == crate::supervisor::lifecycle::HolderLiveness::Alive
+            });
+        if !supervisor_live {
+            response.status = ReconcileStatus::Queued;
+            return Ok(response);
+        }
+        let started = std::time::Instant::now();
+        loop {
+            let rows = board.list_reconcile_requests(Some(&batch))?;
+            if rows.iter().all(|r| r.status != "pending") {
+                let pick = |st: &str| rows.iter().find(|r| r.status == st);
+                if let Some(r) = pick("refused") {
+                    response.status = ReconcileStatus::Refused;
+                    response.result = r.result.clone();
+                } else if pick("applied").is_some() {
+                    response.status = ReconcileStatus::Applied;
+                } else {
+                    response.status = ReconcileStatus::Superseded;
+                    response.result = rows.first().and_then(|r| r.result.clone());
+                }
+                return Ok(response);
+            }
+            if started.elapsed() >= poll {
+                response.status = ReconcileStatus::Pending;
+                let _ = reqs;
+                return Ok(response);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     pub fn build_abort(&self, slug: &str, reason: Option<&str>) -> Result<BuildAbortResponse> {
