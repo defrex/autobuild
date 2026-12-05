@@ -2619,3 +2619,73 @@ async fn overview_exposes_runner_overrides_hold_and_turn_override_scope() {
     assert_eq!(turn["override_scope"], "coder");
     assert_eq!(turn["runner"], "codex");
 }
+
+// --- T-63: linked PR fields surface in Overview and Build Detail ---
+
+#[tokio::test]
+async fn overview_and_build_detail_expose_linked_pr_fields() {
+    let repo = init_temp_git_repo();
+    let mut board = Board::open_and_init(&board_db_path(repo.path())).unwrap();
+    let linked = board
+        .create_build(
+            "pr-linked",
+            None,
+            "main-v2",
+            "ab/pr-linked",
+            "/tmp/wt/pr-linked",
+            Some("deadbeef1234"),
+            20,
+        )
+        .unwrap();
+    board
+        .create_build(
+            "pr-none",
+            None,
+            "main-v2",
+            "ab/pr-none",
+            "/tmp/wt/pr-none",
+            Some("deadbeef1234"),
+            20,
+        )
+        .unwrap();
+    board
+        .apply_forge_pr_observation(
+            None,
+            &linked.id,
+            &autobuild::board::forge::PrObservation {
+                url: Some("https://forge.example/o/r/pull/42"),
+                number: Some(42),
+                state: Some("open"),
+                head_sha: Some("abc123"),
+            },
+        )
+        .unwrap();
+
+    let server = start_test_server(repo.path());
+    let ov = http_request(server.addr, "GET", "/api/overview", &[], None)
+        .await
+        .json();
+    let by_slug = |slug: &str| {
+        ov["builds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["slug"] == slug)
+            .cloned()
+            .unwrap()
+    };
+    let b = by_slug("pr-linked");
+    assert_eq!(b["pr_url"], "https://forge.example/o/r/pull/42");
+    assert_eq!(b["pr_number"], 42);
+    assert_eq!(b["pr_state"], "open");
+    assert_eq!(b["pr_head_sha"], "abc123");
+    let none = by_slug("pr-none");
+    assert!(none["pr_number"].is_null() && none["pr_url"].is_null());
+
+    let bd = http_request(server.addr, "GET", "/api/builds/pr-linked", &[], None)
+        .await
+        .json();
+    assert_eq!(bd["build"]["pr_number"], 42);
+    assert_eq!(bd["build"]["pr_url"], "https://forge.example/o/r/pull/42");
+    assert_eq!(bd["build"]["pr_state"], "open");
+}

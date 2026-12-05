@@ -22,12 +22,14 @@ import type {
 import {
   formatDuration,
   formatElapsedSince,
+  formatPrBadge,
   formatRelativeTime,
   formatTokens,
   shortActorLabel,
   shortSha,
   verifyBadgeLabel,
   verifyBadgeState,
+  safePrUrl,
 } from "../utils/format";
 
 export interface BuildDetailPanelProps {
@@ -246,6 +248,24 @@ export function BuildDetailPanel({
                   <GitBranch size={12} /> {build.branch} → {build.target_branch}
                 </span>
               </div>
+              {formatPrBadge(build) && (
+                <div className="detail-kv">
+                  <span className="detail-kv__label">PR</span>
+                  <span className="detail-kv__value mono">
+                    {safePrUrl(build.pr_url) ? (
+                      <a
+                        href={safePrUrl(build.pr_url) ?? undefined}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        {formatPrBadge(build)}
+                      </a>
+                    ) : (
+                      formatPrBadge(build)
+                    )}
+                  </span>
+                </div>
+              )}
               <div className="detail-kv">
                 <span className="detail-kv__label">HEAD</span>
                 <span className="detail-kv__value mono">

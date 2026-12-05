@@ -2115,3 +2115,28 @@
 .error-text {
   color: var(--rose);
 }
+
+/* Linked forge PR badge (T-63): open=emerald, draft=muted, merged=violet, closed=rose. */
+.pill--pr {
+  font-family: var(--font-mono);
+}
+.pill--pr-open {
+  background: var(--emerald-bg);
+  border-color: var(--emerald-border);
+  color: var(--emerald);
+}
+.pill--pr-draft {
+  background: transparent;
+  border-color: var(--border-default);
+  color: var(--text-muted);
+}
+.pill--pr-merged {
+  background: var(--violet-bg);
+  border-color: var(--violet-border);
+  color: var(--violet);
+}
+.pill--pr-closed {
+  background: var(--rose-bg);
+  border-color: var(--rose-border);
+  color: var(--rose);
+}

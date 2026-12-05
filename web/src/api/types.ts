@@ -70,6 +70,10 @@ export interface Build {
   merge_approved_by: string | null;
   merge_approved_sha: string | null;
   merge_approved_at: string | null;
+  pr_url?: string | null;
+  pr_number?: number | null;
+  pr_state?: string | null;
+  pr_head_sha?: string | null;
   created_at: string;
   updated_at: string;
 }

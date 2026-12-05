@@ -190,3 +190,23 @@ export function shortActorLabel(actor: string): string {
   const colonIdx = actor.indexOf(":");
   return colonIdx > 0 ? actor.slice(0, colonIdx) : actor;
 }
+
+/** Compact PR badge text (`#42 · open`), or `null` when no PR is linked. */
+export function formatPrBadge(build: {
+  pr_number?: number | null;
+  pr_state?: string | null;
+}): string | null {
+  if (build.pr_number == null) return null;
+  return `#${build.pr_number} · ${build.pr_state ?? "linked"}`;
+}
+
+/** The PR URL when it is safe to render as a link (`http:`/`https:` only), else `null`. */
+export function safePrUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? url : null;
+  } catch {
+    return null;
+  }
+}

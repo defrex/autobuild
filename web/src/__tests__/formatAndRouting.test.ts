@@ -115,3 +115,25 @@ describe("routing utilities", () => {
     expect(buildSlugFromChannelId("general")).toBeNull();
   });
 });
+
+describe("PR badge utilities", () => {
+  it("formats the linked PR badge and hides it when unlinked", async () => {
+    const { formatPrBadge } = await import("../utils/format");
+    expect(formatPrBadge({ pr_number: 42, pr_state: "open" })).toBe("#42 · open");
+    expect(formatPrBadge({ pr_number: 7, pr_state: null })).toBe("#7 · linked");
+    expect(formatPrBadge({ pr_number: null, pr_state: "open" })).toBeNull();
+    expect(formatPrBadge({})).toBeNull();
+  });
+
+  it("only links http(s) PR URLs", async () => {
+    const { safePrUrl } = await import("../utils/format");
+    expect(safePrUrl("https://github.com/o/r/pull/42")).toBe(
+      "https://github.com/o/r/pull/42",
+    );
+    expect(safePrUrl("http://forge.local/pr/1")).toBe("http://forge.local/pr/1");
+    expect(safePrUrl("javascript:alert(1)")).toBeNull();
+    expect(safePrUrl("data:text/html,x")).toBeNull();
+    expect(safePrUrl("not a url")).toBeNull();
+    expect(safePrUrl(null)).toBeNull();
+  });
+});

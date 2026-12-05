@@ -13,6 +13,7 @@ import type { Build, BuildTelemetry, Ticket, TurnRun } from "../api/types";
 import {
   formatDuration,
   formatElapsedSince,
+  formatPrBadge,
   formatTokens,
   shortActorLabel,
   shortSha,
@@ -74,6 +75,14 @@ export function BuildCard({
             <span className="build-card__slug mono">{build.slug}</span>
             {build.ticket_id && (
               <span className="pill pill--ticket mono">{build.ticket_id}</span>
+            )}
+            {formatPrBadge(build) && (
+              <span
+                className={`pill pill--pr pill--pr-${build.pr_state ?? "linked"} mono`}
+                data-testid={`pr-badge-${build.slug}`}
+              >
+                {formatPrBadge(build)}
+              </span>
             )}
             {unreadCount > 0 && (
               <span className="badge badge--sky">{unreadCount} new</span>
