@@ -343,13 +343,16 @@ impl Reconciler<'_> {
         let footer = path
             .as_deref()
             .and_then(|p| read_authoritative_footer(p).ok().flatten());
-        // One finalization timestamp shared by the appended footer and the `turn_runs` row.
-        let ended_at = Utc::now();
-        let ended = ended_at.to_rfc3339();
-        let (classified, duration_ms, note) = match &footer {
-            Some(f) => (f.classify(), f.duration_ms as i64, None),
+        // One finalization timestamp shared by the footer and the `turn_runs` row. An existing
+        // footer (the runner's, or ours from an attempt that crashed or was fenced before the
+        // DB commit) carries its own validated `ended`, so a retry reuses it rather than
+        // stamping a later time that would disagree with the footer's `duration_ms`.
+        let (classified, duration_ms, note, ended) = match &footer {
+            Some(f) => (f.classify(), f.duration_ms as i64, None, f.ended.clone()),
             None => {
                 // Wall-clock from launch to now (includes any supervisor downtime).
+                let ended_at = Utc::now();
+                let ended = ended_at.to_rfc3339();
                 let duration_ms = wall_clock_ms(&turn.started_at, ended_at);
                 if let Some(p) = path.as_deref() {
                     let _ = append_footer_if_missing(p, "orphaned", duration_ms as u64, &ended);
@@ -362,6 +365,7 @@ impl Reconciler<'_> {
                     ),
                     duration_ms,
                     Some("interrupted: orphaned".to_string()),
+                    ended,
                 )
             }
         };

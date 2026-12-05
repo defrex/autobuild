@@ -302,6 +302,36 @@ fn reconcile_proven_dead_footer_and_row_share_wall_clock_duration() {
     assert_footer_matches_row(&e, TURN, 90_000);
 }
 
+/// Retry after a crash/fence between appending the orphaned footer and the DB commit: the
+/// second reconciliation reuses the footer's `ended` (not a fresh timestamp), so the row and
+/// footer still agree and `ended_at − started_at == duration_ms`.
+#[test]
+fn reconcile_retry_reuses_existing_orphaned_footer_end_time() {
+    let mut e = env();
+    e.coder_turn(TURN, 500, Some("sess-1"));
+    backdate(&e, TURN, 90);
+    let started = chrono::DateTime::parse_from_rfc3339(&e.turn(TURN).started_at)
+        .unwrap()
+        .with_timezone(&Utc);
+    // The first attempt's footer, stamped 60s after launch (30s before now).
+    let first_ended = (started + chrono::TimeDelta::milliseconds(60_000)).to_rfc3339();
+    assert!(
+        append_footer_if_missing(&e.transcript(TURN), "orphaned", 60_000, &first_ended).unwrap()
+    );
+    assert!(e.turn(TURN).ended_at.is_none(), "row still unfinished");
+
+    let report = e.startup(&Fixture::new(), &RecordingSignaller::new());
+    assert_eq!(report.finalized.len(), 1, "{report:?}");
+    let t = e.turn(TURN);
+    assert_eq!(t.outcome.as_deref(), Some("interrupted"));
+    assert_eq!(t.outcome_cause.as_deref(), Some("orphaned"));
+    assert_eq!(t.ended_at.as_deref(), Some(first_ended.as_str()));
+    assert_eq!(t.duration_ms, Some(60_000));
+    assert_footer_matches_row(&e, TURN, 60_000);
+    let text = fs::read_to_string(e.transcript(TURN)).unwrap();
+    assert_eq!(text.matches("=== FOOTER ===").count(), 1, "{text}");
+}
+
 #[test]
 fn append_footer_if_missing_round_trips_duration_and_end() {
     let dir = TempDir::new().unwrap();
