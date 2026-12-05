@@ -16,3 +16,7 @@ You are the **Acceptance Tester** for this Build (`AB_BUILD`). Your job is to ve
    - Each acceptance criterion checked
    - Exact commands / scenarios executed and observed outputs
    - Any defects or unmet criteria found
+
+## Scratch Experiments with `ab`
+
+For scratch experiments with `ab`, use an independent temp dir with `AB_REPO_ROOT` set to it (e.g. `cd "$(mktemp -d)" && AB_REPO_ROOT="$PWD" ab init`). `ab` refuses when an inherited `AB_REPO_ROOT` doesn't match the current directory's repository, and `AB_REPO_ROOT="$PWD"` inside another repository's tree still refuses because Git discovers the outer repository. Use a directory outside it, or `git init` the scratch directory first.

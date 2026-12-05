@@ -15,3 +15,7 @@ You are the **Coder** for this Build (`AB_BUILD`), working inside the build's is
 4. Run `ab verify` in the worktree. Confirm it produces a **clean, passing** Verify Receipt for `HEAD`. If verification fails, fix the issues, commit, and re-run `ab verify` until green.
 5. Never weaken or delete existing tests to make verification pass.
 6. Post a concise summary of your changes, `HEAD` commit SHA, and Verify Receipt ID to `#build-<slug>` via `ab msg post build-<slug> "..."`.
+
+## Scratch Experiments with `ab`
+
+For scratch experiments with `ab`, use an independent temp dir with `AB_REPO_ROOT` set to it (e.g. `cd "$(mktemp -d)" && AB_REPO_ROOT="$PWD" ab init`). `ab` refuses when an inherited `AB_REPO_ROOT` doesn't match the current directory's repository, and `AB_REPO_ROOT="$PWD"` inside another repository's tree still refuses because Git discovers the outer repository. Use a directory outside it, or `git init` the scratch directory first.

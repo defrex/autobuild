@@ -478,6 +478,51 @@ mod tests {
     }
 
     #[test]
+    fn specialist_skill_copies_match_and_document_scratch_root_guidance() {
+        let pairs = [
+            (
+                "planner",
+                include_str!("../skills/planner/SKILL.md"),
+                include_str!("../.agents/skills/ab-planner/SKILL.md"),
+            ),
+            (
+                "coder",
+                include_str!("../skills/coder/SKILL.md"),
+                include_str!("../.agents/skills/ab-coder/SKILL.md"),
+            ),
+            (
+                "tester",
+                include_str!("../skills/tester/SKILL.md"),
+                include_str!("../.agents/skills/ab-tester/SKILL.md"),
+            ),
+        ];
+        for (role, canonical, vendored) in pairs {
+            assert_eq!(
+                canonical, vendored,
+                "skills/{role}/SKILL.md and its vendored copy must stay byte-for-byte identical"
+            );
+            assert_eq!(Some(canonical), default_skill_content(role));
+            for phrase in [
+                "AB_REPO_ROOT=\"$PWD\" ab init",
+                "mktemp -d",
+                "inherited `AB_REPO_ROOT` doesn't match",
+                "`git init` the scratch directory",
+            ] {
+                assert!(
+                    canonical.contains(phrase),
+                    "{role} skill must document scratch AB_REPO_ROOT usage; missing `{phrase}`"
+                );
+            }
+            for repo_specific in ["main-v2", "autobuild-v2", "cargo", "src/"] {
+                assert!(
+                    !canonical.contains(repo_specific),
+                    "{role} skill must remain repo-agnostic; found `{repo_specific}`"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn install_default_skills_vendors_midturn_check() {
         let tmp = TempDir::new().unwrap();
         install_default_skills(tmp.path(), false).unwrap();

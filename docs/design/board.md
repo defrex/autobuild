@@ -170,13 +170,15 @@ Every command below is implemented over a clean internal Rust service layer (`au
 ### Actor Identity & Scoping
 - Spawned agents receive `AB_ACTOR` (e.g., `lead:sqlite-board`, `coder:sqlite-board`), `AB_ROLE`, `AB_REPO_ROOT`, `AB_TURN_ID`, and — for build-scoped turns (`lead` and specialists) — `AB_BUILD`, `AB_BUILD_BRANCH`, and `AB_TARGET_BRANCH` in their environment (see [`docs/design/runtime.md`](runtime.md) §2 for the full environment contract across headless turns, `ab director`, and `ab verify`).
 - Human invocations default to `user`; an interactive Director session runs with `AB_ACTOR=director` (e.g., via `ab director` or shell env).
+- An empty `AB_ACTOR` counts as unset. The actor `user` is never resolved while `AB_TURN_ID` or `AB_ROLE` is set, whether by default or via an explicit `AB_ACTOR=user`. The command refuses (``refusing to act as `user` ``), so an agent turn that loses or blanks `AB_ACTOR` cannot post as the human. Inherited identity applies on whichever Board `AB_REPO_ROOT` names, and that root must match the current directory's repository ([`runtime.md`](runtime.md) §2 "Repository Root Resolution & Inherited-Environment Guard").
+- Scope: this guard covers identity resolved from the environment by `Service::from_env` (every CLI command, plus `ab up` / `ab ui` startup). The HTTP Web UI and the TUI's human actions construct an explicit `user` service on purpose and are outside it. It is not an unqualified guarantee that no turn can ever produce a `user` message.
 - Commands enforce role authority deterministically (e.g., only `director` or `user` may call `ab merge approve`, `ab build budget`, `ab build abort`, or `ab briefing set`).
 
 ### CLI Surface (Bootstrap)
 
 | Command | Who Calls It | Behavior |
 |---|---|---|
-| `ab init` | `user` | Initializes `.autobuild/board.db`, default channels, starter `autobuild.toml`, and vendored skills in `.agents/skills/ab-*`; syncs relative `.claude/skills/ab-*` symlinks when `.claude` exists or any role uses `runner = "claude"`; and emits non-fatal warnings if leftover 1.x skill artifacts are detected. |
+| `ab init` | `user` | Initializes `.autobuild/board.db`, default channels, starter `autobuild.toml`, and vendored skills in `.agents/skills/ab-*`; syncs relative `.claude/skills/ab-*` symlinks when `.claude` exists or any role uses `runner = "claude"`; and emits non-fatal warnings if leftover 1.x skill artifacts are detected. Refuses (writing nothing) when an inherited `AB_REPO_ROOT` does not match the current directory's repository. |
 | `ab up` | `user` | Starts the local supervisor daemon (runs reactive `lead` wakes, `specialist_jobs`, `timers`; respects `director` mode). |
 | `ab director` | `user` | Launches the configured native interactive CLI (`claude`, `codex`, `agy`) with `AB_ACTOR=director` and the `director` skill loaded. |
 | `ab status` | `user`, `director` | Renders concise overview of all active/recent Builds, running turns, pending merges, and escalations, plus active runner overrides (including a pending Director failover row) and any Director fallback hold. JSON adds `runner_overrides` and `director_fallback_hold` (`{ until, timer_id }`). |
