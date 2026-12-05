@@ -176,6 +176,9 @@ impl Session {
             .env("PATH", path)
             .env("TERM", "xterm-256color")
             .env_remove("COLORTERM")
+            // crossterm drops all SGR colour when NO_COLOR is set; the scenarios sample RGB
+            // pulse cells, so a NO_COLOR parent must not leak into the child.
+            .env_remove("NO_COLOR")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
