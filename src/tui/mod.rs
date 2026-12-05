@@ -132,20 +132,24 @@ fn dispatch_event(
                 }
             }
         }
-        AppAction::ReadClipboard => {
-            let res = ingest.submit(IngestJob::Clipboard).map(|_| ());
-            app.note_ingest_submit(res, true);
+        AppAction::ReadClipboard { channel_id } => {
+            let res = ingest.submit(IngestJob::Clipboard);
+            app.note_ingest_submit(res, true, channel_id);
         }
-        AppAction::IngestPath { path, raw } => {
+        AppAction::IngestPath {
+            path,
+            raw,
+            channel_id,
+        } => {
             match ingest.submit(IngestJob::Path {
                 path,
                 raw: raw.clone(),
             }) {
-                Ok(_) => app.note_ingest_submit(Ok(()), false),
+                Ok(id) => app.note_ingest_submit(Ok(id), false, channel_id),
                 Err(msg) => {
-                    // Never lose the paste: insert the raw text verbatim.
-                    app.insert_raw_paste(&raw);
-                    app.note_ingest_submit(Err(msg), false);
+                    // Never lose the paste: insert the raw text verbatim into its channel.
+                    app.insert_raw_paste(&channel_id, &raw);
+                    app.note_ingest_submit(Err(msg), false, channel_id);
                 }
             }
         }
@@ -358,8 +362,8 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
             app.supervisor_logs = buf.snapshot();
         }
 
-        for outcome in ingest.poll(Instant::now()) {
-            app.apply_ingest_outcome(outcome);
+        for (id, outcome) in ingest.poll(Instant::now()) {
+            app.apply_ingest_result(id, outcome);
         }
 
         app.anim_elapsed = anim_start.elapsed();
@@ -499,7 +503,7 @@ pub fn render_frame_to_string_at(
             AppAction::SendChannelMessage { channel_id, draft } => {
                 app.finish_channel_send(&channel_id, Ok(draft.attachments.len()));
             }
-            AppAction::ReadClipboard | AppAction::IngestPath { .. } | AppAction::None => {
+            AppAction::ReadClipboard { .. } | AppAction::IngestPath { .. } | AppAction::None => {
                 // Never probe the OS clipboard or filesystem in headless mode.
             }
         }
@@ -1093,10 +1097,9 @@ mod tests {
         assert!(frame_msgs.contains("PASS"));
         assert!(frame_msgs.contains("3/3 cmds"));
         assert!(frame_msgs.contains("v receipt"));
-        // Global footer stays strictly global-only.
+        // Sidebar focus: the footer advertises the receipt key only because this channel has one.
         let footer = frame_msgs.lines().last().unwrap();
-        assert_eq!(footer, "Tab: pane  Esc: tabs  q: quit");
-        assert!(!footer.contains("receipt"));
+        assert_eq!(footer, "Tab: pane  v: receipt  Esc: tabs  q: quit");
 
         // 2. Press `v` -> Verify Receipt inspector with commands, durations, and matching log excerpt.
         let open_receipt = parse_key_sequence(&format!("{to_t104}Enter,v")).unwrap();
@@ -1110,6 +1113,10 @@ mod tests {
         .unwrap();
         assert!(frame_rcpt.contains("[Verify Receipt]"));
         assert!(frame_rcpt.contains("v messages"));
+        assert_eq!(
+            frame_rcpt.lines().last().unwrap(),
+            "Tab: pane  v: messages  Esc: tabs  q: quit"
+        );
         assert!(frame_rcpt.contains("COMMANDS (3/3 passed)"));
         assert!(frame_rcpt.contains("exit 0"));
         assert!(frame_rcpt.contains("170ms"));
@@ -1153,6 +1160,10 @@ mod tests {
         assert!(frame_no_rcpt.contains("receipt: none"));
         assert!(!frame_no_rcpt.contains("v receipt"));
         assert!(!frame_no_rcpt.contains("[Verify Receipt]"));
+        assert_eq!(
+            frame_no_rcpt.lines().last().unwrap(),
+            "Tab: pane  Esc: tabs  q: quit"
+        );
 
         // 5. Repo channel (`#general`) -> no `v receipt`, `v` is no-op.
         let general_keys = parse_key_sequence("f,v").unwrap();
@@ -1349,7 +1360,7 @@ mod tests {
             );
             assert_eq!(
                 frame.lines().last().unwrap(),
-                "Tab: pane  Esc: tabs  q: quit"
+                "Tab: pane  v: messages  Esc: tabs  q: quit"
             );
         }
 

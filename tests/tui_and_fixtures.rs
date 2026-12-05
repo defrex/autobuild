@@ -463,6 +463,81 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     assert!(zoomed_out.contains("-30m"), "{zoomed_out}");
 }
 
+/// T-74: `Ctrl+R` toggles the Verify Receipt from the focused `#build-<slug>` composer without
+/// typing into it, and the channel's draft survives the toggle and a sidebar round trip.
+#[test]
+fn fixture_ctrl_r_receipt_toggle_and_per_channel_draft_survive_switches() {
+    let workdir = TempDir::new().unwrap();
+    let env: Vec<(&str, &OsStr)> = vec![("TZ", OsStr::new("UTC"))];
+    let dump = |keys: &str| -> String {
+        let args = [
+            "ui",
+            "--fixture",
+            "--no-sim",
+            "--dump-frame",
+            "160x50",
+            "--keys",
+            keys,
+        ];
+        let out =
+            build_isolated_ab_command_from_env(workdir.path(), &args, std::env::vars_os(), &env)
+                .output()
+                .unwrap();
+        assert!(
+            out.status.success(),
+            "ab {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // `#build-t-104-sqlite-wal-checkpoint` (the showcase's ready receipt) is the 8th channel.
+    let to_t104 = format!("f{}", ",j".repeat(7));
+    let typed = dump(&format!("{to_t104},i,x,y"));
+    assert!(
+        typed.contains("┌ #build-t-104-sqlite-wal-checkpoint ─"),
+        "{typed}"
+    );
+    assert!(typed.contains("> xy"), "{typed}");
+    assert!(typed.contains(" ^R receipt ┘"), "{typed}");
+    assert!(
+        typed.lines().last().unwrap().contains("Ctrl-R: receipt"),
+        "{typed}"
+    );
+
+    // 1. Ctrl+R from the focused composer opens the receipt; nothing is typed.
+    let receipt = dump(&format!("{to_t104},i,x,y,ctrl+r"));
+    assert!(receipt.contains("[Verify Receipt]"), "{receipt}");
+    assert!(receipt.contains(" v messages ┘"), "{receipt}");
+    assert!(receipt.contains("cargo fmt --check"), "{receipt}");
+    assert!(!receipt.contains("> xy"), "{receipt}");
+    assert!(!receipt.contains("xyr"), "{receipt}");
+
+    // 2. Ctrl+R back, Tab to the sidebar, leave the channel: the next one has no draft.
+    let other = dump(&format!("{to_t104},i,x,y,ctrl+r,ctrl+r,Tab,j"));
+    assert!(
+        other.contains("┌ #build-t-105-observability-v2 ─"),
+        "{other}"
+    );
+    assert!(!other.contains("> xy"), "{other}");
+    assert!(!other.contains("├─ draft ─"), "{other}");
+
+    // ...and coming back restores the draft, tagged while the sidebar keeps focus.
+    let back = dump(&format!("{to_t104},i,x,y,ctrl+r,ctrl+r,Tab,j,k"));
+    assert!(
+        back.contains("┌ #build-t-104-sqlite-wal-checkpoint ─"),
+        "{back}"
+    );
+    assert!(!back.contains("[Verify Receipt]"), "{back}");
+    assert!(back.contains("├─ draft ─"), "{back}");
+    assert!(back.contains("> xy"), "{back}");
+    assert!(back.contains(" v receipt ┘"), "{back}");
+    assert_eq!(
+        back.lines().last().unwrap().trim_end(),
+        "Tab: pane  v: receipt  Esc: tabs  q: quit"
+    );
+}
+
 #[test]
 fn dump_frame_against_real_initialized_board_renders_and_stays_read_only() {
     let repo = init_temp_git_repo();

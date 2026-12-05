@@ -238,6 +238,24 @@ fn put_border_cell(frame: &mut Frame, x: u16, y: u16, symbol: &str, style: Style
     }
 }
 
+/// Screen rect of `badge` inside the bottom-border hints `with_pane_hints` draws for `area`
+/// (`" {hints} "`, right-aligned before the corner), where `prefix` is the hint text before
+/// the badge. `None` when the title would be clipped, so a partial badge is never clickable.
+fn receipt_badge_rect(area: Rect, hints: &str, prefix: &str, badge: &str) -> Option<Rect> {
+    let title_w = display_width(hints) + 2;
+    if area.height < 2 || (area.width as usize) < title_w + 2 {
+        return None;
+    }
+    let title_x = area.right() as usize - 1 - title_w;
+    let x = title_x + 1 + display_width(prefix);
+    Some(Rect::new(
+        x as u16,
+        area.bottom() - 1,
+        display_width(badge) as u16,
+        1,
+    ))
+}
+
 fn with_pane_hints(block: Block<'static>, hints: &str) -> Block<'static> {
     if hints.is_empty() {
         return block;
@@ -2320,14 +2338,27 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     "PgUp/PgDn scroll"
                 });
             }
-            if active_receipt.is_some() {
-                hint_parts.push(if show_receipt {
+            // Clickable receipt badge; the key shown is the one that works from this focus.
+            let receipt_badge = active_receipt.map(|_| {
+                if show_receipt {
                     "v messages"
+                } else if app.is_feed_channel_composer_active() {
+                    "^R receipt"
                 } else {
                     "v receipt"
-                });
-            }
+                }
+            });
+            let badge_prefix = if hint_parts.is_empty() {
+                String::new()
+            } else {
+                format!("{} · ", hint_parts.join(" · "))
+            };
+            hint_parts.extend(receipt_badge);
             let pane_hints = hint_parts.join(" · ");
+            if let Some(badge) = receipt_badge {
+                hits.receipt_toggle = receipt_badge_rect(area, &pane_hints, &badge_prefix, badge)
+                    .map(|r| (r, cid.clone()));
+            }
             let outer_border_style = pane_border_style(focused);
             let block = with_pane_hints(pane_block(label, focused), &pane_hints);
             let inner = block.inner(area);
@@ -2672,6 +2703,11 @@ fn render_feed_channel_column(
     right_junction_style: Style,
 ) {
     let composer = app.active_feed_composer();
+    // Records whose draft the chip/cursor regions below belong to (see `HitRegions`).
+    hits.composer_owner = match &app.selected_feed {
+        FeedLoadTarget::Channel(cid) => Some(cid.clone()),
+        FeedLoadTarget::Agent(_) => None,
+    };
     let input_h = compute_composer_height(composer, area);
     let split = Layout::default()
         .direction(Direction::Vertical)
@@ -2791,6 +2827,7 @@ fn render_inline_general_composer(
 ) {
     hits.director_input_pane = Some(area);
     let focused = !app.tabs_focused && !app.feeds_open && app.focus == FocusPane::DirectorInput;
+    hits.composer_owner = Some("general".to_string());
     hits.composer_geometry = render_inline_channel_composer(
         frame,
         area,
@@ -3037,10 +3074,21 @@ fn render_attachment_strip(
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let has_receipt = app.feeds_open && app.active_channel_receipt().is_some();
     let hints = if app.tabs_focused {
         "←/→: switch tab  Tab/Enter: focus pane  1-3: jump  q: quit"
     } else if app.is_feed_channel_composer_active() {
-        "Enter: send  Shift+Enter: newline  Tab: feeds list  Esc: tabs  Ctrl-U: clear"
+        if has_receipt {
+            "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: feeds list  Esc: tabs  Ctrl-U: clear"
+        } else {
+            "Enter: send  Shift+Enter: newline  Tab: feeds list  Esc: tabs  Ctrl-U: clear"
+        }
+    } else if has_receipt && !app.issues_open {
+        if app.feed_receipt_view {
+            "Tab: pane  v: messages  Esc: tabs  q: quit"
+        } else {
+            "Tab: pane  v: receipt  Esc: tabs  q: quit"
+        }
     } else if app.feeds_open || app.issues_open {
         "Tab: pane  Esc: tabs  q: quit"
     } else if app.focus == FocusPane::DirectorInput {
@@ -6876,5 +6924,256 @@ mod tests {
         assert!(!txt.contains("**refresh tokens**"), "{txt}");
         assert!(txt.contains("let ok = true;"), "{txt}");
         assert!(txt.contains("Tab: pane  Esc: tabs  q: quit"), "{txt}");
+    }
+
+    // --- T-74: per-channel Feeds drafts and the receipt toggle -----------------------------
+
+    use super::super::data::TuiChannelSummary;
+    use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    fn feed_keys(app: &mut App, keys: &str) {
+        for key in crate::tui::app::parse_key_sequence(keys).unwrap() {
+            app.handle_key(key);
+        }
+    }
+
+    fn left_click(app: &mut App, pos: (u16, u16), hits: &HitRegions) {
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: pos.0,
+                row: pos.1,
+                modifiers: KeyModifiers::NONE,
+            },
+            hits,
+        );
+    }
+
+    /// Feeds open on `#build-a` (sidebar focused) with `#build-a` and `#build-b` listed.
+    fn two_channel_feeds_app() -> App {
+        let mut app = App::new(None);
+        app.builds = ["a", "b"]
+            .iter()
+            .map(|slug| sample_build(slug, "running", "coding", None, None, "none"))
+            .collect();
+        app.channels = std::iter::once(("general", "repo", None))
+            .chain([
+                ("build-a", "build", Some("bld_a")),
+                ("build-b", "build", Some("bld_b")),
+            ])
+            .map(|(id, kind, build_id)| TuiChannelSummary {
+                id: id.to_string(),
+                kind: kind.to_string(),
+                build_id: build_id.map(str::to_string),
+                pinned_summary: None,
+            })
+            .collect();
+        app.feeds_open = true;
+        app.feed_modal_focus = FeedModalFocus::List;
+        app.selected_feed = FeedLoadTarget::Channel("build-a".to_string());
+        app
+    }
+
+    fn with_receipt(app: &mut App, cid: &str) {
+        app.loaded_channel_id = Some(cid.to_string());
+        app.loaded_channel_receipt = Some(LoadedVerifyReceipt {
+            receipt: VerifyReceipt {
+                id: "vfy_1".to_string(),
+                build_id: "bld_a".to_string(),
+                commit_sha: "1111111".to_string(),
+                tree_sha: "2222222".to_string(),
+                clean: true,
+                passed: true,
+                commands: Vec::new(),
+                log_path: "verify/vfy_1.log".to_string(),
+                created_at: "2026-01-01T12:00:00Z".to_string(),
+            },
+            log_lines: Vec::new(),
+            log_truncated: false,
+            log_error: None,
+        });
+    }
+
+    fn cells_text(buf: &ratatui::buffer::Buffer, r: Rect) -> String {
+        (r.x..r.x + r.width)
+            .filter_map(|x| buf.cell((x, r.y)).map(|c| c.symbol().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn feeds_draft_tag_and_composer_owner_follow_the_selected_channel() {
+        let mut app = two_channel_feeds_app();
+        feed_keys(&mut app, "i,h,i,Tab");
+        assert_eq!(app.feed_modal_focus, FeedModalFocus::List);
+
+        let (buf, hits, _) = render_with_hits(&app, 120, 32);
+        let txt = buffer_to_string(&buf);
+        assert!(txt.contains("├─ draft ─"), "{txt}");
+        assert!(txt.contains("> hi"), "{txt}");
+        assert_eq!(hits.composer_owner.as_deref(), Some("build-a"));
+
+        // `#build-b` has no draft: no tag, and its own owner.
+        feed_keys(&mut app, "j");
+        assert_eq!(
+            app.selected_feed,
+            FeedLoadTarget::Channel("build-b".to_string())
+        );
+        let (buf, hits, _) = render_with_hits(&app, 120, 32);
+        let txt = buffer_to_string(&buf);
+        assert!(!txt.contains("├─ draft ─"), "{txt}");
+        assert!(!txt.contains("> hi"), "{txt}");
+        assert_eq!(hits.composer_owner.as_deref(), Some("build-b"));
+
+        // Back on `#build-a`, the draft (and its tag) are still there.
+        feed_keys(&mut app, "k");
+        let txt = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(txt.contains("├─ draft ─"), "{txt}");
+        assert!(txt.contains("> hi"), "{txt}");
+
+        // Agent selection draws no channel composer.
+        app.selected_feed = FeedLoadTarget::Agent("trn_x".to_string());
+        let (_, hits, _) = render_with_hits(&app, 120, 32);
+        assert_eq!(hits.composer_owner, None);
+
+        // Dashboard composer is owned by `#general`.
+        let (_, hits, _) = render_with_hits(&App::new(None), 120, 32);
+        assert_eq!(hits.composer_owner.as_deref(), Some("general"));
+    }
+
+    #[test]
+    fn stale_chip_click_after_sidebar_switch_leaves_new_channel_intact() {
+        let mut app = two_channel_feeds_app();
+        for (cid, name) in [("build-a", "a.png"), ("build-b", "b.png")] {
+            app.channel_drafts
+                .entry(cid.to_string())
+                .or_default()
+                .add_attachment(pending_png(name))
+                .unwrap();
+        }
+        let (buf, hits, _) = render_with_hits(&app, 120, 32);
+        assert_eq!(hits.attachment_remove.len(), 1);
+        let (x_rect, _) = hits.attachment_remove[0];
+        assert_eq!(buf.cell((x_rect.x, x_rect.y)).unwrap().symbol(), "×");
+
+        // `j` switches to `#build-b` before the next render; the old chip click is stale.
+        feed_keys(&mut app, "j");
+        left_click(&mut app, (x_rect.x, x_rect.y), &hits);
+        assert_eq!(app.channel_drafts["build-b"].attachments().len(), 1);
+        assert_eq!(app.channel_drafts["build-a"].attachments().len(), 1);
+
+        // After a redraw for `#build-b`, its own chip removes from its own draft.
+        let (_, hits, _) = render_with_hits(&app, 120, 32);
+        let (x_rect, _) = hits.attachment_remove[0];
+        left_click(&mut app, (x_rect.x, x_rect.y), &hits);
+        assert!(
+            app.channel_drafts
+                .get("build-b")
+                .is_none_or(|c| !c.has_attachments())
+        );
+        assert_eq!(app.channel_drafts["build-a"].attachments().len(), 1);
+    }
+
+    #[test]
+    fn receipt_badge_variants_match_rendered_cells_and_toggle_on_click() {
+        let mut app = two_channel_feeds_app();
+        with_receipt(&mut app, "build-a");
+
+        let badge_of = |app: &App| {
+            let (buf, hits, _) = render_with_hits(app, 120, 32);
+            let (r, cid) = hits.receipt_toggle.clone().expect("badge region");
+            assert_eq!(cid, "build-a");
+            (cells_text(&buf, r), r, hits)
+        };
+
+        // Sidebar focus: `v receipt`.
+        let (text, _, _) = badge_of(&app);
+        assert_eq!(text, "v receipt");
+
+        // Channel composer focused: `^R receipt`; with a scroll hint before it too.
+        app.feed_modal_focus = FeedModalFocus::View;
+        assert!(app.is_feed_channel_composer_active());
+        let (text, _, _) = badge_of(&app);
+        assert_eq!(text, "^R receipt");
+        app.feed_max_scroll = 5;
+        let (text, r, hits) = badge_of(&app);
+        assert_eq!(text, "^R receipt");
+        let (buf, _, _) = render_with_hits(&app, 120, 32);
+        let row: String = cells_text(&buf, Rect::new(0, r.y, 120, 1));
+        assert!(row.contains("PgUp/PgDn scroll · ^R receipt"), "{row}");
+
+        // Clicking the badge opens the receipt and keeps the draft untouched.
+        feed_keys(&mut app, "w,i,p");
+        left_click(&mut app, (r.x + 3, r.y), &hits);
+        assert!(app.feed_receipt_view);
+        assert_eq!(app.active_feed_composer().text(), "wip");
+        let (text, r, hits) = badge_of(&app);
+        assert_eq!(text, "v messages");
+
+        // Clicking `v messages` goes back to the composer.
+        left_click(&mut app, (r.x, r.y), &hits);
+        assert!(!app.feed_receipt_view);
+        assert!(app.is_feed_channel_composer_active());
+        // Just left of the badge is not the badge.
+        let (_, r, hits) = badge_of(&app);
+        left_click(&mut app, (r.x - 1, r.y), &hits);
+        assert!(!app.feed_receipt_view);
+    }
+
+    #[test]
+    fn receipt_badge_region_only_exists_when_hints_fit() {
+        let mut app = two_channel_feeds_app();
+        with_receipt(&mut app, "build-a");
+        app.feed_modal_focus = FeedModalFocus::View;
+        app.feed_max_scroll = 5;
+        let hints = " PgUp/PgDn scroll · ^R receipt ";
+        let (mut fit, mut clipped) = (false, false);
+        for width in 30..=90 {
+            let (buf, hits, _) = render_with_hits(&app, width, 32);
+            let view = hits.modal_view.expect("feed view");
+            let fits = view.width as usize >= display_width(hints) + 2;
+            match &hits.receipt_toggle {
+                Some((r, _)) => {
+                    assert!(fits, "badge region at clipped width {width}");
+                    assert_eq!(cells_text(&buf, *r), "^R receipt", "width {width}");
+                    fit = true;
+                }
+                None => {
+                    assert!(!fits, "missing badge region at width {width}");
+                    clipped = true;
+                }
+            }
+        }
+        assert!(fit && clipped, "range covers both cases");
+
+        // No receipt: no badge region at all.
+        app.loaded_channel_receipt = None;
+        let (_, hits, _) = render_with_hits(&app, 120, 32);
+        assert!(hits.receipt_toggle.is_none());
+    }
+
+    #[test]
+    fn feeds_footer_advertises_receipt_keys_only_with_a_receipt() {
+        let mut app = two_channel_feeds_app();
+        app.feed_modal_focus = FeedModalFocus::View;
+        assert!(app.is_feed_channel_composer_active());
+        let (_, row) = footer_row(&app, 140);
+        assert!(row.contains(COMPOSER_HINTS), "{row:?}");
+        assert!(!row.contains("Ctrl-R"), "{row:?}");
+        app.feed_modal_focus = FeedModalFocus::List;
+        let (_, row) = footer_row(&app, 140);
+        assert_eq!(row.trim_end(), "Tab: pane  Esc: tabs  q: quit");
+
+        with_receipt(&mut app, "build-a");
+        let (_, row) = footer_row(&app, 140);
+        assert_eq!(row.trim_end(), "Tab: pane  v: receipt  Esc: tabs  q: quit");
+        app.feed_modal_focus = FeedModalFocus::View;
+        let (_, row) = footer_row(&app, 140);
+        assert_eq!(
+            row.trim_end(),
+            "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: feeds list  Esc: tabs  Ctrl-U: clear"
+        );
+        app.feed_receipt_view = true;
+        let (_, row) = footer_row(&app, 140);
+        assert_eq!(row.trim_end(), "Tab: pane  v: messages  Esc: tabs  q: quit");
     }
 }

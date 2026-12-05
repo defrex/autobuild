@@ -1337,14 +1337,16 @@ impl IngestWorker {
     }
 
     /// Drains finished results (ignoring late results for abandoned requests) and applies the
-    /// watchdog to requests still silent past `deadline + watchdog_grace`.
-    pub fn poll(&mut self, now: Instant) -> Vec<IngestOutcome> {
+    /// watchdog to requests still silent past `deadline + watchdog_grace`. Every outcome is
+    /// paired with the id `submit` returned, so the caller can route it to the draft that
+    /// requested it.
+    pub fn poll(&mut self, now: Instant) -> Vec<(u64, IngestOutcome)> {
         let mut out = Vec::new();
         loop {
             match self.rx.try_recv() {
                 Ok((id, outcome)) => {
                     if self.in_flight.remove(&id).is_some() {
-                        out.push(outcome);
+                        out.push((id, outcome));
                     } else {
                         self.abandoned.remove(&id);
                     }
@@ -1352,9 +1354,7 @@ impl IngestWorker {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     // Unreachable while we hold `tx`; recover rather than stay busy forever.
-                    for _ in self.in_flight.drain() {
-                        out.push(IngestOutcome::Unavailable(WORKER_FAILED.to_string()));
-                    }
+                    out.extend(self.fail_all_in_flight());
                     break;
                 }
             }
@@ -1370,12 +1370,25 @@ impl IngestWorker {
         for (id, kind) in expired {
             self.in_flight.remove(&id);
             self.abandoned.insert(id);
-            out.push(IngestOutcome::Unavailable(match kind {
-                JobKind::Clipboard => TIMED_OUT.to_string(),
-                JobKind::Path => "File read timed out".to_string(),
-            }));
+            out.push((
+                id,
+                IngestOutcome::Unavailable(match kind {
+                    JobKind::Clipboard => TIMED_OUT.to_string(),
+                    JobKind::Path => "File read timed out".to_string(),
+                }),
+            ));
         }
         out
+    }
+
+    /// Fails every in-flight request (worker channel disconnected), reporting each id in
+    /// ascending order so callers see a deterministic sequence.
+    fn fail_all_in_flight(&mut self) -> Vec<(u64, IngestOutcome)> {
+        let mut ids: Vec<u64> = self.in_flight.drain().map(|(id, _)| id).collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .map(|id| (id, IngestOutcome::Unavailable(WORKER_FAILED.to_string())))
+            .collect()
     }
 
     /// SIGKILLs every in-flight clipboard tool group and refuses later spawns; returns once no
@@ -1965,7 +1978,7 @@ mod tests {
             let until = Instant::now() + HARNESS_LIMIT;
             let mut got = Vec::new();
             while got.len() < n {
-                got.extend(worker.poll(Instant::now()));
+                got.extend(worker.poll(Instant::now()).into_iter().map(|(_, o)| o));
                 assert!(
                     Instant::now() < until,
                     "harness timeout waiting for outcomes"
@@ -2071,7 +2084,10 @@ mod tests {
             assert!(worker.poll(Instant::now()).is_empty());
             thread::sleep(Duration::from_millis(320));
             let out = worker.poll(Instant::now());
-            assert_eq!(out, vec![IngestOutcome::Unavailable(TIMED_OUT.to_string())]);
+            assert_eq!(
+                out,
+                vec![(id, IngestOutcome::Unavailable(TIMED_OUT.to_string()))]
+            );
             assert!(worker.abandoned.contains(&id));
             assert!(!worker.busy());
             assert!(calls.load(Ordering::SeqCst) >= 1);
@@ -2129,15 +2145,21 @@ mod tests {
                 path: PathBuf::from("/nonexistent/ab-test.png"),
                 raw: raw.to_string(),
             };
-            worker.submit(job("a")).unwrap();
-            worker.submit(job("b")).unwrap();
+            let a = worker.submit(job("a")).unwrap();
+            let b = worker.submit(job("b")).unwrap();
             thread::sleep(Duration::from_millis(320));
             let out = worker.poll(Instant::now());
             assert_eq!(
                 out,
                 vec![
-                    IngestOutcome::Unavailable("File read timed out".to_string()),
-                    IngestOutcome::Unavailable("File read timed out".to_string())
+                    (
+                        a,
+                        IngestOutcome::Unavailable("File read timed out".to_string())
+                    ),
+                    (
+                        b,
+                        IngestOutcome::Unavailable("File read timed out".to_string())
+                    )
                 ]
             );
             assert_eq!(worker.abandoned.len(), 2);
@@ -2191,6 +2213,69 @@ mod tests {
             assert_eq!(
                 wait_outcomes(&mut worker, MAX_PATH_JOBS).len(),
                 MAX_PATH_JOBS
+            );
+            assert!(!worker.busy());
+        }
+
+        #[test]
+        fn poll_returns_ids_for_replies() {
+            let mut worker = IngestWorker::with_hooks(
+                Some(Vec::new()),
+                None,
+                Some(no_display_env()),
+                Duration::from_secs(5),
+                None,
+                Duration::from_secs(5),
+            );
+            let job = |raw: &str| IngestJob::Path {
+                path: PathBuf::from("/nonexistent/ab-test.png"),
+                raw: raw.to_string(),
+            };
+            let a = worker.submit(job("a")).unwrap();
+            let b = worker.submit(job("b")).unwrap();
+            assert_ne!(a, b);
+            let until = Instant::now() + HARNESS_LIMIT;
+            let mut got = Vec::new();
+            while got.len() < 2 {
+                got.extend(worker.poll(Instant::now()));
+                assert!(Instant::now() < until, "harness timeout");
+                thread::sleep(Duration::from_millis(5));
+            }
+            got.sort_by_key(|(id, _)| *id);
+            assert_eq!(
+                got,
+                vec![
+                    (a, IngestOutcome::Text("a".to_string())),
+                    (b, IngestOutcome::Text("b".to_string()))
+                ]
+            );
+            assert!(!worker.busy());
+        }
+
+        #[test]
+        fn poll_disconnected_drain_reports_ids_in_order() {
+            let mut worker = IngestWorker::with_hooks(
+                Some(Vec::new()),
+                None,
+                Some(no_display_env()),
+                Duration::from_secs(5),
+                None,
+                Duration::from_secs(5),
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            for id in [9_u64, 3, 5] {
+                worker.in_flight.insert(
+                    id,
+                    Pending {
+                        kind: JobKind::Path,
+                        deadline,
+                    },
+                );
+            }
+            let failed = IngestOutcome::Unavailable(WORKER_FAILED.to_string());
+            assert_eq!(
+                worker.fail_all_in_flight(),
+                vec![(3, failed.clone()), (5, failed.clone()), (9, failed)]
             );
             assert!(!worker.busy());
         }
@@ -2525,7 +2610,7 @@ mod tests {
                 let until = Instant::now() + limit;
                 let mut got = Vec::new();
                 while got.len() < n {
-                    got.extend(worker.poll(Instant::now()));
+                    got.extend(worker.poll(Instant::now()).into_iter().map(|(_, o)| o));
                     assert!(Instant::now() < until, "no outcome within {limit:?}");
                     thread::sleep(Duration::from_millis(5));
                 }

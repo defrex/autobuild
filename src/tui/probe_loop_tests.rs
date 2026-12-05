@@ -915,8 +915,8 @@ fn paste_like_cases(dir: &std::path::Path) -> Vec<(Event, &'static str)> {
 fn poll_ingest_until(h: &mut Harness, mut pred: impl FnMut(&Harness) -> bool, limit: Duration) {
     let until = Instant::now() + limit;
     loop {
-        for outcome in h.ingest.poll(Instant::now()) {
-            h.app.apply_ingest_outcome(outcome);
+        for (id, outcome) in h.ingest.poll(Instant::now()) {
+            h.app.apply_ingest_result(id, outcome);
         }
         if pred(h) {
             return;
