@@ -1053,11 +1053,16 @@ fn supervisor_watch_push_sync_intake_routing_oversized_recovery_and_lifecycle() 
     .unwrap();
     fs::set_permissions(&fake_director_runner, fs::Permissions::from_mode(0o755)).unwrap();
 
+    // Consume-once cursor: the restarted adapter must resume after the `crash` event instead of
+    // replaying it from offset 0 and racing the hot-reload teardown below.
+    let events_cursor_file = root.join("watch-events.cursor");
     let cmd = adapter_cmd_args(
         &state_file,
         &[
             "--events-file",
             &events_file.display().to_string(),
+            "--events-cursor-file",
+            &events_cursor_file.display().to_string(),
             "--trace-file",
             &trace_file.display().to_string(),
         ],
@@ -1232,6 +1237,8 @@ intake_wake = true
 
     // Trigger simulated crash via queue -> watch worker restarts automatically with backoff!
     append_jsonl(&events_file, &json!({ "kind": "crash" }));
+    // Sync point: wait until the restarted session (#2) has completed its handshake, not merely
+    // traced `watch.start`, so the hot-reload below tears down a live session.
     assert!(wait_until(Duration::from_secs(5), || {
         fs::read_to_string(&trace_file)
             .unwrap_or_default()
@@ -1239,6 +1246,12 @@ intake_wake = true
             .filter(|l| *l == "watch.start")
             .count()
             >= 2
+            && log_buf
+                .snapshot()
+                .into_iter()
+                .filter(|e| e.message.contains("ticket adapter watch connected"))
+                .count()
+                >= 2
     }));
 
     // Hot-reload switch to `source = "local"` -> stops watch cleanly with watch.stop + shutdown
@@ -1254,13 +1267,15 @@ intake_wake = true
     );
     let _ = sup.tick_once().unwrap();
     let trace_after_stop = fs::read_to_string(&trace_file).unwrap();
-    assert!(
-        trace_after_stop.lines().any(|l| l == "watch.stop"),
-        "expected watch.stop in trace:\n{trace_after_stop}"
-    );
-    assert!(
-        trace_after_stop.lines().any(|l| l == "shutdown"),
-        "expected shutdown in trace:\n{trace_after_stop}"
+    let trace_lines: Vec<&str> = trace_after_stop.lines().collect();
+    let last_watch_start = trace_lines
+        .iter()
+        .rposition(|l| *l == "watch.start")
+        .expect("watch.start in trace");
+    assert_eq!(
+        &trace_lines[last_watch_start + 1..],
+        &["watch.stop", "shutdown"],
+        "hot-reload must tear down the live session with watch.stop then shutdown:\n{trace_after_stop}"
     );
     let crash_logs_after_stop = log_buf
         .snapshot()
