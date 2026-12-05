@@ -1361,23 +1361,29 @@ fn render_message_lines_inner(
                 Style::default().fg(Color::DarkGray),
             ));
         }
-        for att in &m.attachments {
-            let label = if att.kind == "image" {
-                // Show the persisted file name (`[image:img_….png]`), not the directory prefix.
-                let name = att.reference.rsplit('/').next().unwrap_or(&att.reference);
-                truncate_ellipsis(name, 28)
-            } else {
-                truncate_ellipsis(&att.reference, 18)
-            };
-            header_spans.push(Span::raw(" "));
-            header_spans.push(Span::styled(
-                format!("[{}:{label}]", att.kind),
-                Style::default().fg(Color::Cyan),
-            ));
-        }
-        lines.push(Line::from(header_spans));
+        let chips: Vec<(String, String)> = m
+            .attachments
+            .iter()
+            .map(|att| {
+                let label = if att.kind == "image" {
+                    // Show the persisted file name (`[image:img_….png]`), not the directory
+                    // prefix.
+                    let name = att.reference.rsplit('/').next().unwrap_or(&att.reference);
+                    truncate_ellipsis(name, 28)
+                } else {
+                    truncate_ellipsis(&att.reference, 18)
+                };
+                (att.kind.clone(), label)
+            })
+            .collect();
 
         let body_indent = if is_reply { "      " } else { "  " };
+        lines.extend(layout_header_lines(
+            header_spans,
+            &chips,
+            width,
+            body_indent.len(),
+        ));
         lines.extend(markdown::render_markdown_lines(
             &m.body,
             body_indent,
@@ -1389,6 +1395,100 @@ fn render_message_lines_inner(
         ));
     }
     lines
+}
+
+/// Lays out a message header so the wrapping Paragraph never has to: the lead spans first
+/// (ellipsized if wider than `width`), then `[kind:label]` chips packed greedily by display
+/// width. A chip that does not fit starts a new line indented by `indent` (aligned with the
+/// body). Chips are never split; an over-wide chip has its label shortened. Every line is at
+/// most `width` cells; `width == 0` emits nothing.
+fn layout_header_lines(
+    lead: Vec<Span<'static>>,
+    chips: &[(String, String)],
+    width: usize,
+    indent: usize,
+) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let chip_style = Style::default().fg(Color::Cyan);
+    let indent = indent.min(width.saturating_sub(1));
+    let mut lines = Vec::new();
+    let mut cur = truncate_spans(lead, width);
+    let mut cur_w: usize = cur.iter().map(|s| s.width()).sum();
+    for (kind, label) in chips {
+        let chip = format!("[{kind}:{label}]");
+        let chip_w = display_width(&chip);
+        if cur_w + 1 + chip_w <= width {
+            cur.push(Span::raw(" "));
+            cur.push(Span::styled(chip, chip_style));
+            cur_w += 1 + chip_w;
+            continue;
+        }
+        lines.push(Line::from(std::mem::take(&mut cur)));
+        let chip = fit_chip(kind, label, width.saturating_sub(indent));
+        cur_w = indent + display_width(&chip);
+        cur = vec![
+            Span::raw(" ".repeat(indent)),
+            Span::styled(chip, chip_style),
+        ];
+    }
+    lines.push(Line::from(cur));
+    lines
+}
+
+/// `[kind:label]` within `avail` cells: the label is shortened first; if even `[kind:…]` does
+/// not fit, the whole chip text is truncated.
+fn fit_chip(kind: &str, label: &str, avail: usize) -> String {
+    let chip = format!("[{kind}:{label}]");
+    if display_width(&chip) <= avail {
+        return chip;
+    }
+    let frame_w = display_width(kind) + 3;
+    if avail > frame_w {
+        format!(
+            "[{kind}:{}]",
+            truncate_display_width(label, avail - frame_w)
+        )
+    } else {
+        truncate_display_width(&chip, avail)
+    }
+}
+
+/// Keeps `spans` within `width` cells; when they overflow, the span crossing the limit is
+/// shortened (keeping its style) and ends in `…`, and later spans are dropped.
+fn truncate_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    let total: usize = spans.iter().map(|s| s.width()).sum();
+    if total <= width {
+        return spans;
+    }
+    let limit = width.saturating_sub(1);
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    let mut buf = [0u8; 4];
+    for span in spans {
+        let w = span.width();
+        if used + w <= limit {
+            used += w;
+            out.push(span);
+            continue;
+        }
+        let mut text = String::new();
+        for ch in span.content.chars() {
+            let ch_w = display_width(ch.encode_utf8(&mut buf));
+            if used + ch_w > limit {
+                break;
+            }
+            text.push(ch);
+            used += ch_w;
+        }
+        if width > 0 {
+            text.push('…');
+        }
+        out.push(Span::styled(text, span.style));
+        break;
+    }
+    out
 }
 
 fn render_feeds_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
@@ -2081,26 +2181,51 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         "Tab: pane  i: @director  f: feeds  z: zoom  q: quit"
     };
 
+    // (separator, text, color, is_warning)
     let status = if app.supervisor_stopped {
-        Some((" [SUPERVISOR STOPPED]".to_string(), Color::Red))
+        Some((" ", "[SUPERVISOR STOPPED]".to_string(), Color::Red, true))
     } else if let Some(err) = &app.last_error {
-        Some((format!(" | err: {err}"), Color::Red))
+        Some((" | ", format!("err: {err}"), Color::Red, true))
     } else if let Some(notice) = &app.status_notice {
         let color = if app.status_notice_warn {
             Color::Yellow
         } else {
             Color::Green
         };
-        Some((format!(" | {notice}"), color))
+        Some((" | ", notice.clone(), color, app.status_notice_warn))
     } else {
         app.supervisor_logs
             .last()
-            .map(|l| (format!(" | {}", l.message), Color::DarkGray))
+            .map(|l| (" | ", l.message.clone(), Color::DarkGray, false))
     };
 
-    let mut spans = vec![Span::styled(hints, Style::default().fg(Color::DarkGray))];
-    if let Some((text, color)) = status {
-        spans.push(Span::styled(text, Style::default().fg(color)));
+    let width = area.width as usize;
+    let hint_style = Style::default().fg(Color::DarkGray);
+    let mut spans = Vec::new();
+    match status {
+        None => spans.push(Span::styled(hints, hint_style)),
+        Some((sep, text, color, warn)) => {
+            let style = Style::default().fg(color);
+            let full_w = display_width(hints) + display_width(sep) + display_width(&text);
+            if full_w <= width {
+                spans.push(Span::styled(hints, hint_style));
+                spans.push(Span::styled(format!("{sep}{text}"), style));
+            } else if warn {
+                // Warnings outrank hints: take the whole row, ellipsized if still too long.
+                spans.push(Span::styled(
+                    truncate_display_width(&format!(" {text}"), width),
+                    style,
+                ));
+            } else {
+                // Info keeps the hints and is ellipsized into the remaining width.
+                let room = width.saturating_sub(display_width(hints));
+                spans.push(Span::styled(hints, hint_style));
+                spans.push(Span::styled(
+                    truncate_display_width(&format!("{sep}{text}"), room),
+                    style,
+                ));
+            }
+        }
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -6034,5 +6159,191 @@ mod tests {
         let buf = render_app_buffer(&app, 140, 30);
         let (x, y) = find_substring_pos(&buf, "Clipboard is empty").unwrap();
         assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Green);
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn image_att(hex: &str) -> crate::board::Attachment {
+        crate::board::Attachment {
+            kind: "image".to_string(),
+            reference: format!("attachments/img_{hex}.png"),
+        }
+    }
+
+    fn two_chip_message() -> Message {
+        let mut msg = make_message("see screenshots");
+        msg.attachments = vec![image_att("0123456789abcdef"), image_att("fedcba9876543210")];
+        msg
+    }
+
+    #[test]
+    fn header_attachment_chips_wrap_with_body_indent() {
+        // "HH:MM director" (14) + " [image:img_….png]" (33) fits 60; the second chip does not.
+        let ts = format_hhmm(&two_chip_message().created_at);
+        let lines = render_message_lines_inner(&[two_chip_message()], 60, false);
+        assert_eq!(
+            line_text(&lines[0]),
+            format!("{ts} director [image:img_0123456789abcdef.png]")
+        );
+        assert_eq!(line_text(&lines[1]), "  [image:img_fedcba9876543210.png]");
+        assert_eq!(
+            lines[1].spans.last().unwrap().style.fg,
+            Some(Color::Cyan),
+            "chip keeps its style"
+        );
+        assert_eq!(line_text(&lines[2]), "  see screenshots");
+
+        // Wide enough: both chips stay on the lead line.
+        let lines = render_message_lines_inner(&[two_chip_message()], 120, false);
+        assert!(line_text(&lines[0]).ends_with("[image:img_fedcba9876543210.png]"));
+        assert_eq!(line_text(&lines[1]), "  see screenshots");
+    }
+
+    #[test]
+    fn reply_header_chips_wrap_with_reply_indent() {
+        let mut reply = two_chip_message();
+        reply.id = 8;
+        reply.thread_id = Some(7);
+        let ts = format_hhmm(&reply.created_at);
+        let lines = render_message_lines_inner(&[reply], 60, true);
+        assert_eq!(
+            line_text(&lines[0]),
+            format!("  ↳ {ts} director re #7 [image:img_0123456789abcdef.png]")
+        );
+        assert_eq!(
+            line_text(&lines[1]),
+            "      [image:img_fedcba9876543210.png]"
+        );
+    }
+
+    #[test]
+    fn header_lines_never_exceed_narrow_widths() {
+        let mut msg = two_chip_message();
+        msg.author = format!("coder:{}", "very-long-build-slug-".repeat(5));
+        for width in [0usize, 1, 2, 4, 8, 20] {
+            let lines = layout_header_lines(
+                vec![
+                    Span::raw("12:00 "),
+                    Span::styled(msg.author.clone(), Style::default().fg(Color::Blue)),
+                ],
+                &[
+                    ("image".to_string(), "img_0123456789abcdef.png".to_string()),
+                    ("file".to_string(), "x".to_string()),
+                ],
+                width,
+                6,
+            );
+            if width == 0 {
+                assert!(lines.is_empty());
+                continue;
+            }
+            for line in &lines {
+                assert!(
+                    line.width() <= width,
+                    "width {width}: {:?} is {} wide",
+                    line_text(line),
+                    line.width()
+                );
+            }
+            // The over-wide lead is ellipsized, keeping its style.
+            assert!(line_text(&lines[0]).ends_with('…'), "{:?}", lines[0]);
+        }
+        let lines = layout_header_lines(
+            vec![Span::raw("12:00 "), Span::raw("director")],
+            &[("image".to_string(), "img_0123456789abcdef.png".to_string())],
+            20,
+            2,
+        );
+        assert_eq!(line_text(&lines[0]), "12:00 director");
+        assert_eq!(line_text(&lines[1]), "  [image:img_01234…]");
+        assert_eq!(fit_chip("image", "abc", 7), "[image…");
+        assert_eq!(fit_chip("image", "abc", 9), "[image:…]");
+    }
+
+    #[test]
+    fn director_pane_never_starts_a_row_with_a_bare_chip() {
+        let mut app = App::new(None, None);
+        app.director_messages = vec![two_chip_message()];
+        let (buf, hits, _) = render_with_hits(&app, 80, 30);
+        let pane = hits.director_chat_pane.expect("director chat pane");
+        // Border + 1 col padding.
+        let inner_x = pane.x + 2;
+        let mut chips = 0;
+        for y in pane.y..pane.y + pane.height {
+            let row: String = (inner_x..pane.x + pane.width)
+                .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
+                .collect();
+            assert!(!row.starts_with("[image:"), "row {y}: {row:?}");
+            chips += row.matches("[image:").count();
+        }
+        assert_eq!(chips, 2, "both chips rendered");
+    }
+
+    fn footer_row(app: &App, width: u16) -> (ratatui::buffer::Buffer, String) {
+        let buf = render_app_buffer(app, width, 40);
+        let y = buf.area.height - 1;
+        let row: String = (0..width)
+            .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
+            .collect();
+        (buf, row)
+    }
+
+    const COMPOSER_HINTS: &str = "Enter: send  Shift+Enter: newline";
+
+    #[test]
+    fn long_warning_notice_replaces_footer_hints() {
+        let mut app = App::new(None, None);
+        app.focus = FocusPane::DirectorInput;
+        let notice = format!("wl-paste: {}", "x".repeat(140));
+        app.status_notice = Some(notice);
+        app.status_notice_warn = true;
+        let (_, row) = footer_row(&app, 140);
+        assert!(!row.contains(COMPOSER_HINTS), "{row:?}");
+        assert!(row.starts_with(" wl-paste: xxx"), "{row:?}");
+        assert!(row.trim_end().ends_with('…'), "{row:?}");
+        assert_eq!(display_width(row.trim_end()), 140, "{row:?}");
+
+        // A short warning still fits next to the hints, unchanged.
+        app.status_notice = Some("Clipboard is empty".to_string());
+        let (_, row) = footer_row(&app, 140);
+        assert!(row.contains(COMPOSER_HINTS), "{row:?}");
+        assert!(row.contains(" | Clipboard is empty"), "{row:?}");
+
+        // last_error is a warning too.
+        app.status_notice = None;
+        app.last_error = Some("e".repeat(200));
+        let (_, row) = footer_row(&app, 140);
+        assert!(row.starts_with(" err: eee"), "{row:?}");
+        assert!(row.trim_end().ends_with('…'), "{row:?}");
+    }
+
+    #[test]
+    fn long_info_notice_keeps_hints_and_is_ellipsized() {
+        let mut app = App::new(None, None);
+        app.focus = FocusPane::DirectorInput;
+        app.status_notice = Some(format!("Attached {}", "y".repeat(140)));
+        app.status_notice_warn = false;
+        let (buf, row) = footer_row(&app, 140);
+        assert!(row.starts_with(COMPOSER_HINTS), "{row:?}");
+        assert!(row.contains(" | Attached yyy"), "{row:?}");
+        let y = buf.area.height - 1;
+        assert_eq!(buf.cell((139, y)).unwrap().symbol(), "…", "{row:?}");
+    }
+
+    #[test]
+    fn narrow_footer_with_long_warning_does_not_panic() {
+        let mut app = App::new(None, None);
+        app.focus = FocusPane::DirectorInput;
+        app.status_notice = Some("z".repeat(100));
+        app.status_notice_warn = true;
+        let mut terminal = Terminal::new(TestBackend::new(30, 1)).unwrap();
+        terminal
+            .draw(|frame| render_footer(frame, Rect::new(0, 0, 30, 1), &app))
+            .unwrap();
+        let row = buffer_to_string(terminal.backend().buffer());
+        assert!(row.ends_with('…'), "{row:?}");
+        assert_eq!(display_width(&row), 30, "{row:?}");
     }
 }
