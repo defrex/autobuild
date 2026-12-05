@@ -1887,7 +1887,7 @@ fn apply_specialist_outcome_tx(
             ),
         },
         TurnOutcome::TimedOut => {
-            let mins = (input.duration_ms.max(0) / 60_000).max(1);
+            let elapsed = crate::duration_fmt::format_elapsed_ms(input.duration_ms);
             let resumable = match resume_check(&finalized) {
                 Ok(()) => format!(
                     "native session resumable: `ab spawn {role}` resumes it, `ab spawn {role} --fresh` starts over",
@@ -1901,7 +1901,7 @@ fn apply_specialist_outcome_tx(
             Plan::Terminal {
                 status: "interrupted",
                 notice: Some(format!(
-                    "Specialist `{}` ({}) TIMED OUT after {mins}m — {resumable}.{transcript_note}",
+                    "Specialist `{}` ({}) TIMED OUT after {elapsed} — {resumable}.{transcript_note}",
                     job.role, job.id
                 )),
             }
