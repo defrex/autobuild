@@ -76,6 +76,59 @@ impl TuiOptions {
     }
 }
 
+/// Per-iteration control flags produced by [`dispatch_event`].
+#[derive(Debug, Default)]
+struct LoopFlags {
+    force_refresh: bool,
+    quit_now: bool,
+}
+
+/// Routes one terminal input event to the app and performs the resulting [`AppAction`].
+fn dispatch_event(
+    ev: Event,
+    app: &mut App,
+    loader: &mut TuiDataLoader,
+    ingest: &mut IngestWorker,
+    last_hits: &HitRegions,
+    flags: &mut LoopFlags,
+) {
+    let action = match ev {
+        Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+            app.handle_key(key)
+        }
+        Event::Mouse(mouse) => app.handle_mouse(mouse, last_hits),
+        Event::Paste(text) => app.handle_paste(&text),
+        _ => AppAction::None,
+    };
+    match action {
+        AppAction::Quit => flags.quit_now = true,
+        AppAction::SelectionChanged => flags.force_refresh = true,
+        AppAction::SendDirectorMessage(draft) => {
+            flags.force_refresh |= dispatch_director_send(app, &draft, |d| {
+                loader.post_director_message(&d.text, &d.attachments)
+            });
+        }
+        AppAction::ReadClipboard => {
+            let res = ingest.submit(IngestJob::Clipboard).map(|_| ());
+            app.note_ingest_submit(res, true);
+        }
+        AppAction::IngestPath { path, raw } => {
+            match ingest.submit(IngestJob::Path {
+                path,
+                raw: raw.clone(),
+            }) {
+                Ok(_) => app.note_ingest_submit(Ok(()), false),
+                Err(msg) => {
+                    // Never lose the paste: insert the raw text verbatim.
+                    app.composer.insert_str(&raw);
+                    app.note_ingest_submit(Err(msg), false);
+                }
+            }
+        }
+        AppAction::None => {}
+    }
+}
+
 /// Runs the interactive live TUI until the user quits (`q` / `Ctrl-C`) or
 /// `external_shutdown` becomes true.
 pub fn run_live(opts: TuiOptions) -> Result<()> {
@@ -121,8 +174,7 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
         })?;
         app.sync_layout_metrics(&last_hits);
 
-        let mut force_refresh = false;
-        let mut quit_now = false;
+        let mut flags = LoopFlags::default();
         let mut poll_timeout = event_poll_timeout(app.director_active);
         if ingest.busy() {
             // Surface ingest results promptly without raising idle redraw cost.
@@ -132,45 +184,16 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
             // Drain queued input bursts (e.g. rapid mouse movement / trackpad scroll) before
             // redrawing so hover and scrolling stay crisp with zero backlog lag.
             loop {
-                let action = match event::read()? {
-                    Event::Key(key)
-                        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                    {
-                        app.handle_key(key)
-                    }
-                    Event::Mouse(mouse) => app.handle_mouse(mouse, &last_hits),
-                    Event::Paste(text) => app.handle_paste(&text),
-                    _ => AppAction::None,
-                };
-                match action {
-                    AppAction::Quit => {
-                        quit_now = true;
-                        break;
-                    }
-                    AppAction::SelectionChanged => force_refresh = true,
-                    AppAction::SendDirectorMessage(draft) => {
-                        force_refresh |= dispatch_director_send(&mut app, &draft, |d| {
-                            loader.post_director_message(&d.text, &d.attachments)
-                        });
-                    }
-                    AppAction::ReadClipboard => {
-                        let res = ingest.submit(IngestJob::Clipboard).map(|_| ());
-                        app.note_ingest_submit(res, true);
-                    }
-                    AppAction::IngestPath { path, raw } => {
-                        match ingest.submit(IngestJob::Path {
-                            path,
-                            raw: raw.clone(),
-                        }) {
-                            Ok(_) => app.note_ingest_submit(Ok(()), false),
-                            Err(msg) => {
-                                // Never lose the paste: insert the raw text verbatim.
-                                app.composer.insert_str(&raw);
-                                app.note_ingest_submit(Err(msg), false);
-                            }
-                        }
-                    }
-                    AppAction::None => {}
+                dispatch_event(
+                    event::read()?,
+                    &mut app,
+                    &mut loader,
+                    &mut ingest,
+                    &last_hits,
+                    &mut flags,
+                );
+                if flags.quit_now {
+                    break;
                 }
                 if !event::poll(Duration::ZERO)? {
                     break;
@@ -178,11 +201,11 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
             }
         }
 
-        if quit_now || app.should_quit {
+        if flags.quit_now || app.should_quit {
             break;
         }
 
-        if force_refresh || last_poll.elapsed() >= opts.poll_interval {
+        if flags.force_refresh || last_poll.elapsed() >= opts.poll_interval {
             last_poll = Instant::now();
             let target = app.active_feed_load_target().cloned();
             match loader.poll_updates(target.as_ref()) {
