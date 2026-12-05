@@ -1336,10 +1336,22 @@ fn ab_up_drain_with_stuck_db_returns_by_the_deadline_keeping_the_lease() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(
-        ended.is_some(),
-        "next startup finalized the turn (hold: {hold:?})"
-    );
+    if let Some(reason) = hold.as_deref() {
+        // Residual risk of the approved environ-permission rule (#988/#999): a same-uid
+        // non-dumpable process started after the leader (e.g. a browser renderer) makes the
+        // turn unverifiable, so it is held (fail closed) instead of finalized. Accept only that
+        // exact reason; anything else is a real failure.
+        assert!(
+            reason
+                .split("; ")
+                .all(|r| r.contains(": environ: Permission denied")),
+            "unexpected hold: {reason}"
+        );
+        eprintln!("held by an unrelated non-dumpable process (fail closed): {reason}");
+        next.shutdown_signal().trigger(CancelReason::Shutdown);
+        return;
+    }
+    assert!(ended.is_some(), "next startup finalized the turn");
     assert_eq!(outcome.as_deref(), Some("interrupted"));
     assert!(
         matches!(cause.as_deref(), Some("shutdown" | "orphaned")),
