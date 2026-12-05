@@ -299,6 +299,38 @@ pub(crate) fn proc_starttime(pid: u32) -> Option<i64> {
     parse_stat_starttime(&stat)
 }
 
+/// Fail-closed observation of a process's `/proc/<pid>/stat` start time, for decisions where a
+/// read failure must not be mistaken for death (supervisor lease takeover).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StarttimeProbe {
+    /// The stat file was read and parsed.
+    Started(i64),
+    /// The process does not exist (`ENOENT`/`ESRCH`).
+    Absent,
+    /// Any other read error (`EACCES`, `EPERM`, `EIO`, ...) or a malformed stat line.
+    Unknown(String),
+}
+
+/// Classifies the result of reading `/proc/<pid>/stat`. Errno-exact (ruling #1026): only
+/// `ENOENT`/`ESRCH` prove the process is gone; every other error is uncertain.
+pub fn classify_stat_read(pid: u32, read: std::io::Result<String>) -> StarttimeProbe {
+    match read {
+        Ok(stat) => match parse_stat_starttime(&stat) {
+            Some(t) => StarttimeProbe::Started(t),
+            None => StarttimeProbe::Unknown(format!("malformed /proc/{pid}/stat")),
+        },
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+            StarttimeProbe::Absent
+        }
+        Err(e) => StarttimeProbe::Unknown(format!("reading /proc/{pid}/stat: {e}")),
+    }
+}
+
+/// [`classify_stat_read`] over the real `/proc/<pid>/stat`.
+pub fn probe_starttime(pid: u32) -> StarttimeProbe {
+    classify_stat_read(pid, std::fs::read_to_string(format!("/proc/{pid}/stat")))
+}
+
 pub(crate) fn parse_stat_starttime(stat: &str) -> Option<i64> {
     let rest = &stat[stat.rfind(')')? + 1..];
     // Fields after `comm` start at field 3 (`state`); `starttime` is field 22.

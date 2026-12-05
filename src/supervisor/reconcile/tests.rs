@@ -257,20 +257,22 @@ fn reconcile_proven_dead_without_footer_is_orphaned_and_appends_footer() {
     assert!(sig.sent().is_empty());
 }
 
+/// (name, override now, turn launched on, expected successor mode, expected reason)
+type OverrideCase = (
+    &'static str,
+    (&'static str, Option<&'static str>),
+    (&'static str, Option<&'static str>),
+    &'static str,
+    Option<&'static str>,
+);
+
 /// Code-review #1113 (P2): startup recovery's successor pre-check compares against the
 /// *effective* runner/model (ADR 009 Board overrides), not config alone. A turn launched on a
 /// still-active override gets a `resume` successor; a genuinely changed override does not.
 #[test]
 fn reconcile_successor_precheck_honours_board_runner_overrides() {
     use crate::board::overrides::NewRunnerOverride;
-    // (name, override now, turn launched on, expected successor mode, expected reason)
-    let cases: [(
-        &str,
-        (&str, Option<&str>),
-        (&str, Option<&str>),
-        &str,
-        Option<&str>,
-    ); 4] = [
+    let cases: [OverrideCase; 4] = [
         (
             "runner override unchanged",
             ("codex", None),

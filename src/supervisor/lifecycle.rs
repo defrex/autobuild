@@ -339,40 +339,58 @@ pub(crate) fn hostname() -> String {
 }
 
 /// Liveness of an observed (same-host) holder process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HolderLiveness {
     Alive,
     Dead,
+    /// The probe failed in a way that proves nothing (e.g. `EACCES` on `/proc/<pid>/stat`):
+    /// the holder may be live, so startup refuses (fail closed).
+    Unknown(String),
 }
 
 /// Probes a same-host holder. Linux: `/proc/<pid>/stat` starttime must match. Elsewhere:
-/// `kill(pid, 0)` (a reused PID can only cause a false refusal, never a takeover).
+/// `kill(pid, 0)` (a reused PID can only cause a false refusal, never a takeover). Only proof
+/// of absence (`ENOENT`/`ESRCH`) or a different starttime is `Dead`; any other failure is
+/// `Unknown`.
 pub fn probe_same_host(holder: &SupervisorHolder) -> HolderLiveness {
     #[cfg(target_os = "linux")]
     {
-        match (holder.starttime, proc_group::proc_starttime(holder.pid)) {
-            (Some(want), Some(got)) if want == got => HolderLiveness::Alive,
-            (Some(_), _) => HolderLiveness::Dead,
-            // Holder recorded no starttime: fall back to existence.
-            (None, Some(_)) => HolderLiveness::Alive,
-            (None, None) => HolderLiveness::Dead,
-        }
+        liveness_from_starttime(holder, proc_group::probe_starttime(holder.pid))
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         let pid = libc::pid_t::try_from(holder.pid).unwrap_or(0);
         // SAFETY: signal 0 only checks permission/existence.
         let rc = unsafe { libc::kill(pid, 0) };
-        if rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
-            HolderLiveness::Alive
-        } else {
-            HolderLiveness::Dead
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            _ if rc == 0 => HolderLiveness::Alive,
+            Some(libc::EPERM) => HolderLiveness::Alive,
+            Some(libc::ESRCH) => HolderLiveness::Dead,
+            _ => HolderLiveness::Unknown(format!("kill({pid}, 0): {err}")),
         }
     }
     #[cfg(not(unix))]
     {
         let _ = holder;
         HolderLiveness::Alive
+    }
+}
+
+/// Same-host liveness from a fail-closed starttime observation of the holder's PID.
+pub(crate) fn liveness_from_starttime(
+    holder: &SupervisorHolder,
+    observed: proc_group::StarttimeProbe,
+) -> HolderLiveness {
+    use proc_group::StarttimeProbe as P;
+    match (holder.starttime, observed) {
+        (_, P::Unknown(reason)) => HolderLiveness::Unknown(reason),
+        (_, P::Absent) => HolderLiveness::Dead,
+        (Some(want), P::Started(got)) if want == got => HolderLiveness::Alive,
+        // A different starttime: the PID was reused, so the recorded holder is gone.
+        (Some(_), P::Started(_)) => HolderLiveness::Dead,
+        // Holder recorded no starttime: fall back to existence.
+        (None, P::Started(_)) => HolderLiveness::Alive,
     }
 }
 
@@ -430,6 +448,13 @@ pub fn decide_lease(
             ),
         },
         HolderLiveness::Dead => LeaseDecision::TakeOver,
+        HolderLiveness::Unknown(why) => LeaseDecision::Refuse {
+            reason: format!(
+                "another `ab up` (pid {}) may still be running for this repository: its liveness \
+                 could not be verified ({why}); refusing to take over the supervisor lease",
+                theirs.pid
+            ),
+        },
     }
 }
 
@@ -447,18 +472,25 @@ pub enum Acquired {
 /// Observes and acquires the supervisor lease with the startup precedence, re-observing after a
 /// `Raced` takeover up to 3 times before refusing.
 pub fn acquire_supervisor_lease(board: &mut Board, ours: &SupervisorHolder) -> Result<Acquired> {
+    acquire_supervisor_lease_with(board, ours, probe_same_host)
+}
+
+/// [`acquire_supervisor_lease`] with an injectable same-host liveness probe (tests).
+pub fn acquire_supervisor_lease_with(
+    board: &mut Board,
+    ours: &SupervisorHolder,
+    probe: impl Fn(&SupervisorHolder) -> HolderLiveness,
+) -> Result<Acquired> {
     let encoded = ours.encode();
     for _ in 0..TAKEOVER_ATTEMPTS {
         let observed = board.observe_supervisor_lease()?;
         let (prev, cross_host) = match &observed {
             None => (None, false),
-            Some(lease) => {
-                match decide_lease(ours, &lease.holder, &lease.expires_at, probe_same_host) {
-                    LeaseDecision::Refuse { reason } => bail!("{reason}"),
-                    LeaseDecision::TakeOver => (Some(lease.holder.clone()), false),
-                    LeaseDecision::TakeOverCrossHost => (Some(lease.holder.clone()), true),
-                }
-            }
+            Some(lease) => match decide_lease(ours, &lease.holder, &lease.expires_at, &probe) {
+                LeaseDecision::Refuse { reason } => bail!("{reason}"),
+                LeaseDecision::TakeOver => (Some(lease.holder.clone()), false),
+                LeaseDecision::TakeOverCrossHost => (Some(lease.holder.clone()), true),
+            },
         };
         match board.take_over_supervisor_lease(
             prev.as_deref(),
