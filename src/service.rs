@@ -217,6 +217,34 @@ pub struct MergeApproveOptions {
 /// Timeout for the remote target fetch at `ab build start` and in the finalizer refresh step.
 pub const TARGET_SYNC_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// [`Service::ticket_list_report`] result: the listing plus the ticket adapter's non-fatal
+/// diagnostics. Serialized as the `ab ticket list --json` envelope (tickets.md §6).
+#[derive(Debug, Clone, Serialize)]
+pub struct TicketListReport {
+    pub tickets: Vec<Ticket>,
+    pub diagnostics: Vec<String>,
+}
+
+impl TicketListReport {
+    fn local(tickets: Vec<Ticket>) -> Self {
+        Self {
+            tickets,
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+/// [`Service::ticket_show_report`] result. `ticket` is `None` when the ticket does not
+/// exist; serialized as the `ab ticket show --json` envelope (tickets.md §6).
+#[derive(Debug, Clone, Serialize)]
+pub struct TicketShowReport {
+    pub ticket: Option<Ticket>,
+    pub diagnostics: Vec<String>,
+    /// Id to name in a not-found message: the adapter's `resolved_id`, else the input.
+    #[serde(skip)]
+    pub lookup_id: String,
+}
+
 /// [`Service::build_start_detailed`] result.
 #[derive(Debug, Clone)]
 pub struct BuildStartOutcome {
@@ -796,19 +824,30 @@ impl Service {
     }
 
     pub fn ticket_list(&self, status: Option<&str>, include_closed: bool) -> Result<Vec<Ticket>> {
+        Ok(self.ticket_list_report(status, include_closed)?.tickets)
+    }
+
+    /// [`Self::ticket_list`] plus the adapter's non-fatal diagnostics (always empty for the
+    /// local source). Diagnostics are carried through untouched; filtering applies to
+    /// `tickets` only.
+    pub fn ticket_list_report(
+        &self,
+        status: Option<&str>,
+        include_closed: bool,
+    ) -> Result<TicketListReport> {
         if let Some(s) = status {
             validate_ticket_status(s)?;
         }
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
             if let Some(s) = status {
-                return board.list_tickets(Some(s));
+                return Ok(TicketListReport::local(board.list_tickets(Some(s))?));
             }
             let mut tickets = board.list_tickets(None)?;
             if !include_closed {
                 tickets.retain(|t| !matches!(t.status.as_str(), "done" | "closed"));
             }
-            return Ok(tickets);
+            return Ok(TicketListReport::local(tickets));
         }
 
         let client = self.ticket_adapter_client()?;
@@ -833,21 +872,45 @@ impl Service {
         } else if !include_closed {
             tickets.retain(|t| !matches!(t.status.as_str(), "done" | "closed"));
         }
-        Ok(tickets)
+        Ok(TicketListReport {
+            tickets,
+            diagnostics: res.diagnostics,
+        })
     }
 
     pub fn ticket_show(&self, id: &str) -> Result<Ticket> {
+        let report = self.ticket_show_report(id)?;
+        match report.ticket {
+            Some(t) => Ok(t),
+            None => bail!("ticket not found: {}", report.lookup_id),
+        }
+    }
+
+    /// [`Self::ticket_show`] plus the adapter's non-fatal diagnostics.
+    ///
+    /// A missing ticket is `Ok` with `ticket: None`: the adapter returned `ticket: null`
+    /// (diagnostics kept), answered `not_found` (no diagnostics), or the local source has no
+    /// such row. `lookup_id` is the adapter's `resolved_id` when supplied, else `id`.
+    /// Transport, other RPC, decode and conversion failures stay `Err`.
+    pub fn ticket_show_report(&self, id: &str) -> Result<TicketShowReport> {
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
-            return board
-                .get_ticket(id)?
-                .with_context(|| format!("ticket not found: {id}"));
+            return Ok(TicketShowReport {
+                ticket: board.get_ticket(id)?,
+                diagnostics: Vec::new(),
+                lookup_id: id.to_string(),
+            });
         }
         let client = self.ticket_adapter_client()?;
         match client.get(id) {
             Ok(res) => {
+                let lookup_id = res.resolved_id.unwrap_or_else(|| id.to_string());
                 let Some(wire) = res.ticket else {
-                    bail!("ticket not found: {id}");
+                    return Ok(TicketShowReport {
+                        ticket: None,
+                        diagnostics: res.diagnostics,
+                        lookup_id,
+                    });
                 };
                 let t = wire_ticket_to_board(
                     wire,
@@ -860,14 +923,22 @@ impl Service {
                         t.id
                     );
                 }
-                Ok(t)
+                Ok(TicketShowReport {
+                    ticket: Some(t),
+                    diagnostics: res.diagnostics,
+                    lookup_id,
+                })
             }
             Err(err)
                 if err
                     .downcast_ref::<AdapterRpcError>()
                     .is_some_and(|e| e.code == ERR_NOT_FOUND) =>
             {
-                bail!("ticket not found: {id}")
+                Ok(TicketShowReport {
+                    ticket: None,
+                    diagnostics: Vec::new(),
+                    lookup_id: id.to_string(),
+                })
             }
             Err(err) => Err(err),
         }
@@ -1035,14 +1106,19 @@ impl Service {
         };
 
         let ticket = if let Some(client) = &external_client {
-            let fetched = match client.get(ticket_id) {
-                Ok(res) => res.ticket,
+            // The adapter's canonical id (e.g. `#5` for `5`) names a missing ticket; core
+            // treats it as opaque display text (tickets.md §3.2).
+            let (fetched, lookup_id) = match client.get(ticket_id) {
+                Ok(res) => (
+                    res.ticket,
+                    res.resolved_id.unwrap_or_else(|| ticket_id.to_string()),
+                ),
                 Err(err)
                     if err
                         .downcast_ref::<AdapterRpcError>()
                         .is_some_and(|e| e.code == ERR_NOT_FOUND) =>
                 {
-                    None
+                    (None, ticket_id.to_string())
                 }
                 Err(err) => return Err(err),
             };
@@ -1055,7 +1131,7 @@ impl Service {
                         self.config.tickets.source
                     );
                 }
-                bail!("ticket not found: {ticket_id}");
+                bail!("ticket not found: {lookup_id}");
             };
             let mirrored =
                 wire_ticket_to_board(wire, &self.config.tickets.source, &self.config.base_branch)?;

@@ -230,8 +230,19 @@ fn e2e_handshake_caps() {
         String::from_utf8_lossy(&out.stdout).trim(),
         format!("ab-tickets-github {}", env!("CARGO_PKG_VERSION"))
     );
+    for flag in ["--help", "-h"] {
+        let out = Command::new(BIN).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("usage: ab-tickets-github [--version | --help]"),
+            "{flag}: {stdout}"
+        );
+    }
     let out = Command::new(BIN).arg("--bogus").output().unwrap();
     assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--help"), "{stderr}");
 }
 
 #[test]
@@ -377,6 +388,10 @@ fn e2e_prs_excluded() {
     let g = e.client().get("#1").unwrap();
     assert!(g.ticket.is_none());
     assert_eq!(g.diagnostics, s(&["#1 is a pull request"]));
+    assert_eq!(g.resolved_id.as_deref(), Some("#1"));
+    let g = e.client().get("2").unwrap();
+    assert_eq!(g.ticket.unwrap().id, "#2");
+    assert_eq!(g.resolved_id.as_deref(), Some("#2"));
 }
 
 #[test]

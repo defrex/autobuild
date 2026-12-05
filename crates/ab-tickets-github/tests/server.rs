@@ -553,8 +553,15 @@ fn get_pr_and_missing_issue() {
     let r = t.ok("ticket.get", json!({"id": "#1"}));
     assert_eq!(r["ticket"], Value::Null);
     assert_eq!(r["diagnostics"], json!(["#1 is a pull request"]));
+    assert_eq!(r["resolved_id"], "#1");
     let r = t.ok("ticket.get", json!({"id": "#404"}));
     assert_eq!(r["ticket"], Value::Null);
+    assert_eq!(r["diagnostics"], json!([]));
+    assert_eq!(r["resolved_id"], "#404");
+    // A bare number resolves to the canonical `#N` form even when missing (T-43).
+    let r = t.ok("ticket.get", json!({"id": "999"}));
+    assert_eq!(r["ticket"], Value::Null);
+    assert_eq!(r["resolved_id"], "#999");
     assert_eq!(
         t.err("ticket.update", json!({"id": "#1", "title": "x"})).0,
         -32001
@@ -581,6 +588,9 @@ fn multibyte_ids_are_invalid_input_without_http_and_session_survives() {
     // The same session keeps serving requests.
     let r = t.ok("ticket.get", json!({"id": "#1"}));
     assert_eq!(r["ticket"]["id"], "#1");
+    let r = t.ok("ticket.get", json!({"id": "gh#1"}));
+    assert_eq!(r["ticket"]["id"], "#1");
+    assert_eq!(r["resolved_id"], "#1");
     let r = t.ok("ticket.update", json!({"id": "gh#1", "title": "renamed"}));
     assert_eq!(r["ticket"]["title"], "renamed");
 }

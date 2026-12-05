@@ -6218,7 +6218,8 @@ fn cli_ticket_primitives_end_to_end_human_and_json() {
         .unwrap();
     assert!(list_def.status.success());
     let list_def_val: serde_json::Value = serde_json::from_slice(&list_def.stdout).unwrap();
-    assert_eq!(list_def_val.as_array().unwrap().len(), 3);
+    assert_eq!(list_def_val["tickets"].as_array().unwrap().len(), 3);
+    assert_eq!(list_def_val["diagnostics"], serde_json::json!([]));
 
     // `ab ticket list --all --json` includes closed.
     let list_all = isolated_ab_cmd(root)
@@ -6227,7 +6228,8 @@ fn cli_ticket_primitives_end_to_end_human_and_json() {
         .unwrap();
     assert!(list_all.status.success());
     let list_all_val: serde_json::Value = serde_json::from_slice(&list_all.stdout).unwrap();
-    assert_eq!(list_all_val.as_array().unwrap().len(), 4);
+    assert_eq!(list_all_val["tickets"].as_array().unwrap().len(), 4);
+    assert_eq!(list_all_val["diagnostics"], serde_json::json!([]));
 
     // `ab ticket list --status icebox` lists only parked items.
     let list_icebox = isolated_ab_cmd(root)
@@ -6236,8 +6238,32 @@ fn cli_ticket_primitives_end_to_end_human_and_json() {
         .unwrap();
     assert!(list_icebox.status.success());
     let icebox_val: serde_json::Value = serde_json::from_slice(&list_icebox.stdout).unwrap();
-    assert_eq!(icebox_val.as_array().unwrap().len(), 1);
-    assert_eq!(icebox_val[0]["status"], "icebox");
+    assert_eq!(icebox_val["tickets"].as_array().unwrap().len(), 1);
+    assert_eq!(icebox_val["tickets"][0]["status"], "icebox");
+    assert_eq!(icebox_val["diagnostics"], serde_json::json!([]));
+
+    // `ab ticket show --json` wraps the ticket in the `{ticket, diagnostics}` envelope.
+    let show_json = isolated_ab_cmd(root)
+        .args(["ticket", "show", "T-2", "--json"])
+        .output()
+        .unwrap();
+    assert!(show_json.status.success());
+    let show_val: serde_json::Value = serde_json::from_slice(&show_json.stdout).unwrap();
+    assert_eq!(show_val["ticket"]["id"], "T-2");
+    assert_eq!(show_val["diagnostics"], serde_json::json!([]));
+
+    // A missing ticket prints the null envelope and exits nonzero.
+    let show_missing = isolated_ab_cmd(root)
+        .args(["ticket", "show", "T-99", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(show_missing.status.code(), Some(1));
+    let missing_val: serde_json::Value = serde_json::from_slice(&show_missing.stdout).unwrap();
+    assert_eq!(
+        missing_val,
+        serde_json::json!({"ticket": null, "diagnostics": []})
+    );
+    assert!(String::from_utf8_lossy(&show_missing.stderr).contains("ticket not found: T-99"));
 
     // `ab ticket show T-2` displays rich metadata in human mode.
     let show_human = isolated_ab_cmd(root)
