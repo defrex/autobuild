@@ -1,9 +1,9 @@
 //! Forge integration (T-63, `docs/design/forge.md`): PR linkage helpers, the out-of-process forge
 //! adapter host (short-lived client + Supervisor watch), event routing and untrusted-text handling.
 
-// pub mod client;
+pub mod client;
 // pub mod router;
-// pub mod watch;
+pub mod watch;
 
 use std::fmt;
 use std::path::{Path, PathBuf};

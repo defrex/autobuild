@@ -77,7 +77,6 @@ fn toml_string_array(items: &[String]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
-#[allow(dead_code)]
 fn append_jsonl(path: &Path, value: &Value) {
     let mut f = OpenOptions::new()
         .create(true)
@@ -88,7 +87,6 @@ fn append_jsonl(path: &Path, value: &Value) {
     f.flush().unwrap();
 }
 
-#[allow(dead_code)]
 fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -261,4 +259,375 @@ fn pr_only_updates_are_allowed_for_own_write_specialists() {
     );
     let _ = toml_string_array(&[]);
     let _ = fake_forge_script();
+}
+
+// --- Phase 4: fake forge adapter, client, watch, init --validate ---
+
+/// `[python3, fake_forge_adapter.py, --state-file S, --trace-file T, extra...]`.
+fn forge_cmd(state: &Path, trace: &Path, extra: &[&str]) -> Vec<String> {
+    let mut v = vec![
+        "python3".to_string(),
+        fake_forge_script().display().to_string(),
+        "--state-file".to_string(),
+        state.display().to_string(),
+        "--trace-file".to_string(),
+        trace.display().to_string(),
+    ];
+    v.extend(extra.iter().map(|s| s.to_string()));
+    v
+}
+
+fn forge_config(cmd: &[String]) -> String {
+    format!(
+        "base_branch = \"main\"\n[verify]\ncommands = [\"true\"]\n\n[forge]\nprovider = \"command\"\ncommand = {}\n",
+        toml_string_array(cmd)
+    )
+}
+
+fn seed_pr(state: &Path, number: u64, branch: &str, head_sha: &str) {
+    let pr = json!({
+        "number": number,
+        "url": format!("https://forge.example/o/r/pull/{number}"),
+        "title": "Feature",
+        "state": "open",
+        "head_branch": branch,
+        "base_branch": "main",
+        "head_sha": head_sha,
+        "mergeable": true,
+        "merged": false,
+        "merge_commit_sha": null,
+    });
+    let mut data: Value = fs::read_to_string(state)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({"prs": {}}));
+    data["prs"][number.to_string()] = pr;
+    fs::write(state, serde_json::to_string_pretty(&data).unwrap()).unwrap();
+}
+
+fn read_trace(trace: &Path) -> Vec<Value> {
+    fs::read_to_string(trace)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+fn traced_requests(trace: &Path, method: &str) -> Vec<Value> {
+    read_trace(trace)
+        .into_iter()
+        .filter(|v| v["method"] == method)
+        .collect()
+}
+
+fn forge_test_config(root: &Path, extra: &[&str]) -> (autobuild::config::Config, PathBuf, PathBuf) {
+    let state = root.join("forge-state.json");
+    let trace = root.join("forge-trace.jsonl");
+    let cmd = forge_cmd(&state, &trace, extra);
+    write_config(root, &forge_config(&cmd));
+    let cfg = autobuild::config::Config::load(root).unwrap();
+    (cfg, state, trace)
+}
+
+fn run_init_validate(root: &Path) -> (Option<i32>, Value, String) {
+    let out = ab_cmd(root)
+        .args(["--json", "init", "--validate"])
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    (
+        out.status.code(),
+        json,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// F17.
+#[test]
+fn init_validate_includes_forge_validation() {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    let state = root.join("forge-state.json");
+    let trace = root.join("forge-trace.jsonl");
+
+    // ok
+    write_config(
+        root,
+        &forge_config(&forge_cmd(&state, &trace, &["--name", "fake-gh"])),
+    );
+    let (code, json, stderr) = run_init_validate(root);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let fv = &json["forge_validation"];
+    assert_eq!(fv["ok"], true, "{json}");
+    assert_eq!(fv["provider"], "command");
+    assert_eq!(fv["adapter_name"], "fake-gh");
+    assert_eq!(fv["adapter_version"], "0.1.0");
+    assert!(fv["warnings"].to_string().contains("fake forge warning"));
+    assert_eq!(traced_requests(&trace, "forge.validate").len(), 1);
+    let init = &traced_requests(&trace, "initialize")[0]["params"];
+    assert_eq!(init["protocol_version"], 1);
+    assert_eq!(init["base_branch"], "main");
+
+    // --validate-fail ⇒ errors, exit 1
+    write_config(
+        root,
+        &forge_config(&forge_cmd(&state, &trace, &["--validate-fail"])),
+    );
+    let (code, json, _) = run_init_validate(root);
+    assert_eq!(code, Some(1));
+    assert_eq!(json["forge_validation"]["ok"], false);
+    assert!(
+        json["forge_validation"]["errors"]
+            .to_string()
+            .contains("token lacks repo scope")
+    );
+
+    // validate capability disabled ⇒ ok + warning
+    write_config(
+        root,
+        &forge_config(&forge_cmd(&state, &trace, &["--disable-caps", "validate"])),
+    );
+    let (code, json, stderr) = run_init_validate(root);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert_eq!(json["forge_validation"]["ok"], true);
+    assert!(
+        json["forge_validation"]["warnings"]
+            .to_string()
+            .contains("does not implement forge.validate")
+    );
+
+    // missing executable ⇒ error mentioning `[forge].command`
+    write_config(
+        root,
+        &forge_config(&["/nonexistent/ab-forge-missing".to_string()]),
+    );
+    let (code, json, _) = run_init_validate(root);
+    assert_eq!(code, Some(1));
+    assert_eq!(json["forge_validation"]["ok"], false);
+    assert!(
+        json["forge_validation"]["errors"]
+            .to_string()
+            .contains("[forge].command"),
+        "{json}"
+    );
+
+    // provider = local ⇒ absent
+    write_config(
+        root,
+        "base_branch = \"main\"\n[verify]\ncommands = [\"true\"]\n",
+    );
+    let (code, json, stderr) = run_init_validate(root);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert!(json.get("forge_validation").is_none(), "{json}");
+}
+
+#[test]
+fn client_pr_get_and_merge_modes() {
+    use ab_forge_protocol::{PrGetParams, PrMergeParams, PrMergeStatus, PrState};
+    use autobuild::forge::ForgeRpcError;
+    use autobuild::forge::client::ForgeAdapterClient;
+
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    let (cfg, state, trace) = forge_test_config(root, &[]);
+    seed_pr(&state, 42, "ab/feat", "aaaa1111");
+    let client = ForgeAdapterClient::for_config(root, &cfg).unwrap();
+
+    let got = client
+        .pr_get(&PrGetParams {
+            branch: Some("ab/feat".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let pr = got.pr.expect("pr found");
+    assert_eq!(pr.number, 42);
+    assert_eq!(pr.state, PrState::Open);
+
+    // Stale head ⇒ -32007 with the remote head.
+    let err = client
+        .pr_merge(&PrMergeParams {
+            pr_number: Some(42),
+            head_sha: "stale".into(),
+            method: Some("squash".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    let rpc = err.downcast_ref::<ForgeRpcError>().expect("ForgeRpcError");
+    assert!(rpc.is_sha_mismatch());
+    assert_eq!(rpc.remote_head_sha(), Some("aaaa1111"));
+
+    let merged = client
+        .pr_merge(&PrMergeParams {
+            pr_number: Some(42),
+            head_sha: "aaaa1111".into(),
+            method: Some("squash".into()),
+            delete_branch: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(merged.status, PrMergeStatus::Merged);
+    assert!(merged.merge_commit_sha.is_some());
+    let merges = traced_requests(&trace, "pr.merge");
+    assert_eq!(merges.last().unwrap()["params"]["method"], "squash");
+    assert_eq!(merges.last().unwrap()["params"]["delete_branch"], true);
+
+    // pr.get reflects the merge; re-merging is already_merged.
+    let after = client
+        .pr_get(&PrGetParams {
+            pr_number: Some(42),
+            ..Default::default()
+        })
+        .unwrap()
+        .pr
+        .unwrap();
+    assert!(after.merged);
+    assert_eq!(after.state, PrState::Merged);
+    let again = client
+        .pr_merge(&PrMergeParams {
+            pr_number: Some(42),
+            head_sha: "aaaa1111".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(again.status, PrMergeStatus::AlreadyMerged);
+
+    // queued / not_mergeable modes.
+    let (cfg, state, _) = forge_test_config(root, &["--merge-mode", "queued"]);
+    seed_pr(&state, 7, "ab/q", "bbbb");
+    let queued = ForgeAdapterClient::for_config(root, &cfg)
+        .unwrap()
+        .pr_merge(&PrMergeParams {
+            pr_number: Some(7),
+            head_sha: "bbbb".into(),
+            auto_merge: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(queued.status, PrMergeStatus::Queued);
+
+    let (cfg, state, _) = forge_test_config(root, &["--merge-mode", "not_mergeable"]);
+    seed_pr(&state, 8, "ab/n", "cccc");
+    let err = ForgeAdapterClient::for_config(root, &cfg)
+        .unwrap()
+        .pr_merge(&PrMergeParams {
+            pr_number: Some(8),
+            head_sha: "cccc".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        err.downcast_ref::<ForgeRpcError>()
+            .unwrap()
+            .is_not_mergeable()
+    );
+}
+
+#[test]
+fn client_merge_without_capability_suggests_local() {
+    use ab_forge_protocol::PrMergeParams;
+    use autobuild::forge::client::ForgeAdapterClient;
+
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    let (cfg, state, trace) = forge_test_config(root, &["--disable-caps", "merge"]);
+    seed_pr(&state, 42, "ab/feat", "aaaa");
+    let err = ForgeAdapterClient::for_config(root, &cfg)
+        .unwrap()
+        .pr_merge(&PrMergeParams {
+            pr_number: Some(42),
+            head_sha: "aaaa".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("--local"), "{err:#}");
+    assert!(traced_requests(&trace, "pr.merge").is_empty());
+}
+
+#[test]
+fn client_rejects_protocol_version_mismatch() {
+    use ab_forge_protocol::PrGetParams;
+    use autobuild::forge::client::ForgeAdapterClient;
+
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    let (cfg, _, trace) = forge_test_config(root, &["--protocol-version", "99"]);
+    let err = ForgeAdapterClient::for_config(root, &cfg)
+        .unwrap()
+        .pr_get(&PrGetParams {
+            pr_number: Some(1),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("protocol"), "{err:#}");
+    assert!(traced_requests(&trace, "pr.get").is_empty());
+}
+
+#[test]
+fn watch_handle_streams_events_and_acks_set_tracked() {
+    use ab_forge_protocol::{ForgeEvent, TrackedBuild};
+    use autobuild::forge::watch::{ForgeWatchHandle, ForgeWatchItem};
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    let events = root.join("forge-events.jsonl");
+    let cursor = root.join("forge-events.cursor");
+    let (cfg, _, trace) = forge_test_config(
+        root,
+        &[
+            "--events-file",
+            events.to_str().unwrap(),
+            "--events-cursor-file",
+            cursor.to_str().unwrap(),
+        ],
+    );
+    let tracked = |slug: &str| TrackedBuild {
+        build_id: format!("id-{slug}"),
+        slug: slug.into(),
+        branch: format!("ab/{slug}"),
+        target_branch: "main".into(),
+        pr_number: None,
+        pr_url: None,
+    };
+    let stop = AtomicBool::new(false);
+    let handle = ForgeWatchHandle::start(
+        root,
+        &cfg,
+        vec![tracked("a")],
+        Duration::from_secs(5),
+        None,
+        Some(&stop),
+    )
+    .unwrap();
+    assert!(handle.init_info().capabilities.watch);
+    let start = traced_requests(&trace, "watch.start");
+    assert_eq!(start[0]["params"]["tracked"][0]["slug"], "a");
+
+    append_jsonl(
+        &events,
+        &json!({"notify": "event.pr_closed", "params": {"build_id": "id-a", "branch": "ab/a", "pr_number": 5, "pr_url": "https://forge.example/o/r/pull/5"}}),
+    );
+    let ack = handle
+        .set_tracked(
+            vec![tracked("a"), tracked("b")],
+            Duration::from_secs(5),
+            &stop,
+        )
+        .unwrap();
+    assert_eq!(ack.tracked_count, 2);
+
+    let item = handle
+        .events()
+        .recv_timeout(Duration::from_secs(5))
+        .expect("event");
+    match item {
+        ForgeWatchItem::Event(ForgeEvent::PrClosed(ev)) => assert_eq!(ev.branch, "ab/a"),
+        other => panic!("unexpected item: {other:?}"),
+    }
+    handle.stop();
+    assert!(wait_until(Duration::from_secs(5), || {
+        read_trace(&trace)
+            .iter()
+            .any(|v| v["method"] == "shutdown" || v["event"] == "stdin_eof")
+    }));
 }

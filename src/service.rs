@@ -56,6 +56,17 @@ pub struct TicketValidateResponse {
     pub warnings: Vec<String>,
 }
 
+/// Result of `forge.validate` for `ab init --validate` (absent when `[forge].provider = "local"`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForgeValidateResponse {
+    pub provider: String,
+    pub adapter_name: String,
+    pub adapter_version: Option<String>,
+    pub ok: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 /// Pattern `ab init` adds to the repository's local Git exclude file for reserved local state.
 pub const AUTOBUILD_STATE_EXCLUDE: &str = "/.autobuild/";
 
@@ -72,6 +83,8 @@ pub struct InitResponse {
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ticket_validation: Option<TicketValidateResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forge_validation: Option<ForgeValidateResponse>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -389,6 +402,11 @@ impl Service {
         } else {
             None
         };
+        let forge_validation = if validate {
+            Self::validate_forge_for_config(&self.repo_root, &effective_config)
+        } else {
+            None
+        };
 
         Ok(InitResponse {
             repo_root: self.repo_root.display().to_string(),
@@ -400,6 +418,7 @@ impl Service {
             git_excludes_added,
             warnings,
             ticket_validation,
+            forge_validation,
         })
     }
 
@@ -613,6 +632,48 @@ impl Service {
                 warnings,
             }),
         }
+    }
+
+    /// Runs `forge.validate` against `[forge]`; `None` for `provider = "local"`.
+    pub fn forge_validate(&self) -> Option<ForgeValidateResponse> {
+        Self::validate_forge_for_config(&self.repo_root, &self.config)
+    }
+
+    fn validate_forge_for_config(
+        repo_root: &std::path::Path,
+        config: &Config,
+    ) -> Option<ForgeValidateResponse> {
+        if !config.forge.is_enabled() {
+            return None;
+        }
+        let provider = config.forge.provider.clone();
+        let failed = |err: anyhow::Error| ForgeValidateResponse {
+            provider: provider.clone(),
+            adapter_name: provider.clone(),
+            adapter_version: None,
+            ok: false,
+            errors: vec![format!("{err:#}")],
+            warnings: Vec::new(),
+        };
+        let client = match crate::forge::client::ForgeAdapterClient::for_config(repo_root, config) {
+            Ok(c) => c,
+            Err(err) => return Some(failed(err)),
+        };
+        Some(match client.validate() {
+            Ok((init, val)) => {
+                let mut warnings = init.warnings;
+                warnings.extend(val.warnings);
+                ForgeValidateResponse {
+                    provider: provider.clone(),
+                    adapter_name: init.name,
+                    adapter_version: Some(init.version),
+                    ok: val.ok && val.errors.is_empty(),
+                    errors: val.errors,
+                    warnings,
+                }
+            }
+            Err(err) => failed(err),
+        })
     }
 
     pub fn ticket_create(

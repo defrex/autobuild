@@ -219,7 +219,30 @@ def main():
     parser.add_argument("--emit-malformed-line", action="store_true")
     parser.add_argument("--emit-oversized-line", action="store_true")
     parser.add_argument("--env-dump-file", default=None)
+    parser.add_argument(
+        "--fail-update-count",
+        type=int,
+        default=0,
+        help="Fail the first N `ticket.update` calls (persistent across adapter processes).",
+    )
+    parser.add_argument("--pid-file", default=None)
+    parser.add_argument(
+        "--spawn-descendant",
+        action="store_true",
+        help="Spawn a `sleep 300` child sharing stdout/stderr (recorded in --pid-file).",
+    )
     args = parser.parse_args()
+
+    if args.pid_file or args.spawn_descendant:
+        pids = [str(os.getpid())]
+        if args.spawn_descendant:
+            import subprocess
+
+            child = subprocess.Popen(["sleep", "300"])
+            pids.append(str(child.pid))
+        if args.pid_file:
+            with open(args.pid_file, "w", encoding="utf-8") as pf:
+                pf.write(" ".join(pids) + "\n")
 
     if args.env_dump_file:
         # Record every inherited `AB_*` variable (one JSON object per adapter process) so tests
@@ -465,6 +488,17 @@ def main():
                 send_result(req_id, {"ticket": created, "diagnostics": []})
             elif method == "ticket.update":
                 tid = normalize_id(params.get("id", ""))
+                if args.fail_update_count > 0:
+                    def take_failure(data):
+                        used = int(data.get("_update_failures", 0))
+                        if used >= args.fail_update_count:
+                            return False
+                        data["_update_failures"] = used + 1
+                        return True
+
+                    if store.with_state(take_failure, write=True):
+                        send_error(req_id, ERR_UPSTREAM_ERROR, "injected ticket.update failure")
+                        continue
 
                 def do_update(data):
                     t = data["tickets"].get(tid)

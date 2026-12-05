@@ -849,7 +849,6 @@ where
 
 /// Error from [`WatchHandle::call`].
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // `Timeout`/`WriteTimeout` are produced by `call`, first used by the forge watch.
 pub enum WatchCallError {
     /// The adapter answered with a JSON-RPC error.
     Rpc(JsonRpcError),
@@ -921,7 +920,6 @@ pub(crate) struct WatchHandle<E> {
     child: Arc<Mutex<Option<AdapterProcess>>>,
     stopping: Arc<AtomicBool>,
     pending: PendingMap,
-    #[allow(dead_code)] // read by `call`, first used by the forge watch.
     next_id: AtomicU64,
     dispatcher_thread: Option<JoinHandle<()>>,
     stdout_thread: Option<JoinHandle<()>>,
@@ -1222,7 +1220,6 @@ impl<E: Send + 'static> WatchHandle<E> {
     /// keep flowing to [`Self::events`] while the call is pending. A timed-out / stopped call
     /// removes its pending entry, so a late answer surfaces as an `unexpected response id=N`
     /// protocol error instead of being mistaken for a later call's result.
-    #[allow(dead_code)] // first production caller: the forge watch (T-63 Phase 4).
     pub(crate) fn call<P: Serialize>(
         &self,
         method: &str,

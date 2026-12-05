@@ -1,0 +1,148 @@
+//! Short-lived forge adapter client (`ab merge approve/complete`, `ab init --validate`):
+//! spawn → `initialize` → protocol/capability check → one RPC → `shutdown`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use ab_forge_protocol::{
+    EmptyParams, ForgeValidateResult, InitializeParams, InitializeResult, JsonRpcError,
+    METHOD_FORGE_VALIDATE, METHOD_PR_GET, METHOD_PR_MERGE, PROTOCOL_VERSION, PrGetParams,
+    PrGetResult, PrMergeParams, PrMergeResult,
+};
+use anyhow::{Result, bail};
+
+use super::{ForgeRpcError, ForgeText, build_forge_init_config, resolve_forge_command};
+use crate::adapter_host::{self, AdapterCommand, HostLabel, InitInfo, SessionSpec};
+use crate::config::Config;
+
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) static FORGE_HOST: HostLabel = HostLabel {
+    kind: "forge adapter",
+    thread_prefix: "ab-forge",
+    not_found_hint: "install the adapter binary or set `[forge].command = [...]` in autobuild.toml",
+    rpc_error: forge_rpc_error,
+};
+
+fn forge_rpc_error(adapter: &str, err: JsonRpcError) -> anyhow::Error {
+    ForgeRpcError::from_rpc(adapter, err).into()
+}
+
+impl InitInfo for InitializeResult {
+    fn protocol_version(&self) -> u32 {
+        self.protocol_version
+    }
+    fn adapter_name(&self) -> &str {
+        &self.name
+    }
+    fn supports_watch(&self) -> bool {
+        self.capabilities.watch
+    }
+}
+
+pub(crate) fn initialize_params(repo_root: &Path, config: &Config) -> InitializeParams {
+    InitializeParams {
+        protocol_version: PROTOCOL_VERSION,
+        repo_root: repo_root.display().to_string(),
+        base_branch: config.base_branch.clone(),
+        config: build_forge_init_config(config),
+    }
+}
+
+/// Short-lived JSON-RPC client for one forge operation.
+pub struct ForgeAdapterClient {
+    repo_root: PathBuf,
+    config: Config,
+    cmd: AdapterCommand,
+    timeout: Duration,
+    stop: Option<Arc<AtomicBool>>,
+}
+
+impl ForgeAdapterClient {
+    /// Builds a client for `[forge]`; fails for `provider = "local"`.
+    pub fn for_config(repo_root: &Path, config: &Config) -> Result<Self> {
+        let Some(cmd) = resolve_forge_command(&config.forge)? else {
+            bail!("ForgeAdapterClient cannot be constructed for `[forge].provider = \"local\"`");
+        };
+        Ok(Self {
+            repo_root: repo_root.to_path_buf(),
+            config: config.clone(),
+            cmd,
+            timeout: DEFAULT_RPC_TIMEOUT,
+            stop: None,
+        })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Makes the session stop-aware (see [`adapter_host::SessionStopped`]).
+    pub fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    fn execute_session<R, F>(&self, op: F) -> Result<(InitializeResult, R)>
+    where
+        F: FnOnce(&InitializeResult, &adapter_host::SessionIo<'_>) -> Result<R>,
+    {
+        let init_params = initialize_params(&self.repo_root, &self.config);
+        adapter_host::execute_session(
+            SessionSpec {
+                label: &FORGE_HOST,
+                cmd: &self.cmd,
+                repo_root: &self.repo_root,
+                init_params: &init_params,
+                protocol_version: PROTOCOL_VERSION,
+                timeout: self.timeout,
+                stop: self.stop.as_deref(),
+            },
+            op,
+        )
+    }
+
+    /// `pr.get` (no capability gate).
+    pub fn pr_get(&self, params: &PrGetParams) -> Result<PrGetResult> {
+        let (_, res) =
+            self.execute_session(|init, io| io.rpc(METHOD_PR_GET, params, &init.name))?;
+        Ok(res)
+    }
+
+    /// `pr.merge`; requires `capabilities.merge`.
+    pub fn pr_merge(&self, params: &PrMergeParams) -> Result<PrMergeResult> {
+        let (_, res) = self.execute_session(|init, io| {
+            if !init.capabilities.merge {
+                return Err(ForgeRpcError {
+                    adapter: init.name.clone(),
+                    code: ab_forge_protocol::ERR_UNSUPPORTED_CAPABILITY,
+                    message: "adapter does not support capability `merge`; land locally with `ab merge approve <slug> --local`".to_string(),
+                    data: None,
+                }
+                .into());
+            }
+            io.rpc(METHOD_PR_MERGE, params, &init.name)
+        })?;
+        Ok(res)
+    }
+
+    /// `forge.validate`, degrading to `ok` + warning when the adapter lacks the capability.
+    pub fn validate(&self) -> Result<(InitializeResult, ForgeValidateResult)> {
+        self.execute_session(|init, io| {
+            if !init.capabilities.validate {
+                return Ok(ForgeValidateResult {
+                    ok: true,
+                    errors: Vec::new(),
+                    warnings: vec![format!(
+                        "forge adapter `{}` does not implement forge.validate; handshake succeeded",
+                        ForgeText(&init.name)
+                    )],
+                });
+            }
+            io.rpc(METHOD_FORGE_VALIDATE, &EmptyParams {}, &init.name)
+        })
+    }
+}

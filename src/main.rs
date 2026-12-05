@@ -177,6 +177,25 @@ fn print_ticket_validation(res: &autobuild::service::TicketValidateResponse) {
     }
 }
 
+fn print_forge_validation(res: &autobuild::service::ForgeValidateResponse) {
+    let status = if res.ok { "OK" } else { "FAILED" };
+    let version = res
+        .adapter_version
+        .as_deref()
+        .map(|v| format!(" v{v}"))
+        .unwrap_or_default();
+    println!(
+        "Forge validation {status} (provider={}, adapter={}{version})",
+        res.provider, res.adapter_name
+    );
+    for warning in &res.warnings {
+        eprintln!("warning: {warning}");
+    }
+    for err in &res.errors {
+        eprintln!("error: {err}");
+    }
+}
+
 fn parse_attachments(raw: &[String]) -> Result<Vec<Attachment>> {
     let mut out = Vec::new();
     for item in raw {
@@ -348,8 +367,13 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 if let Some(val) = &res.ticket_validation {
                     print_ticket_validation(val);
                 }
+                if let Some(val) = &res.forge_validation {
+                    print_forge_validation(val);
+                }
             }
-            if res.ticket_validation.as_ref().is_some_and(|v| !v.ok) {
+            if res.ticket_validation.as_ref().is_some_and(|v| !v.ok)
+                || res.forge_validation.as_ref().is_some_and(|v| !v.ok)
+            {
                 std::process::exit(1);
             }
         }
