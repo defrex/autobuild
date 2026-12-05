@@ -28,9 +28,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    match run(stdin.lock(), stdout.lock(), Deps::production()) {
+    // `io::Stdout` (not its `!Send` lock): watch workers write events too,
+    // serialized line by line by the server.
+    match run(io::stdin().lock(), io::stdout(), Deps::production()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {

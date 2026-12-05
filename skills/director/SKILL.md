@@ -40,6 +40,15 @@ You own the build queue. Keep it moving without waiting for the user:
 - **Order:** priority first (`urgent` > `high` > `normal` > `low`), then oldest ticket first.
 - **Judgment:** hold back a ticket that would contend heavily with a running build (same files or subsystem), and pick the next one instead. Going one build over capacity for `urgent` work is allowed; log it as a Briefing `FYI`.
 
+## Intake
+
+An `#intake` notice means a ticket became `ready` (ready-gate passing, unblocked) — created locally or, with an external tracker, picked up by the watch from changes made directly in the tracker. Before dispatching it:
+
+1. Run `ab ticket show <id>` and read the spec, blockers, priority, labels, assignees, kind, and `parent_id`.
+2. **Blockers:** confirm every prerequisite is recorded as blocker metadata (reconcile against the body, as above). If one is still open, leave the ticket queued; it is promoted once the blocker resolves.
+3. **Integration children:** a ticket whose `parent_id` is an integration node builds against the parent's branch — start the parent build first, then `ab build start <id> --target ab/<parent>` (see Integration Branches).
+4. **Dispatch or park:** promote it in priority order (see Queue Promotion), or park work the user wants deferred with `ab ticket update <id> --status icebox` (parked tickets sync silently and never wake you).
+
 ## Health Check
 
 A `director` wake with reason `health_check` (no message) means Autobuild's periodic check fired. Your prompt then has a `## Health Check` section: capacity, the unblocked ready queue in promotion order, and one line per non-terminal build with its last `#build-<slug>` post and liveness signals. A build with no running turn, no pending wake, and no armed timer is flagged **ORPHANED**.
@@ -134,6 +143,7 @@ Your prompt is a snapshot taken when this turn started. Messages posted since th
 - `ab ticket list [--status <status>] [--all]` — List tickets (`done`/`closed` are hidden by default unless `--all` is passed; `--status icebox` lists parked tickets)
 - `ab ticket show <id>` — Show full ticket metadata, blockers, and spec
 - `ab ticket block <id> --by <blocker_id>` / `ab ticket unblock <id> --by <blocker_id>` — Manage prerequisite ticket blockers
+- `ab ticket validate` — Check the configured ticket source / external adapter (credentials, repository, labels)
 - `ab build start <ticket_id> [--slug <slug>] [--target <branch>] [--ignore-blockers]` — Refuses tickets with unresolved blockers unless `--ignore-blockers` is passed (log your rationale)
 - `ab build show <slug>` / `ab build budget <slug> --add 10`
 - `ab build abort <slug> [--reason "<text>"]` — Tear down an active or blocked build and reset its ticket to `ready`

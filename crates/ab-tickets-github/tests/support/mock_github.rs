@@ -2,11 +2,17 @@
 //! uses. [`MockRepo::handle`] is pure; it backs both an in-process
 //! `FakeGitHubTransport` ([`fake_transport`]) and a real loopback axum server
 //! ([`MockServer`]) for end-to-end tests of the binary.
+//!
+//! Every non-forced `200` GET carries a weak `ETag` derived from the body and
+//! a per-path salt ([`MockRepo::bump_etag`]); a matching `If-None-Match`
+//! answers `304` with an empty body.
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use ab_github::RawResponse;
 use ab_github::testing::FakeGitHubTransport;
@@ -69,6 +75,12 @@ pub struct Logged {
     pub path: String,
     pub query: String,
     pub body: Option<Value>,
+    /// The request's `If-None-Match`.
+    pub if_none_match: Option<String>,
+    /// The response status.
+    pub status: u16,
+    /// When the request was handled.
+    pub at: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -81,7 +93,59 @@ pub struct Forced {
     pub headers: Vec<(String, String)>,
     /// Match the path exactly instead of by substring.
     pub exact: bool,
+    /// The reply body (default `{"message": "forced <status>"}`).
+    pub body: Option<Value>,
     hits: usize,
+}
+
+/// A request hook run before the mock handles a request (outside its lock).
+pub type Hook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+#[derive(Debug, Default)]
+struct GateState {
+    armed: bool,
+    held: bool,
+    released: bool,
+}
+
+/// Holds the first matching request until [`HoldGate::release`] (bounded:
+/// a held request proceeds after 30s so a failing test cannot hang).
+pub struct HoldGate {
+    method: String,
+    path_contains: String,
+    st: Mutex<GateState>,
+    cv: Condvar,
+}
+
+impl HoldGate {
+    fn hold_if_match(&self, method: &str, path: &str) {
+        let mut st = self.st.lock().unwrap();
+        if !(st.armed && method == self.method && path.contains(&self.path_contains)) {
+            return;
+        }
+        st.armed = false;
+        st.held = true;
+        self.cv.notify_all();
+        let _ = self
+            .cv
+            .wait_timeout_while(st, Duration::from_secs(30), |s| !s.released)
+            .unwrap();
+    }
+
+    /// Waits until a request is held; false on timeout.
+    pub fn wait_held(&self, timeout: Duration) -> bool {
+        let st = self.st.lock().unwrap();
+        let (st, _) = self
+            .cv
+            .wait_timeout_while(st, timeout, |s| !s.held)
+            .unwrap();
+        st.held
+    }
+
+    pub fn release(&self) {
+        self.st.lock().unwrap().released = true;
+        self.cv.notify_all();
+    }
 }
 
 pub struct MockReply {
@@ -134,8 +198,20 @@ pub struct MockRepo {
     pub sub_issue_post_race: bool,
     /// `POST /labels` registers this spelling instead and answers 422.
     pub race_label: Option<String>,
+    /// Per-path ETag salts ([`Self::bump_etag`]).
+    pub etag_salt: HashMap<String, u64>,
+    /// Paths answered without an `ETag` (never conditional).
+    pub no_etag: Vec<String>,
+    /// Open issues the listing omits (GitHub's listing lag).
+    pub listing_hidden: Vec<u64>,
+    /// Issues the listing serves from a frozen copy (a listing that lags
+    /// the issue detail).
+    pub listing_frozen: BTreeMap<u64, MockIssue>,
+    /// Run (in order, outside the mock lock) before each in-process request.
+    pub hooks: Vec<Hook>,
     next_foreign_id: u64,
     tick: u64,
+    last_forced: bool,
 }
 
 fn ci_contains(list: &[String], name: &str) -> bool {
@@ -193,9 +269,89 @@ impl MockRepo {
             dependency_post_race: false,
             sub_issue_post_race: false,
             race_label: None,
+            etag_salt: HashMap::new(),
+            no_etag: Vec::new(),
+            listing_hidden: Vec::new(),
+            listing_frozen: BTreeMap::new(),
+            hooks: Vec::new(),
             next_foreign_id: 900_001,
             tick: 0,
+            last_forced: false,
         }
+    }
+
+    /// Changes `path`'s ETag without changing its body: a revision that is
+    /// invisible in the listing fields.
+    /// Freezes issue `n` as the listing currently shows it.
+    pub fn freeze_listing(&mut self, n: u64) {
+        let copy = self.issue(n).clone();
+        self.listing_frozen.insert(n, copy);
+    }
+
+    pub fn bump_etag(&mut self, path: &str) {
+        *self.etag_salt.entry(path.to_string()).or_default() += 1;
+    }
+
+    /// The weak ETag the mock sends for `path` with `body`.
+    pub fn etag_for(&self, path: &str, body: &Value) -> String {
+        let mut h = DefaultHasher::new();
+        body.to_string().hash(&mut h);
+        self.etag_salt.get(path).copied().unwrap_or(0).hash(&mut h);
+        format!("W/\"{:016x}\"", h.finish())
+    }
+
+    /// The ETag `GET /issues/{n}` currently carries.
+    pub fn issue_etag(&self, n: u64) -> String {
+        let path = format!("/repos/{}/{}/issues/{n}", self.owner, self.name);
+        self.etag_for(&path, &self.issue_json(&self.issues[&n]))
+    }
+
+    /// Requests that would cost GitHub primary rate-limit points: every
+    /// response except a `304 Not Modified` (GraphQL included).
+    pub fn points(&self) -> usize {
+        self.log.iter().filter(|l| l.status != 304).count()
+    }
+
+    /// GraphQL requests so far.
+    pub fn graphql_calls(&self) -> usize {
+        self.log.iter().filter(|l| l.path == "/graphql").count()
+    }
+
+    /// Registers a hook run before each in-process (`fake_transport`) request.
+    pub fn add_hook(&mut self, hook: impl Fn(&str, &str) + Send + Sync + 'static) {
+        self.hooks.push(Arc::new(hook));
+    }
+
+    /// Holds the first in-process request matching `method` and a path
+    /// containing `path_contains` until the gate is released.
+    pub fn add_gate(&mut self, method: &str, path_contains: &str) -> Arc<HoldGate> {
+        let gate = Arc::new(HoldGate {
+            method: method.into(),
+            path_contains: path_contains.into(),
+            st: Mutex::new(GateState {
+                armed: true,
+                ..GateState::default()
+            }),
+            cv: Condvar::new(),
+        });
+        let g = gate.clone();
+        self.add_hook(move |m, p| g.hold_if_match(m, p));
+        gate
+    }
+
+    /// Forces `status` with `headers` and `body` for the `nth` matching
+    /// request (0 = every one).
+    pub fn force_reply(
+        &mut self,
+        method: &str,
+        path_contains: &str,
+        nth: usize,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Value,
+    ) {
+        self.force_with_headers(method, path_contains, nth, status, headers);
+        self.forced.last_mut().unwrap().body = Some(body);
     }
 
     fn now(&mut self) -> String {
@@ -415,6 +571,7 @@ impl MockRepo {
             status,
             headers,
             exact: false,
+            body: None,
             hits: 0,
         });
     }
@@ -506,8 +663,51 @@ impl MockRepo {
         v
     }
 
-    /// Handles one request. `base` is the origin (`http://127.0.0.1:N`).
+    /// Handles one unconditional request. `base` is the origin
+    /// (`http://127.0.0.1:N`).
     pub fn handle(
+        &mut self,
+        method: &str,
+        base: &str,
+        path_and_query: &str,
+        body: Option<Value>,
+    ) -> MockReply {
+        self.handle_conditional(method, base, path_and_query, body, None)
+    }
+
+    /// Handles one request, answering `304` when `if_none_match` matches.
+    pub fn handle_conditional(
+        &mut self,
+        method: &str,
+        base: &str,
+        path_and_query: &str,
+        body: Option<Value>,
+        if_none_match: Option<&str>,
+    ) -> MockReply {
+        let path = path_and_query
+            .split_once('?')
+            .map_or(path_and_query, |(p, _)| p)
+            .to_string();
+        let mut r = self.handle_inner(method, base, path_and_query, body);
+        if method == "GET" && r.status == 200 && !self.last_forced && !self.no_etag.contains(&path)
+        {
+            let etag = self.etag_for(&path, &r.body);
+            if if_none_match == Some(etag.as_str()) {
+                r = MockReply {
+                    status: 304,
+                    headers: Vec::new(),
+                    body: Value::Null,
+                };
+            }
+            r.headers.push(("etag".into(), etag));
+        }
+        let logged = self.log.last_mut().unwrap();
+        logged.if_none_match = if_none_match.map(str::to_string);
+        logged.status = r.status;
+        r
+    }
+
+    fn handle_inner(
         &mut self,
         method: &str,
         base: &str,
@@ -522,7 +722,11 @@ impl MockRepo {
             path: path.into(),
             query: query.into(),
             body: body.clone(),
+            if_none_match: None,
+            status: 0,
+            at: Instant::now(),
         });
+        self.last_forced = false;
         for f in &mut self.forced {
             let matches = if f.exact {
                 path == f.path_contains
@@ -532,10 +736,14 @@ impl MockRepo {
             if f.method == method && matches {
                 f.hits += 1;
                 if f.nth == 0 || f.hits == f.nth {
+                    self.last_forced = true;
                     return MockReply {
                         status: f.status,
                         headers: f.headers.clone(),
-                        body: json!({"message": format!("forced {}", f.status)}),
+                        body: f
+                            .body
+                            .clone()
+                            .unwrap_or_else(|| json!({"message": format!("forced {}", f.status)})),
                     };
                 }
             }
@@ -704,7 +912,9 @@ impl MockRepo {
         let all: Vec<Value> = self
             .issues
             .values()
+            .map(|i| self.listing_frozen.get(&i.number).unwrap_or(i))
             .filter(|i| state == "all" || i.state == state)
+            .filter(|i| !self.listing_hidden.contains(&i.number))
             .map(|i| self.issue_json(i))
             .collect();
         self.page(base, path, query, all)
@@ -951,8 +1161,8 @@ pub fn lock(s: &Shared) -> MutexGuard<'_, MockRepo> {
 }
 
 fn to_raw(r: MockReply) -> RawResponse {
-    let mut raw = if r.status == 204 {
-        RawResponse::new(204)
+    let mut raw = if matches!(r.status, 204 | 304) {
+        RawResponse::new(r.status)
     } else {
         RawResponse::new(r.status)
             .with_header("content-type", "application/json")
@@ -964,17 +1174,29 @@ fn to_raw(r: MockReply) -> RawResponse {
     raw
 }
 
-/// A `FakeGitHubTransport` answering every request from `mock`.
+/// A `FakeGitHubTransport` answering every request from `mock` (running
+/// its hooks first, outside the mock lock).
 pub fn fake_transport(mock: Shared) -> Arc<FakeGitHubTransport> {
     let t = Arc::new(FakeGitHubTransport::new());
     t.respond_with(move |req| {
         let pq = req.path_and_query().to_string();
         let base = req.url[..req.url.len() - pq.len()].to_string();
+        let path = pq.split('?').next().unwrap_or(&pq).to_string();
+        let hooks = lock(&mock).hooks.clone();
+        for hook in hooks {
+            hook(req.method.as_str(), &path);
+        }
         let body = req
             .body
             .as_ref()
             .and_then(|b| serde_json::from_slice::<Value>(b).ok());
-        to_raw(lock(&mock).handle(req.method.as_str(), &base, &pq, body))
+        to_raw(lock(&mock).handle_conditional(
+            req.method.as_str(),
+            &base,
+            &pq,
+            body,
+            req.header("if-none-match"),
+        ))
     });
     t
 }
@@ -1015,9 +1237,19 @@ impl MockServer {
             } else {
                 serde_json::from_slice::<Value>(&body).ok()
             };
-            let r = lock(&state).handle(method.as_str(), &format!("http://{host}"), &pq, json_body);
+            let inm = headers
+                .get("if-none-match")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let r = lock(&state).handle_conditional(
+                method.as_str(),
+                &format!("http://{host}"),
+                &pq,
+                json_body,
+                inm.as_deref(),
+            );
             let status = StatusCode::from_u16(r.status).unwrap();
-            let mut resp = if r.status == 204 {
+            let mut resp = if matches!(r.status, 204 | 304) {
                 status.into_response()
             } else {
                 (status, axum::Json(r.body)).into_response()

@@ -1,0 +1,490 @@
+{
+  "closed": {
+    "diagnostics": [
+      "github #8: unrecognized close reason `mystery`; treating as done"
+    ],
+    "tickets": [
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of dropped",
+        "created_at": "2026-01-01T00:00:07Z",
+        "external_url": "https://github.com/octo/widgets/issues/7",
+        "id": "#7",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "closed",
+        "target_branch": null,
+        "title": "dropped",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:07Z"
+      }
+    ]
+  },
+  "default": {
+    "diagnostics": [
+      "github #4: open issue has multiple autobuild state labels (autobuild:ready, autobuild:icebox); omitted until resolved — run `ab ticket update #4 --status <state>` or remove the extra labels",
+      "github #5: reopened issue carries `autobuild:ready` but neither the reopen nor the label event is among the last 100 label/reopen events; omitted until repaired — run `ab ticket update #5 --status <state>` to repair",
+      "github #3: ready but unassigned — [tickets].ready_assignee (`octocat`) only takes issues assigned to that user; assign it to make it eligible",
+      "github #10: ready but unassigned — [tickets].ready_assignee (`octocat`) only takes issues assigned to that user; assign it to make it eligible",
+      "github #10: could not read relations: GitHub API returned HTTP 503: forced 503; omitted"
+    ],
+    "tickets": [
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of triage",
+        "created_at": "2026-01-01T00:00:01Z",
+        "external_url": "https://github.com/octo/widgets/issues/1",
+        "id": "#1",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "triage",
+        "target_branch": null,
+        "title": "triage",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:01Z"
+      },
+      {
+        "assignees": [
+          "octocat"
+        ],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of ready assigned",
+        "created_at": "2026-01-01T00:00:02Z",
+        "external_url": "https://github.com/octo/widgets/issues/2",
+        "id": "#2",
+        "kind": "work",
+        "labels": [
+          "groomed"
+        ],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "ready",
+        "target_branch": null,
+        "title": "ready assigned",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:02Z"
+      },
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of ready unassigned",
+        "created_at": "2026-01-01T00:00:03Z",
+        "external_url": "https://github.com/octo/widgets/issues/3",
+        "id": "#3",
+        "kind": "work",
+        "labels": [
+          "groomed"
+        ],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "ready",
+        "target_branch": null,
+        "title": "ready unassigned",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:03Z"
+      },
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of stale",
+        "created_at": "2026-01-01T00:00:11Z",
+        "external_url": "https://github.com/octo/widgets/issues/11",
+        "id": "#11",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "triage",
+        "target_branch": null,
+        "title": "stale",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:13Z"
+      },
+      {
+        "assignees": [],
+        "blocked_by": [
+          "#6"
+        ],
+        "blockers_resolved": true,
+        "body": "body of blocked icebox",
+        "created_at": "2026-01-01T00:00:12Z",
+        "external_url": "https://github.com/octo/widgets/issues/12",
+        "id": "#12",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "icebox",
+        "target_branch": null,
+        "title": "blocked icebox",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:12Z"
+      }
+    ]
+  },
+  "done": {
+    "diagnostics": [
+      "github #8: unrecognized close reason `mystery`; treating as done"
+    ],
+    "tickets": [
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of done",
+        "created_at": "2026-01-01T00:00:06Z",
+        "external_url": "https://github.com/octo/widgets/issues/6",
+        "id": "#6",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "done",
+        "target_branch": null,
+        "title": "done",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:06Z"
+      },
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of weird",
+        "created_at": "2026-01-01T00:00:08Z",
+        "external_url": "https://github.com/octo/widgets/issues/8",
+        "id": "#8",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "done",
+        "target_branch": null,
+        "title": "weird",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:08Z"
+      }
+    ]
+  },
+  "done_include_closed": {
+    "diagnostics": [
+      "github #8: unrecognized close reason `mystery`; treating as done"
+    ],
+    "tickets": [
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of done",
+        "created_at": "2026-01-01T00:00:06Z",
+        "external_url": "https://github.com/octo/widgets/issues/6",
+        "id": "#6",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "done",
+        "target_branch": null,
+        "title": "done",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:06Z"
+      },
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of weird",
+        "created_at": "2026-01-01T00:00:08Z",
+        "external_url": "https://github.com/octo/widgets/issues/8",
+        "id": "#8",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "done",
+        "target_branch": null,
+        "title": "weird",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:08Z"
+      }
+    ]
+  },
+  "icebox": {
+    "diagnostics": [
+      "github #4: open issue has multiple autobuild state labels (autobuild:ready, autobuild:icebox); omitted until resolved — run `ab ticket update #4 --status <state>` or remove the extra labels",
+      "github #5: reopened issue carries `autobuild:ready` but neither the reopen nor the label event is among the last 100 label/reopen events; omitted until repaired — run `ab ticket update #5 --status <state>` to repair"
+    ],
+    "tickets": [
+      {
+        "assignees": [],
+        "blocked_by": [
+          "#6"
+        ],
+        "blockers_resolved": true,
+        "body": "body of blocked icebox",
+        "created_at": "2026-01-01T00:00:12Z",
+        "external_url": "https://github.com/octo/widgets/issues/12",
+        "id": "#12",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "icebox",
+        "target_branch": null,
+        "title": "blocked icebox",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:12Z"
+      }
+    ]
+  },
+  "include_closed": {
+    "diagnostics": [
+      "github #4: open issue has multiple autobuild state labels (autobuild:ready, autobuild:icebox); omitted until resolved — run `ab ticket update #4 --status <state>` or remove the extra labels",
+      "github #5: reopened issue carries `autobuild:ready` but neither the reopen nor the label event is among the last 100 label/reopen events; omitted until repaired — run `ab ticket update #5 --status <state>` to repair",
+      "github #8: unrecognized close reason `mystery`; treating as done",
+      "github #3: ready but unassigned — [tickets].ready_assignee (`octocat`) only takes issues assigned to that user; assign it to make it eligible",
+      "github #10: ready but unassigned — [tickets].ready_assignee (`octocat`) only takes issues assigned to that user; assign it to make it eligible",
+      "github #10: could not read relations: GitHub API returned HTTP 503: forced 503; omitted"
+    ],
+    "tickets": [
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of triage",
+        "created_at": "2026-01-01T00:00:01Z",
+        "external_url": "https://github.com/octo/widgets/issues/1",
+        "id": "#1",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "triage",
+        "target_branch": null,
+        "title": "triage",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:01Z"
+      },
+      {
+        "assignees": [
+          "octocat"
+        ],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of ready assigned",
+        "created_at": "2026-01-01T00:00:02Z",
+        "external_url": "https://github.com/octo/widgets/issues/2",
+        "id": "#2",
+        "kind": "work",
+        "labels": [
+          "groomed"
+        ],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "ready",
+        "target_branch": null,
+        "title": "ready assigned",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:02Z"
+      },
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of ready unassigned",
+        "created_at": "2026-01-01T00:00:03Z",
+        "external_url": "https://github.com/octo/widgets/issues/3",
+        "id": "#3",
+        "kind": "work",
+        "labels": [
+          "groomed"
+        ],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "ready",
+        "target_branch": null,
+        "title": "ready unassigned",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:03Z"
+      },
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of done",
+        "created_at": "2026-01-01T00:00:06Z",
+        "external_url": "https://github.com/octo/widgets/issues/6",
+        "id": "#6",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "done",
+        "target_branch": null,
+        "title": "done",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:06Z"
+      },
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of dropped",
+        "created_at": "2026-01-01T00:00:07Z",
+        "external_url": "https://github.com/octo/widgets/issues/7",
+        "id": "#7",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "closed",
+        "target_branch": null,
+        "title": "dropped",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:07Z"
+      },
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of weird",
+        "created_at": "2026-01-01T00:00:08Z",
+        "external_url": "https://github.com/octo/widgets/issues/8",
+        "id": "#8",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "done",
+        "target_branch": null,
+        "title": "weird",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:08Z"
+      },
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of stale",
+        "created_at": "2026-01-01T00:00:11Z",
+        "external_url": "https://github.com/octo/widgets/issues/11",
+        "id": "#11",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "triage",
+        "target_branch": null,
+        "title": "stale",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:13Z"
+      },
+      {
+        "assignees": [],
+        "blocked_by": [
+          "#6"
+        ],
+        "blockers_resolved": true,
+        "body": "body of blocked icebox",
+        "created_at": "2026-01-01T00:00:12Z",
+        "external_url": "https://github.com/octo/widgets/issues/12",
+        "id": "#12",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "icebox",
+        "target_branch": null,
+        "title": "blocked icebox",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:12Z"
+      }
+    ]
+  },
+  "ready": {
+    "diagnostics": [
+      "github #4: open issue has multiple autobuild state labels (autobuild:ready, autobuild:icebox); omitted until resolved — run `ab ticket update #4 --status <state>` or remove the extra labels",
+      "github #5: reopened issue carries `autobuild:ready` but neither the reopen nor the label event is among the last 100 label/reopen events; omitted until repaired — run `ab ticket update #5 --status <state>` to repair",
+      "github #3: ready but unassigned — [tickets].ready_assignee (`octocat`) only takes issues assigned to that user; assign it to make it eligible",
+      "github #10: ready but unassigned — [tickets].ready_assignee (`octocat`) only takes issues assigned to that user; assign it to make it eligible"
+    ],
+    "tickets": [
+      {
+        "assignees": [
+          "octocat"
+        ],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of ready assigned",
+        "created_at": "2026-01-01T00:00:02Z",
+        "external_url": "https://github.com/octo/widgets/issues/2",
+        "id": "#2",
+        "kind": "work",
+        "labels": [
+          "groomed"
+        ],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "ready",
+        "target_branch": null,
+        "title": "ready assigned",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:02Z"
+      }
+    ]
+  },
+  "triage": {
+    "diagnostics": [
+      "github #4: open issue has multiple autobuild state labels (autobuild:ready, autobuild:icebox); omitted until resolved — run `ab ticket update #4 --status <state>` or remove the extra labels",
+      "github #5: reopened issue carries `autobuild:ready` but neither the reopen nor the label event is among the last 100 label/reopen events; omitted until repaired — run `ab ticket update #5 --status <state>` to repair"
+    ],
+    "tickets": [
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of triage",
+        "created_at": "2026-01-01T00:00:01Z",
+        "external_url": "https://github.com/octo/widgets/issues/1",
+        "id": "#1",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "triage",
+        "target_branch": null,
+        "title": "triage",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:01Z"
+      },
+      {
+        "assignees": [],
+        "blocked_by": [],
+        "blockers_resolved": true,
+        "body": "body of stale",
+        "created_at": "2026-01-01T00:00:11Z",
+        "external_url": "https://github.com/octo/widgets/issues/11",
+        "id": "#11",
+        "kind": "work",
+        "labels": [],
+        "parent_id": null,
+        "priority": "normal",
+        "status": "triage",
+        "target_branch": null,
+        "title": "stale",
+        "unresolved_blockers": [],
+        "updated_at": "2026-01-01T00:00:13Z"
+      }
+    ]
+  }
+}

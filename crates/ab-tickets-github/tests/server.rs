@@ -15,6 +15,7 @@ use ab_ticket_protocol::{
 };
 use ab_tickets_github::{Deps, Session, run_with_limit};
 use serde_json::{Value, json};
+use support::SharedBuf;
 use support::mock_github::{Ev, MockRepo, Shared, fake_transport, lock, shared};
 
 struct T {
@@ -40,6 +41,7 @@ fn deps(mock: &Shared, env: &[(&str, &str)]) -> (Deps, Arc<FakeGitHubTransport>)
             runner,
             clock: Arc::new(ManualClock::at_epoch_secs(1_700_000_000)),
             transport: transport.clone(),
+            on_fatal: Arc::new(|_| {}),
         },
         transport,
     )
@@ -144,7 +146,7 @@ fn handshake_and_capabilities() {
     assert_eq!(r["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         r["capabilities"],
-        json!({"watch": false, "priority": true, "assignees": true, "blockers": true, "integration_tree": true, "validate": true})
+        json!({"watch": true, "priority": true, "assignees": true, "blockers": true, "integration_tree": true, "validate": true})
     );
     assert_eq!(r["warnings"], json!([]));
     assert_eq!(t.requests(), 0, "initialize performs no HTTP");
@@ -168,13 +170,11 @@ fn method_level_errors() {
     let mut t = harness(MockRepo::new());
     t.init(json!({}));
     assert_eq!(t.err("ticket.search", json!({})).0, -32601);
-    for m in ["watch.start", "watch.stop"] {
-        assert_eq!(
-            t.err(m, json!({"id": "#1", "blocker_id": "#2"})).0,
-            ERR_UNSUPPORTED_CAPABILITY,
-            "{m}"
-        );
-    }
+    // A bare session (no output stream) cannot watch; stopping is a no-op.
+    let (code, msg, _) = t.err("watch.start", json!({}));
+    assert_eq!(code, -32600);
+    assert!(msg.contains("stdio server loop"), "{msg}");
+    assert_eq!(t.ok("watch.stop", json!({})), json!({"watching": false}));
     for m in ["ticket.add_blocker", "ticket.remove_blocker"] {
         assert_eq!(t.err(m, json!({"id": "#1"})).0, -32602, "{m}");
         assert_eq!(
@@ -215,13 +215,9 @@ fn shutdown_and_notifications() {
 fn run_lines(input: &[u8], max: usize) -> Vec<Value> {
     let mock = shared(MockRepo::new());
     let (deps, _) = deps(&mock, &[("GITHUB_TOKEN", "test-token")]);
-    let mut out = Vec::new();
-    run_with_limit(input, &mut out, deps, max).unwrap();
-    String::from_utf8(out)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
+    let out = SharedBuf::new();
+    run_with_limit(input, out.clone(), deps, max).unwrap();
+    out.lines()
 }
 
 #[test]

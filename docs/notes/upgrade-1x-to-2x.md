@@ -29,6 +29,18 @@ Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]` so unknown keys r
 | `forge = "local-git"` | *(Omit `[forge]`)* | `provider = "local"` is the default: builds land locally with `ab merge approve`. |
 | `[pr]` (`imageHost`, …) | *(Dropped)* | Core no longer renders PR bodies; agents write them with `gh pr create`. Put any PR-body conventions in your repo SOP (`AGENTS.md`). |
 
+### GitHub Issues tickets (`[tickets]` with a GitHub tracker)
+
+| Autobuild 1.x | Autobuild 2.0 | Notes / Caveats |
+|---|---|---|
+| GitHub issue source | `[tickets]` `source = "github"` + `[tickets.github]` `repo = "owner/name"` (optional; defaults to the `origin` remote) | Runs the bundled `ab-tickets-github` adapter; `ab ticket validate` checks credentials, repository access and labels. |
+| `readyState` / `claimedState` / `doneState` labels | `[tickets.github]` `state_labels = { icebox = "...", ready = "...", in_progress = "..." }` | Values are suffixes resolved to `autobuild:<value>` (defaults `autobuild:icebox` / `autobuild:ready` / `autobuild:in-progress`); `done` / `closed` come from the closed issue's state reason, not a label. Relabel existing 1.x state labels or point `state_labels` at them ([`tickets.md`](../design/tickets.md) §2). |
+| `createLabels` | `create_labels` | Applied to every `ab ticket create`. |
+| `readyLabels` | `ready_labels` | Extra labels a ticket must carry to count as `ready`. |
+| `readyAssignee` | `ready_assignee` | Use a literal GitHub login for now; `"me"` (the authenticated user) is accepted but warns and is not resolved yet (T-81). |
+| `createAssignee` | `create_assignee` | |
+| *(polling interval)* | `poll_interval_seconds` (default `30`, must be `>= 5`) | Under `ab up`, the adapter's watch polls with conditional (ETag) requests, so idle polls cost no rate-limit points. Validators live in the watch process's memory only: each restart starts with one full poll. |
+
 ---
 
 ## 2. Step-by-Step Upgrade Checklist (Observed Pattern)

@@ -38,6 +38,7 @@ fn harness(mock: MockRepo) -> T {
         runner,
         clock: Arc::new(ManualClock::at_epoch_secs(1_700_000_000)),
         transport: transport.clone(),
+        on_fatal: Arc::new(|_| {}),
     };
     T {
         session: Session::new(deps),

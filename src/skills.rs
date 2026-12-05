@@ -480,6 +480,10 @@ mod tests {
             "never replaces the metadata",
             "no post, and no `ab briefing set`",
             "A `health_check` wake carries no message by design and is never a stop signal",
+            "## Intake",
+            "ab build start <id> --target ab/<parent>",
+            "ab ticket update <id> --status icebox",
+            "`ab ticket validate`",
         ] {
             assert!(
                 canonical.contains(phrase),

@@ -130,6 +130,89 @@ pub struct Paginated {
     pub unchanged: bool,
 }
 
+/// The result of [`GitHubClient::get_json_cached`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CachedGet {
+    pub body: Value,
+    /// The validator now cached for the URL (`None`: the 200 carried none and
+    /// nothing is cached).
+    pub etag: Option<String>,
+    /// Served from the cache after a `304 Not Modified`.
+    pub not_modified: bool,
+}
+
+type Proceed<'a> = Option<&'a dyn Fn() -> bool>;
+
+/// A [`GitHubClient`] view with a pre-send guard; see
+/// [`GitHubClient::guarded`].
+#[derive(Clone, Copy)]
+pub struct Guarded<'a> {
+    client: &'a GitHubClient,
+    proceed: Proceed<'a>,
+}
+
+impl fmt::Debug for Guarded<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Guarded")
+            .field("client", self.client)
+            .field("guarded", &self.proceed.is_some())
+            .finish()
+    }
+}
+
+impl<'a> Guarded<'a> {
+    pub fn client(&self) -> &'a GitHubClient {
+        self.client
+    }
+
+    /// See [`GitHubClient::rest`].
+    pub fn rest(&self, req: RestRequest) -> Result<RestOutcome, GitHubApiError> {
+        self.client
+            .rest_inner(self.proceed, &req)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// See [`GitHubClient::get_json`].
+    pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, GitHubApiError> {
+        self.client
+            .decode_modified(self.proceed, &RestRequest::get(path))
+    }
+
+    /// See [`GitHubClient::send_json`].
+    pub fn send_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Value,
+    ) -> Result<T, GitHubApiError> {
+        self.client
+            .decode_modified(self.proceed, &RestRequest::new(method, path).json(body))
+    }
+
+    /// See [`GitHubClient::graphql`].
+    pub fn graphql(&self, query: &str, variables: Value) -> Result<Value, GitHubApiError> {
+        self.client.graphql_inner(self.proceed, query, variables)
+    }
+
+    /// See [`GitHubClient::paginate`].
+    pub fn paginate(
+        &self,
+        path: &str,
+        cache: Option<&EtagCache>,
+    ) -> Result<Paginated, GitHubApiError> {
+        self.client.paginate_inner(self.proceed, path, cache)
+    }
+
+    /// See [`GitHubClient::get_json_cached`].
+    pub fn get_json_cached(
+        &self,
+        path: &str,
+        cache: &EtagCache,
+    ) -> Result<CachedGet, GitHubApiError> {
+        self.client.get_json_cached_inner(self.proceed, path, cache)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ApiBase {
     pub(crate) base: String,
@@ -591,8 +674,10 @@ impl GitHubClient {
 
     /// Sends with credentials, cooldown checks, rate-limit observation and at
     /// most one 401 refresh-and-resend.
+    #[allow(clippy::too_many_arguments)]
     fn exchange(
         &self,
+        proceed: Proceed<'_>,
         method: Method,
         target: &Target,
         extra: &[(String, String)],
@@ -604,6 +689,10 @@ impl GitHubClient {
         let mut used = vec![cred.token().expose_secret().to_owned()];
         let mut retried = false;
         loop {
+            // The guard runs before every send, including a 401 resend.
+            if proceed.is_some_and(|ok| !ok()) {
+                return Err(GitHubApiError::Cancelled);
+            }
             self.precheck(&target.scope)?;
             let req = self.build_request(
                 method,
@@ -723,6 +812,7 @@ impl GitHubClient {
 
     fn rest_target(
         &self,
+        proceed: Proceed<'_>,
         method: Method,
         target: &Target,
         req: &RestRequest,
@@ -732,7 +822,15 @@ impl GitHubClient {
             .json_body
             .as_ref()
             .map(|v| serde_json::to_vec(v).expect("serde_json::Value always serializes"));
-        let ex = self.exchange(method, target, &req.headers, if_none_match, body, false)?;
+        let ex = self.exchange(
+            proceed,
+            method,
+            target,
+            &req.headers,
+            if_none_match,
+            body,
+            false,
+        )?;
         match ex.resp.status {
             304 => Ok((
                 RestOutcome::NotModified {
@@ -760,19 +858,27 @@ impl GitHubClient {
         }
     }
 
-    fn rest_inner(&self, req: &RestRequest) -> Result<(RestOutcome, Sanitizer), GitHubApiError> {
+    fn rest_inner(
+        &self,
+        proceed: Proceed<'_>,
+        req: &RestRequest,
+    ) -> Result<(RestOutcome, Sanitizer), GitHubApiError> {
         let target = self.resolve(&req.path_or_url, &req.query)?;
-        self.rest_target(req.method, &target, req, req.if_none_match.as_deref())
+        self.rest_target(
+            proceed,
+            req.method,
+            &target,
+            req,
+            req.if_none_match.as_deref(),
+        )
     }
 
-    /// Sends a REST request. Non-2xx/304 responses are errors; a 304 is
-    /// [`RestOutcome::NotModified`].
-    pub fn rest(&self, req: RestRequest) -> Result<RestOutcome, GitHubApiError> {
-        self.rest_inner(&req).map(|(outcome, _)| outcome)
-    }
-
-    fn decode_modified<T: DeserializeOwned>(&self, req: &RestRequest) -> Result<T, GitHubApiError> {
-        match self.rest_inner(req)? {
+    fn decode_modified<T: DeserializeOwned>(
+        &self,
+        proceed: Proceed<'_>,
+        req: &RestRequest,
+    ) -> Result<T, GitHubApiError> {
+        match self.rest_inner(proceed, req)? {
             (RestOutcome::Modified(resp), s) => {
                 serde_json::from_value(resp.body).map_err(|e| Self::decode_error(&s, e))
             }
@@ -782,9 +888,26 @@ impl GitHubClient {
         }
     }
 
+    /// A view of this client whose every HTTP exchange (each page, each
+    /// unconditional 304 fallback, each 401 resend) first consults `proceed`;
+    /// `false` fails the call with [`GitHubApiError::Cancelled`] before
+    /// anything is sent. `None` never cancels.
+    pub fn guarded<'a>(&'a self, proceed: Option<&'a dyn Fn() -> bool>) -> Guarded<'a> {
+        Guarded {
+            client: self,
+            proceed,
+        }
+    }
+
+    /// Sends a REST request. Non-2xx/304 responses are errors; a 304 is
+    /// [`RestOutcome::NotModified`].
+    pub fn rest(&self, req: RestRequest) -> Result<RestOutcome, GitHubApiError> {
+        self.guarded(None).rest(req)
+    }
+
     /// `GET path` decoded as `T`.
     pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, GitHubApiError> {
-        self.decode_modified(&RestRequest::get(path))
+        self.guarded(None).get_json(path)
     }
 
     /// Conditional `GET` with an optional ETag.
@@ -806,15 +929,47 @@ impl GitHubClient {
         path: &str,
         body: Value,
     ) -> Result<T, GitHubApiError> {
-        self.decode_modified(&RestRequest::new(method, path).json(body))
+        self.guarded(None).send_json(method, path, body)
     }
 
     /// POSTs a GraphQL query to `{base}/graphql` and returns `data`.
     pub fn graphql(&self, query: &str, variables: Value) -> Result<Value, GitHubApiError> {
+        self.guarded(None).graphql(query, variables)
+    }
+
+    /// Follows `rel="next"` links (at most [`MAX_PAGES`]), collecting JSON
+    /// array items. With a cache, every page is requested conditionally and a
+    /// 304 reuses the cached page and its cached next link.
+    pub fn paginate(
+        &self,
+        path: &str,
+        cache: Option<&EtagCache>,
+    ) -> Result<Paginated, GitHubApiError> {
+        self.guarded(None).paginate(path, cache)
+    }
+
+    /// A conditional `GET path` through `cache` (keyed by the resolved URL):
+    /// sends `If-None-Match` when an entry exists and serves a 304 from it. A
+    /// 304 without an entry invalidates and refetches once unconditionally. A
+    /// 200 without an `ETag` stores nothing (and evicts a stale entry).
+    pub fn get_json_cached(
+        &self,
+        path: &str,
+        cache: &EtagCache,
+    ) -> Result<CachedGet, GitHubApiError> {
+        self.guarded(None).get_json_cached(path, cache)
+    }
+
+    fn graphql_inner(
+        &self,
+        proceed: Proceed<'_>,
+        query: &str,
+        variables: Value,
+    ) -> Result<Value, GitHubApiError> {
         let target = self.resolve("/graphql", &[])?;
         let body = serde_json::to_vec(&json!({ "query": query, "variables": variables }))
             .expect("serde_json::Value always serializes");
-        let ex = self.exchange(Method::Post, &target, &[], None, Some(body), true)?;
+        let ex = self.exchange(proceed, Method::Post, &target, &[], None, Some(body), true)?;
         if !(200..300).contains(&ex.resp.status) {
             return Err(Self::http_error(&ex));
         }
@@ -841,11 +996,9 @@ impl GitHubClient {
         })
     }
 
-    /// Follows `rel="next"` links (at most [`MAX_PAGES`]), collecting JSON
-    /// array items. With a cache, every page is requested conditionally and a
-    /// 304 reuses the cached page and its cached next link.
-    pub fn paginate(
+    fn paginate_inner(
         &self,
+        proceed: Proceed<'_>,
         path: &str,
         cache: Option<&EtagCache>,
     ) -> Result<Paginated, GitHubApiError> {
@@ -863,7 +1016,7 @@ impl GitHubClient {
             let req = RestRequest::get(target.url.clone());
             let cached = cache.and_then(|c| c.get(&target.url));
             let etag = cached.as_ref().map(|p| p.etag.as_str());
-            let (outcome, s) = self.rest_target(Method::Get, &target, &req, etag)?;
+            let (outcome, s) = self.rest_target(proceed, Method::Get, &target, &req, etag)?;
             let (body, next) = match (outcome, cached) {
                 (RestOutcome::Modified(resp), _) => {
                     unchanged = false;
@@ -877,7 +1030,10 @@ impl GitHubClient {
                     if let Some(cache) = cache {
                         cache.remove(&target.url);
                     }
-                    match self.rest_target(Method::Get, &target, &req, None)?.0 {
+                    match self
+                        .rest_target(proceed, Method::Get, &target, &req, None)?
+                        .0
+                    {
                         RestOutcome::Modified(resp) => {
                             unchanged = false;
                             self.store_page(cache, &target.url, &resp);
@@ -905,6 +1061,50 @@ impl GitHubClient {
             }
         }
         Ok(Paginated { items, unchanged })
+    }
+
+    fn get_json_cached_inner(
+        &self,
+        proceed: Proceed<'_>,
+        path: &str,
+        cache: &EtagCache,
+    ) -> Result<CachedGet, GitHubApiError> {
+        let target = self.resolve(path, &[])?;
+        let req = RestRequest::get(target.url.clone());
+        let cached = cache.get(&target.url);
+        let etag = cached.as_ref().map(|p| p.etag.as_str());
+        let fresh = |resp: ApiResponse| {
+            self.store_page(Some(cache), &target.url, &resp);
+            CachedGet {
+                body: resp.body,
+                etag: resp.etag,
+                not_modified: false,
+            }
+        };
+        match (
+            self.rest_target(proceed, Method::Get, &target, &req, etag)?
+                .0,
+            cached,
+        ) {
+            (RestOutcome::Modified(resp), _) => Ok(fresh(resp)),
+            (RestOutcome::NotModified { .. }, Some(page)) => Ok(CachedGet {
+                body: page.body,
+                etag: Some(page.etag),
+                not_modified: true,
+            }),
+            (RestOutcome::NotModified { .. }, None) => {
+                cache.remove(&target.url);
+                match self
+                    .rest_target(proceed, Method::Get, &target, &req, None)?
+                    .0
+                {
+                    RestOutcome::Modified(resp) => Ok(fresh(resp)),
+                    RestOutcome::NotModified { .. } => Err(GitHubApiError::Decode {
+                        message: "unexpected 304 Not Modified for an unconditional request".into(),
+                    }),
+                }
+            }
+        }
     }
 
     fn store_page(&self, cache: Option<&EtagCache>, url: &str, resp: &ApiResponse) {
