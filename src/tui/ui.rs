@@ -379,7 +379,9 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 
     // Adaptive column geometry: strictly BUILD + STATUS + full-width Gantt bar.
     let total_w = inner.width as usize;
-    let slug_w: usize = if total_w >= 115 {
+    let slug_w: usize = if total_w >= 150 {
+        40
+    } else if total_w >= 115 {
         32
     } else if total_w >= 90 {
         26
@@ -587,14 +589,21 @@ fn build_gantt_row(
         String::new()
     };
 
-    let reserved_chars =
-        tree_prefix.chars().count() + branch_glyph.chars().count() + count_suffix.chars().count();
-    let slug_budget = slug_w.saturating_sub(reserved_chars).max(6);
-    let slug_part = truncate_ellipsis(&b.slug, slug_budget);
-    let used_chars = reserved_chars + slug_part.chars().count();
-    let slug_pad = " ".repeat(slug_w.saturating_sub(used_chars));
+    let reserved =
+        display_width(&tree_prefix) + display_width(branch_glyph) + display_width(&count_suffix);
+    let label_budget = slug_w.saturating_sub(reserved).max(6);
+    let (label_id, label_text) = build_label_source(app, b);
+    let (id_part, rest_part) = fit_build_label(label_id, label_text, label_budget);
+    let used = reserved + display_width(&id_part) + display_width(&rest_part);
+    let label_pad = " ".repeat(slug_w.saturating_sub(used));
 
-    let slug_style = apply_bg(if matches!(b.status.as_str(), "merged" | "aborted") {
+    let is_terminal = matches!(b.status.as_str(), "merged" | "aborted");
+    let id_style = apply_bg(Style::default().fg(if is_terminal {
+        Color::DarkGray
+    } else {
+        Color::Gray
+    }));
+    let slug_style = apply_bg(if is_terminal {
         Style::default().fg(Color::DarkGray)
     } else if row.is_integration_branch {
         Style::default()
@@ -636,9 +645,10 @@ fn build_gantt_row(
                     .add_modifier(Modifier::BOLD),
             ),
         ),
-        Span::styled(slug_part, slug_style),
+        Span::styled(id_part, id_style),
+        Span::styled(rest_part, slug_style),
         Span::styled(count_suffix, apply_bg(Style::default().fg(Color::DarkGray))),
-        Span::styled(slug_pad, apply_bg(Style::default())),
+        Span::styled(label_pad, apply_bg(Style::default())),
         Span::styled(" ", apply_bg(Style::default())),
     ];
 
@@ -2153,6 +2163,39 @@ fn build_pinned_summary_lines(
         Style::default().fg(Color::DarkGray),
     )));
     wrapped
+}
+
+/// Source text for a build's BUILD-column label: `(Some(ticket_id), title)` when the linked
+/// ticket is loaded, `(Some(ticket_id), slug)` when the ticket row is missing (or its title is
+/// blank), and `(None, slug)` for builds without a ticket.
+fn build_label_source<'a>(app: &'a App, b: &'a Build) -> (Option<&'a str>, &'a str) {
+    let Some(tid) = b.ticket_id.as_deref() else {
+        return (None, b.slug.as_str());
+    };
+    let title = app
+        .tickets
+        .iter()
+        .find(|t| t.id == tid)
+        .map(|t| t.title.lines().next().unwrap_or("").trim())
+        .filter(|title| !title.is_empty());
+    (Some(tid), title.unwrap_or(b.slug.as_str()))
+}
+
+/// Fits a BUILD-column label into `budget` display columns, returning `(id_part, rest_part)`
+/// where `rest_part` carries the leading separator space when an ID is present.
+///
+/// Invariant: `display_width(id_part) + display_width(rest_part) <= budget`.
+fn fit_build_label(ticket_id: Option<&str>, text: &str, budget: usize) -> (String, String) {
+    let Some(tid) = ticket_id else {
+        return (String::new(), truncate_display_width(text, budget));
+    };
+    let tid_w = display_width(tid);
+    if tid_w + 2 <= budget {
+        let rest = truncate_display_width(text, budget - tid_w - 1);
+        (tid.to_string(), format!(" {rest}"))
+    } else {
+        (truncate_display_width(tid, budget), String::new())
+    }
 }
 
 fn truncate_display_width(input: &str, max_width: usize) -> String {
@@ -3848,5 +3891,293 @@ mod tests {
             header.contains("1 active · 2 queued · 1 triage"),
             "expected header to exclude icebox/done/closed, got: {header:?}"
         );
+    }
+
+    fn mk_ticket(id: &str, title: &str) -> crate::board::Ticket {
+        crate::board::Ticket {
+            id: id.to_string(),
+            title: title.to_string(),
+            body: String::new(),
+            status: "in_progress".to_string(),
+            target_branch: "main-v2".to_string(),
+            labels: Vec::new(),
+            priority: "normal".to_string(),
+            assignees: Vec::new(),
+            blocked_by: Vec::new(),
+            blockers_resolved: true,
+            unresolved_blockers: Vec::new(),
+            kind: "work".to_string(),
+            parent_id: None,
+            external_url: None,
+            source: "local".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    fn linked_build(slug: &str, status: &str, ticket_id: Option<&str>) -> Build {
+        let mut b = sample_build(slug, status, "coding", None, None, "none");
+        b.ticket_id = ticket_id.map(str::to_string);
+        b
+    }
+
+    #[test]
+    fn fit_build_label_respects_budget_for_ascii_and_unicode() {
+        // Full fit keeps the ID and title separated by one space.
+        assert_eq!(
+            fit_build_label(Some("T-31"), "Add dark mode", 20),
+            ("T-31".to_string(), " Add dark mode".to_string())
+        );
+        // Long titles truncate with an ellipsis after the ID.
+        assert_eq!(
+            fit_build_label(Some("#42"), "Fix login redirect loop", 12),
+            ("#42".to_string(), " Fix log…".to_string())
+        );
+        // Room for exactly one title cell.
+        assert_eq!(
+            fit_build_label(Some("T-31"), "Add dark mode", 6),
+            ("T-31".to_string(), " …".to_string())
+        );
+        // Budget too small for ID + separator + one cell degrades to ID only.
+        assert_eq!(
+            fit_build_label(Some("ENG-123"), "Auth refactor", 8),
+            ("ENG-123".to_string(), String::new())
+        );
+        assert_eq!(
+            fit_build_label(Some("ENG-123"), "Auth refactor", 5),
+            ("ENG-…".to_string(), String::new())
+        );
+        // Unlinked builds render the (truncated) text alone.
+        assert_eq!(
+            fit_build_label(None, "t-7-some-slug", 20),
+            (String::new(), "t-7-some-slug".to_string())
+        );
+        assert_eq!(
+            fit_build_label(None, "t-7-some-slug", 6),
+            (String::new(), "t-7-s…".to_string())
+        );
+
+        let cases: [(Option<&str>, &str); 4] = [
+            (Some("ENG-123"), "日本語のタイトル🚀 emoji"),
+            (
+                Some("#42"),
+                "A very long ASCII ticket title that never seems to end",
+            ),
+            (None, "日本語のスラッグ-🚀"),
+            (Some("T-1"), "x"),
+        ];
+        for (tid, text) in cases {
+            for budget in 1..=40 {
+                let (id, rest) = fit_build_label(tid, text, budget);
+                let used = display_width(&id) + display_width(&rest);
+                assert!(
+                    used <= budget,
+                    "label {id:?}+{rest:?} uses {used} > budget {budget}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_label_source_resolves_titles_and_falls_back_to_slug() {
+        let mut app = App::new(None, None);
+        app.tickets = vec![
+            mk_ticket("T-31", "Add dark mode"),
+            mk_ticket("T-32", "   "),
+            mk_ticket("T-33", ""),
+            mk_ticket("T-34", "  First line  \nsecond line"),
+            mk_ticket("T-35", "\n\nhidden"),
+        ];
+        let cases = [
+            (Some("T-31"), (Some("T-31"), "Add dark mode")),
+            // Blank / whitespace-only titles fall back to the slug.
+            (Some("T-32"), (Some("T-32"), "slug-x")),
+            (Some("T-33"), (Some("T-33"), "slug-x")),
+            // Multiline titles keep only the trimmed first line.
+            (Some("T-34"), (Some("T-34"), "First line")),
+            (Some("T-35"), (Some("T-35"), "slug-x")),
+            // Missing ticket row keeps the ID with the slug.
+            (Some("T-99"), (Some("T-99"), "slug-x")),
+            (None, (None, "slug-x")),
+        ];
+        for (tid, expected) in cases {
+            let b = linked_build("slug-x", "active", tid);
+            assert_eq!(build_label_source(&app, &b), expected, "ticket {tid:?}");
+        }
+    }
+
+    /// Asserts every visible build row's STATUS text starts exactly under the `STATUS` header
+    /// and the Gantt bar starts exactly under the ruler's first label.
+    fn assert_build_rows_aligned(buf: &ratatui::buffer::Buffer, row_labels: &[&str]) {
+        let frame = buffer_to_string(buf);
+        let (status_x, header_y) =
+            find_substring_pos(buf, "STATUS").unwrap_or_else(|| panic!("no STATUS:\n{frame}"));
+        let (ruler_x, ruler_y) =
+            find_substring_pos(buf, "-1h").unwrap_or_else(|| panic!("no ruler:\n{frame}"));
+        assert_eq!(ruler_y, header_y);
+        // status_w (11) + one separator space.
+        assert_eq!(ruler_x, status_x + 12, "ruler misaligned:\n{frame}");
+        for label in row_labels {
+            let (_, y) = find_substring_pos(buf, label)
+                .unwrap_or_else(|| panic!("missing row {label:?}:\n{frame}"));
+            let sym = |x: u16| buf.cell((x, y)).unwrap().symbol().to_string();
+            assert_eq!(
+                sym(status_x - 1),
+                " ",
+                "label overflows into STATUS on row {label:?}:\n{frame}"
+            );
+            assert_ne!(
+                sym(status_x),
+                " ",
+                "STATUS not at header x on row {label:?}:\n{frame}"
+            );
+            assert_eq!(
+                sym(ruler_x - 1),
+                " ",
+                "STATUS overflows into the bar on row {label:?}:\n{frame}"
+            );
+            assert_ne!(
+                sym(ruler_x),
+                " ",
+                "Gantt bar not at ruler x on row {label:?}:\n{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn builds_column_renders_ticket_id_and_title_across_tracker_formats() {
+        let mut app = App::new(None, None);
+        app.tickets = vec![
+            mk_ticket("T-31", "Add dark mode"),
+            mk_ticket("#42", "Fix login redirect"),
+            mk_ticket("ENG-123", "Auth refactor"),
+            mk_ticket("T-40", "Old merged work"),
+        ];
+        app.builds
+            .push(linked_build("t-31-dark", "active", Some("T-31")));
+        app.builds
+            .push(linked_build("gh-42-login", "active", Some("#42")));
+        app.builds
+            .push(linked_build("eng-123-auth", "active", Some("ENG-123")));
+        app.builds
+            .push(linked_build("t-40-merged", "merged", Some("T-40")));
+        app.selected_build_slug = Some("t-31-dark".to_string());
+        app.focus = FocusPane::Builds;
+        app.show_all_builds = true;
+
+        let buf = render_app_buffer(&app, 120, 30);
+        let frame = buffer_to_string(&buf);
+        for label in [
+            "T-31 Add dark mode",
+            "#42 Fix login redirect",
+            "ENG-123 Auth refactor",
+            "T-40 Old merged work",
+        ] {
+            assert!(frame.contains(label), "missing {label:?}:\n{frame}");
+        }
+        for slug in ["t-31-dark", "gh-42-login", "eng-123-auth", "t-40-merged"] {
+            assert!(
+                !frame.contains(slug),
+                "raw slug {slug:?} rendered:\n{frame}"
+            );
+        }
+
+        // ID is muted Gray; title keeps its White styling.
+        let (x, y) = find_substring_pos(&buf, "#42 Fix").unwrap();
+        assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Gray);
+        assert_eq!(buf.cell((x + 4, y)).unwrap().fg, Color::White);
+
+        // Selected + focused row keeps its background across the ID and title cells.
+        let (x, y) = find_substring_pos(&buf, "T-31 Add").unwrap();
+        let id_cell = buf.cell((x, y)).unwrap();
+        assert_eq!(id_cell.fg, Color::Gray);
+        assert_eq!(id_cell.bg, Color::Rgb(35, 45, 60));
+        let title_cell = buf.cell((x + 5, y)).unwrap();
+        assert_eq!(title_cell.fg, Color::White);
+        assert!(title_cell.modifier.contains(Modifier::BOLD));
+        assert_eq!(title_cell.bg, Color::Rgb(35, 45, 60));
+
+        // Terminal rows dim the ID along with the title.
+        let (x, y) = find_substring_pos(&buf, "T-40 Old").unwrap();
+        assert_eq!(buf.cell((x, y)).unwrap().fg, Color::DarkGray);
+        assert_eq!(buf.cell((x + 5, y)).unwrap().fg, Color::DarkGray);
+
+        assert_build_rows_aligned(&buf, &["T-31 Add", "#42 Fix", "ENG-123 Auth", "T-40 Old"]);
+    }
+
+    #[test]
+    fn builds_column_falls_back_to_ticket_id_and_slug_or_slug() {
+        let mut app = App::new(None, None);
+        app.builds
+            .push(linked_build("t-99-missing-row", "active", Some("T-99")));
+        app.builds.push(linked_build("adhoc-fix", "active", None));
+
+        let buf = render_app_buffer(&app, 120, 30);
+        let frame = buffer_to_string(&buf);
+        assert!(
+            frame.contains("T-99 t-99-missing-row"),
+            "missing <id> <slug> fallback:\n{frame}"
+        );
+        let (x, y) = find_substring_pos(&buf, "T-99 t-99").unwrap();
+        assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Gray);
+
+        // Unlinked builds render the bare slug right after the 2-column pointer.
+        let (slug_x, _) = find_substring_pos(&buf, "adhoc-fix").unwrap();
+        let (build_hdr_x, _) = find_substring_pos(&buf, "BUILD ").unwrap();
+        assert_eq!(
+            slug_x, build_hdr_x,
+            "unlinked slug not at BUILD column:\n{frame}"
+        );
+        assert_eq!(x, build_hdr_x);
+
+        assert_build_rows_aligned(&buf, &["T-99 t-99", "adhoc-fix"]);
+    }
+
+    #[test]
+    fn builds_column_truncation_preserves_status_and_gantt_alignment() {
+        let mut app = App::new(None, None);
+        app.tickets = vec![
+            mk_ticket(
+                "T-10",
+                "Integration branch for the enormous observability overhaul",
+            ),
+            mk_ticket("ENG-123", "日本語のタイトル🚀 emoji と長い説明文"),
+            mk_ticket(
+                "#42",
+                "An extremely long ASCII ticket title that will never fit the column",
+            ),
+        ];
+        let parent = linked_build("t-10-parent", "active", Some("T-10"));
+        let mut cjk = linked_build("eng-123-cjk", "active", Some("ENG-123"));
+        cjk.target_branch = parent.branch.clone();
+        let mut ascii = linked_build("gh-42-ascii", "active", Some("#42"));
+        ascii.target_branch = parent.branch.clone();
+        app.builds.push(parent);
+        app.builds.push(cjk);
+        app.builds.push(ascii);
+        app.builds.push(linked_build(
+            "standalone-unlinked-build-slug",
+            "active",
+            None,
+        ));
+        app.builds.push(linked_build(
+            "t-77-ticket-row-missing",
+            "active",
+            Some("T-77"),
+        ));
+
+        let rows = ["T-10", "ENG-123", "#42", "standalone", "T-77"];
+        for (w, h) in [(80u16, 24u16), (120, 30), (160, 40)] {
+            let buf = render_app_buffer(&app, w, h);
+            let frame = buffer_to_string(&buf);
+            for needle in ["◈", "(0/2)", "├─", "└─", "…"] {
+                assert!(
+                    frame.contains(needle),
+                    "{w}x{h}: missing {needle:?}:\n{frame}"
+                );
+            }
+            assert!(frame.contains('日'), "{w}x{h}: CJK title missing:\n{frame}");
+            assert_build_rows_aligned(&buf, &rows);
+        }
     }
 }
