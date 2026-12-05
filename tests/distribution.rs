@@ -420,7 +420,6 @@ fn static_manifests_adr_and_workflow_contract() {
         "npm/**",
         "Cargo.toml",
         "Cargo.lock",
-        "build*.rs",
     ] {
         assert!(
             wf.contains(required_path),
@@ -481,10 +480,21 @@ fn static_manifests_adr_and_workflow_contract() {
         "both GitHub Release and npm publish steps must gate on dry_run == 'false' && github.ref_type == 'tag'"
     );
 
-    // Build web once + 4 targets + toolchain + cache gate + musl env + checks
-    assert!(wf.contains("build-web:"));
-    assert!(wf.contains("test -f dist/index.html"));
-    assert!(wf.contains("test -f web/dist/index.html"));
+    // No Web UI build in 2.0 (T-68): binaries build straight from the Rust sources.
+    assert!(
+        !wf.contains("build-web"),
+        "release.yml must not build a Web UI"
+    );
+    assert!(
+        !wf.contains("web/dist"),
+        "release.yml must not embed web/dist"
+    );
+    assert!(
+        !wf.contains("build*.rs"),
+        "no build scripts remain to path-filter"
+    );
+
+    // 4 targets + toolchain + cache gate + musl env + checks
     for (target, _, _, _, _) in PLATFORM_TARGETS {
         assert!(wf.contains(target), "release.yml missing target {target}");
     }

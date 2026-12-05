@@ -5,7 +5,7 @@ description: Cut, verify, and troubleshoot Autobuild 2.0 releases on GitHub Rele
 
 # Releasing Autobuild 2.0
 
-This repository ships Autobuild 2.0 as a single self-contained Rust binary (`ab`, with bundled SQLite and embedded opt-in Web UI `web/dist/`) via **GitHub Releases** and **`@defrex/autobuild` on npm** (using exact-pinned platform `optionalDependencies` with zero `postinstall` scripts). See [`docs/decisions/007-distribution.md`](../../../docs/decisions/007-distribution.md) for the full architectural rationale.
+This repository ships Autobuild 2.0 as a single self-contained Rust binary (`ab`, with bundled SQLite) via **GitHub Releases** and **`@defrex/autobuild` on npm** (using exact-pinned platform `optionalDependencies` with zero `postinstall` scripts). See [`docs/decisions/007-distribution.md`](../../../docs/decisions/007-distribution.md) for the full architectural rationale.
 
 ---
 
@@ -22,14 +22,13 @@ This repository ships Autobuild 2.0 as a single self-contained Rust binary (`ab`
 1. **`prepare`**: Verifies tag `v<version>` matches `Cargo.toml` and `npm/autobuild/package.json` via `node scripts/release.mjs --verify-tag`. Determines dist-tag:
    - Versions containing `-` (e.g. `2.0.0-alpha.2`, `2.0.0-rc.1`) → GitHub **prerelease**, npm dist-tag **`next`**.
    - Stable versions (e.g. `2.0.0`, `2.1.0`) → GitHub release, npm dist-tag **`latest`**.
-2. **`build-web`**: Runs `cd web && npm ci && npm run build` once on `ubuntu-24.04` and uploads `web-dist`.
-3. **`build-binary`** (4-target matrix, each downloads `web-dist` so the Web UI is embedded in `ab`):
+2. **`build-binary`** (4-target matrix):
    - `aarch64-apple-darwin` on `macos-15` → `@defrex/autobuild-darwin-arm64`
    - `x86_64-apple-darwin` on `macos-15` (cross-compiled) → `@defrex/autobuild-darwin-x64`
    - `x86_64-unknown-linux-musl` on `ubuntu-24.04` (static musl) → `@defrex/autobuild-linux-x64`
    - `aarch64-unknown-linux-musl` on `ubuntu-24.04-arm` (static musl) → `@defrex/autobuild-linux-arm64`
-4. **`create-release`**: Packages `autobuild-v<version>-<target>.tar.gz` + `SHA256SUMS.txt` and publishes the GitHub Release.
-5. **`publish-npm`**: Extracts binaries, runs `scripts/stage-npm-packages.mjs`, verifies `npm pack --dry-run` and runs a real `node bin/ab.js --version` smoke test, then publishes all 4 platform packages **first** and `@defrex/autobuild` **last** with `--access public --tag <next|latest> --provenance`. Each publish uses `publish_if_missing`, so retries after a partial publish are idempotent.
+3. **`create-release`**: Packages `autobuild-v<version>-<target>.tar.gz` + `SHA256SUMS.txt` and publishes the GitHub Release.
+4. **`publish-npm`**: Extracts binaries, runs `scripts/stage-npm-packages.mjs`, verifies `npm pack --dry-run` and runs a real `node bin/ab.js --version` smoke test, then publishes all 4 platform packages **first** and `@defrex/autobuild` **last** with `--access public --tag <next|latest> --provenance`. Each publish uses `publish_if_missing`, so retries after a partial publish are idempotent.
 
 ---
 
@@ -94,7 +93,7 @@ This updates `Cargo.toml`, `Cargo.lock`, and `npm/autobuild/package.json` (if ch
 gh run list --repo defrex/autobuild --limit 3
 gh run watch <run-id> --repo defrex/autobuild --exit-status
 ```
-Wait until all jobs succeed (`Prepare release metadata`, `Build embedded Web UI`, all 4 `Build binary` jobs, `Create GitHub Release`, and `Stage and publish npm packages`).
+Wait until all jobs succeed (`Prepare release metadata`, all 4 `Build binary` jobs, `Create GitHub Release`, and `Stage and publish npm packages`).
 
 ### 5. Verify published artifacts
 ```bash

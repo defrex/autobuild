@@ -13,7 +13,6 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "build*.rs"
   pull_request:
     branches:
       - "main-v2"
@@ -24,7 +23,6 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "build*.rs"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -113,39 +111,9 @@ jobs:
 
           echo "Resolved release metadata: version=${VERSION}, tag=${TAG}, is_prerelease=${IS_PRERELEASE}, npm_tag=${NPM_TAG}, dry_run=${DRY_RUN}"
 
-  build-web:
-    name: Build embedded Web UI
-    needs: prepare
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Build web/dist bundle
-        run: |
-          set -euo pipefail
-          cd web
-          npm ci
-          npm run build
-          test -f dist/index.html
-
-      - name: Upload web-dist artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
-          if-no-files-found: error
-
   build-binary:
     name: Build binary (${{ matrix.target }})
-    needs: [prepare, build-web]
+    needs: [prepare]
     strategy:
       fail-fast: false
       matrix:
@@ -182,17 +150,6 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y musl-tools
-
-      - name: Download web-dist artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
-
-      - name: Verify embedded Web UI bundle
-        run: |
-          set -euo pipefail
-          test -f web/dist/index.html
 
       - name: Build release binary
         env:
