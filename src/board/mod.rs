@@ -1,4 +1,5 @@
 pub mod failover;
+pub mod health;
 pub mod lifecycle;
 pub mod overrides;
 pub mod queries;

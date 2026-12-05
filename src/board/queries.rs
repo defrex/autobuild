@@ -577,7 +577,7 @@ fn row_to_channel(row: &Row<'_>) -> rusqlite::Result<Channel> {
     })
 }
 
-fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<Ticket> {
+pub(crate) fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<Ticket> {
     let labels_json: String = row.get("labels_json")?;
     let assignees_json: String = row.get("assignees_json")?;
     let blocked_by_json: String = row.get("blocked_by_json")?;

@@ -96,10 +96,14 @@ pub struct DirectorConfig {
     /// TTL of the automatic `director` failover override, counted from the first fallback turn
     /// launch; also the give-up retry (cooldown timer) delay.
     pub fallback_cooldown_seconds: u64,
+    /// Periodic Director health-check wake interval (ADR 016 §2). `0` disables; bounded by
+    /// [`MAX_LEASE_TTL_SECONDS`]. Read from the live config each supervisor tick.
+    pub health_check_interval_seconds: u64,
 }
 
 pub const DEFAULT_FALLBACK_AFTER_SECONDS: u64 = 600;
 pub const DEFAULT_FALLBACK_COOLDOWN_SECONDS: u64 = 1800;
+pub const DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS: u64 = 1800;
 
 impl Default for DirectorConfig {
     fn default() -> Self {
@@ -111,6 +115,7 @@ impl Default for DirectorConfig {
             fallback: None,
             fallback_after_seconds: DEFAULT_FALLBACK_AFTER_SECONDS,
             fallback_cooldown_seconds: DEFAULT_FALLBACK_COOLDOWN_SECONDS,
+            health_check_interval_seconds: DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS,
         }
     }
 }
@@ -267,6 +272,7 @@ const KNOWN_DIRECTOR_KEYS: &[&str] = &[
     "fallback",
     "fallback_after_seconds",
     "fallback_cooldown_seconds",
+    "health_check_interval_seconds",
 ];
 const KNOWN_DIRECTOR_FALLBACK_KEYS: &[&str] = &["runner", "model", "args"];
 const KNOWN_RUNTIME_KEYS: &[&str] = &[
@@ -740,6 +746,11 @@ impl Config {
                 "autobuild.toml: director.fallback_cooldown_seconds must be in 1..={MAX_LEASE_TTL_SECONDS}"
             );
         }
+        if self.director.health_check_interval_seconds > MAX_LEASE_TTL_SECONDS as u64 {
+            bail!(
+                "autobuild.toml: director.health_check_interval_seconds must be in 0..={MAX_LEASE_TTL_SECONDS} (0 disables)"
+            );
+        }
         if let Some(fb) = &self.director.fallback {
             validate_runner_spec(&fb.runner)
                 .context("autobuild.toml: director.fallback.runner is invalid")?;
@@ -829,6 +840,7 @@ mode = "reactive" # "reactive" | "interactive"
 runner = "claude"
 # fallback_after_seconds = 600     # liveness deadline for reactive Director turns
 # fallback_cooldown_seconds = 1800 # auto-failover override TTL (from first fallback launch)
+# health_check_interval_seconds = 1800 # periodic Director health-check wake while builds are active or unblocked work is queued; 0 disables (ADR 016)
 
 # Optional deterministic Director fallback (ADR 009), ideally on a different provider:
 # [director.fallback]
@@ -1541,6 +1553,44 @@ runner = "codex"
         )
         .unwrap();
         assert!(cfg.uses_claude_runner());
+    }
+
+    #[test]
+    fn director_health_check_interval_defaults_parses_and_bounds() {
+        assert_eq!(
+            Config::default().director.health_check_interval_seconds,
+            DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS
+        );
+        assert_eq!(DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS, 1800);
+
+        let raw = br#"
+base_branch = "main"
+
+[director]
+health_check_interval_seconds = 60
+"#;
+        let cfg = Config::from_toml_bytes(raw, Path::new("autobuild.toml")).unwrap();
+        assert_eq!(cfg.director.health_check_interval_seconds, 60);
+        assert!(config_warnings_from_bytes(raw).is_empty());
+
+        let mut zero = Config::default();
+        zero.director.health_check_interval_seconds = 0;
+        zero.validate().unwrap();
+        let mut max = Config::default();
+        max.director.health_check_interval_seconds = MAX_LEASE_TTL_SECONDS as u64;
+        max.validate().unwrap();
+        for bad in [MAX_LEASE_TTL_SECONDS as u64 + 1, u64::MAX] {
+            let mut c = Config::default();
+            c.director.health_check_interval_seconds = bad;
+            let err = c.validate().unwrap_err();
+            assert!(
+                format!("{err:#}").contains("health_check_interval_seconds"),
+                "{err:#}"
+            );
+        }
+
+        let template = Config::default_toml("main", &[]);
+        assert!(template.contains("# health_check_interval_seconds = 1800"));
     }
 
     #[test]

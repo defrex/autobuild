@@ -2019,6 +2019,7 @@ pub fn compose_reactive_director_prompt(
     current_briefing: Option<&str>,
     unread_blocks: &[(String, Vec<Message>)],
     cross_channel_messages: &[Message],
+    health_check: Option<&str>,
 ) -> Result<String> {
     let skill = skills::load_skill(repo_root, "director")?;
     let builds_block = if builds.is_empty() {
@@ -2032,6 +2033,10 @@ pub fn compose_reactive_director_prompt(
     };
 
     let ready_tickets_section = format_ready_tickets_section(ready_tickets);
+    // `## Health Check` (ADR 016 §2) goes right after Ready Tickets when a health wake was claimed.
+    let health_check_section = health_check
+        .map(|s| format!("\n\n{}", s.trim()))
+        .unwrap_or_default();
     let briefing_block = format_bounded_briefing(current_briefing, PROMPT_BRIEFING_MAX_BYTES);
     let msgs = format_bounded_channel_blocks(unread_blocks, PROMPT_MESSAGES_MAX_BYTES, repo_root);
     let msgs_rendered = if msgs.is_empty() {
@@ -2042,7 +2047,7 @@ pub fn compose_reactive_director_prompt(
     let cross_channel_section = format_cross_channel_section(cross_channel_messages);
 
     Ok(format!(
-        "{skill}\n\n---\n\n## Active Builds\n{builds_block}{ready_tickets_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged.\n"
+        "{skill}\n\n---\n\n## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged.\n"
     ))
 }
 
@@ -2732,9 +2737,16 @@ mod tests {
             )],
         )];
 
-        let without =
-            compose_reactive_director_prompt(tmp.path(), &builds, &[], None, &unread_blocks, &[])
-                .unwrap();
+        let without = compose_reactive_director_prompt(
+            tmp.path(),
+            &builds,
+            &[],
+            None,
+            &unread_blocks,
+            &[],
+            None,
+        )
+        .unwrap();
         assert!(!without.contains("## Cross-Channel Mentions / Directives"));
 
         let cross = vec![sample_message(
@@ -2751,6 +2763,7 @@ mod tests {
             None,
             &unread_blocks,
             &cross,
+            None,
         )
         .unwrap();
         assert!(with.contains("## Cross-Channel Mentions / Directives"));
@@ -3231,9 +3244,16 @@ mod tests {
             ),
         ];
 
-        let prompt =
-            compose_reactive_director_prompt(tmp.path(), &builds, &[], None, &unread_blocks, &[])
-                .unwrap();
+        let prompt = compose_reactive_director_prompt(
+            tmp.path(),
+            &builds,
+            &[],
+            None,
+            &unread_blocks,
+            &[],
+            None,
+        )
+        .unwrap();
 
         let skill = skills::load_skill(tmp.path(), "director").unwrap();
         assert!(prompt.starts_with(&skill));
@@ -3282,6 +3302,7 @@ mod tests {
                 empty,
                 &unread_blocks,
                 &[],
+                None,
             )
             .unwrap();
             let active_idx = prompt.find("## Active Builds\n").unwrap();
@@ -3315,6 +3336,7 @@ mod tests {
             Some(populated),
             &unread_blocks,
             &[],
+            None,
         )
         .unwrap();
         let section = extract_between(
@@ -3335,6 +3357,7 @@ mod tests {
             Some(&huge_briefing),
             &unread_blocks,
             &[],
+            None,
         )
         .unwrap();
         let bounded_section = extract_between(
@@ -3870,9 +3893,16 @@ echo "OK:${{#p_arg}}"
             vec![sample_message(1, "general", None, "user", "status?")],
         )];
 
-        let without =
-            compose_reactive_director_prompt(tmp.path(), &builds, &[], None, &unread_blocks, &[])
-                .unwrap();
+        let without = compose_reactive_director_prompt(
+            tmp.path(),
+            &builds,
+            &[],
+            None,
+            &unread_blocks,
+            &[],
+            None,
+        )
+        .unwrap();
         assert!(!without.contains("## Ready Tickets (Unstarted)"));
 
         let tickets: Vec<Ticket> = (1..=53)
@@ -3903,6 +3933,7 @@ echo "OK:${{#p_arg}}"
             None,
             &unread_blocks,
             &[],
+            None,
         )
         .unwrap();
         let active_idx = with.find("## Active Builds\n").unwrap();
@@ -3913,6 +3944,27 @@ echo "OK:${{#p_arg}}"
         assert!(with.contains("- `T-50` [target: `main-v2`] — Ticket 50"));
         assert!(!with.contains("- `T-51`"));
         assert!(with.contains("... 3 more; run `ab ticket list --status ready` to view all"));
+        // No claimed health_check wake: no `## Health Check` section (the Director skill text
+        // also has a `## Health Check` heading, so match the section's own intro line).
+        const SECTION: &str = "## Health Check\nPeriodic health check";
+        assert!(!with.contains(SECTION));
+
+        let section = "## Health Check\nPeriodic health check — test\nCapacity: 1 non-terminal builds / 4 (max_concurrent_turns) — room for 3\n";
+        let with_hc = compose_reactive_director_prompt(
+            tmp.path(),
+            &builds,
+            &tickets,
+            None,
+            &unread_blocks,
+            &[],
+            Some(section),
+        )
+        .unwrap();
+        let ready_idx = with_hc.find("## Ready Tickets (Unstarted)\n").unwrap();
+        let hc_idx = with_hc.find(SECTION).unwrap();
+        let briefing_idx = with_hc.find("## Current Briefing\n").unwrap();
+        assert!(ready_idx < hc_idx && hc_idx < briefing_idx);
+        assert!(with_hc.contains("room for 3\n\n## Current Briefing\n"));
     }
 
     #[test]
@@ -3949,7 +4001,8 @@ echo "OK:${{#p_arg}}"
         let builds = vec![linked, adhoc];
 
         let prompt =
-            compose_reactive_director_prompt(tmp.path(), &builds, &[], None, &[], &[]).unwrap();
+            compose_reactive_director_prompt(tmp.path(), &builds, &[], None, &[], &[], None)
+                .unwrap();
         let active = extract_between(&prompt, "## Active Builds\n", "\n\n## Current Briefing");
         let lines: Vec<&str> = active.lines().collect();
         assert_eq!(lines.len(), 2, "unexpected Active Builds block: {active}");

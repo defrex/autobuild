@@ -397,6 +397,10 @@ pub enum BuildCmd {
         slug: Option<String>,
         #[arg(long)]
         target: Option<String>,
+        /// Start even though the ticket has unresolved blockers (recorded in the start post;
+        /// log your rationale)
+        #[arg(long)]
+        ignore_blockers: bool,
     },
     /// List builds
     List {
@@ -588,6 +592,33 @@ mod tests {
 
     fn parse_cli(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn build_start_ignore_blockers_flag_parses() {
+        for (args, expected) in [
+            (vec!["ab", "build", "start", "T-2"], false),
+            (
+                vec!["ab", "build", "start", "T-2", "--ignore-blockers"],
+                true,
+            ),
+        ] {
+            let cli = parse_cli(&args).unwrap();
+            match cli.command {
+                Commands::Build {
+                    cmd:
+                        BuildCmd::Start {
+                            ticket_id,
+                            ignore_blockers,
+                            ..
+                        },
+                } => {
+                    assert_eq!(ticket_id, "T-2");
+                    assert_eq!(ignore_blockers, expected);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
     }
 
     #[test]

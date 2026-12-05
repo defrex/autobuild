@@ -467,6 +467,40 @@ mod tests {
     }
 
     #[test]
+    fn director_skill_documents_queue_promotion_health_check_and_blocker_guard() {
+        let canonical = include_str!("../skills/director/SKILL.md");
+        for phrase in [
+            "## Queue Promotion",
+            "## Health Check",
+            "**ORPHANED**",
+            "`urgent` > `high` > `normal` > `low`",
+            "`max_concurrent_turns`",
+            "--ignore-blockers",
+            "ab ticket block <id> --by <blocker_id>",
+            "never replaces the metadata",
+            "no post, and no `ab briefing set`",
+            "A `health_check` wake carries no message by design and is never a stop signal",
+        ] {
+            assert!(
+                canonical.contains(phrase),
+                "director skill missing `{phrase}`"
+            );
+        }
+        // The section heading the skill references must match the prompt section.
+        let section = crate::supervisor::health_check::format_health_check_section(
+            &crate::supervisor::health_check::HealthCheckSnapshot {
+                capacity_used: 0,
+                capacity_total: 1,
+                queue: vec![],
+                builds: vec![],
+                only_trigger: true,
+            },
+            chrono::Utc::now(),
+        );
+        assert!(section.starts_with("## Health Check\n"));
+    }
+
+    #[test]
     fn director_skill_documents_turn_review_notices() {
         let canonical = include_str!("../skills/director/SKILL.md");
         assert!(canonical.contains("**Turn review notices:**"));
