@@ -451,6 +451,150 @@ fn paginate_rejects_non_array_pages() {
     assert!(matches!(err, GitHubApiError::Decode { .. }), "{err:?}");
 }
 
+const ISSUE: &str = "/repos/o/n/issues/7";
+
+#[test]
+fn get_json_cached_stores_serves_304_and_refetches_a_missing_entry() {
+    let h = Harness::new();
+    let cache = EtagCache::new();
+    h.transport.push(
+        Method::Get,
+        ISSUE,
+        ok_json(json!({"n": 1})).with_header("etag", "W/\"a\""),
+    );
+    let got = h.client.get_json_cached(ISSUE, &cache).unwrap();
+    assert_eq!(got.body, json!({"n": 1}));
+    assert_eq!(got.etag.as_deref(), Some("W/\"a\""));
+    assert!(!got.not_modified);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(h.transport.requests()[0].header("if-none-match"), None);
+
+    // 304 hit: served from the cache with the cached validator.
+    h.transport.push(Method::Get, ISSUE, RawResponse::new(304));
+    let got = h.client.get_json_cached(ISSUE, &cache).unwrap();
+    assert_eq!(got.body, json!({"n": 1}));
+    assert_eq!(got.etag.as_deref(), Some("W/\"a\""));
+    assert!(got.not_modified);
+    assert_eq!(
+        h.transport.requests()[1].header("if-none-match"),
+        Some("W/\"a\"")
+    );
+
+    // A changed resource replaces the entry.
+    h.transport.push(
+        Method::Get,
+        ISSUE,
+        ok_json(json!({"n": 2})).with_header("etag", "W/\"b\""),
+    );
+    let got = h.client.get_json_cached(ISSUE, &cache).unwrap();
+    assert_eq!(
+        (got.body, got.etag),
+        (json!({"n": 2}), Some("W/\"b\"".into()))
+    );
+    assert_eq!(
+        cache.get(&format!("{BASE}{ISSUE}")).unwrap().etag,
+        "W/\"b\""
+    );
+
+    // A 304 we did not ask for: invalidate and refetch once unconditionally.
+    let other = "/repos/o/n/issues/8";
+    h.transport.push(Method::Get, other, RawResponse::new(304));
+    h.transport.push(
+        Method::Get,
+        other,
+        ok_json(json!({"n": 8})).with_header("etag", "e8"),
+    );
+    let got = h.client.get_json_cached(other, &cache).unwrap();
+    assert_eq!(got.body, json!({"n": 8}));
+    assert!(!got.not_modified);
+    let reqs = h.transport.requests();
+    assert_eq!(reqs.len(), 5);
+    assert_eq!(reqs[3].header("if-none-match"), None);
+    assert_eq!(reqs[4].header("if-none-match"), None);
+    h.transport.assert_exhausted();
+}
+
+#[test]
+fn get_json_cached_without_an_etag_stores_nothing() {
+    let h = Harness::new();
+    let cache = EtagCache::new();
+    h.transport.push(
+        Method::Get,
+        ISSUE,
+        ok_json(json!(1)).with_header("etag", "e1"),
+    );
+    h.client.get_json_cached(ISSUE, &cache).unwrap();
+    h.transport.push(Method::Get, ISSUE, ok_json(json!(2)));
+    let got = h.client.get_json_cached(ISSUE, &cache).unwrap();
+    assert_eq!((got.body, got.etag), (json!(2), None));
+    assert!(
+        cache.is_empty(),
+        "a validator-less 200 evicts the stale entry"
+    );
+    // The next request is unconditional.
+    h.transport.push(Method::Get, ISSUE, ok_json(json!(3)));
+    h.client.get_json_cached(ISSUE, &cache).unwrap();
+    assert_eq!(h.transport.requests()[2].header("if-none-match"), None);
+}
+
+#[test]
+fn get_json_cached_unrequested_304_twice_is_a_decode_error() {
+    let h = Harness::new();
+    let cache = EtagCache::new();
+    h.transport.push(Method::Get, ISSUE, RawResponse::new(304));
+    h.transport.push(Method::Get, ISSUE, RawResponse::new(304));
+    let err = h.client.get_json_cached(ISSUE, &cache).unwrap_err();
+    assert!(matches!(err, GitHubApiError::Decode { .. }), "{err:?}");
+    assert!(cache.is_empty());
+}
+
+#[test]
+fn guard_cancels_before_every_exchange() {
+    use std::cell::Cell;
+    let h = Harness::new();
+    let cache = EtagCache::new();
+    // Let exactly `budget` exchanges through.
+    let budget = Cell::new(1usize);
+    let proceed = || {
+        let left = budget.get();
+        budget.set(left.saturating_sub(1));
+        left > 0
+    };
+    let g = h.client.guarded(Some(&proceed));
+    // Page 1 is sent; page 2 is refused before sending.
+    h.transport
+        .push(Method::Get, P1, page(&[1], Some(P2), "e1"));
+    let err = g.paginate("/repos/o/n/issues", Some(&cache)).unwrap_err();
+    assert!(matches!(err, GitHubApiError::Cancelled), "{err:?}");
+    assert_eq!(h.transport.request_count(), 1);
+    // The unconditional 304 fallback is a second exchange and is guarded too.
+    budget.set(1);
+    h.transport.push(Method::Get, ISSUE, RawResponse::new(304));
+    let err = g.get_json_cached(ISSUE, &cache).unwrap_err();
+    assert!(matches!(err, GitHubApiError::Cancelled), "{err:?}");
+    assert_eq!(h.transport.request_count(), 2);
+    // GraphQL, writes and plain GETs send nothing once refused.
+    for call in [
+        Box::new(|| g.graphql("query { x }", json!({})).map(drop)) as Box<dyn Fn() -> _>,
+        Box::new(|| {
+            g.send_json::<Value>(Method::Patch, ISSUE, json!({}))
+                .map(drop)
+        }),
+        Box::new(|| g.get_json::<Value>(ISSUE).map(drop)),
+        Box::new(|| g.rest(RestRequest::get(ISSUE)).map(drop)),
+    ] {
+        assert!(matches!(call(), Err(GitHubApiError::Cancelled)));
+    }
+    assert_eq!(h.transport.request_count(), 2);
+    assert_eq!(
+        GitHubApiError::Cancelled.to_string(),
+        "GitHub request cancelled before it was sent"
+    );
+    // An unguarded view never cancels.
+    h.transport.push(Method::Get, "/user", ok_json(json!({})));
+    h.client.guarded(None).get_json::<Value>("/user").unwrap();
+}
+
 #[test]
 fn hostile_link_urls_are_refused_without_sending() {
     let hostile = [

@@ -279,8 +279,15 @@ pub enum GitHubApiError {
     GraphQl(Box<GraphQlFailure>),
     Auth(AuthError),
     Transport(TransportError),
-    Decode { message: String },
-    InvalidRequest { reason: InvalidRequestReason },
+    Decode {
+        message: String,
+    },
+    InvalidRequest {
+        reason: InvalidRequestReason,
+    },
+    /// The caller's pre-send guard (see [`crate::Guarded`]) refused the
+    /// request; nothing was sent.
+    Cancelled,
 }
 
 impl GitHubApiError {
@@ -416,6 +423,7 @@ impl fmt::Display for GitHubApiError {
             }
             Self::Decode { message } => write!(f, "failed to decode GitHub response: {message}"),
             Self::InvalidRequest { reason } => write!(f, "invalid GitHub request: {reason}"),
+            Self::Cancelled => write!(f, "GitHub request cancelled before it was sent"),
         }
     }
 }

@@ -98,12 +98,14 @@ impl AdapterError {
             GitHubApiError::InvalidRequest {
                 reason: InvalidRequestReason::TooManyPages { limit },
             } => Self::upstream(format!(
-                "repository has more than {} issues ({limit} pages of 100); listing is capped until watch-based sync lands (T-27): {text}",
+                "repository has more than {} issues ({limit} pages of 100); a single listing is capped at {limit} pages: {text}",
                 limit.saturating_mul(100)
             )),
             GitHubApiError::Transport(_) | GitHubApiError::Decode { .. } => Self::upstream(text),
             GitHubApiError::GraphQl(_) => Self::upstream(text),
             GitHubApiError::InvalidRequest { .. } => Self::internal(text),
+            // Only the watch worker cancels, and it never reports the error.
+            GitHubApiError::Cancelled => Self::internal(text),
         }
     }
 
