@@ -1,0 +1,24 @@
+[package]
+name = "ab-github"
+version = "0.1.0"
+edition = "2024"
+description = "Shared GitHub REST/GraphQL client (repo resolution, credentials, transport, ETag cache, rate limits) for Autobuild companion adapters"
+license = "Apache-2.0"
+publish = false
+
+[features]
+# Exposes `ab_github::testing` (fake transport, manual clock, scripted command
+# runners, concurrency gates) to downstream crates' dev-dependencies.
+test-support = []
+
+[dependencies]
+http = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = "1"
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tempfile = "3"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "macros"] }
