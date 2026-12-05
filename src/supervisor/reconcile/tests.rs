@@ -1075,3 +1075,524 @@ fn assume_dead_refuses_verified_live_term_killable_real_proc() {
         "auto-resume successor"
     );
 }
+
+// --- CP6 tail (#1025 items 1-4): coordinator variants ----------------------------------------
+
+impl Env {
+    /// Launches an open coordinator turn (`lead:alpha` or `director`) that owns two claimed
+    /// wakes (one message-bearing) and its `turn:<actor>` lease, with a recorded identity
+    /// (`pgid`, starttime 1000, boot `boot-a`) and a transcript without a footer.
+    fn coordinator_turn(
+        &mut self,
+        actor: &str,
+        turn_id: &str,
+        pgid: i64,
+        session: Option<&str>,
+        resumed_from: Option<&str>,
+    ) -> Vec<i64> {
+        let (build_id, ch) = if actor == "director" {
+            (None, "general".to_string())
+        } else {
+            (Some(self.build_id.clone()), "build-alpha".to_string())
+        };
+        let msg = self
+            .board
+            .post_message(&ch, None, "user", "ping", &[])
+            .unwrap();
+        // Posting wakes the coordinator (message-bearing); add a non-message wake too.
+        self.board.enqueue_wake(actor, "timer", None, None).unwrap();
+        let ids: Vec<i64> = self
+            .board
+            .claim_wakes_for_target(actor)
+            .unwrap()
+            .iter()
+            .map(|w| w.id)
+            .collect();
+        assert!(ids.len() >= 2, "{ids:?}");
+        let holder = format!("supervisor:me:{turn_id}");
+        assert!(
+            self.board
+                .acquire_lease(&format!("turn:{actor}"), &holder, 120)
+                .unwrap()
+        );
+        let mut delivery = PromptDelivery::new();
+        delivery.set_through(&ch, msg.id);
+        let rel = format!("runs/{turn_id}.log");
+        let role = if actor == "director" {
+            "director"
+        } else {
+            "lead"
+        };
+        let runner = self.config.resolve_role(role).runner;
+        let spec = LaunchSpec {
+            turn_id,
+            actor,
+            build_id: build_id.as_deref(),
+            runner: &runner,
+            model: None,
+            transcript_path: &rel,
+            supervisor_holder: GUARD,
+            lease_holder: Some(&holder),
+            resumed_from_turn_id: resumed_from,
+            runner_session_id: session,
+            session_source: session.map(|_| {
+                if resumed_from.is_some() {
+                    SessionSource::Resumed
+                } else {
+                    SessionSource::Preassigned
+                }
+            }),
+            prompt_delivery: Some(&delivery),
+            claimed_wake_ids: &ids,
+            specialist: None,
+            resume: None,
+        };
+        self.board.launch_turn(&spec).unwrap().unwrap();
+        self.board
+            .record_turn_process(
+                turn_id,
+                &ProcessIdentity {
+                    pgid,
+                    starttime: Some(1000),
+                    boot_id: Some("boot-a".into()),
+                },
+                GUARD,
+            )
+            .unwrap();
+        let path = self.transcript(turn_id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "# Autobuild Turn Transcript\n=== STREAM ===\nout| working\n",
+        )
+        .unwrap();
+        ids
+    }
+
+    fn resume_ctx(&self, actor: &str, cap: u32) -> crate::board::lifecycle::ResumeContext {
+        crate::board::lifecycle::ResumeContext {
+            runner: self.turn_runner(actor),
+            model: None,
+            adapter_supports_resume: true,
+            workdir_exists: true,
+            resume_interrupted: true,
+            max_resume_chain: cap,
+        }
+    }
+
+    fn turn_runner(&self, actor: &str) -> String {
+        self.board
+            .conn()
+            .query_row(
+                "SELECT runner FROM turn_runs WHERE actor = ?1 ORDER BY rowid DESC LIMIT 1",
+                params![actor],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The candidate the next coordinator turn of `actor` would resume, if any.
+    fn next_resume(&self, actor: &str, cap: u32) -> Option<TurnRun> {
+        crate::resume::coordinator_resume_plan(&self.board, actor, &self.resume_ctx(actor, cap))
+            .unwrap()
+            .ok()
+            .map(|p| p.candidate)
+    }
+
+    /// Wakes are back to `pending` with no owner.
+    fn requeued(&self, ids: &[i64]) -> bool {
+        ids.iter().all(|id| {
+            self.board
+                .conn()
+                .query_row(
+                    "SELECT status = 'pending' AND claimed_by_turn_id IS NULL FROM wakes WHERE id = ?1",
+                    params![id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+        })
+    }
+}
+
+/// #736 §A test 4, lead variant: `--assume-dead` on a held lead turn requeues its wakes by
+/// owner, releases the holds, audits once per channel, and the next lead turn runs **fresh**.
+#[test]
+fn assume_dead_lead_requeues_wakes_and_next_lead_turn_is_fresh() {
+    let mut e = env();
+    let wakes = e.coordinator_turn("lead:alpha", TURN, 600, Some("sess-L"), None);
+    let fx = Fixture::new().with(601, p(600, 1001, false));
+    e.startup(&fx, &RecordingSignaller::new());
+    assert!(e.turn(TURN).reconcile_hold.is_some(), "held");
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM leases WHERE resource = 'turn:lead:alpha' AND holder = 'orphan-hold:trn_orphan'"),
+        1
+    );
+    let esc0 = escalations(&e);
+    let build0 = e.count("SELECT COUNT(*) FROM messages WHERE channel_id = 'build-alpha'");
+    e.board
+        .insert_reconcile_requests(&[TURN.to_string()], "user", "lead box wiped")
+        .unwrap();
+    let report = e.tick(&fx, &RecordingSignaller::new());
+    assert_eq!(report.applied.len(), 1, "{report:?}");
+    let t = e.turn(TURN);
+    assert_eq!(t.outcome.as_deref(), Some("interrupted"));
+    assert_eq!(t.outcome_cause.as_deref(), Some("assumed-dead"));
+    assert!(
+        t.reconcile_note
+            .as_deref()
+            .unwrap()
+            .contains("lead box wiped")
+    );
+    assert!(e.requeued(&wakes), "wakes requeued by owner");
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM leases WHERE resource = 'turn:lead:alpha'"),
+        0
+    );
+    assert_eq!(escalations(&e), esc0 + 1);
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM messages WHERE channel_id = 'build-alpha'"),
+        build0 + 1
+    );
+    assert_eq!(
+        e.board.get_build_by_slug("alpha").unwrap().unwrap().status,
+        "active"
+    );
+    assert!(
+        fs::read_to_string(e.transcript(TURN))
+            .unwrap()
+            .contains("interrupted: assumed-dead")
+    );
+    assert!(
+        e.next_resume("lead:alpha", 3).is_none(),
+        "an assumed-dead turn is never resumed: the next lead turn is fresh (no --resume)"
+    );
+}
+
+/// #736 §A test 5: the `--director` form on a held reactive Director turn.
+#[test]
+fn assume_dead_director_form_releases_and_next_director_turn_is_fresh() {
+    let mut e = env();
+    let wakes = e.coordinator_turn("director", TURN, 600, Some("sess-D"), None);
+    let fx = Fixture::new().with(601, p(600, 1001, false));
+    e.startup(&fx, &RecordingSignaller::new());
+    assert!(e.turn(TURN).reconcile_hold.is_some(), "held");
+    assert_eq!(
+        e.board.get_build_by_slug("alpha").unwrap().unwrap().status,
+        "active",
+        "a Director hold blocks no build"
+    );
+    let general = |e: &Env| {
+        e.count("SELECT COUNT(*) FROM messages WHERE channel_id = 'general' AND author = 'system'")
+    };
+    let (esc0, gen0) = (escalations(&e), general(&e));
+    e.board
+        .insert_reconcile_requests(&[TURN.to_string()], "user", "director host gone")
+        .unwrap();
+    let report = e.tick(&fx, &RecordingSignaller::new());
+    assert_eq!(report.applied.len(), 1, "{report:?}");
+    assert_eq!(e.turn(TURN).outcome_cause.as_deref(), Some("assumed-dead"));
+    assert!(e.requeued(&wakes));
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM leases WHERE holder LIKE 'orphan-hold:%'"),
+        0
+    );
+    assert_eq!(escalations(&e), esc0 + 1, "one audit post in #escalations");
+    assert_eq!(general(&e), gen0 + 1, "one audit post in #general");
+    let audit = e.count(
+        "SELECT COUNT(*) FROM messages WHERE body LIKE '%director host gone%' AND channel_id IN ('escalations', 'general')",
+    );
+    assert_eq!(audit, 2);
+    assert!(
+        e.next_resume("director", 3).is_none(),
+        "next Director turn is fresh"
+    );
+}
+
+/// #736 §B4 lead + coder: both orphaned groups are killed before dispatch; the lead's wakes are
+/// requeued by owner and the next lead turn resumes the same native session; the coder gets a
+/// resume successor.
+#[test]
+fn crash_restart_lead_and_coder_requeues_lead_wakes_and_lead_resumes_same_session() {
+    let mut e = env();
+    let wakes = e.coordinator_turn("lead:alpha", "trn_lead", 600, Some("sess-L"), None);
+    let job = e.coder_turn(TURN, 500, Some("sess-C"));
+    let fx = Fixture::new()
+        .with(600, p(600, 1000, false))
+        .with(601, p(600, 1100, true))
+        .with(500, p(500, 1000, false));
+    // 601 is a member of the lead's group; the lead leader (600) is verified alive.
+    let fx2 = Arc::clone(&fx);
+    let sig = RecordingSignaller::with_effect(move |m, _| fx2.remove(m.pid));
+    let report = e.startup(&fx, &sig);
+    assert_eq!(report.killed.len(), 2, "{report:?}");
+    assert!(fx.procs.lock().unwrap().is_empty(), "every orphan killed");
+    let lead = e.turn("trn_lead");
+    assert_eq!(lead.outcome_cause.as_deref(), Some("orphaned"));
+    assert!(e.requeued(&wakes), "lead wakes requeued by owner");
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM leases WHERE resource = 'turn:lead:alpha'"),
+        0
+    );
+    let next = e.next_resume("lead:alpha", 3).expect("the lead resumes");
+    assert_eq!(next.id, "trn_lead");
+    assert_eq!(
+        next.runner_session_id.as_deref(),
+        Some("sess-L"),
+        "same session"
+    );
+    assert_eq!(successor_mode(&e, &job).as_deref(), Some("resume"));
+    assert_eq!(
+        escalations(&e),
+        0,
+        "no escalation for an orphaned interruption"
+    );
+    no_stuck_rows(&e);
+}
+
+fn shutdown_footer_before_completion(e: &Env, turn_id: &str) {
+    fs::write(
+        e.transcript(turn_id),
+        format!(
+            "# Autobuild Turn Transcript\n=== STREAM ===\nout| x\n{}",
+            footer(Some("shutdown"), true, 143)
+        ),
+    )
+    .unwrap();
+}
+
+/// `crash_after_shutdown_footer_*`, lead: the worker wrote the shutdown footer and died before
+/// the completion commit. Reconcile (proven dead) uses the footer: exactly the claimed wakes back
+/// to `pending`, cursor unchanged, no ADR 009 escalation, and the next lead turn resumes.
+#[test]
+fn crash_after_shutdown_footer_lead_requeues_claimed_wakes_and_resumes() {
+    let mut e = env();
+    let wakes = e.coordinator_turn("lead:alpha", TURN, 600, Some("sess-L"), None);
+    // A wake that arrives after the launch is not the turn's.
+    let late = e
+        .board
+        .enqueue_wake("lead:alpha", "timer", None, None)
+        .unwrap();
+    let cursor0 = e.board.get_cursor("lead:alpha", "build-alpha").unwrap();
+    shutdown_footer_before_completion(&e, TURN);
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    let t = e.turn(TURN);
+    assert_eq!(t.outcome.as_deref(), Some("interrupted"));
+    assert_eq!(t.outcome_cause.as_deref(), Some("shutdown"));
+    assert!(e.requeued(&wakes));
+    assert!(!wakes.contains(&late.id));
+    assert_eq!(
+        e.count(&format!(
+            "SELECT COUNT(*) FROM wakes WHERE id = {} AND status = 'pending'",
+            late.id
+        )),
+        1
+    );
+    assert_eq!(
+        e.board.get_cursor("lead:alpha", "build-alpha").unwrap(),
+        cursor0
+    );
+    assert_eq!(escalations(&e), 0, "no ADR 009 escalation");
+    assert_eq!(
+        e.next_resume("lead:alpha", 3).map(|t| t.id).as_deref(),
+        Some(TURN)
+    );
+    no_stuck_rows(&e);
+}
+
+/// `crash_after_shutdown_footer_*`, reactive Director: wakes requeued, no failover notice, and
+/// the next Director turn resumes.
+#[test]
+fn crash_after_shutdown_footer_director_requeues_and_resumes_without_failover() {
+    let mut e = env();
+    let wakes = e.coordinator_turn("director", TURN, 600, Some("sess-D"), None);
+    shutdown_footer_before_completion(&e, TURN);
+    let general0 =
+        e.count("SELECT COUNT(*) FROM messages WHERE channel_id = 'general' AND author = 'system'");
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    let t = e.turn(TURN);
+    assert_eq!(t.outcome.as_deref(), Some("interrupted"));
+    assert_eq!(t.outcome_cause.as_deref(), Some("shutdown"));
+    assert!(e.requeued(&wakes));
+    assert_eq!(escalations(&e), 0);
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM messages WHERE channel_id = 'general' AND author = 'system'"),
+        general0,
+        "no failover notice"
+    );
+    assert_eq!(
+        e.next_resume("director", 3).map(|t| t.id).as_deref(),
+        Some(TURN)
+    );
+    no_stuck_rows(&e);
+}
+
+/// `crash_after_shutdown_footer_*`, interrupted resumed turn (r1 of a chain): `interrupted`, not
+/// a resume failure (D1). It resumes again while the chain is under the cap, else fresh; there is
+/// never a `fresh_retry`.
+#[test]
+fn crash_after_shutdown_footer_resumed_chain_resumes_under_cap_else_fresh() {
+    let mut e = env();
+    // r0: an earlier interrupted lead turn whose session r1 resumed.
+    let w0 = e.coordinator_turn("lead:alpha", "trn_r0", 600, Some("sess-L"), None);
+    shutdown_footer_before_completion(&e, "trn_r0");
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    assert!(e.requeued(&w0));
+    let w1 = e.coordinator_turn("lead:alpha", TURN, 700, Some("sess-L"), Some("trn_r0"));
+    shutdown_footer_before_completion(&e, TURN);
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    let t = e.turn(TURN);
+    assert_eq!(
+        t.outcome.as_deref(),
+        Some("interrupted"),
+        "not a resume failure"
+    );
+    assert_eq!(t.outcome_cause.as_deref(), Some("shutdown"));
+    assert_eq!(t.resumed_from_turn_id.as_deref(), Some("trn_r0"));
+    assert!(e.requeued(&w1));
+    assert_eq!(escalations(&e), 0, "no escalation");
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM specialist_jobs WHERE retry_mode = 'fresh_retry'"),
+        0
+    );
+    let next = e
+        .next_resume("lead:alpha", 3)
+        .expect("chain 2 < cap 3 resumes");
+    assert_eq!(next.id, TURN);
+    assert_eq!(next.runner_session_id.as_deref(), Some("sess-L"));
+    assert!(
+        e.next_resume("lead:alpha", 1).is_none(),
+        "at the cap the next turn is fresh"
+    );
+    no_stuck_rows(&e);
+}
+
+/// #724 §3 fail closed, real `/proc` (#1025 item 5), inside an isolated PID namespace: the
+/// leader exits and an untagged `env -i` pgid member keeps running. The turn is held (build
+/// blocked, one escalation, `orphan-hold:` write lease, nothing dispatched, zero signals). Once
+/// the member is killed, the next tick proves the turn dead, resolves it and unblocks the build.
+#[cfg(target_os = "linux")]
+#[test]
+fn fail_closed_real_proc_untagged_member_holds_then_unblocks_after_kill() {
+    use crate::supervisor::orphan::RealProcFs;
+    if !crate::test_support::run_in_pid_namespace(
+        module_path!(),
+        "fail_closed_real_proc_untagged_member_holds_then_unblocks_after_kill",
+    ) {
+        return;
+    }
+    let mut e = env();
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args([
+        "-c",
+        "env -i sleep 600 </dev/null >/dev/null 2>&1 & echo $!",
+    ])
+    .env("AB_TURN_ID", TURN)
+    .stdout(std::process::Stdio::piped());
+    crate::proc_group::configure_group(&mut cmd, false);
+    let leader = cmd.spawn().expect("spawn leader");
+    let pgid = leader.id();
+    // Unreaped, the leader's stat stays readable (as a zombie) after it exits.
+    let leader_start = crate::proc_group::proc_starttime(pgid);
+    assert!(leader_start.is_some());
+    let out = leader.wait_with_output().unwrap();
+    let member: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    let kill_member = || unsafe {
+        // SAFETY: plain kill(2); the namespace init (this process) adopts and never reaps the
+        // member, so its PID cannot be recycled.
+        libc::kill(member, libc::SIGKILL);
+    };
+    struct KillOnDrop<F: Fn()>(F);
+    impl<F: Fn()> Drop for KillOnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)()
+        }
+    }
+    let _guard = KillOnDrop(kill_member);
+    let environ = fs::read(format!("/proc/{member}/environ")).unwrap();
+    assert!(
+        !environ.windows(10).any(|w| w == b"AB_TURN_ID"),
+        "env -i member is untagged"
+    );
+    let job = e.coder_turn(TURN, i64::from(pgid), Some("sess-1"));
+    e.board
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET proc_starttime = ?2, proc_boot_id = ?3 WHERE id = ?1",
+            params![TURN, leader_start, crate::proc_group::current_boot_id()],
+        )
+        .unwrap();
+    let real = RealProcFs;
+    let sig = RecordingSignaller::new();
+    let logs = Arc::clone(&e.logs);
+    let log = move |l: String| logs.lock().unwrap().push(l);
+    let dir = e.dir.path().to_path_buf();
+    let config = e.config.clone();
+    let unused = Fixture::new();
+    let rec = Reconciler {
+        procfs: &real,
+        ..mk(&dir, &config, &unused, &sig, &log)
+    };
+    let report = rec.startup(&mut e.board).unwrap();
+    assert_eq!(report.held.len(), 1, "{report:?}");
+    assert!(
+        sig.sent().is_empty(),
+        "an unverifiable turn is never signalled"
+    );
+    let t = e.turn(TURN);
+    assert!(t.ended_at.is_none());
+    assert!(
+        t.reconcile_hold
+            .as_deref()
+            .unwrap()
+            .contains(&format!("pgid member {member}")),
+        "{t:?}"
+    );
+    let b = e.board.get_build_by_slug("alpha").unwrap().unwrap();
+    assert_eq!(b.status, "blocked");
+    assert_eq!(escalations(&e), 1);
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM leases WHERE resource = 'worktree-write:alpha' AND holder = 'orphan-hold:trn_orphan'"),
+        1
+    );
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM turn_runs"),
+        1,
+        "nothing dispatched"
+    );
+    assert_eq!(e.job_status(&job), "running");
+    // A second tick while the member lives changes nothing (still held, no new escalation).
+    rec.tick(&mut e.board).unwrap();
+    assert!(e.turn(TURN).reconcile_hold.is_some());
+    assert_eq!(escalations(&e), 1, "deduplicated");
+
+    kill_member();
+    let t0 = std::time::Instant::now();
+    loop {
+        let st = fs::read_to_string(format!("/proc/{member}/stat")).unwrap_or_default();
+        if st.is_empty()
+            || st
+                .rsplit_once(')')
+                .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
+        {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "member never died");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    rec.tick(&mut e.board).unwrap();
+    let t = e.turn(TURN);
+    assert!(t.ended_at.is_some(), "{t:?}");
+    assert_eq!(t.outcome_cause.as_deref(), Some("orphaned"));
+    assert_eq!(t.reconcile_hold, None);
+    assert_eq!(
+        e.board.get_build_by_slug("alpha").unwrap().unwrap().status,
+        "active",
+        "build unblocked"
+    );
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM leases WHERE holder LIKE 'orphan-hold:%'"),
+        0
+    );
+    assert!(sig.sent().is_empty());
+    no_stuck_rows(&e);
+}
