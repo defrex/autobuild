@@ -18,13 +18,21 @@
 //!   They are counted separately and new clipboard requests are refused while
 //!   `MAX_OUTSTANDING_REAPERS` or more are outstanding, so their total stays finite (at most the
 //!   cap plus the commands of the one request admitted just below it).
+//! - On TUI exit ([`IngestWorker::shutdown`] / `Drop`), every clipboard tool group the worker
+//!   started is SIGKILLed before shutdown returns. Spawns after shutdown are refused. A spawn
+//!   already in progress is waited for, with no timeout, and its group is killed by its spawner
+//!   before shutdown returns. Leaders are never reaped before deregistration, so shutdown never
+//!   signals a recycled pgid.
+//! - Caveat (stalled mounts): if exec of a clipboard tool binary itself stalls in the kernel
+//!   (the binary lives on a stalled filesystem), TUI quit waits for that exec to return and
+//!   then kills the group. PATH detection would normally have stalled on the same mount first.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,7 +47,16 @@ pub const WATCHDOG_GRACE: Duration = Duration::from_secs(2);
 /// Clipboard text larger than this is refused rather than inserted.
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
+/// Per-step caps exist so one stalled image or listing step cannot consume the whole request
+/// budget, leaving time for the next backend. A timed-out image read ends that backend's
+/// attempt; it does not fall back to the same tool's text read, because a tool stalled on one
+/// selection read (a hung compositor or X server) is very likely stalled on the next. The text
+/// read is a backend's last step, so it runs to the request deadline. Tradeoff: a hung text
+/// read in the first backend leaves no budget for any later backend (e.g. wl-paste → xclip on
+/// a mixed Wayland/X session), and that request reports a timeout. A dead compositor normally
+/// stalls at `--list-types`, which stays capped.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Cap for one typed image read (see [`PROBE_TIMEOUT`] for why text reads are uncapped).
 const READ_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Steps are not started with less than this much of the request budget remaining.
 const MIN_STEP: Duration = Duration::from_millis(50);
@@ -52,6 +69,7 @@ const MAX_OUTSTANDING_REAPERS: usize = 2;
 const TIMED_OUT: &str = "Clipboard read timed out";
 const STUCK_NOTICE: &str = "Previous clipboard/file read still stuck; try again shortly";
 const WORKER_FAILED: &str = "attachment worker failed";
+const SHUTTING_DOWN: &str = "clipboard reader shut down";
 
 /// Image MIME types in preference order.
 const IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
@@ -89,6 +107,9 @@ pub enum Backend {
     /// Test-only raw command: stdout is sniffed as an image, otherwise treated as text.
     #[cfg(test)]
     Raw(Vec<String>),
+    /// Like `Raw`, but runs against the full request deadline instead of a per-step cap.
+    #[cfg(test)]
+    RawUncapped(Vec<String>),
 }
 
 /// Chooses clipboard backends for `env`. Pure: all lookups go through `which`.
@@ -278,16 +299,26 @@ fn finish_text(text: String, deadline: Instant, max: usize) -> IngestOutcome {
 
 /// Reads the clipboard through `backends` in order, all bounded by the absolute `deadline`.
 pub fn read_clipboard(backends: &[Backend], deadline: Instant) -> IngestOutcome {
-    read_clipboard_capped(backends, deadline, MAX_IMAGE_BYTES)
+    read_clipboard_capped(backends, deadline, MAX_IMAGE_BYTES, None)
 }
 
 #[cfg(not(unix))]
-fn read_clipboard_capped(_backends: &[Backend], _deadline: Instant, _max: usize) -> IngestOutcome {
+fn read_clipboard_capped(
+    _backends: &[Backend],
+    _deadline: Instant,
+    _max: usize,
+    _groups: Option<&GroupRegistry>,
+) -> IngestOutcome {
     IngestOutcome::Unavailable("Clipboard paste not supported on this platform".to_string())
 }
 
 #[cfg(unix)]
-fn read_clipboard_capped(backends: &[Backend], deadline: Instant, max: usize) -> IngestOutcome {
+fn read_clipboard_capped(
+    backends: &[Backend],
+    deadline: Instant,
+    max: usize,
+    groups: Option<&GroupRegistry>,
+) -> IngestOutcome {
     let mut saw_empty = false;
     let mut timed_out = false;
     let mut last_failure: Option<String> = None;
@@ -296,7 +327,7 @@ fn read_clipboard_capped(backends: &[Backend], deadline: Instant, max: usize) ->
             timed_out = true;
             break;
         }
-        match unix_impl::read_backend(backend, deadline, max) {
+        match unix_impl::read_backend(backend, deadline, max, groups) {
             Step::Image(bytes, ext) => {
                 return IngestOutcome::Image {
                     bytes,
@@ -323,12 +354,115 @@ fn read_clipboard_capped(backends: &[Backend], deadline: Instant, max: usize) ->
     }
 }
 
+/// Process groups of in-flight clipboard tools, owned by one [`IngestWorker`] (per worker, not
+/// global, so one worker's shutdown can never touch another's groups).
+///
+/// Spawning is serialized against shutdown without holding the lock across `spawn()`: a
+/// spawner checks `closed` and increments `spawning` under the lock, and later (again under the
+/// lock) either registers its group or, if `closed` was set meanwhile, kills it.
+/// [`close_and_kill`](Self::close_and_kill) waits until `spawning` is zero, so when it returns
+/// every group created through this registry has been sent SIGKILL.
+#[derive(Clone, Default)]
+pub(crate) struct GroupRegistry(Arc<RegInner>);
+
+#[derive(Default)]
+struct RegInner {
+    state: Mutex<RegState>,
+    cv: Condvar,
+    #[cfg(test)]
+    hooks: RegHooks,
+}
+
+#[derive(Default)]
+struct RegState {
+    closed: bool,
+    spawning: usize,
+    live: HashSet<i32>,
+}
+
+impl GroupRegistry {
+    fn lock(&self) -> MutexGuard<'_, RegState> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Refuses all later spawns, SIGKILLs every registered group, and waits (without a
+    /// timeout) for any spawner still between its closed-check and its register-or-self-kill.
+    /// Idempotent.
+    pub(crate) fn close_and_kill(&self) {
+        let mut st = self.lock();
+        st.closed = true;
+        for pgid in st.live.drain() {
+            #[cfg(unix)]
+            unix_impl::kill_group(pgid);
+            #[cfg(not(unix))]
+            let _ = pgid;
+        }
+        let _st = self
+            .0
+            .cv
+            .wait_while(st, |s| s.spawning > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    #[cfg(test)]
+    fn with_hooks(hooks: RegHooks) -> Self {
+        Self(Arc::new(RegInner {
+            hooks,
+            ..RegInner::default()
+        }))
+    }
+
+    /// True once [`close_and_kill`](Self::close_and_kill) has set `closed` (observed under the
+    /// lock, so a spawner checking after this point is refused).
+    #[cfg(test)]
+    fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    /// Runs `f` on the registered pgids under the state lock.
+    #[cfg(test)]
+    fn with_live<R>(&self, f: impl FnOnce(&HashSet<i32>) -> R) -> R {
+        f(&self.lock().live)
+    }
+}
+
+/// Test-only observation points inside [`GroupRegistry::spawn`] and the `run_capped` loop.
+/// Hooks must never panic (they run while a spawn slot is held).
+#[cfg(test)]
+#[derive(Default)]
+struct RegHooks {
+    pre_spawn: Option<Arc<dyn Fn() + Send + Sync>>,
+    post_spawn: Option<Arc<dyn Fn(i32) + Send + Sync>>,
+    leader_exit: Option<Arc<dyn Fn(i32) + Send + Sync>>,
+}
+
+#[cfg(test)]
+impl RegHooks {
+    fn pre_spawn(&self) {
+        if let Some(h) = &self.pre_spawn {
+            h();
+        }
+    }
+
+    fn post_spawn(&self, pid: i32) {
+        if let Some(h) = &self.post_spawn {
+            h(pid);
+        }
+    }
+
+    fn leader_exit(&self, pgid: i32) {
+        if let Some(h) = &self.leader_exit {
+            h(pgid);
+        }
+    }
+}
+
 #[cfg(unix)]
 pub use unix_impl::{Captured, CmdError, run_capped};
 
 #[cfg(unix)]
 mod unix_impl {
-    use std::io::{ErrorKind, Read};
+    use std::io::{self, ErrorKind, Read};
     use std::os::unix::io::{AsRawFd, RawFd};
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, ExitStatus, Stdio};
@@ -337,9 +471,10 @@ mod unix_impl {
     use std::time::{Duration, Instant};
 
     use super::{
-        Backend, MAX_LIST_BYTES, MAX_STDERR_BYTES, MAX_TEXT_BYTES, OUTSTANDING_REAPERS,
-        PROBE_TIMEOUT, READ_TIMEOUT, Step, Tool, decode_osascript_image, first_stderr_line,
-        osascript_cap, pick_image_mime, stderr_means_empty,
+        Backend, GroupRegistry, MAX_LIST_BYTES, MAX_STDERR_BYTES, MAX_TEXT_BYTES,
+        OUTSTANDING_REAPERS, PROBE_TIMEOUT, READ_TIMEOUT, SHUTTING_DOWN, Step, Tool,
+        decode_osascript_image, first_stderr_line, osascript_cap, pick_image_mime,
+        stderr_means_empty,
     };
     use crate::tui::attachments::sniff_image_ext;
 
@@ -348,7 +483,7 @@ mod unix_impl {
     /// Also bounds `EINTR` retries within one pass.
     const PIPE_PASS_READS: usize = 16;
     const IDLE_WAIT_MAX: Duration = Duration::from_millis(10);
-    const EXIT_GRACE: Duration = Duration::from_millis(100);
+    pub(super) const EXIT_GRACE: Duration = Duration::from_millis(100);
     const REAP_WAIT: Duration = Duration::from_millis(100);
 
     #[derive(Debug)]
@@ -366,28 +501,145 @@ mod unix_impl {
         Io(String),
     }
 
+    fn map_spawn_error(e: io::Error) -> CmdError {
+        if e.kind() == ErrorKind::NotFound {
+            CmdError::NotFound
+        } else {
+            CmdError::Io(e.to_string())
+        }
+    }
+
+    /// A freshly spawned child not yet owned by the registry or a [`GroupGuard`]. If anything
+    /// between `spawn()` and [`SpawnSlot::settle`] unwinds, `Drop` kills its group and reaps
+    /// it, so no tool can outlive a panic there.
+    struct UnownedChild(Option<Child>);
+
+    impl UnownedChild {
+        #[cfg(test)]
+        fn pid(&self) -> i32 {
+            self.0.as_ref().map_or(0, |c| c.id() as i32)
+        }
+
+        fn take(mut self) -> Child {
+            self.0.take().expect("child present until taken")
+        }
+    }
+
+    impl Drop for UnownedChild {
+        fn drop(&mut self) {
+            if let Some(child) = self.0.take() {
+                kill_group(child.id() as i32);
+                reap(child);
+            }
+        }
+    }
+
+    /// One spawner's claim on `RegState::spawning`. [`settle`](Self::settle) releases it
+    /// exactly once on the normal path; `Drop` releases it only on unwind.
+    struct SpawnSlot<'a> {
+        reg: &'a GroupRegistry,
+        armed: bool,
+    }
+
+    impl SpawnSlot<'_> {
+        fn settle(mut self, spawned: io::Result<UnownedChild>) -> Result<Child, CmdError> {
+            self.armed = false;
+            let reg = self.reg;
+            let mut st = reg.lock();
+            st.spawning -= 1;
+            let (result, to_reap) = match spawned {
+                Ok(unowned) => {
+                    let child = unowned.take();
+                    let pgid = child.id() as i32;
+                    if st.closed {
+                        // Unreaped leader: the pgid cannot have been recycled.
+                        kill_group(pgid);
+                        (Err(CmdError::Io(SHUTTING_DOWN.to_string())), Some(child))
+                    } else {
+                        st.live.insert(pgid);
+                        (Ok(child), None)
+                    }
+                }
+                Err(e) => (Err(map_spawn_error(e)), None),
+            };
+            drop(st);
+            reg.0.cv.notify_all();
+            if let Some(child) = to_reap {
+                reap(child);
+            }
+            result
+        }
+    }
+
+    impl Drop for SpawnSlot<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.armed = false;
+                self.reg.lock().spawning -= 1;
+                self.reg.0.cv.notify_all();
+            }
+        }
+    }
+
+    impl GroupRegistry {
+        /// Spawns `cmd` (already configured with `process_group(0)`) and registers its group,
+        /// or refuses with `Io(SHUTTING_DOWN)` once the registry is closed.
+        fn spawn(&self, cmd: &mut Command) -> Result<Child, CmdError> {
+            let slot = {
+                let mut st = self.lock();
+                if st.closed {
+                    return Err(CmdError::Io(SHUTTING_DOWN.to_string()));
+                }
+                st.spawning += 1;
+                SpawnSlot {
+                    reg: self,
+                    armed: true,
+                }
+            };
+            #[cfg(test)]
+            self.0.hooks.pre_spawn();
+            let spawned = cmd.spawn().map(|c| UnownedChild(Some(c)));
+            #[cfg(test)]
+            if let Ok(c) = &spawned {
+                self.0.hooks.post_spawn(c.pid());
+            }
+            slot.settle(spawned)
+        }
+
+        /// Kills `pgid`'s group and forgets it, under the lock (the caller still holds the
+        /// unreaped leader, so the pgid cannot have been recycled).
+        fn kill_and_deregister(&self, pgid: i32) {
+            let mut st = self.lock();
+            kill_group(pgid);
+            st.live.remove(&pgid);
+        }
+    }
+
     /// Kills the child's whole process group and reaps the child (bounded) exactly once, on
     /// every return path. Idempotent: explicit `finish()` followed by `Drop` is a no-op.
+    /// Order is always kill (and deregister) → reap, so a registered pgid always names an
+    /// unreaped leader.
     struct GroupGuard {
         pgid: i32,
         child: Option<Child>,
+        registry: Option<GroupRegistry>,
         finished: bool,
+        status: Option<ExitStatus>,
     }
 
     impl GroupGuard {
-        fn child(&mut self) -> &mut Child {
-            self.child.as_mut().expect("child present until finish")
-        }
-
-        fn finish(&mut self) {
+        /// Returns the leader's exit status, or `None` when it was handed to a detached reaper.
+        fn finish(&mut self) -> Option<ExitStatus> {
             if self.finished {
-                return;
+                return self.status;
             }
             self.finished = true;
-            kill_group(self.pgid);
-            if let Some(child) = self.child.take() {
-                reap(child);
+            match &self.registry {
+                Some(reg) => reg.kill_and_deregister(self.pgid),
+                None => kill_group(self.pgid),
             }
+            self.status = self.child.take().and_then(reap);
+            self.status
         }
     }
 
@@ -397,7 +649,7 @@ mod unix_impl {
         }
     }
 
-    fn kill_group(pgid: i32) {
+    pub(super) fn kill_group(pgid: i32) {
         if pgid > 0 {
             // ESRCH (group already gone) is expected and ignored.
             unsafe {
@@ -406,15 +658,41 @@ mod unix_impl {
         }
     }
 
+    /// True once the leader `pid` has exited, without reaping it (`WNOWAIT`), so its pgid stays
+    /// reserved until the [`GroupGuard`] deregisters and reaps.
+    pub(super) fn leader_exited(pid: i32) -> io::Result<bool> {
+        // SAFETY: siginfo_t is plain data; zeroed is a valid "no child reported" value.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(e)
+            };
+        }
+        Ok(info.si_signo == libc::SIGCHLD)
+    }
+
     /// Reaps `child`, polling for at most `REAP_WAIT`. A child still unreaped after SIGKILL is
     /// stuck in an uninterruptible kernel wait; it is handed to a detached reaper thread so it
     /// does not become a permanent zombie. That thread's lifetime is the one unbounded case; it
-    /// is counted in `OUTSTANDING_REAPERS`, which gates clipboard admission.
-    fn reap(mut child: Child) {
+    /// is counted in `OUTSTANDING_REAPERS`, which gates clipboard admission. Returns the exit
+    /// status when reaped here, `None` when handed off (or `try_wait` failed).
+    fn reap(mut child: Child) -> Option<ExitStatus> {
         let until = Instant::now() + REAP_WAIT;
         loop {
             match child.try_wait() {
-                Ok(Some(_)) | Err(_) => return,
+                Ok(Some(st)) => return Some(st),
+                Err(_) => return None,
                 Ok(None) => {}
             }
             if Instant::now() >= until {
@@ -438,6 +716,7 @@ mod unix_impl {
         if spawned.is_err() {
             OUTSTANDING_REAPERS.fetch_sub(1, Ordering::SeqCst);
         }
+        None
     }
 
     fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
@@ -521,21 +800,35 @@ mod unix_impl {
         max_stdout: usize,
         max_stderr: usize,
     ) -> Result<Captured, CmdError> {
+        run_capped_tracked(cmd, deadline, max_stdout, max_stderr, None)
+    }
+
+    /// [`run_capped`], registering the tool's group in `groups` (when given) for its lifetime
+    /// so [`GroupRegistry::close_and_kill`] can kill it.
+    pub(super) fn run_capped_tracked(
+        cmd: &mut Command,
+        deadline: Instant,
+        max_stdout: usize,
+        max_stderr: usize,
+        groups: Option<&GroupRegistry>,
+    ) -> Result<Captured, CmdError> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err(CmdError::NotFound),
-            Err(e) => return Err(CmdError::Io(e.to_string())),
+        let mut child = match groups {
+            Some(reg) => reg.spawn(cmd)?,
+            None => cmd.spawn().map_err(map_spawn_error)?,
         };
         let mut out = child.stdout.take();
         let mut err = child.stderr.take();
+        let pgid = child.id() as i32;
         let mut guard = GroupGuard {
-            pgid: child.id() as i32,
+            pgid,
             child: Some(child),
+            registry: groups.cloned(),
             finished: false,
+            status: None,
         };
         for fd in [
             out.as_ref().map(|p| p.as_raw_fd()),
@@ -549,23 +842,29 @@ mod unix_impl {
 
         let mut stdout_buf: Vec<u8> = Vec::new();
         let mut stderr_buf: Vec<u8> = Vec::new();
-        let mut status: Option<ExitStatus> = None;
+        let mut exited = false;
         let mut grace_deadline: Option<Instant> = None;
         let mut buf = vec![0u8; READ_CHUNK];
+        // The leader is already a zombie whenever this runs, so `finish` reaps it at once.
+        let captured =
+            |guard: &mut GroupGuard, stdout: Vec<u8>, stderr: Vec<u8>| match guard.finish() {
+                Some(status) => Ok(Captured {
+                    stdout,
+                    stderr,
+                    status,
+                }),
+                None => Err(CmdError::Io("lost exit status".to_string())),
+            };
 
         loop {
             // grace_deadline <= deadline always.
             let hard = grace_deadline.unwrap_or(deadline);
             if Instant::now() >= hard {
+                if exited {
+                    return captured(&mut guard, stdout_buf, stderr_buf);
+                }
                 guard.finish();
-                return match status {
-                    Some(status) => Ok(Captured {
-                        stdout: stdout_buf,
-                        stderr: stderr_buf,
-                        status,
-                    }),
-                    None => Err(CmdError::Timeout),
-                };
+                return Err(CmdError::Timeout);
             }
 
             let mut progressed = false;
@@ -608,13 +907,18 @@ mod unix_impl {
                 }
             }
 
-            if status.is_none() {
-                match guard.child().try_wait() {
-                    Ok(Some(st)) => {
-                        status = Some(st);
+            if !exited {
+                // Observe the exit without reaping: the pgid stays reserved until `finish`.
+                match leader_exited(pgid) {
+                    Ok(true) => {
+                        exited = true;
                         grace_deadline = Some((Instant::now() + EXIT_GRACE).min(deadline));
+                        #[cfg(test)]
+                        if let Some(reg) = groups {
+                            reg.0.hooks.leader_exit(pgid);
+                        }
                     }
-                    Ok(None) => {}
+                    Ok(false) => {}
                     Err(e) => {
                         guard.finish();
                         return Err(CmdError::Io(e.to_string()));
@@ -622,21 +926,13 @@ mod unix_impl {
                 }
             }
 
-            if let Some(st) = status
-                && out.is_none()
-                && err.is_none()
-            {
+            if exited && out.is_none() && err.is_none() {
                 // Kill any descendants still in the group before returning.
-                guard.finish();
-                return Ok(Captured {
-                    stdout: stdout_buf,
-                    stderr: stderr_buf,
-                    status: st,
-                });
+                return captured(&mut guard, stdout_buf, stderr_buf);
             }
 
             if !progressed {
-                // Recompute: the grace deadline may have just been set by try_wait above.
+                // Recompute: the grace deadline may have just been set above.
                 let hard = grace_deadline.unwrap_or(deadline);
                 let fds: Vec<RawFd> = [
                     out.as_ref().map(|p| p.as_raw_fd()),
@@ -650,14 +946,19 @@ mod unix_impl {
         }
     }
 
+    /// Runs one backend step, capped at `per_cmd` (when given) and the request `deadline`.
     fn run_step(
         cmd: &mut Command,
         deadline: Instant,
-        per_cmd: Duration,
+        per_cmd: Option<Duration>,
         cap: usize,
+        groups: Option<&GroupRegistry>,
     ) -> Result<Captured, CmdError> {
-        let step_deadline = deadline.min(Instant::now() + per_cmd);
-        run_capped(cmd, step_deadline, cap, MAX_STDERR_BYTES)
+        let step_deadline = match per_cmd {
+            Some(per_cmd) => deadline.min(Instant::now() + per_cmd),
+            None => deadline,
+        };
+        run_capped_tracked(cmd, step_deadline, cap, MAX_STDERR_BYTES, groups)
     }
 
     fn cmd_error_step(e: CmdError, tool: &str) -> Step {
@@ -681,9 +982,16 @@ mod unix_impl {
         }
     }
 
-    /// Reads text with the 1 MiB cap; empty output is `Empty`.
-    fn read_text(mut cmd: Command, tool_name: &str, tool: Tool, deadline: Instant) -> Step {
-        match run_step(&mut cmd, deadline, READ_TIMEOUT, MAX_TEXT_BYTES) {
+    /// Reads text with the 1 MiB cap; empty output is `Empty`. A backend's last step, so it
+    /// runs to the request deadline with no per-step cap.
+    fn read_text(
+        mut cmd: Command,
+        tool_name: &str,
+        tool: Tool,
+        deadline: Instant,
+        groups: Option<&GroupRegistry>,
+    ) -> Step {
+        match run_step(&mut cmd, deadline, None, MAX_TEXT_BYTES, groups) {
             Ok(c) if c.status.success() => {
                 if c.stdout.is_empty() {
                     Step::Empty
@@ -700,9 +1008,15 @@ mod unix_impl {
         }
     }
 
-    /// Reads one typed image; `None` means "no usable image, try text".
-    fn read_typed_image(mut cmd: Command, deadline: Instant, max: usize) -> Option<Step> {
-        match run_step(&mut cmd, deadline, READ_TIMEOUT, max) {
+    /// Reads one typed image; `None` means "no usable image, try text". A timeout or oversize
+    /// image ends the backend's attempt (no text fallback; see `PROBE_TIMEOUT`).
+    fn read_typed_image(
+        mut cmd: Command,
+        deadline: Instant,
+        max: usize,
+        groups: Option<&GroupRegistry>,
+    ) -> Option<Step> {
+        match run_step(&mut cmd, deadline, Some(READ_TIMEOUT), max, groups) {
             Ok(c) if c.status.success() => {
                 sniff_image_ext(&c.stdout).map(|ext| Step::Image(c.stdout, ext))
             }
@@ -713,14 +1027,20 @@ mod unix_impl {
         }
     }
 
-    pub(super) fn read_backend(backend: &Backend, deadline: Instant, max: usize) -> Step {
+    pub(super) fn read_backend(
+        backend: &Backend,
+        deadline: Instant,
+        max: usize,
+        groups: Option<&GroupRegistry>,
+    ) -> Step {
         match backend {
             Backend::WlPaste(bin) => {
                 let listing = match run_step(
                     Command::new(bin).arg("--list-types"),
                     deadline,
-                    PROBE_TIMEOUT,
+                    Some(PROBE_TIMEOUT),
                     MAX_LIST_BYTES,
+                    groups,
                 ) {
                     Ok(c) if c.status.success() => String::from_utf8_lossy(&c.stdout).into_owned(),
                     Ok(c) => return failure_step("wl-paste", Tool::WlPaste, &c),
@@ -729,20 +1049,21 @@ mod unix_impl {
                 if let Some(mime) = pick_image_mime(&listing) {
                     let mut cmd = Command::new(bin);
                     cmd.args(["--no-newline", "--type", mime]);
-                    if let Some(step) = read_typed_image(cmd, deadline, max) {
+                    if let Some(step) = read_typed_image(cmd, deadline, max, groups) {
                         return step;
                     }
                 }
                 let mut cmd = Command::new(bin);
                 cmd.args(["--no-newline", "--type", "text"]);
-                read_text(cmd, "wl-paste", Tool::WlPaste, deadline)
+                read_text(cmd, "wl-paste", Tool::WlPaste, deadline, groups)
             }
             Backend::Xclip(bin) => {
                 let listing = match run_step(
                     Command::new(bin).args(["-selection", "clipboard", "-t", "TARGETS", "-o"]),
                     deadline,
-                    PROBE_TIMEOUT,
+                    Some(PROBE_TIMEOUT),
                     MAX_LIST_BYTES,
+                    groups,
                 ) {
                     Ok(c) if c.status.success() => String::from_utf8_lossy(&c.stdout).into_owned(),
                     Ok(c) => return failure_step("xclip", Tool::Xclip, &c),
@@ -751,30 +1072,31 @@ mod unix_impl {
                 if let Some(mime) = pick_image_mime(&listing) {
                     let mut cmd = Command::new(bin);
                     cmd.args(["-selection", "clipboard", "-t", mime, "-o"]);
-                    if let Some(step) = read_typed_image(cmd, deadline, max) {
+                    if let Some(step) = read_typed_image(cmd, deadline, max, groups) {
                         return step;
                     }
                 }
                 let mut cmd = Command::new(bin);
                 cmd.args(["-selection", "clipboard", "-o"]);
-                read_text(cmd, "xclip", Tool::Xclip, deadline)
+                read_text(cmd, "xclip", Tool::Xclip, deadline, groups)
             }
             Backend::Xsel(bin) => {
                 let mut cmd = Command::new(bin);
                 cmd.arg("-ob");
-                read_text(cmd, "xsel", Tool::Other, deadline)
+                read_text(cmd, "xsel", Tool::Other, deadline, groups)
             }
             Backend::Pngpaste(bin) => {
                 let mut cmd = Command::new(bin);
                 cmd.arg("-");
-                read_typed_image(cmd, deadline, max).unwrap_or(Step::NoImage)
+                read_typed_image(cmd, deadline, max, groups).unwrap_or(Step::NoImage)
             }
             Backend::Osascript(bin) => {
                 match run_step(
                     Command::new(bin).args(["-e", "the clipboard as «class PNGf»"]),
                     deadline,
-                    READ_TIMEOUT,
+                    Some(READ_TIMEOUT),
                     osascript_cap(max),
+                    groups,
                 ) {
                     Ok(c) if c.status.success() => decode_osascript_image(&c.stdout, max),
                     Ok(_) => Step::NoImage,
@@ -783,12 +1105,15 @@ mod unix_impl {
                     Err(_) => Step::NoImage,
                 }
             }
-            Backend::Pbpaste(bin) => read_text(Command::new(bin), "pbpaste", Tool::Other, deadline),
+            Backend::Pbpaste(bin) => {
+                read_text(Command::new(bin), "pbpaste", Tool::Other, deadline, groups)
+            }
             #[cfg(test)]
-            Backend::Raw(argv) => {
+            Backend::Raw(argv) | Backend::RawUncapped(argv) => {
+                let per_cmd = matches!(backend, Backend::Raw(_)).then_some(PROBE_TIMEOUT);
                 let mut cmd = Command::new(&argv[0]);
                 cmd.args(&argv[1..]);
-                match run_step(&mut cmd, deadline, PROBE_TIMEOUT, max) {
+                match run_step(&mut cmd, deadline, per_cmd, max, groups) {
                     Ok(c) if c.status.success() => match sniff_image_ext(&c.stdout) {
                         Some(ext) => Step::Image(c.stdout, ext),
                         None if c.stdout.is_empty() => Step::Empty,
@@ -870,6 +1195,9 @@ pub struct IngestWorker {
     next_id: u64,
     in_flight: HashMap<u64, Pending>,
     abandoned: HashSet<u64>,
+    /// Process groups of every clipboard tool this worker's jobs (including abandoned ones)
+    /// have running; killed by [`shutdown`](Self::shutdown).
+    groups: GroupRegistry,
 }
 
 impl Default for IngestWorker {
@@ -895,6 +1223,7 @@ impl IngestWorker {
             next_id: 1,
             in_flight: HashMap::new(),
             abandoned: HashSet::new(),
+            groups: GroupRegistry::default(),
         }
     }
 
@@ -968,6 +1297,7 @@ impl IngestWorker {
         let backends = Arc::clone(&self.backends);
         let which = self.which.clone();
         let job_hook = self.job_hook.clone();
+        let groups = self.groups.clone();
 
         let spawned = thread::Builder::new()
             .name("ab-ingest".to_string())
@@ -978,7 +1308,7 @@ impl IngestWorker {
                 }
                 let outcome = match job {
                     IngestJob::Clipboard => {
-                        clipboard_job(&env, &backends, which.as_ref(), deadline)
+                        clipboard_job(&env, &backends, which.as_ref(), deadline, &groups)
                     }
                     IngestJob::Path { path, raw } => path_job(&path, raw),
                 };
@@ -1032,6 +1362,18 @@ impl IngestWorker {
         }
         out
     }
+
+    /// SIGKILLs every in-flight clipboard tool group and refuses later spawns; returns once no
+    /// spawn is in progress (see module docs). Idempotent; also run on `Drop`.
+    pub fn shutdown(&mut self) {
+        self.groups.close_and_kill();
+    }
+}
+
+impl Drop for IngestWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 fn clipboard_job(
@@ -1039,6 +1381,7 @@ fn clipboard_job(
     cache: &Mutex<Option<Vec<Backend>>>,
     which: Option<&WhichFn>,
     deadline: Instant,
+    groups: &GroupRegistry,
 ) -> IngestOutcome {
     // Never hold the lock across I/O.
     let cached = cache.lock().ok().and_then(|g| g.clone());
@@ -1062,7 +1405,7 @@ fn clipboard_job(
     if backends.is_empty() {
         return IngestOutcome::Unavailable(no_tool_message(env));
     }
-    read_clipboard(&backends, deadline)
+    read_clipboard_capped(&backends, deadline, MAX_IMAGE_BYTES, Some(groups))
 }
 
 fn path_job(path: &Path, raw: String) -> IngestOutcome {
@@ -1853,6 +2196,596 @@ mod tests {
                 matches!(&out[0], IngestOutcome::Unavailable(m) if m.contains("No graphical clipboard")),
                 "{out:?}"
             );
+        }
+
+        /// T-57: shutdown kills in-flight clipboard groups; per-step text timeout (D).
+        #[cfg(target_os = "linux")]
+        mod t57 {
+            use super::super::super::unix_impl::{EXIT_GRACE, leader_exited, run_capped_tracked};
+            use super::*;
+            use std::io::Write as _;
+            use std::process::Stdio;
+            use std::sync::Condvar;
+            use std::sync::mpsc::{Receiver, RecvTimeoutError};
+            use std::thread::JoinHandle;
+
+            /// `(state, pgrp)` from `/proc/<pid>/stat`.
+            fn proc_stat(pid: i32) -> Option<(char, i32)> {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let (_, rest) = stat.rsplit_once(") ")?;
+                let mut fields = rest.split_whitespace();
+                let state = fields.next()?.chars().next()?;
+                let _ppid = fields.next()?;
+                Some((state, fields.next()?.parse().ok()?))
+            }
+
+            /// Non-zombie processes whose process group is `pgid`.
+            fn group_members(pgid: i32) -> Vec<i32> {
+                let Ok(dir) = std::fs::read_dir("/proc") else {
+                    return Vec::new();
+                };
+                dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+                    .filter(
+                        |&pid| matches!(proc_stat(pid), Some((st, pg)) if pg == pgid && st != 'Z'),
+                    )
+                    .collect()
+            }
+
+            fn wait_until(what: &str, limit: Duration, mut pred: impl FnMut() -> bool) {
+                let until = Instant::now() + limit;
+                while !pred() {
+                    assert!(Instant::now() < until, "timed out waiting for {what}");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            /// SIGKILLs `pid` only if, after pinning it with a pidfd, it is still a live member of
+            /// `pgid`. The pidfd guarantees the signalled process is the one confirmed (no
+            /// recycled-pid hit); it does not prove the pgid is the historical group once its
+            /// leader has been reaped, which is why callers only sweep pgids this test recorded.
+            fn pidfd_kill_if_member(pid: i32, pgid: i32) {
+                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+                if fd < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.raw_os_error() == Some(libc::ENOSYS) {
+                        eprintln!("pidfd_open unsupported; skipping cleanup of pid {pid}");
+                    }
+                    return;
+                }
+                if matches!(proc_stat(pid), Some((st, pg)) if pg == pgid && st != 'Z') {
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            fd,
+                            libc::SIGKILL,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0,
+                        );
+                    }
+                }
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+
+            /// Best-effort cleanup of the process groups a test recorded (pushed by hooks or
+            /// written to a pidfile), run on `Drop` so failures never leak tools. Narrowly
+            /// scoped: only recorded pgids, only confirmed live members.
+            struct GroupKill {
+                pgids: Arc<Mutex<Vec<i32>>>,
+                pidfile: Option<PathBuf>,
+            }
+
+            impl GroupKill {
+                fn new(pidfile: Option<&Path>) -> Self {
+                    Self {
+                        pgids: Arc::default(),
+                        pidfile: pidfile.map(Path::to_path_buf),
+                    }
+                }
+
+                fn sweep(&self) {
+                    let mut pgids = self
+                        .pgids
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    if let Some(p) = &self.pidfile {
+                        pgids.extend(
+                            std::fs::read_to_string(p)
+                                .unwrap_or_default()
+                                .lines()
+                                .filter_map(|l| l.trim().parse::<i32>().ok()),
+                        );
+                    }
+                    pgids.sort_unstable();
+                    pgids.dedup();
+                    for pgid in pgids.into_iter().filter(|&p| p > 1) {
+                        for _ in 0..3 {
+                            let members = group_members(pgid);
+                            if members.is_empty() {
+                                break;
+                            }
+                            for pid in members {
+                                pidfd_kill_if_member(pid, pgid);
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+            }
+
+            impl Drop for GroupKill {
+                fn drop(&mut self) {
+                    self.sweep();
+                }
+            }
+
+            /// A hook gate: `wait` blocks until released or `HARNESS_LIMIT`, never panics.
+            struct Gate {
+                released: Mutex<bool>,
+                cv: Condvar,
+            }
+
+            impl Gate {
+                fn new(armed: bool) -> Arc<Self> {
+                    Arc::new(Self {
+                        released: Mutex::new(!armed),
+                        cv: Condvar::new(),
+                    })
+                }
+
+                fn wait(&self) {
+                    let g = self.released.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = self.cv.wait_timeout_while(g, HARNESS_LIMIT, |r| !*r);
+                }
+
+                fn release(&self) {
+                    *self.released.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    self.cv.notify_all();
+                }
+            }
+
+            #[derive(Default)]
+            struct Arms {
+                pre: bool,
+                post: bool,
+                exit: bool,
+            }
+
+            /// Hooked registry plus cleanup, built before any spawner thread starts. `Drop`
+            /// releases gates, closes the registry, sweeps recorded groups, and joins helpers,
+            /// every step bounded.
+            struct RaceFixture {
+                registry: GroupRegistry,
+                gate_pre: Arc<Gate>,
+                gate_post: Arc<Gate>,
+                gate_exit: Arc<Gate>,
+                pre_rx: Receiver<()>,
+                post_rx: Receiver<i32>,
+                exit_rx: Receiver<i32>,
+                kill: GroupKill,
+                threads: Vec<(JoinHandle<()>, Receiver<()>)>,
+            }
+
+            impl RaceFixture {
+                fn new(arms: Arms, pidfile: Option<&Path>) -> Self {
+                    let (gate_pre, gate_post, gate_exit) = (
+                        Gate::new(arms.pre),
+                        Gate::new(arms.post),
+                        Gate::new(arms.exit),
+                    );
+                    let (pre_tx, pre_rx) = mpsc::channel();
+                    let (post_tx, post_rx) = mpsc::channel();
+                    let (exit_tx, exit_rx) = mpsc::channel();
+                    let kill = GroupKill::new(pidfile);
+                    let pgids = Arc::clone(&kill.pgids);
+                    let hooks = RegHooks {
+                        pre_spawn: Some({
+                            let gate = Arc::clone(&gate_pre);
+                            Arc::new(move || {
+                                let _ = pre_tx.send(());
+                                gate.wait();
+                            })
+                        }),
+                        post_spawn: Some({
+                            let gate = Arc::clone(&gate_post);
+                            Arc::new(move |pid| {
+                                // Publish for cleanup first, so it never depends on the test
+                                // thread receiving the pid.
+                                pgids
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .push(pid);
+                                let _ = post_tx.send(pid);
+                                gate.wait();
+                            })
+                        }),
+                        leader_exit: Some({
+                            let gate = Arc::clone(&gate_exit);
+                            Arc::new(move |pgid| {
+                                let _ = exit_tx.send(pgid);
+                                gate.wait();
+                            })
+                        }),
+                    };
+                    Self {
+                        registry: GroupRegistry::with_hooks(hooks),
+                        gate_pre,
+                        gate_post,
+                        gate_exit,
+                        pre_rx,
+                        post_rx,
+                        exit_rx,
+                        kill,
+                        threads: Vec::new(),
+                    }
+                }
+
+                /// Runs `f` on a recorded helper thread; its result arrives on the returned
+                /// channel.
+                fn spawn_helper<T: Send + 'static>(
+                    &mut self,
+                    f: impl FnOnce() -> T + Send + 'static,
+                ) -> Receiver<T> {
+                    let (res_tx, res_rx) = mpsc::channel();
+                    let (done_tx, done_rx) = mpsc::channel();
+                    let handle = thread::spawn(move || {
+                        let _ = res_tx.send(f());
+                        let _ = done_tx.send(());
+                    });
+                    self.threads.push((handle, done_rx));
+                    res_rx
+                }
+            }
+
+            impl Drop for RaceFixture {
+                fn drop(&mut self) {
+                    for gate in [&self.gate_pre, &self.gate_post, &self.gate_exit] {
+                        gate.release();
+                    }
+                    let reg = self.registry.clone();
+                    let (tx, rx) = mpsc::channel();
+                    thread::spawn(move || {
+                        reg.close_and_kill();
+                        let _ = tx.send(());
+                    });
+                    if rx.recv_timeout(HARNESS_LIMIT).is_err() {
+                        eprintln!("RaceFixture: close_and_kill did not return");
+                    }
+                    self.kill.sweep();
+                    for (handle, done) in self.threads.drain(..) {
+                        match done.recv_timeout(HARNESS_LIMIT) {
+                            Ok(()) => {
+                                let _ = handle.join();
+                            }
+                            Err(_) => eprintln!("RaceFixture: leaking a stuck helper thread"),
+                        }
+                    }
+                }
+            }
+
+            /// TERM-ignoring leader with a TERM-ignoring child, both looping forever; the
+            /// leader records its pid in `pidfile` when given.
+            fn stubborn_script(pidfile: Option<&Path>) -> String {
+                let record = pidfile
+                    .map(|p| format!("echo $$ >> '{}'; ", p.display()))
+                    .unwrap_or_default();
+                format!(
+                    "trap '' TERM; {record}(trap '' TERM; while :; do sleep 0.05; done) & \
+                     while :; do sleep 0.05; done"
+                )
+            }
+
+            fn sh_c(script: &str) -> Command {
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c").arg(script);
+                cmd
+            }
+
+            /// Writes an executable via a child process, so this process never holds a writable
+            /// fd to it that a concurrently forking test thread could inherit (ETXTBSY,
+            /// rust-lang/rust#114554).
+            fn write_exec(path: &Path, script: &str) {
+                let mut child = Command::new("sh")
+                    .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "_"])
+                    .arg(path)
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(script.as_bytes())
+                    .unwrap();
+                assert!(child.wait().unwrap().success());
+            }
+
+            fn wait_outcomes_within(
+                worker: &mut IngestWorker,
+                n: usize,
+                limit: Duration,
+            ) -> Vec<IngestOutcome> {
+                let until = Instant::now() + limit;
+                let mut got = Vec::new();
+                while got.len() < n {
+                    got.extend(worker.poll(Instant::now()));
+                    assert!(Instant::now() < until, "no outcome within {limit:?}");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                got
+            }
+
+            fn shutting_down() -> CmdError {
+                CmdError::Io(SHUTTING_DOWN.to_string())
+            }
+
+            #[test]
+            fn worker_shutdown_kills_in_flight_clipboard_group() {
+                let pidfile = PidFile::new();
+                let _kill = GroupKill::new(Some(&pidfile.path));
+                let script = stubborn_script(Some(&pidfile.path));
+                let mut worker = IngestWorker::with_hooks(
+                    Some(vec![Backend::RawUncapped(vec![
+                        "sh".into(),
+                        "-c".into(),
+                        script,
+                    ])]),
+                    None,
+                    Some(no_display_env()),
+                    Duration::from_secs(30),
+                    None,
+                    Duration::from_millis(200),
+                );
+                worker.submit(IngestJob::Clipboard).unwrap();
+                let pgid = pidfile.wait_for(1)[0] as i32;
+                wait_until("leader and child", Duration::from_secs(2), || {
+                    group_members(pgid).len() >= 2
+                });
+
+                let t = Instant::now();
+                worker.shutdown();
+                let took = t.elapsed();
+                assert!(took < Duration::from_millis(200), "shutdown took {took:?}");
+                wait_until("group to die", Duration::from_secs(1), || {
+                    group_members(pgid).is_empty()
+                });
+                let out = wait_outcomes_within(&mut worker, 1, Duration::from_secs(1));
+                assert!(
+                    matches!(&out[..], [IngestOutcome::Unavailable(_)]),
+                    "{out:?}"
+                );
+            }
+
+            #[test]
+            fn leader_exit_keeps_pgid_reserved_until_deregistered() {
+                let pidfile = PidFile::new();
+                let mut fx = RaceFixture::new(
+                    Arms {
+                        exit: true,
+                        ..Arms::default()
+                    },
+                    Some(&pidfile.path),
+                );
+                let pf = pidfile.path.display().to_string();
+                // The background sleep holds stdout, so the post-exit grace drain runs.
+                let script = format!("sleep 30 & echo $! >> '{pf}'; echo $$ >> '{pf}'; exit 0");
+                let reg = fx.registry.clone();
+                let res_rx = fx.spawn_helper(move || {
+                    run_capped_tracked(
+                        &mut sh_c(&script),
+                        Instant::now() + Duration::from_secs(5),
+                        1024,
+                        4096,
+                        Some(&reg),
+                    )
+                });
+
+                let pgid = fx
+                    .exit_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("leader_exit hook");
+                // Observed exited, yet still registered and unreaped.
+                assert!(fx.registry.with_live(|l| l.contains(&pgid)));
+                assert_eq!(proc_stat(pgid).map(|(st, _)| st), Some('Z'));
+
+                let t_rel = Instant::now();
+                fx.gate_exit.release();
+                let res = res_rx.recv_timeout(HARNESS_LIMIT).expect("result");
+                let elapsed = t_rel.elapsed();
+                assert!(res.expect("captured").status.success());
+                assert!(elapsed < EXIT_GRACE + TOLERANCE, "{elapsed:?}");
+                assert!(!fx.registry.with_live(|l| l.contains(&pgid)));
+                let sleep_pid = pidfile.wait_for(2)[0];
+                assert_all_terminated(&[sleep_pid]);
+            }
+
+            #[test]
+            fn leader_exited_does_not_reap() {
+                let mut child = Command::new("true").spawn().unwrap();
+                let pid = child.id() as i32;
+                wait_until("leader exit", Duration::from_secs(3), || {
+                    leader_exited(pid).unwrap()
+                });
+                assert_eq!(proc_stat(pid).map(|(st, _)| st), Some('Z'));
+                assert!(child.try_wait().unwrap().expect("still reapable").success());
+            }
+
+            #[test]
+            fn closed_registry_refuses_without_spawning() {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let hook_calls = Arc::clone(&calls);
+                let reg = GroupRegistry::with_hooks(RegHooks {
+                    pre_spawn: Some(Arc::new(move || {
+                        hook_calls.fetch_add(1, Ordering::SeqCst);
+                    })),
+                    ..RegHooks::default()
+                });
+                reg.close_and_kill();
+                let res = run_capped_tracked(
+                    &mut Command::new("/nonexistent/ab-t57"),
+                    Instant::now() + Duration::from_secs(1),
+                    1024,
+                    4096,
+                    Some(&reg),
+                );
+                assert_eq!(res.unwrap_err(), shutting_down());
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                // Idempotent.
+                reg.close_and_kill();
+            }
+
+            /// Starts a spawner of a stubborn loop and returns its result channel.
+            fn start_spawner(fx: &mut RaceFixture) -> Receiver<Result<Captured, CmdError>> {
+                let reg = fx.registry.clone();
+                fx.spawn_helper(move || {
+                    run_capped_tracked(
+                        &mut sh_c(&stubborn_script(None)),
+                        Instant::now() + Duration::from_secs(30),
+                        1024,
+                        4096,
+                        Some(&reg),
+                    )
+                })
+            }
+
+            /// Starts `close_and_kill` on a helper and waits (bounded) until it has set
+            /// `closed`, so releasing a spawn gate afterwards is guaranteed to race shutdown.
+            fn start_shutdown(fx: &mut RaceFixture) -> Receiver<()> {
+                let reg = fx.registry.clone();
+                let done = fx.spawn_helper(move || reg.close_and_kill());
+                wait_until("shutdown to set closed", Duration::from_secs(3), || {
+                    fx.registry.is_closed()
+                });
+                done
+            }
+
+            #[test]
+            fn shutdown_waits_for_spawner_paused_before_spawn() {
+                let mut fx = RaceFixture::new(
+                    Arms {
+                        pre: true,
+                        ..Arms::default()
+                    },
+                    None,
+                );
+                let res_rx = start_spawner(&mut fx);
+                fx.pre_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("pre_spawn entered");
+                let done = start_shutdown(&mut fx);
+                assert_eq!(
+                    done.recv_timeout(Duration::from_millis(300)),
+                    Err(RecvTimeoutError::Timeout),
+                    "shutdown must wait for the in-progress spawn"
+                );
+
+                fx.gate_pre.release();
+                let pid = fx
+                    .post_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("post_spawn pid");
+                done.recv_timeout(Duration::from_secs(1))
+                    .expect("shutdown returns once the spawner settles");
+                assert_all_terminated(&[pid as u32]);
+                let res = res_rx.recv_timeout(HARNESS_LIMIT).expect("spawner result");
+                assert_eq!(res.unwrap_err(), shutting_down());
+                assert!(fx.registry.with_live(HashSet::is_empty));
+            }
+
+            #[test]
+            fn shutdown_waits_out_a_descheduled_spawner() {
+                let mut fx = RaceFixture::new(
+                    Arms {
+                        post: true,
+                        ..Arms::default()
+                    },
+                    None,
+                );
+                let res_rx = start_spawner(&mut fx);
+                // Held between `cmd.spawn()` returning and `settle` re-locking.
+                let pid = fx
+                    .post_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("post_spawn pid");
+                let done = start_shutdown(&mut fx);
+                assert_eq!(
+                    done.recv_timeout(Duration::from_secs(1)),
+                    Err(RecvTimeoutError::Timeout),
+                    "shutdown must not return while a created group is unowned"
+                );
+                assert!(!is_terminated(pid as u32), "nothing has killed it yet");
+
+                fx.gate_post.release();
+                done.recv_timeout(Duration::from_secs(1))
+                    .expect("shutdown returns once the spawner settles");
+                // Killed under the lock before notify, i.e. before shutdown could return.
+                assert_all_terminated(&[pid as u32]);
+                let res = res_rx.recv_timeout(HARNESS_LIMIT).expect("spawner result");
+                assert_eq!(res.unwrap_err(), shutting_down());
+                assert!(fx.registry.with_live(HashSet::is_empty));
+            }
+
+            #[test]
+            fn slow_text_read_within_deadline_succeeds() {
+                let dir = tempfile::tempdir().unwrap();
+                let pidfile = PidFile::new();
+                let _kill = GroupKill::new(Some(&pidfile.path));
+                let bin = dir.path().join("wl-paste");
+                write_exec(
+                    &bin,
+                    &format!(
+                        "#!/bin/sh\ncase \"$*\" in\n  *--list-types*) echo text/plain ;;\n  \
+                         *) echo $$ >> '{}'; sleep 2; printf hello ;;\nesac\n",
+                        pidfile.path.display()
+                    ),
+                );
+                let backends = vec![Backend::WlPaste(bin)];
+                let outcome = bounded(HARNESS_LIMIT, move || {
+                    read_clipboard(&backends, Instant::now() + Duration::from_secs(3))
+                });
+                // Past the 1.5s image cap: the text step runs to the request deadline.
+                assert_eq!(outcome, IngestOutcome::Text("hello".to_string()));
+            }
+
+            #[test]
+            fn stalled_image_read_times_out_without_text_fallback() {
+                let dir = tempfile::tempdir().unwrap();
+                let pidfile = PidFile::new();
+                let _kill = GroupKill::new(Some(&pidfile.path));
+                let bin = dir.path().join("wl-paste");
+                let marker = dir.path().join("text-read-ran");
+                write_exec(
+                    &bin,
+                    &format!(
+                        "#!/bin/sh\ncase \"$*\" in\n  \
+                         *--list-types*) printf 'image/png\\ntext/plain\\n' ;;\n  \
+                         *image/png*) {} ;;\n  \
+                         *) touch '{}'; printf hi ;;\nesac\n",
+                        stubborn_script(Some(&pidfile.path)),
+                        marker.display()
+                    ),
+                );
+                let backends = vec![Backend::WlPaste(bin)];
+                let start = Instant::now();
+                let outcome = bounded(HARNESS_LIMIT, move || {
+                    read_clipboard(&backends, Instant::now() + Duration::from_secs(3))
+                });
+                let elapsed = start.elapsed();
+                assert_eq!(outcome, IngestOutcome::Unavailable(TIMED_OUT.to_string()));
+                assert!(
+                    elapsed >= READ_TIMEOUT - Duration::from_millis(50),
+                    "{elapsed:?}"
+                );
+                assert!(
+                    elapsed < READ_TIMEOUT + PROBE_TIMEOUT + TOLERANCE,
+                    "{elapsed:?}"
+                );
+                assert!(!marker.exists(), "image timeout must not fall back to text");
+                let pids = pidfile.wait_for(1);
+                assert_all_terminated(&pids);
+            }
         }
     }
 }
