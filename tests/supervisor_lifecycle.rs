@@ -1202,3 +1202,113 @@ fn ab_up_subprocess_never_leaks_stale_resume_env() {
     }
     assert_eq!(seen.trim(), "unset unset");
 }
+
+/// CP4 §6 stuck DB during drain: while another connection holds an IMMEDIATE tx, a SIGTERMed
+/// `ab up` still kills its runners and exits within the drain bound. It cannot finalize, so the
+/// turn stays unfinalized and the supervisor lease is kept for the next startup.
+#[cfg(target_os = "linux")]
+#[test]
+fn ab_up_drain_with_stuck_db_returns_by_the_deadline_keeping_the_lease() {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let dir = side.path();
+    let script = dir.join("fake.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 143' TERM\n\
+             if [ \"$AB_ROLE\" != coder ]; then cat >/dev/null; exit 0; fi\n\
+             cat >/dev/null\nsleep 1000 &\necho \"$$ $!\" > {d}/coder.tmp && mv {d}/coder.tmp {d}/coder.ready\nwait\n",
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    init_repo(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd:{}\"\n",
+            script.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director.ticket_create("S", "s", "ready", None).unwrap();
+    director
+        .build_start(&ticket.id, Some("stuck"), None)
+        .unwrap();
+    let job = director
+        .spawn_specialist("coder", "work", None, Some("stuck"), false)
+        .unwrap();
+    let db = board_db_path(&root);
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd
+        .current_dir(&root)
+        .env("AB_REPO_ROOT", &root)
+        .args(["up", "--no-ui"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ready = wait_for(&dir.join("coder.ready"), Duration::from_secs(30));
+    let pids: Vec<i32> = ready
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+
+    // Hold the write lock across the whole drain.
+    let lock = rusqlite::Connection::open(&db).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let t0 = Instant::now();
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    while child.try_wait().unwrap().is_none() {
+        if t0.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            panic!("ab up did not return by the drain deadline");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        t0.elapsed() < Duration::from_secs(25),
+        "drain took {:?}",
+        t0.elapsed()
+    );
+    lock.execute_batch("ROLLBACK").unwrap();
+    for pid in &pids {
+        assert!(proc_dead(*pid), "pid {pid} survived the stuck drain");
+    }
+    let b = Board::open_and_init(&db).unwrap();
+    let ended: Option<String> = b
+        .conn()
+        .query_row(
+            "SELECT t.ended_at FROM specialist_jobs j JOIN turn_runs t ON t.id = j.turn_id
+             WHERE j.id = ?1",
+            [&job.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        ended.is_none(),
+        "nothing could be finalized while the DB was stuck"
+    );
+    let lease: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM leases WHERE resource = 'supervisor'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        lease, 1,
+        "the supervisor lease is kept on an unfinished drain"
+    );
+}

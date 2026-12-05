@@ -1000,6 +1000,7 @@ impl Supervisor {
                 }
                 let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx));
                 finish_turn(
+                    ctl.cancel.requested().and_then(|r| r.deadline),
                     &db_path_clone,
                     &input,
                     &log_sink,
@@ -1371,6 +1372,7 @@ impl Supervisor {
             }
             let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx));
             finish_turn(
+                ctl.cancel.requested().and_then(|r| r.deadline),
                 &db_path_clone,
                 &input,
                 &log_sink,
@@ -1593,6 +1595,7 @@ impl Supervisor {
             }
             let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx));
             finish_turn(
+                ctl.cancel.requested().and_then(|r| r.deadline),
                 &db_path_clone,
                 &input,
                 &log_sink,
@@ -1640,9 +1643,30 @@ fn completion_input(
     }
 }
 
-/// Runs the shared idempotent completion transaction for a finished worker turn.
-fn finish_turn(db_path: &Path, input: &CompletionInput, log_sink: &SupervisorLogSink, what: &str) {
-    let res = Board::open_and_init(db_path).and_then(|mut b| b.complete_turn(input));
+/// Runs the shared idempotent completion transaction for a finished worker turn. During a
+/// drain, `deadline` bounds the tx: `busy_timeout = remaining`, and a passed deadline skips
+/// completion (the turn stays unfinalized for the next startup to reconcile).
+fn finish_turn(
+    deadline: Option<Instant>,
+    db_path: &Path,
+    input: &CompletionInput,
+    log_sink: &SupervisorLogSink,
+    what: &str,
+) {
+    let res = match deadline.map(|at| Deadline { at }.remaining()) {
+        Some(Err(_)) => {
+            log_sink.log(format!(
+                "[ab up] drain deadline passed: left {what} (turn `{}`) for startup reconciliation",
+                input.turn_id
+            ));
+            return;
+        }
+        Some(Ok(left)) => Board::open_and_init(db_path).and_then(|mut b| {
+            b.conn().busy_timeout(left)?;
+            b.complete_turn(input)
+        }),
+        None => Board::open_and_init(db_path).and_then(|mut b| b.complete_turn(input)),
+    };
     match res {
         Ok(CompletionResult::Completed(_)) | Ok(CompletionResult::AlreadyFinalized) => {}
         Ok(CompletionResult::Fenced) => log_sink.log(format!(
