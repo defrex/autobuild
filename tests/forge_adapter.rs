@@ -2883,3 +2883,181 @@ fn ab_up_sigterm_with_hung_forge_adapter_exits_promptly() {
         );
     }
 }
+
+/// A coder runner that records `<pid> <pgid>` in `<dir>/coder.started`, heartbeats a file into
+/// its cwd (the worktree) every 100ms, and touches `<dir>/coder.term` on SIGTERM.
+fn heartbeat_runner(dir: &Path) -> PathBuf {
+    let script = dir.join("coder-runner.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'touch {d}/coder.term; exit 143' TERM\ncat >/dev/null\necho \"$$ $(ps -o pgid= -p $$ | tr -d ' ')\" > {d}/coder.tmp && mv {d}/coder.tmp {d}/coder.started\nwhile true; do date > heartbeat.txt 2>/dev/null; sleep 0.1; done\n",
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    run_cmd_chmod(&script);
+    script
+}
+
+fn add_coder_runner(root: &Path, script: &Path) {
+    let mut cfg = fs::read_to_string(root.join("autobuild.toml")).unwrap();
+    cfg.push_str(&format!(
+        "\n[roles.coder]\nrunner = \"cmd:{}\"\n",
+        script.display()
+    ));
+    write_config(root, &cfg);
+}
+
+/// `(id, ended_at, outcome, outcome_cause)`.
+type TurnRow = (String, Option<String>, Option<String>, Option<String>);
+
+fn turn_row(root: &Path, actor: &str) -> Option<TurnRow> {
+    board(root)
+        .conn()
+        .query_row(
+            "SELECT id, ended_at, outcome, outcome_cause FROM turn_runs WHERE actor = ?1
+             ORDER BY started_at DESC LIMIT 1",
+            [actor],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .ok()
+}
+
+/// F10.
+#[test]
+fn event_pr_merged_terminates_active_turn_before_cleanup() {
+    let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&[]);
+    let events = forge_supervised_config(&root, &[]);
+    let side = TempDir::new().unwrap();
+    add_coder_runner(&root, &heartbeat_runner(side.path()));
+    let d = svc(&root, "director", None);
+    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    d.spawn_specialist("coder", "work", None, Some("feat"), false)
+        .unwrap();
+    let _sup = RunningSupervisor::start(&root);
+    let started = side.path().join("coder.started");
+    assert!(wait_until(Duration::from_secs(30), || started.exists()));
+    let ids = read_pids(&started);
+
+    append_jsonl(&events, &pr_merged_event("ab/feat", "abcabcabcabc"));
+    let mut ended_when_removed = None;
+    assert!(wait_until(Duration::from_secs(30), || {
+        if wt.exists() {
+            return false;
+        }
+        ended_when_removed = Some(turn_row(&root, "coder:feat").and_then(|t| t.1));
+        true
+    }));
+    assert!(
+        ended_when_removed.flatten().is_some(),
+        "the turn ended before its worktree was removed"
+    );
+    assert!(side.path().join("coder.term").exists(), "SIGTERM delivered");
+    for p in &ids {
+        assert!(
+            wait_until(Duration::from_secs(5), || !pid_alive(*p)),
+            "pid {p}"
+        );
+    }
+    let (_, _, outcome, cause) = turn_row(&root, "coder:feat").unwrap();
+    assert_eq!(outcome.as_deref(), Some("interrupted"));
+    assert_eq!(cause.as_deref(), Some("build-merged"));
+    thread::sleep(Duration::from_millis(300));
+    assert!(!wt.exists(), "nothing recreated the removed worktree");
+    assert!(wait_until(Duration::from_secs(20), || journal(
+        &root, "feat"
+    )
+    .is_complete()));
+    let jobs: i64 = board(&root)
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM specialist_jobs WHERE role = 'coder'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(jobs, 1, "no successor job");
+    let done_wakes: i64 = board(&root)
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE reason = 'specialist_done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(done_wakes, 0);
+    assert_eq!(count_msgs(&root, "build-feat", "resumes automatically"), 0);
+}
+
+/// F11.
+#[test]
+fn cli_finalize_defers_cleanup_while_turn_active_and_supervisor_completes() {
+    let (_tmp, root) = repo_with_build("feat");
+    let side = TempDir::new().unwrap();
+    let runner = root.join("noop.sh");
+    fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
+    run_cmd_chmod(&runner);
+    write_config(
+        &root,
+        &format!(
+            "base_branch = \"main\"\n[director]\nmode = \"interactive\"\n[runtime]\npoll_interval_ms = 50\n[roles.default]\nrunner = \"cmd:{}\"\n[verify]\ncommands = [\"true\"]\n",
+            runner.display()
+        ),
+    );
+    add_coder_runner(&root, &heartbeat_runner(side.path()));
+    let d = svc(&root, "director", None);
+    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    d.spawn_specialist("coder", "work", None, Some("feat"), false)
+        .unwrap();
+    let _sup = RunningSupervisor::start(&root);
+    assert!(wait_until(Duration::from_secs(30), || side
+        .path()
+        .join("coder.started")
+        .exists()));
+    let turn_id = turn_row(&root, "coder:feat").unwrap().0;
+
+    let out = ab_cmd(&root)
+        .args(["--json", "merge", "complete", "feat", "--force"])
+        .env("AB_ACTOR", "director")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let res: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(res["cleanup_deferred"], true, "{res}");
+    assert_eq!(
+        board(&root)
+            .get_build_by_slug("feat")
+            .unwrap()
+            .unwrap()
+            .status,
+        "merged"
+    );
+    let deferred = svc(&root, "director", None)
+        .msg_read("build-feat", None, None, 200)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.body.contains("cleanup deferred"))
+        .expect("deferred notice")
+        .body;
+    assert!(deferred.contains(&turn_id), "{deferred}");
+
+    assert!(wait_until(Duration::from_secs(30), || !wt.exists()));
+    assert!(side.path().join("coder.term").exists());
+    assert!(wait_until(Duration::from_secs(20), || journal(
+        &root, "feat"
+    )
+    .is_complete()));
+    assert_eq!(
+        count_msgs(
+            &root,
+            "build-feat",
+            "Cleanup for `feat`: worktree and branch removed"
+        ),
+        1
+    );
+}
