@@ -1,0 +1,257 @@
+#![cfg(unix)]
+//! T-63 Phase 8: `ab build start` roots new worktrees on `origin/<target>` when a forge is
+//! configured (forge.md §5.4). Local bare repos as `origin`; nothing touches the network.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+use autobuild::service::Service;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn ref_exists(dir: &Path, r: &str) -> bool {
+    Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", r])
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn svc(root: &Path) -> Service {
+    Service::for_repo(root.to_path_buf(), "director".into(), None).unwrap()
+}
+
+fn forge_toml(state_dir: &Path) -> String {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake_forge_adapter.py");
+    let cmd = serde_json::json!([
+        "python3",
+        script,
+        "--state-file",
+        state_dir.join("forge-state.json"),
+        "--trace-file",
+        state_dir.join("forge-trace.jsonl"),
+    ]);
+    format!(
+        "base_branch = \"main\"\n[verify]\ncommands = [\"true\"]\n\n[forge]\nprovider = \"command\"\ncommand = {cmd}\n"
+    )
+}
+
+const LOCAL_TOML: &str = "base_branch = \"main\"\n[verify]\ncommands = [\"true\"]\n";
+
+struct Fx {
+    _tmp: TempDir,
+    _aux: TempDir,
+    root: PathBuf,
+    bare: PathBuf,
+    pusher: PathBuf,
+}
+
+/// `root` (main checkout on `main`) with a bare `origin` added via `remote add` (no
+/// `refs/remotes/origin/*` yet), and a `pusher` clone that can move `origin/main`.
+fn fixture(forge: bool) -> Fx {
+    let tmp = TempDir::new().unwrap();
+    let aux = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "T"]);
+    git(&root, &["config", "user.email", "t@t"]);
+    fs::write(
+        root.join(".gitignore"),
+        ".autobuild/\n.agents/\n.claude/\nautobuild.toml\n",
+    )
+    .unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+    let bare = aux.path().join("origin.git");
+    git(
+        aux.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            root.to_str().unwrap(),
+            "origin.git",
+        ],
+    );
+    git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let pusher = aux.path().join("pusher");
+    git(
+        aux.path(),
+        &["clone", "-q", bare.to_str().unwrap(), "pusher"],
+    );
+    git(&pusher, &["config", "user.name", "T"]);
+    git(&pusher, &["config", "user.email", "t@t"]);
+    let toml = if forge {
+        forge_toml(aux.path())
+    } else {
+        LOCAL_TOML.to_string()
+    };
+    fs::write(root.join("autobuild.toml"), toml).unwrap();
+    svc(&root).init(false).unwrap();
+    Fx {
+        _tmp: tmp,
+        _aux: aux,
+        root,
+        bare,
+        pusher,
+    }
+}
+
+fn push_ahead(fx: &Fx) -> String {
+    git(
+        &fx.pusher,
+        &["commit", "-q", "--allow-empty", "-m", "remote work"],
+    );
+    git(&fx.pusher, &["push", "-q", "origin", "main"]);
+    git(&fx.pusher, &["rev-parse", "HEAD"])
+}
+
+fn start(fx: &Fx, slug: &str, target: Option<&str>) -> autobuild::service::BuildStartOutcome {
+    let d = svc(&fx.root);
+    let t = d.ticket_create("Feature", "Body", "ready", target).unwrap();
+    d.build_start_detailed(&t.id, Some(slug), target).unwrap()
+}
+
+fn kickoff(fx: &Fx, slug: &str) -> String {
+    svc(&fx.root)
+        .msg_read(&format!("build-{slug}"), None, None, 50)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.body.contains("Build started"))
+        .unwrap()
+        .body
+}
+
+#[test]
+fn build_start_roots_on_origin_and_fast_forwards_clean_checkout() {
+    let fx = fixture(true);
+    let tip = push_ahead(&fx);
+    let out = start(&fx, "feat", None);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let wt = PathBuf::from(&out.build.worktree_path);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(out.build.head_sha.as_deref(), Some(tip.as_str()));
+    assert_eq!(
+        git(&fx.root, &["rev-parse", "main"]),
+        tip,
+        "checked-out clean target ff'd"
+    );
+}
+
+#[test]
+fn build_start_fast_forwards_target_not_checked_out() {
+    let fx = fixture(true);
+    git(&fx.root, &["checkout", "-q", "-b", "elsewhere"]);
+    let tip = push_ahead(&fx);
+    let out = start(&fx, "feat", None);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(git(&fx.root, &["rev-parse", "main"]), tip);
+    assert_eq!(
+        git(Path::new(&out.build.worktree_path), &["rev-parse", "HEAD"]),
+        tip
+    );
+}
+
+#[test]
+fn build_start_dirty_checkout_roots_on_origin_with_warning() {
+    let fx = fixture(true);
+    let before = git(&fx.root, &["rev-parse", "main"]);
+    fs::write(fx.root.join("scratch.txt"), "dirty").unwrap();
+    let tip = push_ahead(&fx);
+    let out = start(&fx, "feat", None);
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert_eq!(
+        git(Path::new(&out.build.worktree_path), &["rev-parse", "HEAD"]),
+        tip
+    );
+    assert_eq!(
+        git(&fx.root, &["rev-parse", "main"]),
+        before,
+        "local left behind"
+    );
+    assert!(kickoff(&fx, "feat").contains("> **Warning:**"));
+}
+
+#[test]
+fn build_start_unreachable_or_missing_origin_warns_and_uses_local() {
+    let fx = fixture(true);
+    let local = git(&fx.root, &["rev-parse", "main"]);
+    git(
+        &fx.root,
+        &["remote", "set-url", "origin", "/nonexistent/path"],
+    );
+    let started = Instant::now();
+    let out = start(&fx, "feat", None);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert_eq!(
+        git(Path::new(&out.build.worktree_path), &["rev-parse", "HEAD"]),
+        local
+    );
+    assert!(kickoff(&fx, "feat").contains("could not sync `main`"));
+
+    git(&fx.root, &["remote", "remove", "origin"]);
+    let out = start(&fx, "feat2", None);
+    assert!(
+        out.warnings[0].contains("no `origin` remote"),
+        "{:?}",
+        out.warnings
+    );
+    let _ = &fx.bare;
+}
+
+#[test]
+fn build_start_with_local_provider_never_fetches() {
+    let fx = fixture(false);
+    push_ahead(&fx);
+    let local = git(&fx.root, &["rev-parse", "main"]);
+    let out = start(&fx, "feat", None);
+    assert!(out.warnings.is_empty());
+    assert!(
+        !ref_exists(&fx.root, "refs/remotes/origin/main"),
+        "no fetch"
+    );
+    assert_eq!(
+        git(Path::new(&out.build.worktree_path), &["rev-parse", "HEAD"]),
+        local
+    );
+}
+
+#[test]
+fn build_start_on_active_integration_branch_never_fetches() {
+    let fx = fixture(true);
+    let parent = start(&fx, "parent", None).build;
+    // A remote copy of the parent branch exists, so a fetch would create the tracking ref.
+    git(&fx.root, &["push", "-q", "origin", "ab/parent"]);
+    // `push` also writes the tracking ref; remove it so only a fetch could recreate it.
+    git(
+        &fx.root,
+        &["update-ref", "-d", "refs/remotes/origin/ab/parent"],
+    );
+    let out = start(&fx, "child", Some(&parent.branch));
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(
+        !ref_exists(&fx.root, "refs/remotes/origin/ab/parent"),
+        "an active integration-branch target is never fetched"
+    );
+}
