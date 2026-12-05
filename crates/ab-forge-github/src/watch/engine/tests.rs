@@ -530,6 +530,104 @@ fn reviews_comments_bot_tagging_and_order() {
     assert!(h.events().is_empty());
 }
 
+/// Live mode: dismissed reviews and empty `COMMENTED` wrappers are marked
+/// seen, so a wrapper later edited to gain text is never surfaced as new.
+#[test]
+fn live_seen_only_items_stay_seen_after_edit() {
+    let m = one_pr();
+    m.state().reviews.insert(
+        1,
+        vec![
+            review(10, "COMMENTED", "", "alice", "t1"),
+            review(12, "DISMISSED", "stale", "bob", "t1"),
+        ],
+    );
+    let mut h = harness(m, vec![]);
+    h.set_tracked(vec![tb("b", "ab/b", Some(1))]);
+    h.cycle();
+    assert!(review_ids(&h.events()).is_empty());
+    let seen = &h.watcher.build("b").unwrap().state.review.seen;
+    assert!(seen.contains("review:10") && seen.contains("review:12"));
+    h.mock.state().reviews.insert(
+        1,
+        vec![
+            review(10, "COMMENTED", "now with text", "alice", "t1"),
+            review(12, "DISMISSED", "stale", "bob", "t1"),
+            review(13, "APPROVED", "ok", "carol", "t2"),
+        ],
+    );
+    h.cycle();
+    assert_eq!(review_ids(&h.events()), vec!["review:13"]);
+}
+
+/// Rejects the `n`th publish (1-based) and records every publish's size.
+struct RejectNth<'a> {
+    inner: &'a WatchShared,
+    n: usize,
+    sizes: Mutex<Vec<usize>>,
+}
+
+impl Publisher for RejectNth<'_> {
+    fn admit(&self, t: &SessionToken, b: &Binding, p: Option<u64>) -> bool {
+        self.inner.admit(t, b, p)
+    }
+    fn publish(&self, t: &SessionToken, b: &Binding, p: Option<u64>, lines: &[Vec<u8>]) -> bool {
+        let mut sizes = self.sizes.lock().unwrap();
+        sizes.push(lines.len());
+        sizes.len() != self.n && self.inner.publish(t, b, p, lines)
+    }
+    fn publish_session(&self, t: &SessionToken, lines: &[Vec<u8>]) -> bool {
+        self.inner.publish_session(t, lines)
+    }
+    fn active(&self, t: &SessionToken) -> bool {
+        self.inner.active(t)
+    }
+}
+
+/// A fenced Live seen-only commit records nothing and stops the build's
+/// review publication for the cycle.
+#[test]
+fn live_seen_only_commit_is_fenced() {
+    let m = one_pr();
+    m.state().reviews.insert(
+        1,
+        vec![
+            review(10, "COMMENTED", "", "alice", "t1"),
+            review(13, "APPROVED", "ok", "carol", "t2"),
+        ],
+    );
+    let mut h = harness(m, vec![]);
+    h.set_tracked(vec![tb("b", "ab/b", Some(1))]);
+    // Publish 1: lifecycle/CI batch; publish 2: the seen-only commit.
+    let shared = h.shared.clone();
+    let publ = RejectNth {
+        inner: shared.as_ref(),
+        n: 2,
+        sizes: Mutex::new(Vec::new()),
+    };
+    h.cycle_with(&publ);
+    assert_eq!(publ.sizes.lock().unwrap()[1], 0, "empty seen-only publish");
+    assert_eq!(
+        publ.sizes.lock().unwrap().len(),
+        2,
+        "nothing after the fence"
+    );
+    assert!(review_ids(&h.events()).is_empty());
+    assert!(h.watcher.build("b").unwrap().state.review.seen.is_empty());
+    // The next (admitted) cycle commits the wrapper and emits the review.
+    h.cycle();
+    assert_eq!(review_ids(&h.events()), vec!["review:13"]);
+    assert!(
+        h.watcher
+            .build("b")
+            .unwrap()
+            .state
+            .review
+            .seen
+            .contains("review:10")
+    );
+}
+
 fn history(m: &MockForge, pr: u64) {
     let mut st = m.state();
     st.reviews

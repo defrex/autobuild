@@ -617,24 +617,36 @@ impl Poll<'_> {
             pr_url: &pull.wire.url,
         };
         let mut emits = Vec::new();
-        let mut ids = Vec::new();
+        let mut silent = Vec::new();
         for (kind, items) in &fetched {
             for v in items {
                 match review_item(*kind, v, &cx) {
-                    Some(Item::Emit { id, order, event }) => {
-                        ids.push(id.clone());
-                        emits.push((order, id, event));
-                    }
-                    Some(Item::SeenOnly(id)) => ids.push(id),
+                    Some(Item::Emit { id, order, event }) => emits.push((order, id, event)),
+                    Some(Item::SeenOnly(id)) => silent.push(id),
                     Some(Item::Pending) | None => {}
                 }
             }
         }
         if bw.state.review.baseline {
             let mut draft = bw.state.clone();
-            draft.review.seen.extend(ids);
+            draft.review.seen.extend(silent);
+            draft
+                .review
+                .seen
+                .extend(emits.into_iter().map(|(_, id, _)| id));
             draft.review.baseline = false;
             return self.commit(bw, draft, &[], polled);
+        }
+        // Dismissed reviews and empty wrappers are marked seen without being
+        // emitted, through an empty (but still admitted) publication, so a
+        // wrapper edited to gain text later is never surfaced as new.
+        silent.retain(|id| !bw.state.review.seen.contains(id));
+        if !silent.is_empty() {
+            let mut draft = bw.state.clone();
+            draft.review.seen.extend(silent);
+            if let Flow::Fenced = self.commit(bw, draft, &[], polled) {
+                return Flow::Fenced;
+            }
         }
         emits.retain(|(_, id, _)| !bw.state.review.seen.contains(id));
         emits.sort_by(|a, b| a.0.cmp(&b.0));

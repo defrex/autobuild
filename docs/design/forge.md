@@ -480,7 +480,7 @@ Inside `ab-forge-github`, `watch.start` runs a background polling loop at `poll_
    - `event_id` is `review:<id>`, `review_comment:<id>` or `issue_comment:<id>`. Items are emitted in `(submitted_at | created_at, id)` order.
    - Review states map `APPROVED`, `CHANGES_REQUESTED` and `COMMENTED` to `approved`, `changes_requested` and `commented`.
    - A `PENDING` review is never emitted and never marked seen, so it is reported once submitted.
-   - `DISMISSED` reviews, and `COMMENTED` reviews with an empty body (the wrapper around inline comments), are marked seen and skipped.
+   - `DISMISSED` reviews, and `COMMENTED` reviews with an empty body (the wrapper around inline comments), are marked seen and skipped, in the baseline and in live mode alike. A wrapper that is later edited to gain text is therefore never surfaced as a new review.
    - `author_is_bot` is set from `user.type == "Bot"` or a `[bot]` login suffix. Bot items are still emitted; the host applies `ignore_bot_comments`.
    - `body_excerpt` is capped at 1000 chars.
    - **Startup baseline (in memory only).** Reviews and comments that already exist when the session starts are not replayed. A PR is baselined when it was known at `watch.start`: it was linked in the start set, or the build's first successful discovery request (or a host link applied before any discovery succeeded) found it.
@@ -490,6 +490,7 @@ Inside `ab-forge-github`, `watch.start` runs a background polling loop at `poll_
 5. **Publication & fencing.** Events are serialized before any lock is taken. Each build's events are published only if its binding is still current, checked again under the session lock (§4.2 watch contract).
    - For each build in a cycle, lifecycle events and `ci_status` go out as **one atomic batch** of at most 4 lines, so `pr_updated(merged)` and `pr_merged` are never split.
    - Reviews and comments follow in chunks of at most 50 lines. Each chunk is admitted and committed separately, so a fence can stop a build's remaining chunks mid-cycle. Only accepted chunks are marked seen.
+   - In live mode, newly observed seen-only ids (dismissed reviews, empty wrappers) are committed first through an admitted publication with no lines. If that commit is fenced, nothing is recorded and the build's chunks for the cycle are skipped.
    - Engine state (last PR, seen ids, CI dedupe key) only commits after its publish is accepted. Work from a superseded binding can never seed state into its replacement.
    - Each binding carries an incarnation. A branch change, a different PR, an unlink or a remove and re-add mints a new incarnation. The new one starts fresh: live reviews, an empty seen set, and its cached pages pruned.
    - Every adapter-level request is admitted against the current binding first. Admission does not fence individual transport sends, so a request admitted just before a change may still complete on the wire. That includes the shared client's single credential-refresh resend. Once the poller observes cancellation or a non-matching binding, it starts no new request for that binding or session.

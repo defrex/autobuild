@@ -655,14 +655,26 @@ fn retained_inc_link_variants() {
     d.set_tracked(vec![tb("b", "ab/b", None)]);
     assert!(d.inc("b") > inc);
     gate.release(Some(json_resp(200, merged(pull(7, "ab/b", "h7"), "m7"))));
-    std::thread::sleep(Duration::from_millis(300));
-    let old: Vec<Rec> = d
-        .rec
-        .recs()
-        .into_iter()
-        .filter(|r| r.inc == inc && r.kind == "publish")
-        .collect();
-    assert!(old.iter().all(|r| !r.ok), "{old:?}");
+    // The gated merged response makes the old poll publish its terminal
+    // batch; wait (bounded) until that publish is explicitly rejected.
+    let old_publishes = || -> Vec<Rec> {
+        d.rec
+            .recs()
+            .into_iter()
+            .filter(|r| r.inc == inc && r.kind == "publish")
+            .collect()
+    };
+    let deadline = Instant::now() + WAIT;
+    while !old_publishes().iter().any(|r| !r.ok) {
+        assert!(
+            Instant::now() < deadline,
+            "no rejected old-inc publish: {:?}",
+            d.rec.recs()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let old = old_publishes();
+    assert!(!old.is_empty() && old.iter().all(|r| !r.ok), "{old:?}");
     assert!(!d.events().iter().any(|e| is_event(e, "event.pr_merged")));
     d.stop();
 
