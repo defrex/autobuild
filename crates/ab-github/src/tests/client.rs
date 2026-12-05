@@ -911,6 +911,96 @@ fn graphql_rate_limited_keeps_metadata_on_graphql_scope() {
     assert_eq!(h.client.get_json::<u64>("/x").unwrap(), 1);
 }
 
+/// Larger than any `SystemTime` (seconds since the epoch) can represent.
+const HUGE: &str = "18446744073709551615";
+
+#[test]
+fn oversized_reset_on_success_is_dropped_without_panicking() {
+    let h = Harness::new();
+    h.transport.push(
+        Method::Get,
+        "/x",
+        ok_json(json!(1))
+            .with_header("x-ratelimit-reset", HUGE)
+            .with_header("x-ratelimit-remaining", "0")
+            .with_header("x-ratelimit-limit", "5000"),
+    );
+    let RestOutcome::Modified(resp) = h.client.rest(RestRequest::get("/x")).unwrap() else {
+        panic!("expected a 200");
+    };
+    assert_eq!(resp.body, json!(1));
+    assert_eq!(resp.rate_limit.reset, None);
+    // Sibling headers still parse.
+    assert_eq!(resp.rate_limit.remaining, Some(0));
+    assert_eq!(resp.rate_limit.limit, Some(5000));
+    // No reset, so no pre-emptive cooldown; the client stays usable.
+    assert!(h.client.take_rate_limit_transitions().is_empty());
+    assert!(h.client.rate_limit_cooldown().is_none());
+    h.transport.push(Method::Get, "/y", ok_json(json!(2)));
+    assert_eq!(h.client.get_json::<u64>("/y").unwrap(), 2);
+    assert_eq!(h.transport.request_count(), 2);
+}
+
+#[test]
+fn oversized_reset_on_403_is_not_primary_exhaustion() {
+    let h = Harness::new();
+    h.transport.push(
+        Method::Get,
+        "/x",
+        json_response(403, json!({"message": "Forbidden"}))
+            .with_header("x-ratelimit-reset", HUGE)
+            .with_header("x-ratelimit-remaining", "0"),
+    );
+    let err = h.client.get_json::<Value>("/x").unwrap_err();
+    assert!(matches!(err, GitHubApiError::Http(_)), "{err:?}");
+    assert_eq!(err.rate_limit().unwrap().reset, None);
+    h.transport.push(Method::Get, "/y", ok_json(json!(2)));
+    assert_eq!(h.client.get_json::<u64>("/y").unwrap(), 2);
+}
+
+#[test]
+fn oversized_retry_after_uses_the_60s_fallback_without_panicking() {
+    let h = Harness::new();
+    h.transport.push(
+        Method::Get,
+        "/x",
+        json_response(429, json!({"message": "slow down"}))
+            .with_header("retry-after", HUGE)
+            .with_header("x-ratelimit-remaining", "100"),
+    );
+    let err = h.client.get_json::<Value>("/x").unwrap_err();
+    let GitHubApiError::RateLimited(rl) = &err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(rl.origin(), RateLimitOrigin::Response);
+    assert_eq!(err.status(), Some(429));
+    let fallback = UNIX_EPOCH + Duration::from_secs(T0 + 60);
+    let cooldown = rl.cooldown();
+    assert_eq!(cooldown.scope, RateScope::Secondary);
+    assert_eq!(cooldown.kind, RateLimitKind::Secondary);
+    assert_eq!(cooldown.until, fallback);
+    // Same metadata as a malformed/tainted Retry-After: unusable value dropped.
+    assert_eq!(cooldown.cause, CooldownCause::RetryAfter { secs: None });
+    assert_eq!(cooldown.trigger.as_ref().unwrap().retry_after, None);
+    let snap = err.rate_limit().unwrap();
+    assert_eq!(snap.retry_after, None);
+    assert_eq!(snap.remaining, Some(100));
+    assert_eq!(err.retry_at(), Some(fallback));
+    assert!(
+        matches!(&h.client.take_rate_limit_transitions()[..], [RateLimitTransition::Entered(c)] if c.until == fallback)
+    );
+
+    // Still usable: refused locally during the fallback, then resumes.
+    let local = h.client.get_json::<Value>("/y").unwrap_err();
+    assert!(local.is_local_refusal());
+    assert_eq!(local.retry_at(), Some(fallback));
+    assert_eq!(h.transport.request_count(), 1);
+    h.clock.advance(Duration::from_secs(60));
+    h.transport.push(Method::Get, "/y", ok_json(json!(2)));
+    assert_eq!(h.client.get_json::<u64>("/y").unwrap(), 2);
+    assert!(h.client.rate_limit_cooldown().is_none());
+}
+
 #[test]
 fn not_modified_still_feeds_the_tracker() {
     let h = Harness::new();

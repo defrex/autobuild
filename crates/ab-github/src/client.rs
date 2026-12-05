@@ -627,6 +627,9 @@ impl GitHubClient {
             let json: Option<Value> = serde_json::from_slice(&resp.body).ok();
             let hints = raw_hints(&resp, json.as_ref(), graphql);
             let now = self.clock.now();
+            // Keep the retained snapshot consistent with the tracker's view of
+            // an unrepresentable `Retry-After` (dropped, 60s fallback).
+            let snapshot = snapshot.without_unusable_retry_after(now);
             let observation = lock(&self.tracker).observe(
                 now,
                 target.scope.clone(),

@@ -46,10 +46,25 @@ impl RateLimitSnapshot {
             limit: num("x-ratelimit-limit"),
             remaining: num("x-ratelimit-remaining"),
             used: num("x-ratelimit-used"),
-            reset: num("x-ratelimit-reset").map(|secs| UNIX_EPOCH + Duration::from_secs(secs)),
+            // An unrepresentable reset is invalid metadata and is dropped.
+            reset: num("x-ratelimit-reset")
+                .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs))),
             resource: get("x-ratelimit-resource").and_then(|v| SafeResource::parse(v.trim(), s)),
             retry_after: num("retry-after").map(Duration::from_secs),
         }
+    }
+
+    /// Drops a `Retry-After` that cannot be added to `now` (it would overflow
+    /// `SystemTime`), so it is treated exactly like a malformed or tainted
+    /// value: header present, value unusable, 60s fallback.
+    pub(crate) fn without_unusable_retry_after(mut self, now: SystemTime) -> Self {
+        if self
+            .retry_after
+            .is_some_and(|d| now.checked_add(d).is_none())
+        {
+            self.retry_after = None;
+        }
+        self
     }
 }
 
@@ -238,6 +253,10 @@ impl RateLimitTracker {
     }
 
     /// Classifies one response (rules 1–5) and updates cooldowns.
+    ///
+    /// A `Retry-After` too large to add to `now` is treated as unusable (60s
+    /// fallback, `secs: None`, and absent from the trigger snapshot), like a
+    /// malformed one; it never panics.
     pub fn observe(
         &mut self,
         now: SystemTime,
@@ -246,6 +265,7 @@ impl RateLimitTracker {
         snapshot: &RateLimitSnapshot,
         hints: ObserveHints,
     ) -> Observation {
+        let snapshot = &snapshot.clone().without_unusable_retry_after(now);
         let scope = snapshot
             .resource
             .as_ref()
@@ -256,12 +276,18 @@ impl RateLimitTracker {
 
         let opened = if limited && hints.retry_after_present {
             // Rule 1.
-            let secs = snapshot.retry_after.map(|d| d.as_secs());
-            let wait = snapshot.retry_after.unwrap_or(RETRY_AFTER_FALLBACK);
+            // `retry_after` is `None` or representable after normalization.
+            let usable = snapshot
+                .retry_after
+                .and_then(|d| now.checked_add(d).map(|until| (d.as_secs(), until)));
+            let (secs, until) = match usable {
+                Some((secs, until)) => (Some(secs), until),
+                None => (None, now + RETRY_AFTER_FALLBACK),
+            };
             Some((
                 RateScope::Secondary,
                 RateLimitKind::Secondary,
-                now + wait,
+                until,
                 CooldownCause::RetryAfter { secs },
             ))
         } else if limited && snapshot.remaining == Some(0) && snapshot.reset.is_some() {
@@ -507,6 +533,72 @@ mod tests {
             .unwrap();
         assert_eq!(c.until, t0() + Duration::from_secs(60));
         assert_eq!(c.cause, CooldownCause::RetryAfter { secs: None });
+    }
+
+    #[test]
+    fn oversized_reset_header_is_dropped() {
+        let s = Sanitizer::for_test(&[]);
+        let headers: Vec<(String, String)> = [
+            ("x-ratelimit-reset", "18446744073709551615"),
+            ("x-ratelimit-remaining", "0"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let snap = RateLimitSnapshot::from_headers(&headers, &s);
+        assert_eq!(snap.reset, None);
+        assert_eq!(snap.remaining, Some(0));
+    }
+
+    #[test]
+    fn oversized_retry_after_duration_falls_back_to_60s() {
+        let mut tr = RateLimitTracker::new();
+        for d in [Duration::MAX, Duration::from_secs(u64::MAX)] {
+            let (mut s, h) = retry(None);
+            s.retry_after = Some(d);
+            let c = tr
+                .observe(t0(), RateScope::Core, 429, &s, h)
+                .limited
+                .unwrap();
+            assert_eq!(c.scope, RateScope::Secondary);
+            assert_eq!(c.kind, RateLimitKind::Secondary);
+            assert_eq!(c.until, t0() + Duration::from_secs(60));
+            assert_eq!(c.cause, CooldownCause::RetryAfter { secs: None });
+            assert_eq!(c.trigger.unwrap().retry_after, None);
+        }
+        // The tracker remains usable: the cooldown is checkable, expires,
+        // clears once, and a later representable Retry-After is honored.
+        assert!(tr.check(t0(), &RateScope::Core).is_err());
+        let later = t0() + Duration::from_secs(60);
+        assert!(tr.check(later, &RateScope::Core).is_ok());
+        assert_eq!(tr.sweep(later).len(), 1);
+        let (s, h) = retry(Some(30));
+        let c = tr
+            .observe(later, RateScope::Core, 429, &s, h)
+            .limited
+            .unwrap();
+        assert_eq!(c.until, later + Duration::from_secs(30));
+        assert_eq!(c.cause, CooldownCause::RetryAfter { secs: Some(30) });
+    }
+
+    #[test]
+    fn representable_but_huge_retry_after_never_panics() {
+        // A far-future but representable Retry-After is honored, not dropped.
+        let mut tr = RateLimitTracker::new();
+        let (mut s, h) = retry(None);
+        let big = Duration::from_secs(10_000_000_000);
+        s.retry_after = Some(big);
+        let c = tr
+            .observe(t0(), RateScope::Core, 429, &s, h)
+            .limited
+            .unwrap();
+        assert_eq!(c.until, t0() + big);
+        assert_eq!(
+            c.cause,
+            CooldownCause::RetryAfter {
+                secs: Some(10_000_000_000)
+            }
+        );
     }
 
     #[test]
