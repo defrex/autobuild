@@ -10,6 +10,7 @@
 //! reads; every script is decoding-independent by construction (see the plan, §5.2).
 #![cfg(target_os = "linux")]
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -115,6 +116,11 @@ struct Opts<'a> {
     colorterm: bool,
     extra_args: &'a [&'a str],
     close_master_first: bool,
+    /// Extra child env, applied after the harness defaults (so it can override them).
+    env: Vec<(OsString, OsString)>,
+    env_remove: &'a [&'a str],
+    /// Directory placed first on the child's PATH.
+    path_prepend: Option<PathBuf>,
 }
 
 impl Default for Opts<'_> {
@@ -123,6 +129,9 @@ impl Default for Opts<'_> {
             colorterm: true,
             extra_args: &[],
             close_master_first: false,
+            env: Vec::new(),
+            env_remove: &[],
+            path_prepend: None,
         }
     }
 }
@@ -163,14 +172,12 @@ impl Session {
         let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
 
         let mut cmd = support::ab_command(&PathBuf::from(env!("CARGO_BIN_EXE_ab")), &root);
-        let path = match std::env::var_os("PATH") {
-            Some(p) => {
-                let mut v = vec![stub_path_dir().to_path_buf()];
-                v.extend(std::env::split_paths(&p));
-                std::env::join_paths(v).unwrap()
-            }
-            None => stub_path_dir().as_os_str().to_os_string(),
-        };
+        let mut dirs: Vec<PathBuf> = opts.path_prepend.iter().cloned().collect();
+        dirs.push(stub_path_dir().to_path_buf());
+        if let Some(p) = std::env::var_os("PATH") {
+            dirs.extend(std::env::split_paths(&p));
+        }
+        let path = std::env::join_paths(dirs).unwrap();
         cmd.arg("ui")
             .args(opts.extra_args)
             .env("PATH", path)
@@ -185,6 +192,10 @@ impl Session {
         if opts.colorterm {
             cmd.env("COLORTERM", "truecolor");
         }
+        for k in opts.env_remove {
+            cmd.env_remove(k);
+        }
+        cmd.envs(opts.env.iter().map(|(k, v)| (k, v)));
         // SAFETY: only async-signal-safe libc calls between fork and exec.
         unsafe {
             cmd.pre_exec(|| {
@@ -816,6 +827,203 @@ fn s14_exit_drain_is_bounded_under_input_flood() {
     assert!(st.success(), "S14: {st:?}");
     let bound = ctrl_c.max(q + ms(200)) + ms(250);
     assert!(at <= bound, "S14: exited {:?} after bound", at - bound);
+}
+
+#[test]
+fn s15_no_color_never_probes() {
+    let mut s = Session::start_with(Opts {
+        env: vec![("NO_COLOR".into(), "1".into())],
+        ..Opts::default()
+    });
+    s.first_frame();
+    s.type_keys(&[b"i", b"hello", b"\r"], 20);
+    sleep_ms(300);
+    s.quit(b"q");
+    s.assert_body("hello", "S15");
+    let (bytes, _) = s.output();
+    let has = |n: &[u8]| bytes.windows(n.len()).any(|w| w == n);
+    assert!(
+        !has(b"]11;?") && !has(b"]4;6;?"),
+        "S15: probe sent under NO_COLOR"
+    );
+}
+
+/// `(state, pgrp)` from `/proc/<pid>/stat`.
+fn proc_stat(pid: i32) -> Option<(char, i32)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(") ")?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let _ppid = fields.next()?;
+    Some((state, fields.next()?.parse().ok()?))
+}
+
+/// Non-zombie processes whose process group is `pgid`.
+fn group_members(pgid: i32) -> Vec<i32> {
+    let Ok(dir) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|&pid| matches!(proc_stat(pid), Some((st, pg)) if pg == pgid && st != 'Z'))
+        .collect()
+}
+
+fn read_pids(path: &Path) -> Vec<i32> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .split_inclusive('\n')
+        .filter(|l| l.ends_with('\n'))
+        .filter_map(|l| l.trim().parse().ok())
+        .collect()
+}
+
+/// SIGKILLs `pid` only if, pinned by a pidfd, it is still a live member of `pgid`. The pidfd
+/// rules out signalling a recycled pid; it does not prove the pgid is the historical group
+/// once its leader has been reaped, so only pgids this test recorded are swept.
+fn pidfd_kill_if_member(pid: i32, pgid: i32) {
+    // SAFETY: plain syscalls on a pid / an fd we own.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+    if fd < 0 {
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
+            eprintln!("pidfd_open unsupported; skipping cleanup of pid {pid}");
+        }
+        return;
+    }
+    if matches!(proc_stat(pid), Some((st, pg)) if pg == pgid && st != 'Z') {
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd,
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            );
+        }
+    }
+    unsafe {
+        libc::close(fd);
+    }
+}
+
+/// Best-effort cleanup (on `Drop`) of the groups whose leaders recorded themselves in
+/// `pidfile`, so a failing scenario never leaks fake clipboard tools.
+struct GroupKill {
+    pidfile: PathBuf,
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        for pgid in read_pids(&self.pidfile).into_iter().filter(|&p| p > 1) {
+            for _ in 0..3 {
+                let members = group_members(pgid);
+                if members.is_empty() {
+                    break;
+                }
+                for pid in members {
+                    pidfd_kill_if_member(pid, pgid);
+                }
+                sleep_ms(10);
+            }
+        }
+    }
+}
+
+/// Writes an executable via a child process so this (multi-threaded) test process never holds
+/// a writable fd to it that a concurrent fork could inherit (ETXTBSY, rust-lang/rust#114554).
+fn write_exec(path: &Path, script: &str) {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "_"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+/// T-57 regression: quitting while a clipboard image read is stuck (a fake `wl-paste` that
+/// ignores TERM and loops, with a TERM-ignoring child) leaves no process behind.
+#[test]
+fn s16_quit_kills_in_flight_clipboard_group() {
+    let dir = TempDir::new().unwrap();
+    let pidfile = dir.path().join("pids");
+    write_exec(
+        &dir.path().join("wl-paste"),
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+         *--list-types*) printf 'image/png\\ntext/plain\\n' ;;\n\
+         *image/png*) trap '' TERM; echo $$ >> \"$T57_PIDFILE\"; \
+         (trap '' TERM; while :; do sleep 0.05; done) & while :; do sleep 0.05; done ;;\n\
+         *) printf hi ;;\n\
+         esac\n",
+    );
+    let mut s = Session::start_with(Opts {
+        colorterm: false,
+        env: vec![
+            ("WAYLAND_DISPLAY".into(), "t57-fake".into()),
+            ("T57_PIDFILE".into(), pidfile.clone().into()),
+        ],
+        env_remove: &["DISPLAY", "WAYLAND_SOCKET"],
+        path_prepend: Some(dir.path().to_path_buf()),
+        ..Opts::default()
+    });
+    s.first_frame();
+    // Created before any key is sent, so the group is cleaned up even on failure.
+    let _kill = GroupKill {
+        pidfile: pidfile.clone(),
+    };
+    s.type_keys(&[b"i"], 50);
+    let t_v = s.write(b"\x16");
+
+    let deadline = Instant::now() + ms(1000);
+    let pgid = loop {
+        if let Some(&p) = read_pids(&pidfile).first() {
+            break p;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "S16: fake wl-paste image read never started"
+        );
+        sleep_ms(5);
+    };
+    let deadline = Instant::now() + ms(1000);
+    while group_members(pgid).len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "S16: fake tool's child never started"
+        );
+        sleep_ms(5);
+    }
+
+    s.type_keys(&[b"\x1b"], 50);
+    s.write(b"q");
+    let (st, t_exit) = s
+        .wait_exit(ms(2000))
+        .unwrap_or_else(|| panic!("S16: ab ui did not exit; {}", s.tail()));
+    assert!(st.success(), "S16: exit status {st:?}; {}", s.tail());
+    // Below the image step's 1.5s cap: the timeout path cannot be what killed the group.
+    assert!(
+        t_exit < t_v + ms(1400),
+        "S16: exit took {:?} after Ctrl+V",
+        t_exit - t_v
+    );
+    let deadline = Instant::now() + ms(1000);
+    loop {
+        let members = group_members(pgid);
+        if members.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "S16: clipboard tool group {pgid} survived quit: {members:?}"
+        );
+        sleep_ms(10);
+    }
 }
 
 /// Measures that probing adds no startup latency: spawn → first frame, with and without
