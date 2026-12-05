@@ -16,13 +16,15 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use chrono::Utc;
 
 use crate::board::lifecycle::{
     ApplyResult, Classified, CompletionInput, CompletionResult, HoldScope, OutcomeCause,
     RepairResult, ResumeContext, SessionSource, TurnOutcome,
 };
-use crate::board::{Board, TurnRun, now_rfc3339};
+use crate::board::{Board, TurnRun};
 use crate::config::{Config, artifacts_dir};
+use crate::duration_fmt::wall_clock_ms;
 use crate::runner::adapter_supports_resume;
 use crate::stream::{TurnFooter, read_authoritative_footer, read_transcript_sessions};
 
@@ -277,11 +279,16 @@ impl Reconciler<'_> {
                         req.id, turn.id, req.actor
                     ));
                     report.applied.push((req.id.clone(), turn.id.clone()));
-                    // Informational, after commit; the DB columns are authoritative.
-                    if let Some(path) = self.transcript_path(&turn) {
+                    // Informational, after commit; the DB columns are authoritative, so the
+                    // footer copies the finalized row's duration and end time.
+                    if let Some(path) = self.transcript_path(&turn)
+                        && let Some(row) = board.get_turn_run(&turn.id)?
+                    {
                         let _ = append_footer_if_missing(
                             &path,
                             &format!("assumed-dead (manual: {})", req.actor),
+                            row.duration_ms.unwrap_or(0).max(0) as u64,
+                            row.ended_at.as_deref().unwrap_or_default(),
                         );
                     }
                 }
@@ -336,11 +343,19 @@ impl Reconciler<'_> {
         let footer = path
             .as_deref()
             .and_then(|p| read_authoritative_footer(p).ok().flatten());
-        let (classified, duration_ms, note) = match &footer {
-            Some(f) => (f.classify(), f.duration_ms as i64, None),
+        // One finalization timestamp shared by the footer and the `turn_runs` row. An existing
+        // footer (the runner's, or ours from an attempt that crashed or was fenced before the
+        // DB commit) carries its own validated `ended`, so a retry reuses it rather than
+        // stamping a later time that would disagree with the footer's `duration_ms`.
+        let (classified, duration_ms, note, ended) = match &footer {
+            Some(f) => (f.classify(), f.duration_ms as i64, None, f.ended.clone()),
             None => {
+                // Wall-clock from launch to now (includes any supervisor downtime).
+                let ended_at = Utc::now();
+                let ended = ended_at.to_rfc3339();
+                let duration_ms = wall_clock_ms(&turn.started_at, ended_at);
                 if let Some(p) = path.as_deref() {
-                    let _ = append_footer_if_missing(p, "orphaned");
+                    let _ = append_footer_if_missing(p, "orphaned", duration_ms as u64, &ended);
                 }
                 (
                     Classified::new(
@@ -348,8 +363,9 @@ impl Reconciler<'_> {
                         Some(OutcomeCause::Orphaned),
                         Some(-1),
                     ),
-                    0,
+                    duration_ms,
                     Some("interrupted: orphaned".to_string()),
+                    ended,
                 )
             }
         };
@@ -381,7 +397,7 @@ impl Reconciler<'_> {
             resume_ctx: self.resume_ctx(board, turn)?,
             note,
         };
-        if let CompletionResult::Completed(summary) = board.complete_turn(&input)? {
+        if let CompletionResult::Completed(summary) = board.complete_turn_at(&input, &ended)? {
             let outcome = summary
                 .outcome
                 .map(|o| o.as_str().to_string())
@@ -402,10 +418,16 @@ impl Reconciler<'_> {
     }
 }
 
-/// Appends a reconciliation footer block (`interrupted: <value>`, `exit_code: -1`) unless the
-/// transcript already ends with a complete one. A partial last line is terminated first so the
-/// marker starts a line. Best effort: a missing transcript is left alone.
-pub fn append_footer_if_missing(path: &Path, interrupted: &str) -> Result<bool> {
+/// Appends a reconciliation footer block (`interrupted: <value>`, `exit_code: -1`, the given
+/// `duration_ms` and `ended`) unless the transcript already ends with a complete one. A partial
+/// last line is terminated first so the marker starts a line. Best effort: a missing transcript
+/// is left alone.
+pub fn append_footer_if_missing(
+    path: &Path,
+    interrupted: &str,
+    duration_ms: u64,
+    ended: &str,
+) -> Result<bool> {
     if !path.exists() || read_authoritative_footer(path)?.is_some() {
         return Ok(false);
     }
@@ -424,8 +446,8 @@ pub fn append_footer_if_missing(path: &Path, interrupted: &str) -> Result<bool> 
         cancel: None,
         exit_code: -1,
         timed_out: false,
-        duration_ms: 0,
-        ended: now_rfc3339(),
+        duration_ms,
+        ended: ended.to_string(),
         ..TurnFooter::default()
     };
     let mut block = String::new();

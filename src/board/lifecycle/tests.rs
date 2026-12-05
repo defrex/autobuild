@@ -590,12 +590,22 @@ fn complete(
     outcome: TurnOutcome,
     cause: Option<OutcomeCause>,
 ) -> CompletionResult {
+    complete_after(f, turn_id, outcome, cause, 1000)
+}
+
+fn complete_after(
+    f: &mut Fixture,
+    turn_id: &str,
+    outcome: TurnOutcome,
+    cause: Option<OutcomeCause>,
+    duration_ms: i64,
+) -> CompletionResult {
     f.board
         .complete_turn(&CompletionInput {
             coordinator_failure: None,
             turn_id: turn_id.into(),
             classified: Classified::new(outcome, cause, Some(0)),
-            duration_ms: 1000,
+            duration_ms,
             transcript_path: None,
             usage: None,
             tail_excerpt: String::new(),
@@ -605,6 +615,39 @@ fn complete(
             note: None,
         })
         .unwrap()
+}
+
+/// The specialist timeout notice reports the turn's real (truncated) run time, not a
+/// minute count clamped to `1m`.
+#[test]
+fn timeout_notice_reports_the_real_duration() {
+    for (turn, duration_ms, want) in [("t1", 3_000, "3s"), ("t2", 1_830_000, "30m30s")] {
+        let mut f = fixture();
+        let job = f
+            .board
+            .enqueue_specialist_job(&f.build_id, "coder", None, "work", true, false)
+            .unwrap();
+        launch_job(&mut f, &job, turn, None);
+        let CompletionResult::Completed(_) =
+            complete_after(&mut f, turn, TurnOutcome::TimedOut, None, duration_ms)
+        else {
+            panic!()
+        };
+        let body: String = f
+            .board
+            .conn()
+            .query_row(
+                "SELECT body FROM messages WHERE channel_id = 'build-alpha' AND body LIKE '%TIMED OUT%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            body.contains(&format!("TIMED OUT after {want} — ")),
+            "{body}"
+        );
+        assert!(!body.contains("after 1m"), "{body}");
+    }
 }
 
 fn specialist_done_count(board: &Board) -> i64 {

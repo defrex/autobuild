@@ -175,6 +175,7 @@ fn continuation_prompt_has_notice_assignment_delta_and_cross() {
     let p = compose_continuation_prompt(&ContinuationInput {
         prev_turn_id: "trn_old",
         cause: Some("shutdown"),
+        elapsed_ms: Some(2_112_000),
         ended_at: Some("2026-12-05T00:00:00Z"),
         new_turn_id: "trn_new",
         updated_assignment: Some("do the thing"),
@@ -182,7 +183,12 @@ fn continuation_prompt_has_notice_assignment_delta_and_cross() {
         cross_new: &cross,
         cross_already_delivered: &[3],
     });
-    assert!(p.contains("`trn_old` was interrupted (shutdown)"));
+    assert!(
+        p.contains(
+            "`trn_old` was interrupted (shutdown) after 35m12s (ended 2026-12-05T00:00:00Z). This is a new turn"
+        ),
+        "{p}"
+    );
     assert!(p.contains("AB_TURN_ID=trn_new"));
     assert!(p.contains("git status"));
     assert!(p.contains("## Updated Assignment\n\ndo the thing"));
@@ -203,6 +209,7 @@ fn continuation_prompt_bounds_delta_and_names_omitted_range() {
     let p = compose_continuation_prompt(&ContinuationInput {
         prev_turn_id: "a",
         cause: None,
+        elapsed_ms: None,
         ended_at: None,
         new_turn_id: "b",
         updated_assignment: None,
@@ -211,6 +218,8 @@ fn continuation_prompt_bounds_delta_and_names_omitted_range() {
         cross_already_delivered: &[],
     });
     assert!(p.contains("[#1]"));
+    assert!(p.contains("`a` was interrupted. This is a new turn"), "{p}");
+    assert!(!p.contains(" after ") && !p.contains("(ended "));
     assert!(p.contains("messages #2–#3 omitted for size"));
     assert!(p.len() < CONTINUATION_DELTA_MAX_BYTES + 2048);
 
@@ -219,6 +228,7 @@ fn continuation_prompt_bounds_delta_and_names_omitted_range() {
         ..ContinuationInput {
             prev_turn_id: "a",
             cause: None,
+            elapsed_ms: None,
             ended_at: None,
             new_turn_id: "b",
             updated_assignment: None,
@@ -645,6 +655,7 @@ fn specialist_continuation_delta_reports_more_unread_in_its_thread() {
     let prompt = compose_continuation_prompt(&ContinuationInput {
         prev_turn_id: "trn_a",
         cause: Some("timeout"),
+        elapsed_ms: None,
         ended_at: None,
         new_turn_id: "trn_b",
         updated_assignment: None,

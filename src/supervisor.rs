@@ -1212,6 +1212,7 @@ impl Supervisor {
                         &crate::resume::ContinuationInput {
                             prev_turn_id: &plan.candidate.id,
                             cause: plan.candidate.outcome_cause.as_deref(),
+                            elapsed_ms: plan.candidate.duration_ms,
                             ended_at: plan.candidate.ended_at.as_deref(),
                             new_turn_id: &turn_id,
                             updated_assignment: job
@@ -1712,6 +1713,7 @@ impl Supervisor {
                     crate::resume::compose_continuation_prompt(&crate::resume::ContinuationInput {
                         prev_turn_id: &plan.candidate.id,
                         cause: plan.candidate.outcome_cause.as_deref(),
+                        elapsed_ms: plan.candidate.duration_ms,
                         ended_at: plan.candidate.ended_at.as_deref(),
                         new_turn_id: &turn_id,
                         updated_assignment: None,
@@ -1955,6 +1957,7 @@ impl Supervisor {
                     crate::resume::compose_continuation_prompt(&crate::resume::ContinuationInput {
                         prev_turn_id: &plan.candidate.id,
                         cause: plan.candidate.outcome_cause.as_deref(),
+                        elapsed_ms: plan.candidate.duration_ms,
                         ended_at: plan.candidate.ended_at.as_deref(),
                         new_turn_id: &turn_id,
                         updated_assignment: None,

@@ -387,6 +387,87 @@ fn runner_cli_enforces_authority_validates_input_and_emits_json() {
     assert!(wakes(&board, "director").is_empty());
 }
 
+#[test]
+fn runner_override_accepts_resume_shell_forms_and_rounds_countdowns_up() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(&root, BASE_CONFIG);
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    user.init(false).unwrap();
+
+    user.runner_override("coder", "sh+resume:echo hi", None, &[], Some("30m"), None)
+        .unwrap();
+    user.runner_override("lead", "cmd+resume:/bin/true", None, &[], None, None)
+        .unwrap();
+    let err = user
+        .runner_override("default", "bogus", None, &[], None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(autobuild::config::RUNNER_SPEC_FORMS),
+        "unknown runner error lists every form: {err}"
+    );
+
+    // Human countdowns round up to the displayed unit: a fresh 30m TTL shows `30m`, not `29m`.
+    let human = ab(&root, "user", &["runner", "list"]);
+    let human = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        human.contains("coder → sh+resume:echo hi by user, expires in 30m"),
+        "{human}"
+    );
+    assert!(
+        human.contains("lead → cmd+resume:/bin/true by user, no expiry"),
+        "{human}"
+    );
+    let status = ab(&root, "user", &["status"]);
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(status.contains("expires in 30m"), "{status}");
+
+    let set = ab(
+        &root,
+        "user",
+        &[
+            "runner",
+            "override",
+            "coder",
+            "--runner",
+            "sh:echo hi",
+            "--ttl",
+            "2s",
+        ],
+    );
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let set = String::from_utf8_lossy(&set.stdout);
+    assert!(set.contains("expires in 2s"), "{set}");
+
+    // JSON carries the exact timestamp, never a rounded countdown.
+    let set = ab_json(
+        &root,
+        "user",
+        &[
+            "runner", "override", "coder", "--runner", "codex", "--ttl", "30m",
+        ],
+    );
+    let expires = set["override"]["expires_at"].as_str().unwrap();
+    let expires = chrono::DateTime::parse_from_rfc3339(expires).unwrap();
+    let created =
+        chrono::DateTime::parse_from_rfc3339(set["override"]["activated_at"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(expires - created, chrono::TimeDelta::minutes(30));
+    let list = ab_json(&root, "user", &["runner", "list"]);
+    let coder = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["scope"] == "coder")
+        .unwrap();
+    assert_eq!(coder["expires_at"], set["override"]["expires_at"]);
+}
+
 fn install_launch_fault(board: &Board, actor_like: &str) {
     board
         .conn()
@@ -561,6 +642,164 @@ fn interactive_capture_failure_releases_interactive_lease_and_leaves_pending_row
     let row = board.get_runner_override("director").unwrap().unwrap();
     assert!(row.is_pending());
     assert_eq!(row.expires_at, None);
+}
+
+/// A temp repo with a pending system `director` failover row selecting `runner`
+/// (`pending_ttl_seconds = 60`, `runner_override_rev:director = 1`).
+fn interactive_repo_with_pending(runner: &str) -> (TempDir, Board, Config) {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(&root, BASE_CONFIG);
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    user.init(false).unwrap();
+    let board = open_board(&root);
+    board
+        .conn()
+        .execute(
+            "INSERT INTO runner_overrides (scope, runner, set_by, reason, created_at, source_turn_id, pending_ttl_seconds)
+                 VALUES ('director', ?1, 'system', 'auto-failover', '2026-01-01T00:00:00+00:00', 'trn_p', 60)",
+            [runner],
+        )
+        .unwrap();
+    board
+        .conn()
+        .execute_batch(
+            "INSERT INTO counters (name, value) VALUES ('runner_override_rev:director', 1);",
+        )
+        .unwrap();
+    let cfg = Config::load(&root).unwrap();
+    (tmp, board, cfg)
+}
+
+fn assert_pending_and_lease_released(board: &Board) {
+    let row = board.get_runner_override("director").unwrap().unwrap();
+    assert!(row.is_pending(), "{row:?}");
+    assert_eq!(row.activated_at, None);
+    assert_eq!(row.expires_at, None);
+    assert_eq!(board.runner_override_rev("director").unwrap(), 1);
+    assert!(
+        board
+            .get_active_lease("director:interactive")
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A directory holding an executable fake `claude` running `body`.
+fn fake_claude_dir(body: &str) -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("claude");
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// The injected fault disposes of the activation transaction and errors instead of committing:
+/// it exercises the rollback → kill/reap → lease-release cleanup order after a real spawn, not a
+/// real SQLite COMMIT failure.
+#[test]
+fn interactive_commit_failure_kills_and_reaps_child_and_rolls_back() {
+    let (tmp, mut board, cfg) = interactive_repo_with_pending("claude");
+    let bin = fake_claude_dir("exec /bin/sleep 30");
+    let mut pid = None;
+    let mut record = |p: u32| pid = Some(p);
+    let mut hooks = autobuild::runner::InteractiveLaunchHooks {
+        path_override: Some(bin.path().as_os_str().to_owned()),
+        fail_commit: true,
+        on_spawn: Some(&mut record),
+    };
+    let start = Instant::now();
+    let err = autobuild::runner::launch_interactive_director_with(
+        tmp.path(),
+        &cfg,
+        &mut board,
+        &mut hooks,
+    )
+    .unwrap_err();
+    let elapsed = start.elapsed();
+    drop(hooks);
+    let msg = format!("{err:#}");
+    assert!(msg.contains("injected commit fault"), "{msg}");
+    assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
+    let pid = pid.expect("fake claude was spawned") as libc::pid_t;
+    // The guard already waited on the child: it is neither running nor a zombie we could reap.
+    let rc = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    assert_eq!(rc, -1, "child {pid} was not reaped");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    assert_pending_and_lease_released(&board);
+}
+
+#[test]
+fn interactive_unsupported_runner_leaves_pending_row_and_releases_lease() {
+    let (tmp, mut board, cfg) = interactive_repo_with_pending("sh:echo hi");
+    let err =
+        autobuild::runner::launch_interactive_director(tmp.path(), &cfg, &mut board).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("unsupported interactive director runner `sh:echo hi`"),
+        "{msg}"
+    );
+    assert_pending_and_lease_released(&board);
+}
+
+#[test]
+fn interactive_spawn_failure_leaves_pending_row_and_releases_lease() {
+    let (tmp, mut board, cfg) = interactive_repo_with_pending("claude");
+    let empty = TempDir::new().unwrap();
+    let mut hooks = autobuild::runner::InteractiveLaunchHooks {
+        path_override: Some(empty.path().as_os_str().to_owned()),
+        ..Default::default()
+    };
+    let err = autobuild::runner::launch_interactive_director_with(
+        tmp.path(),
+        &cfg,
+        &mut board,
+        &mut hooks,
+    )
+    .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("failed to launch interactive director `claude`"),
+        "{msg}"
+    );
+    assert_pending_and_lease_released(&board);
+}
+
+#[test]
+fn interactive_launch_activates_after_spawn() {
+    let (tmp, mut board, cfg) = interactive_repo_with_pending("claude");
+    let bin = fake_claude_dir("exit 7");
+    let mut hooks = autobuild::runner::InteractiveLaunchHooks {
+        path_override: Some(bin.path().as_os_str().to_owned()),
+        ..Default::default()
+    };
+    let code = autobuild::runner::launch_interactive_director_with(
+        tmp.path(),
+        &cfg,
+        &mut board,
+        &mut hooks,
+    )
+    .unwrap();
+    assert_eq!(code, 7);
+    let row = board.get_runner_override("director").unwrap().unwrap();
+    assert!(!row.is_pending());
+    let ts = |s: Option<&str>| chrono::DateTime::parse_from_rfc3339(s.unwrap()).unwrap();
+    let activated = ts(row.activated_at.as_deref());
+    let expires = ts(row.expires_at.as_deref());
+    assert_eq!((expires - activated).num_seconds(), 60);
+    assert!((expires.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds() <= 60);
+    // Activation does not bump the scope revision.
+    assert_eq!(board.runner_override_rev("director").unwrap(), 1);
+    assert!(
+        board
+            .get_active_lease("director:interactive")
+            .unwrap()
+            .is_none()
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

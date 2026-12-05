@@ -780,15 +780,46 @@ impl Board {
     /// Same capture as [`Board::begin_turn_launch`] for the interactive `ab director` session
     /// (no `turn_runs` row): honours the `director` override and activates a pending failover row
     /// (the "first Director launch"), but never fails over.
-    pub fn capture_interactive_director_launch(
+    ///
+    /// `launch` runs inside the same write transaction with the captured runner; the
+    /// activation commits only if it returns `Ok`. A `launch` error drops the transaction, which
+    /// rolls back, so a pending row stays pending (no `activated_at`/`expires_at`, no revision
+    /// bump) and its cooldown TTL does not start.
+    ///
+    /// Contract: if the commit itself fails, the transaction is disposed of (rusqlite attempts a
+    /// rollback) before `T` is dropped, and `T` is dropped before this returns — so `T`'s `Drop`
+    /// must undo the launch.
+    pub fn capture_interactive_director_launch_with<T>(
         &mut self,
         config_runner: &ResolvedRoleRunner,
-    ) -> Result<(EffectiveRunner, bool)> {
+        launch: impl FnOnce(&EffectiveRunner) -> Result<T>,
+    ) -> Result<(EffectiveRunner, bool, T)> {
+        self.capture_interactive_director_launch_with_commit(config_runner, launch, |tx| {
+            Ok(tx.commit()?)
+        })
+    }
+
+    /// [`Board::capture_interactive_director_launch_with`] with an injectable commit step: a
+    /// fault-injection seam for tests. Production always commits with `tx.commit()`.
+    #[doc(hidden)]
+    pub fn capture_interactive_director_launch_with_commit<T>(
+        &mut self,
+        config_runner: &ResolvedRoleRunner,
+        launch: impl FnOnce(&EffectiveRunner) -> Result<T>,
+        commit: impl FnOnce(Transaction<'_>) -> Result<()>,
+    ) -> Result<(EffectiveRunner, bool, T)> {
         let tx = self.write_tx()?;
-        let res =
+        let (effective, activated) =
             Self::capture_effective_runner_tx(&tx, DIRECTOR_SCOPE, config_runner, Utc::now())?;
-        tx.commit()?;
-        Ok(res)
+        // On error `tx` is dropped here, rolling back the activation.
+        let value = launch(&effective)?;
+        if let Err(err) = commit(tx) {
+            // `commit` consumed (and thereby disposed of) the transaction; only now undo the
+            // launch.
+            drop(value);
+            return Err(err.context("failed to commit interactive director activation"));
+        }
+        Ok((effective, activated, value))
     }
 
     // --- Notice helpers ---
@@ -1448,11 +1479,14 @@ mod tests {
     fn interactive_capture_activates_pending_row_without_turn_run() {
         let (_d, mut board) = temp_board();
         insert_pending_director(&mut board, "codex", 120, "trn_primary");
-        let (eff, activated) = board
-            .capture_interactive_director_launch(&cfg_runner("claude", None))
+        let (eff, activated, launched) = board
+            .capture_interactive_director_launch_with(&cfg_runner("claude", None), |eff| {
+                Ok(eff.runner.runner.clone())
+            })
             .unwrap();
         assert!(activated);
         assert_eq!(eff.runner.runner, "codex");
+        assert_eq!(launched, "codex");
         let row = board.get_runner_override("director").unwrap().unwrap();
         let act = parse(row.activated_at.as_deref().unwrap());
         assert_eq!(
@@ -1460,6 +1494,93 @@ mod tests {
             120
         );
         assert!(board.list_turn_runs(None, 10).unwrap().is_empty());
+    }
+
+    fn assert_still_pending(board: &Board, rev: i64) {
+        let row = board.get_runner_override("director").unwrap().unwrap();
+        assert!(row.is_pending());
+        assert_eq!(row.activated_at, None);
+        assert_eq!(row.expires_at, None);
+        assert_eq!(board.runner_override_rev("director").unwrap(), rev);
+    }
+
+    #[test]
+    fn interactive_launch_failure_leaves_pending_row_pending() {
+        let (_d, mut board) = temp_board();
+        let cfg = cfg_runner("claude", None);
+        insert_pending_director(&mut board, "sh:echo hi", 60, "trn_primary");
+        let rev = board.runner_override_rev("director").unwrap();
+        for _ in 0..2 {
+            let err = board
+                .capture_interactive_director_launch_with(&cfg, |eff| -> Result<()> {
+                    bail!("cannot launch `{}`", eff.runner.runner)
+                })
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("cannot launch `sh:echo hi`"));
+            assert_still_pending(&board, rev);
+        }
+
+        // The next good launch activates it with the full TTL.
+        let before = Utc::now();
+        let (_, activated, ()) = board
+            .capture_interactive_director_launch_with(&cfg, |_| Ok(()))
+            .unwrap();
+        assert!(activated);
+        let row = board.get_runner_override("director").unwrap().unwrap();
+        let act = parse(row.activated_at.as_deref().unwrap());
+        assert!(act >= before - ChronoDuration::seconds(1));
+        assert_eq!(
+            (parse(row.expires_at.as_deref().unwrap()) - act).num_seconds(),
+            60
+        );
+    }
+
+    /// Records when it is dropped (relative to the transaction's disposal).
+    #[derive(Debug)]
+    struct DropProbe(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("launch dropped");
+        }
+    }
+
+    /// The injected fault disposes of the transaction and errors without a real SQLite COMMIT:
+    /// it proves the rollback-before-cleanup ordering and that the launch value is dropped, not
+    /// how SQLite behaves when a real COMMIT fails.
+    #[test]
+    fn interactive_commit_fault_drops_launch_after_rollback() {
+        let (_d, mut board) = temp_board();
+        let cfg = cfg_runner("claude", None);
+        insert_pending_director(&mut board, "codex", 60, "trn_primary");
+        let rev = board.runner_override_rev("director").unwrap();
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let err = board
+            .capture_interactive_director_launch_with_commit(
+                &cfg,
+                |_| Ok(DropProbe(log.clone())),
+                |tx| {
+                    drop(tx);
+                    log.borrow_mut().push("tx disposed");
+                    bail!("injected commit fault")
+                },
+            )
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("injected commit fault"), "{msg}");
+        assert!(msg.contains("failed to commit interactive director activation"));
+        assert_eq!(*log.borrow(), vec!["tx disposed", "launch dropped"]);
+        assert_still_pending(&board, rev);
+
+        let (_, activated, _probe) = board
+            .capture_interactive_director_launch_with(&cfg, |_| Ok(DropProbe(log.clone())))
+            .unwrap();
+        assert!(activated);
+        let row = board.get_runner_override("director").unwrap().unwrap();
+        let act = parse(row.activated_at.as_deref().unwrap());
+        assert_eq!(
+            (parse(row.expires_at.as_deref().unwrap()) - act).num_seconds(),
+            60
+        );
     }
 
     const PRE_OVERRIDES_TURN_RUNS: &str = r#"

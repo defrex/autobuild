@@ -1587,7 +1587,18 @@ pub enum CompletionResult {
 impl Board {
     /// The idempotent completion transaction (runtime.md §2 outcome tables).
     pub fn complete_turn(&mut self, input: &CompletionInput) -> Result<CompletionResult> {
-        let now = now_rfc3339();
+        self.complete_turn_at(input, &now_rfc3339())
+    }
+
+    /// [`Board::complete_turn`] with an explicit finalization timestamp (`ended_at` and the
+    /// transaction's other `now` stamps), so a caller that also writes a transcript footer can
+    /// make both agree.
+    pub fn complete_turn_at(
+        &mut self,
+        input: &CompletionInput,
+        now: &str,
+    ) -> Result<CompletionResult> {
+        let now = now.to_string();
         let tx = self.write_tx()?;
         if !supervisor_guard_tx(&tx, input.supervisor_holder.as_deref())? {
             return Ok(CompletionResult::Fenced);
@@ -1887,7 +1898,7 @@ fn apply_specialist_outcome_tx(
             ),
         },
         TurnOutcome::TimedOut => {
-            let mins = (input.duration_ms.max(0) / 60_000).max(1);
+            let elapsed = crate::duration_fmt::format_elapsed_ms(input.duration_ms);
             let resumable = match resume_check(&finalized) {
                 Ok(()) => format!(
                     "native session resumable: `ab spawn {role}` resumes it, `ab spawn {role} --fresh` starts over",
@@ -1901,7 +1912,7 @@ fn apply_specialist_outcome_tx(
             Plan::Terminal {
                 status: "interrupted",
                 notice: Some(format!(
-                    "Specialist `{}` ({}) TIMED OUT after {mins}m — {resumable}.{transcript_note}",
+                    "Specialist `{}` ({}) TIMED OUT after {elapsed} — {resumable}.{transcript_note}",
                     job.role, job.id
                 )),
             }
@@ -2542,7 +2553,8 @@ impl Board {
         resume_ctx: Option<ResumeContext>,
         guard: Option<&str>,
     ) -> Result<ApplyResult> {
-        let now = now_rfc3339();
+        let now_at = Utc::now();
+        let now = now_at.to_rfc3339();
         let tx = self.write_tx()?;
         if !supervisor_guard_tx(&tx, guard)? {
             return Ok(ApplyResult::Fenced);
@@ -2578,11 +2590,21 @@ impl Board {
             "unknown_reasons": unknown_reasons,
         })
         .to_string();
+        // Wall-clock from launch to this reconciliation (includes any supervisor downtime).
+        let duration_ms = tx
+            .query_row(
+                "SELECT started_at FROM turn_runs WHERE id = ?1",
+                params![req.turn_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|started| crate::duration_fmt::wall_clock_ms(&started, now_at))
+            .unwrap_or(0);
         let changed = tx.execute(
             "UPDATE turn_runs SET ended_at = ?2, outcome = 'interrupted', outcome_cause = 'assumed-dead',
-                 exit_code = -1, reconcile_note = ?3, reconcile_hold = NULL
+                 exit_code = -1, duration_ms = ?4, reconcile_note = ?3, reconcile_hold = NULL
              WHERE id = ?1 AND ended_at IS NULL AND reconcile_hold IS NOT NULL",
-            params![req.turn_id, now, note],
+            params![req.turn_id, now, note, duration_ms],
         )?;
         if changed != 1 {
             // Dropping `tx` rolls back the request CAS too.
@@ -2597,7 +2619,7 @@ impl Board {
                 Some(OutcomeCause::AssumedDead),
                 Some(-1),
             ),
-            duration_ms: 0,
+            duration_ms,
             transcript_path: None,
             usage: None,
             tail_excerpt: String::new(),
