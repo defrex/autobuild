@@ -13,11 +13,12 @@ use uuid::Uuid;
 use crate::board::health::{HEALTH_CHECK_REASON, TicketSourceScope};
 use crate::board::lifecycle::{
     Classified, CompletionInput, CompletionResult, CoordinatorFailure, DirectorFailureContext,
-    LaunchRefusal, LaunchSpec, OutcomeCause, ProcessIdentity, PromptDelivery, ResumeChoice,
-    ResumeContext, RunnerCapture, SessionSource, SpecialistLaunch, TurnOutcome,
+    DirectorFallbackSnapshot, LaunchRefusal, LaunchSpec, OutcomeCause, ProcessIdentity,
+    PromptDelivery, ResumeChoice, ResumeContext, RunnerCapture, SessionSource, SpecialistLaunch,
+    TurnOutcome,
 };
 use crate::board::{
-    Board, Build, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, SpecialistJob,
+    Board, Build, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, RunnerOverride, SpecialistJob,
     build_channel_id, new_turn_id, now_rfc3339, turn_transcript_rel_path,
 };
 use crate::config::{
@@ -1278,6 +1279,7 @@ impl Supervisor {
                     role: &job.role,
                     config_runner: &config_runner,
                     expected: &runner_cfg,
+                    director_fallback: None,
                 }),
                 review_turns_interval: self.config.runtime.review_turns_interval,
             };
@@ -1763,6 +1765,7 @@ impl Supervisor {
                 role: "lead",
                 config_runner: &config_runner,
                 expected: &runner_cfg,
+                director_fallback: None,
             }),
             review_turns_interval: self.config.runtime.review_turns_interval,
         };
@@ -2024,6 +2027,11 @@ impl Supervisor {
         let resume_choice = resume_variant
             .as_ref()
             .and_then(|(_, d, plan)| resume_choice_for(&plan.mode, d, true));
+        // [D6] In-flight turns keep the fallback/cooldown they launched with. The same snapshot
+        // is persisted with the launch capture (T-58) so recovery cannot disagree with the
+        // worker under a hot reload.
+        let fallback = self.config.director.fallback.clone();
+        let cooldown_seconds = self.config.director.fallback_cooldown_seconds;
         let spec = LaunchSpec {
             turn_id: &turn_id,
             actor: &target,
@@ -2044,6 +2052,10 @@ impl Supervisor {
                 role: "director",
                 config_runner: &config_runner,
                 expected: &runner_cfg,
+                director_fallback: Some(DirectorFallbackSnapshot {
+                    fallback: fallback.as_ref(),
+                    cooldown_seconds,
+                }),
             }),
             review_turns_interval: 0,
         };
@@ -2121,9 +2133,6 @@ impl Supervisor {
         ));
         let repo_root = self.repo_root.clone();
         let timeout_seconds = req.timeout_seconds;
-        // [D6] In-flight turns keep the fallback/cooldown they launched with.
-        let fallback = self.config.director.fallback.clone();
-        let cooldown_seconds = self.config.director.fallback_cooldown_seconds;
         let transcript_rel = turn_run
             .transcript_path
             .clone()
@@ -2193,6 +2202,7 @@ fn completion_input(
             transcript_path: Some(out.transcript_rel_path),
             usage: Some(out.usage),
             tail_excerpt: out.tail_excerpt,
+            primary_tail_excerpt: String::new(),
             error: None,
             supervisor_holder,
             resume_ctx,
@@ -2214,6 +2224,7 @@ fn completion_input(
             transcript_path: None,
             usage: None,
             tail_excerpt: String::new(),
+            primary_tail_excerpt: String::new(),
             error: Some(format!("{err:#}")),
             supervisor_holder,
             resume_ctx,
@@ -2716,20 +2727,30 @@ fn primary_failure_snippet(board: &Board, repo_root: &Path, effective: &Effectiv
     let Some(sel) = effective.selected_override.as_ref() else {
         return String::new();
     };
-    let tail = sel
-        .source_turn_id
+    let tail = primary_failure_tail(board, repo_root, sel);
+    if tail.trim().is_empty() {
+        failure_snippet(Some(&sel.reason), "")
+    } else {
+        failure_snippet(None, &tail)
+    }
+}
+
+/// Transcript tail of the primary Director turn a fallback override failed over from (its
+/// `source_turn_id`); empty when that turn or its transcript is gone. Shared by the live worker
+/// and recovery (T-58).
+pub(crate) fn primary_failure_tail(
+    board: &Board,
+    repo_root: &Path,
+    sel: &RunnerOverride,
+) -> String {
+    sel.source_turn_id
         .as_deref()
         .and_then(|id| board.get_turn_run(id).ok().flatten())
         .and_then(|t| t.transcript_path)
         .map(|rel| {
             transcript_failure_tail(&artifacts_dir(repo_root).join(rel), FAILURE_TAIL_MAX_BYTES)
         })
-        .unwrap_or_default();
-    if tail.trim().is_empty() {
-        failure_snippet(Some(&sel.reason), "")
-    } else {
-        failure_snippet(None, &tail)
-    }
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

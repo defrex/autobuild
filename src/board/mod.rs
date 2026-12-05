@@ -171,6 +171,8 @@ const TURN_RUN_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
     ("proc_boot_id", "TEXT"),
     ("reconcile_hold", "TEXT"),
     ("reconcile_note", "TEXT"),
+    // T-58: versioned JSON launch facts of a reactive Director turn (`DirectorLaunchFacts`).
+    ("director_launch", "TEXT"),
 ];
 
 /// Nullable additive `builds` columns (T-63 forge PR linkage, `docs/design/forge.md` §3.1).
@@ -1303,6 +1305,10 @@ pub struct TurnRun {
     /// Runner override scope this turn launched with (`None` when it used `autobuild.toml`).
     #[serde(default)]
     pub override_scope: Option<String>,
+    /// Reactive Director only: versioned JSON [`failover::DirectorLaunchFacts`] persisted at
+    /// launch (T-58). Kept out of service/UI snapshots.
+    #[serde(default, skip_serializing)]
+    pub director_launch: Option<String>,
 }
 
 /// An ephemeral Board-backed runner override (ADR 009).

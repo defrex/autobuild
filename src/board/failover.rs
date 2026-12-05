@@ -8,22 +8,110 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 
 use super::overrides::{
     is_system_director_override, override_notice_options, rfc3339_plus_seconds,
     runner_override_rev_counter,
 };
 use super::{Board, PostOptions, RunnerOverride, TurnUsage};
-use crate::config::DirectorFallbackConfig;
+use crate::config::{DirectorFallbackConfig, MAX_LEASE_TTL_SECONDS, ResolvedRoleRunner};
 use crate::runner_overrides::{
-    DIRECTOR_FALLBACK_HOLD_LEASE, DIRECTOR_SCOPE, EffectiveRunner, SYSTEM_SET_BY, describe_runner,
-    format_duration_short,
+    DIRECTOR_FALLBACK_HOLD_LEASE, DIRECTOR_SCOPE, EffectiveRunner, RunnerSource, SYSTEM_SET_BY,
+    describe_runner, format_duration_short,
 };
 use crate::stream::fenced_block;
 
 /// Note on the one-shot cooldown timer set when the Director gives up.
 pub const DIRECTOR_COOLDOWN_TIMER_NOTE: &str =
     "Director fallback cooldown elapsed — retrying Director";
+
+/// Current [`DirectorLaunchFacts`] format version.
+pub const DIRECTOR_LAUNCH_FACTS_VERSION: u32 = 1;
+
+/// Launch facts of a reactive Director turn, persisted as versioned JSON in
+/// `turn_runs.director_launch` inside the launch transaction (T-58). Recovery and `ab build
+/// reconcile` rebuild the launch capture and the `[director.fallback]` / cooldown snapshot from
+/// them, so a recovered failed Director turn gets the same Superseded / FailedOver / GaveUp
+/// transition as a live completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectorLaunchFacts {
+    pub v: u32,
+    pub runner: String,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The full selected override row (post-activation). `RunnerSource` is derived from it.
+    pub selected_override: Option<RunnerOverride>,
+    /// Revision of the `director` scope captured with the selection.
+    pub scope_rev: i64,
+    /// `[director.fallback]` snapshotted at launch.
+    pub fallback: Option<DirectorFallbackConfig>,
+    /// `fallback_cooldown_seconds` snapshotted at launch.
+    pub cooldown_seconds: u64,
+}
+
+impl DirectorLaunchFacts {
+    pub fn new(
+        effective: &EffectiveRunner,
+        fallback: Option<&DirectorFallbackConfig>,
+        cooldown_seconds: u64,
+    ) -> Self {
+        Self {
+            v: DIRECTOR_LAUNCH_FACTS_VERSION,
+            runner: effective.runner.runner.clone(),
+            model: effective.runner.model.clone(),
+            args: effective.runner.args.clone(),
+            selected_override: effective.selected_override.clone(),
+            scope_rev: effective.scope_rev,
+            fallback: fallback.cloned(),
+            cooldown_seconds,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("DirectorLaunchFacts serializes")
+    }
+
+    /// Fail-soft parse: `None` for malformed JSON, an unknown version, or facts the failover
+    /// transaction could not apply (an empty runner, or a cooldown outside the configured
+    /// `1..=MAX_LEASE_TTL_SECONDS` range, which could not produce a valid retry timestamp).
+    /// Callers treat `None` as a legacy row; it is never an error, so corrupt facts cannot wedge
+    /// reconciliation.
+    pub fn parse(s: &str) -> Option<Self> {
+        let facts: Self = serde_json::from_str(s).ok()?;
+        let valid = facts.v == DIRECTOR_LAUNCH_FACTS_VERSION
+            && !facts.runner.trim().is_empty()
+            && facts
+                .fallback
+                .as_ref()
+                .is_none_or(|fb| !fb.runner.trim().is_empty())
+            && (1..=MAX_LEASE_TTL_SECONDS as u64).contains(&facts.cooldown_seconds);
+        valid.then_some(facts)
+    }
+
+    /// Rebuilds the launch capture. `source` derives from `selected_override` exactly as
+    /// [`crate::runner_overrides::apply_override`] does.
+    pub fn effective(&self) -> EffectiveRunner {
+        let source = match &self.selected_override {
+            Some(o) => RunnerSource::Override {
+                scope: o.scope.clone(),
+                set_by: o.set_by.clone(),
+            },
+            None => RunnerSource::Config,
+        };
+        EffectiveRunner {
+            runner: ResolvedRoleRunner {
+                runner: self.runner.clone(),
+                model: self.model.clone(),
+                args: self.args.clone(),
+            },
+            source,
+            selected_override: self.selected_override.clone(),
+            scope_rev: self.scope_rev,
+        }
+    }
+}
 
 /// Terminal facts about a finished (or failed-to-launch) turn.
 #[derive(Debug, Clone, Copy)]
@@ -675,6 +763,103 @@ mod tests {
     }
     fn is_superseded(o: &DirectorFailureOutcome) -> bool {
         matches!(o, DirectorFailureOutcome::Superseded)
+    }
+
+    fn facts_json(edit: impl FnOnce(&mut serde_json::Value)) -> String {
+        let mut v = serde_json::to_value(DirectorLaunchFacts {
+            v: DIRECTOR_LAUNCH_FACTS_VERSION,
+            runner: "sh:primary".into(),
+            model: None,
+            args: vec![],
+            selected_override: None,
+            scope_rev: 3,
+            fallback: Some(fallback_cfg()),
+            cooldown_seconds: 1800,
+        })
+        .unwrap();
+        edit(&mut v);
+        v.to_string()
+    }
+
+    #[test]
+    fn director_launch_facts_roundtrip_and_rebuild_the_capture() {
+        let (_d, mut board) = temp_board();
+        let l = launch_director(&mut board, "trn_primary");
+        let fb = fallback_cfg();
+        let facts = DirectorLaunchFacts::new(&l.effective, Some(&fb), 1800);
+        let json = facts.to_json();
+        assert_eq!(DirectorLaunchFacts::parse(&json), Some(facts.clone()));
+        // Config source when nothing was selected.
+        let e = facts.effective();
+        assert_eq!(e, l.effective);
+        assert_eq!(e.source, RunnerSource::Config);
+        assert!(!e.is_director_fallback());
+
+        // A failover row: the rebuilt capture is the system fallback attempt.
+        fail(&mut board, &l, Some(&fb), 60, "PRIMARY_DOWN").unwrap();
+        let fbl = launch_director(&mut board, "trn_fallback");
+        let facts = DirectorLaunchFacts::new(&fbl.effective, Some(&fb), 60);
+        let e = DirectorLaunchFacts::parse(&facts.to_json())
+            .unwrap()
+            .effective();
+        assert_eq!(e, fbl.effective);
+        assert!(e.is_director_fallback());
+        assert_eq!(
+            e.source,
+            RunnerSource::Override {
+                scope: "director".into(),
+                set_by: SYSTEM_SET_BY.into()
+            }
+        );
+
+        // A human-selected row.
+        let (_d, mut board) = temp_board();
+        board
+            .set_runner_override(
+                &NewRunnerOverride {
+                    scope: "director".into(),
+                    runner: "sh:human".into(),
+                    model: Some("m".into()),
+                    args: vec!["-x".into()],
+                    ttl_seconds: None,
+                    reason: String::new(),
+                },
+                "user",
+            )
+            .unwrap();
+        let hl = launch_director(&mut board, "trn_h");
+        let e = DirectorLaunchFacts::new(&hl.effective, None, 60).effective();
+        assert_eq!(e, hl.effective);
+        assert!(!e.is_director_fallback());
+        assert_eq!(e.runner.runner, "sh:human");
+    }
+
+    #[test]
+    fn director_launch_facts_parse_is_fail_soft() {
+        assert!(DirectorLaunchFacts::parse(&facts_json(|_| {})).is_some());
+        let bad = [
+            "{bad".to_string(),
+            String::new(),
+            "null".to_string(),
+            facts_json(|v| v["v"] = 2.into()),
+            facts_json(|v| v["v"] = 0.into()),
+            facts_json(|v| v["runner"] = "".into()),
+            facts_json(|v| v["fallback"]["runner"] = " ".into()),
+            facts_json(|v| v["cooldown_seconds"] = 0.into()),
+            facts_json(|v| v["cooldown_seconds"] = (MAX_LEASE_TTL_SECONDS as u64 + 1).into()),
+            facts_json(|v| v["cooldown_seconds"] = u64::MAX.into()),
+            facts_json(|v| v["cooldown_seconds"] = (-5).into()),
+            facts_json(|v| {
+                v.as_object_mut().unwrap().remove("scope_rev");
+            }),
+        ];
+        for s in bad {
+            assert_eq!(DirectorLaunchFacts::parse(&s), None, "{s}");
+        }
+        // The configured maximum still produces a valid retry timestamp.
+        let max = facts_json(|v| v["cooldown_seconds"] = (MAX_LEASE_TTL_SECONDS as u64).into());
+        let facts = DirectorLaunchFacts::parse(&max).unwrap();
+        rfc3339_plus_seconds(Utc::now(), facts.cooldown_seconds as i64).unwrap();
     }
 
     #[test]

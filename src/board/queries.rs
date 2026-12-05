@@ -742,6 +742,7 @@ pub(crate) fn row_to_turn_run(row: &Row<'_>) -> rusqlite::Result<TurnRun> {
         cached_tokens: row.get("cached_tokens")?,
         total_tokens: row.get("total_tokens")?,
         override_scope: row.get("override_scope")?,
+        director_launch: row.get("director_launch")?,
         outcome: row.get("outcome")?,
         outcome_cause: row.get("outcome_cause")?,
         runner_session_id: row.get("runner_session_id")?,

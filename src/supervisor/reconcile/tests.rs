@@ -10,9 +10,11 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::board::lifecycle::{
-    LaunchSpec, ProcessIdentity, PromptDelivery, SessionSource, SpecialistLaunch,
+    DirectorFallbackSnapshot, LaunchSpec, ProcessIdentity, PromptDelivery, RunnerCapture,
+    SessionSource, SpecialistLaunch,
 };
 use crate::board::now_rfc3339;
+use crate::config::DirectorFallbackConfig;
 use crate::supervisor::orphan::RecordingSignaller;
 use crate::supervisor::orphan::tests::{Entry, Fixture, ME, TURN, p};
 
@@ -1298,6 +1300,39 @@ impl Env {
         session: Option<&str>,
         resumed_from: Option<&str>,
     ) -> Vec<i64> {
+        self.coordinator_turn_captured(actor, turn_id, pgid, session, resumed_from, None)
+    }
+
+    /// [`Env::coordinator_turn`] for a reactive Director launched through the runner capture with
+    /// a persisted `[director.fallback]` / cooldown snapshot (T-58 launch facts).
+    fn director_turn_with_facts(
+        &mut self,
+        turn_id: &str,
+        pgid: i64,
+        fallback: Option<&DirectorFallbackConfig>,
+    ) -> Vec<i64> {
+        self.coordinator_turn_captured(
+            "director",
+            turn_id,
+            pgid,
+            None,
+            None,
+            Some(DirectorFallbackSnapshot {
+                fallback,
+                cooldown_seconds: 1800,
+            }),
+        )
+    }
+
+    fn coordinator_turn_captured(
+        &mut self,
+        actor: &str,
+        turn_id: &str,
+        pgid: i64,
+        session: Option<&str>,
+        resumed_from: Option<&str>,
+        director_fallback: Option<DirectorFallbackSnapshot<'_>>,
+    ) -> Vec<i64> {
         let (build_id, ch) = if actor == "director" {
             (None, "general".to_string())
         } else {
@@ -1331,9 +1366,20 @@ impl Env {
         } else {
             "lead"
         };
-        let runner = self.config.resolve_role(role).runner;
+        let config_runner = self.config.resolve_role(role);
+        let expected = self
+            .board
+            .preview_effective_runner(role, &config_runner)
+            .unwrap()
+            .runner;
+        let runner = expected.runner.clone();
         let spec = LaunchSpec {
-            capture: None,
+            capture: director_fallback.map(|snap| RunnerCapture {
+                role,
+                config_runner: &config_runner,
+                expected: &expected,
+                director_fallback: Some(snap),
+            }),
             review_turns_interval: 0,
             turn_id,
             actor,
@@ -1357,7 +1403,7 @@ impl Env {
             specialist: None,
             resume: None,
         };
-        self.board.launch_turn(&spec).unwrap().unwrap();
+        self.board.launch_turn_captured(&spec).unwrap().unwrap();
         self.board
             .record_turn_process(
                 turn_id,
@@ -1633,6 +1679,151 @@ fn crash_after_shutdown_footer_director_requeues_and_resumes_without_failover() 
         e.next_resume("director", 3).map(|t| t.id).as_deref(),
         Some(TURN)
     );
+    no_stuck_rows(&e);
+}
+
+// --- T-58: recovered failed Director turns run ADR 009 failover from persisted launch facts ----
+
+fn general_system_notices(e: &Env) -> Vec<String> {
+    e.board
+        .conn()
+        .prepare(
+            "SELECT body FROM messages WHERE channel_id = 'general' AND author = 'system' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn t58_fallback() -> DirectorFallbackConfig {
+    DirectorFallbackConfig {
+        runner: "sh:echo ok".into(),
+        model: None,
+        args: vec![],
+    }
+}
+
+/// The Director wrote a failure footer (`exit_code`, optionally timed out) after `line`, then its
+/// supervisor died before the completion commit.
+fn failed_footer_before_completion(e: &Env, turn_id: &str, line: &str, timed_out: bool) {
+    fs::write(
+        e.transcript(turn_id),
+        format!(
+            "# Autobuild Turn Transcript\n=== STREAM ===\nout| {line}\n{}",
+            footer(None, timed_out, if timed_out { 124 } else { 3 })
+        ),
+    )
+    .unwrap();
+}
+
+/// Startup reconcile of a proven-dead failed (or timed-out) Director turn with persisted launch
+/// facts fails over exactly like a live completion: pending system override, wakes requeued,
+/// cursor unchanged, and the `#general` notice carries the transcript tail.
+#[test]
+fn startup_reconcile_failed_director_footer_with_launch_facts_fails_over() {
+    for timed_out in [false, true] {
+        let mut e = env();
+        let fb = t58_fallback();
+        let wakes = e.director_turn_with_facts(TURN, 600, Some(&fb));
+        let cursor0 = e.board.get_cursor("director", "general").unwrap();
+        failed_footer_before_completion(&e, TURN, "PRIMARY BOOM", timed_out);
+        e.startup(&Fixture::new(), &RecordingSignaller::new());
+        let t = e.turn(TURN);
+        let want = if timed_out { "timed_out" } else { "failed" };
+        assert_eq!(t.outcome.as_deref(), Some(want));
+        let o = e.board.get_runner_override("director").unwrap().unwrap();
+        assert_eq!(o.set_by, "system");
+        assert_eq!(o.runner, "sh:echo ok");
+        assert_eq!(o.source_turn_id.as_deref(), Some(TURN));
+        assert!(o.is_pending());
+        assert!(e.requeued(&wakes));
+        assert_eq!(e.board.get_cursor("director", "general").unwrap(), cursor0);
+        let notices = general_system_notices(&e);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("failing over"), "{}", notices[0]);
+        assert!(notices[0].contains("PRIMARY BOOM"), "{}", notices[0]);
+        no_stuck_rows(&e);
+
+        // Rerun: already finalized, nothing duplicated.
+        e.startup(&Fixture::new(), &RecordingSignaller::new());
+        assert_eq!(general_system_notices(&e).len(), 1);
+        assert_eq!(e.count("SELECT COUNT(*) FROM runner_overrides"), 1);
+    }
+}
+
+/// The recovered fallback attempt gives up, and the notice carries both the fallback's tail and
+/// the primary turn's transcript tail (read by reconcile from the override's `source_turn_id`).
+#[test]
+fn startup_reconcile_failed_fallback_attempt_gives_up_with_primary_tail() {
+    let mut e = env();
+    let fb = t58_fallback();
+    e.director_turn_with_facts("trn_primary", 600, Some(&fb));
+    failed_footer_before_completion(&e, "trn_primary", "PRIMARY BOOM", false);
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    assert!(
+        e.board
+            .get_runner_override("director")
+            .unwrap()
+            .unwrap()
+            .is_pending()
+    );
+
+    let wakes = e.director_turn_with_facts("trn_fallback", 601, Some(&fb));
+    assert_eq!(e.turn("trn_fallback").runner, "sh:echo ok");
+    failed_footer_before_completion(&e, "trn_fallback", "FALLBACK BOOM", false);
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    assert_eq!(e.turn("trn_fallback").outcome.as_deref(), Some("failed"));
+    for id in &wakes {
+        assert_eq!(
+            e.count(&format!(
+                "SELECT COUNT(*) FROM wakes WHERE id = {id} AND status = 'done'"
+            )),
+            1
+        );
+    }
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM timers WHERE target = 'director' AND status = 'pending'"),
+        1
+    );
+    let o = e.board.get_runner_override("director").unwrap().unwrap();
+    assert_eq!(o.set_by, "system");
+    assert!(o.expires_at.is_some());
+    let notices = general_system_notices(&e);
+    let last = notices.last().unwrap();
+    assert!(last.starts_with("Director is down"), "{last}");
+    assert!(last.contains("Primary failure:"), "{last}");
+    assert!(last.contains("PRIMARY BOOM"), "{last}");
+    assert!(last.contains("FALLBACK BOOM"), "{last}");
+    no_stuck_rows(&e);
+}
+
+/// A legacy row (no persisted facts) keeps today's behavior: requeue on the current selection,
+/// no override, timer or notice. A shutdown footer bypasses failover even with facts.
+#[test]
+fn startup_reconcile_failed_director_footer_legacy_row_requeues() {
+    let mut e = env();
+    let wakes = e.coordinator_turn("director", TURN, 600, None, None);
+    assert!(e.turn(TURN).director_launch.is_none());
+    failed_footer_before_completion(&e, TURN, "PRIMARY BOOM", false);
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    assert_eq!(e.turn(TURN).outcome.as_deref(), Some("failed"));
+    assert!(e.requeued(&wakes));
+    assert!(e.board.get_runner_override("director").unwrap().is_none());
+    assert_eq!(e.count("SELECT COUNT(*) FROM timers"), 0);
+    assert!(general_system_notices(&e).is_empty());
+    no_stuck_rows(&e);
+
+    let mut e = env();
+    let fb = t58_fallback();
+    let wakes = e.director_turn_with_facts(TURN, 600, Some(&fb));
+    shutdown_footer_before_completion(&e, TURN);
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    assert_eq!(e.turn(TURN).outcome.as_deref(), Some("interrupted"));
+    assert!(e.requeued(&wakes));
+    assert!(e.board.get_runner_override("director").unwrap().is_none());
+    assert!(general_system_notices(&e).is_empty());
     no_stuck_rows(&e);
 }
 

@@ -21,7 +21,9 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::failover::{DirectorFailure, TurnCompletion, lead_failure_body};
+use super::failover::{
+    DirectorFailure, DirectorFailureOutcome, DirectorLaunchFacts, TurnCompletion, lead_failure_body,
+};
 use super::queries::{row_to_specialist_job, row_to_turn_run};
 use super::{
     Board, Lease, PostOptions, SpecialistJob, TurnRun, TurnUsage, build_channel_id, now_rfc3339,
@@ -29,6 +31,8 @@ use super::{
 use crate::config::{DirectorFallbackConfig, ResolvedRoleRunner};
 use crate::runner_overrides::EffectiveRunner;
 
+#[cfg(test)]
+mod director_recovery_tests;
 #[cfg(test)]
 mod tests;
 
@@ -1117,6 +1121,17 @@ pub struct RunnerCapture<'a> {
     pub config_runner: &'a ResolvedRoleRunner,
     /// The effective runner from [`Board::preview_effective_runner`].
     pub expected: &'a ResolvedRoleRunner,
+    /// Reactive Director only: the `[director.fallback]` / cooldown snapshot (D6) to persist with
+    /// the capture as `turn_runs.director_launch` (T-58). `None` for every other role.
+    pub director_fallback: Option<DirectorFallbackSnapshot<'a>>,
+}
+
+/// The `[director.fallback]` / `fallback_cooldown_seconds` snapshot a reactive Director turn
+/// launches with (runtime.md "Director Fallback", D6).
+#[derive(Debug, Clone, Copy)]
+pub struct DirectorFallbackSnapshot<'a> {
+    pub fallback: Option<&'a DirectorFallbackConfig>,
+    pub cooldown_seconds: u64,
 }
 
 /// A committed launch: the started turn plus (when captured) its launch-time runner provenance.
@@ -1325,6 +1340,18 @@ impl Board {
             None => (spec.runner, spec.model),
         };
         let override_scope = effective.as_ref().and_then(EffectiveRunner::override_scope);
+        // T-58: the Director launch facts commit with the capture, so a row never exists without
+        // the facts its recovery needs.
+        let director_launch = match (&effective, spec.capture.as_ref()) {
+            (
+                Some(e),
+                Some(RunnerCapture {
+                    director_fallback: Some(snap),
+                    ..
+                }),
+            ) => Some(DirectorLaunchFacts::new(e, snap.fallback, snap.cooldown_seconds).to_json()),
+            _ => None,
+        };
         let chosen = match &spec.resume {
             Some(r) if resume_choice_valid_tx(&tx, spec.actor, r)? => Some(r),
             _ => None,
@@ -1346,8 +1373,9 @@ impl Board {
         tx.execute(
             "INSERT INTO turn_runs (id, actor, build_id, runner, model, started_at, transcript_path,
                                    runner_session_id, session_source, resumed_from_turn_id,
-                                   prompt_delivery, supervisor_holder, lease_holder, override_scope)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                   prompt_delivery, supervisor_holder, lease_holder, override_scope,
+                                   director_launch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 spec.turn_id,
                 spec.actor,
@@ -1362,7 +1390,8 @@ impl Board {
                 delivery.map(PromptDelivery::to_json),
                 spec.supervisor_holder,
                 spec.lease_holder,
-                override_scope
+                override_scope,
+                director_launch
             ],
         )?;
         if let Some(bid) = spec.build_id {
@@ -1469,8 +1498,14 @@ pub struct CompletionInput {
     /// Footer text to note in an orphaned/assumed-dead fallback notice (informational).
     pub note: Option<String>,
     /// ADR 009 facts for a coordinator turn that ended `failed`/`timed_out` (set by the worker,
-    /// which has the transcript and the launch capture). `None` on the recovery paths.
+    /// which has the transcript and the launch capture). `None` on the recovery paths, where a
+    /// reactive Director turn's persisted `turn_runs.director_launch` facts stand in for it
+    /// (T-58); legacy rows without facts requeue without failover.
     pub coordinator_failure: Option<CoordinatorFailure>,
+    /// Recovery paths only: the transcript tail of the primary Director turn a recovered failed
+    /// fallback attempt failed over from (its launched-with override's `source_turn_id`). Empty
+    /// means the persisted override `reason` is used as the primary failure snippet.
+    pub primary_tail_excerpt: String,
 }
 
 /// What the ADR 009 lead escalation / Director fallback needs about a failed coordinator turn.
@@ -1699,50 +1734,62 @@ fn apply_coordinator_outcome_tx(
     } else if adr009_failure && plan.turn.actor == "director" {
         // Director fallback (runtime.md): Superseded / FailedOver requeue the wakes, GaveUp
         // completes them; a failed Director turn never acks cursors.
-        match input
+        let live = input
             .coordinator_failure
             .as_ref()
-            .and_then(|f| f.director.as_ref().map(|d| (f, d)))
-        {
-            Some((failure, ctx)) => {
-                let lease_key = format!("turn:{}", plan.turn.actor);
-                let lease_holder = plan.turn.lease_holder.as_deref().unwrap_or("");
-                let f = DirectorFailure {
-                    completion: TurnCompletion {
-                        turn_id: &plan.turn.id,
-                        exit_code: input.classified.exit_code.unwrap_or(-1),
-                        duration_ms: input.duration_ms,
-                        transcript_path: input.transcript_path.as_deref(),
-                        usage: input.usage.as_ref(),
-                    },
-                    wake_ids: &plan.owned_wake_ids,
-                    lease_key: &lease_key,
-                    lease_holder,
+            .and_then(|f| f.director.as_ref().map(|d| (f, d)));
+        if let Some((failure, ctx)) = live {
+            run_director_failure_tx(
+                tx,
+                plan,
+                input,
+                now,
+                &DirectorFailureFacts {
                     status: &failure.status,
                     snippet: &failure.snippet,
                     primary_snippet: ctx.primary_snippet.as_deref(),
                     launch: &ctx.launch,
                     fallback: ctx.fallback.as_ref(),
                     cooldown_seconds: ctx.cooldown_seconds,
-                };
-                let now_dt = DateTime::parse_from_rfc3339(now)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
-                match Board::director_failure_tx(tx, &f, now_dt)? {
-                    super::failover::DirectorFailureOutcome::GaveUp { .. } => {
-                        summary.wakes_completed = plan.owned_wake_ids.len();
-                    }
-                    _ => summary.wakes_requeued = plan.owned_wake_ids.len(),
-                }
-            }
-            // Recovery (no launch capture): retry on the current selection without failover.
-            None => {
-                summary.wakes_requeued = tx.execute(
-                    "UPDATE wakes SET status = 'pending', claimed_by_turn_id = NULL
-                     WHERE claimed_by_turn_id = ?1 AND status = 'running'",
-                    params![plan.turn.id],
-                )?;
-            }
+                },
+                summary,
+            )?;
+        } else if let Some(facts) = plan
+            .turn
+            .director_launch
+            .as_deref()
+            .and_then(DirectorLaunchFacts::parse)
+        {
+            // Recovery with persisted launch facts (T-58): the same transition as live, with the
+            // status/snippet from the footer and transcript tail.
+            let launch = facts.effective();
+            let (status, snippet) = recovered_failure_status(input);
+            let primary_snippet = launch
+                .is_director_fallback()
+                .then(|| recovered_primary_snippet(&launch, &input.primary_tail_excerpt));
+            run_director_failure_tx(
+                tx,
+                plan,
+                input,
+                now,
+                &DirectorFailureFacts {
+                    status: &status,
+                    snippet: &snippet,
+                    primary_snippet: primary_snippet.as_deref(),
+                    launch: &launch,
+                    fallback: facts.fallback.as_ref(),
+                    cooldown_seconds: facts.cooldown_seconds,
+                },
+                summary,
+            )?;
+        } else {
+            // Legacy row (no, malformed or unknown-version launch facts): retry on the current
+            // selection without failover.
+            summary.wakes_requeued = tx.execute(
+                "UPDATE wakes SET status = 'pending', claimed_by_turn_id = NULL
+                 WHERE claimed_by_turn_id = ?1 AND status = 'running'",
+                params![plan.turn.id],
+            )?;
         }
     } else {
         summary.wakes_completed = tx.execute(
@@ -1786,6 +1833,74 @@ fn apply_coordinator_outcome_tx(
         )?;
     }
     Ok(())
+}
+
+/// The per-failure inputs of [`Board::director_failure_tx`] (live worker facts, or persisted
+/// launch facts on recovery).
+struct DirectorFailureFacts<'a> {
+    status: &'a str,
+    snippet: &'a str,
+    primary_snippet: Option<&'a str>,
+    launch: &'a EffectiveRunner,
+    fallback: Option<&'a DirectorFallbackConfig>,
+    cooldown_seconds: u64,
+}
+
+/// Runs the ADR 009 Director failure transition for a turn the completion transaction already
+/// finished, shared by the live and recovered arms so they cannot drift. `GaveUp` completes the
+/// owned wakes; every other outcome requeues them.
+fn run_director_failure_tx(
+    tx: &Transaction<'_>,
+    plan: &CompletionPlan,
+    input: &CompletionInput,
+    now: &str,
+    facts: &DirectorFailureFacts<'_>,
+    summary: &mut CompletionSummary,
+) -> Result<()> {
+    let lease_key = format!("turn:{}", plan.turn.actor);
+    let lease_holder = plan.turn.lease_holder.as_deref().unwrap_or("");
+    let f = DirectorFailure {
+        completion: TurnCompletion {
+            turn_id: &plan.turn.id,
+            exit_code: input.classified.exit_code.unwrap_or(-1),
+            duration_ms: input.duration_ms,
+            transcript_path: input.transcript_path.as_deref(),
+            usage: input.usage.as_ref(),
+        },
+        wake_ids: &plan.owned_wake_ids,
+        lease_key: &lease_key,
+        lease_holder,
+        status: facts.status,
+        snippet: facts.snippet,
+        primary_snippet: facts.primary_snippet,
+        launch: facts.launch,
+        fallback: facts.fallback,
+        cooldown_seconds: facts.cooldown_seconds,
+    };
+    let now_dt = DateTime::parse_from_rfc3339(now)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    match Board::director_failure_tx(tx, &f, now_dt)? {
+        DirectorFailureOutcome::GaveUp { .. } => {
+            summary.wakes_completed = plan.owned_wake_ids.len();
+        }
+        _ => summary.wakes_requeued = plan.owned_wake_ids.len(),
+    }
+    Ok(())
+}
+
+/// Primary failure snippet for a recovered failed fallback attempt: the primary turn's
+/// transcript tail when recovery could read it, else the launched-with override's `reason`
+/// (the same fallback the live worker uses when the transcript is empty).
+fn recovered_primary_snippet(launch: &EffectiveRunner, primary_tail: &str) -> String {
+    if !primary_tail.trim().is_empty() {
+        return crate::stream::failure_snippet(None, primary_tail);
+    }
+    launch
+        .selected_override
+        .as_ref()
+        .map(|sel| crate::stream::failure_snippet(Some(&sel.reason), ""))
+        .unwrap_or_default()
 }
 
 /// Status line and snippet for a coordinator failure finalized without the worker's facts
@@ -2235,6 +2350,7 @@ impl Board {
                     transcript_path: turn.transcript_path.clone(),
                     usage: None,
                     tail_excerpt: String::new(),
+                    primary_tail_excerpt: String::new(),
                     error: None,
                     supervisor_holder: guard.map(str::to_string),
                     resume_ctx,
@@ -2623,6 +2739,7 @@ impl Board {
             transcript_path: None,
             usage: None,
             tail_excerpt: String::new(),
+            primary_tail_excerpt: String::new(),
             error: None,
             supervisor_holder: guard.map(str::to_string),
             resume_ctx,
