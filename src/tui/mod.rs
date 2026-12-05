@@ -457,6 +457,13 @@ pub(crate) fn dispatch_director_send(
 /// Renders the TUI headlessly into [`TestBackend`] at `(width, height)`, optionally
 /// replaying scripted key presses, and returns trimmed plain-text lines without touching
 /// the real terminal or mutating Board read cursors/wakes.
+///
+/// This reads the real clock on every call (appropriate for dumps of a live Board), so two
+/// calls can differ once time-relative output such as the Gantt crosses a column boundary.
+/// Callers that compare frames (tests, `--fixture --dump-frame`) must build the fixture
+/// with [`FixtureWorkspace::create_at`](crate::fixtures::FixtureWorkspace::create_at) and
+/// render with [`render_frame_to_string_at`], both pinned to
+/// [`fixture_fixed_now`](crate::fixtures::fixture_fixed_now).
 pub fn render_frame_to_string(
     repo_root: &Path,
     width: u16,
@@ -468,9 +475,15 @@ pub fn render_frame_to_string(
 }
 
 /// Like [`render_frame_to_string`], but with an optional fixed wall clock. With
-/// `Some(now)`, every time-relative computation (Gantt window, elapsed labels, and
-/// clock-sensitive key replay such as `[`/`]` zoom and Gantt scrolling) uses `now`
-/// instead of the real clock, so the output is reproducible across processes.
+/// `Some(now)`, the TUI's own time-relative computations (Gantt window, elapsed labels,
+/// override/hold lines, and clock-sensitive key replay such as `[`/`]` zoom and Gantt
+/// scrolling) use `now` instead of the real clock, so the output is reproducible across
+/// processes.
+///
+/// Board-side expiry filters are not injected: the loader's reads of active runner
+/// overrides and of the Director fallback-hold lease still compare `expires_at` against
+/// the real clock. That is constant for the Showcase fixture, which seeds none of them, but a
+/// fixture that seeds expiring rows would need those reads routed through `now` too.
 pub fn render_frame_to_string_at(
     repo_root: &Path,
     width: u16,
@@ -544,7 +557,7 @@ mod tests {
         assert!(!color_probe_enabled(false, Some("1")));
     }
     use crate::config::board_db_path;
-    use crate::fixtures::{FixtureScenario, FixtureWorkspace};
+    use crate::fixtures::{FixtureScenario, FixtureWorkspace, fixture_fixed_now};
 
     #[test]
     fn event_poll_timeout_shortens_only_while_visible_channel_is_replying() {
@@ -589,12 +602,44 @@ mod tests {
 
     #[test]
     fn headless_frame_dumps_are_deterministic() {
-        let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
-        let a =
-            render_frame_to_string(fixture.repo_root(), 120, 40, &[], Some("showcase")).unwrap();
-        let b =
-            render_frame_to_string(fixture.repo_root(), 120, 40, &[], Some("showcase")).unwrap();
+        // T-78: pin both the fixture anchor and the render clock. With the wall clock, the
+        // two renders differed by one Gantt column whenever a column boundary fell between
+        // them.
+        let now = fixture_fixed_now();
+        let fixture = FixtureWorkspace::create_at(FixtureScenario::Showcase, false, now).unwrap();
+        let dump = |root: &Path, at: DateTime<Utc>| {
+            render_frame_to_string_at(root, 120, 40, &[], Some("showcase"), Some(at)).unwrap()
+        };
+        let a = dump(fixture.repo_root(), now);
+        let b = dump(fixture.repo_root(), now);
         assert_eq!(a, b);
+
+        // Independent of when the workspace was generated: a second workspace built at the
+        // same anchor renders byte-identically.
+        let other = FixtureWorkspace::create_at(FixtureScenario::Showcase, false, now).unwrap();
+        assert_eq!(a, dump(other.repo_root(), now));
+
+        // Non-vacuity: the injected clock really drives the Gantt. Moving it forward changes
+        // the timeline rows, so the equalities above hold because the clock is pinned, not
+        // because the Gantt is static.
+        let later = dump(fixture.repo_root(), now + chrono::Duration::minutes(10));
+        let gantt_a = gantt_rows(&a);
+        assert!(!gantt_a.is_empty(), "no Gantt rows in frame:\n{a}");
+        assert_ne!(
+            gantt_a,
+            gantt_rows(&later),
+            "Gantt rows must move with the injected clock:\n{later}"
+        );
+    }
+
+    /// The Builds panel's timeline header (ends in `NOW│`) followed by every Gantt row up to
+    /// the panel's bottom border.
+    fn gantt_rows(frame: &str) -> Vec<&str> {
+        frame
+            .lines()
+            .skip_while(|line| !line.ends_with("NOW│"))
+            .take_while(|line| !line.starts_with('└'))
+            .collect()
     }
 
     /// T-56: a Showcase build with no turns yet (queued for its planner) keeps its fallback
