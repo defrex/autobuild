@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::board::RunnerOverride;
+use crate::board::{Lease, RunnerOverride};
 use crate::config::ResolvedRoleRunner;
 
 /// Override scope for the Director (never affected by the `default` scope).
@@ -195,6 +195,74 @@ pub fn format_override_line(o: &RunnerOverride, now: DateTime<Utc>) -> String {
     line
 }
 
+/// Active Director fallback hold (give-up cooldown), as surfaced by status, TUI, and Web.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectorFallbackHold {
+    /// `retry_at`: when the hold lease, cooldown timer, and any surviving system override expire.
+    pub until: String,
+    /// Cooldown timer that retries the Director (from the lease holder `timer:<id>`).
+    pub timer_id: Option<String>,
+}
+
+impl DirectorFallbackHold {
+    pub fn from_lease(lease: &Lease) -> Self {
+        Self {
+            until: lease.expires_at.clone(),
+            timer_id: lease.holder.strip_prefix("timer:").map(str::to_string),
+        }
+    }
+}
+
+/// Human hold line, e.g. `Director fallback hold until 2026-… (timer tmr_x), retry in 28m`.
+pub fn format_hold_line(h: &DirectorFallbackHold, now: DateTime<Utc>) -> String {
+    let mut line = format!("Director fallback hold until {}", h.until);
+    if let Some(t) = &h.timer_id {
+        line.push_str(&format!(" (timer {t})"));
+    }
+    if let Ok(until) = DateTime::parse_from_rfc3339(&h.until) {
+        let left = (until.with_timezone(&Utc) - now).num_seconds();
+        if left > 0 {
+            line.push_str(&format!(", retry in {}", format_duration_short(left)));
+        }
+    }
+    line
+}
+
+/// Compact one-line summary for the TUI, e.g.
+/// `coder→codex 42m · director→codex (system, pending)`. `None` when there are no overrides.
+pub fn compact_overrides_summary(
+    overrides: &[RunnerOverride],
+    now: DateTime<Utc>,
+) -> Option<String> {
+    if overrides.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = overrides
+        .iter()
+        .map(|o| {
+            let mut p = format!("{}→{}", o.scope, o.runner);
+            let system = o.set_by == SYSTEM_SET_BY;
+            if o.is_pending() {
+                p.push_str(" (system, pending)");
+                return p;
+            }
+            if system {
+                p.push_str(" (system)");
+            }
+            if let Some(exp) = o
+                .expires_at
+                .as_deref()
+                .and_then(|e| DateTime::parse_from_rfc3339(e).ok())
+            {
+                let left = (exp.with_timezone(&Utc) - now).num_seconds();
+                p.push_str(&format!(" {}", format_duration_short(left)));
+            }
+            p
+        })
+        .collect();
+    Some(parts.join(" · "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +369,44 @@ mod tests {
             "director → codex (system, pending — cooldown 30m starts at first fallback launch)"
         );
         assert_eq!(format_duration_short(3 * 3600 + 5 * 60), "3h05m");
+    }
+
+    #[test]
+    fn compact_summary_and_hold_line_render_pending_system_and_expiring_rows() {
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(compact_overrides_summary(&[], now), None);
+        let mut coder = ovr("coder", "codex", "director");
+        coder.expires_at = Some("2026-01-01T00:42:00+00:00".into());
+        let mut pending = ovr("director", "codex", "system");
+        pending.activated_at = None;
+        pending.pending_ttl_seconds = Some(1800);
+        let mut active_sys = ovr("director", "codex", "system");
+        active_sys.expires_at = Some("2026-01-01T00:28:00+00:00".into());
+        assert_eq!(
+            compact_overrides_summary(&[coder.clone(), pending.clone()], now).unwrap(),
+            "coder→codex 42m · director→codex (system, pending)"
+        );
+        assert_eq!(
+            compact_overrides_summary(&[active_sys], now).unwrap(),
+            "director→codex (system) 28m"
+        );
+        assert_eq!(
+            format_override_line(&pending, now),
+            "director → codex (system, pending — cooldown 30m starts at first fallback launch)"
+        );
+
+        let hold = DirectorFallbackHold::from_lease(&Lease {
+            resource: DIRECTOR_FALLBACK_HOLD_LEASE.into(),
+            holder: "timer:tmr_1".into(),
+            expires_at: "2026-01-01T00:30:00+00:00".into(),
+            acquired_at: "2026-01-01T00:00:00+00:00".into(),
+        });
+        assert_eq!(hold.timer_id.as_deref(), Some("tmr_1"));
+        assert_eq!(
+            format_hold_line(&hold, now),
+            "Director fallback hold until 2026-01-01T00:30:00+00:00 (timer tmr_1), retry in 30m"
+        );
     }
 }

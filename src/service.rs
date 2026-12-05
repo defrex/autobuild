@@ -21,7 +21,7 @@ use crate::config::{
     worktrees_dir,
 };
 use crate::git;
-use crate::runner_overrides::validate_override_scope;
+use crate::runner_overrides::{DirectorFallbackHold, validate_override_scope};
 use crate::skills;
 use crate::tickets::adapter::{AdapterRpcError, TicketAdapterClient};
 use crate::tickets::intake::{
@@ -72,6 +72,10 @@ pub struct StatusResponse {
     pub running_turns: Vec<TurnRun>,
     pub pending_wakes: Vec<Wake>,
     pub open_tickets: Vec<Ticket>,
+    /// Active runner overrides (ADR 009), including a pending Director failover row.
+    pub runner_overrides: Vec<RunnerOverride>,
+    /// Active Director fallback hold after a give-up, if any.
+    pub director_fallback_hold: Option<DirectorFallbackHold>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -294,6 +298,12 @@ impl Service {
         }
         .to_string();
 
+        let runner_overrides = board.list_runner_overrides(false)?;
+        let director_fallback_hold = board
+            .director_fallback_hold()?
+            .as_ref()
+            .map(DirectorFallbackHold::from_lease);
+
         Ok(StatusResponse {
             repo_root: self.repo_root.display().to_string(),
             base_branch: self.config.base_branch.clone(),
@@ -302,6 +312,8 @@ impl Service {
             running_turns,
             pending_wakes,
             open_tickets,
+            runner_overrides,
+            director_fallback_hold,
         })
     }
 

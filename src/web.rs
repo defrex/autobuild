@@ -36,10 +36,11 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::board::{
     Board, BoardChangeSnapshot, Build, BuildTelemetry, Channel, ChannelUnread, REPO_CHANNELS,
-    SpecialistJob, Ticket, TurnRun, VerifyReceipt, build_channel_id, normalize_channel_id,
-    now_rfc3339,
+    RunnerOverride, SpecialistJob, Ticket, TurnRun, VerifyReceipt, build_channel_id,
+    normalize_channel_id, now_rfc3339,
 };
 use crate::config::{Config, DirectorMode, board_db_path, parse_bind_host};
+use crate::runner_overrides::DirectorFallbackHold;
 use crate::service::Service;
 use crate::stream::{TurnStreamEvent, read_transcript_events_from_offset};
 
@@ -560,6 +561,10 @@ struct OverviewResponse {
     active_turn_runs: Vec<TurnRun>,
     pending_wake_count: usize,
     pending_wakes_by_target: BTreeMap<String, usize>,
+    /// Active runner overrides (ADR 009), including a pending Director failover row.
+    runner_overrides: Vec<RunnerOverride>,
+    /// Active Director fallback hold after a give-up.
+    director_fallback_hold: Option<DirectorFallbackHold>,
 }
 
 #[derive(Debug, Serialize)]
@@ -736,6 +741,14 @@ async fn get_overview(State(state): State<Arc<AppState>>) -> Result<Response, Ap
         let active_turn_runs = board
             .list_active_turn_runs()
             .map_err(ApiError::from_anyhow)?;
+        let runner_overrides = board
+            .list_runner_overrides(false)
+            .map_err(ApiError::from_anyhow)?;
+        let director_fallback_hold = board
+            .director_fallback_hold()
+            .map_err(ApiError::from_anyhow)?
+            .as_ref()
+            .map(DirectorFallbackHold::from_lease);
         let build_telemetry = board
             .list_build_telemetry()
             .map_err(ApiError::from_anyhow)?;
@@ -766,6 +779,8 @@ async fn get_overview(State(state): State<Arc<AppState>>) -> Result<Response, Ap
             active_turn_runs,
             pending_wake_count,
             pending_wakes_by_target,
+            runner_overrides,
+            director_fallback_hold,
         })
     })
     .await

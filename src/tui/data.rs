@@ -8,10 +8,11 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::board::{
-    Board, BoardChangeSnapshot, Build, Channel, Message, REPO_CHANNELS, Ticket, TurnRun,
-    VerifyReceipt, build_channel_id,
+    Board, BoardChangeSnapshot, Build, Channel, Message, REPO_CHANNELS, RunnerOverride, Ticket,
+    TurnRun, VerifyReceipt, build_channel_id,
 };
 use crate::config::board_db_path;
+use crate::runner_overrides::DirectorFallbackHold;
 use crate::service::Service;
 use crate::stream::{TurnStreamEvent, read_transcript_events_from_offset};
 
@@ -60,6 +61,9 @@ pub struct TuiDataSnapshot {
     pub director_messages: Vec<Message>,
     pub director_active: bool,
     pub director_last_seen_at: Option<String>,
+    /// Active runner overrides (ADR 009) and the Director fallback hold, shown in the Briefing.
+    pub runner_overrides: Vec<RunnerOverride>,
+    pub director_fallback_hold: Option<DirectorFallbackHold>,
 
     // Loaded Feed-mode content (either channel messages OR agent stream)
     pub loaded_channel_id: Option<String>,
@@ -178,6 +182,11 @@ impl TuiDataLoader {
 
         let active_turn_runs = board.list_active_turn_runs()?;
         let pending_wakes = board.list_pending_wakes(None)?;
+        let runner_overrides = board.list_runner_overrides(false)?;
+        let director_fallback_hold = board
+            .director_fallback_hold()?
+            .as_ref()
+            .map(DirectorFallbackHold::from_lease);
 
         let mut queued_build_ids: HashSet<String> = HashSet::new();
         for job in board.list_specialist_jobs(None, Some("queued"))? {
@@ -307,6 +316,8 @@ impl TuiDataLoader {
             director_messages,
             director_active,
             director_last_seen_at,
+            runner_overrides,
+            director_fallback_hold,
             loaded_channel_id,
             loaded_channel_pinned_summary,
             loaded_channel_messages,

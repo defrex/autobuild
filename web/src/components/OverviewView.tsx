@@ -9,6 +9,7 @@ import {
 import type { OverviewResponse, Ticket, TurnRun } from "../api/types";
 import { getBuildTelemetry } from "../utils/format";
 import { BuildCard } from "./BuildCard";
+import { RunnerOverridesCard } from "./RunnerOverridesCard";
 import { TicketsPanel } from "./TicketsPanel";
 
 export interface OverviewViewProps {
@@ -188,11 +189,22 @@ export function OverviewView({
               >
                 <span>{run.actor}</span>
                 <span className="mono">{run.runner}</span>
+                {run.override_scope && (
+                  <span className="badge badge--amber">
+                    override: {run.override_scope}
+                  </span>
+                )}
               </button>
             ))}
           </div>
         </section>
       )}
+
+      <RunnerOverridesCard
+        overrides={overview.runner_overrides ?? []}
+        hold={overview.director_fallback_hold}
+        nowMs={nowMs}
+      />
 
       <section className="builds-section" aria-label="Builds">
         <div className="section-toolbar">

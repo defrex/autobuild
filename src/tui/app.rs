@@ -11,7 +11,8 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 
-use crate::board::{Build, Message, Ticket, TurnRun, build_channel_id};
+use crate::board::{Build, Message, RunnerOverride, Ticket, TurnRun, build_channel_id};
+use crate::runner_overrides::DirectorFallbackHold;
 use crate::stream::TurnStreamEvent;
 use crate::supervisor::SupervisorLogEntry;
 
@@ -174,6 +175,8 @@ pub struct App {
     pub director_messages: Vec<Message>,
     pub director_active: bool,
     pub director_last_seen_at: Option<String>,
+    pub runner_overrides: Vec<RunnerOverride>,
+    pub director_fallback_hold: Option<DirectorFallbackHold>,
 
     // Loaded modal feed content (when `feeds_open` is true)
     pub loaded_channel_id: Option<String>,
@@ -260,6 +263,8 @@ impl App {
             director_messages: Vec::new(),
             director_active: false,
             director_last_seen_at: None,
+            runner_overrides: Vec::new(),
+            director_fallback_hold: None,
             loaded_channel_id: None,
             loaded_channel_pinned_summary: None,
             loaded_channel_messages: Vec::new(),
@@ -317,6 +322,8 @@ impl App {
         self.director_messages = snap.director_messages;
         self.director_active = snap.director_active;
         self.director_last_seen_at = snap.director_last_seen_at;
+        self.runner_overrides = snap.runner_overrides;
+        self.director_fallback_hold = snap.director_fallback_hold;
         self.loaded_channel_id = snap.loaded_channel_id;
         self.loaded_channel_pinned_summary = snap.loaded_channel_pinned_summary;
         self.loaded_channel_messages = snap.loaded_channel_messages;
@@ -1806,6 +1813,8 @@ mod tests {
             director_messages: Vec::new(),
             director_active: false,
             director_last_seen_at: None,
+            runner_overrides: Vec::new(),
+            director_fallback_hold: None,
             loaded_channel_id: None,
             loaded_channel_pinned_summary: None,
             loaded_channel_messages: Vec::new(),

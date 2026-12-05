@@ -2537,3 +2537,83 @@ async fn ticket_primitives_exposed_in_overview_build_detail_and_sse_events() {
         "expected SSE tickets event after blocker removal"
     );
 }
+
+#[tokio::test]
+async fn overview_exposes_runner_overrides_hold_and_turn_override_scope() {
+    use autobuild::board::overrides::{LaunchRequest, NewRunnerOverride};
+    use autobuild::config::ResolvedRoleRunner;
+
+    let repo = init_temp_git_repo();
+    let db_path = board_db_path(repo.path());
+    let mut board = Board::open_and_init(&db_path).unwrap();
+
+    let server = start_test_server(repo.path());
+    let ov = http_request(server.addr, "GET", "/api/overview", &[], None)
+        .await
+        .json();
+    assert_eq!(ov["runner_overrides"], json!([]));
+    assert!(ov["director_fallback_hold"].is_null());
+
+    board
+        .set_runner_override(
+            &NewRunnerOverride {
+                scope: "coder".into(),
+                runner: "codex".into(),
+                model: Some("gpt-x".into()),
+                args: vec![],
+                ttl_seconds: Some(3600),
+                reason: "quota".into(),
+            },
+            "director",
+        )
+        .unwrap();
+    let cfg = ResolvedRoleRunner {
+        runner: "claude".into(),
+        model: None,
+        args: vec![],
+    };
+    let capture = board
+        .begin_turn_launch(&LaunchRequest {
+            turn_id: "trn_ovr_web",
+            actor: "coder:web",
+            build_id: None,
+            role: "coder",
+            transcript_rel: "turns/trn_ovr_web.log",
+            config_runner: &cfg,
+        })
+        .unwrap();
+    assert_eq!(capture.turn_run.override_scope.as_deref(), Some("coder"));
+    board
+        .conn()
+        .execute(
+            "INSERT INTO leases (resource, holder, expires_at, acquired_at)
+             VALUES ('director:fallback-hold', 'timer:tmr_web', '2099-01-01T00:00:00+00:00',
+                     '2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+
+    let ov = http_request(server.addr, "GET", "/api/overview", &[], None)
+        .await
+        .json();
+    let rows = ov["runner_overrides"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["scope"], "coder");
+    assert_eq!(rows[0]["runner"], "codex");
+    assert_eq!(rows[0]["model"], "gpt-x");
+    assert_eq!(rows[0]["set_by"], "director");
+    assert!(rows[0]["activated_at"].is_string());
+    assert!(rows[0]["pending_ttl_seconds"].is_null());
+    assert_eq!(
+        ov["director_fallback_hold"],
+        json!({"until": "2099-01-01T00:00:00+00:00", "timer_id": "tmr_web"})
+    );
+    let turn = ov["active_turn_runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "trn_ovr_web")
+        .expect("active override turn");
+    assert_eq!(turn["override_scope"], "coder");
+    assert_eq!(turn["runner"], "codex");
+}

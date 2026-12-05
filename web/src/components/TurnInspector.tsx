@@ -593,6 +593,14 @@ export function TurnInspector({ turnId, onClose }: TurnInspectorProps) {
                   {effectiveModel ? ` · ${effectiveModel}` : ""}
                 </span>
               )}
+              {turnRun?.override_scope && (
+                <span
+                  className="stat-chip mono"
+                  data-testid="turn-override-scope"
+                >
+                  override: {turnRun.override_scope}
+                </span>
+              )}
               <span className="stat-chip mono">
                 <Clock size={12} />
                 {isLive && turnRun?.started_at

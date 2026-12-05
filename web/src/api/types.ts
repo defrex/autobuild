@@ -139,6 +139,31 @@ export interface TurnRun {
   output_tokens: number | null;
   cached_tokens: number | null;
   total_tokens: number | null;
+  /** Runner override scope this turn launched with (null when it used autobuild.toml). */
+  override_scope?: string | null;
+}
+
+/** Ephemeral Board-backed runner override (ADR 009). */
+export interface RunnerOverride {
+  scope: string;
+  runner: string;
+  model: string | null;
+  args: string[];
+  expires_at: string | null;
+  set_by: string;
+  reason: string;
+  created_at: string;
+  source_turn_id: string | null;
+  /** null only while a system Director failover row is pending its first fallback launch. */
+  activated_at: string | null;
+  /** Failover cooldown snapshot; the TTL starts when the first fallback turn launches. */
+  pending_ttl_seconds: number | null;
+}
+
+/** Active Director fallback hold after a give-up (cooldown timer + hold lease). */
+export interface DirectorFallbackHold {
+  until: string;
+  timer_id: string | null;
 }
 
 export interface OverviewResponse {
@@ -153,6 +178,8 @@ export interface OverviewResponse {
   active_turn_runs: TurnRun[];
   pending_wake_count: number;
   pending_wakes_by_target: Record<string, number>;
+  runner_overrides?: RunnerOverride[];
+  director_fallback_hold?: DirectorFallbackHold | null;
 }
 
 export interface BuildDetailResponse {

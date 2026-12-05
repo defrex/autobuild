@@ -17,7 +17,7 @@ use autobuild::cli::{
 use autobuild::config::{Config, config_warnings, supervisor_log_path};
 use autobuild::fixtures::FixtureWorkspace;
 use autobuild::runner::launch_interactive_director;
-use autobuild::runner_overrides::format_override_line;
+use autobuild::runner_overrides::{format_hold_line, format_override_line};
 use autobuild::service::{Service, parse_duration_seconds};
 use autobuild::supervisor::{
     DEFAULT_LOG_BUFFER_CAPACITY, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
@@ -524,6 +524,17 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     res.pending_wakes.len(),
                     res.open_tickets.len()
                 );
+                let now = chrono::Utc::now();
+                println!("\nRunner overrides ({}):", res.runner_overrides.len());
+                if res.runner_overrides.is_empty() {
+                    println!("  (none)");
+                }
+                for o in &res.runner_overrides {
+                    println!("  - {}", format_override_line(o, now));
+                }
+                if let Some(h) = &res.director_fallback_hold {
+                    println!("\n{}", format_hold_line(h, now));
+                }
             }
         }
 

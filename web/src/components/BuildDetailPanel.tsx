@@ -355,6 +355,9 @@ export function BuildDetailPanel({
                       <span className="mono">
                         {run.runner}
                         {run.model ? ` · ${run.model}` : ""}
+                        {run.override_scope
+                          ? ` · override: ${run.override_scope}`
+                          : ""}
                       </span>
                       <span className="mono">
                         {run.total_tokens !== null ? (

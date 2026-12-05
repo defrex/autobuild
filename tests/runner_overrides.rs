@@ -1956,3 +1956,54 @@ fn failure_handling_never_classifies_error_text() {
     }
     assert_eq!(lead_prints[0], lead_prints[1]);
 }
+
+#[test]
+fn status_surfaces_active_overrides_pending_rows_and_fallback_hold() {
+    let (_tmp, root, user) = setup_repo(BASE_CONFIG);
+    let out = ab(&root, "user", &["status"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Runner overrides (0):\n  (none)"), "{text}");
+    let js = ab_json(&root, "user", &["status"]);
+    assert_eq!(js["runner_overrides"], serde_json::json!([]));
+    assert!(js["director_fallback_hold"].is_null());
+
+    user.runner_override("coder", "codex", None, &[], Some("1h"), Some("quota"))
+        .unwrap();
+    let board = open_board(&root);
+    board
+        .conn()
+        .execute_batch(
+            "INSERT INTO runner_overrides (scope, runner, set_by, reason, created_at,
+                                           source_turn_id, activated_at, pending_ttl_seconds)
+             VALUES ('director', 'codex', 'system', 'auto-failover', '2026-01-01T00:00:00Z',
+                     'trn_p', NULL, 1800);
+             INSERT INTO leases (resource, holder, expires_at, acquired_at)
+             VALUES ('director:fallback-hold', 'timer:tmr_s', '2099-01-01T00:00:00+00:00',
+                     '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    let out = ab(&root, "user", &["status"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Runner overrides (2):"), "{text}");
+    assert!(
+        text.contains(
+            "- director → codex (system, pending — cooldown 30m starts at first fallback launch) — auto-failover"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("- coder → codex by user, expires in"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Director fallback hold until 2099-01-01T00:00:00+00:00 (timer tmr_s)"),
+        "{text}"
+    );
+    let js = ab_json(&root, "user", &["status"]);
+    let rows = js["runner_overrides"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let dir = rows.iter().find(|r| r["scope"] == "director").unwrap();
+    assert!(dir["activated_at"].is_null());
+    assert_eq!(dir["pending_ttl_seconds"], 1800);
+    assert_eq!(js["director_fallback_hold"]["timer_id"], "tmr_s");
+}

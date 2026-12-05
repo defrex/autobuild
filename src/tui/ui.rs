@@ -18,6 +18,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 
 use crate::board::{Build, Message};
+use crate::runner_overrides::{compact_overrides_summary, format_hold_line};
 use crate::stream::TurnStreamEvent;
 
 use super::app::{
@@ -901,7 +902,7 @@ fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
         return;
     }
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut lines: Vec<Line<'static>> = runner_override_lines(app);
     match app.director_briefing.as_deref().map(str::trim) {
         Some(text) if !text.is_empty() => {
             let mut in_needs_input = false;
@@ -989,6 +990,28 @@ fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
 
     hits.briefing_max_scroll =
         render_scrollable_lines(frame, inner, lines, app.briefing_scroll, false);
+}
+
+/// Compact runner-override / fallback-hold lines shown atop the Briefing (hidden when empty).
+fn runner_override_lines(app: &App) -> Vec<Line<'static>> {
+    let now = chrono::Utc::now();
+    let mut lines = Vec::new();
+    if let Some(summary) = compact_overrides_summary(&app.runner_overrides, now) {
+        lines.push(Line::from(vec![
+            Span::styled("overrides: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(summary, Style::default().fg(Color::Yellow)),
+        ]));
+    }
+    if let Some(hold) = &app.director_fallback_hold {
+        lines.push(Line::from(Span::styled(
+            format_hold_line(hold, now),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    lines
 }
 
 fn split_numbered_item(line: &str) -> Option<(&str, &str)> {
@@ -1599,8 +1622,13 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     .total_tokens
                     .map(|t| format!(" · tokens: {t}"))
                     .unwrap_or_default();
+                let ovr = turn
+                    .override_scope
+                    .as_deref()
+                    .map(|s| format!(" · override: {s}"))
+                    .unwrap_or_default();
                 let meta = format!(
-                    "runner: {} · model: {}{tok}",
+                    "runner: {} · model: {}{tok}{ovr}",
                     turn.runner,
                     turn.model.as_deref().unwrap_or("default"),
                 );
@@ -3203,6 +3231,54 @@ mod tests {
                 .modifier
                 .contains(Modifier::CROSSED_OUT)
         );
+    }
+
+    #[test]
+    fn briefing_shows_runner_overrides_and_fallback_hold_only_when_present() {
+        let mut app = App::new(None, None);
+        app.director_briefing = Some("FYI\n- all quiet".to_string());
+        let text = buffer_to_string(&render_app_buffer(&app, 140, 32));
+        assert!(!text.contains("overrides:"), "hidden when empty:\n{text}");
+        assert!(!text.contains("fallback hold"), "{text}");
+
+        let row = |scope: &str, set_by: &str| crate::board::RunnerOverride {
+            scope: scope.into(),
+            runner: "codex".into(),
+            model: None,
+            args: Vec::new(),
+            expires_at: None,
+            set_by: set_by.into(),
+            reason: String::new(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            source_turn_id: None,
+            activated_at: Some("2026-01-01T00:00:00Z".into()),
+            pending_ttl_seconds: None,
+        };
+        let mut pending = row("director", "system");
+        pending.activated_at = None;
+        pending.pending_ttl_seconds = Some(1800);
+        app.runner_overrides = vec![row("coder", "director"), pending];
+        app.director_fallback_hold = Some(crate::runner_overrides::DirectorFallbackHold {
+            until: "2099-01-01T00:00:00+00:00".into(),
+            timer_id: Some("tmr_hold".into()),
+        });
+        let buf = render_app_buffer(&app, 140, 32);
+        let text = buffer_to_string(&buf);
+        assert!(
+            text.contains("overrides: coder→codex · director→codex (system, pending)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Director fallback hold until 2099-01-01T00:00:00+00:00")
+                && text.contains("(timer tmr_hold)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("all quiet"),
+            "briefing still rendered:\n{text}"
+        );
+        let pos = find_substring_pos(&buf, "coder→codex").unwrap();
+        assert_eq!(buf.cell(pos).unwrap().fg, Color::Yellow);
     }
 
     #[test]
