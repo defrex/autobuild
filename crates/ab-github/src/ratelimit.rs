@@ -184,13 +184,22 @@ fn epoch_secs(t: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
+/// Writes "GitHub {kind} rate limit on `{scope}`", or "GitHub {kind} rate
+/// limit (global)" for the global secondary bucket, whose scope name would
+/// only repeat the kind.
+fn write_limit(f: &mut fmt::Formatter<'_>, kind: RateLimitKind, scope: &RateScope) -> fmt::Result {
+    match scope {
+        RateScope::Secondary => write!(f, "GitHub {kind} rate limit (global)"),
+        _ => write!(f, "GitHub {kind} rate limit on `{scope}`"),
+    }
+}
+
 impl fmt::Display for Cooldown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_limit(f, self.kind, &self.scope)?;
         write!(
             f,
-            "GitHub {} rate limit on `{}` until {} (epoch seconds): {}",
-            self.kind,
-            self.scope,
+            " until {} (epoch seconds): {}",
             epoch_secs(self.until),
             self.cause
         )
@@ -214,7 +223,8 @@ impl fmt::Display for RateLimitTransition {
             Self::Entered(c) => write!(f, "entered {c}"),
             Self::Extended(c) => write!(f, "extended {c}"),
             Self::Cleared { scope, kind } => {
-                write!(f, "cleared GitHub {kind} rate limit on `{scope}`")
+                f.write_str("cleared ")?;
+                write_limit(f, *kind, scope)
             }
         }
     }
@@ -882,5 +892,38 @@ mod tests {
             RateLimitTransition::Entered(c).to_string(),
             "entered GitHub primary rate limit on `core` until 1700000000 (epoch seconds): primary quota exhausted"
         );
+        assert_eq!(
+            RateLimitTransition::Cleared {
+                scope: RateScope::Core,
+                kind: RateLimitKind::Primary,
+            }
+            .to_string(),
+            "cleared GitHub primary rate limit on `core`"
+        );
+    }
+
+    #[test]
+    fn display_secondary_omits_redundant_scope() {
+        let c = Cooldown {
+            scope: RateScope::Secondary,
+            kind: RateLimitKind::Secondary,
+            until: t0() + Duration::from_secs(60),
+            cause: CooldownCause::SecondaryMessage,
+            trigger: None,
+        };
+        let entered = RateLimitTransition::Entered(c).to_string();
+        assert_eq!(
+            entered,
+            "entered GitHub secondary rate limit (global) until 1700000060 (epoch seconds): secondary rate limit response"
+        );
+        let cleared = RateLimitTransition::Cleared {
+            scope: RateScope::Secondary,
+            kind: RateLimitKind::Secondary,
+        }
+        .to_string();
+        assert_eq!(cleared, "cleared GitHub secondary rate limit (global)");
+        for s in [&entered, &cleared] {
+            assert!(!s.contains("on `secondary`"), "{s}");
+        }
     }
 }

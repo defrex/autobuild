@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ab_github::{
     CooldownCause, EtagCache, GitHubApiError, GitHubClient, HttpConfig, HttpTransport, Method,
-    RateLimitKind, RateLimitOrigin, RateLimitTransition, RestOutcome, RestRequest, SystemClock,
-    SystemCommandRunner, TransportErrorKind,
+    RateLimitKind, RateLimitOrigin, RateLimitTransition, RateScope, RestOutcome, RestRequest,
+    SystemClock, SystemCommandRunner, TransportErrorKind,
 };
 use axum::Router;
 use axum::body::Bytes;
@@ -20,10 +20,13 @@ use axum::routing::{any, get, post};
 use serde_json::{Value, json};
 
 const TOKEN: &str = "test-token";
+const SECONDARY_403_MESSAGE: &str =
+    "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.";
 
 #[derive(Default)]
 struct Hits {
     secondary: AtomicUsize,
+    secondary_403: AtomicUsize,
     primary: AtomicUsize,
 }
 
@@ -149,6 +152,30 @@ fn router(port: u16, hits: Arc<Hits>) -> Router {
         }
     };
 
+    let secondary_403_hits = hits.clone();
+    let secondary_403 = move || {
+        let hits = secondary_403_hits.clone();
+        async move {
+            hits.secondary_403.fetch_add(1, Ordering::SeqCst);
+            // No Retry-After and a non-exhausted quota: only the secondary
+            // body marker can classify this as rate-limited.
+            with_headers(
+                (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(json!({"message": SECONDARY_403_MESSAGE})),
+                )
+                    .into_response(),
+                &[
+                    ("x-ratelimit-limit", "5000".to_owned()),
+                    ("x-ratelimit-remaining", "4990".to_owned()),
+                    ("x-ratelimit-reset", (epoch_now() + 3600).to_string()),
+                    ("x-ratelimit-resource", "core".to_owned()),
+                    ("x-github-request-id", "EF56:GH78".to_owned()),
+                ],
+            )
+        }
+    };
+
     let primary_hits = hits.clone();
     let primary = move || {
         let hits = primary_hits.clone();
@@ -174,6 +201,7 @@ fn router(port: u16, hits: Arc<Hits>) -> Router {
         .route("/echo", any(echo))
         .route("/graphql", post(graphql))
         .route("/limited/secondary", get(secondary))
+        .route("/limited/secondary-403", get(secondary_403))
         .route("/limited/primary", get(primary))
         .route(
             "/forbidden",
@@ -366,6 +394,69 @@ fn secondary_rate_limit_then_local_refusal() {
     assert_eq!(local.rate_limit(), err.rate_limit());
     assert_eq!(
         server.hits.secondary.load(Ordering::SeqCst),
+        1,
+        "no network call during cooldown"
+    );
+}
+
+#[test]
+fn secondary_403_without_retry_after_uses_fallback_then_refuses_locally() {
+    let server = start_server();
+    let client = client(server.port);
+    let before = SystemTime::now();
+    let err = client
+        .get_json::<Value>("/limited/secondary-403")
+        .unwrap_err();
+    let after = SystemTime::now();
+    let GitHubApiError::RateLimited(rl) = &err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(rl.origin(), RateLimitOrigin::Response);
+    assert_eq!(rl.cooldown().kind, RateLimitKind::Secondary);
+    // Global secondary bucket, even though the resource header says `core`.
+    assert_eq!(rl.cooldown().scope, RateScope::Secondary);
+    assert_eq!(rl.cooldown().cause, CooldownCause::SecondaryMessage);
+    assert_eq!(err.status(), Some(403));
+    assert_eq!(err.message(), Some(SECONDARY_403_MESSAGE));
+    assert_eq!(err.request_id().unwrap().as_str(), "EF56:GH78");
+    let snapshot = err.rate_limit().unwrap();
+    assert_eq!(snapshot.retry_after, None);
+    assert_eq!(snapshot.remaining, Some(4990));
+
+    // First strike without Retry-After: the 60s secondary backoff.
+    let until = err.retry_at().unwrap();
+    let fallback = Duration::from_secs(60);
+    assert!(
+        until >= before + fallback && until <= after + fallback,
+        "cooldown {until:?} outside [{:?}, {:?}]",
+        before + fallback,
+        after + fallback
+    );
+
+    let transitions = client.take_rate_limit_transitions();
+    assert!(
+        matches!(
+            &transitions[..],
+            [RateLimitTransition::Entered(c)]
+                if c.cause == CooldownCause::SecondaryMessage && c.until == until
+        ),
+        "{transitions:?}"
+    );
+    let rendered = transitions[0].to_string();
+    assert!(
+        rendered.starts_with("entered GitHub secondary rate limit (global) until "),
+        "{rendered}"
+    );
+
+    let local = client
+        .get_json::<Value>("/limited/secondary-403")
+        .unwrap_err();
+    assert!(local.is_local_refusal(), "{local:?}");
+    assert_eq!(local.status(), None);
+    assert_eq!(local.retry_at(), Some(until));
+    assert_eq!(local.rate_limit(), err.rate_limit());
+    assert_eq!(
+        server.hits.secondary_403.load(Ordering::SeqCst),
         1,
         "no network call during cooldown"
     );
