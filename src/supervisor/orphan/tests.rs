@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use super::*;
 
-const ME: u32 = 1000;
-const TURN: &str = "trn_orphan";
+pub(crate) const ME: u32 = 1000;
+pub(crate) const TURN: &str = "trn_orphan";
 
 #[derive(Clone)]
-enum Entry {
+pub(crate) enum Entry {
     Proc {
         state: char,
         pgrp: i64,
@@ -28,34 +28,34 @@ enum Entry {
 }
 
 #[derive(Default)]
-struct Fixture {
-    procs: Mutex<BTreeMap<u32, Entry>>,
-    enum_err: Option<i32>,
-    boot: Option<String>,
-    host: String,
+pub(crate) struct Fixture {
+    pub(crate) procs: Mutex<BTreeMap<u32, Entry>>,
+    pub(crate) enum_err: Option<i32>,
+    pub(crate) boot: Option<String>,
+    pub(crate) host: String,
 }
 
 impl Fixture {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             boot: Some("boot-a".into()),
             host: "hostA".into(),
             ..Default::default()
         })
     }
-    fn with(self: Arc<Self>, pid: u32, e: Entry) -> Arc<Self> {
+    pub(crate) fn with(self: Arc<Self>, pid: u32, e: Entry) -> Arc<Self> {
         self.procs.lock().unwrap().insert(pid, e);
         self
     }
-    fn alive(&self, pid: u32) -> bool {
+    pub(crate) fn alive(&self, pid: u32) -> bool {
         self.procs.lock().unwrap().contains_key(&pid)
     }
-    fn remove(&self, pid: u32) {
+    pub(crate) fn remove(&self, pid: u32) {
         self.procs.lock().unwrap().remove(&pid);
     }
 }
 
-fn p(pgrp: i64, start: i64, tagged: bool) -> Entry {
+pub(crate) fn p(pgrp: i64, start: i64, tagged: bool) -> Entry {
     Entry::Proc {
         state: 'S',
         pgrp,
@@ -136,7 +136,7 @@ impl ProcFs for Fixture {
     }
 }
 
-fn ident() -> TurnIdentity {
+pub(crate) fn ident() -> TurnIdentity {
     TurnIdentity {
         turn_id: TURN.into(),
         pgid: Some(500),
@@ -429,6 +429,43 @@ fn reaper_never_signals_when_part_is_unknown() {
     assert!(sig.sent().is_empty());
 }
 
+/// Kills (SIGKILL) and reaps a test child on every path, including panics, so real-`/proc`
+/// tests never leak a process. `disarm` once the test reaped it itself.
+pub(crate) struct ReapGuard {
+    pub(crate) pid: u32,
+    pub(crate) child: Option<std::process::Child>,
+}
+
+impl ReapGuard {
+    pub(crate) fn new(child: std::process::Child) -> Self {
+        Self {
+            pid: child.id(),
+            child: Some(child),
+        }
+    }
+    pub(crate) fn disarm(&mut self) {
+        self.pid = 0;
+        self.child = None;
+    }
+}
+
+impl Drop for ReapGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        } else if self.pid != 0 {
+            // The child moved to a reaper thread that has not finished: kill by PID (still
+            // unreaped, so the PID cannot have been recycled).
+            #[cfg(unix)]
+            // SAFETY: plain kill(2) on a PID we spawned and have not reaped.
+            unsafe {
+                libc::kill(self.pid as i32, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn real_proc_tagged_setsid_child_is_verified_and_killed_by_pidfd() {
@@ -437,8 +474,8 @@ fn real_proc_tagged_setsid_child_is_verified_and_killed_by_pidfd() {
     let mut cmd = Command::new("sleep");
     cmd.arg("600").env("AB_TURN_ID", &turn);
     crate::proc_group::configure_group(&mut cmd, false);
-    let mut child = cmd.spawn().expect("spawn sleep");
-    let pid = child.id();
+    let mut guard = ReapGuard::new(cmd.spawn().expect("spawn sleep"));
+    let pid = guard.pid;
     let id = TurnIdentity {
         turn_id: turn,
         pgid: Some(i64::from(pid)),
@@ -454,10 +491,13 @@ fn real_proc_tagged_setsid_child_is_verified_and_killed_by_pidfd() {
         other => panic!("{other:?}"),
     }
     // Reap concurrently so the leader does not linger as a zombie of this test process.
+    let mut child = guard.child.take().unwrap();
     let waiter = std::thread::spawn(move || child.wait());
     let out = OrphanReaper::new(&real, &PidfdSignaller).scan_orphans(&id);
     assert!(matches!(out, ScanOutcome::Killed(_)), "{out:?}");
-    waiter.join().unwrap().unwrap();
+    let status = waiter.join().unwrap();
+    guard.disarm();
+    status.unwrap();
 }
 
 #[test]
@@ -479,6 +519,81 @@ fn scan_unreadable_environ_of_older_nonmember_is_skipped_but_newer_is_held() {
         start: 2000,
     };
     fx.procs.lock().unwrap().insert(43, newer);
+    assert!(matches!(
+        classify(&fx, &ident()),
+        TurnClass::Unverifiable(_)
+    ));
+}
+
+// --- #999 pins for the narrow environ-permission exception -----------------------------------
+
+fn env_err(environ: i32, pgrp: i64, start: i64) -> Entry {
+    Entry::Err {
+        stat: None,
+        stat_raw: None,
+        environ: Some(environ),
+        pgrp,
+        start,
+    }
+}
+
+#[test]
+fn scan_permission_error_skip_covers_eacces_and_eperm_only_for_older_nonmembers() {
+    for code in [libc::EACCES, libc::EPERM] {
+        let fx = Fixture::new().with(42, env_err(code, 42, 10));
+        assert_eq!(
+            classify(&fx, &ident()),
+            TurnClass::ProvenDead,
+            "errno {code}"
+        );
+        fx.procs.lock().unwrap().insert(43, env_err(code, 43, 2000));
+        assert!(
+            matches!(classify(&fx, &ident()), TurnClass::Unverifiable(_)),
+            "errno {code}: a newer unreadable nonmember is held"
+        );
+    }
+}
+
+#[test]
+fn scan_unreadable_nonmember_with_equal_starttime_is_unverifiable() {
+    for code in [libc::EACCES, libc::EPERM] {
+        let fx = Fixture::new().with(42, env_err(code, 42, 1000));
+        assert!(
+            matches!(classify(&fx, &ident()), TurnClass::Unverifiable(_)),
+            "errno {code}: equal starttime is not strictly older"
+        );
+    }
+}
+
+#[test]
+fn scan_unreadable_old_nonmember_with_null_recorded_starttime_is_unverifiable() {
+    let id = TurnIdentity {
+        starttime: None,
+        ..ident()
+    };
+    for code in [libc::EACCES, libc::EPERM] {
+        let fx = Fixture::new().with(42, env_err(code, 42, 10));
+        assert!(
+            matches!(classify(&fx, &id), TurnClass::Unverifiable(_)),
+            "errno {code}"
+        );
+    }
+}
+
+#[test]
+fn scan_unreadable_older_pgid_member_is_unverifiable() {
+    for code in [libc::EACCES, libc::EPERM] {
+        let fx = Fixture::new().with(501, env_err(code, 500, 10));
+        assert!(
+            matches!(classify(&fx, &ident()), TurnClass::Unverifiable(_)),
+            "errno {code}: members never use the exception"
+        );
+    }
+}
+
+#[test]
+fn scan_older_nonmember_with_eio_environ_is_unverifiable() {
+    let fx = Fixture::new().with(42, env_err(libc::EIO, 42, 10));
     assert!(matches!(
         classify(&fx, &ident()),
         TurnClass::Unverifiable(_)

@@ -42,6 +42,7 @@ use crate::tickets::{convert_snapshot_tickets, wire_ticket_to_board};
 
 pub mod lifecycle;
 pub mod orphan;
+pub mod reconcile;
 
 use lifecycle::{
     Acquired, Deadline, LEASE_RENEW_INTERVAL, LeaseKeeper, SHUTDOWN_DRAIN, ShutdownSignal,
@@ -567,6 +568,8 @@ impl Supervisor {
             }
         }
         let encoded = ours.encode();
+        // Reconcile what a crashed predecessor left behind, before the first dispatch.
+        self.reconcile(&mut board, Some(&encoded), true)?;
         let log_sink = self.log_sink.clone();
         self.keeper = Some(LeaseKeeper::spawn(
             db_path,
@@ -582,13 +585,32 @@ impl Supervisor {
 
     /// Resume pre-check inputs for the next turn on `runner` in `workdir`.
     fn resume_context(&self, runner: &ResolvedRoleRunner, workdir: &Path) -> ResumeContext {
-        ResumeContext {
-            runner: runner.runner.clone(),
-            model: runner.model.clone(),
-            adapter_supports_resume: adapter_supports_resume(runner),
-            workdir_exists: workdir.is_dir(),
-            resume_interrupted: self.config.runtime.resume_interrupted,
-            max_resume_chain: self.config.runtime.max_resume_chain,
+        reconcile::resume_context_for(&self.config, runner, workdir)
+    }
+
+    /// Startup (`startup = true`: R1, R2 over every open turn, job/wake/lease repair) or
+    /// per-tick (R1, R2 over held turns) reconciliation with the real `/proc` and pidfd signals.
+    fn reconcile(
+        &self,
+        board: &mut Board,
+        guard: Option<&str>,
+        startup: bool,
+    ) -> Result<reconcile::ReconcileReport> {
+        let log_sink = self.log_sink.clone();
+        let log = move |line: String| log_sink.log(line);
+        let rec = reconcile::Reconciler {
+            repo_root: &self.repo_root,
+            config: &self.config,
+            guard,
+            procfs: &orphan::RealProcFs,
+            signaller: &orphan::PidfdSignaller,
+            log: &log,
+            reaper_timing: None,
+        };
+        if startup {
+            rec.startup(board)
+        } else {
+            rec.tick(board)
         }
     }
 
@@ -751,6 +773,14 @@ impl Supervisor {
 
         let db_path = board_db_path(&self.repo_root);
         let mut board = Board::open_and_init(&db_path)?;
+
+        // 0b. R1 (pending reconcile requests) then R2 (re-scan held turns).
+        if !self.is_fenced()
+            && let Err(err) = self.reconcile(&mut board, self.holder.as_deref(), false)
+        {
+            self.log_sink
+                .log(format!("[ab up] reconcile error: {err:#}"));
+        }
 
         // 1. Timer wheel
         let fired = board.fire_due_timers()?;

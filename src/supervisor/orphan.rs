@@ -531,4 +531,4 @@ impl<'a> OrphanReaper<'a> {
 
 #[cfg(test)]
 #[path = "orphan/tests.rs"]
-mod tests;
+pub(crate) mod tests;
