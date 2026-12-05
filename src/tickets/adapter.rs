@@ -466,6 +466,34 @@ fn join_all_with_deadline(handles: impl IntoIterator<Item = Option<JoinHandle<()
     }
 }
 
+/// Marks an "the adapter went away" failure (stdout EOF/disconnect, or a request write hitting
+/// EPIPE) whose message still needs the adapter's stderr tail.
+///
+/// The tail is attached by [`attach_stderr_tail`] only after teardown has killed and reaped the
+/// adapter process group and the bounded helper-thread joins ran, so the stderr drainer has had
+/// its chance to read the adapter's final lines. Snapshotting at the moment of EOF/EPIPE would
+/// race that drainer. The joins are bounded ([`THREAD_JOIN_GRACE`]), so a drainer detached by
+/// [`join_with_deadline`] can still leave the tail incomplete; no extra wait is added for it.
+#[derive(Debug)]
+struct AdapterExited(String);
+
+impl std::fmt::Display for AdapterExited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AdapterExited {}
+
+/// Appends the stderr tail to an [`AdapterExited`] error; other errors pass through unchanged
+/// (they already carry the suffix inline). Call only after teardown and the bounded joins.
+fn attach_stderr_tail(err: anyhow::Error, ring: &Arc<Mutex<StderrRing>>) -> anyhow::Error {
+    match err.downcast::<AdapterExited>() {
+        Ok(exited) => anyhow!("{}{}", exited.0, format_stderr_suffix(ring)),
+        Err(err) => err,
+    }
+}
+
 fn format_stderr_suffix(ring: &Arc<Mutex<StderrRing>>) -> String {
     let lines = ring.lock().map(|g| g.snapshot()).unwrap_or_default();
     if lines.is_empty() {
@@ -493,18 +521,26 @@ fn send_request_line<P: Serialize>(
             "timed out writing JSON-RPC `{method}` request to ticket adapter stdin (adapter is not reading its input)"
         )),
         Err(StdinWriteError::Closed) if allow_broken_pipe => Ok(()),
-        Err(StdinWriteError::Closed) => Err(anyhow!(
-            "failed to write JSON-RPC `{method}` request to adapter stdin: pipe closed"
-        )),
+        Err(StdinWriteError::Closed) => Err(adapter_closed_stdin(method, "pipe closed")),
         Err(StdinWriteError::Io(err))
             if allow_broken_pipe && err.kind() == ErrorKind::BrokenPipe =>
         {
             Ok(())
         }
+        Err(StdinWriteError::Io(err)) if err.kind() == ErrorKind::BrokenPipe => {
+            Err(adapter_closed_stdin(method, &err.to_string()))
+        }
         Err(StdinWriteError::Io(err)) => Err(anyhow!(
             "failed to write JSON-RPC `{method}` request to adapter stdin: {err}"
         )),
     }
+}
+
+fn adapter_closed_stdin(method: &str, detail: &str) -> anyhow::Error {
+    AdapterExited(format!(
+        "ticket adapter closed its stdin before accepting JSON-RPC `{method}` request (adapter exited?): {detail}"
+    ))
+    .into()
 }
 
 fn wait_for_rpc_response<R: DeserializeOwned>(
@@ -534,10 +570,10 @@ fn wait_for_rpc_response<R: DeserializeOwned>(
                 );
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                bail!(
-                    "ticket adapter `{adapter_label}` closed stdout unexpectedly during `{method}`{}",
-                    format_stderr_suffix(stderr_ring)
-                );
+                return Err(AdapterExited(format!(
+                    "ticket adapter `{adapter_label}` closed stdout unexpectedly during `{method}`"
+                ))
+                .into());
             }
         };
 
@@ -601,10 +637,10 @@ fn wait_for_rpc_response<R: DeserializeOwned>(
                 );
             }
             StdoutMsg::Eof => {
-                bail!(
-                    "ticket adapter `{adapter_label}` exited prematurely during `{method}`{}",
-                    format_stderr_suffix(stderr_ring)
-                );
+                return Err(AdapterExited(format!(
+                    "ticket adapter `{adapter_label}` exited prematurely during `{method}`"
+                ))
+                .into());
             }
             StdoutMsg::IoError(err) => {
                 bail!(
@@ -798,7 +834,9 @@ impl TicketAdapterClient {
             Some(stderr_thread),
         ]);
 
-        outcome
+        // The process group is reaped and the stderr drainer joined (bounded), so the tail
+        // available now is the best we will get for EOF/EPIPE failures.
+        outcome.map_err(|err| attach_stderr_tail(err, &stderr_ring))
     }
 
     pub fn list(&self, status: Option<&str>, include_closed: bool) -> Result<TicketListResult> {
@@ -1108,7 +1146,7 @@ impl TicketAdapterWatchHandle {
                     Some(stdout_thread),
                     Some(stderr_thread),
                 ]);
-                return Err(err);
+                return Err(attach_stderr_tail(err, &stderr_ring));
             }
         };
 
@@ -1581,13 +1619,17 @@ printf '{"jsonrpc":"2.0","id":99,"result":{"ok":true}}\n'
             .unwrap();
         assert!(res.tickets.is_empty());
 
-        // 4. Crash after writing stderr reports stderr tail cleanly
-        let crash_cfg = make_cfg(r#"echo "fatal auth error" >&2; exit 42"#);
+        // 4. Crash after reading `initialize` and writing stderr reports the stderr tail. The
+        //    fixture reads the request first so the failure is always the stdout-EOF path (the
+        //    EPIPE-on-`initialize` path is covered by
+        //    `short_lived_client_reports_stderr_when_initialize_write_gets_epipe`).
+        let crash_cfg = make_cfg(r#"read line; echo "fatal auth error" >&2; exit 42"#);
         let err = TicketAdapterClient::for_config(tmp.path(), &crash_cfg)
             .unwrap()
             .list(None, false)
             .unwrap_err();
         assert!(err.to_string().contains("fatal auth error"), "{err}");
+        assert!(err.to_string().contains("exited prematurely"), "{err}");
 
         // 5. Watch stop tolerates EPIPE when child already exited
         let epipe_watch_cfg = make_cfg(
@@ -1613,6 +1655,47 @@ exit 0
             .unwrap();
         assert!(matches!(item, WatchStreamItem::Disconnected { .. }));
         handle.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn short_lived_client_reports_stderr_when_initialize_write_gets_epipe() {
+        // The adapter crashes without ever reading stdin. A >1 MiB `initialize` request (via a
+        // huge `create_labels` entry) exceeds the pipe capacity, so the write cannot complete
+        // before the child exits and always fails with EPIPE, never racing to stdout EOF.
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = sh_cfg(r#"echo "fatal auth error" >&2; exit 42"#);
+        cfg.tickets.create_labels = vec!["x".repeat(1 << 20)];
+
+        let started = Instant::now();
+        let err = TicketAdapterClient::for_config(tmp.path(), &cfg)
+            .unwrap()
+            .with_timeout(Duration::from_secs(5))
+            .list(None, false)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("closed its stdin before accepting JSON-RPC `initialize`"),
+            "{msg}"
+        );
+        assert!(msg.contains("fatal auth error"), "{msg}");
+        // Load-sensitive smoke check: failure must not wait out the 5s RPC deadline.
+        assert!(started.elapsed() < Duration::from_secs(3), "{msg}");
+
+        let err =
+            match TicketAdapterWatchHandle::start(tmp.path(), &cfg, Duration::from_secs(5), None) {
+                Ok(handle) => {
+                    handle.stop();
+                    panic!("watch start unexpectedly succeeded");
+                }
+                Err(err) => err,
+            };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("closed its stdin before accepting JSON-RPC `initialize`"),
+            "{msg}"
+        );
+        assert!(msg.contains("fatal auth error"), "{msg}");
     }
 
     #[test]
