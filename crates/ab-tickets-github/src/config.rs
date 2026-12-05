@@ -11,7 +11,10 @@ use std::path::PathBuf;
 use ab_ticket_protocol::InitializeParams;
 use serde_json::Value;
 
+use crate::assignees::check_login_form;
 use crate::mapping::{Status, is_reserved};
+use crate::priority::is_priority_label;
+use crate::tree::NODE_LABEL;
 
 pub const STATE_LABEL_PREFIX: &str = "autobuild:";
 const MAX_LABEL_LEN: usize = 50;
@@ -74,6 +77,8 @@ pub struct AdapterConfig {
     pub state_labels: StateLabels,
     pub create_labels: Vec<String>,
     pub ready_labels: Vec<String>,
+    pub create_assignee: Option<String>,
+    pub ready_assignee: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -142,6 +147,14 @@ impl AdapterConfig {
                     report.errors.push(format!(
                         "[tickets].{key} entry `{label}` uses the reserved `autobuild:` prefix; ticket states are managed by Autobuild (set them with `ab ticket update --status`)"
                     ));
+                } else if is_priority_label(label) {
+                    report.errors.push(format!(
+                        "[tickets].{key} entry `{label}` uses the reserved `priority:` prefix; priority is managed by Autobuild (set it with `--priority`)"
+                    ));
+                } else if label.eq_ignore_ascii_case(NODE_LABEL) {
+                    report.errors.push(format!(
+                        "[tickets].{key} entry `{label}` names the managed `node` label; integration nodes are set with `--kind node`"
+                    ));
                 }
             }
         }
@@ -150,11 +163,18 @@ impl AdapterConfig {
             ("create_assignee", &cfg.create_assignee),
             ("ready_assignee", &cfg.ready_assignee),
         ] {
-            if value.is_some() {
-                report.warnings.push(format!(
-                    "[tickets].{key} is ignored by the github adapter until the assignees capability lands (T-26)"
-                ));
+            if let Some(v) = value
+                && let Err(e) = check_login_form(v)
+            {
+                report
+                    .errors
+                    .push(format!("[tickets].{key}: {}", e.message));
             }
+        }
+        if cfg.ready_assignee.as_deref() == Some("me") {
+            report.warnings.push(
+                "[tickets].ready_assignee = \"me\": core `#intake` compares ready_assignee literally against assignee logins, so no ticket becomes eligible; set a literal GitHub login (tickets.md §5.4 [OPEN])".to_string(),
+            );
         }
 
         (
@@ -165,6 +185,8 @@ impl AdapterConfig {
                 state_labels,
                 create_labels: cfg.create_labels.clone(),
                 ready_labels: cfg.ready_labels.clone(),
+                create_assignee: cfg.create_assignee.clone(),
+                ready_assignee: cfg.ready_assignee.clone(),
             },
             report,
         )
@@ -348,14 +370,46 @@ mod tests {
     }
 
     #[test]
-    fn assignee_settings_warn() {
+    fn managed_labels_in_label_gates_are_errors() {
         let (_, report) = AdapterConfig::from_init(&params(AdapterInitConfig {
+            create_labels: vec!["Priority:High".into(), "NODE".into(), "bug".into()],
+            ready_labels: vec!["node".into(), "priority:p1".into(), "nodes".into()],
+            ..Default::default()
+        }));
+        assert_eq!(report.errors.len(), 4, "{report:?}");
+        assert!(report.errors[0].contains("create_labels entry `Priority:High`"));
+        assert!(report.errors[0].contains("`priority:`"));
+        assert!(report.errors[1].contains("create_labels entry `NODE`"));
+        assert!(report.errors[2].contains("ready_labels entry `node`"));
+        assert!(report.errors[3].contains("ready_labels entry `priority:p1`"));
+    }
+
+    #[test]
+    fn assignee_settings() {
+        let (cfg, report) = AdapterConfig::from_init(&params(AdapterInitConfig {
             create_assignee: Some("me".into()),
+            ready_assignee: Some("octocat".into()),
+            ..Default::default()
+        }));
+        assert_eq!(report, ConfigReport::default());
+        assert_eq!(cfg.create_assignee.as_deref(), Some("me"));
+        assert_eq!(cfg.ready_assignee.as_deref(), Some("octocat"));
+
+        let (_, report) = AdapterConfig::from_init(&params(AdapterInitConfig {
             ready_assignee: Some("me".into()),
             ..Default::default()
         }));
         assert!(report.errors.is_empty());
-        assert_eq!(report.warnings.len(), 2);
-        assert!(report.warnings[0].contains("T-26"));
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("literally"), "{report:?}");
+
+        let (_, report) = AdapterConfig::from_init(&params(AdapterInitConfig {
+            create_assignee: Some("-bad".into()),
+            ready_assignee: Some("a b".into()),
+            ..Default::default()
+        }));
+        assert_eq!(report.errors.len(), 2, "{report:?}");
+        assert!(report.errors[0].starts_with("[tickets].create_assignee"));
+        assert!(report.errors[1].starts_with("[tickets].ready_assignee"));
     }
 }

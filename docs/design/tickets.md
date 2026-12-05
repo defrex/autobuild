@@ -76,7 +76,8 @@ poll_interval_seconds = 30       # hint passed to polling adapters (e.g. github)
   - Values are trimmed **suffixes** resolved to `autobuild:<value>` (`ready = "go"` → `autobuild:go`). A value already starting with `autobuild:` (case-insensitive) is accepted as the full label name for compatibility.
   - Each resolved name must have a nonempty suffix, be at most 50 characters (GitHub's label limit), contain no `,` or control characters, and be distinct from the others (case-insensitive).
   - Defaults: `autobuild:icebox`, `autobuild:ready`, `autobuild:in-progress`.
-- With `source = "github"`, `create_labels` / `ready_labels` entries carrying the reserved `autobuild:` prefix (case-insensitive) are configuration errors.
+- With `source = "github"`, `create_labels` / `ready_labels` entries carrying the reserved `autobuild:` prefix or a `priority:` prefix (both case-insensitive), or naming `node` in any case, are configuration errors.
+- With `source = "github"`, `create_assignee` / `ready_assignee` must be `me` or a syntactically valid GitHub login (1–39 ASCII letters, digits or hyphens, not starting with a hyphen); anything else is a configuration error. `ready_assignee = "me"` produces a warning (see the next rule).
 - `ready_assignee` is compared literally (case-insensitively) against mirrored `assignees` handles during core `#intake` eligibility checks, so external sources should configure a literal user handle today (see the `[OPEN]` identity-resolution note in §3.1 / §5.4).
 - Unknown-key warnings (`config_warnings_from_bytes`) recognize `[tickets]` and `[tickets.github]` and emit targeted 1.x → 2.0 migration hints for camelCase 1.x keys (`createLabels` → `create_labels`, `readyLabels` → `ready_labels`, `readyAssignee` → `ready_assignee`, `createAssignee` → `create_assignee`, `readyState` / `claimedState` / `doneState` → canonical 2.0 statuses or `[tickets.github].state_labels`).
 
@@ -249,19 +250,17 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 
 `ab-tickets-github` is a standalone Rust binary in this workspace (`crates/ab-tickets-github`) implementing the §3 stdio NDJSON protocol against GitHub's REST (`2022-11-28`) and GraphQL APIs, adapting proven semantics from Autobuild 1.0's GitHub ticket source. It shares the internal workspace library `crates/ab-github` (repository resolution, credential precedence, ETag HTTP transport, and rate-limit tracking) with `ab-forge-github` ([`design/forge.md`](forge.md) §6.1) while remaining an independently configured and packaged companion binary (never linked into core `ab`).
 
-**Current capability set (T-25):** `initialize` advertises `validate: true` and `watch`, `priority`, `assignees`, `blockers`, `integration_tree` all `false`. §5.4 (T-26) and §5.5 (T-27) describe the follow-up capabilities; until they land:
-- `ticket.add_blocker` / `ticket.remove_blocker` / `watch.start` / `watch.stop` return `-32003`.
-- Writes carrying a non-empty `blocked_by` or `assignees`, a non-`normal` `priority`, a non-`work` `kind`, a `parent_id`, or a `target_branch` other than `base_branch` are refused with `-32003` before any HTTP request (core's capability gate catches most of these first). Empty collections and the default values are accepted as no-ops.
-- Tickets project `priority: "normal"`, `kind: "work"`, no assignees/blockers/parent and `target_branch: null` (core then defaults to `base_branch`).
-- `create_assignee` / `ready_assignee` produce an `initialize` warning ("ignored until the assignees capability lands") and are otherwise ignored.
+**Current capability set (T-25 + T-26):** `initialize` advertises `validate`, `priority`, `assignees`, `blockers` and `integration_tree` as `true`, and `watch: false`. §5.5 (T-27) describes the follow-up watch capability; until it lands:
+- `watch.start` / `watch.stop` return `-32003`.
+- A `target_branch` other than `base_branch` is refused with `-32003` before any HTTP request; tickets project `target_branch: null` (core then defaults to `base_branch`).
 
-**Configuration errors block operations.** Any configuration error (§2: bad `state_labels`, reserved `create_labels` / `ready_labels`) makes every `ticket.list` / `ticket.get` / `ticket.create` / `ticket.update` fail with `-32002` before any HTTP request — including the read-triggered heals of §5.2. Only `ticket.validate` runs, and it reports the errors.
+**Configuration errors block operations.** Any configuration error (§2: bad `state_labels`, reserved `create_labels` / `ready_labels`, malformed assignee settings) makes every `ticket.list` / `ticket.get` / `ticket.create` / `ticket.update` fail with `-32002` before any HTTP request — including the read-triggered heals of §5.2. Only `ticket.validate` runs, and it reports the errors.
 
 ### 5.1 Repository Resolution & Authentication
 - **Repository:** `[tickets.github].repo` (`owner/name`) if set; otherwise inferred from `git -C <repo_root> remote get-url origin` (supporting HTTPS and SSH GitHub URLs).
 - **`initialize` never fails on configuration, repository or credential problems.** It records them: configuration errors are summarized in `InitializeResult.warnings`; repository failures surface on every later call as `-32002`, credential failures as `-32004` (both before any HTTP request), and `ticket.validate` reports all of them with remediation hints.
 - **Pointing at a mock or proxy:** core strips every inherited `AB_*` variable from adapter children (§3, environment isolation), so `AB_GITHUB_API_BASE` must be injected through the configured command, e.g. `command = ["env", "AB_GITHUB_API_BASE=http://127.0.0.1:8080", "ab-tickets-github"]`. `env` applies the assignment after core strips the environment.
-- **No watch yet:** with `watch: false` (until T-27), the board mirror refreshes only through CLI write-throughs and explicit `ab ticket list` / `show` calls; changes made directly on GitHub are not pushed to `#intake`.
+- **No watch yet:** with `watch: false` (until T-27), the board mirror refreshes only through CLI write-throughs and explicit `ab ticket list` / `show` calls; changes made directly on GitHub are not pushed to `#intake`. Every ticket the adapter returns (list, get, create, update, block, unblock) is fully hydrated with priority, kind, assignees, blockers and parent, because core mirrors write results verbatim.
 - **Credential precedence:** `GITHUB_TOKEN` → `GH_TOKEN` → `gh auth token` (invoked lazily with a 60s miss TTL and refreshed once on `401 Unauthorized`). Tokens are never stored in `autobuild.toml`.
 - **Shared transport details:** the HTTP stack, `AB_GITHUB_API_BASE` test override, single-flight credential refresh, sanitization guarantee and rate-limit cooldown rules live in `crates/ab-github` and are specified once in [`design/forge.md`](forge.md) §6.1.
 - **Fail-closed permission checks:**
@@ -271,8 +270,8 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
     3. Credential — "set GITHUB_TOKEN / GH_TOKEN or run `gh auth login`".
     4. `GET /repos/{owner}/{repo}`: `401` (invalid or expired token), `404` (not found or not accessible), `has_issues: false` (Issues disabled), and the token's role. **Permissions fail closed:** a response without `permissions` is an error ("cannot determine the token's role"), as is a role with none of `triage` / `push` / `maintain` / `admin` (e.g. pull-only). No collaborator-permission lookup is attempted (it needs push access itself).
     5. Each `ready_labels` entry missing on the repository is a warning (ready labels are never auto-created).
-  - `ready_assignee` / `create_assignee` resolution to assignable users arrives with the assignees capability (T-26).
-  - Because GitHub silently ignores label (and assignee) writes from under-privileged tokens, every write that sends labels — `ticket.create`, the close that follows a closed-status create, every `ticket.update` PATCH, and read-triggered heals — verifies that the returned issue carries exactly the sent label set (case-insensitive), failing with `-32004` (`auth_or_permission`) if GitHub dropped any. A failed heal never reports success.
+    6. `ready_assignee` / `create_assignee`: `me` is resolved through `GET /user` (a credential without a user, e.g. a GitHub App token, is an error), then `GET /repos/{owner}/{repo}/assignees/{login}`; a `404` (not assignable) is an error, any other failure of either check is a warning.
+  - Because GitHub silently ignores label (and assignee) writes from under-privileged tokens, every write that sends labels — `ticket.create`, the close that follows a closed-status create, every `ticket.update` PATCH, and read-triggered heals — verifies that the returned issue carries exactly the sent label set (case-insensitive), failing with `-32004` (`auth_or_permission`) if GitHub dropped any. Writes that send `assignees` likewise verify that the returned issue carries exactly the sent login set (case-insensitive), failing with `-32004` that names both dropped additions and logins GitHub did not remove, so an ignored replacement or clear never reports success. A failed heal never reports success.
 
 ### 5.2 IDs, Filtering & State Mapping
 - **IDs:** Canonical `#<number>` (e.g. `#42`). Inputs accept `42`, `#42`, and `gh#42`. Pull requests (`issue.pull_request != null`) are always excluded.
@@ -306,34 +305,57 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 - **Error codes:** rate limits → `-32005` (with `retry_after_seconds`, rounded up, on every path including heals and GraphQL); missing credentials, `401` and non-rate-limit `403` → `-32004`; repository-level `404` / `410` → `-32004`; `422` → `-32002`; transport, `5xx`, decode and GraphQL errors → `-32006`; listing more than 100 pages of 100 issues → `-32006` (until T-27).
 
 ### 5.3 Labels & `create_labels`
-- Visible `labels` exclude managed labels (`autobuild:<state>`, `priority:urgent|high|low`, and `node` when managed by `kind`).
+- Visible `labels` exclude managed labels: every `autobuild:*` label, every `priority:*` label (case-insensitive prefix) and the exact `node` label. A repository label spelled differently (`Node`, `NODE`) is visible and never means `kind: node`.
 - On `ticket.create`, `[tickets].create_labels` are unioned with explicit `labels` (deduplicated case-insensitively).
-- Missing labels (state labels, priority labels, `node`, and user/`create_labels`) are created on demand via `POST /repos/{owner}/{repo}/labels`.
-- Reserved prefixes (`autobuild:*`, `priority:*`, and conflicting `node` label writes) are refused with `-32002` (`invalid_input`) before any write.
-- **Until T-26**, only the `autobuild:` prefix is reserved: `priority:*` and `node` are ordinary visible labels. Labels the adapter creates on demand use description "Autobuild ticket state (managed)" for state labels and an empty description otherwise; a `422` on label creation counts as success only if a re-read finds the label.
+- Missing labels (state labels, priority labels, `node`, and user/`create_labels`) are created on demand via `POST /repos/{owner}/{repo}/labels`. Labels the adapter creates use description "Autobuild ticket state (managed)" for state labels, "Autobuild integration node" (color `0e8a16`) for `node`, and an empty description otherwise; a `422` on label creation counts as success only if a re-read finds the label.
+- Raw label writes are refused with `-32002` (`invalid_input`) before any HTTP request when they name an `autobuild:*` label, a `priority:*` label ("set priority with --priority instead"), or `node` in any case ("set --kind node (or work) instead"). A raw `node` together with `kind: "node"` is redundant and dropped instead.
+- **`node` is exact-spelling.** GitHub label names are case-insensitive, so a repository label `Node` would absorb a write of `node`. Before writing `kind: node`, the adapter reads `GET /labels/node` during validation and refuses with `-32002` ("rename it to exactly `node` on GitHub") if the repository's label is spelled differently; if it is missing it is created in the write phase, and a `422` race re-reads and again requires the exact spelling.
 
 ### 5.4 Priority, Assignees, Blockers & Integration Tree Storage
 - **Priority (`priority: true`):**
-  - Stored as at most one case-insensitive label: `priority:urgent`, `priority:high`, or `priority:low`; `normal` has no priority label.
-  - If multiple hand-added priority labels exist on an issue, the highest wins on read and the next priority write collapses them to one.
-  - Priority labels are stripped from visible `labels`; raw label writes, `create_labels`, or `ready_labels` naming a priority label are refused.
+  - Stored as at most one label: `priority:urgent`, `priority:high`, or `priority:low`; `normal` has no priority label.
+  - If multiple hand-added priority labels exist on an issue, the highest wins on read and the next priority write collapses them to one. Any other `priority:*` label is hidden and kept until the next priority write, which replaces every `priority:*` label.
+  - Priority labels are stripped from visible `labels`; raw label writes, `create_labels`, or `ready_labels` naming a `priority:*` label are refused (§2, §5.3).
 - **Assignees (`assignees: true`):**
-  - Mapped directly to GitHub issue `assignees` logins.
-  - `"me"` resolves once per adapter process via memoized `GET /user`.
-  - Written logins are validated via memoized `GET /repos/{owner}/{repo}/assignees/{login}` and verified post-write.
-  - On `ticket.create`, if no explicit `assignees` are supplied and `create_assignee` is configured, it is applied automatically.
-  - When `ready_assignee` is configured, ready eligibility filters to issues assigned to that user, and watch polls emit a bounded `event.diagnostic` naming up to 10 unassigned `ready` issues carrying `ready_labels`. (`[OPEN]`: core `#intake` eligibility currently compares `ready_assignee` literally against mirrored `assignees`; configure a literal login for external sources until `InitializeResult` exposes an optional resolved `authenticated_user`.)
+  - Mapped directly to GitHub issue `assignees` logins (at most 10 per issue, GitHub's limit).
+  - `"me"` resolves once per adapter process via memoized `GET /user`; a credential without a user (`403` / `404`, e.g. a GitHub App token) is `-32002` ("use a literal login").
+  - Written logins are deduplicated case-insensitively, validated in the validation phase via memoized `GET /repos/{owner}/{repo}/assignees/{login}` (`404` → `-32002` "cannot be assigned issues"), and verified post-write (§5.1, `-32004`).
+  - On `ticket.create`, if no explicit `assignees` are supplied and `create_assignee` is configured, it is applied automatically. On `ticket.update`, `assignees` replaces the whole set; an empty list clears it.
+  - When `ready_assignee` is configured, `ticket.list` with `status: ready` returns only issues assigned to that user (`me` resolved as above). Unfiltered listings stay complete because they feed the mirror. Listings that cover `ready` (unfiltered or `status: ready`) add a bounded `ready but unassigned` diagnostic for up to 10 open `ready` issues with no assignee that carry every `ready_labels` entry, plus a "K more" line. (Watch polls emit the same diagnostics as `event.diagnostic` with T-27.) (`[OPEN]`: core `#intake` eligibility currently compares `ready_assignee` literally against mirrored `assignees`; configure a literal login for external sources until `InitializeResult` exposes an optional resolved `authenticated_user`. The adapter warns on `ready_assignee = "me"`.)
 - **Blockers (`blockers: true`):**
   - Stored via GitHub's native issue dependencies endpoints:
-    - Read: `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by`
+    - Read: `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by` (paginated)
     - Add: `POST /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by` with `{ "issue_id": <blocker_db_id> }`
     - Remove: `DELETE /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by/{blocker_db_id}`
-  - Same-repo blockers use canonical `#<number>` and resolve when closed as `completed`/null; cross-repo blockers format as `owner/repo#<number>` and stay unresolved unless closed completed in-repo (per 1.0 fail-closed semantics).
-  - **Staged create:** Creating a `ready` issue that already has `blocked_by` opens it without `autobuild:ready` first, attaches every blocker dependency, and only then applies `autobuild:ready` so no concurrent watcher can observe it as unblocked.
+  - Same-repo blockers use canonical `#<number>` and resolve when closed as `completed`/null; cross-repo blockers format as `owner/repo#<number>` and stay unresolved (per 1.0 fail-closed semantics).
+  - Every edge's repository is decoded from its `repository_url` (falling back to `url` / `html_url`); an edge whose repository cannot be determined fails the read with `-32006` rather than being guessed local.
+  - A closed issue whose `issue_dependencies_summary` reports no blockers skips the dependencies request; open issues always read it (a listing costs one dependency GET per open ticket until T-27's ETags).
+  - **`ticket.add_blocker`**: the target must exist (`-32001`) and not be quarantined (`-32002`); the blocker must be a same-repository issue (`-32002`). Adding an edge that already exists is a no-op; a `422` on the POST counts as success only if a re-read finds the edge.
+  - **`ticket.remove_blocker`** matches the hydrated edge by full repository-qualified reference (so `other/repo#7` never removes local `#7`) and deletes it by the edge's database id; removing an absent edge is a no-op, and a `404` on the DELETE counts as success. Cross-repository edges can be removed.
+  - Both methods resolve the target's state without an explicit status: a stale reopened state label is healed by a label PATCH in the write phase (also when the edge change itself is a no-op); a conflict or undecidable label is refused. Both return the re-read, fully hydrated ticket.
+  - **Staged create:** Creating a `ready` issue that has `blocked_by` opens it without the ready label first, attaches the parent and every blocker dependency, and only then PATCHes the ready label on, so no concurrent watcher can observe it as unblocked.
 - **Integration Tree (`integration_tree: true`):**
-  - `kind = "node"` maps to the exact `node` label; `parent_id` maps to GitHub's native sub-issues relation (`parent_issue_url` on read; `POST /repos/{owner}/{repo}/issues/{parent}/sub_issues` with `{ "sub_issue_id": <child_db_id>, "replace_parent": true }` and `DELETE /repos/{owner}/{repo}/issues/{parent}/sub_issue` on write).
-  - A parent issue is treated as an Autobuild integration `parent_id` only when it is in the same repository and carries the `node` label (ordinary non-node parent issues are ignored as plain GitHub grouping).
-  - Writes validate before mutating: target parent must exist and be `kind == "node"`, no self or ancestor cycles, and a `node` with existing sub-issues cannot be demoted to `work`.
+  - `kind = "node"` maps to the exact `node` label (§5.3); `parent_id` maps to GitHub's native sub-issues relation (`parent_issue_url` on read; `POST /repos/{owner}/{repo}/issues/{parent}/sub_issues` with `{ "sub_issue_id": <child_db_id>, "replace_parent": true }` and `DELETE /repos/{owner}/{repo}/issues/{parent}/sub_issue` with `{ "sub_issue_id": … }` on write).
+  - A parent issue is treated as an Autobuild integration `parent_id` only when it is in the same repository, is not a pull request and carries the `node` label. Ordinary non-node parents are plain GitHub grouping, and a foreign parent reads as `null` without any request.
+  - Writes validate before mutating:
+    - the target parent must exist, not be a pull request, and be `kind == "node"` ("promote it first");
+    - no self-parenting and no cycle: the parent's local ancestors are walked (at most 10 hops, with a visited set; a pre-existing loop or a deeper chain is refused). A foreign ancestor ends the walk, and GitHub's own `422` is the backstop for cycles routed through other repositories;
+    - an issue that is already a sub-issue of a foreign parent or of a local non-node grouping issue is refused ("remove it there first") rather than silently moved by `replace_parent`; re-setting the current parent is a no-op;
+    - a `node` with any sub-issue (any repository, pull requests included) cannot be demoted to `work`; one page of `GET /issues/{n}/sub_issues` plus a positive `sub_issues_summary.total` suffices to refuse.
+  - `clear_parent` removes only a local node parent; anything else already reads as `parent_id: null` and is a no-op.
+  - A `422` on the sub-issue POST counts as success only if the child now reads back with that parent.
+- **Relation reference policy:**
+
+  | Reference | Create relation | Read | Remove |
+  |---|---|---|---|
+  | Same repository (`#n`, `n`, `gh#n`, `owner/repo#n` of this repo) | allowed | `#n` | allowed |
+  | Other repository (`owner/repo#n`) | `-32002` "cross-repository … must be added on GitHub" | `owner/repo#n` blocker (never resolved); parent → `null` | blockers: allowed; parents: no-op |
+
+- **Write phases and failure semantics (`ticket.create`, `ticket.update`, `add_blocker`, `remove_blocker`):**
+  - Each call runs a **validation phase** of pure checks and GETs (state resolution, label inspection, assignee checks, blocker and parent targets, tree walks); every refusal (`-32001` / `-32002` / `-32003`) happens there, before any write.
+  - The **write phase** then runs in a fixed order. `ticket.create`: labels, node label, `POST /issues` (staged without the ready label when blocked), parent, blockers, ready-label PATCH or close. `ticket.update`: labels, node label, the parent write first, then the issue PATCH(es) — so a refused parent change leaves the issue untouched.
+  - After any relation write the issue is re-read before hydration so the result reflects GitHub's state.
+  - Failures after the first write — a concurrent upstream edit, a rate limit or `5xx` mid-sequence, a post-write hydration error — are **execution failures**: earlier writes stay applied, the error keeps its mapped code, and its message names what was done (`#n (url) was created and left in triage, but attaching blocker #2 failed: …`, `#n parent set to #3 but update failed: …`). A hydration failure fails the whole call, so core never mirrors a partially hydrated ticket.
 
 ### 5.5 Conditional ETag Polling & Rate Limits (`watch.start`)
 - Inside `ab-tickets-github`, `watch.start` runs a background polling loop at `poll_interval_seconds`:

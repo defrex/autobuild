@@ -18,9 +18,40 @@ pub enum Ev {
     Labeled(String),
 }
 
+/// An issue address: `repo: None` is the mock's own repository, otherwise
+/// `owner/name` of a foreign repository.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Key {
+    pub repo: Option<String>,
+    pub number: u64,
+}
+
+pub fn local(number: u64) -> Key {
+    Key { repo: None, number }
+}
+
+pub fn foreign(repo: &str, number: u64) -> Key {
+    Key {
+        repo: Some(repo.to_string()),
+        number,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MockIssue {
     pub number: u64,
+    /// `None` = the mock's own repository.
+    pub repo: Option<String>,
+    pub id: u64,
+    pub assignees: Vec<String>,
+    pub parent: Option<Key>,
+    pub blocked_by: Vec<Key>,
+    /// Drop `repository_url` from the JSON.
+    pub omit_repository_url: bool,
+    /// Drop `repository_url`, `url` and `html_url` from the JSON.
+    pub omit_all_repo_urls: bool,
+    /// Report this `sub_issues_summary.total` instead of the real count.
+    pub sub_total_override: Option<u64>,
     pub title: String,
     pub body: Option<String>,
     pub state: String,
@@ -56,6 +87,7 @@ pub struct Forced {
 pub struct MockReply {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    /// Sent as JSON, except for a 204 (empty body).
     pub body: Value,
 }
 
@@ -87,6 +119,22 @@ pub struct MockRepo {
     pub label_create_race: bool,
     pub forced: Vec<Forced>,
     pub log: Vec<Logged>,
+    /// Issues of other repositories (blockers, parents, children).
+    pub foreign: BTreeMap<(String, u64), MockIssue>,
+    /// `GET /user` login; `None` answers 404.
+    pub viewer: Option<String>,
+    /// Logins `GET /assignees/{login}` accepts (case-insensitive).
+    pub assignable: Vec<String>,
+    /// Accept assignee writes but ignore them, keeping the issue's existing
+    /// assignees (GitHub's silent drop for under-privileged tokens).
+    pub drop_assignee_writes: bool,
+    /// Dependency POST registers the edge but answers 422.
+    pub dependency_post_race: bool,
+    /// Sub-issue POST sets the parent but answers 422.
+    pub sub_issue_post_race: bool,
+    /// `POST /labels` registers this spelling instead and answers 422.
+    pub race_label: Option<String>,
+    next_foreign_id: u64,
     tick: u64,
 }
 
@@ -138,6 +186,14 @@ impl MockRepo {
             label_create_race: false,
             forced: Vec::new(),
             log: Vec::new(),
+            foreign: BTreeMap::new(),
+            viewer: Some("octocat".into()),
+            assignable: vec!["octocat".into()],
+            drop_assignee_writes: false,
+            dependency_post_race: false,
+            sub_issue_post_race: false,
+            race_label: None,
+            next_foreign_id: 900_001,
             tick: 0,
         }
     }
@@ -179,6 +235,14 @@ impl MockRepo {
             n,
             MockIssue {
                 number: n,
+                repo: None,
+                id: 1000 + n,
+                assignees: Vec::new(),
+                parent: None,
+                blocked_by: Vec::new(),
+                omit_repository_url: false,
+                omit_all_repo_urls: false,
+                sub_total_override: None,
                 title: title.into(),
                 body: Some(format!("body of {title}")),
                 state: state.into(),
@@ -212,6 +276,124 @@ impl MockRepo {
 
     pub fn issue(&self, n: u64) -> &MockIssue {
         &self.issues[&n]
+    }
+
+    pub fn issue_mut(&mut self, n: u64) -> &mut MockIssue {
+        self.issues.get_mut(&n).unwrap()
+    }
+
+    pub fn get(&self, k: &Key) -> Option<&MockIssue> {
+        match &k.repo {
+            None => self.issues.get(&k.number),
+            Some(r) => self.foreign.get(&(r.clone(), k.number)),
+        }
+    }
+
+    pub fn get_mut(&mut self, k: &Key) -> Option<&mut MockIssue> {
+        match &k.repo {
+            None => self.issues.get_mut(&k.number),
+            Some(r) => self.foreign.get_mut(&(r.clone(), k.number)),
+        }
+    }
+
+    fn key_of(i: &MockIssue) -> Key {
+        Key {
+            repo: i.repo.clone(),
+            number: i.number,
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = &MockIssue> {
+        self.issues.values().chain(self.foreign.values())
+    }
+
+    pub fn key_by_id(&self, id: u64) -> Option<Key> {
+        self.all().find(|i| i.id == id).map(Self::key_of)
+    }
+
+    /// An open issue carrying the `node` label (plus `labels`).
+    pub fn add_node(&mut self, title: &str, labels: &[&str]) -> u64 {
+        let mut all: Vec<&str> = labels.to_vec();
+        all.push("node");
+        self.add_open(title, &all)
+    }
+
+    /// Sets a parent without any validation (also builds cycles).
+    pub fn set_parent_key(&mut self, child: Key, parent: Key) {
+        self.get_mut(&child).unwrap().parent = Some(parent);
+    }
+
+    pub fn set_parent(&mut self, child: u64, parent: u64) {
+        self.set_parent_key(local(child), local(parent));
+    }
+
+    pub fn add_blocker_edge(&mut self, n: u64, blocker: Key) {
+        self.issue_mut(n).blocked_by.push(blocker);
+    }
+
+    pub fn assign(&mut self, n: u64, logins: &[&str]) {
+        self.issue_mut(n).assignees = logins.iter().map(|s| s.to_string()).collect();
+    }
+
+    /// An issue in another repository (`repo` = `owner/name`).
+    pub fn add_foreign(
+        &mut self,
+        repo: &str,
+        number: u64,
+        title: &str,
+        state: &str,
+        reason: Option<&str>,
+    ) -> Key {
+        let now = self.now();
+        let id = self.next_foreign_id;
+        self.next_foreign_id += 1;
+        self.foreign.insert(
+            (repo.to_string(), number),
+            MockIssue {
+                number,
+                repo: Some(repo.to_string()),
+                id,
+                assignees: Vec::new(),
+                parent: None,
+                blocked_by: Vec::new(),
+                omit_repository_url: false,
+                omit_all_repo_urls: false,
+                sub_total_override: None,
+                title: title.into(),
+                body: None,
+                state: state.into(),
+                state_reason: reason.map(Into::into),
+                labels: Vec::new(),
+                is_pr: false,
+                created_at: now.clone(),
+                updated_at: now,
+                timeline: Vec::new(),
+            },
+        );
+        foreign(repo, number)
+    }
+
+    fn children_of(&self, k: &Key) -> Vec<&MockIssue> {
+        self.all()
+            .filter(|i| i.parent.as_ref() == Some(k))
+            .collect()
+    }
+
+    /// Requests as `METHOD path`, with the repository prefix stripped.
+    pub fn request_log(&self) -> Vec<String> {
+        let prefix = format!("/repos/{}/{}", self.owner, self.name);
+        self.log
+            .iter()
+            .map(|l| {
+                let p = l.path.strip_prefix(&prefix).unwrap_or(&l.path);
+                format!("{} {}", l.method, if p.is_empty() { "/" } else { p })
+            })
+            .collect()
+    }
+
+    /// Whether any logged request is exactly `METHOD path` (prefix stripped).
+    pub fn logged(&self, entry: &str) -> bool {
+        self.request_log().iter().any(|l| l == entry)
     }
 
     pub fn force(&mut self, method: &str, path_contains: &str, nth: usize, status: u16) {
@@ -252,27 +434,72 @@ impl MockRepo {
             .collect()
     }
 
-    /// Every write (POST/PATCH) other than GraphQL queries.
+    /// Every write (POST/PATCH/DELETE) other than GraphQL queries.
     pub fn writes(&self) -> Vec<Logged> {
         self.log
             .iter()
-            .filter(|l| (l.method == "POST" || l.method == "PATCH") && l.path != "/graphql")
+            .filter(|l| {
+                matches!(l.method.as_str(), "POST" | "PATCH" | "DELETE") && l.path != "/graphql"
+            })
             .cloned()
             .collect()
     }
 
+    fn repo_name(&self, k: &Key) -> String {
+        k.repo
+            .clone()
+            .unwrap_or_else(|| format!("{}/{}", self.owner, self.name))
+    }
+
+    pub fn api_url(&self, k: &Key) -> String {
+        format!(
+            "https://api.github.com/repos/{}/issues/{}",
+            self.repo_name(k),
+            k.number
+        )
+    }
+
     fn issue_json(&self, i: &MockIssue) -> Value {
+        let key = Self::key_of(i);
+        let repo = self.repo_name(&key);
+        let children = self.children_of(&key);
+        let blockers: Vec<&MockIssue> = i.blocked_by.iter().filter_map(|k| self.get(k)).collect();
+        let open_blockers = blockers.iter().filter(|b| b.state == "open").count();
         let mut v = json!({
+            "id": i.id,
             "number": i.number,
             "title": i.title,
             "body": i.body,
             "state": i.state,
             "state_reason": i.state_reason,
             "labels": i.labels.iter().map(|n| json!({"name": n, "color": "ededed"})).collect::<Vec<_>>(),
-            "html_url": format!("https://github.com/{}/{}/issues/{}", self.owner, self.name, i.number),
+            "assignees": i.assignees.iter().map(|l| json!({"login": l})).collect::<Vec<_>>(),
+            "html_url": format!("https://github.com/{repo}/issues/{}", i.number),
+            "url": self.api_url(&key),
+            "repository_url": format!("https://api.github.com/repos/{repo}"),
+            "parent_issue_url": i.parent.as_ref().map(|p| self.api_url(p)),
+            "sub_issues_summary": {
+                "total": i.sub_total_override.unwrap_or(children.len() as u64),
+                "completed": children.iter().filter(|c| c.state == "closed").count(),
+                "percent_completed": 0,
+            },
+            "issue_dependencies_summary": {
+                "blocked_by": open_blockers,
+                "total_blocked_by": blockers.len(),
+                "blocking": 0,
+                "total_blocking": 0,
+            },
             "created_at": i.created_at,
             "updated_at": i.updated_at,
         });
+        if i.omit_repository_url || i.omit_all_repo_urls {
+            v.as_object_mut().unwrap().remove("repository_url");
+        }
+        if i.omit_all_repo_urls {
+            let o = v.as_object_mut().unwrap();
+            o.remove("url");
+            o.remove("html_url");
+        }
         if i.is_pr {
             v["pull_request"] = json!({"url": "https://api.github.com/pulls/x"});
         }
@@ -317,6 +544,12 @@ impl MockRepo {
         if path == "/graphql" && method == "POST" {
             return self.graphql(body.unwrap_or(Value::Null));
         }
+        if path == "/user" && method == "GET" {
+            return match &self.viewer {
+                Some(login) => reply(200, json!({"login": login})),
+                None => not_found(),
+            };
+        }
         let prefix = format!("/repos/{}/{}", self.owner, self.name);
         let Some(rest) = path.strip_prefix(&prefix) else {
             return not_found();
@@ -344,6 +577,90 @@ impl MockRepo {
                 Ok(n) if self.issues.contains_key(&n) => self.patch(n, body.unwrap_or(Value::Null)),
                 _ => not_found(),
             },
+            ("GET", ["assignees", login]) => {
+                let login = percent_decode(login);
+                if ci_contains(&self.assignable, &login) {
+                    reply(204, Value::Null)
+                } else {
+                    not_found()
+                }
+            }
+            ("GET", ["issues", n, "dependencies", "blocked_by"]) => {
+                match n.parse::<u64>().ok().and_then(|n| self.issues.get(&n)) {
+                    Some(i) => {
+                        let items: Vec<Value> = i
+                            .blocked_by
+                            .iter()
+                            .filter_map(|k| self.get(k))
+                            .map(|b| self.issue_json(b))
+                            .collect();
+                        self.page(base, path, query, items)
+                    }
+                    None => not_found(),
+                }
+            }
+            ("POST", ["issues", n, "dependencies", "blocked_by"]) => match n.parse::<u64>() {
+                Ok(n) if self.issues.contains_key(&n) => {
+                    self.add_dependency(n, body.unwrap_or(Value::Null))
+                }
+                _ => not_found(),
+            },
+            ("DELETE", ["issues", n, "dependencies", "blocked_by", id]) => {
+                match (n.parse::<u64>(), id.parse::<u64>()) {
+                    (Ok(n), Ok(id)) if self.issues.contains_key(&n) => {
+                        let Some(pos) = self.issues[&n]
+                            .blocked_by
+                            .iter()
+                            .position(|k| self.get(k).is_some_and(|b| b.id == id))
+                        else {
+                            return not_found();
+                        };
+                        self.issue_mut(n).blocked_by.remove(pos);
+                        reply(200, self.issue_json(&self.issues[&n]))
+                    }
+                    _ => not_found(),
+                }
+            }
+            ("GET", ["issues", n, "sub_issues"]) => {
+                match n
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| self.issues.contains_key(n))
+                {
+                    Some(n) => {
+                        let items: Vec<Value> = self
+                            .children_of(&local(n))
+                            .into_iter()
+                            .map(|c| self.issue_json(c))
+                            .collect();
+                        self.page(base, path, query, items)
+                    }
+                    None => not_found(),
+                }
+            }
+            ("POST", ["issues", n, "sub_issues"]) => match n.parse::<u64>() {
+                Ok(n) if self.issues.contains_key(&n) => {
+                    self.add_sub_issue(n, body.unwrap_or(Value::Null))
+                }
+                _ => not_found(),
+            },
+            ("DELETE", ["issues", n, "sub_issue"]) => match n.parse::<u64>() {
+                Ok(p) if self.issues.contains_key(&p) => {
+                    let id = body
+                        .as_ref()
+                        .and_then(|b| b.get("sub_issue_id"))
+                        .and_then(Value::as_u64);
+                    let Some(child) = id.and_then(|id| self.key_by_id(id)) else {
+                        return not_found();
+                    };
+                    if self.get(&child).unwrap().parent != Some(local(p)) {
+                        return not_found();
+                    }
+                    self.get_mut(&child).unwrap().parent = None;
+                    reply(200, self.issue_json(self.get(&child).unwrap()))
+                }
+                _ => not_found(),
+            },
             ("GET", ["labels", name]) => {
                 let name = percent_decode(name);
                 match self.labels.iter().find(|l| l.eq_ignore_ascii_case(&name)) {
@@ -358,6 +675,13 @@ impl MockRepo {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                if let Some(spelling) = self.race_label.clone() {
+                    self.register_labels(&[spelling]);
+                    return reply(
+                        422,
+                        json!({"message": "Validation Failed", "errors": [{"code": "already_exists"}]}),
+                    );
+                }
                 if self.label_create_race {
                     self.register_labels(&[name]);
                     return reply(
@@ -377,26 +701,28 @@ impl MockRepo {
 
     fn list(&self, base: &str, path: &str, query: &str) -> MockReply {
         let state = query_param(query, "state").unwrap_or("open");
+        let all: Vec<Value> = self
+            .issues
+            .values()
+            .filter(|i| state == "all" || i.state == state)
+            .map(|i| self.issue_json(i))
+            .collect();
+        self.page(base, path, query, all)
+    }
+
+    /// One `per_page`/`page` slice of `all`, with a `rel="next"` link.
+    fn page(&self, base: &str, path: &str, query: &str, all: Vec<Value>) -> MockReply {
         let per_page: usize = query_param(query, "per_page")
             .and_then(|v| v.parse().ok())
             .unwrap_or(30);
         let page: usize = query_param(query, "page")
             .and_then(|v| v.parse().ok())
             .unwrap_or(1);
-        let all: Vec<&MockIssue> = self
-            .issues
-            .values()
-            .filter(|i| state == "all" || i.state == state)
-            .collect();
         let start = (page - 1) * per_page;
-        let items: Vec<Value> = all
-            .iter()
-            .skip(start)
-            .take(per_page)
-            .map(|i| self.issue_json(i))
-            .collect();
+        let total = all.len();
+        let items: Vec<Value> = all.into_iter().skip(start).take(per_page).collect();
         let mut r = reply(200, Value::Array(items));
-        if start + per_page < all.len() {
+        if start + per_page < total {
             let next_query: Vec<String> = query
                 .split('&')
                 .filter(|kv| !kv.starts_with("page="))
@@ -433,8 +759,96 @@ impl MockRepo {
         let tl = labels.iter().map(|l| Ev::Labeled(l.clone())).collect();
         let n = self.add_issue_with(title, "open", None, &refs, tl);
         let b = body.get("body").and_then(Value::as_str).map(str::to_string);
-        self.issues.get_mut(&n).unwrap().body = b;
+        let assignees = self.accepted_assignees(&body);
+        let issue = self.issues.get_mut(&n).unwrap();
+        issue.body = b;
+        if let Some(a) = assignees {
+            issue.assignees = a;
+        }
         reply(201, self.issue_json(&self.issues[&n]))
+    }
+
+    /// The assignees GitHub keeps from a write: assignable logins only, or
+    /// `None` (the write is ignored, existing assignees kept) with
+    /// `drop_assignee_writes`.
+    fn accepted_assignees(&self, body: &Value) -> Option<Vec<String>> {
+        let sent = body.get("assignees").and_then(Value::as_array)?;
+        if self.drop_assignee_writes {
+            return None;
+        }
+        Some(
+            sent.iter()
+                .filter_map(Value::as_str)
+                .filter(|l| ci_contains(&self.assignable, l))
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
+    fn add_dependency(&mut self, n: u64, body: Value) -> MockReply {
+        let unprocessable = |m: &str| reply(422, json!({"message": m}));
+        let Some(blocker) = body
+            .get("issue_id")
+            .and_then(Value::as_u64)
+            .and_then(|id| self.key_by_id(id))
+        else {
+            return unprocessable("Validation Failed: unknown issue");
+        };
+        if blocker == local(n) {
+            return unprocessable("Validation Failed: an issue cannot block itself");
+        }
+        if self.issues[&n].blocked_by.contains(&blocker) {
+            return unprocessable("Validation Failed: dependency already exists");
+        }
+        self.issue_mut(n).blocked_by.push(blocker);
+        if self.dependency_post_race {
+            return unprocessable("Validation Failed: dependency already exists");
+        }
+        reply(201, self.issue_json(&self.issues[&n]))
+    }
+
+    fn add_sub_issue(&mut self, p: u64, body: Value) -> MockReply {
+        let unprocessable = |m: &str| reply(422, json!({"message": m}));
+        let Some(child) = body
+            .get("sub_issue_id")
+            .and_then(Value::as_u64)
+            .and_then(|id| self.key_by_id(id))
+        else {
+            return unprocessable("Validation Failed: unknown issue");
+        };
+        let replace = body
+            .get("replace_parent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let parent = local(p);
+        if child == parent {
+            return unprocessable("Validation Failed: an issue cannot be its own sub-issue");
+        }
+        let cur = self.get(&child).unwrap().parent.clone();
+        if cur.as_ref() == Some(&parent) {
+            return unprocessable("Validation Failed: already a sub-issue");
+        }
+        if cur.is_some() && !replace {
+            return unprocessable("Validation Failed: issue already has a parent");
+        }
+        // Cycle and depth (GitHub nests at most 8 levels).
+        let mut up = Some(parent.clone());
+        let mut depth = 0;
+        while let Some(k) = up {
+            if k == child {
+                return unprocessable("Validation Failed: cycle");
+            }
+            depth += 1;
+            if depth >= 8 {
+                return unprocessable("Validation Failed: nesting too deep");
+            }
+            up = self.get(&k).and_then(|i| i.parent.clone());
+        }
+        self.get_mut(&child).unwrap().parent = Some(parent);
+        if self.sub_issue_post_race {
+            return unprocessable("Validation Failed: already a sub-issue");
+        }
+        reply(201, self.issue_json(&self.issues[&p]))
     }
 
     fn patch(&mut self, n: u64, body: Value) -> MockReply {
@@ -442,6 +856,7 @@ impl MockRepo {
         let drop_writes = self.drop_label_writes;
         let drop_on_close = self.drop_labels_on_close;
         let new_labels = Self::body_labels(&body);
+        let assignees = self.accepted_assignees(&body);
         if let Some(l) = &new_labels
             && !drop_writes
         {
@@ -485,6 +900,9 @@ impl MockRepo {
         }
         if let Some(b) = body.get("body").and_then(Value::as_str) {
             issue.body = Some(b.into());
+        }
+        if let Some(a) = assignees {
+            issue.assignees = a;
         }
         issue.updated_at = now;
         let issue = issue.clone();
@@ -533,9 +951,13 @@ pub fn lock(s: &Shared) -> MutexGuard<'_, MockRepo> {
 }
 
 fn to_raw(r: MockReply) -> RawResponse {
-    let mut raw = RawResponse::new(r.status)
-        .with_header("content-type", "application/json")
-        .with_body(r.body.to_string());
+    let mut raw = if r.status == 204 {
+        RawResponse::new(204)
+    } else {
+        RawResponse::new(r.status)
+            .with_header("content-type", "application/json")
+            .with_body(r.body.to_string())
+    };
     for (k, v) in r.headers {
         raw = raw.with_header(&k, v);
     }
@@ -594,8 +1016,12 @@ impl MockServer {
                 serde_json::from_slice::<Value>(&body).ok()
             };
             let r = lock(&state).handle(method.as_str(), &format!("http://{host}"), &pq, json_body);
-            let mut resp =
-                (StatusCode::from_u16(r.status).unwrap(), axum::Json(r.body)).into_response();
+            let status = StatusCode::from_u16(r.status).unwrap();
+            let mut resp = if r.status == 204 {
+                status.into_response()
+            } else {
+                (status, axum::Json(r.body)).into_response()
+            };
             for (k, v) in r.headers {
                 resp.headers_mut().insert(
                     HeaderName::from_bytes(k.as_bytes()).unwrap(),
