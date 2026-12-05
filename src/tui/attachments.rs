@@ -283,18 +283,27 @@ pub fn prepare_attachments_dir(repo_root: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 thread_local! {
-    /// Test-only override for the next persisted file name (exercises final-name symlinks).
-    static FORCED_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Test-only queue of overrides for the next persisted file names (exercises final-name
+    /// symlinks). Each persisted file pops one entry; an empty queue means random names.
+    static FORCED_NAMES: std::cell::RefCell<std::collections::VecDeque<String>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 #[cfg(test)]
 pub(crate) fn force_next_attachment_name(name: Option<&str>) {
-    FORCED_NAME.with(|f| *f.borrow_mut() = name.map(str::to_string));
+    force_next_attachment_names(name.as_slice());
+}
+
+/// Replaces the forced-name queue: the next `names.len()` persisted files use these names in
+/// order (an empty slice clears the queue).
+#[cfg(test)]
+pub(crate) fn force_next_attachment_names(names: &[&str]) {
+    FORCED_NAMES.with(|f| *f.borrow_mut() = names.iter().map(|n| n.to_string()).collect());
 }
 
 fn next_attachment_file_name(ext: &str) -> String {
     #[cfg(test)]
-    if let Some(name) = FORCED_NAME.with(|f| f.borrow_mut().take()) {
+    if let Some(name) = FORCED_NAMES.with(|f| f.borrow_mut().pop_front()) {
         return name;
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -303,7 +312,14 @@ fn next_attachment_file_name(ext: &str) -> String {
 
 /// Persists pending images under `.autobuild/artifacts/attachments/img_<id>.<ext>` and returns
 /// the Board attachments plus the files written. On any failure, files written by this call are
-/// removed (best effort) and nothing outside the repository is ever created.
+/// removed (best effort).
+///
+/// Containment guarantee and its accepted limit: [`prepare_attachments_dir`] canonicalizes every
+/// ancestor level before creating anything in it, and each file is created with
+/// `O_EXCL` + `O_NOFOLLOW`, so a statically escaping ancestor symlink or a symlink at the final
+/// name is refused. A concurrent writer inside the repository that swaps an ancestor directory
+/// for a symlink *after* validation (directory-swap TOCTOU) is out of scope; closing that race
+/// would need `openat`-style dirfd traversal, which was deliberately not adopted.
 pub fn persist_attachments(
     repo_root: &Path,
     pending: &[PendingAttachment],
@@ -699,27 +715,34 @@ mod tests {
         let dir = prepare_attachments_dir(repo.path()).unwrap();
         symlink(outside.path().join("target.png"), dir.join("img_evil.png")).unwrap();
 
-        // First write gets a random name; the second is forced onto the dangling symlink.
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
-                force_next_attachment_name(None);
+                force_next_attachment_names(&[]);
             }
         }
         let _reset = Reset;
-        let first = pending(png_bytes(32));
-        let pend = [first];
-        let (_, written) = persist_attachments(repo.path(), &pend).unwrap();
-        assert_eq!(written.len(), 1);
-        fs::remove_file(&written[0]).unwrap();
-
-        force_next_attachment_name(Some("img_evil.png"));
+        // ONE call with two images: the first lands on a fresh name, the second is forced onto
+        // the dangling symlink, so the failure happens after the first file was written.
+        force_next_attachment_names(&["img_first.png", "img_evil.png"]);
+        let pend = [pending(png_bytes(32)), pending(png_bytes(48))];
         let err = persist_attachments(repo.path(), &pend).unwrap_err();
         eprintln!("final-name refusal: {err:#}");
+
+        // The earlier write from the same call was rolled back.
+        assert!(
+            !dir.join("img_first.png").exists(),
+            "first image must be removed when a later write fails"
+        );
+        // Nothing was written through the symlink.
         assert!(!outside.path().join("target.png").exists());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
         // Only the dangling symlink remains in the attachments dir.
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("img_evil.png")]);
     }
 
     #[test]
