@@ -26,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use autobuild::board::Board;
+use autobuild::board::{Board, PostOptions};
 use autobuild::config::board_db_path;
 use autobuild::fixtures::{FixtureScenario, FixtureWorkspace};
 use tempfile::TempDir;
@@ -199,16 +199,30 @@ impl Session {
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
         let root = fixture.repo_root().to_path_buf();
         // Activate a claimed `#general` reply wake so the inline pulsing `● director is replying…`
-        // dot is live from frame 1 for color-probe sampling (without adding a user message).
+        // dot is live from frame 1 for color-probe sampling. The wake must reference a `user`
+        // message strictly newer than the Director's latest reply (strict reply freshness), so
+        // post one without enqueuing its own wake.
         {
-            let board = Board::open(&board_db_path(&root)).unwrap();
-            let latest_id = board.latest_message_id("general").unwrap().max(1);
+            let mut board = Board::open(&board_db_path(&root)).unwrap();
+            let msg = board
+                .post_message_with_options(
+                    "general",
+                    None,
+                    "user",
+                    "Color probe question",
+                    &[],
+                    PostOptions {
+                        suppress_director_wake: true,
+                        ..PostOptions::default()
+                    },
+                )
+                .unwrap();
             board
                 .conn()
                 .execute(
                     "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at, claimed_by_turn_id)
                      VALUES ('director', 'user_message', 'general', ?1, 'running', '2026-01-15T12:00:00Z', 'trn_fix_director_live')",
-                    [latest_id],
+                    [msg.id],
                 )
                 .unwrap();
         }
