@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::config::UiConfig;
+use crate::config::{RUNNER_SPEC_FORMS, UiConfig};
 use crate::fixtures::FixtureScenario;
 
 pub const NON_TTY_FALLBACK_NOTICE: &str =
@@ -486,8 +486,8 @@ pub enum RunnerCmd {
     Override {
         /// Override scope: `director`, `default`, or a build-scoped role (`lead`, `coder`, ...)
         scope: String,
-        /// Runner: `claude`, `codex`, `agy`, `sh:<cmd>`, or `cmd:<path>`
-        #[arg(long)]
+        /// Runner spec (help text is generated from `RUNNER_SPEC_FORMS` so it matches validation)
+        #[arg(long, help = format!("Runner: {RUNNER_SPEC_FORMS}"))]
         runner: String,
         /// Optional model (never inherited from config when omitted)
         #[arg(long)]
@@ -573,6 +573,34 @@ mod tests {
 
     fn parse_cli(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn runner_override_help_lists_every_runner_form() {
+        use clap::CommandFactory;
+
+        let mut cmd = Cli::command();
+        let help = cmd
+            .find_subcommand_mut("runner")
+            .and_then(|runner| runner.find_subcommand_mut("override"))
+            .expect("`ab runner override` subcommand")
+            .render_help()
+            .to_string();
+        assert!(help.contains(RUNNER_SPEC_FORMS), "{help}");
+        for form in [
+            "claude",
+            "codex",
+            "agy",
+            "sh:<cmd>",
+            "cmd:<path>",
+            "sh+resume:<cmd>",
+            "cmd+resume:<path>",
+        ] {
+            assert!(
+                help.contains(&format!("`{form}`")),
+                "missing `{form}`: {help}"
+            );
+        }
     }
 
     #[test]
