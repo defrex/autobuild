@@ -2,6 +2,7 @@
 //! full-screen Feed mode (`#channels` + `@agents`), and `@director` composer.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -17,7 +18,10 @@ use crate::runner_overrides::DirectorFallbackHold;
 use crate::stream::TurnStreamEvent;
 use crate::supervisor::SupervisorLogEntry;
 
-use super::composer::{Composer, ComposerEvent, ComposerGeometry};
+use super::attachments::{self, IngestOutcome, MAX_IMAGE_BYTES};
+use super::composer::{
+    Composer, ComposerEvent, ComposerGeometry, DirectorDraft, PendingAttachment,
+};
 use super::data::{FeedLoadTarget, LoadedVerifyReceipt, TuiChannelSummary, TuiDataSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +182,8 @@ pub struct HitRegions {
     pub director_chat_max_scroll: u16,
     pub director_input_pane: Option<Rect>,
     pub composer_geometry: Option<ComposerGeometry>,
+    /// `×` remove hit regions on the composer's attachment strip: `(rect, attachment index)`.
+    pub attachment_remove: Vec<(Rect, usize)>,
     pub back_to_builds: Option<Rect>,
     pub modal_sidebar: Option<Rect>,
     pub modal_feed_rows: Vec<(u16, FeedItem)>,
@@ -191,7 +197,15 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 pub enum AppAction {
     None,
     SelectionChanged,
-    SendDirectorMessage(String),
+    SendDirectorMessage(DirectorDraft),
+    /// Read an image (or text) from the OS clipboard off the UI thread (live mode only).
+    ReadClipboard,
+    /// Load a dropped/pasted local image path off the UI thread (live mode only). `raw` is the
+    /// original pasted text, inserted verbatim if the path is not a readable image.
+    IngestPath {
+        path: PathBuf,
+        raw: String,
+    },
     Quit,
 }
 
@@ -254,6 +268,12 @@ pub struct App {
     pub composer: Composer,
     pub last_composer_width: usize,
     pub status_notice: Option<String>,
+    /// Renders `status_notice` as a warning instead of a success notice.
+    pub status_notice_warn: bool,
+    /// A `SendDirectorMessage` was returned and its result has not been applied yet.
+    pub send_pending: bool,
+    /// Ingest outcomes that arrived while a send was pending; applied after it finishes.
+    pub deferred_ingest: Vec<IngestOutcome>,
 
     // Mouse hover & double-click tracking
     pub hovered_build_slug: Option<String>,
@@ -331,6 +351,9 @@ impl App {
             composer: Composer::new(),
             last_composer_width: 60,
             status_notice: None,
+            status_notice_warn: false,
+            send_pending: false,
+            deferred_ingest: Vec::new(),
             hovered_build_slug: None,
             hovered_feed_item: None,
             last_build_click: None,
@@ -1333,6 +1356,11 @@ impl App {
     }
 
     fn handle_director_input_key(&mut self, key: KeyEvent) -> AppAction {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        {
+            return AppAction::ReadClipboard;
+        }
         match self.composer.handle_key(key, self.last_composer_width) {
             ComposerEvent::None => AppAction::None,
             ComposerEvent::Cancel => {
@@ -1340,21 +1368,122 @@ impl App {
                 self.set_focus(prev);
                 AppAction::None
             }
-            ComposerEvent::Submit(text) => {
+            ComposerEvent::Submit(draft) => {
+                if self.send_pending {
+                    self.set_notice("Send in progress", true);
+                    return AppAction::None;
+                }
+                self.send_pending = true;
+                AppAction::SendDirectorMessage(draft)
+            }
+        }
+    }
+
+    fn set_notice(&mut self, msg: impl Into<String>, warn: bool) {
+        self.status_notice = Some(msg.into());
+        self.status_notice_warn = warn;
+    }
+
+    /// Applies the result of a `SendDirectorMessage`. The composer (text, attachments, cursor)
+    /// is only cleared on success; on failure the whole draft is kept for an explicit retry.
+    /// `Ok` carries the number of images sent.
+    pub fn finish_director_send(&mut self, result: Result<usize, String>) {
+        self.send_pending = false;
+        match result {
+            Ok(images) => {
+                self.composer.clear();
                 self.set_focus(FocusPane::DirectorChat);
                 if matches!(self.zoom, ZoomPane::Builds | ZoomPane::Briefing) {
                     self.zoom = ZoomPane::None;
                 }
                 self.director_chat_follow_bottom = true;
-                self.status_notice = Some("Sent to @director".to_string());
-                AppAction::SendDirectorMessage(text)
+                let msg = match images {
+                    0 => "Sent to @director".to_string(),
+                    1 => "Sent to @director (+1 image)".to_string(),
+                    n => format!("Sent to @director (+{n} images)"),
+                };
+                self.set_notice(msg, false);
             }
+            Err(err) => {
+                self.set_notice(
+                    format!("Send failed: {err} — draft kept (Enter to retry)"),
+                    true,
+                );
+            }
+        }
+        for outcome in std::mem::take(&mut self.deferred_ingest) {
+            self.apply_ingest_outcome(outcome);
         }
     }
 
-    pub fn handle_paste(&mut self, text: &str) {
-        if !self.feeds_open && self.focus == FocusPane::DirectorInput {
-            self.composer.insert_str(text);
+    /// Handles a bracketed paste. Pure: never touches the filesystem or clipboard. An exactly
+    /// empty paste (terminals emit this for image clipboards) requests a clipboard read; a
+    /// payload that lexically looks like a single local image path requests an off-thread
+    /// ingest; anything else (including whitespace-only pastes) is inserted verbatim.
+    pub fn handle_paste(&mut self, text: &str) -> AppAction {
+        if self.feeds_open || self.focus != FocusPane::DirectorInput {
+            return AppAction::None;
+        }
+        if text.is_empty() {
+            return AppAction::ReadClipboard;
+        }
+        if let Some(path) = attachments::lexical_image_path(text) {
+            return AppAction::IngestPath {
+                path,
+                raw: text.to_string(),
+            };
+        }
+        self.composer.insert_str(text);
+        AppAction::None
+    }
+
+    /// Applies a finished clipboard/path ingest result to the draft. Outcomes still attach after
+    /// focus left the composer (the draft persists); while a send is pending they are deferred
+    /// so a successful send's `clear()` cannot drop them.
+    pub fn apply_ingest_outcome(&mut self, outcome: IngestOutcome) {
+        if self.send_pending {
+            self.deferred_ingest.push(outcome);
+            return;
+        }
+        match outcome {
+            IngestOutcome::Image { bytes, ext, name } => {
+                let name = name.unwrap_or_else(|| self.composer.next_clipboard_name(ext));
+                let size = bytes.len();
+                match self.composer.add_attachment(PendingAttachment {
+                    display_name: name.clone(),
+                    ext,
+                    bytes,
+                }) {
+                    Ok(()) => {
+                        let msg = format!("Attached {name} ({})", attachments::human_size(size));
+                        self.set_notice(msg, false);
+                    }
+                    Err(msg) => self.set_notice(msg, true),
+                }
+            }
+            IngestOutcome::Text(text) => {
+                self.composer.insert_str(&text);
+                self.status_notice = None;
+                self.status_notice_warn = false;
+            }
+            IngestOutcome::Empty => self.set_notice("Clipboard is empty", true),
+            IngestOutcome::TooLarge => self.set_notice(
+                format!(
+                    "Image exceeds {} MiB limit",
+                    MAX_IMAGE_BYTES / (1024 * 1024)
+                ),
+                true,
+            ),
+            IngestOutcome::Unavailable(msg) => self.set_notice(msg, true),
+        }
+    }
+
+    /// Notice shown when an ingest request is accepted (`Ok`) or refused (`Err`).
+    pub fn note_ingest_submit(&mut self, result: Result<(), String>, clipboard: bool) {
+        match result {
+            Ok(()) if clipboard => self.set_notice("Reading clipboard…", false),
+            Ok(()) => self.set_notice("Reading image…", false),
+            Err(msg) => self.set_notice(msg, true),
         }
     }
 
@@ -1522,13 +1651,26 @@ impl App {
                 AppAction::None
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(&(_, idx)) =
+                    hits.attachment_remove.iter().find(|(r, _)| r.contains(pos))
+                {
+                    // `×` removes that attachment, keeping text and cursor, focusing the composer.
+                    self.composer.remove_attachment(idx);
+                    if self.focus != FocusPane::DirectorInput {
+                        self.previous_focus = self.focus;
+                        self.set_focus(FocusPane::DirectorInput);
+                    }
+                    return AppAction::None;
+                }
                 if hits.director_input_pane.is_some_and(|r| r.contains(pos)) {
                     if self.focus != FocusPane::DirectorInput {
                         self.previous_focus = self.focus;
                         self.set_focus(FocusPane::DirectorInput);
                         self.status_notice = None;
                     }
-                    if let Some(geom) = &hits.composer_geometry {
+                    if let Some(geom) = &hits.composer_geometry
+                        && geom.inner_rect.contains(pos)
+                    {
                         self.composer.set_cursor_from_click(pos, geom);
                     }
                     return AppAction::None;
@@ -2284,5 +2426,300 @@ mod tests {
             app.selected_feed,
             FeedLoadTarget::Channel("general".to_string())
         );
+    }
+
+    fn png_outcome(name: Option<&str>) -> IngestOutcome {
+        IngestOutcome::Image {
+            bytes: b"\x89PNG\r\n\x1a\nB".to_vec(),
+            ext: "png",
+            name: name.map(str::to_string),
+        }
+    }
+
+    fn pending(name: &str) -> PendingAttachment {
+        PendingAttachment {
+            display_name: name.to_string(),
+            ext: "png",
+            bytes: b"\x89PNG\r\n\x1a\nA".to_vec(),
+        }
+    }
+
+    fn input_app() -> App {
+        let mut app = App::new(None, None);
+        app.handle_key(parse_key_sequence("i").unwrap()[0]);
+        assert_eq!(app.focus, FocusPane::DirectorInput);
+        app
+    }
+
+    fn press(app: &mut App, keys: &str) -> AppAction {
+        let mut last = AppAction::None;
+        for k in parse_key_sequence(keys).unwrap() {
+            last = app.handle_key(k);
+        }
+        last
+    }
+
+    fn click(app: &mut App, x: u16, y: u16, hits: &HitRegions) -> AppAction {
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            hits,
+        )
+    }
+
+    #[test]
+    fn paste_routes_images_clipboard_and_text_without_fs_access() {
+        let mut app = input_app();
+        assert_eq!(
+            app.handle_paste("/tmp/does-not-need-to-exist.png"),
+            AppAction::IngestPath {
+                path: PathBuf::from("/tmp/does-not-need-to-exist.png"),
+                raw: "/tmp/does-not-need-to-exist.png".to_string()
+            }
+        );
+        assert_eq!(
+            app.composer.text(),
+            "",
+            "path paste leaves the composer untouched"
+        );
+
+        assert_eq!(app.handle_paste(""), AppAction::ReadClipboard);
+        for ws in [" ", "\t", "\n", "  \n "] {
+            let mut app = input_app();
+            assert_eq!(app.handle_paste(ws), AppAction::None, "{ws:?}");
+            assert_eq!(
+                app.composer.text(),
+                ws,
+                "whitespace paste inserted verbatim"
+            );
+        }
+        assert_eq!(app.handle_paste("hello there"), AppAction::None);
+        assert_eq!(app.composer.text(), "hello there");
+
+        // Not focused on the composer: ignored entirely.
+        let mut app = App::new(None, None);
+        assert_eq!(app.handle_paste(""), AppAction::None);
+        assert_eq!(app.handle_paste("/tmp/a.png"), AppAction::None);
+    }
+
+    #[test]
+    fn ctrl_v_requests_clipboard_read() {
+        let mut app = input_app();
+        assert_eq!(press(&mut app, "ctrl+v"), AppAction::ReadClipboard);
+        assert_eq!(app.composer.text(), "");
+    }
+
+    #[test]
+    fn apply_ingest_outcome_variants_and_notices() {
+        let mut app = input_app();
+        app.apply_ingest_outcome(png_outcome(None));
+        assert_eq!(app.composer.attachments()[0].display_name, "image-1.png");
+        assert_eq!(
+            app.status_notice.as_deref(),
+            Some("Attached image-1.png (9 B)")
+        );
+        assert!(!app.status_notice_warn);
+
+        app.apply_ingest_outcome(png_outcome(Some("shot.png")));
+        assert_eq!(app.composer.attachments()[1].display_name, "shot.png");
+
+        app.apply_ingest_outcome(IngestOutcome::Text("/tmp/x.png".to_string()));
+        assert_eq!(
+            app.composer.text(),
+            "/tmp/x.png",
+            "path fallback inserts raw text"
+        );
+        assert!(app.status_notice.is_none());
+
+        let cases = [
+            (IngestOutcome::Empty, "Clipboard is empty"),
+            (IngestOutcome::TooLarge, "Image exceeds 10 MiB limit"),
+            (
+                IngestOutcome::Unavailable("No clipboard tool found".to_string()),
+                "No clipboard tool found",
+            ),
+        ];
+        for (outcome, notice) in cases {
+            app.apply_ingest_outcome(outcome);
+            assert_eq!(app.status_notice.as_deref(), Some(notice));
+            assert!(app.status_notice_warn);
+        }
+
+        for i in 3..=8 {
+            app.apply_ingest_outcome(png_outcome(Some(&format!("{i}.png"))));
+        }
+        assert_eq!(app.composer.attachments().len(), 8);
+        app.apply_ingest_outcome(png_outcome(None));
+        assert_eq!(
+            app.status_notice.as_deref(),
+            Some("Max 8 images per message")
+        );
+        assert!(app.status_notice_warn);
+        assert_eq!(app.composer.attachments().len(), 8);
+    }
+
+    #[test]
+    fn failed_send_keeps_draft_and_retry_sends_equal_draft() {
+        let mut app = input_app();
+        app.composer.insert_str("hello");
+        app.composer.add_attachment(pending("a.png")).unwrap();
+        press(&mut app, "Left,Left");
+        let cursor = app.composer.cursor();
+
+        let AppAction::SendDirectorMessage(first) = press(&mut app, "Enter") else {
+            panic!("expected send");
+        };
+        assert!(app.send_pending);
+        assert_eq!(first.text, "hello");
+        assert_eq!(first.attachments, vec![pending("a.png")]);
+        assert_eq!(app.composer.text(), "hello", "Enter does not clear");
+
+        // A second Enter while pending does not send again.
+        assert_eq!(press(&mut app, "Enter"), AppAction::None);
+        assert_eq!(app.status_notice.as_deref(), Some("Send in progress"));
+
+        app.finish_director_send(Err("disk full".to_string()));
+        assert!(!app.send_pending);
+        assert_eq!(app.composer.text(), "hello");
+        assert_eq!(app.composer.attachments().len(), 1);
+        assert_eq!(app.composer.cursor(), cursor);
+        assert_eq!(app.focus, FocusPane::DirectorInput);
+        assert!(app.status_notice_warn);
+        assert!(
+            app.status_notice
+                .as_deref()
+                .unwrap()
+                .contains("Send failed: disk full — draft kept")
+        );
+
+        let AppAction::SendDirectorMessage(retry) = press(&mut app, "Enter") else {
+            panic!("expected retry send");
+        };
+        assert_eq!(retry, first);
+        app.finish_director_send(Ok(1));
+        assert!(!app.composer.has_draft());
+        assert_eq!(app.composer.cursor(), 0);
+        assert_eq!(app.focus, FocusPane::DirectorChat);
+        assert_eq!(
+            app.status_notice.as_deref(),
+            Some("Sent to @director (+1 image)")
+        );
+        assert!(!app.status_notice_warn);
+    }
+
+    #[test]
+    fn ingest_result_after_send_joins_the_next_draft() {
+        let mut app = input_app();
+        app.composer.insert_str("hi");
+        app.apply_ingest_outcome(png_outcome(Some("A.png")));
+        let AppAction::SendDirectorMessage(draft) = press(&mut app, "Enter") else {
+            panic!("expected send");
+        };
+        app.finish_director_send(Ok(1));
+        app.apply_ingest_outcome(png_outcome(Some("B.png")));
+
+        let names: Vec<_> = app
+            .composer
+            .attachments()
+            .iter()
+            .map(|a| a.display_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["B.png"]);
+        assert_eq!(app.composer.text(), "");
+        assert_eq!(draft.attachments.len(), 1);
+        assert_eq!(draft.attachments[0].display_name, "A.png");
+        assert!(
+            app.status_notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Attached B.png")
+        );
+    }
+
+    #[test]
+    fn ingest_results_while_send_pending_are_deferred() {
+        for ok in [true, false] {
+            let mut app = input_app();
+            app.composer.insert_str("hi");
+            app.apply_ingest_outcome(png_outcome(Some("A.png")));
+            assert!(matches!(
+                press(&mut app, "Enter"),
+                AppAction::SendDirectorMessage(_)
+            ));
+            app.apply_ingest_outcome(png_outcome(Some("B.png")));
+            assert_eq!(
+                app.composer.attachments().len(),
+                1,
+                "deferred while pending"
+            );
+
+            app.finish_director_send(if ok { Ok(1) } else { Err("x".to_string()) });
+            let names: Vec<_> = app
+                .composer
+                .attachments()
+                .iter()
+                .map(|a| a.display_name.as_str())
+                .collect();
+            if ok {
+                assert_eq!(names, vec!["B.png"]);
+                assert_eq!(app.composer.text(), "");
+            } else {
+                assert_eq!(names, vec!["A.png", "B.png"]);
+                assert_eq!(app.composer.text(), "hi");
+            }
+            assert!(app.deferred_ingest.is_empty());
+        }
+    }
+
+    #[test]
+    fn clicking_remove_drops_chip_and_keeps_text_cursor_and_focus() {
+        let mut app = App::new(None, None);
+        app.composer.insert_str("draft text");
+        app.composer.add_attachment(pending("a.png")).unwrap();
+        app.composer.add_attachment(pending("b.png")).unwrap();
+        let cursor = app.composer.cursor();
+        let input = Rect::new(50, 20, 40, 5);
+        let text_rect = Rect::new(52, 21, 36, 2);
+        let hits = HitRegions {
+            director_input_pane: Some(input),
+            composer_geometry: Some(ComposerGeometry {
+                inner_rect: text_rect,
+                text_width: 33,
+                prefix_width: 2,
+                scroll_y: 0,
+                visual_lines: app.composer.wrap_lines(33),
+            }),
+            attachment_remove: vec![(Rect::new(65, 23, 2, 1), 0), (Rect::new(81, 23, 2, 1), 1)],
+            ..HitRegions::default()
+        };
+
+        // Chip body (strip row, not on `×`): focuses but neither removes nor moves the cursor.
+        assert_eq!(click(&mut app, 55, 23, &hits), AppAction::None);
+        assert_eq!(app.focus, FocusPane::DirectorInput);
+        assert_eq!(app.composer.attachments().len(), 2);
+        assert_eq!(app.composer.cursor(), cursor);
+
+        assert_eq!(click(&mut app, 82, 23, &hits), AppAction::None);
+        let names: Vec<_> = app
+            .composer
+            .attachments()
+            .iter()
+            .map(|a| a.display_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a.png"]);
+        assert_eq!(app.composer.text(), "draft text");
+        assert_eq!(app.composer.cursor(), cursor);
+        assert_eq!(app.focus, FocusPane::DirectorInput);
+
+        // From another pane, clicking `×` also focuses the composer.
+        app.set_focus(FocusPane::Builds);
+        click(&mut app, 65, 23, &hits);
+        assert!(!app.composer.has_attachments());
+        assert_eq!(app.focus, FocusPane::DirectorInput);
+        assert_eq!(app.composer.text(), "draft text");
     }
 }

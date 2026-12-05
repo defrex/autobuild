@@ -16,6 +16,9 @@ use crate::runner_overrides::DirectorFallbackHold;
 use crate::service::Service;
 use crate::stream::{TurnStreamEvent, read_transcript_events_from_offset};
 
+use super::attachments;
+use super::composer::PendingAttachment;
+
 const MAX_LIVE_EVENTS: usize = 300;
 const MAX_RAW_LINES: usize = 300;
 const MAX_CHANNEL_MESSAGES: i64 = 120;
@@ -116,14 +119,27 @@ impl TuiDataLoader {
         }
     }
 
-    /// Posts a message as `user` to `#general` (automatically waking `director`).
-    pub fn post_director_message(&self, body: &str) -> Result<Message> {
+    /// Posts a message as `user` to `#general` (automatically waking `director`), first
+    /// persisting any pending images under `.autobuild/artifacts/attachments/`. Images are only
+    /// written on send; if the post fails, the files written for it are removed.
+    pub fn post_director_message(
+        &self,
+        body: &str,
+        pending: &[PendingAttachment],
+    ) -> Result<Message> {
         let trimmed = body.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && pending.is_empty() {
             bail!("message cannot be empty");
         }
         let svc = Service::for_repo(self.repo_root.clone(), "user".to_string(), None)?;
-        svc.msg_post("general", trimmed, None, &[])
+        let (atts, written) = attachments::persist_attachments(&self.repo_root, pending)?;
+        match svc.msg_post("general", trimmed, None, &atts) {
+            Ok(m) => Ok(m),
+            Err(err) => {
+                attachments::remove_written(&written);
+                Err(err)
+            }
+        }
     }
 
     pub fn load_full(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiDataSnapshot> {
@@ -817,5 +833,163 @@ mod tests {
         let raw = "\x1b[1;31mFAIL\x1b[0m\t\x1b]0;term title\x07\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ \r\x00✓ 日本語";
         assert_eq!(sanitize_log_line(raw), "FAIL    link ✓ 日本語");
         assert_eq!(sanitize_log_line("\x1b[31"), "");
+    }
+
+    fn pending_png(fill: u8) -> PendingAttachment {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&[fill; 32]);
+        PendingAttachment {
+            display_name: "image-1.png".to_string(),
+            ext: "png",
+            bytes,
+        }
+    }
+
+    fn attachment_files(repo: &Path) -> Vec<PathBuf> {
+        match fs::read_dir(artifacts_dir(repo).join("attachments")) {
+            Ok(rd) => rd.map(|e| e.unwrap().path()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn post_director_message_persists_images_and_attaches_refs() {
+        let (dir, board) = setup_board();
+        drop(board);
+        let loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let img = pending_png(3);
+        let msg = loader
+            .post_director_message("  look at this  ", std::slice::from_ref(&img))
+            .unwrap();
+        assert_eq!(msg.body, "look at this");
+        assert_eq!(msg.attachments.len(), 1);
+        let att = &msg.attachments[0];
+        assert_eq!(att.kind, "image");
+        assert!(
+            att.reference.starts_with("attachments/img_"),
+            "{}",
+            att.reference
+        );
+        let resolved = crate::board::resolve_artifact_ref(dir.path(), &att.reference).unwrap();
+        assert_eq!(fs::read(&resolved).unwrap(), img.bytes);
+
+        // Image-only posts work; empty posts without images bail.
+        let only = loader.post_director_message("", &[pending_png(4)]).unwrap();
+        assert_eq!(only.body, "");
+        assert_eq!(only.attachments.len(), 1);
+        assert!(loader.post_director_message("   ", &[]).is_err());
+
+        let svc = Service::for_repo(dir.path().to_path_buf(), "user".to_string(), None).unwrap();
+        let read = svc.msg_read("general", None, None, 50).unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].attachments.len(), 1);
+        assert_eq!(attachment_files(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn failed_board_post_removes_written_images() {
+        let (dir, board) = setup_board();
+        drop(board);
+        let db = board_db_path(dir.path());
+        fs::remove_file(&db).unwrap();
+        fs::create_dir(&db).unwrap();
+        let loader = TuiDataLoader::new(dir.path().to_path_buf());
+        assert!(
+            loader
+                .post_director_message("hi", &[pending_png(1)])
+                .is_err()
+        );
+        assert!(attachment_files(dir.path()).is_empty(), "no orphaned files");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaping_attachment_dirs_refuse_send_without_outside_writes() {
+        use std::os::unix::fs::symlink;
+        for case in ["artifacts", "attachments"] {
+            let (dir, board) = setup_board();
+            drop(board);
+            let outside = TempDir::new().unwrap();
+            let arts = artifacts_dir(dir.path());
+            if case == "artifacts" {
+                fs::rename(&arts, dir.path().join("old-artifacts")).unwrap();
+                symlink(outside.path(), &arts).unwrap();
+            } else {
+                symlink(outside.path(), arts.join("attachments")).unwrap();
+            }
+            let loader = TuiDataLoader::new(dir.path().to_path_buf());
+            let err = loader
+                .post_director_message("hi", &[pending_png(1)])
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("escapes"), "{case}: {err:#}");
+            assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0, "{case}");
+            let svc =
+                Service::for_repo(dir.path().to_path_buf(), "user".to_string(), None).unwrap();
+            assert!(svc.msg_read("general", None, None, 50).unwrap().is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_at_final_name_refuses_send_and_keeps_draft() {
+        use crate::tui::app::{App, AppAction};
+        use std::os::unix::fs::symlink;
+
+        let (dir, board) = setup_board();
+        drop(board);
+        let outside = TempDir::new().unwrap();
+        let attach_dir = attachments::prepare_attachments_dir(dir.path()).unwrap();
+        symlink(
+            outside.path().join("target.png"),
+            attach_dir.join("img_evil.png"),
+        )
+        .unwrap();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                attachments::force_next_attachment_name(None);
+            }
+        }
+        let _reset = Reset;
+
+        let loader = TuiDataLoader::new(dir.path().to_path_buf());
+        attachments::force_next_attachment_name(Some("img_evil.png"));
+        let err = loader
+            .post_director_message("hi", &[pending_png(1)])
+            .unwrap_err();
+        let kind = err
+            .chain()
+            .find_map(|e| e.downcast_ref::<std::io::Error>())
+            .map(|e| e.kind());
+        eprintln!("final-name refusal io kind: {kind:?}");
+        assert!(!outside.path().join("target.png").exists());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        let svc = Service::for_repo(dir.path().to_path_buf(), "user".to_string(), None).unwrap();
+        assert!(svc.msg_read("general", None, None, 50).unwrap().is_empty());
+
+        // Through the app-level dispatch, the same failing post keeps text and attachments.
+        let mut app = App::new(None, None);
+        app.handle_key(crate::tui::parse_key_sequence("i").unwrap()[0]);
+        app.composer.insert_str("hi");
+        app.composer.add_attachment(pending_png(1)).unwrap();
+        let AppAction::SendDirectorMessage(draft) =
+            app.handle_key(crate::tui::parse_key_sequence("Enter").unwrap()[0])
+        else {
+            panic!("expected send");
+        };
+        attachments::force_next_attachment_name(Some("img_evil.png"));
+        let refresh = crate::tui::dispatch_director_send(&mut app, &draft, |d| {
+            loader.post_director_message(&d.text, &d.attachments)
+        });
+        assert!(!refresh);
+        assert_eq!(app.composer.text(), "hi");
+        assert_eq!(app.composer.attachments().len(), 1);
+        assert!(
+            app.status_notice
+                .as_deref()
+                .unwrap()
+                .contains("Send failed")
+        );
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 }

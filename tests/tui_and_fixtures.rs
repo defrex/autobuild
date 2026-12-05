@@ -761,3 +761,133 @@ async fn non_tty_behavior_for_ab_up_and_ab_ui() {
         assert!(stderr.contains("--web"));
     }
 }
+
+/// Headless `--dump-frame` must never probe the OS clipboard, even when `ctrl+v` is scripted and
+/// fake clipboard tools sit first on PATH with a graphical session advertised.
+#[cfg(unix)]
+#[test]
+fn dump_frame_never_probes_clipboard_tools() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let non_git = TempDir::new().unwrap();
+    let fakes = TempDir::new().unwrap();
+    let marker = fakes.path().join("marker");
+    for name in [
+        "wl-paste",
+        "xclip",
+        "xsel",
+        "pngpaste",
+        "osascript",
+        "pbpaste",
+    ] {
+        let path = fakes.path().join(name);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho \"$0\" >> '{}'\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut paths = vec![fakes.path().to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let path = std::env::join_paths(paths).unwrap();
+    let extra: Vec<(&str, &OsStr)> = vec![
+        ("PATH", path.as_os_str()),
+        ("WAYLAND_DISPLAY", OsStr::new("wayland-0")),
+        ("DISPLAY", OsStr::new(":0")),
+    ];
+    let out = build_isolated_ab_command_from_env(
+        non_git.path(),
+        &[
+            "ui",
+            "--fixture",
+            "--dump-frame",
+            "120x40",
+            "--keys",
+            "i,ctrl+v,h,i,ctrl+v,Enter",
+        ],
+        std::env::vars_os(),
+        &extra,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "ab ui --dump-frame failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let frame = String::from_utf8(out.stdout).unwrap();
+    assert!(frame.contains("Sent to @director"), "{frame}");
+    assert!(
+        !marker.exists(),
+        "headless render probed clipboard tools: {}",
+        fs::read_to_string(&marker).unwrap_or_default()
+    );
+}
+
+/// `ab msg read` and `ab inbox` text output surface resolved image attachment paths.
+#[test]
+fn cli_text_output_shows_resolved_image_attachment_paths() {
+    let repo = init_temp_git_repo();
+    let root = fs::canonicalize(repo.path()).unwrap();
+    let attach_dir = root.join(".autobuild/artifacts/attachments");
+    fs::create_dir_all(&attach_dir).unwrap();
+    fs::write(attach_dir.join("img_cli.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let mut board = Board::open_and_init(&board_db_path(&root)).unwrap();
+    board
+        .post_message(
+            "general",
+            None,
+            "user",
+            "see screenshot",
+            &[autobuild::board::Attachment {
+                kind: "image".to_string(),
+                reference: "attachments/img_cli.png".to_string(),
+            }],
+        )
+        .unwrap();
+    drop(board);
+    let expected = format!("[image: {}]", attach_dir.join("img_cli.png").display());
+
+    let user: Vec<(&str, &OsStr)> = vec![("AB_ACTOR", OsStr::new("user"))];
+    let read = build_isolated_ab_command_from_env(
+        &root,
+        &["msg", "read", "general"],
+        std::env::vars_os(),
+        &user,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    let text = String::from_utf8(read.stdout).unwrap();
+    assert!(text.contains("user ("), "{text}");
+    assert!(
+        text.contains(&format!("{expected}:\nsee screenshot")),
+        "{text}"
+    );
+
+    let inbox = build_isolated_ab_command_from_env(
+        &root,
+        &["inbox", "--actor", "director"],
+        std::env::vars_os(),
+        &user,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        inbox.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inbox.stderr)
+    );
+    let text = String::from_utf8(inbox.stdout).unwrap();
+    assert!(
+        text.contains(&format!("user {expected}: see screenshot")),
+        "{text}"
+    );
+}

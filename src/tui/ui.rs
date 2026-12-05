@@ -24,6 +24,7 @@ use crate::stream::TurnStreamEvent;
 use super::app::{
     App, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane, HitRegions, StatusTone, ZoomPane,
 };
+use super::attachments::layout_chips;
 use super::composer::ComposerGeometry;
 use super::data::{FeedLoadTarget, LoadedVerifyReceipt};
 use super::markdown::{self, MarkdownOptions};
@@ -1361,10 +1362,16 @@ fn render_message_lines_inner(
             ));
         }
         for att in &m.attachments {
-            let short_ref = truncate_ellipsis(&att.reference, 18);
+            let label = if att.kind == "image" {
+                // Show the persisted file name (`[image:img_….png]`), not the directory prefix.
+                let name = att.reference.rsplit('/').next().unwrap_or(&att.reference);
+                truncate_ellipsis(name, 28)
+            } else {
+                truncate_ellipsis(&att.reference, 18)
+            };
             header_spans.push(Span::raw(" "));
             header_spans.push(Span::styled(
-                format!("[{}:{short_ref}]", att.kind),
+                format!("[{}:{label}]", att.kind),
                 Style::default().fg(Color::Cyan),
             ));
         }
@@ -1854,7 +1861,11 @@ fn compute_director_input_height(app: &App, col_area: Rect) -> u16 {
     } else {
         app.composer.wrap_lines(text_w).len().max(1)
     };
-    let desired = (content_lines as u16).saturating_add(2); // +2 for top/bottom borders
+    // +1 row for the attachment chip strip when images are pending.
+    let strip = u16::from(app.composer.has_attachments());
+    let desired = (content_lines as u16)
+        .saturating_add(strip)
+        .saturating_add(2); // +2 for top/bottom borders
     let generous_cap = ((col_area.height as u32 * 60) / 100).clamp(5, 14) as u16;
     let max_h = generous_cap.min(col_area.height.saturating_sub(3).max(3));
     desired.clamp(3, max_h)
@@ -1870,11 +1881,21 @@ fn render_director_input(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
     let focused = !app.feeds_open && app.focus == FocusPane::DirectorInput;
     let is_compact = area.height < 3;
 
+    let n_att = app.composer.attachments().len();
     if is_compact {
-        let prompt_text = if app.composer.is_empty() {
+        let att_suffix = if n_att > 0 {
+            format!(" [+{n_att} img]")
+        } else {
+            String::new()
+        };
+        let room = (area.width.saturating_sub(14) as usize).saturating_sub(att_suffix.len());
+        let prompt_text = if app.composer.is_empty() && n_att == 0 {
             "Type a message...".to_string()
         } else {
-            truncate_one_line(app.composer.text(), area.width.saturating_sub(14) as usize)
+            format!(
+                "{}{att_suffix}",
+                truncate_one_line(app.composer.text(), room)
+            )
         };
         let line = Line::from(vec![
             Span::styled(
@@ -1897,18 +1918,42 @@ fn render_director_input(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
         return;
     }
 
-    let title = if !focused && !app.composer.is_empty() {
+    // The strip needs its own row below at least one text row.
+    let block_probe = pane_block(String::new(), focused).padding(Padding::horizontal(1));
+    let show_strip = n_att > 0 && block_probe.inner(area).height >= 2;
+    let mut title = if !focused && app.composer.has_draft() {
         "Message @director (draft)".to_string()
     } else {
         "Message @director".to_string()
     };
+    if n_att > 0 && !show_strip {
+        title.push_str(&format!(" (+{n_att} img)"));
+    }
     let block = pane_block(title, focused).padding(Padding::horizontal(1));
-    let inner = block.inner(area);
+    let full_inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if inner.width < 4 || inner.height < 1 {
+    if full_inner.width < 4 || full_inner.height < 1 {
         return;
     }
+    // Text, scrolling, cursor, and click geometry all live strictly above the strip row.
+    let inner = if show_strip {
+        let strip_rect = Rect::new(
+            full_inner.x,
+            full_inner.y + full_inner.height - 1,
+            full_inner.width,
+            1,
+        );
+        render_attachment_strip(frame, strip_rect, app, hits);
+        Rect::new(
+            full_inner.x,
+            full_inner.y,
+            full_inner.width,
+            full_inner.height - 1,
+        )
+    } else {
+        full_inner
+    };
 
     let text_w = director_input_text_width(area.width);
     let visual_lines = app.composer.wrap_lines(text_w);
@@ -1978,11 +2023,52 @@ fn render_director_input(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
     });
 }
 
+/// Renders pending attachments as `[name ×]` chips on the composer's bottom inner row and
+/// records each `×` hit region.
+fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+    let names: Vec<&str> = app
+        .composer
+        .attachments()
+        .iter()
+        .map(|a| a.display_name.as_str())
+        .collect();
+    let layout = layout_chips(&names, area.width);
+    let chip_style = Style::default().fg(Color::Cyan);
+    let bracket_style = Style::default().fg(Color::DarkGray);
+    let remove_style = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut col = 0u16;
+    for chip in &layout.chips {
+        if chip.x > col {
+            spans.push(Span::raw(" ".repeat((chip.x - col) as usize)));
+        }
+        spans.push(Span::styled("[", bracket_style));
+        spans.push(Span::styled(chip.label.clone(), chip_style));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled("×", remove_style));
+        spans.push(Span::styled("]", bracket_style));
+        col = chip.remove_x + 2;
+        hits.attachment_remove
+            .push((Rect::new(area.x + chip.remove_x, area.y, 2, 1), chip.idx));
+    }
+    if let Some((x, marker)) = &layout.overflow {
+        if *x > col {
+            spans.push(Span::raw(" ".repeat((*x - col) as usize)));
+        }
+        spans.push(Span::styled(
+            marker.clone(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let hints = if app.feeds_open {
         "Tab: pane  Esc/f: builds  q: quit"
     } else if app.focus == FocusPane::DirectorInput {
-        "Enter: send  Shift+Enter: newline  Esc: done  Ctrl-U: clear  Ctrl-C: quit"
+        "Enter: send  Shift+Enter: newline  Ctrl-V: paste image  Esc: done  Ctrl-U: clear  Ctrl-C: quit"
     } else if app.zoom != ZoomPane::None {
         if app.focus == FocusPane::Builds {
             "Tab: pane  i: @director  f: feeds  z/Esc: unzoom  [/]: window  q: quit"
@@ -2000,7 +2086,12 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     } else if let Some(err) = &app.last_error {
         Some((format!(" | err: {err}"), Color::Red))
     } else if let Some(notice) = &app.status_notice {
-        Some((format!(" | {notice}"), Color::Green))
+        let color = if app.status_notice_warn {
+            Color::Yellow
+        } else {
+            Color::Green
+        };
+        Some((format!(" | {notice}"), color))
     } else {
         app.supervisor_logs
             .last()
@@ -5736,5 +5827,155 @@ mod tests {
         let cells = render_one(&app, &nostart, false, Vec::new(), g, 60, g.col_mid(k0));
         assert!(card_extents(&cells).is_empty(), "{}", row_debug(&cells));
         assert_eq!(cells[last].0, '▶', "{}", row_debug(&cells));
+    }
+
+    fn pending_png(name: &str) -> crate::tui::composer::PendingAttachment {
+        crate::tui::composer::PendingAttachment {
+            display_name: name.to_string(),
+            ext: "png",
+            bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+        }
+    }
+
+    /// Renders the full app and returns the buffer, hit regions, and native cursor position.
+    fn render_with_hits(
+        app: &App,
+        width: u16,
+        height: u16,
+    ) -> (ratatui::buffer::Buffer, HitRegions, Position) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut hits = HitRegions::default();
+        terminal
+            .draw(|frame| {
+                hits = render(frame, app);
+            })
+            .unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        (terminal.backend().buffer().clone(), hits, cursor)
+    }
+
+    fn render_input_only(app: &App, area: Rect) -> (String, HitRegions) {
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let mut hits = HitRegions::default();
+        terminal
+            .draw(|frame| render_director_input(frame, area, app, &mut hits))
+            .unwrap();
+        (buffer_to_string(terminal.backend().buffer()), hits)
+    }
+
+    #[test]
+    fn attachment_strip_adds_one_row_and_keeps_cursor_on_text_rows() {
+        let mut app = App::new(None, None);
+        app.focus = FocusPane::DirectorInput;
+        app.composer.insert_str("hello");
+        let (_, base_hits, _) = render_with_hits(&app, 120, 30);
+        let base_h = base_hits.director_input_pane.unwrap().height;
+        assert!(base_hits.attachment_remove.is_empty());
+
+        app.composer
+            .add_attachment(pending_png("image-1.png"))
+            .unwrap();
+        let (buf, hits, cursor) = render_with_hits(&app, 120, 30);
+        let pane = hits.director_input_pane.unwrap();
+        assert_eq!(pane.height, base_h + 1, "strip adds exactly one row");
+        let strip_y = pane.y + pane.height - 2;
+
+        let (chip_x, chip_y) = find_substring_pos(&buf, "[image-1.png ×]").expect("chip rendered");
+        assert_eq!(chip_y, strip_y, "chip sits on the bottom inner row");
+
+        let geom = hits.composer_geometry.as_ref().unwrap();
+        assert_eq!(geom.inner_rect.y + geom.inner_rect.height, strip_y);
+        assert!(
+            cursor.y >= geom.inner_rect.y && cursor.y < strip_y,
+            "{cursor:?}"
+        );
+        assert_eq!(
+            find_substring_pos(&buf, "> hello").unwrap().1,
+            geom.inner_rect.y
+        );
+
+        assert_eq!(hits.attachment_remove.len(), 1);
+        let (rect, idx) = hits.attachment_remove[0];
+        assert_eq!(idx, 0);
+        assert_eq!((rect.y, rect.width, rect.height), (strip_y, 2, 1));
+        assert_eq!(rect.x, chip_x + 13);
+        assert_eq!(buf.cell((rect.x, rect.y)).unwrap().symbol(), "×");
+
+        // Removing the last attachment collapses the extra row.
+        app.composer.remove_attachment(0);
+        let (_, collapsed, _) = render_with_hits(&app, 120, 30);
+        assert_eq!(collapsed.director_input_pane.unwrap().height, base_h);
+        assert!(collapsed.attachment_remove.is_empty());
+    }
+
+    #[test]
+    fn attachment_strip_overflows_on_narrow_terminals_and_shows_draft_title() {
+        let mut app = App::new(None, None);
+        for i in 1..=4 {
+            app.composer
+                .add_attachment(pending_png(&format!("image-{i}.png")))
+                .unwrap();
+        }
+        app.focus = FocusPane::Builds;
+        let (buf, hits, _) = render_with_hits(&app, 40, 40);
+        let txt = buffer_to_string(&buf);
+        assert!(txt.contains("[image-1.png ×]"), "{txt}");
+        assert!(txt.contains("+3 more"), "{txt}");
+        assert_eq!(hits.attachment_remove.len(), 1);
+        // Image-only draft counts as a draft when unfocused.
+        assert!(txt.contains("Message @director (draft)"), "{txt}");
+    }
+
+    #[test]
+    fn short_and_compact_composers_fall_back_to_image_counts() {
+        let mut app = App::new(None, None);
+        app.composer.insert_str("hi");
+        app.composer.add_attachment(pending_png("a.png")).unwrap();
+        app.composer.add_attachment(pending_png("b.png")).unwrap();
+
+        // 3-row box: one inner row, no room for the strip.
+        let (txt, hits) = render_input_only(&app, Rect::new(0, 0, 60, 3));
+        assert!(txt.contains("(+2 img)"), "{txt}");
+        assert!(hits.attachment_remove.is_empty());
+        assert!(txt.contains("> hi"), "{txt}");
+
+        // Compact single-line mode.
+        let (txt, _) = render_input_only(&app, Rect::new(0, 0, 60, 1));
+        assert!(txt.contains("hi [+2 img]"), "{txt}");
+
+        let mut only_images = App::new(None, None);
+        only_images
+            .composer
+            .add_attachment(pending_png("a.png"))
+            .unwrap();
+        let (txt, _) = render_input_only(&only_images, Rect::new(0, 0, 60, 1));
+        assert!(txt.contains("[+1 img]"), "{txt}");
+        assert!(!txt.contains("Type a message"), "{txt}");
+    }
+
+    #[test]
+    fn transcript_header_shows_image_file_name_and_warn_notice_color() {
+        let mut app = App::new(None, None);
+        let mut msg = make_message("see screenshot");
+        msg.attachments = vec![crate::board::Attachment {
+            kind: "image".to_string(),
+            reference: "attachments/img_0123456789abcdef.png".to_string(),
+        }];
+        app.director_messages = vec![msg];
+        let txt = buffer_to_string(&render_app_buffer(&app, 140, 30));
+        assert!(txt.contains("[image:img_0123456789abcdef.png]"), "{txt}");
+
+        app.focus = FocusPane::DirectorInput;
+        app.status_notice = Some("Clipboard is empty".to_string());
+        app.status_notice_warn = true;
+        let buf = render_app_buffer(&app, 140, 30);
+        let txt = buffer_to_string(&buf);
+        assert!(txt.contains("Ctrl-V: paste image"), "{txt}");
+        let (x, y) = find_substring_pos(&buf, "Clipboard is empty").unwrap();
+        assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Yellow);
+        app.status_notice_warn = false;
+        let buf = render_app_buffer(&app, 140, 30);
+        let (x, y) = find_substring_pos(&buf, "Clipboard is empty").unwrap();
+        assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Green);
     }
 }

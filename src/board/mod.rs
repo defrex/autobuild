@@ -597,6 +597,60 @@ pub struct Attachment {
     pub reference: String,
 }
 
+impl Attachment {
+    /// Prompt/CLI label. `image` attachments resolve to the canonical absolute artifact path
+    /// (`image: /abs/.autobuild/artifacts/attachments/img_….png`) so CLI agents can open the
+    /// file; an unresolvable or escaping reference is shown raw as `image:<ref> (unresolved)`.
+    /// Other kinds render as `<kind>:<reference>`.
+    pub fn prompt_label(&self, repo_root: &Path) -> String {
+        if self.kind == "image" {
+            match resolve_artifact_ref(repo_root, &self.reference) {
+                Ok(p) => format!("image: {}", p.display()),
+                Err(_) => format!("image:{} (unresolved)", self.reference),
+            }
+        } else {
+            format!("{}:{}", self.kind, self.reference)
+        }
+    }
+}
+
+/// Inline attachment labels (` [image: /abs/x.png] [receipt:vfy_1]`), empty when none.
+pub fn format_attachments_inline(attachments: &[Attachment], repo_root: &Path) -> String {
+    attachments
+        .iter()
+        .map(|a| format!(" [{}]", a.prompt_label(repo_root)))
+        .collect()
+}
+
+/// Canonically resolves an `.autobuild/artifacts/`-relative reference that is being advertised
+/// (prompts, CLI output). The reference must be relative with only normal components, the
+/// canonical `artifacts` dir must sit inside the canonical repo, and the existing canonical
+/// target must sit inside canonical `artifacts`.
+pub fn resolve_artifact_ref(repo_root: &Path, rel: &str) -> Result<PathBuf> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.starts_with('/') {
+        bail!("artifact reference must be a safe relative path");
+    }
+    let rel_path = Path::new(rel);
+    if !rel_path
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        bail!("artifact reference contains forbidden components");
+    }
+    let canon_repo = fs::canonicalize(repo_root).context("failed to canonicalize repo root")?;
+    let canon_artifacts = fs::canonicalize(canon_repo.join(".autobuild").join("artifacts"))
+        .context("failed to resolve .autobuild/artifacts")?;
+    if !canon_artifacts.starts_with(&canon_repo) {
+        bail!(".autobuild/artifacts escapes repository root");
+    }
+    let target = fs::canonicalize(canon_artifacts.join(rel_path))
+        .context("artifact reference does not exist")?;
+    if !target.starts_with(&canon_artifacts) {
+        bail!("artifact reference escapes .autobuild/artifacts");
+    }
+    Ok(target)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: i64,
@@ -925,4 +979,82 @@ pub struct BoardChangeSnapshot {
     pub user_cursors_digest: u128,
     /// Digest of `runner_overrides` rows plus the Director fallback hold lease.
     pub overrides_digest: u128,
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    fn repo_with_image() -> (tempfile::TempDir, PathBuf) {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path().join(".autobuild/artifacts/attachments");
+        fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("img_0123.png");
+        fs::write(&img, b"\x89PNG").unwrap();
+        let canon = fs::canonicalize(&img).unwrap();
+        (repo, canon)
+    }
+
+    #[test]
+    fn resolve_artifact_ref_accepts_only_contained_existing_targets() {
+        let (repo, canon) = repo_with_image();
+        assert_eq!(
+            resolve_artifact_ref(repo.path(), "attachments/img_0123.png").unwrap(),
+            canon
+        );
+        for bad in [
+            "",
+            "../x.png",
+            "attachments/../../x.png",
+            "/etc/passwd",
+            "attachments\\img.png",
+            "attachments/missing.png",
+        ] {
+            assert!(resolve_artifact_ref(repo.path(), bad).is_err(), "{bad:?}");
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("secret.png"), b"x").unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.png"),
+                repo.path()
+                    .join(".autobuild/artifacts/attachments/escape.png"),
+            )
+            .unwrap();
+            assert!(resolve_artifact_ref(repo.path(), "attachments/escape.png").is_err());
+        }
+    }
+
+    #[test]
+    fn prompt_labels_resolve_images_and_show_unresolved_raw() {
+        let (repo, canon) = repo_with_image();
+        let good = Attachment {
+            kind: "image".to_string(),
+            reference: "attachments/img_0123.png".to_string(),
+        };
+        let bad = Attachment {
+            kind: "image".to_string(),
+            reference: "../escape.png".to_string(),
+        };
+        let receipt = Attachment {
+            kind: "receipt".to_string(),
+            reference: "vfy_1".to_string(),
+        };
+        assert_eq!(
+            good.prompt_label(repo.path()),
+            format!("image: {}", canon.display())
+        );
+        assert_eq!(
+            bad.prompt_label(repo.path()),
+            "image:../escape.png (unresolved)"
+        );
+        assert_eq!(receipt.prompt_label(repo.path()), "receipt:vfy_1");
+        assert_eq!(
+            format_attachments_inline(&[good, receipt], repo.path()),
+            format!(" [image: {}] [receipt:vfy_1]", canon.display())
+        );
+        assert_eq!(format_attachments_inline(&[], repo.path()), "");
+    }
 }

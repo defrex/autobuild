@@ -2,8 +2,39 @@
 //! visual-line Up/Down navigation, word movement, click-to-position cursor,
 //! and native zero-reflow terminal cursor coordinates.
 
+use std::fmt;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Position, Rect};
+
+use super::attachments::{MAX_DRAFT_ATTACHMENT_BYTES, MAX_PENDING_ATTACHMENTS};
+
+/// An image staged in memory until the draft is successfully sent (never on disk before Send).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingAttachment {
+    pub display_name: String,
+    pub ext: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for PendingAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingAttachment")
+            .field("display_name", &self.display_name)
+            .field("ext", &self.ext)
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Snapshot of the composer submitted on Enter. The composer itself is only cleared once the
+/// send succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DirectorDraft {
+    /// Trimmed text (may be empty for image-only sends).
+    pub text: String,
+    pub attachments: Vec<PendingAttachment>,
+}
 
 /// One visual row after word-boundary soft wrapping and explicit `\n` breaks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +63,7 @@ pub struct ComposerGeometry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerEvent {
     None,
-    Submit(String),
+    Submit(DirectorDraft),
     Cancel,
 }
 
@@ -43,6 +74,10 @@ pub struct Composer {
     cursor: usize,
     /// Sticky visual column preserved across consecutive `Up`/`Down` presses.
     preferred_col: Option<usize>,
+    /// Pending image attachments shown on the strip row below the text.
+    attachments: Vec<PendingAttachment>,
+    /// Sequence for clipboard image names (`image-1.png`, `image-2.png`, …).
+    next_image_seq: usize,
 }
 
 impl Composer {
@@ -62,10 +97,57 @@ impl Composer {
         self.cursor
     }
 
+    /// Resets text, cursor, and attachments. Only called after a successful send.
     pub fn clear(&mut self) {
+        self.clear_text();
+        self.attachments.clear();
+        self.next_image_seq = 0;
+    }
+
+    /// Clears text and cursor only, keeping pending attachments (`Ctrl+U`).
+    pub fn clear_text(&mut self) {
         self.text.clear();
         self.cursor = 0;
         self.preferred_col = None;
+    }
+
+    pub fn attachments(&self) -> &[PendingAttachment] {
+        &self.attachments
+    }
+
+    pub fn has_attachments(&self) -> bool {
+        !self.attachments.is_empty()
+    }
+
+    /// True when there is text or at least one pending attachment.
+    pub fn has_draft(&self) -> bool {
+        !self.text.is_empty() || self.has_attachments()
+    }
+
+    /// Adds a pending attachment, enforcing the per-draft count and total-size caps.
+    pub fn add_attachment(&mut self, att: PendingAttachment) -> Result<(), String> {
+        if self.attachments.len() >= MAX_PENDING_ATTACHMENTS {
+            return Err(format!("Max {MAX_PENDING_ATTACHMENTS} images per message"));
+        }
+        let total: usize = self.attachments.iter().map(|a| a.bytes.len()).sum();
+        if total.saturating_add(att.bytes.len()) > MAX_DRAFT_ATTACHMENT_BYTES {
+            return Err(format!(
+                "Draft image total exceeds {} MiB",
+                MAX_DRAFT_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+        }
+        self.attachments.push(att);
+        Ok(())
+    }
+
+    pub fn remove_attachment(&mut self, idx: usize) -> Option<PendingAttachment> {
+        (idx < self.attachments.len()).then(|| self.attachments.remove(idx))
+    }
+
+    /// Returns the next clipboard image name (`image-1.png`, `image-2.png`, …).
+    pub fn next_clipboard_name(&mut self, ext: &str) -> String {
+        self.next_image_seq += 1;
+        format!("image-{}.{ext}", self.next_image_seq)
     }
 
     pub fn insert_str(&mut self, s: &str) {
@@ -253,7 +335,7 @@ impl Composer {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('u') | KeyCode::Char('U') => {
-                    self.clear();
+                    self.clear_text();
                     return ComposerEvent::None;
                 }
                 KeyCode::Char('a') | KeyCode::Char('A') => {
@@ -317,15 +399,20 @@ impl Composer {
             KeyCode::Esc => ComposerEvent::Cancel,
             KeyCode::Enter => {
                 let submitted = self.text.trim().to_string();
-                if submitted.is_empty() {
+                if submitted.is_empty() && self.attachments.is_empty() {
                     ComposerEvent::Cancel
                 } else {
-                    self.clear();
-                    ComposerEvent::Submit(submitted)
+                    // Snapshot only: the composer is cleared by the app after a successful send.
+                    ComposerEvent::Submit(DirectorDraft {
+                        text: submitted,
+                        attachments: self.attachments.clone(),
+                    })
                 }
             }
             KeyCode::Backspace => {
-                if self.cursor > 0 {
+                if self.text.is_empty() {
+                    self.attachments.pop();
+                } else if self.cursor > 0 {
                     let b0 = char_to_byte_idx(&self.text, self.cursor - 1);
                     let b1 = char_to_byte_idx(&self.text, self.cursor);
                     self.text.replace_range(b0..b1, "");
@@ -505,5 +592,109 @@ mod tests {
         c.set_cursor_from_click(Position::new(10 + 2 + 8, 21), &geom);
         let (rc, cc) = c.cursor_visual_pos(&lines);
         assert_eq!((rc, cc), (1, 8));
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent {
+            code: KeyCode::Char(c),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn img(name: &str, len: usize) -> PendingAttachment {
+        PendingAttachment {
+            display_name: name.to_string(),
+            ext: "png",
+            bytes: vec![0u8; len],
+        }
+    }
+
+    #[test]
+    fn attachments_add_remove_and_draft_state() {
+        let mut c = Composer::new();
+        assert!(!c.has_draft());
+        assert_eq!(c.next_clipboard_name("png"), "image-1.png");
+        assert_eq!(c.next_clipboard_name("jpg"), "image-2.jpg");
+        c.add_attachment(img("a.png", 10)).unwrap();
+        assert!(c.has_attachments());
+        assert!(c.has_draft());
+        assert!(c.is_empty(), "text stays empty");
+        c.add_attachment(img("b.png", 10)).unwrap();
+        assert_eq!(c.remove_attachment(0).unwrap().display_name, "a.png");
+        assert!(c.remove_attachment(5).is_none());
+        assert_eq!(c.attachments().len(), 1);
+        c.clear();
+        assert!(!c.has_draft());
+        assert_eq!(c.next_clipboard_name("png"), "image-1.png");
+    }
+
+    #[test]
+    fn attachment_count_and_total_caps() {
+        let mut c = Composer::new();
+        for i in 0..MAX_PENDING_ATTACHMENTS {
+            c.add_attachment(img(&format!("{i}.png"), 1)).unwrap();
+        }
+        let err = c.add_attachment(img("x.png", 1)).unwrap_err();
+        assert_eq!(err, "Max 8 images per message");
+
+        let mut c = Composer::new();
+        c.add_attachment(img("big.png", MAX_DRAFT_ATTACHMENT_BYTES - 5))
+            .unwrap();
+        let err = c.add_attachment(img("more.png", 6)).unwrap_err();
+        assert_eq!(err, "Draft image total exceeds 32 MiB");
+        c.add_attachment(img("fits.png", 5)).unwrap();
+    }
+
+    #[test]
+    fn enter_snapshots_without_clearing_and_supports_image_only() {
+        let mut c = Composer::new();
+        assert_eq!(c.handle_key(key(KeyCode::Enter), 60), ComposerEvent::Cancel);
+
+        c.insert_str("  hi  ");
+        c.add_attachment(img("a.png", 3)).unwrap();
+        let ComposerEvent::Submit(draft) = c.handle_key(key(KeyCode::Enter), 60) else {
+            panic!("expected submit");
+        };
+        assert_eq!(draft.text, "hi");
+        assert_eq!(draft.attachments, vec![img("a.png", 3)]);
+        assert_eq!(c.text(), "  hi  ", "Enter must not clear the composer");
+        assert_eq!(c.attachments().len(), 1);
+
+        let mut c = Composer::new();
+        c.add_attachment(img("only.png", 3)).unwrap();
+        let ComposerEvent::Submit(draft) = c.handle_key(key(KeyCode::Enter), 60) else {
+            panic!("expected image-only submit");
+        };
+        assert!(draft.text.is_empty());
+        assert_eq!(draft.attachments.len(), 1);
+    }
+
+    #[test]
+    fn backspace_and_ctrl_u_with_attachments() {
+        let mut c = Composer::new();
+        c.add_attachment(img("a.png", 1)).unwrap();
+        c.add_attachment(img("b.png", 1)).unwrap();
+        c.insert_str("ab");
+        c.handle_key(key(KeyCode::Backspace), 60);
+        assert_eq!(c.text(), "a");
+        assert_eq!(
+            c.attachments().len(),
+            2,
+            "backspace with text deletes a char"
+        );
+
+        c.handle_key(ctrl('u'), 60);
+        assert_eq!(c.text(), "");
+        assert_eq!(c.attachments().len(), 2, "Ctrl+U keeps attachments");
+
+        c.handle_key(key(KeyCode::Backspace), 60);
+        assert_eq!(c.attachments().len(), 1);
+        assert_eq!(c.attachments()[0].display_name, "a.png");
+        c.handle_key(key(KeyCode::Backspace), 60);
+        assert!(!c.has_draft());
+        c.handle_key(key(KeyCode::Backspace), 60);
+        assert!(!c.has_draft());
     }
 }

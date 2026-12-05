@@ -39,7 +39,9 @@ Append-only prose + structured attachments.
 - `author TEXT NOT NULL` (verified actor identity: `user`, `director`, `lead:<slug>`, `planner:<slug>`, `coder:<slug>`, `code-reviewer:<slug>`, `tester:<slug>`, `system`)
 - `body TEXT NOT NULL` (markdown prose)
 - `mentions_json TEXT NOT NULL DEFAULT '[]'` (markdown code-aware parsed `@handle` targets: ignores fenced code blocks ```` ``` ```` / `~~~` and inline code spans with CommonMark backslash-escape parity, deduplicates in order of appearance, and handles unclosed backticks/fences gracefully in linear time)
-- `attachments_json TEXT NOT NULL DEFAULT '[]'` (typed links: `{kind: "receipt"|"artifact"|"commit"|"ticket", ref: "..."}`)
+- `attachments_json TEXT NOT NULL DEFAULT '[]'` (typed links: `{kind: "receipt"|"artifact"|"commit"|"ticket"|"image", ref: "..."}`)
+  - **`image` attachments** (posted by the TUI `@director` composer) reference files under `.autobuild/artifacts/` as `attachments/img_<id>.<ext>` (`<id>` is a random 16-hex token; the user's source file name never appears in the path). Containment is checked before writing: every level of `.autobuild/artifacts/attachments` is canonicalized and must stay inside the repository (and `attachments` inside `artifacts`) before anything is created in it, and files are created exclusively (`O_EXCL` + `O_NOFOLLOW`). If the post fails, the files written for it are removed.
+  - **Resolution before advertising:** Director prompts (`format_bounded_channel_blocks`) and `ab inbox` / `ab wait` / `ab msg read` text output render attachments inline after the author (` [image: /abs/repo/.autobuild/artifacts/attachments/img_<id>.png]`, other kinds as `[<kind>:<ref>]`) so CLI agents can open the image directly. Image paths are resolved canonically and must exist inside canonical `.autobuild/artifacts`; an unresolvable or escaping reference is shown raw as `image:<ref> (unresolved)`. JSON output is unchanged.
 - `created_at TEXT NOT NULL`
 
 ### `tickets`

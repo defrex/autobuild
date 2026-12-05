@@ -1145,11 +1145,18 @@ where
     out
 }
 
+/// One unread-channel prompt entry; attachments (with resolved image paths) go in the header.
+fn channel_entry(m: &Message, repo_root: &Path) -> String {
+    let atts = crate::board::format_attachments_inline(&m.attachments, repo_root);
+    format!("[#{}] `{}`{atts}: {}", m.id, m.author, m.body)
+}
+
 /// Formats multi-channel unread blocks within `max_bytes` using water-filling fair allocation so
 /// one verbose channel cannot starve smaller channels.
 fn format_bounded_channel_blocks(
     unread_blocks: &[(String, Vec<Message>)],
     max_bytes: usize,
+    repo_root: &Path,
 ) -> String {
     let non_empty: Vec<(&str, &[Message])> = unread_blocks
         .iter()
@@ -1192,13 +1199,20 @@ fn format_bounded_channel_blocks(
 
     let body_budget = max_bytes - headers_and_seps_bytes;
 
-    // Precompute full untruncated rendered body length per channel for water-filling allocation.
-    let full_lens: Vec<usize> = non_empty
+    // Render every entry exactly once (attachment paths are resolved once per message) so the
+    // water-filling length math and the final render always use the same strings.
+    let entries: Vec<Vec<String>> = non_empty
         .iter()
-        .map(|(_, list)| {
+        .map(|(_, list)| list.iter().map(|m| channel_entry(m, repo_root)).collect())
+        .collect();
+
+    // Precompute full untruncated rendered body length per channel for water-filling allocation.
+    let full_lens: Vec<usize> = entries
+        .iter()
+        .map(|list| {
             let entries_len: usize = list
                 .iter()
-                .map(|m| format!("[#{}] `{}`: {}", m.id, m.author, m.body).len())
+                .map(String::len)
                 .fold(0usize, usize::saturating_add);
             entries_len.saturating_add("\n\n".len().saturating_mul(list.len().saturating_sub(1)))
         })
@@ -1221,8 +1235,12 @@ fn format_bounded_channel_blocks(
     let mut blocks = Vec::with_capacity(non_empty.len());
     for (i, &(ch, list)) in non_empty.iter().enumerate() {
         let read_hint = format!("ab msg read {ch}");
+        let rendered_entries = &entries[i];
         let body = format_bounded_messages(list, allocs[i], "\n\n", &read_hint, |m| {
-            format!("[#{}] `{}`: {}", m.id, m.author, m.body)
+            list.iter()
+                .position(|x| std::ptr::eq(x, m))
+                .map(|idx| rendered_entries[idx].clone())
+                .unwrap_or_else(|| channel_entry(m, repo_root))
         });
         let mut block = String::with_capacity(headers[i].len() + body.len());
         block.push_str(&headers[i]);
@@ -1491,7 +1509,7 @@ pub fn compose_reactive_director_prompt(
 
     let ready_tickets_section = format_ready_tickets_section(ready_tickets);
     let briefing_block = format_bounded_briefing(current_briefing, PROMPT_BRIEFING_MAX_BYTES);
-    let msgs = format_bounded_channel_blocks(unread_blocks, PROMPT_MESSAGES_MAX_BYTES);
+    let msgs = format_bounded_channel_blocks(unread_blocks, PROMPT_MESSAGES_MAX_BYTES, repo_root);
     let msgs_rendered = if msgs.is_empty() {
         "(no unread messages)".to_string()
     } else {
@@ -2082,6 +2100,68 @@ mod tests {
     }
 
     #[test]
+    fn channel_blocks_include_resolved_image_paths_within_budget() {
+        let repo = tempfile::TempDir::new().unwrap();
+        let dir = repo.path().join(".autobuild/artifacts/attachments");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("x.png"), b"\x89PNG").unwrap();
+        let canon_root = fs::canonicalize(repo.path()).unwrap();
+
+        let mut msg = sample_message(7, "general", None, "user", "see this");
+        msg.attachments = vec![
+            crate::board::Attachment {
+                kind: "image".into(),
+                reference: "attachments/x.png".into(),
+            },
+            crate::board::Attachment {
+                kind: "image".into(),
+                reference: "../../etc/passwd".into(),
+            },
+        ];
+        let blocks = vec![("general".to_string(), vec![msg.clone()])];
+        let out = format_bounded_channel_blocks(&blocks, PROMPT_MESSAGES_MAX_BYTES, repo.path());
+        let expected_path = canon_root.join(".autobuild/artifacts/attachments/x.png");
+        assert!(
+            out.contains(&format!(
+                "[#7] `user` [image: {}] [image:../../etc/passwd (unresolved)]: see this",
+                expected_path.display()
+            )),
+            "{out}"
+        );
+
+        // Large attachment headers (many attachments) still respect every budget.
+        let mut heavy = msg.clone();
+        heavy.attachments = (0..200)
+            .map(|_| crate::board::Attachment {
+                kind: "image".into(),
+                reference: "attachments/x.png".into(),
+            })
+            .collect();
+        let many: Vec<(String, Vec<Message>)> = (0..3)
+            .map(|i| {
+                let ch = format!("ch-é-{i}");
+                let mut m = heavy.clone();
+                m.id = i + 10;
+                m.channel_id = ch.clone();
+                (ch, vec![m, msg.clone()])
+            })
+            .collect();
+        for cap in [
+            0usize,
+            1,
+            40,
+            200,
+            1_000,
+            10_000,
+            40_000,
+            PROMPT_MESSAGES_MAX_BYTES,
+        ] {
+            let rendered = format_bounded_channel_blocks(&many, cap, repo.path());
+            assert!(rendered.len() <= cap, "cap={cap}: len={}", rendered.len());
+        }
+    }
+
+    #[test]
     fn compose_lead_prompt_renders_cross_channel_section_only_when_present() {
         let tmp = tempfile::TempDir::new().unwrap();
         let build = sample_build();
@@ -2395,7 +2475,7 @@ mod tests {
                 r_multi.len()
             );
 
-            let r_empty_blocks = format_bounded_channel_blocks(&[], cap);
+            let r_empty_blocks = format_bounded_channel_blocks(&[], cap, Path::new("/nonexistent"));
             assert!(r_empty_blocks.is_empty());
         }
 
@@ -2429,7 +2509,8 @@ mod tests {
             headers_total + 30,
             headers_total + 600,
         ] {
-            let rendered = format_bounded_channel_blocks(&many_blocks, cap);
+            let rendered =
+                format_bounded_channel_blocks(&many_blocks, cap, Path::new("/nonexistent"));
             assert!(
                 rendered.len() <= cap,
                 "many_blocks cap={cap} (headers_total={headers_total}): rendered len={}",
@@ -2438,7 +2519,11 @@ mod tests {
         }
 
         // Ordinary budget retains actionable per-channel `ab msg read <ch>` notices.
-        let normal = format_bounded_channel_blocks(&many_blocks, PROMPT_MESSAGES_MAX_BYTES);
+        let normal = format_bounded_channel_blocks(
+            &many_blocks,
+            PROMPT_MESSAGES_MAX_BYTES,
+            Path::new("/nonexistent"),
+        );
         assert!(normal.len() <= PROMPT_MESSAGES_MAX_BYTES);
         assert!(normal.contains("ab msg read ch-λ-🚀-é-01"));
         assert!(normal.contains("ab msg read ch-λ-🚀-é-30"));

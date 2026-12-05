@@ -4,6 +4,8 @@
 //! transcripts from `.autobuild/artifacts/runs/` with zero HTTP overhead.
 
 pub mod app;
+pub mod attachments;
+pub mod clipboard;
 pub mod composer;
 pub mod data;
 pub mod markdown;
@@ -22,10 +24,13 @@ use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 
 use crate::supervisor::{SupervisorLogBuffer, SupervisorLogSink};
 
+use crate::board::Message;
 pub use app::{
     App, AppAction, BuildStatusInfo, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane,
     GanttWindow, HitRegions, StatusTone, ZoomPane, parse_frame_size, parse_key_sequence,
 };
+use clipboard::{IngestJob, IngestWorker};
+use composer::DirectorDraft;
 use data::{TuiDataLoader, TuiPollUpdate};
 use terminal::TerminalGuard;
 
@@ -34,6 +39,8 @@ const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 /// Shorter input-poll timeout used only while the Director is working, so the `● working`
 /// pulse animates smoothly without raising idle redraw cost.
 const ANIMATION_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+/// Input-poll timeout while a clipboard/path ingest request is in flight.
+const INGEST_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
 fn event_poll_timeout(director_active: bool) -> Duration {
     if director_active {
@@ -85,6 +92,8 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
     let mut guard = TerminalGuard::enter(opts.log_sink)?;
     let mut last_poll = Instant::now();
     let anim_start = Instant::now();
+    // Clipboard/dropped-path ingestion lives only here: headless rendering never creates it.
+    let mut ingest = IngestWorker::new();
 
     loop {
         if let Some(shutdown) = &opts.external_shutdown
@@ -101,6 +110,10 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
             app.supervisor_logs = buf.snapshot();
         }
 
+        for outcome in ingest.poll(Instant::now()) {
+            app.apply_ingest_outcome(outcome);
+        }
+
         app.anim_elapsed = anim_start.elapsed();
         let mut last_hits = HitRegions::default();
         guard.terminal_mut().draw(|frame| {
@@ -110,7 +123,12 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
 
         let mut force_refresh = false;
         let mut quit_now = false;
-        if event::poll(event_poll_timeout(app.director_active))? {
+        let mut poll_timeout = event_poll_timeout(app.director_active);
+        if ingest.busy() {
+            // Surface ingest results promptly without raising idle redraw cost.
+            poll_timeout = poll_timeout.min(INGEST_POLL_TIMEOUT);
+        }
+        if event::poll(poll_timeout)? {
             // Drain queued input bursts (e.g. rapid mouse movement / trackpad scroll) before
             // redrawing so hover and scrolling stay crisp with zero backlog lag.
             loop {
@@ -121,10 +139,7 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
                         app.handle_key(key)
                     }
                     Event::Mouse(mouse) => app.handle_mouse(mouse, &last_hits),
-                    Event::Paste(text) => {
-                        app.handle_paste(&text);
-                        AppAction::None
-                    }
+                    Event::Paste(text) => app.handle_paste(&text),
                     _ => AppAction::None,
                 };
                 match action {
@@ -133,13 +148,26 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
                         break;
                     }
                     AppAction::SelectionChanged => force_refresh = true,
-                    AppAction::SendDirectorMessage(body) => {
-                        if let Err(err) = loader.post_director_message(&body) {
-                            app.last_error = Some(format!("failed to send: {err:#}"));
-                            app.status_notice = None;
-                        } else {
-                            app.last_error = None;
-                            force_refresh = true;
+                    AppAction::SendDirectorMessage(draft) => {
+                        force_refresh |= dispatch_director_send(&mut app, &draft, |d| {
+                            loader.post_director_message(&d.text, &d.attachments)
+                        });
+                    }
+                    AppAction::ReadClipboard => {
+                        let res = ingest.submit(IngestJob::Clipboard).map(|_| ());
+                        app.note_ingest_submit(res, true);
+                    }
+                    AppAction::IngestPath { path, raw } => {
+                        match ingest.submit(IngestJob::Path {
+                            path,
+                            raw: raw.clone(),
+                        }) {
+                            Ok(_) => app.note_ingest_submit(Ok(()), false),
+                            Err(msg) => {
+                                // Never lose the paste: insert the raw text verbatim.
+                                app.composer.insert_str(&raw);
+                                app.note_ingest_submit(Err(msg), false);
+                            }
                         }
                     }
                     AppAction::None => {}
@@ -183,6 +211,26 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
     Ok(())
 }
 
+/// Posts `draft` exactly once via `post` and applies the result to `app` (the draft is only
+/// cleared on success). Returns true when the Board should be refreshed.
+pub(crate) fn dispatch_director_send(
+    app: &mut App,
+    draft: &DirectorDraft,
+    post: impl FnOnce(&DirectorDraft) -> Result<Message>,
+) -> bool {
+    match post(draft) {
+        Ok(_) => {
+            app.last_error = None;
+            app.finish_director_send(Ok(draft.attachments.len()));
+            true
+        }
+        Err(err) => {
+            app.finish_director_send(Err(format!("{err:#}")));
+            false
+        }
+    }
+}
+
 /// Renders the TUI headlessly into [`TestBackend`] at `(width, height)`, optionally
 /// replaying scripted key presses, and returns trimmed plain-text lines without touching
 /// the real terminal or mutating Board read cursors/wakes.
@@ -207,8 +255,13 @@ pub fn render_frame_to_string(
                 let snap = loader.load_full(target.as_ref())?;
                 app.apply_snapshot(snap);
             }
-            AppAction::SendDirectorMessage(_) | AppAction::None => {
-                // Headless frame dumps remain strictly read-only.
+            AppAction::SendDirectorMessage(draft) => {
+                // Headless frame dumps remain strictly read-only: simulate a successful send
+                // without posting.
+                app.finish_director_send(Ok(draft.attachments.len()));
+            }
+            AppAction::ReadClipboard | AppAction::IngestPath { .. } | AppAction::None => {
+                // Never probe the OS clipboard or filesystem in headless mode.
             }
         }
     }
@@ -1823,5 +1876,74 @@ mod tests {
             board_after.list_pending_wakes(None).unwrap().len(),
             wakes_before
         );
+    }
+
+    #[test]
+    fn dispatch_director_send_posts_once_and_keeps_draft_until_success() {
+        use crate::tui::composer::PendingAttachment;
+        use std::cell::Cell;
+
+        let mut app = App::new(None, None);
+        app.handle_key(parse_key_sequence("i").unwrap()[0]);
+        app.composer.insert_str("hello");
+        app.composer
+            .add_attachment(PendingAttachment {
+                display_name: "image-1.png".to_string(),
+                ext: "png",
+                bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            })
+            .unwrap();
+        let calls = Cell::new(0);
+        let enter = parse_key_sequence("Enter").unwrap()[0];
+
+        let AppAction::SendDirectorMessage(draft) = app.handle_key(enter) else {
+            panic!("expected send");
+        };
+        // Enter while pending never yields a second send.
+        assert_eq!(app.handle_key(enter), AppAction::None);
+        let refresh = dispatch_director_send(&mut app, &draft, |_| {
+            calls.set(calls.get() + 1);
+            anyhow::bail!("board locked")
+        });
+        assert!(!refresh);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(app.composer.text(), "hello");
+        assert_eq!(app.composer.attachments().len(), 1);
+
+        let AppAction::SendDirectorMessage(retry) = app.handle_key(enter) else {
+            panic!("expected retry");
+        };
+        assert_eq!(retry, draft);
+        let refresh = dispatch_director_send(&mut app, &retry, |d| {
+            calls.set(calls.get() + 1);
+            assert_eq!(d.attachments.len(), 1);
+            Ok(Message {
+                id: 1,
+                channel_id: "general".to_string(),
+                thread_id: None,
+                author: "user".to_string(),
+                body: d.text.clone(),
+                mentions: Vec::new(),
+                attachments: Vec::new(),
+                created_at: "2026-12-05T00:00:00Z".to_string(),
+            })
+        });
+        assert!(refresh);
+        assert_eq!(calls.get(), 2);
+        assert!(!app.composer.has_draft());
+        assert_eq!(
+            app.status_notice.as_deref(),
+            Some("Sent to @director (+1 image)")
+        );
+    }
+
+    #[test]
+    fn headless_ignores_clipboard_and_path_actions() {
+        let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
+        let keys = parse_key_sequence("i,ctrl+v,h,i,Enter").unwrap();
+        let frame =
+            render_frame_to_string(fixture.repo_root(), 120, 40, &keys, Some("showcase")).unwrap();
+        assert!(frame.contains("Sent to @director"), "{frame}");
+        assert!(!frame.contains("Reading clipboard"), "{frame}");
     }
 }

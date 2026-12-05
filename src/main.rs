@@ -9,7 +9,9 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use serde::Serialize;
 
-use autobuild::board::{Attachment, CreateTicketOptions, Ticket, UpdateTicketOptions};
+use autobuild::board::{
+    Attachment, CreateTicketOptions, Ticket, UpdateTicketOptions, format_attachments_inline,
+};
 use autobuild::cli::{
     BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, RunnerCmd, TicketCmd, TimerCmd,
     UpUiFlags, resolve_up_ui,
@@ -554,7 +556,8 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 for ch in &res.unread {
                     println!("\n#{}", ch.channel_id);
                     for m in &ch.messages {
-                        println!("  [#{}] {}: {}", m.id, m.author, m.body);
+                        let atts = format_attachments_inline(&m.attachments, &svc.repo_root);
+                        println!("  [#{}] {}{atts}: {}", m.id, m.author, m.body);
                     }
                 }
             }
@@ -576,7 +579,8 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 for ch in &res.unread {
                     println!("\n#{}", ch.channel_id);
                     for m in &ch.messages {
-                        println!("  [#{}] {}: {}", m.id, m.author, m.body);
+                        let atts = format_attachments_inline(&m.attachments, &svc.repo_root);
+                        println!("  [#{}] {}{atts}: {}", m.id, m.author, m.body);
                     }
                 }
             }
@@ -883,8 +887,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                             .thread_id
                             .map(|id| format!(" (thread #{id})"))
                             .unwrap_or_default();
+                        let atts = format_attachments_inline(&m.attachments, &svc.repo_root);
                         println!(
-                            "[#{}]{} {} ({}):\n{}\n",
+                            "[#{}]{} {} ({}){atts}:\n{}\n",
                             m.id, t, m.author, m.created_at, m.body
                         );
                     }
