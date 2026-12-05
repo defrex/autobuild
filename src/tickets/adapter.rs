@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -14,6 +14,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::config::{Config, TicketsConfig};
+use crate::proc_group::{GroupChild as AdapterProcess, LeaderState};
 use crate::tickets::build_init_config;
 use crate::tickets::protocol::{
     AdapterEvent, Capabilities, EmptyParams, IncomingMessage, InitializeParams, InitializeResult,
@@ -444,174 +445,8 @@ impl StdinWriter {
     }
 }
 
-/// Exit observation result from [`AdapterProcess::peek_exit`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LeaderState {
-    /// The leader has not exited yet.
-    Running,
-    /// The leader has exited (exit code, `None` when killed by a signal). On Unix it is still an
-    /// unreaped zombie unless [`AdapterProcess::terminate_and_reap`] already ran.
-    Exited(Option<i32>),
-}
-
-/// Sole owner of an adapter child process and of its process group.
-///
-/// **Cleanup-ownership invariant.** The leader is reaped in exactly one place,
-/// [`AdapterProcess::terminate_and_reap`], and only *after* its process group has been killed.
-/// Anything that merely wants to know whether the adapter exited (e.g. the watch dispatcher
-/// reporting `Disconnected`) uses [`AdapterProcess::peek_exit`], which on Unix calls
-/// `waitid(..., WEXITED | WNOHANG | WNOWAIT)` and therefore leaves the leader a zombie. An
-/// unreaped zombie keeps its PID allocated, and the adapter's PGID equals that PID, so no
-/// unrelated process or group can be assigned the ID while we may still `killpg` it. Once the
-/// leader is reaped (or found to have been reaped by someone else), the cached PID is never
-/// signalled again — repeated or late cleanup is a no-op.
-struct AdapterProcess {
-    child: Child,
-    /// `Some(code)` once the leader has been reaped; never signal the PID/PGID after that.
-    reaped: Option<Option<i32>>,
-    /// Number of `killpg` calls issued (test observability of the "never signal after reap" rule).
-    #[cfg(test)]
-    group_kills: usize,
-}
-
-impl AdapterProcess {
-    fn new(child: Child) -> Self {
-        Self {
-            child,
-            reaped: None,
-            #[cfg(test)]
-            group_kills: 0,
-        }
-    }
-
-    #[cfg(test)]
-    fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
-    /// Reports whether the leader has exited **without reaping it** (Unix), so the PID/PGID stays
-    /// pinned until [`Self::terminate_and_reap`] has killed the group.
-    fn peek_exit(&mut self) -> LeaderState {
-        if let Some(code) = self.reaped {
-            return LeaderState::Exited(code);
-        }
-        self.peek_exit_platform()
-    }
-
-    #[cfg(unix)]
-    fn peek_exit_platform(&mut self) -> LeaderState {
-        let pid = libc::id_t::from(self.child.id());
-        loop {
-            // SAFETY: `siginfo_t` is plain old data; all-zero is a valid initial value, and with
-            // `WNOHANG` a zero `si_pid` afterwards means "no state change".
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: `info` is a valid, writable `siginfo_t`; `WNOWAIT` leaves the child
-            // waitable (unreaped).
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if rc == 0 {
-                // SAFETY: the kernel filled `info` for a child state change (or left it zeroed).
-                let (si_pid, si_status) = unsafe { (info.si_pid(), info.si_status()) };
-                if si_pid == 0 {
-                    return LeaderState::Running;
-                }
-                let code = (info.si_code == libc::CLD_EXITED).then_some(si_status);
-                return LeaderState::Exited(code);
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            // `ECHILD`: the leader is no longer our waitable child (e.g. reaped elsewhere because
-            // `SIGCHLD` is ignored). Its PID may already be recycled, so record it as reaped and
-            // never signal it again.
-            self.reaped = Some(None);
-            return LeaderState::Exited(None);
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn peek_exit_platform(&mut self) -> LeaderState {
-        // Non-Unix has no process-group kill and `Child::kill` uses a process handle, so reaping
-        // here cannot misdirect a later signal.
-        match self.child.try_wait() {
-            Ok(Some(status)) => {
-                self.reaped = Some(status.code());
-                LeaderState::Exited(status.code())
-            }
-            Ok(None) => LeaderState::Running,
-            Err(_) => {
-                self.reaped = Some(None);
-                LeaderState::Exited(None)
-            }
-        }
-    }
-
-    /// Waits up to `grace` for the adapter to exit, then kills its whole process group (Unix) and
-    /// reaps the leader. Idempotent: after the first reap it returns the cached exit code and
-    /// sends no signal.
-    ///
-    /// The group is killed even when the leader exits on its own: a descendant that inherited the
-    /// adapter's stdout/stderr would otherwise keep the reader threads (and therefore teardown)
-    /// blocked indefinitely. The kill always happens while the leader is still unreaped (alive or
-    /// zombie), which pins the PGID.
-    fn terminate_and_reap(&mut self, grace: Duration) -> Option<i32> {
-        if let Some(code) = self.reaped {
-            return code;
-        }
-        let deadline = Instant::now() + grace;
-        while self.peek_exit_platform() == LeaderState::Running && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        if let Some(code) = self.reaped {
-            // The leader vanished from under us (`ECHILD`); its PID is not ours to signal.
-            return code;
-        }
-        self.kill_group();
-        let code = self.child.wait().ok().and_then(|s| s.code());
-        self.reaped = Some(code);
-        code
-    }
-
-    /// Kills the adapter's whole process group (Unix) so descendants holding our pipes exit too.
-    /// Must only be called while the leader is unreaped (see the type-level invariant).
-    #[cfg(unix)]
-    fn kill_group(&mut self) {
-        debug_assert!(self.reaped.is_none(), "never signal a reaped leader's PGID");
-        #[cfg(test)]
-        {
-            self.group_kills += 1;
-        }
-        let Ok(pgid) = libc::pid_t::try_from(self.child.id()) else {
-            return;
-        };
-        if pgid <= 1 {
-            return;
-        }
-        // SAFETY: `killpg` takes plain integer arguments and has no memory-safety preconditions.
-        unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn kill_group(&mut self) {
-        let _ = self.child.kill();
-    }
-}
-
-impl Drop for AdapterProcess {
-    /// Backstop so an early return or panic never leaks an unreaped leader or its group.
-    fn drop(&mut self) {
-        let _ = self.terminate_and_reap(Duration::ZERO);
-    }
-}
+// `AdapterProcess` (lifted to `crate::proc_group::GroupChild` for reuse by agent turns) owns the
+// adapter leader and its process group; see that type for the cleanup-ownership invariant.
 
 /// Joins `handle` if it finishes before `deadline`; otherwise detaches it.
 fn join_with_deadline(handle: JoinHandle<()>, deadline: Instant) {

@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::board::TurnUsage;
+use crate::board::lifecycle::{Classified, OutcomeCause, TurnOutcome};
 
 pub const TRANSCRIPT_HEADER_PREFIX: &str = "# Autobuild Turn Transcript";
 pub const TRANSCRIPT_FORMAT_V2: &str = "format: v2";
@@ -129,10 +130,33 @@ pub fn parse_stdout_line(runner: &str, line: &str) -> Vec<TurnStreamEvent> {
         "agy" => parse_agy_line(line),
         "codex" => parse_codex_line(line),
         "claude" => parse_claude_line(line),
-        _ => vec![TurnStreamEvent::Raw {
-            text: line.to_string(),
-        }],
+        _ => {
+            if is_shell_runner(runner)
+                && let Some(id) = line.strip_prefix(SHELL_SESSION_ID_PREFIX)
+                && !id.trim().is_empty()
+            {
+                return vec![TurnStreamEvent::Init {
+                    runner: runner.to_string(),
+                    session_id: Some(id.trim().to_string()),
+                    model: None,
+                }];
+            }
+            vec![TurnStreamEvent::Raw {
+                text: line.to_string(),
+            }]
+        }
     }
+}
+
+/// Stdout line prefix through which the fake `sh*:`/`cmd*:` test runners report a session ID
+/// (parsed as [`TurnStreamEvent::Init`]).
+pub const SHELL_SESSION_ID_PREFIX: &str = "ab-session-id: ";
+
+/// Whether `runner` is one of the shell/test runners (`sh:`, `cmd:`, `sh+resume:`, `cmd+resume:`).
+pub fn is_shell_runner(runner: &str) -> bool {
+    ["sh:", "cmd:", "sh+resume:", "cmd+resume:"]
+        .iter()
+        .any(|p| runner.starts_with(p))
 }
 
 fn parse_agy_line(line: &str) -> Vec<TurnStreamEvent> {
@@ -1455,6 +1479,263 @@ pub fn fenced_block(text: &str) -> String {
     let fence = "`".repeat((longest + 1).max(3));
     format!("{fence}\n{text}\n{fence}")
 }
+
+/// A transcript footer block (grammar v2; v1 footers are the subset without the optional
+/// `spawn_error:`/`interrupted:`/`cancel:` lines):
+///
+/// ```text
+/// === FOOTER ===
+/// [spawn_error: <text>]
+/// [interrupted: shutdown|lease-lost|orphaned|assumed-dead (manual: <actor>)]
+/// [cancel: liveness|timeout]
+/// exit_code: <i32> timed_out=<bool> duration_ms=<u64>[ pipe_drain_timeout=true[ shutdown=true]]
+/// ended: <rfc3339>
+/// ```
+///
+/// The optional `pipe_drain_timeout=true` (and `shutdown=true`) attributes on the exit line record
+/// that the bounded pipe drain was cut (by supervisor shutdown) while a descendant that escaped
+/// the process group still held a pipe (runtime.md §5 "Bounded teardown"). They are informational
+/// and do not affect classification.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnFooter {
+    pub spawn_error: Option<String>,
+    pub interrupted: Option<String>,
+    pub cancel: Option<String>,
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    /// The bounded pipe drain was cut before every reader reached EOF.
+    pub pipe_drain_timeout: bool,
+    /// That cut came from supervisor shutdown (only meaningful with `pipe_drain_timeout`).
+    pub shutdown_drain: bool,
+    pub ended: String,
+}
+
+/// Bytes read from the end of a transcript when looking for its authoritative footer.
+const FOOTER_TAIL_BYTES: u64 = 64 * 1024;
+
+impl TurnFooter {
+    /// Renders the complete block (marker included). Callers write it with one `write_all` +
+    /// `flush`. Newlines inside free-text values are flattened so the block stays parseable.
+    pub fn render(&self) -> String {
+        fn one_line(s: &str) -> String {
+            s.replace(['\r', '\n'], " ")
+        }
+        let mut out = format!("{FOOTER_MARKER}\n");
+        if let Some(e) = &self.spawn_error {
+            out.push_str(&format!("spawn_error: {}\n", one_line(e)));
+        }
+        if let Some(i) = &self.interrupted {
+            out.push_str(&format!("interrupted: {}\n", one_line(i)));
+        }
+        if let Some(c) = &self.cancel {
+            out.push_str(&format!("cancel: {}\n", one_line(c)));
+        }
+        let drain_note = match (self.pipe_drain_timeout, self.shutdown_drain) {
+            (true, true) => " pipe_drain_timeout=true shutdown=true",
+            (true, false) => " pipe_drain_timeout=true",
+            _ => "",
+        };
+        out.push_str(&format!(
+            "exit_code: {} timed_out={} duration_ms={}{drain_note}\nended: {}\n",
+            self.exit_code, self.timed_out, self.duration_ms, self.ended
+        ));
+        out
+    }
+
+    /// Outcome precedence shared by live workers and reconciliation: `interrupted:` >
+    /// `timed_out=true` > (`spawn_error:` or non-zero exit) > succeeded.
+    pub fn classify(&self) -> Classified {
+        let exit_code = Some(self.exit_code);
+        if let Some(value) = &self.interrupted {
+            let word = value
+                .split(|c: char| c.is_whitespace() || c == '(')
+                .next()
+                .unwrap_or_default();
+            return Classified::new(
+                TurnOutcome::Interrupted,
+                OutcomeCause::parse(word),
+                exit_code,
+            );
+        }
+        if self.timed_out {
+            let cause = self
+                .cancel
+                .as_deref()
+                .and_then(|c| OutcomeCause::parse(c.trim()))
+                .unwrap_or(OutcomeCause::Timeout);
+            return Classified::new(TurnOutcome::TimedOut, Some(cause), exit_code);
+        }
+        if self.spawn_error.is_some() || self.exit_code != 0 {
+            return Classified::new(TurnOutcome::Failed, None, exit_code);
+        }
+        Classified::new(TurnOutcome::Succeeded, None, exit_code)
+    }
+}
+
+/// Parses one footer block body (the text after the marker line, up to the next marker or EOF).
+/// Returns `None` unless the block is complete: known keys in grammar order, exactly one
+/// `exit_code:` and one valid `ended:` line, `ended:` last, and a trailing `\n` with nothing after.
+fn parse_footer_block(body: &str) -> Option<TurnFooter> {
+    let lines = body.strip_suffix('\n')?;
+    let mut footer = TurnFooter::default();
+    // Grammar order: spawn_error(0) interrupted(1) cancel(2) exit_code(3) ended(4).
+    let mut last_rank: Option<u8> = None;
+    let mut saw_exit = false;
+    let mut saw_ended = false;
+    for line in lines.split('\n') {
+        if saw_ended {
+            return None; // bytes after `ended:`
+        }
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let (key, value) = line.split_once(": ")?;
+        let rank = match key {
+            "spawn_error" => 0,
+            "interrupted" => 1,
+            "cancel" => 2,
+            "exit_code" => 3,
+            "ended" => 4,
+            _ => return None,
+        };
+        if last_rank.is_some_and(|r| rank <= r) {
+            return None;
+        }
+        last_rank = Some(rank);
+        match rank {
+            0 => footer.spawn_error = Some(value.to_string()),
+            1 => footer.interrupted = Some(value.to_string()),
+            2 => footer.cancel = Some(value.to_string()),
+            3 => {
+                let mut parts = value.split_whitespace();
+                footer.exit_code = parts.next()?.parse().ok()?;
+                let mut saw_timed_out = false;
+                for part in parts {
+                    let (k, v) = part.split_once('=')?;
+                    match k {
+                        "timed_out" => {
+                            footer.timed_out = v.parse().ok()?;
+                            saw_timed_out = true;
+                        }
+                        "duration_ms" => footer.duration_ms = v.parse().ok()?,
+                        "pipe_drain_timeout" => footer.pipe_drain_timeout = v.parse().ok()?,
+                        "shutdown" => footer.shutdown_drain = v.parse().ok()?,
+                        _ => return None,
+                    }
+                }
+                if !saw_timed_out {
+                    return None;
+                }
+                saw_exit = true;
+            }
+            _ => {
+                chrono::DateTime::parse_from_rfc3339(value.trim()).ok()?;
+                footer.ended = value.trim().to_string();
+                saw_ended = true;
+            }
+        }
+    }
+    (saw_exit && saw_ended).then_some(footer)
+}
+
+/// Returns the authoritative footer of a transcript: the **last** complete `=== FOOTER ===`
+/// block. Truncated or garbled blocks are ignored; `None` means the turn has no footer.
+pub fn parse_authoritative_footer(transcript: &str) -> Option<TurnFooter> {
+    let marker_line = format!("{FOOTER_MARKER}\n");
+    let mut starts: Vec<usize> = Vec::new();
+    if transcript.starts_with(&marker_line) {
+        starts.push(0);
+    }
+    let needle = format!("\n{marker_line}");
+    let mut from = 0;
+    while let Some(pos) = transcript[from..].find(&needle) {
+        starts.push(from + pos + 1);
+        from = from + pos + 1;
+    }
+    for (idx, &start) in starts.iter().enumerate().rev() {
+        let body_start = start + marker_line.len();
+        let body_end = starts.get(idx + 1).copied().unwrap_or(transcript.len());
+        if let Some(footer) = parse_footer_block(&transcript[body_start..body_end]) {
+            return Some(footer);
+        }
+    }
+    None
+}
+
+/// Classifies a transcript by its authoritative footer (see [`TurnFooter::classify`]).
+pub fn parse_footer_outcome(transcript: &str) -> Option<(TurnOutcome, Option<OutcomeCause>)> {
+    parse_authoritative_footer(transcript).map(|f| {
+        let c = f.classify();
+        (c.outcome, c.cause)
+    })
+}
+
+/// Reads the authoritative footer from the tail of a transcript file. `Ok(None)` when the file
+/// has no complete footer.
+pub fn read_authoritative_footer(path: &Path) -> Result<Option<TurnFooter>> {
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open transcript {}", path.display()))?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(FOOTER_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    // A window that starts mid-line must not let a partial line pose as a marker.
+    let text = if start > 0 {
+        match text.find('\n') {
+            Some(nl) => &text[nl..],
+            None => return Ok(None),
+        }
+    } else {
+        &text[..]
+    };
+    Ok(parse_authoritative_footer(text))
+}
+
+/// Extracts the `session_id:` and `resumed_from:` header keys of a v2 transcript (both optional;
+/// headers written before T-41 carry neither).
+pub fn parse_transcript_header_session(transcript: &str) -> (Option<String>, Option<String>) {
+    let mut session = None;
+    let mut resumed_from = None;
+    if !transcript.starts_with(TRANSCRIPT_HEADER_PREFIX) {
+        return (None, None);
+    }
+    for line in transcript.lines() {
+        if line == STREAM_MARKER {
+            break;
+        }
+        if let Some(v) = line.strip_prefix("session_id: ") {
+            session = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("resumed_from: ") {
+            resumed_from = Some(v.trim().to_string());
+        }
+    }
+    (session, resumed_from)
+}
+
+/// The last non-empty session ID a transcript reveals: the latest stream `Init` record, else
+/// the header's `session_id:` (used by reconciliation to backfill `turn_runs.runner_session_id`).
+pub fn read_transcript_session_id(path: &Path, runner: &str) -> Result<Option<String>> {
+    let mut head = String::new();
+    File::open(path)
+        .with_context(|| format!("failed to open transcript {}", path.display()))?
+        .take(8 * 1024)
+        .read_to_string(&mut head)
+        .ok();
+    let (header_session, _) = parse_transcript_header_session(&head);
+    let (events, _) = read_transcript_events_from_offset(path, runner, 0)?;
+    let observed = events.iter().rev().find_map(|ev| match ev {
+        TurnStreamEvent::Init {
+            session_id: Some(id),
+            ..
+        } if !id.trim().is_empty() => Some(id.trim().to_string()),
+        _ => None,
+    });
+    Ok(observed.or(header_session.filter(|s| !s.is_empty())))
+}
+
+#[cfg(test)]
+mod footer_tests;
 
 #[cfg(test)]
 mod tests {

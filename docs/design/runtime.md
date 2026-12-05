@@ -174,13 +174,14 @@ Every headless turn receives:
 Every turn produces:
 - Exit status and wall-clock duration
 - Full live-streamed stdout/stderr transcript saved under `.autobuild/artifacts/runs/<turn_id>.log`:
-  - Created with an atomically flushed v2 metadata header (`# Autobuild Turn Transcript`, `format: v2`, `turn_id`, `actor`, `runner`, optional `model`, `started`, `=== STREAM ===`) **before** spawning the child process.
+  - Created with an atomically flushed v2 metadata header (`# Autobuild Turn Transcript`, `format: v2`, `turn_id`, `actor`, `runner`, optional `model`, optional `session_id`/`resumed_from`, `started`, `=== STREAM ===`) **before** spawning the child process.
   - Pure safe Rust `std::thread::spawn` reader threads stream fixed 8 KiB stdout/stderr chunks incrementally under a shared file mutex and immediately `flush()` each record using unambiguous v2 prefixes (`out| ` / `out+ ` for stdout lines/chunks, `err| ` / `err+ ` for stderr lines/chunks), preventing sentinel spoofing and preserving intact JSON stdout lines across interleaved stderr writes.
   - Prompt delivery on piped `stdin` runs concurrently on a dedicated writer thread under the `turn_timeout_seconds` deadline loop, and any transcript write or pipe read error is latched, drains remaining pipes during teardown, and propagates as an error rather than silently succeeding.
   - **Process groups (Unix).** Every headless turn runs in its own process group (`process_group(0)`). On Linux the leader also sets `PR_SET_PDEATHSIG(SIGKILL)` (best effort: it fires when the spawning worker thread dies). The leader is observed with `waitid(…, WNOWAIT)`, so it stays unreaped and its PGID stays pinned until the group has been killed. A PGID is never signalled after the leader is reaped.
     - **Timeout or cancellation** (shutdown, lease loss, liveness): SIGTERM to the group, a grace period (`5s`, or less near the shutdown drain deadline), then SIGKILL to the group, then reap.
     - **Normal leader exit, I/O errors and early returns:** SIGKILL the remaining group while the leader is still unreaped, so lingering background descendants (`cargo run &`, dev servers) cannot hold the transcript pipes open.
     - **Non-Unix:** leader-only `kill()`.
+    - **Bounded joins.** Reader and prompt-writer threads are joined with a bound (5s, capped by the drain deadline). A descendant that escaped the group (e.g. via `setsid`) and still holds a pipe only detaches its reader. The transcript is closed when the footer is written, so a detached reader can never append after it.
   - **Footer (grammar v2).** On completion the runner appends a footer block, built as one string and written with a single write and flush:
     ```
     === FOOTER ===

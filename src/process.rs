@@ -121,6 +121,48 @@ fn signal_group(pgid: u32, sig: Signal) {
 #[cfg(not(unix))]
 fn signal_group(_pgid: u32, _sig: Signal) {}
 
+/// Registry entry for a process group whose leader is owned and reaped elsewhere (the runner's
+/// `GroupChild`, which already keeps the leader unreaped and its PGID pinned while it is alive).
+/// Dropping it, or calling [`GroupRegistration::release`], deregisters; the owner must do so
+/// **before** reaping the leader, so the registry never signals a PGID that may be reused.
+#[derive(Debug)]
+pub struct GroupRegistration {
+    registry: Option<Arc<TurnProcessRegistry>>,
+    turn_id: String,
+}
+
+impl GroupRegistration {
+    /// Registers `pgid` for `turn_id`. If shutdown already began, the group is SIGKILLed under
+    /// the registry lock and [`ShutdownInProgress`] is returned (the caller reaps and fails the
+    /// launch as a shutdown interruption).
+    pub fn register(
+        registry: &Arc<TurnProcessRegistry>,
+        turn_id: &str,
+        pgid: u32,
+    ) -> Result<Self, ShutdownInProgress> {
+        if !registry.register(turn_id, pgid) {
+            return Err(ShutdownInProgress);
+        }
+        Ok(Self {
+            registry: Some(Arc::clone(registry)),
+            turn_id: turn_id.to_string(),
+        })
+    }
+
+    /// Deregisters (idempotent). Call before reaping the leader.
+    pub fn release(&mut self) {
+        if let Some(reg) = self.registry.take() {
+            reg.deregister(&self.turn_id);
+        }
+    }
+}
+
+impl Drop for GroupRegistration {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// Error returned when a turn is spawned after its registry began shutting down.
 #[derive(Debug)]
 pub struct ShutdownInProgress;

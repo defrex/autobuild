@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod fixtures;
 pub mod git;
+pub(crate) mod proc_group;
 pub mod process;
 pub mod runner;
 pub mod runner_overrides;

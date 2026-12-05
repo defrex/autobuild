@@ -1,6 +1,6 @@
 pub mod failover;
-pub mod overrides;
 pub mod lifecycle;
+pub mod overrides;
 pub mod queries;
 
 use std::collections::HashSet;
