@@ -69,6 +69,8 @@ const MAX_OUTSTANDING_REAPERS: usize = 2;
 const TIMED_OUT: &str = "Clipboard read timed out";
 const STUCK_NOTICE: &str = "Previous clipboard/file read still stuck; try again shortly";
 const WORKER_FAILED: &str = "attachment worker failed";
+/// Refusal reason for spawns after [`GroupRegistry::close_and_kill`].
+#[cfg(unix)]
 const SHUTTING_DOWN: &str = "clipboard reader shut down";
 
 /// Image MIME types in preference order.
