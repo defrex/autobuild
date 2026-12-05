@@ -338,6 +338,9 @@ pub struct Supervisor {
     forge_watch: Option<forge_watch::ForgeWatchWorker>,
     watch_backoff_bounds: (Duration, Duration),
     watch_backoff_reset_after: Duration,
+    /// Test-only `[forge].poll_interval_seconds` override applied to the forge watch worker's
+    /// cloned config (below the validated minimum of 5s). Never part of the watch config key.
+    forge_poll_interval_override: Option<u64>,
     /// Count of real ticket adapter watch startup failures (deduplicated or
     /// not), owned here so it survives worker restarts. Test observability only.
     watch_startup_failures: Arc<AtomicUsize>,
@@ -372,6 +375,7 @@ impl Supervisor {
             forge_watch: None,
             watch_backoff_bounds: (DEFAULT_WATCH_MIN_BACKOFF, DEFAULT_WATCH_MAX_BACKOFF),
             watch_backoff_reset_after: DEFAULT_WATCH_BACKOFF_RESET_AFTER,
+            forge_poll_interval_override: None,
             watch_startup_failures: Arc::new(AtomicUsize::new(0)),
             process_registry: TurnProcessRegistry::new(),
             lock_refusals_logged: BoundedDedupSet::new(256),
@@ -389,6 +393,14 @@ impl Supervisor {
     ) {
         self.watch_backoff_bounds = (min_backoff, max_backoff);
         self.watch_backoff_reset_after = reset_after;
+    }
+
+    /// Overrides the forge adapter poll interval handed to the watch worker (tests only; config
+    /// validation enforces >= 5s). Applies to the worker's cloned config only: the in-memory
+    /// config, hot-reload comparison and watch restart key are untouched.
+    #[doc(hidden)]
+    pub fn set_forge_poll_interval_for_tests(&mut self, seconds: u64) {
+        self.forge_poll_interval_override = Some(seconds);
     }
 
     /// Number of ticket adapter watch startup failures observed so far, counted
@@ -443,9 +455,13 @@ impl Supervisor {
         }
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut worker_config = self.config.clone();
+        if let Some(secs) = self.forge_poll_interval_override {
+            worker_config.forge.poll_interval_seconds = secs;
+        }
         let params = forge_watch::ForgeWatchParams {
             repo_root: self.repo_root.clone(),
-            config: self.config.clone(),
+            config: worker_config,
             log_sink: self.log_sink.clone(),
             stop_signal: Arc::clone(&stop_signal),
             stop_flag: Arc::clone(&stop_flag),

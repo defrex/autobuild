@@ -628,7 +628,10 @@ mod tests {
                 assert!(skill.contains(phrase), "{role} skill missing `{phrase}`");
             }
             assert_forge_sop_repo_agnostic(role, skill);
-            assert!(!skill.contains("--force "), "{role}: never document a bare --force");
+            assert!(
+                !skill.contains("--force "),
+                "{role}: never document a bare --force"
+            );
         }
         for phrase in [
             "## Pull Request Workflow (forge repos)",
@@ -679,7 +682,10 @@ mod tests {
             "one PR at a time per target branch",
             "CI green",
         ] {
-            assert!(director.contains(phrase), "director skill missing `{phrase}`");
+            assert!(
+                director.contains(phrase),
+                "director skill missing `{phrase}`"
+            );
         }
         assert_forge_sop_repo_agnostic("director", director);
         // Merge-policy names in the SOP must be the ones config validation accepts.
@@ -691,7 +697,10 @@ mod tests {
                 merge_policy: cfg.forge.merge_policy.clone(),
                 repo: None,
             };
-            assert!(ctx.render_section().contains(&format!("merge_policy: `{policy}`")));
+            assert!(
+                ctx.render_section()
+                    .contains(&format!("merge_policy: `{policy}`"))
+            );
         }
     }
 
@@ -740,7 +749,9 @@ mod tests {
 
         // The Lead is told to hand forge context to specialists, with local-only precedence.
         let lead = include_str!("../skills/lead/SKILL.md");
-        assert!(lead.contains("every `coder` and `reconciler` assignment must include a `Forge:` line"));
+        assert!(
+            lead.contains("every `coder` and `reconciler` assignment must include a `Forge:` line")
+        );
         assert!(lead.contains("keep this build local; do not push or open a PR"));
         assert!(lead.contains("always wins over the repo's provider"));
 

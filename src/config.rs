@@ -1204,7 +1204,10 @@ mod tests {
             let err = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml"))
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains(&format!("1.x scalar `forge = \"{v}\"`")), "{err}");
+            assert!(
+                err.contains(&format!("1.x scalar `forge = \"{v}\"`")),
+                "{err}"
+            );
             assert!(err.contains("[forge]"), "{err}");
             assert!(err.contains("docs/notes/upgrade-1x-to-2x.md"), "{err}");
         }
@@ -1215,8 +1218,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.forge.provider, "github");
-        let err = Config::from_toml_bytes(b"base_branch = 3\n", Path::new("autobuild.toml"))
-            .unwrap_err();
+        let err =
+            Config::from_toml_bytes(b"base_branch = 3\n", Path::new("autobuild.toml")).unwrap_err();
         assert!(!format!("{err:#}").contains("1.x scalar"), "{err:#}");
     }
 

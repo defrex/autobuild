@@ -4300,7 +4300,8 @@ echo "OK:${{#p_arg}}"
         // Local provider with a PR set: no section, no PR line.
         cfg.forge.provider = "local".into();
         assert_eq!(crate::forge::prompt_context(&cfg), None);
-        let lead = compose_lead_prompt_with(tmp.path(), &linked, None, &[], &[], &[], None).unwrap();
+        let lead =
+            compose_lead_prompt_with(tmp.path(), &linked, None, &[], &[], &[], None).unwrap();
         assert!(!lead.contains("## Forge"), "{lead}");
         assert!(!lead.contains("Linked PR"), "{lead}");
     }
@@ -4345,8 +4346,9 @@ echo "OK:${{#p_arg}}"
         );
         b.pr_url = Some("https://github.com/o/r/pull/42".into());
         assert!(
-            format_active_build_line(&b)
-                .contains("(ticket: `T-5`) PR #42 [open] `https://github.com/o/r/pull/42` [status="),
+            format_active_build_line(&b).contains(
+                "(ticket: `T-5`) PR #42 [open] `https://github.com/o/r/pull/42` [status="
+            ),
             "{}",
             format_active_build_line(&b)
         );
