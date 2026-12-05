@@ -260,6 +260,8 @@ Turns that Autobuild **interrupts** resume their native CLI session instead, so 
   - the Board delta the session has not yet seen.
   
   The new `turn_runs` row sets `resumed_from_turn_id`.
+
+  Both prompts (fresh, and continuation when the pre-check passes) are composed **before** the launch transaction, so a compose error changes no state. The launch transaction re-validates the candidate: it must have ended, no other turn may already have resumed it, and for coordinators it must still be the actor's latest turn. It then writes either the resumed variant (session, `session_source=resumed`, cumulative delivery record) or the fresh one, and the caller runs the matching prompt. Specialists skip the "latest turn" rule, so parallel `--force` lineages each resume their own session.
 - **Fake runners opt in.** The test runners `sh+resume:<cmd>` and `cmd+resume:<path>` behave exactly like `sh:`/`cmd:`, but they support resume. On resume they receive `AB_RESUME_SESSION_ID`/`AB_RESUME_FROM_TURN_ID`, and a stdout line `ab-session-id: <id>` from any `sh*`/`cmd*` runner is parsed as the session Init. Plain `sh:`/`cmd:` never resume.
 - **Delivery and acknowledgement.** Each coordinator turn records in the launch transaction exactly what it was shown, in `turn_runs.prompt_delivery`:
   `{"v":1,"channels":[{"channel":"build-x","through":<id>}],"cross":[<message ids>]}`.
@@ -282,7 +284,7 @@ Turns that Autobuild **interrupts** resume their native CLI session instead, so 
   | `interrupted` (`assumed-dead`) | `interrupted` | none | 1 |
   | resume failure | `failed` | one `fresh_retry` (never resumed, never retried again) | 0 (the retry's completion sends it) |
 
-  If the build is `merged` or `aborted` when a successor would be created, the job becomes `cancelled` with no successor and no wake. Successors copy the prompt, thread, `assignment_updated` flag and write access, so an updated assignment and the thread survive fallback.
+  If the build is `merged` or `aborted` when a successor would be created, the job becomes `cancelled` with no successor and no wake. A successor that is already queued when its build merges or aborts is cancelled the same way at dispatch. Successors copy the prompt, thread, `assignment_updated` flag and write access, so an updated assignment and the thread survive fallback.
 
   Coordinators (`lead:<slug>`, reactive `director`):
 
