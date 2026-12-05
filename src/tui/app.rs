@@ -23,7 +23,7 @@ use super::composer::{
     Composer, ComposerEvent, ComposerGeometry, DirectorDraft, PendingAttachment,
 };
 use super::data::{
-    FeedLoadTarget, GeneralReplyState, LoadedVerifyReceipt, TuiChannelSummary, TuiDataSnapshot,
+    ChannelReplyState, FeedLoadTarget, LoadedVerifyReceipt, TuiChannelSummary, TuiDataSnapshot,
 };
 use super::palette::PulsePalette;
 
@@ -250,7 +250,7 @@ pub struct App {
     pub director_briefing: Option<String>,
     pub director_messages: Vec<Message>,
     pub director_active: bool,
-    pub general_reply_state: GeneralReplyState,
+    pub general_reply_state: ChannelReplyState,
     pub director_last_seen_at: Option<String>,
     pub runner_overrides: Vec<RunnerOverride>,
     pub director_fallback_hold: Option<DirectorFallbackHold>,
@@ -261,6 +261,7 @@ pub struct App {
     pub loaded_channel_messages: Vec<Message>,
     pub loaded_channel_build: Option<Build>,
     pub loaded_channel_receipt: Option<LoadedVerifyReceipt>,
+    pub loaded_channel_reply_state: ChannelReplyState,
     pub loaded_agent_turn: Option<TurnRun>,
     pub loaded_agent_events: Vec<TurnStreamEvent>,
     pub loaded_agent_raw_lines: Vec<String>,
@@ -364,7 +365,7 @@ impl App {
             director_briefing: None,
             director_messages: Vec::new(),
             director_active: false,
-            general_reply_state: GeneralReplyState::Idle,
+            general_reply_state: ChannelReplyState::Idle,
             director_last_seen_at: None,
             runner_overrides: Vec::new(),
             director_fallback_hold: None,
@@ -373,6 +374,7 @@ impl App {
             loaded_channel_messages: Vec::new(),
             loaded_channel_build: None,
             loaded_channel_receipt: None,
+            loaded_channel_reply_state: ChannelReplyState::Idle,
             loaded_agent_turn: None,
             loaded_agent_events: Vec::new(),
             loaded_agent_raw_lines: Vec::new(),
@@ -459,6 +461,7 @@ impl App {
         self.loaded_channel_messages = snap.loaded_channel_messages;
         self.loaded_channel_build = snap.loaded_channel_build;
         self.loaded_channel_receipt = snap.loaded_channel_receipt;
+        self.loaded_channel_reply_state = snap.loaded_channel_reply_state;
         self.loaded_agent_turn = snap.loaded_agent_turn.clone();
         self.loaded_agent_events = snap.loaded_agent_events;
         self.loaded_agent_raw_lines = snap.loaded_agent_raw_lines;
@@ -527,6 +530,30 @@ impl App {
                 self.loaded_channel_receipt.as_ref()
             }
             _ => None,
+        }
+    }
+
+    /// Returns the wake-backed reply state of the currently selected channel only if the
+    /// snapshot matches the active channel selection (no carry-over after switching).
+    pub fn active_channel_reply_state(&self) -> ChannelReplyState {
+        match &self.selected_feed {
+            FeedLoadTarget::Channel(cid)
+                if self.loaded_channel_id.as_deref() == Some(cid.as_str()) =>
+            {
+                self.loaded_channel_reply_state
+            }
+            _ => ChannelReplyState::Idle,
+        }
+    }
+
+    /// True while the currently visible channel (Dashboard `#general`, or the Feeds-selected
+    /// `#channel`) shows a Replying indicator, which drives the fast animation poll. The
+    /// Issues tab shows no channel, so it never animates.
+    pub fn visible_channel_replying(&self) -> bool {
+        match self.active_tab() {
+            ScreenTab::Feeds => self.active_channel_reply_state() == ChannelReplyState::Replying,
+            ScreenTab::Dashboard => self.general_reply_state == ChannelReplyState::Replying,
+            ScreenTab::Issues => false,
         }
     }
 
@@ -1063,6 +1090,7 @@ impl App {
                 self.loaded_channel_messages.clear();
                 self.loaded_channel_build = None;
                 self.loaded_channel_receipt = None;
+                self.loaded_channel_reply_state = ChannelReplyState::Idle;
                 self.loaded_agent_turn = None;
                 self.loaded_agent_events.clear();
                 self.loaded_agent_raw_lines.clear();
@@ -1298,6 +1326,7 @@ impl App {
         if self.loaded_channel_id.as_deref() != Some(channel_id.as_str()) {
             self.loaded_channel_build = None;
             self.loaded_channel_receipt = None;
+            self.loaded_channel_reply_state = ChannelReplyState::Idle;
         }
         self.selected_feed = FeedLoadTarget::Channel(channel_id);
         self.pinned_agent_turn = None;
@@ -2190,6 +2219,7 @@ impl App {
             }
             self.loaded_channel_build = None;
             self.loaded_channel_receipt = None;
+            self.loaded_channel_reply_state = ChannelReplyState::Idle;
             self.feed_receipt_view = false;
             self.feed_scroll = 0;
             self.feed_follow_bottom = true;
@@ -2956,7 +2986,7 @@ mod tests {
             director_briefing: None,
             director_messages: Vec::new(),
             director_active: false,
-            general_reply_state: GeneralReplyState::Idle,
+            general_reply_state: ChannelReplyState::Idle,
             director_last_seen_at: None,
             runner_overrides: Vec::new(),
             director_fallback_hold: None,
@@ -2965,6 +2995,7 @@ mod tests {
             loaded_channel_messages: Vec::new(),
             loaded_channel_build: None,
             loaded_channel_receipt: None,
+            loaded_channel_reply_state: ChannelReplyState::Idle,
             loaded_agent_turn: None,
             loaded_agent_events: Vec::new(),
             loaded_agent_raw_lines: Vec::new(),
@@ -3790,5 +3821,54 @@ mod tests {
         assert_eq!(app.active_tab(), ScreenTab::Dashboard);
         press(&mut app, "3");
         assert_eq!(app.active_tab(), ScreenTab::Issues);
+    }
+
+    #[test]
+    fn active_channel_reply_state_requires_loaded_channel_to_match_selection() {
+        let mut app = App::new(None);
+        app.feeds_open = true;
+        app.selected_feed = FeedLoadTarget::Channel("build-alpha".to_string());
+        app.loaded_channel_id = Some("build-alpha".to_string());
+        app.loaded_channel_reply_state = ChannelReplyState::Queued;
+        assert_eq!(app.active_channel_reply_state(), ChannelReplyState::Queued);
+
+        // Stale snapshot for another channel never leaks onto the new selection.
+        app.selected_feed = FeedLoadTarget::Channel("intake".to_string());
+        assert_eq!(app.active_channel_reply_state(), ChannelReplyState::Idle);
+
+        // Selecting a different channel resets the loaded state immediately.
+        app.select_channel("build-beta".to_string());
+        assert_eq!(app.loaded_channel_reply_state, ChannelReplyState::Idle);
+    }
+
+    #[test]
+    fn visible_channel_replying_follows_the_channel_on_screen() {
+        let mut app = App::new(None);
+
+        // Dashboard: #general Replying -> animate.
+        app.general_reply_state = ChannelReplyState::Replying;
+        assert!(app.visible_channel_replying());
+
+        // Feeds on #build-alpha Replying -> animate.
+        app.feeds_open = true;
+        app.selected_feed = FeedLoadTarget::Channel("build-alpha".to_string());
+        app.loaded_channel_id = Some("build-alpha".to_string());
+        app.loaded_channel_reply_state = ChannelReplyState::Replying;
+        assert!(app.visible_channel_replying());
+
+        // Feeds on #build-alpha Idle while #general Replying -> no animation.
+        app.loaded_channel_reply_state = ChannelReplyState::Idle;
+        assert!(!app.visible_channel_replying());
+
+        // `@agent` feed -> no animation.
+        app.loaded_channel_reply_state = ChannelReplyState::Replying;
+        app.selected_feed = FeedLoadTarget::Agent("trn_x".to_string());
+        assert!(!app.visible_channel_replying());
+
+        // Issues tab shows no channel -> no animation, even while #general is Replying.
+        app.feeds_open = false;
+        app.issues_open = true;
+        app.general_reply_state = ChannelReplyState::Replying;
+        assert!(!app.visible_channel_replying());
     }
 }

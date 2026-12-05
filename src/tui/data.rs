@@ -48,10 +48,11 @@ pub struct LoadedVerifyReceipt {
     pub log_error: Option<String>,
 }
 
-/// Whether the Director is working on (or queued for) a reply to a message in
-/// `#general`. Detached from unrelated background Director turns.
+/// Whether a channel's responder (Director for repo channels, the build's Lead for
+/// `#build-<slug>`) is working on (or queued for) a reply to a message in that channel.
+/// Detached from unrelated background turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GeneralReplyState {
+pub enum ChannelReplyState {
     #[default]
     Idle,
     Queued,
@@ -73,7 +74,7 @@ pub struct TuiDataSnapshot {
     pub director_briefing: Option<String>,
     pub director_messages: Vec<Message>,
     pub director_active: bool,
-    pub general_reply_state: GeneralReplyState,
+    pub general_reply_state: ChannelReplyState,
     pub director_last_seen_at: Option<String>,
     /// Active runner overrides (ADR 009) and the Director fallback hold, shown in the Briefing.
     pub runner_overrides: Vec<RunnerOverride>,
@@ -85,6 +86,8 @@ pub struct TuiDataSnapshot {
     pub loaded_channel_messages: Vec<Message>,
     pub loaded_channel_build: Option<Build>,
     pub loaded_channel_receipt: Option<LoadedVerifyReceipt>,
+    /// Wake-backed reply state of the loaded channel (Idle when it has no responder).
+    pub loaded_channel_reply_state: ChannelReplyState,
     pub loaded_agent_turn: Option<TurnRun>,
     pub loaded_agent_events: Vec<TurnStreamEvent>,
     pub loaded_agent_raw_lines: Vec<String>,
@@ -248,19 +251,14 @@ impl TuiDataLoader {
             board.read_messages(Some("general"), None, None, MAX_CHANNEL_MESSAGES)?;
         let director_active = active_turn_runs.iter().any(|t| t.actor == "director");
         let director_wakes = board.list_active_wakes("director")?;
-        let latest_director_msg_id = director_messages
-            .iter()
-            .rev()
-            .find(|m| m.author == "director")
-            .map(|m| m.id);
-        let active_director_turn_ids: HashSet<&str> = active_turn_runs
-            .iter()
-            .filter(|t| t.actor == "director")
-            .map(|t| t.id.as_str())
-            .collect();
-        let general_reply_state = compute_general_reply_state(
+        // Board-backed lookup so the derivation stays correct beyond the display window.
+        let latest_director_msg_id =
+            board.latest_message_id_by_author_since("general", "director", 0)?;
+        let general_reply_state = compute_channel_reply_state(
+            "general",
+            "director",
             &director_wakes,
-            &active_director_turn_ids,
+            &active_turn_runs,
             latest_director_msg_id,
         );
         let latest_director_msg_at = director_messages
@@ -278,6 +276,7 @@ impl TuiDataLoader {
         let mut loaded_channel_messages = Vec::new();
         let mut loaded_channel_build = None;
         let mut loaded_channel_receipt = None;
+        let mut loaded_channel_reply_state = ChannelReplyState::Idle;
         let mut target_agent_turn: Option<TurnRun> = None;
 
         if let Some(target) = feed_target {
@@ -290,6 +289,28 @@ impl TuiDataLoader {
                             director_messages.clone()
                         } else {
                             board.read_messages(Some(&ch.id), None, None, MAX_CHANNEL_MESSAGES)?
+                        };
+                        loaded_channel_reply_state = if ch.id == "general" {
+                            general_reply_state
+                        } else if let Some(r) = reply_responder_for_channel(&ch.id) {
+                            let owned_wakes;
+                            let wakes = if r.actor == "director" {
+                                &director_wakes
+                            } else {
+                                owned_wakes = board.list_active_wakes(&r.actor)?;
+                                &owned_wakes
+                            };
+                            let latest =
+                                board.latest_message_id_by_author_since(&ch.id, &r.actor, 0)?;
+                            compute_channel_reply_state(
+                                &ch.id,
+                                &r.actor,
+                                wakes,
+                                &active_turn_runs,
+                                latest,
+                            )
+                        } else {
+                            ChannelReplyState::Idle
                         };
 
                         if ch.kind == "build" || ch.id.starts_with("build-") {
@@ -376,6 +397,7 @@ impl TuiDataLoader {
             loaded_channel_messages,
             loaded_channel_build,
             loaded_channel_receipt,
+            loaded_channel_reply_state,
             loaded_agent_turn: self.tailed_turn.clone().or(target_agent_turn),
             loaded_agent_events: self.live_events.iter().cloned().collect(),
             loaded_agent_raw_lines: self.raw_lines.clone(),
@@ -547,41 +569,87 @@ fn resolve_artifact_path(repo_root: &Path, rel_path: &str) -> Result<PathBuf> {
     Ok(cur)
 }
 
-/// Derives whether the Director is queued or actively replying to an unanswered
-/// message in `#general`, ignoring unrelated background turns (e.g., `#merges`,
-/// `#intake`, timers, or health checks).
-pub(crate) fn compute_general_reply_state(
-    director_wakes: &[Wake],
-    active_director_turn_ids: &HashSet<&str>,
-    latest_director_msg_id: Option<i64>,
-) -> GeneralReplyState {
+/// The actor whose reply a channel's inline indicator tracks, mirroring post wake routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReplyResponder {
+    /// Wake target / turn actor / message author (`director` or `lead:<slug>`).
+    pub actor: String,
+    /// Short label shown in the indicator (`director` or `lead`).
+    pub label: &'static str,
+}
+
+/// Maps a channel to its responder: repo channels (`#general`, `#intake`, `#merges`,
+/// `#escalations`) → Director; `#build-<slug>` → `lead:<slug>`; anything else → `None`.
+pub(crate) fn reply_responder_for_channel(channel_id: &str) -> Option<ReplyResponder> {
+    if REPO_CHANNELS.contains(&channel_id) {
+        return Some(ReplyResponder {
+            actor: "director".to_string(),
+            label: "director",
+        });
+    }
+    let slug = channel_id.strip_prefix("build-")?;
+    if slug.is_empty() {
+        return None;
+    }
+    Some(ReplyResponder {
+        actor: format!("lead:{slug}"),
+        label: "lead",
+    })
+}
+
+/// Derives whether `responder` is queued or actively replying to an unanswered message in
+/// `channel_id`, ignoring unrelated background turns (other channels, timers, health checks).
+///
+/// A wake counts only when it targets `responder`, is scoped to `channel_id`, carries a
+/// `message_id`, and that message is strictly newer than the responder's latest message in
+/// the channel. A running wake claimed by an active responder turn → Replying; a running wake
+/// not yet stamped with its claiming turn → Replying if any responder turn is active, else
+/// Queued (covers the claim → launch gap); a pending wake → Queued.
+pub(crate) fn compute_channel_reply_state(
+    channel_id: &str,
+    responder: &str,
+    wakes: &[Wake],
+    active_turns: &[TurnRun],
+    latest_responder_msg_id: Option<i64>,
+) -> ChannelReplyState {
+    let responder_turn_ids: HashSet<&str> = active_turns
+        .iter()
+        .filter(|t| t.actor == responder)
+        .map(|t| t.id.as_str())
+        .collect();
     let mut has_queued = false;
-    for wake in director_wakes {
-        if wake.channel_id.as_deref() != Some("general") {
+    for wake in wakes {
+        if wake.target != responder || wake.channel_id.as_deref() != Some(channel_id) {
             continue;
         }
         let Some(msg_id) = wake.message_id else {
             continue;
         };
-        if latest_director_msg_id.is_some_and(|dir_id| dir_id > msg_id) {
+        if latest_responder_msg_id.is_some_and(|latest| latest >= msg_id) {
             continue;
         }
-        if wake.status == "running" {
-            let claimed_active = match wake.claimed_by_turn_id.as_deref() {
-                Some(tid) => active_director_turn_ids.contains(tid),
-                None => !active_director_turn_ids.is_empty(),
-            };
-            if claimed_active {
-                return GeneralReplyState::Replying;
-            }
-        } else if wake.status == "pending" {
-            has_queued = true;
+        match wake.status.as_str() {
+            "running" => match wake.claimed_by_turn_id.as_deref() {
+                Some(tid) => {
+                    if responder_turn_ids.contains(tid) {
+                        return ChannelReplyState::Replying;
+                    }
+                }
+                None => {
+                    if !responder_turn_ids.is_empty() {
+                        return ChannelReplyState::Replying;
+                    }
+                    has_queued = true;
+                }
+            },
+            "pending" => has_queued = true,
+            _ => {}
         }
     }
     if has_queued {
-        GeneralReplyState::Queued
+        ChannelReplyState::Queued
     } else {
-        GeneralReplyState::Idle
+        ChannelReplyState::Idle
     }
 }
 
@@ -1068,71 +1136,459 @@ mod tests {
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
+    fn mk_wake(
+        id: i64,
+        target: &str,
+        channel: Option<&str>,
+        msg_id: Option<i64>,
+        status: &str,
+        turn: Option<&str>,
+    ) -> Wake {
+        Wake {
+            id,
+            target: target.to_string(),
+            reason: "user_message".to_string(),
+            channel_id: channel.map(str::to_string),
+            message_id: msg_id,
+            status: status.to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            processed_at: None,
+            claimed_by_turn_id: turn.map(str::to_string),
+        }
+    }
+
+    fn mk_active_turn(id: &str, actor: &str) -> TurnRun {
+        TurnRun {
+            id: id.to_string(),
+            actor: actor.to_string(),
+            runner: "codex".to_string(),
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reply_responder_maps_repo_channels_to_director_and_build_channels_to_lead() {
+        for ch in ["general", "intake", "merges", "escalations"] {
+            assert_eq!(
+                reply_responder_for_channel(ch),
+                Some(ReplyResponder {
+                    actor: "director".to_string(),
+                    label: "director",
+                }),
+                "{ch}"
+            );
+        }
+        assert_eq!(
+            reply_responder_for_channel("build-foo"),
+            Some(ReplyResponder {
+                actor: "lead:foo".to_string(),
+                label: "lead",
+            })
+        );
+        assert_eq!(reply_responder_for_channel("build-"), None);
+        assert_eq!(reply_responder_for_channel("random"), None);
+    }
+
     #[test]
     fn general_reply_state_tracks_general_message_wakes_and_ignores_background_turns() {
-        let mk_wake = |id: i64,
-                       channel: Option<&str>,
-                       msg_id: Option<i64>,
-                       status: &str,
-                       turn: Option<&str>| {
-            Wake {
-                id,
-                target: "director".to_string(),
-                reason: "user_message".to_string(),
-                channel_id: channel.map(str::to_string),
-                message_id: msg_id,
-                status: status.to_string(),
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                processed_at: None,
-                claimed_by_turn_id: turn.map(str::to_string),
-            }
+        let state = |wakes: &[Wake], turns: &[TurnRun], latest: Option<i64>| {
+            compute_channel_reply_state("general", "director", wakes, turns, latest)
         };
-        let active_turns: HashSet<&str> = HashSet::from(["trn_dir_1"]);
+        let active_turns = vec![mk_active_turn("trn_dir_1", "director")];
 
         // Unrelated background wakes (#merges, message-less health check) stay Idle.
         let bg_wakes = vec![
-            mk_wake(1, Some("merges"), Some(10), "running", Some("trn_dir_1")),
-            mk_wake(2, None, None, "running", Some("trn_dir_1")),
+            mk_wake(
+                1,
+                "director",
+                Some("merges"),
+                Some(10),
+                "running",
+                Some("trn_dir_1"),
+            ),
+            mk_wake(2, "director", None, None, "running", Some("trn_dir_1")),
         ];
         assert_eq!(
-            compute_general_reply_state(&bg_wakes, &active_turns, Some(5)),
-            GeneralReplyState::Idle
+            state(&bg_wakes, &active_turns, Some(5)),
+            ChannelReplyState::Idle
         );
 
         // Pending `#general` message wake newer than latest director message -> Queued.
-        let queued = vec![mk_wake(3, Some("general"), Some(12), "pending", None)];
+        let queued = vec![mk_wake(
+            3,
+            "director",
+            Some("general"),
+            Some(12),
+            "pending",
+            None,
+        )];
         assert_eq!(
-            compute_general_reply_state(&queued, &active_turns, Some(5)),
-            GeneralReplyState::Queued
+            state(&queued, &active_turns, Some(5)),
+            ChannelReplyState::Queued
         );
 
         // Running `#general` wake claimed by active Director turn -> Replying.
         let replying = vec![mk_wake(
             3,
+            "director",
             Some("general"),
             Some(12),
             "running",
             Some("trn_dir_1"),
         )];
         assert_eq!(
-            compute_general_reply_state(&replying, &active_turns, Some(5)),
-            GeneralReplyState::Replying
+            state(&replying, &active_turns, Some(5)),
+            ChannelReplyState::Replying
         );
 
         // Once Director replies in `#general` with id > wake.message_id -> Idle immediately.
         assert_eq!(
-            compute_general_reply_state(&replying, &active_turns, Some(13)),
-            GeneralReplyState::Idle
+            state(&replying, &active_turns, Some(13)),
+            ChannelReplyState::Idle
         );
 
         // A follow-up user message newer than the Director's reply re-enters Queued.
         let followup = vec![
-            mk_wake(3, Some("general"), Some(12), "running", Some("trn_dir_1")),
-            mk_wake(4, Some("general"), Some(14), "pending", None),
+            mk_wake(
+                3,
+                "director",
+                Some("general"),
+                Some(12),
+                "running",
+                Some("trn_dir_1"),
+            ),
+            mk_wake(4, "director", Some("general"), Some(14), "pending", None),
         ];
         assert_eq!(
-            compute_general_reply_state(&followup, &active_turns, Some(13)),
-            GeneralReplyState::Queued
+            state(&followup, &active_turns, Some(13)),
+            ChannelReplyState::Queued
         );
+    }
+
+    #[test]
+    fn channel_reply_state_freshness_is_strict_and_unstamped_running_falls_back() {
+        let state = |wakes: &[Wake], turns: &[TurnRun], latest: Option<i64>| {
+            compute_channel_reply_state("build-a", "lead:a", wakes, turns, latest)
+        };
+        let lead_turn = vec![mk_active_turn("trn_lead_a", "lead:a")];
+
+        // Equality: responder message id == wake.message_id makes the wake ineligible.
+        let pending = vec![mk_wake(
+            1,
+            "lead:a",
+            Some("build-a"),
+            Some(9),
+            "pending",
+            None,
+        )];
+        assert_eq!(state(&pending, &[], Some(9)), ChannelReplyState::Idle);
+        assert_eq!(state(&pending, &[], Some(8)), ChannelReplyState::Queued);
+
+        // Claimed but not yet stamped with a turn (claim -> launch gap).
+        let unstamped = vec![mk_wake(
+            1,
+            "lead:a",
+            Some("build-a"),
+            Some(9),
+            "running",
+            None,
+        )];
+        assert_eq!(state(&unstamped, &[], None), ChannelReplyState::Queued);
+        assert_eq!(
+            state(&unstamped, &lead_turn, None),
+            ChannelReplyState::Replying
+        );
+        // An active turn of another actor does not count as the responder's turn.
+        assert_eq!(
+            state(&unstamped, &[mk_active_turn("trn_dir", "director")], None),
+            ChannelReplyState::Queued
+        );
+    }
+
+    #[test]
+    fn build_channel_reply_state_tracks_lead_wakes_only_for_that_channel() {
+        let state = |wakes: &[Wake], turns: &[TurnRun], latest: Option<i64>| {
+            compute_channel_reply_state("build-a", "lead:a", wakes, turns, latest)
+        };
+        let lead_turn = vec![mk_active_turn("trn_lead_a", "lead:a")];
+
+        let queued = vec![mk_wake(
+            1,
+            "lead:a",
+            Some("build-a"),
+            Some(9),
+            "pending",
+            None,
+        )];
+        assert_eq!(
+            state(&queued, &lead_turn, Some(3)),
+            ChannelReplyState::Queued
+        );
+
+        let replying = vec![mk_wake(
+            1,
+            "lead:a",
+            Some("build-a"),
+            Some(9),
+            "running",
+            Some("trn_lead_a"),
+        )];
+        assert_eq!(
+            state(&replying, &lead_turn, Some(3)),
+            ChannelReplyState::Replying
+        );
+        assert_eq!(
+            state(&replying, &lead_turn, Some(10)),
+            ChannelReplyState::Idle
+        );
+
+        // A running lead:a wake scoped to build-b stays quiet for build-a.
+        let other_channel = vec![mk_wake(
+            2,
+            "lead:a",
+            Some("build-b"),
+            Some(9),
+            "running",
+            Some("trn_lead_a"),
+        )];
+        assert_eq!(
+            state(&other_channel, &lead_turn, None),
+            ChannelReplyState::Idle
+        );
+
+        // Message-less lead wake (timer / specialist_done) stays quiet.
+        let messageless = vec![mk_wake(
+            3,
+            "lead:a",
+            Some("build-a"),
+            None,
+            "running",
+            Some("trn_lead_a"),
+        )];
+        assert_eq!(
+            state(&messageless, &lead_turn, None),
+            ChannelReplyState::Idle
+        );
+
+        // A Director wake claimed by an active Director turn never lights up a lead channel.
+        let director = vec![mk_wake(
+            4,
+            "director",
+            Some("build-a"),
+            Some(9),
+            "running",
+            Some("trn_dir"),
+        )];
+        let dir_turn = vec![mk_active_turn("trn_dir", "director")];
+        assert_eq!(state(&director, &dir_turn, None), ChannelReplyState::Idle);
+
+        // A running wake claimed by a turn that is no longer active stays quiet.
+        let finished = vec![mk_wake(
+            5,
+            "lead:a",
+            Some("build-a"),
+            Some(9),
+            "running",
+            Some("trn_lead_old"),
+        )];
+        assert_eq!(state(&finished, &lead_turn, None), ChannelReplyState::Idle);
+    }
+
+    #[test]
+    fn repo_channel_reply_state_tracks_director_wakes_only_for_that_channel() {
+        let dir_turn = vec![mk_active_turn("trn_dir", "director")];
+        let intake = |wakes: &[Wake], latest: Option<i64>| {
+            compute_channel_reply_state("intake", "director", wakes, &dir_turn, latest)
+        };
+
+        let queued = vec![mk_wake(
+            1,
+            "director",
+            Some("intake"),
+            Some(20),
+            "pending",
+            None,
+        )];
+        assert_eq!(intake(&queued, Some(4)), ChannelReplyState::Queued);
+        let replying = vec![mk_wake(
+            1,
+            "director",
+            Some("intake"),
+            Some(20),
+            "running",
+            Some("trn_dir"),
+        )];
+        assert_eq!(intake(&replying, Some(4)), ChannelReplyState::Replying);
+        assert_eq!(intake(&replying, Some(21)), ChannelReplyState::Idle);
+
+        // Director replying on #merges leaves #intake quiet.
+        let merges = vec![mk_wake(
+            2,
+            "director",
+            Some("merges"),
+            Some(20),
+            "running",
+            Some("trn_dir"),
+        )];
+        assert_eq!(intake(&merges, None), ChannelReplyState::Idle);
+
+        // Timer / health-check wakes carry no message.
+        let timer = vec![
+            mk_wake(3, "director", None, None, "running", Some("trn_dir")),
+            mk_wake(4, "director", Some("intake"), None, "pending", None),
+        ];
+        assert_eq!(intake(&timer, None), ChannelReplyState::Idle);
+
+        // A #general wake leaves #escalations quiet.
+        let general = vec![mk_wake(
+            5,
+            "director",
+            Some("general"),
+            Some(20),
+            "pending",
+            None,
+        )];
+        assert_eq!(
+            compute_channel_reply_state("escalations", "director", &general, &dir_turn, None),
+            ChannelReplyState::Idle
+        );
+    }
+
+    fn mark_wakes_running(board: &Board, target: &str, turn_id: &str) {
+        board
+            .conn()
+            .execute(
+                "UPDATE wakes SET status = 'running', claimed_by_turn_id = ?2
+                 WHERE status = 'pending' AND target = ?1",
+                rusqlite::params![target, turn_id],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn load_full_derives_reply_state_for_build_and_repo_channels() {
+        let (dir, mut board) = setup_board();
+        let build = board
+            .create_build(
+                "t-9-reply",
+                None,
+                "main-v2",
+                "ab/t-9-reply",
+                "/tmp/wt9",
+                None,
+                25,
+            )
+            .unwrap();
+        let build_ch = build_channel_id(&build.slug);
+        let lead = format!("lead:{}", build.slug);
+        let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let load = |loader: &mut TuiDataLoader, cid: &str| {
+            loader
+                .load_full(Some(&FeedLoadTarget::Channel(cid.to_string())))
+                .unwrap()
+        };
+
+        assert_eq!(
+            load(&mut loader, &build_ch).loaded_channel_reply_state,
+            ChannelReplyState::Idle
+        );
+
+        // Build channel: user post wakes lead:<slug> -> Queued.
+        board
+            .post_message(&build_ch, None, "user", "lead, status?", &[])
+            .unwrap();
+        assert_eq!(
+            load(&mut loader, &build_ch).loaded_channel_reply_state,
+            ChannelReplyState::Queued
+        );
+        // Unrelated channels stay quiet.
+        let snap = load(&mut loader, "intake");
+        assert_eq!(snap.loaded_channel_reply_state, ChannelReplyState::Idle);
+        assert_eq!(snap.general_reply_state, ChannelReplyState::Idle);
+
+        let turn = board
+            .start_turn_run(None, &lead, Some(&build.id), "codex", None, None)
+            .unwrap();
+        mark_wakes_running(&board, &lead, &turn.id);
+        assert_eq!(
+            load(&mut loader, &build_ch).loaded_channel_reply_state,
+            ChannelReplyState::Replying
+        );
+
+        board
+            .post_message(&build_ch, None, &lead, "on it", &[])
+            .unwrap();
+        assert_eq!(
+            load(&mut loader, &build_ch).loaded_channel_reply_state,
+            ChannelReplyState::Idle
+        );
+
+        // Repo channel: #intake tracks the Director.
+        board
+            .post_message("intake", None, "user", "new idea", &[])
+            .unwrap();
+        assert_eq!(
+            load(&mut loader, "intake").loaded_channel_reply_state,
+            ChannelReplyState::Queued
+        );
+        let dir_turn = board
+            .start_turn_run(None, "director", None, "codex", None, None)
+            .unwrap();
+        mark_wakes_running(&board, "director", &dir_turn.id);
+        let snap = load(&mut loader, "intake");
+        assert_eq!(snap.loaded_channel_reply_state, ChannelReplyState::Replying);
+        assert_eq!(snap.general_reply_state, ChannelReplyState::Idle);
+        assert_eq!(
+            load(&mut loader, &build_ch).loaded_channel_reply_state,
+            ChannelReplyState::Idle
+        );
+        board
+            .post_message("intake", None, "director", "groomed", &[])
+            .unwrap();
+        assert_eq!(
+            load(&mut loader, "intake").loaded_channel_reply_state,
+            ChannelReplyState::Idle
+        );
+    }
+
+    #[test]
+    fn load_full_reply_state_uses_latest_responder_message_beyond_display_window() {
+        let (dir, mut board) = setup_board();
+        let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+        for ch in ["intake", "general"] {
+            // Director posts wake no one; push the channel past the display window.
+            for i in 0..(MAX_CHANNEL_MESSAGES + 5) {
+                board
+                    .post_message(ch, None, "director", &format!("filler {i}"), &[])
+                    .unwrap();
+            }
+            board
+                .post_message(ch, None, "user", "question", &[])
+                .unwrap();
+            let snap = loader
+                .load_full(Some(&FeedLoadTarget::Channel(ch.to_string())))
+                .unwrap();
+            assert_eq!(snap.loaded_channel_reply_state, ChannelReplyState::Queued);
+            board
+                .post_message(ch, None, "director", "answer", &[])
+                .unwrap();
+            let snap = loader
+                .load_full(Some(&FeedLoadTarget::Channel(ch.to_string())))
+                .unwrap();
+            // The reply is outside the oldest-first 120-row window the TUI displays.
+            assert!(
+                !snap
+                    .loaded_channel_messages
+                    .iter()
+                    .any(|m| m.body == "answer")
+            );
+            assert_eq!(
+                snap.loaded_channel_reply_state,
+                ChannelReplyState::Idle,
+                "{ch}"
+            );
+            assert_eq!(snap.general_reply_state, ChannelReplyState::Idle, "{ch}");
+        }
     }
 }

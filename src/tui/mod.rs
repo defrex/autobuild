@@ -38,7 +38,7 @@ pub use app::{
 };
 use clipboard::{IngestJob, IngestWorker};
 use composer::DirectorDraft;
-use data::{GeneralReplyState, TuiDataLoader, TuiPollUpdate};
+use data::{TuiDataLoader, TuiPollUpdate};
 use palette::{ProbedColors, derive_pulse_palette};
 use probe::{FilterOutput, ProbeReplyFilter, ProbeSlot};
 use terminal::TerminalGuard;
@@ -51,8 +51,9 @@ const ANIMATION_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 /// Input-poll timeout while a clipboard/path ingest request is in flight.
 const INGEST_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
-fn event_poll_timeout(director_active: bool) -> Duration {
-    if director_active {
+/// Fast poll only while the visible channel's reply indicator is animating.
+fn event_poll_timeout(animating: bool) -> Duration {
+    if animating {
         ANIMATION_POLL_TIMEOUT
     } else {
         EVENT_POLL_TIMEOUT
@@ -369,7 +370,7 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
         app.sync_layout_metrics(&last_hits);
 
         let mut flags = LoopFlags::default();
-        let mut base = event_poll_timeout(app.general_reply_state == GeneralReplyState::Replying);
+        let mut base = event_poll_timeout(app.visible_channel_replying());
         if ingest.busy() {
             // Surface ingest results promptly without raising idle redraw cost.
             base = base.min(INGEST_POLL_TIMEOUT);
@@ -542,7 +543,7 @@ mod tests {
     use crate::fixtures::{FixtureScenario, FixtureWorkspace};
 
     #[test]
-    fn event_poll_timeout_shortens_only_while_director_is_active() {
+    fn event_poll_timeout_shortens_only_while_visible_channel_is_replying() {
         assert_eq!(event_poll_timeout(true), Duration::from_millis(50));
         assert_eq!(event_poll_timeout(false), EVENT_POLL_TIMEOUT);
         assert!(event_poll_timeout(true) < event_poll_timeout(false));
@@ -1890,6 +1891,15 @@ mod tests {
                 &[],
             )
             .unwrap();
+        // Treat the lead as having handled these posts so the build channel's inline
+        // `○ waiting for lead…` indicator does not shift the scroll geometry under test.
+        let lead_wake_ids: Vec<i64> = board
+            .list_active_wakes(&format!("lead:{}", build.slug))
+            .unwrap()
+            .iter()
+            .map(|w| w.id)
+            .collect();
+        board.complete_wakes(&lead_wake_ids).unwrap();
 
         let unreads_before = board.list_channel_unreads("user").unwrap();
         let wakes_before = board.list_pending_wakes(None).unwrap().len();

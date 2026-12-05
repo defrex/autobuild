@@ -27,7 +27,9 @@ use super::app::{
 };
 use super::attachments::layout_chips;
 use super::composer::{Composer, ComposerGeometry};
-use super::data::{FeedLoadTarget, GeneralReplyState, LoadedVerifyReceipt};
+use super::data::{
+    ChannelReplyState, FeedLoadTarget, LoadedVerifyReceipt, reply_responder_for_channel,
+};
 use super::markdown::{self, MarkdownOptions};
 use super::palette::PulsePalette;
 
@@ -1438,19 +1440,23 @@ fn working_dot(elapsed: Duration, truecolor: bool, palette: PulsePalette) -> (&'
     )
 }
 
-/// Inline indicator appended beneath `#general` messages when the Director is
-/// queued for or actively working on a reply to a message in `#general`.
-fn general_reply_indicator(app: &App) -> Option<Line<'static>> {
-    match app.general_reply_state {
-        GeneralReplyState::Idle => None,
-        GeneralReplyState::Replying => {
+/// Inline indicator appended beneath a channel's messages when its responder (`director`
+/// or `lead`) is queued for or actively working on a reply to a message in that channel.
+fn channel_reply_indicator(
+    state: ChannelReplyState,
+    label: &str,
+    app: &App,
+) -> Option<Line<'static>> {
+    match state {
+        ChannelReplyState::Idle => None,
+        ChannelReplyState::Replying => {
             let (glyph, dot_style) =
                 working_dot(app.anim_elapsed, app.truecolor, app.pulse_palette);
             Some(Line::from(vec![
                 Span::styled(glyph, dot_style),
                 Span::raw(" "),
                 Span::styled(
-                    "director",
+                    label.to_string(),
                     Style::default()
                         .fg(Color::Cyan)
                         .remove_modifier(Modifier::BOLD),
@@ -1463,7 +1469,7 @@ fn general_reply_indicator(app: &App) -> Option<Line<'static>> {
                 ),
             ]))
         }
-        GeneralReplyState::Queued => Some(Line::from(vec![
+        ChannelReplyState::Queued => Some(Line::from(vec![
             Span::styled(
                 "○",
                 Style::default()
@@ -1471,7 +1477,7 @@ fn general_reply_indicator(app: &App) -> Option<Line<'static>> {
                     .remove_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " waiting for director…",
+                format!(" waiting for {label}…"),
                 Style::default()
                     .fg(Color::Gray)
                     .remove_modifier(Modifier::BOLD),
@@ -1501,7 +1507,7 @@ fn render_general_messages_content(
     }
 
     let mut lines = render_message_lines_inner(&app.director_messages, inner.width as usize, false);
-    if let Some(reply_line) = general_reply_indicator(app) {
+    if let Some(reply_line) = channel_reply_indicator(app.general_reply_state, "director", app) {
         if !app.director_messages.is_empty() {
             lines.push(Line::from(""));
         }
@@ -2686,7 +2692,13 @@ fn render_feed_channel_column(
             padded.width as usize,
             !is_general,
         );
-        if is_general && let Some(reply_line) = general_reply_indicator(app) {
+        let reply_line = match &app.selected_feed {
+            FeedLoadTarget::Channel(cid) => reply_responder_for_channel(cid).and_then(|r| {
+                channel_reply_indicator(app.active_channel_reply_state(), r.label, app)
+            }),
+            FeedLoadTarget::Agent(_) => None,
+        };
+        if let Some(reply_line) = reply_line {
             if !app.loaded_channel_messages.is_empty() {
                 lines.push(Line::from(""));
             }
@@ -4667,19 +4679,19 @@ mod tests {
 
         // Background Director work without a `#general` reply wake leaves `#general` quiet.
         app.director_active = true;
-        app.general_reply_state = GeneralReplyState::Idle;
+        app.general_reply_state = ChannelReplyState::Idle;
         let bg = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(!bg.contains("working"), "unexpected working badge:\n{bg}");
         assert!(!bg.contains("idle"), "unexpected idle badge:\n{bg}");
         assert!(!bg.contains("replying"), "unexpected replying line:\n{bg}");
 
         // Queued `#general` wake shows muted `○ waiting for director…`.
-        app.general_reply_state = GeneralReplyState::Queued;
+        app.general_reply_state = ChannelReplyState::Queued;
         let queued = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(queued.contains("○ waiting for director…"), "{queued}");
 
         // Claimed `#general` wake shows inline `● director is replying…` with steady Cyan `director`.
-        app.general_reply_state = GeneralReplyState::Replying;
+        app.general_reply_state = ChannelReplyState::Replying;
         let buf = render_app_buffer(&app, 120, 30);
         let (x, y) = find_substring_pos(&buf, "● director is replying…").unwrap();
         assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Cyan);
@@ -4690,6 +4702,92 @@ mod tests {
                 .modifier
                 .contains(Modifier::BOLD)
         );
+    }
+
+    fn feeds_channel_app(cid: &str, state: ChannelReplyState) -> App {
+        let mut app = App::new(None);
+        app.feeds_open = true;
+        app.selected_feed = FeedLoadTarget::Channel(cid.to_string());
+        app.loaded_channel_id = Some(cid.to_string());
+        app.loaded_channel_messages = vec![make_message("Hello")];
+        app.loaded_channel_reply_state = state;
+        app
+    }
+
+    #[test]
+    fn feeds_build_channel_shows_lead_reply_indicator() {
+        let cid = "build-t-10-reply";
+        let queued = feeds_channel_app(cid, ChannelReplyState::Queued);
+        let txt = buffer_to_string(&render_app_buffer(&queued, 120, 32));
+        assert!(txt.contains("○ waiting for lead…"), "{txt}");
+
+        let replying = feeds_channel_app(cid, ChannelReplyState::Replying);
+        let buf = render_app_buffer(&replying, 120, 32);
+        let (x, y) = find_substring_pos(&buf, "● lead is replying…")
+            .unwrap_or_else(|| panic!("{}", buffer_to_string(&buf)));
+        assert_eq!(buf.cell((x + 2, y)).unwrap().symbol(), "l");
+        assert_eq!(buf.cell((x + 2, y)).unwrap().fg, Color::Cyan);
+        assert!(
+            !buf.cell((x + 2, y))
+                .unwrap()
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+
+        let idle = feeds_channel_app(cid, ChannelReplyState::Idle);
+        let txt = buffer_to_string(&render_app_buffer(&idle, 120, 32));
+        assert!(!txt.contains("waiting for"), "{txt}");
+        assert!(!txt.contains("replying"), "{txt}");
+    }
+
+    #[test]
+    fn feeds_repo_channels_show_director_reply_indicator() {
+        for cid in ["intake", "merges", "general"] {
+            let queued = feeds_channel_app(cid, ChannelReplyState::Queued);
+            let txt = buffer_to_string(&render_app_buffer(&queued, 120, 32));
+            assert!(txt.contains("○ waiting for director…"), "{cid}:\n{txt}");
+
+            let replying = feeds_channel_app(cid, ChannelReplyState::Replying);
+            let buf = render_app_buffer(&replying, 120, 32);
+            let (x, y) = find_substring_pos(&buf, "● director is replying…")
+                .unwrap_or_else(|| panic!("{cid}:\n{}", buffer_to_string(&buf)));
+            assert_eq!(buf.cell((x + 2, y)).unwrap().fg, Color::Cyan);
+        }
+    }
+
+    #[test]
+    fn feeds_reply_indicator_hidden_when_stale_or_in_receipt_view() {
+        // Loaded snapshot belongs to another channel: no carry-over.
+        let mut stale = feeds_channel_app("build-t-10-reply", ChannelReplyState::Replying);
+        stale.selected_feed = FeedLoadTarget::Channel("build-t-11-other".to_string());
+        let txt = buffer_to_string(&render_app_buffer(&stale, 120, 32));
+        assert!(!txt.contains("replying"), "{txt}");
+        assert!(!txt.contains("waiting for"), "{txt}");
+
+        // Verify Receipt inspector never shows the indicator.
+        let mut rcpt = feeds_channel_app("build-t-10-reply", ChannelReplyState::Replying);
+        rcpt.loaded_channel_receipt = Some(LoadedVerifyReceipt {
+            receipt: VerifyReceipt {
+                id: "vfy_1".to_string(),
+                build_id: "bld_t-10-reply".to_string(),
+                commit_sha: "1111111".to_string(),
+                tree_sha: "2222222".to_string(),
+                clean: true,
+                passed: true,
+                commands: Vec::new(),
+                log_path: "verify/vfy_1.log".to_string(),
+                created_at: "2026-01-01T12:00:00Z".to_string(),
+            },
+            log_lines: Vec::new(),
+            log_truncated: false,
+            log_error: None,
+        });
+        let txt = buffer_to_string(&render_app_buffer(&rcpt, 120, 32));
+        assert!(txt.contains("lead is replying…"), "{txt}");
+        rcpt.feed_receipt_view = true;
+        let txt = buffer_to_string(&render_app_buffer(&rcpt, 120, 32));
+        assert!(txt.contains("[Verify Receipt]"), "{txt}");
+        assert!(!txt.contains("replying"), "{txt}");
     }
 
     #[test]
@@ -4759,7 +4857,7 @@ mod tests {
         }
 
         let mut app = App::new(None);
-        app.general_reply_state = GeneralReplyState::Replying;
+        app.general_reply_state = ChannelReplyState::Replying;
         app.anim_elapsed = Duration::from_millis(half);
         let txt = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(txt.contains("◉ director is replying…"), "{txt}");
@@ -4771,7 +4869,7 @@ mod tests {
     #[test]
     fn truecolor_working_indicator_pulses_only_dot_while_word_stays_steady() {
         let mut app = App::new(None);
-        app.general_reply_state = GeneralReplyState::Replying;
+        app.general_reply_state = ChannelReplyState::Replying;
         app.truecolor = true;
         let pal = PulsePalette::default();
         let mut seen = Vec::new();
@@ -4816,7 +4914,7 @@ mod tests {
         assert_eq!(pulse_rgb(PULSE_PERIOD / 2, pal), Color::Rgb(23, 58, 108));
 
         let mut app = App::new(None);
-        app.general_reply_state = GeneralReplyState::Replying;
+        app.general_reply_state = ChannelReplyState::Replying;
         app.pulse_palette = pal;
         for (elapsed, expected) in [
             (Duration::ZERO, Color::Rgb(30, 100, 200)),
