@@ -92,12 +92,13 @@ Every tick then runs **R1** (pending reconcile requests) followed by **R2**, whi
   1. `AnyVerifiedAlive` if any member is verified alive, even when other members or the enumeration itself are unknown.
   2. `Unverifiable` if anything is unknown.
   3. `ProvenDead` otherwise. "No candidates" requires a **complete** scan.
+- **Known limitation.** The permission-error exception below covers only processes **older** than the recorded leader. On a desktop host, sandboxed non-dumpable processes (for example browser renderers) start continuously. One that starts after the leader makes the turn `Unverifiable`, so after a crash the turn is held (fail closed) until those processes exit or `--assume-dead` resolves it. The reaper also never signals a turn that has any unknown member.
 - **Errors fail closed.**
   - A `/proc` enumeration error, or any non-`ENOENT`/`ESRCH` error reading a process's `stat`, `status` or `environ` (`EACCES`, `EPERM`, `EIO`, parse failure, …), makes the scan unknown. `ENOENT`/`ESRCH` mean the process exited mid-scan. One exception: a permission error reading the `environ` of a same-uid process that is **not** a pgid member and started **before** the recorded leader is skipped. Such a process cannot be an escape of the turn, and non-dumpable agents (for example `ssh-agent` or `gpg-agent`) would otherwise hold every turn on a real machine.
   - A different-uid process-group member is unverifiable.
   - `pidfd_open` `ENOSYS`/`EPERM` is unknown.
 - **Reaping.** The ordinary reaper (startup and R2) signals only verified PIDs, through `pidfd_open` → re-verify → `pidfd_send_signal`, which never hits a recycled PID. The sequence is SIGTERM, a poll of up to 5s, SIGKILL, then a re-scan to catch forks, within an overall 10s limit. Any survivor fails closed. **We never `killpg` a group whose identity we have not proven.**
-- **Missing identity.** A turn with no recorded `proc_pgid` (a crash before the identity write) gets only the tag scan. If it is proven dead that way and has no transcript Init record, it is not resumable.
+- **Missing identity.** A turn with no recorded `proc_pgid` (a crash before the identity write) gets only the tag scan. If it is proven dead that way and has no transcript Init record, it is not resumable: reconciliation clears any preassigned `runner_session_id`, because the CLI never started that session.
 - **Other platforms.** Non-Linux hosts (including macOS) always fail closed.
 
 #### Held turns (fail closed)
@@ -134,7 +135,7 @@ This is the administrative escape for held turns.
   - `refused` → exit `3`, printing the result;
   - `superseded` → exit `0`, with `resolved by normal reconciliation: <cause>`.
   
-  If no live supervisor holds the lease, it prints `queued; will apply when ab up starts` and exits `0`. Request processing holds no generic leases and releases only `orphan-hold:<turn_id>` rows.
+  If the batch is still `pending` after 20s, it prints the batch ID and exits `0`; the supervisor processes it on a later tick. If no live supervisor holds the lease, it prints `queued; will apply when ab up starts` and exits `0`. Request processing holds no generic leases and releases only `orphan-hold:<turn_id>` rows.
 
 When no builds are active and no wakes are pending, `ab up` consumes negligible CPU and zero model tokens.
 
