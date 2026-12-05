@@ -267,6 +267,13 @@ pub struct TicketsConfig {
     pub ready_labels: Vec<String>,
     pub create_assignee: Option<String>,
     pub ready_assignee: Option<String>,
+    /// Runtime-only resolution provenance (never read from or written to `autobuild.toml`):
+    /// `true` only on an external session's **effective** config whose `ready_assignee` is the
+    /// adapter's `authenticated_user` substituted for `"me"` by
+    /// [`crate::tickets::effective_tickets_config`]. Lets eligibility tell a resolved login that
+    /// happens to be `me` apart from the unresolved `"me"` sentinel (tickets.md §3.1).
+    #[serde(skip)]
+    pub ready_assignee_resolved: bool,
     pub intake_wake: bool,
     pub poll_interval_seconds: u64,
     pub github: GitHubTicketsConfig,
@@ -281,6 +288,7 @@ impl Default for TicketsConfig {
             ready_labels: Vec::new(),
             create_assignee: None,
             ready_assignee: None,
+            ready_assignee_resolved: false,
             intake_wake: true,
             poll_interval_seconds: 30,
             github: GitHubTicketsConfig::default(),
@@ -1380,6 +1388,7 @@ mod tests {
                 ready_labels: vec!["autobuild-ready".to_string()],
                 create_assignee: Some("me".to_string()),
                 ready_assignee: Some("me".to_string()),
+                ready_assignee_resolved: false,
                 intake_wake: true,
                 poll_interval_seconds: 30,
                 github: GitHubTicketsConfig {

@@ -10,15 +10,19 @@ use crate::tickets::READY_ASSIGNEE_ME;
 ///
 /// For external sources, `cfg` must be the session's **effective** config
 /// ([`crate::tickets::effective_tickets_config`]), in which `ready_assignee = "me"` has already
-/// been resolved to the adapter's authenticated login. As defense in depth, an external config
-/// that still carries the unresolved `"me"` is never eligible (core never compares the literal
-/// `"me"` against external assignees). For `source = "local"` the value — including `me` — is
-/// matched literally.
+/// been resolved to the adapter's authenticated login (marked by `ready_assignee_resolved`). As
+/// defense in depth, an external config that still carries the **unresolved** `"me"` sentinel is
+/// never eligible (core never compares the sentinel against external assignees); a resolved
+/// login that happens to be `me` is matched like any other. For `source = "local"` the value —
+/// including `me` — is matched literally.
 pub fn is_ticket_ready_eligible_fields(ticket: &Ticket, cfg: &TicketsConfig) -> bool {
     if ticket.status != "ready" || !ticket.blockers_resolved {
         return false;
     }
-    if cfg.source != "local" && cfg.ready_assignee.as_deref() == Some(READY_ASSIGNEE_ME) {
+    if cfg.source != "local"
+        && !cfg.ready_assignee_resolved
+        && cfg.ready_assignee.as_deref() == Some(READY_ASSIGNEE_ME)
+    {
         return false;
     }
     for required_label in &cfg.ready_labels {
@@ -223,5 +227,70 @@ mod tests {
             &ready_ticket("me"),
             &cfg("github", "alice")
         ));
+    }
+
+    fn resolved(source: &str, authenticated_user: &str) -> TicketsConfig {
+        let init = crate::tickets::protocol::InitializeResult {
+            protocol_version: crate::tickets::protocol::PROTOCOL_VERSION,
+            name: "fake".to_string(),
+            version: "0".to_string(),
+            capabilities: Default::default(),
+            warnings: Vec::new(),
+            authenticated_user: Some(authenticated_user.to_string()),
+        };
+        crate::tickets::effective_tickets_config(&cfg(source, "me"), &init).unwrap()
+    }
+
+    /// Regression (#2129): a session whose authenticated login is itself `me` is resolved, so
+    /// tickets assigned to that user are eligible; only the unresolved sentinel fails closed.
+    #[test]
+    fn resolved_login_named_me_is_eligible() {
+        for source in ["github", "command"] {
+            let eff = resolved(source, "me");
+            assert_eq!(eff.ready_assignee.as_deref(), Some("me"));
+            assert!(eff.ready_assignee_resolved);
+            assert!(is_ticket_ready_eligible_fields(&ready_ticket("me"), &eff));
+            assert!(is_ticket_ready_eligible_fields(&ready_ticket("ME"), &eff));
+            assert!(!is_ticket_ready_eligible_fields(
+                &ready_ticket("alice"),
+                &eff
+            ));
+        }
+        // The raw (unresolved) config still fails closed for the same ticket.
+        assert!(!is_ticket_ready_eligible_fields(
+            &ready_ticket("me"),
+            &cfg("github", "me")
+        ));
+    }
+
+    /// `me` and `ME` as the authenticated login behave identically (case-insensitive match,
+    /// provenance-based guard), for tickets assigned either spelling.
+    #[test]
+    fn resolved_login_me_is_case_consistent() {
+        for login in ["me", "ME", "Me"] {
+            let eff = resolved("github", login);
+            for assignee in ["me", "ME", "Me"] {
+                assert!(
+                    is_ticket_ready_eligible_fields(&ready_ticket(assignee), &eff),
+                    "login {login} vs assignee {assignee}"
+                );
+            }
+            assert!(!is_ticket_ready_eligible_fields(&ready_ticket("bob"), &eff));
+        }
+    }
+
+    /// Provenance never comes from `autobuild.toml`: a parsed config is always unresolved.
+    #[test]
+    fn ready_assignee_resolved_is_runtime_only() {
+        let parsed: TicketsConfig = toml::from_str(
+            "source = \"github\"\nready_assignee = \"me\"\nready_assignee_resolved = true\n",
+        )
+        .unwrap();
+        assert!(!parsed.ready_assignee_resolved);
+        let serialized = toml::to_string(&resolved("github", "me")).unwrap();
+        assert!(
+            !serialized.contains("ready_assignee_resolved"),
+            "{serialized}"
+        );
     }
 }

@@ -1111,6 +1111,7 @@ for line in sys.stdin:
         assert_eq!(list.tickets.ready_assignee.as_deref(), Some("octocat"));
         let mut expected = cfg.tickets.clone();
         expected.ready_assignee = Some("octocat".to_string());
+        expected.ready_assignee_resolved = true;
         assert_eq!(list.tickets, expected);
 
         let got = client.get("#1").unwrap();

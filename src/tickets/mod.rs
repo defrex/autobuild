@@ -23,7 +23,9 @@ pub const READY_ASSIGNEE_ME: &str = "me";
 ///
 /// - `ready_assignee` other than exactly `"me"` (unset or a literal login): returned unchanged;
 ///   any `authenticated_user` is ignored.
-/// - `"me"` with a non-blank `authenticated_user`: a clone whose `ready_assignee` is that login.
+/// - `"me"` with a non-blank `authenticated_user`: a clone whose `ready_assignee` is that login
+///   and whose `ready_assignee_resolved` is `true` (so a login that is itself `me` is still
+///   treated as resolved by eligibility).
 /// - `"me"` without one: an actionable error asking for a literal login (including the
 ///   adapter's initialize warnings, which usually name the real cause).
 pub fn effective_tickets_config(
@@ -51,6 +53,7 @@ pub fn effective_tickets_config(
     };
     let mut effective = cfg.clone();
     effective.ready_assignee = Some(login.to_string());
+    effective.ready_assignee_resolved = true;
     Ok(effective)
 }
 
@@ -210,6 +213,7 @@ mod tests {
         assert_eq!(eff.ready_assignee.as_deref(), Some("octocat"));
         let mut expected = cfg.clone();
         expected.ready_assignee = Some("octocat".to_string());
+        expected.ready_assignee_resolved = true;
         assert_eq!(eff, expected);
 
         // Only the exact spelling `me` is resolved (matches the GitHub adapter's config).

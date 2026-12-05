@@ -2177,6 +2177,78 @@ fn ready_assignee_me_resolves_identically_for_cli_and_watch() {
     sup.stop_ticket_watch();
 }
 
+/// Regression (#2129): an adapter whose authenticated login is itself `me` resolves
+/// successfully, and tickets assigned to that user (any case) are announced by both the watch
+/// snapshot and push upserts; only the unresolved sentinel fails closed.
+#[test]
+fn ready_assignee_me_resolved_to_login_me_is_announced() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let state_file = root.join("adapter-state.json");
+    let events_file = root.join("watch-events.jsonl");
+    seed_me_state(&state_file);
+    let cmd = adapter_cmd_args(
+        &state_file,
+        &[
+            "--authenticated-user",
+            "me",
+            "--events-file",
+            events_file.to_str().unwrap(),
+        ],
+    );
+    write_me_config(&root, &cmd, "me");
+    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    svc.init(false).unwrap();
+
+    // Snapshot: only #16 (assigned `me`) announces; #10 (alice) and #15 (bob) do not.
+    let log_buf = Arc::new(SupervisorLogBuffer::new(200));
+    let log_sink = SupervisorLogSink::buffered(Arc::clone(&log_buf), supervisor_log_path(&root));
+    let mut sup = Supervisor::with_log_sink(root.clone(), svc.config.clone(), log_sink);
+    let _ = sup.tick_once().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || intake_refs(&svc).len() == 1),
+        "expected one #intake announcement; logs: {:?}",
+        log_buf.snapshot()
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(intake_refs(&svc), ["#16"]);
+    assert!(
+        log_buf
+            .snapshot()
+            .iter()
+            .any(|e| e.message.contains("ready_assignee \"me\" resolved to me")),
+        "{:?}",
+        log_buf.snapshot()
+    );
+
+    // Push: #17 assigned `ME` announces (case-insensitive); #18 assigned `alice` does not.
+    for (id, who) in [("#17", "ME"), ("#18", "alice")] {
+        append_jsonl(
+            &events_file,
+            &json!({
+                "method": "event.ticket_upserted",
+                "params": { "ticket": me_ticket(id, who, "2026-12-01T00:02:00Z") }
+            }),
+        );
+    }
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            svc.open_board()
+                .unwrap()
+                .get_ticket("#18")
+                .unwrap()
+                .is_some()
+        }),
+        "push events never mirrored"
+    );
+    assert!(wait_until(Duration::from_secs(5), || intake_refs(&svc)
+        .len()
+        == 2));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(intake_refs(&svc), ["#16", "#17"]);
+    sup.stop_ticket_watch();
+}
+
 #[test]
 fn ready_assignee_me_without_authenticated_user_fails_initialize() {
     let tmp = init_temp_repo("main-v2");
