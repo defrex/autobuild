@@ -72,6 +72,35 @@ pub fn delta_since(cursor: i64, prev: &PromptDelivery, channel: &str) -> i64 {
     prev.through(channel).map_or(cursor, |t| t.max(cursor))
 }
 
+/// Oldest-first row bound of a coordinator prompt's per-channel read (fresh and continuation).
+pub const PROMPT_READ_LIMIT: i64 = 100;
+
+/// One bounded per-channel read for a coordinator prompt (runtime.md §1 delivery records).
+#[derive(Debug, Clone)]
+pub struct ChannelRead {
+    /// Rows shown to the session (the actor's own posts filtered out).
+    pub delta: ChannelDelta,
+    /// The last row actually read (own posts included), else `since`: the record's `through`.
+    pub through: i64,
+}
+
+/// Reads `channel` after `since` (oldest first, [`PROMPT_READ_LIMIT`] rows) for `actor`.
+pub fn read_channel(board: &Board, actor: &str, channel: &str, since: i64) -> Result<ChannelRead> {
+    let raw = board.read_messages(Some(channel), None, Some(since), PROMPT_READ_LIMIT)?;
+    let more_unread = board
+        .count_messages_since(channel, since)?
+        .saturating_sub(raw.len());
+    let through = raw.last().map(|m| m.id).unwrap_or(since);
+    Ok(ChannelRead {
+        delta: ChannelDelta {
+            channel: channel.to_string(),
+            messages: raw.into_iter().filter(|m| m.author != actor).collect(),
+            more_unread,
+        },
+        through,
+    })
+}
+
 /// One channel's unseen messages for a continuation prompt.
 #[derive(Debug, Clone)]
 pub struct ChannelDelta {

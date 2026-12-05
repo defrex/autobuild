@@ -55,16 +55,6 @@ const WATCH_DIAGNOSTIC_DEDUP_CAP: usize = 512;
 
 pub const DEFAULT_LOG_BUFFER_CAPACITY: usize = 500;
 
-/// Oldest-first row bound of a coordinator prompt's per-channel read (fresh and continuation).
-const PROMPT_READ_LIMIT: i64 = 100;
-
-/// Rows of `channel` after `since` beyond the `read` rows a bounded read returned.
-fn more_unread(board: &Board, channel: &str, since: i64, read: usize) -> Result<usize> {
-    Ok(board
-        .count_messages_since(channel, since)?
-        .saturating_sub(read))
-}
-
 /// The fresh prompt's "N more unread" notice (empty when nothing remains unread).
 fn more_unread_notice(channel: &str, through: i64, more: usize) -> String {
     if more == 0 {
@@ -1228,13 +1218,10 @@ impl Supervisor {
 
         // Both prompts are composed before the launch tx; the tx re-validates the resume
         // candidate and picks one. A compose error changes no state.
-        let raw_unread = board.read_messages(Some(&ch), None, Some(cursor), PROMPT_READ_LIMIT)?;
-        let fresh_more = more_unread(board, &ch, cursor, raw_unread.len())?;
-        let last_seen = raw_unread.last().map(|m| m.id).unwrap_or(cursor);
-        let unread: Vec<_> = raw_unread
-            .into_iter()
-            .filter(|m| m.author != target)
-            .collect();
+        let fresh_read = crate::resume::read_channel(board, &target, &ch, cursor)?;
+        let last_seen = fresh_read.through;
+        let fresh_more = fresh_read.delta.more_unread;
+        let unread = fresh_read.delta.messages;
         let channel = board.get_channel(&ch)?;
         let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
         let fresh_composed = compose_lead_prompt(
@@ -1256,11 +1243,9 @@ impl Supervisor {
         let resume_variant = match resume_plan {
             Ok(plan) => {
                 let since = crate::resume::delta_since(cursor, &plan.prev_delivery, &ch);
-                let raw = board.read_messages(Some(&ch), None, Some(since), PROMPT_READ_LIMIT)?;
-                let more = more_unread(board, &ch, since, raw.len())?;
+                let read = crate::resume::read_channel(board, &target, &ch, since)?;
                 let mut delivery = plan.prev_delivery.clone();
-                delivery.set_through(&ch, raw.last().map(|m| m.id).unwrap_or(since));
-                let delta: Vec<_> = raw.into_iter().filter(|m| m.author != target).collect();
+                delivery.set_through(&ch, read.through);
                 let (already, new_cross): (Vec<_>, Vec<_>) = cross_channel_msgs
                     .iter()
                     .cloned()
@@ -1274,11 +1259,7 @@ impl Supervisor {
                         ended_at: plan.candidate.ended_at.as_deref(),
                         new_turn_id: &turn_id,
                         updated_assignment: None,
-                        deltas: &[crate::resume::ChannelDelta {
-                            channel: ch.clone(),
-                            messages: delta,
-                            more_unread: more,
-                        }],
+                        deltas: &[read.delta],
                         cross_new: &new_cross,
                         cross_already_delivered: &already_ids,
                     });
@@ -1429,28 +1410,21 @@ impl Supervisor {
         let mut resume_delivery = resume_plan.as_ref().map(|p| p.prev_delivery.clone());
         for &ch in REPO_CHANNELS {
             let cur = board.get_cursor(&target, ch)?;
-            let raw_msgs = board.read_messages(Some(ch), None, Some(cur), PROMPT_READ_LIMIT)?;
-            let more = more_unread(board, ch, cur, raw_msgs.len())?;
-            let through = raw_msgs.last().map(|m| m.id).unwrap_or(cur);
-            fresh_delivery.set_through(ch, through);
-            fresh_notices.push_str(&more_unread_notice(ch, through, more));
-            let msgs: Vec<_> = raw_msgs
-                .into_iter()
-                .filter(|m| m.author != target)
-                .collect();
-            if !msgs.is_empty() {
-                unread_blocks.push((ch.to_string(), msgs));
+            let fresh = crate::resume::read_channel(board, &target, ch, cur)?;
+            fresh_delivery.set_through(ch, fresh.through);
+            fresh_notices.push_str(&more_unread_notice(
+                ch,
+                fresh.through,
+                fresh.delta.more_unread,
+            ));
+            if !fresh.delta.messages.is_empty() {
+                unread_blocks.push((ch.to_string(), fresh.delta.messages));
             }
             if let (Some(plan), Some(delivery)) = (&resume_plan, resume_delivery.as_mut()) {
                 let since = crate::resume::delta_since(cur, &plan.prev_delivery, ch);
-                let raw = board.read_messages(Some(ch), None, Some(since), PROMPT_READ_LIMIT)?;
-                let more = more_unread(board, ch, since, raw.len())?;
-                delivery.set_through(ch, raw.last().map(|m| m.id).unwrap_or(since));
-                deltas.push(crate::resume::ChannelDelta {
-                    channel: ch.to_string(),
-                    messages: raw.into_iter().filter(|m| m.author != target).collect(),
-                    more_unread: more,
-                });
+                let read = crate::resume::read_channel(board, &target, ch, since)?;
+                delivery.set_through(ch, read.through);
+                deltas.push(read.delta);
             }
         }
 
