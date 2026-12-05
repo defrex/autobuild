@@ -20,8 +20,10 @@ use clap::ValueEnum;
 use rusqlite::params;
 use tempfile::TempDir;
 
+use std::collections::BTreeMap;
+
 use crate::board::{
-    Attachment, Board, CommandResultRecord, CreateTicketOptions, PostOptions, TurnUsage,
+    Attachment, Board, CommandResultRecord, CreateTicketOptions, PostOptions, TurnRun, TurnUsage,
     build_channel_id, turn_transcript_rel_path,
 };
 use crate::config::{CONFIG_FILE, artifacts_dir, board_db_path, worktrees_dir};
@@ -30,6 +32,7 @@ use crate::stream::{
     FOOTER_MARKER, STDOUT_LINE_PREFIX, STREAM_MARKER, TRANSCRIPT_FORMAT_V2,
     TRANSCRIPT_HEADER_PREFIX,
 };
+use crate::tui::data::reply_responder_for_channel;
 
 /// Fixed wall-clock instant used for headless `--fixture --dump-frame` renders so dumps
 /// from separate processes are byte-identical. The `:30` seconds keep the millisecond
@@ -1230,6 +1233,9 @@ fn populate_showcase(
         &b_ready.id,
     )?;
 
+    // Every channel starts with its inline reply indicator quiet (must run after all seed posts).
+    complete_unanswered_reply_wakes(board)?;
+
     // Pin every Board/Service-stamped (real-time) timestamp so nothing is later than `now`.
     normalize_generated_timestamps(board, now)?;
 
@@ -1237,6 +1243,63 @@ fn populate_showcase(
         transcript_path: active_transcript_path,
         channel_id: ch_code,
     })
+}
+
+/// A message-bearing wake that targets its channel's reply-indicator responder.
+struct ReplyWake {
+    id: i64,
+    responder: String,
+    channel_id: String,
+    message_id: i64,
+}
+
+/// Wakes with `status` (and `id > min_wake_id`) that the channel reply indicator tracks:
+/// message-bearing wakes whose target is the channel's responder (see
+/// [`reply_responder_for_channel`]).
+fn responder_message_wakes(
+    board: &Board,
+    status: &str,
+    min_wake_id: i64,
+) -> Result<Vec<ReplyWake>> {
+    let mut stmt = board.conn().prepare(
+        "SELECT id, target, channel_id, message_id FROM wakes
+         WHERE status = ?1 AND id > ?2 AND channel_id IS NOT NULL AND message_id IS NOT NULL
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![status, min_wake_id], |r| {
+        Ok(ReplyWake {
+            id: r.get(0)?,
+            responder: r.get(1)?,
+            channel_id: r.get(2)?,
+            message_id: r.get(3)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let wake = row?;
+        if reply_responder_for_channel(&wake.channel_id).is_some_and(|r| r.actor == wake.responder)
+        {
+            out.push(wake);
+        }
+    }
+    Ok(out)
+}
+
+/// Completes only the seeded wakes that would otherwise show `○ waiting for …` on startup
+/// (message strictly newer than the responder's latest post in that channel). Answered wakes
+/// stay pending: e.g. a pending `lead:<slug>` wake still drives the build's QUEUED badge.
+fn complete_unanswered_reply_wakes(board: &mut Board) -> Result<()> {
+    let mut ids = Vec::new();
+    for status in ["pending", "running"] {
+        for wake in responder_message_wakes(board, status, 0)? {
+            let latest =
+                board.latest_message_id_by_author_since(&wake.channel_id, &wake.responder, 0)?;
+            if latest.is_none_or(|l| wake.message_id > l) {
+                ids.push(wake.id);
+            }
+        }
+    }
+    board.complete_wakes(&ids)
 }
 
 /// A standalone build with no turn history yet: the lead has queued `planner`, but every
@@ -1898,7 +1961,7 @@ fn populate_extra_running_builds(
 
     // Keep an active Director turn in flight (started after build workers so `trn_fix_coding_live`
     // stays first in chronological order) so the live `● working` pulse animation is visible.
-    let dir_turn_id = "trn_fix_director_live";
+    let dir_turn_id = DIRECTOR_LIVE_TURN_ID;
     let dir_rel = turn_transcript_rel_path(dir_turn_id);
     write_v2_transcript(
         now,
@@ -1925,6 +1988,144 @@ fn populate_extra_running_builds(
     Ok(())
 }
 
+/// Seeded, never-finished Director turn that claims simulated repo-channel replies.
+const DIRECTOR_LIVE_TURN_ID: &str = "trn_fix_director_live";
+/// Simulator ticks between claiming a reply wake and posting the fixture reply.
+const SIM_REPLY_TICKS: usize = 2;
+
+/// Active build turns eligible for the simulated phase rotation. Leads are excluded so a
+/// simulated `lead:<slug>` reply turn is never ended (or turned into a coder) mid-reply.
+fn phase_switch_candidates(active: Vec<TurnRun>) -> Vec<TurnRun> {
+    active
+        .into_iter()
+        .filter(|t| t.build_id.is_some() && !t.actor.starts_with("lead:"))
+        .collect()
+}
+
+/// A simulated responder reply in flight on one channel.
+#[derive(Debug)]
+struct InFlightReply {
+    responder: String,
+    wake_ids: Vec<i64>,
+    /// Lead turn started for this reply (finished with it); `None` for the Director.
+    sim_turn_id: Option<String>,
+    started_tick: usize,
+}
+
+/// Simulates each channel's responder answering messages posted during a fixture session:
+/// pending (`○ waiting for …`) → running, claimed by an active responder turn
+/// (`● … is replying…`) → fixture reply posted and wake completed.
+///
+/// Director answers `#general`/`#intake`/`#merges`/`#escalations` via the seeded live
+/// Director turn; `lead:<slug>` answers `#build-<slug>` via a short-lived lead turn.
+/// Only wakes created after construction are handled, so seeded state stays intact.
+#[derive(Debug)]
+struct ReplySimulator {
+    min_wake_id: i64,
+    in_flight: BTreeMap<String, InFlightReply>,
+    lead_turn_seq: usize,
+}
+
+impl ReplySimulator {
+    fn new(board: &Board) -> Result<Self> {
+        let min_wake_id =
+            board
+                .conn()
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM wakes", [], |r| r.get(0))?;
+        Ok(Self {
+            min_wake_id,
+            in_flight: BTreeMap::new(),
+            lead_turn_seq: 0,
+        })
+    }
+
+    fn step(&mut self, board: &mut Board, tick: usize) -> Result<()> {
+        // 1. Post replies that are due.
+        let due: Vec<String> = self
+            .in_flight
+            .iter()
+            .filter(|(_, r)| tick >= r.started_tick + SIM_REPLY_TICKS)
+            .map(|(ch, _)| ch.clone())
+            .collect();
+        for channel in due {
+            let reply = &self.in_flight[&channel];
+            let body = if reply.responder == "director" {
+                "Got it — noted and routing that now *(fixture reply)*."
+            } else {
+                "Ack — folding that into the build plan *(fixture reply)*."
+            };
+            // Director posts in repo channels and a lead's posts in its own build channel
+            // wake no one, so the reply does not re-trigger the simulator.
+            board.post_message(&channel, None, &reply.responder, body, &[])?;
+            board.complete_wakes(&reply.wake_ids)?;
+            if let Some(tid) = reply.sim_turn_id.as_deref() {
+                board.finish_turn_run(tid, Some(0), 30_000, None, None)?;
+            }
+            self.in_flight.remove(&channel);
+        }
+
+        // 2. Claim new message wakes, one in-flight reply per channel.
+        let mut groups: BTreeMap<String, (String, Vec<i64>, i64)> = BTreeMap::new();
+        for wake in responder_message_wakes(board, "pending", self.min_wake_id)? {
+            let entry = groups
+                .entry(wake.channel_id)
+                .or_insert_with(|| (wake.responder, Vec::new(), wake.message_id));
+            entry.1.push(wake.id);
+            entry.2 = entry.2.max(wake.message_id);
+        }
+        for (channel, (responder, wake_ids, max_msg_id)) in groups {
+            if self.in_flight.contains_key(&channel) {
+                continue;
+            }
+            let latest = board.latest_message_id_by_author_since(&channel, &responder, 0)?;
+            if latest.is_some_and(|l| l >= max_msg_id) {
+                // Already answered (follow-up race): settle without a second reply.
+                board.complete_wakes(&wake_ids)?;
+                continue;
+            }
+            let (claim_turn_id, sim_turn_id) = if responder == "director" {
+                (DIRECTOR_LIVE_TURN_ID.to_string(), None)
+            } else {
+                let slug = responder.strip_prefix("lead:").unwrap_or_default();
+                let Some(build) = board.get_build_by_slug(slug)? else {
+                    continue;
+                };
+                let tid = format!("trn_fix_lead_reply_{}", self.lead_turn_seq);
+                self.lead_turn_seq += 1;
+                board.start_turn_run(
+                    Some(&tid),
+                    &responder,
+                    Some(&build.id),
+                    "agy",
+                    Some("gemini-2.5-pro"),
+                    None,
+                )?;
+                (tid.clone(), Some(tid))
+            };
+            let placeholders = vec!["?"; wake_ids.len()].join(", ");
+            let sql = format!(
+                "UPDATE wakes SET status = 'running', claimed_by_turn_id = ?
+                 WHERE status = 'pending' AND id IN ({placeholders})"
+            );
+            let mut values: Vec<rusqlite::types::Value> = vec![claim_turn_id.into()];
+            values.extend(wake_ids.iter().map(|&id| id.into()));
+            board
+                .conn()
+                .execute(&sql, rusqlite::params_from_iter(values))?;
+            self.in_flight.insert(
+                channel,
+                InFlightReply {
+                    responder,
+                    wake_ids,
+                    sim_turn_id,
+                    started_tick: tick,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
 fn spawn_simulator(
     db_path: PathBuf,
     transcript_path: PathBuf,
@@ -1939,7 +2140,9 @@ fn spawn_simulator(
             let mut step_index: i64 = 10;
             let mut posted_msgs: usize = 0;
             let mut phase_switches: usize = 0;
-            let mut replying_general_wakes: Option<(Vec<i64>, usize)> = None;
+            let mut reply_sim = Board::open(&db_path)
+                .and_then(|board| ReplySimulator::new(&board))
+                .ok();
 
             loop {
                 let (lock, cvar) = &*stop;
@@ -1987,10 +2190,7 @@ fn spawn_simulator(
                     && let Ok(mut board) = Board::open(&db_path)
                     && let Ok(active) = board.list_active_turn_runs()
                 {
-                    let build_runs: Vec<_> = active
-                        .into_iter()
-                        .filter(|t| t.build_id.is_some())
-                        .collect();
+                    let build_runs = phase_switch_candidates(active);
                     if !build_runs.is_empty() {
                         let chosen = &build_runs[phase_switches % build_runs.len()];
                         phase_switches = phase_switches.saturating_add(1);
@@ -2049,44 +2249,11 @@ fn spawn_simulator(
                     }
                 }
 
-                // Simulate the Director claiming and answering any new `#general` message
-                // posted interactively during a fixture session:
-                // pending (`waiting for director…`) -> running (`director is replying…`) -> reply.
-                if let Ok(mut board) = Board::open(&db_path) {
-                    if let Some((ref wids, started_tick)) = replying_general_wakes {
-                        if tick >= started_tick + 2 {
-                            let _ = board.post_message(
-                                "general",
-                                None,
-                                "director",
-                                "Got it — noted and routing that now *(fixture reply)*.",
-                                &[],
-                            );
-                            let _ = board.complete_wakes(wids);
-                            replying_general_wakes = None;
-                        }
-                    } else if let Ok(active_wakes) = board.list_active_wakes("director") {
-                        let pending_ids: Vec<i64> = active_wakes
-                            .into_iter()
-                            .filter(|w| {
-                                w.status == "pending"
-                                    && w.channel_id.as_deref() == Some("general")
-                                    && w.message_id.is_some()
-                            })
-                            .map(|w| w.id)
-                            .collect();
-                        if !pending_ids.is_empty() {
-                            for wid in &pending_ids {
-                                let _ = board.conn().execute(
-                                    "UPDATE wakes
-                                     SET status = 'running', claimed_by_turn_id = 'trn_fix_director_live'
-                                     WHERE id = ?1",
-                                    params![wid],
-                                );
-                            }
-                            replying_general_wakes = Some((pending_ids, tick));
-                        }
-                    }
+                // Simulate each channel's responder answering messages posted interactively.
+                if let Some(sim) = reply_sim.as_mut()
+                    && let Ok(mut board) = Board::open(&db_path)
+                {
+                    let _ = sim.step(&mut board, tick);
                 }
             }
         })
@@ -2342,5 +2509,295 @@ mod tests {
             !root_path.exists(),
             "expected fixture TempDir to be cleaned up on Drop"
         );
+    }
+
+    mod reply_sim {
+        use super::*;
+        use crate::tui::data::{ChannelReplyState, FeedLoadTarget, TuiDataLoader};
+
+        const BUILD_CH: &str = "build-t-101-auth-session-refresh";
+        const LEAD: &str = "lead:t-101-auth-session-refresh";
+
+        struct Harness {
+            fixture: FixtureWorkspace,
+            board: Board,
+            loader: TuiDataLoader,
+            sim: ReplySimulator,
+        }
+
+        impl Harness {
+            fn new() -> Self {
+                let fixture = FixtureWorkspace::create_at(
+                    FixtureScenario::Showcase,
+                    false,
+                    fixture_fixed_now(),
+                )
+                .unwrap();
+                let board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
+                let loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
+                let sim = ReplySimulator::new(&board).unwrap();
+                Self {
+                    fixture,
+                    board,
+                    loader,
+                    sim,
+                }
+            }
+
+            fn state(&mut self, channel: &str) -> ChannelReplyState {
+                self.loader
+                    .load_full(Some(&FeedLoadTarget::Channel(channel.to_string())))
+                    .unwrap()
+                    .loaded_channel_reply_state
+            }
+
+            fn token(&self) -> crate::board::BoardChangeSnapshot {
+                self.board.change_snapshot("user").unwrap()
+            }
+
+            fn wake(&self, id: i64) -> (String, Option<String>) {
+                self.board
+                    .conn()
+                    .query_row(
+                        "SELECT status, claimed_by_turn_id FROM wakes WHERE id = ?1",
+                        params![id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap()
+            }
+
+            fn wake_for_message(&self, target: &str, msg_id: i64) -> i64 {
+                self.board
+                    .conn()
+                    .query_row(
+                        "SELECT id FROM wakes WHERE target = ?1 AND message_id = ?2",
+                        params![target, msg_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            }
+
+            fn latest_author(&self, channel: &str) -> String {
+                self.board
+                    .read_messages(Some(channel), None, None, 1000)
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .author
+                    .clone()
+            }
+        }
+
+        #[test]
+        fn showcase_fixture_starts_with_every_channel_reply_quiet() {
+            let mut h = Harness::new();
+            assert!(h.fixture.repo_root().exists());
+            let channels = h.board.list_channels().unwrap();
+            let mut checked = 0;
+            for ch in channels {
+                if reply_responder_for_channel(&ch.id).is_none() {
+                    continue;
+                }
+                let snap = h
+                    .loader
+                    .load_full(Some(&FeedLoadTarget::Channel(ch.id.clone())))
+                    .unwrap();
+                assert_eq!(
+                    snap.loaded_channel_reply_state,
+                    ChannelReplyState::Idle,
+                    "#{} starts with a reply indicator",
+                    ch.id
+                );
+                assert_eq!(snap.general_reply_state, ChannelReplyState::Idle);
+                checked += 1;
+            }
+            assert!(checked > 4, "expected repo + build channels, got {checked}");
+            // The answered pending lead wake that drives t-101's QUEUED badge is preserved.
+            assert!(
+                h.board
+                    .list_pending_wakes(Some(LEAD))
+                    .unwrap()
+                    .iter()
+                    .any(|w| w.message_id.is_some())
+            );
+        }
+
+        #[test]
+        fn build_channel_reply_goes_queued_replying_reply_idle() {
+            let mut h = Harness::new();
+            let msg = h
+                .board
+                .post_message(
+                    BUILD_CH,
+                    None,
+                    "user",
+                    "Lead, can you prioritise refresh?",
+                    &[],
+                )
+                .unwrap();
+            let wid = h.wake_for_message(LEAD, msg.id);
+            assert_eq!(h.state(BUILD_CH), ChannelReplyState::Queued);
+            let queued_token = h.token();
+
+            h.sim.step(&mut h.board, 1).unwrap();
+            assert_eq!(
+                h.wake(wid),
+                (
+                    "running".to_string(),
+                    Some("trn_fix_lead_reply_0".to_string())
+                )
+            );
+            let turn = h
+                .board
+                .get_turn_run("trn_fix_lead_reply_0")
+                .unwrap()
+                .unwrap();
+            assert_eq!(turn.actor, LEAD);
+            assert!(turn.ended_at.is_none());
+            let build = h
+                .board
+                .get_build_by_slug("t-101-auth-session-refresh")
+                .unwrap()
+                .unwrap();
+            assert_eq!(turn.build_id.as_deref(), Some(build.id.as_str()));
+            assert_eq!(h.state(BUILD_CH), ChannelReplyState::Replying);
+            let claimed_token = h.token();
+            assert_ne!(queued_token, claimed_token, "claim must invalidate the TUI");
+
+            h.sim.step(&mut h.board, 2).unwrap();
+            assert_eq!(h.state(BUILD_CH), ChannelReplyState::Replying);
+
+            h.sim.step(&mut h.board, 3).unwrap();
+            assert_eq!(h.latest_author(BUILD_CH), LEAD);
+            assert_eq!(h.wake(wid).0, "done");
+            let turn = h
+                .board
+                .get_turn_run("trn_fix_lead_reply_0")
+                .unwrap()
+                .unwrap();
+            assert!(turn.ended_at.is_some());
+            assert_eq!(h.state(BUILD_CH), ChannelReplyState::Idle);
+            assert_ne!(claimed_token, h.token(), "reply must invalidate the TUI");
+
+            // The lead's reply wakes no one, so the simulator stays settled.
+            h.sim.step(&mut h.board, 4).unwrap();
+            assert!(h.sim.in_flight.is_empty());
+            assert_eq!(h.state(BUILD_CH), ChannelReplyState::Idle);
+        }
+
+        #[test]
+        fn repo_channel_reply_goes_queued_replying_reply_idle_in_isolation() {
+            let mut h = Harness::new();
+            let msg = h
+                .board
+                .post_message("intake", None, "user", "New idea: dark mode", &[])
+                .unwrap();
+            let wid = h.wake_for_message("director", msg.id);
+            assert_eq!(h.state("intake"), ChannelReplyState::Queued);
+            let queued_token = h.token();
+
+            h.sim.step(&mut h.board, 1).unwrap();
+            assert_eq!(
+                h.wake(wid),
+                (
+                    "running".to_string(),
+                    Some(DIRECTOR_LIVE_TURN_ID.to_string())
+                )
+            );
+            assert_eq!(h.state("intake"), ChannelReplyState::Replying);
+            let claimed_token = h.token();
+            assert_ne!(queued_token, claimed_token, "claim must invalidate the TUI");
+
+            // Isolation: other channels (and Dashboard #general) stay quiet meanwhile.
+            assert_eq!(h.state(BUILD_CH), ChannelReplyState::Idle);
+            assert_eq!(h.state("merges"), ChannelReplyState::Idle);
+            let snap = h.loader.load_full(None).unwrap();
+            assert_eq!(snap.general_reply_state, ChannelReplyState::Idle);
+
+            h.sim.step(&mut h.board, 2).unwrap();
+            assert_eq!(h.state("intake"), ChannelReplyState::Replying);
+
+            h.sim.step(&mut h.board, 3).unwrap();
+            assert_eq!(h.latest_author("intake"), "director");
+            assert_eq!(h.wake(wid).0, "done");
+            assert_eq!(h.state("intake"), ChannelReplyState::Idle);
+            assert_ne!(claimed_token, h.token(), "reply must invalidate the TUI");
+            // The seeded live Director turn keeps running.
+            let dir_turn = h
+                .board
+                .get_turn_run(DIRECTOR_LIVE_TURN_ID)
+                .unwrap()
+                .unwrap();
+            assert!(dir_turn.ended_at.is_none());
+        }
+
+        #[test]
+        fn already_answered_wakes_settle_without_a_second_reply() {
+            let mut h = Harness::new();
+            let first = h
+                .board
+                .post_message("intake", None, "user", "question one", &[])
+                .unwrap();
+            let second = h
+                .board
+                .post_message("intake", None, "user", "question two", &[])
+                .unwrap();
+            h.board
+                .post_message("intake", None, "director", "answered both", &[])
+                .unwrap();
+            let w1 = h.wake_for_message("director", first.id);
+            let w2 = h.wake_for_message("director", second.id);
+            let before = h
+                .board
+                .read_messages(Some("intake"), None, None, 1000)
+                .unwrap()
+                .len();
+
+            h.sim.step(&mut h.board, 1).unwrap();
+            assert_eq!(h.wake(w1), ("done".to_string(), None));
+            assert_eq!(h.wake(w2), ("done".to_string(), None));
+            assert!(h.sim.in_flight.is_empty());
+            h.sim.step(&mut h.board, 5).unwrap();
+            let after = h
+                .board
+                .read_messages(Some("intake"), None, None, 1000)
+                .unwrap()
+                .len();
+            assert_eq!(before, after, "no extra fixture reply");
+            assert_eq!(h.state("intake"), ChannelReplyState::Idle);
+        }
+
+        #[test]
+        fn seeded_wakes_are_left_to_the_fixture() {
+            let mut h = Harness::new();
+            let seeded = h.board.list_pending_wakes(Some(LEAD)).unwrap();
+            assert!(!seeded.is_empty());
+            h.sim.step(&mut h.board, 1).unwrap();
+            h.sim.step(&mut h.board, 3).unwrap();
+            for w in seeded {
+                assert_eq!(h.wake(w.id).0, "pending");
+            }
+            assert!(h.sim.in_flight.is_empty());
+        }
+
+        #[test]
+        fn phase_switch_candidates_exclude_leads_and_unbuilt_turns() {
+            let turn = |id: &str, actor: &str, build: Option<&str>| TurnRun {
+                id: id.to_string(),
+                actor: actor.to_string(),
+                build_id: build.map(str::to_string),
+                ..Default::default()
+            };
+            let picked: Vec<String> = phase_switch_candidates(vec![
+                turn("a", "lead:x", Some("bld_x")),
+                turn("b", "director", None),
+                turn("c", "coder:x", Some("bld_x")),
+                turn("d", "planner:y", Some("bld_y")),
+            ])
+            .into_iter()
+            .map(|t| t.actor)
+            .collect();
+            assert_eq!(picked, vec!["coder:x".to_string(), "planner:y".to_string()]);
+        }
     }
 }
