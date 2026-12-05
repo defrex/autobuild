@@ -1,4 +1,5 @@
 pub mod failover;
+pub mod finalize;
 pub mod forge;
 pub mod health;
 pub mod lifecycle;
@@ -1111,6 +1112,14 @@ pub struct AbortBuildStats {
     pub cancelled_timers: usize,
     pub lease_released: bool,
     pub ticket_reset: bool,
+}
+
+/// Rows retired by [`Board::drain_build_work_tx`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DrainedWork {
+    pub jobs: usize,
+    pub wakes: usize,
+    pub timers: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

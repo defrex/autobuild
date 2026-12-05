@@ -10,8 +10,8 @@ use crate::tickets::intake::{format_intake_ready_body, is_ticket_ready_eligible_
 
 use super::{
     AbortBuildStats, Attachment, Board, BoardChangeSnapshot, Build, BuildTelemetry, Channel,
-    ChannelUnread, CommandResultRecord, CreateTicketOptions, IntegrationLandingUpdate, Lease,
-    MergeBuildOutcome, Message, MirroredRemoveOutcome, MirroredUpsertOutcome, PostOptions,
+    ChannelUnread, CommandResultRecord, CreateTicketOptions, DrainedWork, IntegrationLandingUpdate,
+    Lease, MergeBuildOutcome, Message, MirroredRemoveOutcome, MirroredUpsertOutcome, PostOptions,
     SnapshotReconcileStats, SpecialistJob, Ticket, TicketMutationOutcome, Timer, TurnRun,
     TurnUsage, UpdateTicketOptions, VerifyReceipt, Wake, build_channel_id, dedup_case_insensitive,
     new_turn_id, normalize_channel_id, now_rfc3339, turn_transcript_rel_path, validate_ticket_kind,
@@ -882,7 +882,7 @@ impl Board {
     /// Recomputes `blockers_resolved` and `unresolved_blockers` for every `source = 'local'`
     /// ticket whose exact `blocked_by` list contains `changed_ticket_id`, returning any
     /// tickets that transitioned from `blockers_resolved == false` to `true`.
-    fn recompute_local_dependents_tx(
+    pub(crate) fn recompute_local_dependents_tx(
         tx: &Transaction<'_>,
         changed_ticket_id: &str,
         now: &str,
@@ -1648,7 +1648,7 @@ impl Board {
         Ok(announced)
     }
 
-    fn sync_intake_announcement_tx(
+    pub(crate) fn sync_intake_announcement_tx(
         tx: &Transaction<'_>,
         ticket: &Ticket,
         eligible_fields: bool,
@@ -2243,53 +2243,72 @@ impl Board {
             .build)
     }
 
+    /// Thin unguarded wrapper over [`Board::commit_build_finalization`] for a local merge commit
+    /// (the effects journal is inserted; callers that do not run the executor leave it pending).
     pub fn mark_build_merged_with_unblocked(
         &mut self,
         build_id: &str,
         approved_by: &str,
         merged_sha: &str,
     ) -> Result<MergeBuildOutcome> {
-        let now = now_rfc3339();
-        let tx = self.write_tx()?;
-        tx.execute(
-            "UPDATE builds
-             SET status = 'merged', stage = 'merged', summary = 'Merged into target branch',
-                 head_sha = ?2, merge_approved_by = ?3, merge_approved_sha = ?2,
-                 merge_approved_at = ?4, blocked_reason = NULL, updated_at = ?4
-             WHERE id = ?1",
-            params![build_id, merged_sha, approved_by, now],
-        )?;
-        let ticket_id: Option<String> = tx.query_row(
-            "SELECT ticket_id FROM builds WHERE id = ?1",
-            params![build_id],
-            |r| r.get(0),
-        )?;
-        let mut newly_unblocked = Vec::new();
-        if let Some(tid) = ticket_id {
-            tx.execute(
-                "UPDATE tickets
-                 SET status = 'done',
-                     updated_at = CASE WHEN source = 'local' THEN ?2 ELSE updated_at END
-                 WHERE id = ?1",
-                params![tid, now],
-            )?;
-            tx.execute(
-                "DELETE FROM ticket_intake_announcements WHERE ticket_id = ?1",
-                params![tid],
-            )?;
-            tx.execute(
-                "DELETE FROM leases WHERE resource = ?1",
-                params![format!("ticket:{tid}")],
-            )?;
-            newly_unblocked = Self::recompute_local_dependents_tx(&tx, &tid, &now)?;
+        let commit =
+            super::finalize::FinalizeCommit::local_merge(build_id, approved_by, merged_sha);
+        match self.commit_build_finalization(None, &commit)? {
+            super::forge::Guarded::Done(super::finalize::CommitOutcome::Committed {
+                build,
+                newly_unblocked,
+                ..
+            }) => Ok(MergeBuildOutcome {
+                build,
+                newly_unblocked,
+            }),
+            super::forge::Guarded::Done(super::finalize::CommitOutcome::AlreadyMerged {
+                build,
+                ..
+            }) => Ok(MergeBuildOutcome {
+                build,
+                newly_unblocked: Vec::new(),
+            }),
+            super::forge::Guarded::Fenced => unreachable!("unguarded commit cannot be fenced"),
         }
-        tx.commit()?;
-        let build = self
-            .get_build_by_slug(build_id)?
-            .context("build missing after merge")?;
-        Ok(MergeBuildOutcome {
-            build,
-            newly_unblocked,
+    }
+
+    /// Retires a finished build's queued work (shared by abort and merge finalization): queued
+    /// specialist jobs are cancelled, pending timers cancelled, and `lead:<slug>` wakes that are
+    /// `pending` or claimed-but-unstamped (`running`, `claimed_by_turn_id IS NULL`, a launch that
+    /// has not committed and will be refused with `BuildFinished`) are marked `done`.
+    pub(crate) fn drain_build_work_tx(
+        tx: &Transaction<'_>,
+        build_id: &str,
+        slug: &str,
+        job_summary: &str,
+        now: &str,
+    ) -> Result<DrainedWork> {
+        let jobs = tx.execute(
+            "UPDATE specialist_jobs
+             SET status = 'cancelled', ended_at = ?2, result_summary = ?3
+             WHERE build_id = ?1 AND status = 'queued'",
+            params![build_id, now, job_summary],
+        )?;
+        let lead_target = format!("lead:{slug}");
+        let wakes = tx.execute(
+            "UPDATE wakes
+             SET status = 'done', processed_at = ?2
+             WHERE target = ?1
+               AND (status = 'pending' OR (status = 'running' AND claimed_by_turn_id IS NULL))",
+            params![lead_target, now],
+        )?;
+        let channel_id = build_channel_id(slug);
+        let timers = tx.execute(
+            "UPDATE timers
+             SET status = 'cancelled'
+             WHERE status = 'pending' AND (target = ?1 OR channel_id = ?2)",
+            params![lead_target, channel_id],
+        )?;
+        Ok(DrainedWork {
+            jobs,
+            wakes,
+            timers,
         })
     }
 
@@ -2337,28 +2356,10 @@ impl Board {
             Some(r) => format!("cancelled: build aborted by {actor}: {r}"),
             None => format!("cancelled: build aborted by {actor}"),
         };
-        let cancelled_jobs = tx.execute(
-            "UPDATE specialist_jobs
-             SET status = 'cancelled', ended_at = ?2, result_summary = ?3
-             WHERE build_id = ?1 AND status = 'queued'",
-            params![existing.id, now, job_summary],
-        )?;
-
-        let lead_target = format!("lead:{}", existing.slug);
-        let cancelled_wakes = tx.execute(
-            "UPDATE wakes
-             SET status = 'done', processed_at = ?2
-             WHERE status = 'pending' AND target = ?1",
-            params![lead_target, now],
-        )?;
-
-        let channel_id = build_channel_id(&existing.slug);
-        let cancelled_timers = tx.execute(
-            "UPDATE timers
-             SET status = 'cancelled'
-             WHERE status = 'pending' AND (target = ?1 OR channel_id = ?2)",
-            params![lead_target, channel_id],
-        )?;
+        let drained =
+            Self::drain_build_work_tx(&tx, &existing.id, &existing.slug, &job_summary, &now)?;
+        let (cancelled_jobs, cancelled_wakes, cancelled_timers) =
+            (drained.jobs, drained.wakes, drained.timers);
 
         let mut lease_released = false;
         let mut ticket_reset = false;
@@ -2451,7 +2452,26 @@ impl Board {
     ) -> Result<IntegrationLandingUpdate> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        let update = Self::record_integration_child_merged_tx(
+            &tx,
+            parent_build_id,
+            Some(new_head_sha),
+            &now,
+        )?;
+        tx.commit()?;
+        Ok(update)
+    }
 
+    /// Records a child landing on an active parent integration build. `new_head = Some(sha)`
+    /// sets the parent's `head_sha` (a landing Autobuild verified locally); `None` leaves it
+    /// untouched and always invalidates a recorded verification (the parent branch moved, but
+    /// nothing proves which SHA its worktree now has).
+    pub(crate) fn record_integration_child_merged_tx(
+        tx: &Transaction<'_>,
+        parent_build_id: &str,
+        new_head: Option<&str>,
+        now: &str,
+    ) -> Result<IntegrationLandingUpdate> {
         let parent = tx
             .query_row(
                 "SELECT * FROM builds WHERE id = ?1",
@@ -2462,9 +2482,9 @@ impl Board {
             .with_context(|| format!("parent build not found: {parent_build_id}"))?;
 
         let previous_verify_status = parent.verify_status.clone();
-        let verify_invalidated =
-            parent.verify_status != "none" && parent.verify_sha.as_deref() != Some(new_head_sha);
-        let head_changed = parent.head_sha.as_deref() != Some(new_head_sha);
+        let verify_invalidated = parent.verify_status != "none"
+            && new_head.is_none_or(|h| parent.verify_sha.as_deref() != Some(h));
+        let head_changed = new_head.is_none_or(|h| parent.head_sha.as_deref() != Some(h));
         let next_status =
             if parent.status == "ready_to_merge" && (verify_invalidated || head_changed) {
                 "active"
@@ -2475,23 +2495,23 @@ impl Board {
         if verify_invalidated {
             tx.execute(
                 "UPDATE builds
-                 SET head_sha = ?2,
+                 SET head_sha = COALESCE(?2, head_sha),
                      verify_status = 'none',
                      verify_sha = NULL,
                      verify_receipt_id = NULL,
                      status = ?3,
                      updated_at = ?4
                  WHERE id = ?1",
-                params![parent.id, new_head_sha, next_status, now],
+                params![parent.id, new_head, next_status, now],
             )?;
         } else {
             tx.execute(
                 "UPDATE builds
-                 SET head_sha = ?2,
+                 SET head_sha = COALESCE(?2, head_sha),
                      status = ?3,
                      updated_at = ?4
                  WHERE id = ?1",
-                params![parent.id, new_head_sha, next_status, now],
+                params![parent.id, new_head, next_status, now],
             )?;
         }
 
@@ -2528,7 +2548,6 @@ impl Board {
             )
             .context("parent build missing after integration landing update")?;
 
-        tx.commit()?;
         Ok(IntegrationLandingUpdate {
             parent: updated_parent,
             previous_verify_status,

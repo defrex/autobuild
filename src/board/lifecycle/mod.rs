@@ -87,6 +87,8 @@ pub enum OutcomeCause {
     AssumedDead,
     Timeout,
     Liveness,
+    /// The build was merged while the turn ran (the finalizer cancelled it).
+    BuildMerged,
 }
 
 impl OutcomeCause {
@@ -98,6 +100,7 @@ impl OutcomeCause {
             Self::AssumedDead => "assumed-dead",
             Self::Timeout => "timeout",
             Self::Liveness => "liveness",
+            Self::BuildMerged => "build-merged",
         }
     }
 
@@ -109,6 +112,7 @@ impl OutcomeCause {
             "assumed-dead" => Some(Self::AssumedDead),
             "timeout" => Some(Self::Timeout),
             "liveness" => Some(Self::Liveness),
+            "build-merged" => Some(Self::BuildMerged),
             _ => None,
         }
     }
@@ -1160,6 +1164,8 @@ pub enum LaunchRefusal {
     },
     /// A runner override changed between the dispatch preview and the launch transaction.
     RunnerChanged,
+    /// The build is `merged` or `aborted` (launch serialization against finalization).
+    BuildFinished,
 }
 
 impl fmt::Display for LaunchRefusal {
@@ -1174,6 +1180,7 @@ impl fmt::Display for LaunchRefusal {
                 "claimed wakes changed before launch (stamped {stamped} of {expected})"
             ),
             Self::RunnerChanged => f.write_str("runner override changed before launch"),
+            Self::BuildFinished => f.write_str("build is merged or aborted"),
         }
     }
 }
@@ -1286,6 +1293,21 @@ impl Board {
         }
         if let Some(hold) = hold_blocks_launch_tx(&tx, spec.actor, spec.build_id)? {
             return Ok(Err(LaunchRefusal::Held(hold)));
+        }
+        // 1c. Launch serialization (forge.md §5.3): both this tx and the finalization commit are
+        // `BEGIN IMMEDIATE`, so either this launch's open row is visible to the cleanup gate or
+        // the build is already finished here and the launch is refused.
+        if let Some(bid) = spec.build_id {
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM builds WHERE id = ?1",
+                    params![bid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if matches!(status.as_deref(), Some("merged" | "aborted")) {
+                return Ok(Err(LaunchRefusal::BuildFinished));
+            }
         }
         let effective = match &spec.capture {
             Some(c) => {
@@ -1900,6 +1922,9 @@ fn apply_specialist_outcome_tx(
     };
 
     let result_summary = match (outcome, cause) {
+        (TurnOutcome::Interrupted, Some(OutcomeCause::BuildMerged)) => {
+            Some("build merged".to_string())
+        }
         (TurnOutcome::Interrupted, Some(c)) => Some(format!("interrupted: {c}")),
         (TurnOutcome::Interrupted, None) => Some("interrupted".to_string()),
         (TurnOutcome::TimedOut, _) => Some(format!(
@@ -1917,7 +1942,12 @@ fn apply_specialist_outcome_tx(
         Plan::Terminal { notice, .. } => notice.clone(),
         _ => None,
     };
+    // A build that merged or aborted while the turn ran gets no successor, no
+    // `specialist_done` wake and no "resumes automatically" notice (forge.md §5.3).
     let (status, successor) = match decided {
+        _ if cause == Some(OutcomeCause::BuildMerged) && outcome == TurnOutcome::Interrupted => {
+            ("interrupted", None)
+        }
         Plan::Successor { .. } if build_finished => ("cancelled", None),
         Plan::Successor {
             status,
@@ -1961,7 +1991,7 @@ fn apply_specialist_outcome_tx(
             )?;
             summary.successor_job_id = Some(successor_id);
             summary.successor_mode = Some(mode.as_str());
-        } else if status != "cancelled" {
+        } else if status != "cancelled" && !build_finished {
             // Terminal attempt: fallback summary if the specialist did not report, then exactly
             // one `specialist_done` wake.
             let since = plan

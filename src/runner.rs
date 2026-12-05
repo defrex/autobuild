@@ -214,6 +214,9 @@ pub enum CancelReason {
     Timeout,
     /// Director liveness kill (`timed_out=true`, `cancel: liveness`).
     Liveness,
+    /// The build was merged; the finalizer's cleanup gate cancels its turns
+    /// (`interrupted: build-merged`).
+    BuildFinalized,
 }
 
 /// A cancellation request: the reason plus an optional drain deadline that bounds the
@@ -1215,6 +1218,7 @@ fn run_turn_process<W: Write + Send + 'static>(
         Some(CancelReason::LeaseLost) => (false, Some("lease-lost"), None),
         Some(CancelReason::Timeout) => (true, None, (!wall_clock_expired).then_some("timeout")),
         Some(CancelReason::Liveness) => (true, None, Some("liveness")),
+        Some(CancelReason::BuildFinalized) => (false, Some("build-merged"), None),
     };
     let exit_code = if timed_out {
         124

@@ -212,6 +212,12 @@ pub struct MergeApproveResponse {
     pub parent_build_slug: Option<String>,
     pub parent_verify_invalidated: bool,
     pub parent_update_error: Option<String>,
+    /// Cleanup was deferred because a turn for the build is still open (forge.md §5.3).
+    #[serde(default)]
+    pub cleanup_deferred: bool,
+    /// This call resumed an incomplete finalization journal.
+    #[serde(default)]
+    pub resumed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -2004,6 +2010,7 @@ impl Service {
         if build.status == "aborted" {
             bail!("cannot merge `{}`: build is aborted", build.slug);
         }
+        Self::refuse_held_turns(&board, &build)?;
 
         // Preflight active-children guard runs before worktree/receipt checks so parents
         // with stale verify receipts still report the actionable active-children error first.
@@ -2123,192 +2130,119 @@ impl Service {
             }
         };
 
-        let merge_outcome =
-            match board.mark_build_merged_with_unblocked(&build.id, &self.actor, &merged_sha) {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                    return Err(err);
-                }
-            };
-        let updated = merge_outcome.build;
-        let _ = git::remove_worktree(&self.repo_root, &wt);
-        let _ = git::delete_branch(&self.repo_root, &build.branch);
-        let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-
-        let mut notes = String::new();
-        if let Some(w) = waive_verify {
-            notes.push_str(&format!(" (verify waived by `{}`: {w})", self.actor));
-        }
-        if allow_active_children && !active_children.is_empty() {
-            let remaining = active_children
-                .iter()
-                .map(|c| c.slug.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            notes.push_str(&format!(
-                " (merged with `--allow-active-children` by `{}`; remaining active children: {remaining})",
-                self.actor
-            ));
-        }
-
         let receipt_id = receipt.as_ref().map(|r| r.id.clone());
-        let notice = format!(
-            "Merged `{}` into `{}` at `{}`.{notes}",
-            updated.slug,
-            updated.target_branch,
-            &merged_sha[..merged_sha.len().min(10)]
-        );
-        let _ = board.post_message("merges", None, &self.actor, &notice, &[]);
-        let _ = board.post_message(
-            &build_channel_id(&updated.slug),
-            None,
-            &self.actor,
-            &notice,
-            &[],
-        );
-
-        let mut parent_build_slug = None;
-        let mut parent_verify_invalidated = false;
-        let mut parent_update_error = None;
-
-        if let Some(parent) = parent_build {
-            parent_build_slug = Some(parent.slug.clone());
-            match self.notify_parent_integration_landing(
-                &mut board,
-                &parent,
-                &updated.slug,
-                &merged_sha,
-            ) {
-                Ok(invalidated) => {
-                    parent_verify_invalidated = invalidated;
-                }
-                Err(err) => {
-                    let warning = format!(
-                        "Warning: child `{}` merged into `{}` at `{}`, but updating/notifying parent integration build `{}` failed: {}",
-                        updated.slug,
-                        updated.target_branch,
-                        &merged_sha[..merged_sha.len().min(10)],
-                        parent.slug,
-                        err
-                    );
-                    let _ = board.post_message("merges", None, "system", &warning, &[]);
-                    parent_update_error = Some(err.to_string());
-                }
-            }
-        }
-
-        // Best-effort #intake notifications for any downstream local tickets unblocked by this
-        // merge run strictly after cleanup, #merges/#build-<slug> notices, and parent integration
-        // updates so an intake failure can never disrupt a landed merge.
-        for dep in &merge_outcome.newly_unblocked {
-            self.sync_intake_announcement(&mut board, dep, Some(false), "system");
-        }
-
-        let mut warnings = Vec::new();
-        if self.uses_external_ticket_source()
-            && let Some(tid) = updated.ticket_id.as_deref()
-        {
-            let update_params = TicketUpdateParams {
-                id: tid.to_string(),
-                status: Some("done".to_string()),
-                ..TicketUpdateParams::default()
-            };
-            match self
-                .ticket_adapter_client()
-                .and_then(|client| client.update(&update_params))
-            {
-                Ok(res) => {
-                    if let Ok(done_ticket) = wire_ticket_to_board(
-                        res.ticket,
-                        &self.config.tickets.source,
-                        &self.config.base_branch,
-                    ) {
-                        let _ = board.upsert_mirrored_ticket(&done_ticket);
-                    }
-                }
-                Err(err) => {
-                    let warning = format!(
-                        "build `{}` merged into `{}` at `{}`, but transitioning external ticket `{tid}` to `done` failed: {err:#}",
-                        updated.slug,
-                        updated.target_branch,
-                        &merged_sha[..merged_sha.len().min(10)]
-                    );
-                    let _ = board.post_message(
-                        "merges",
-                        None,
-                        "system",
-                        &format!("Warning: {warning}"),
-                        &[],
-                    );
-                    warnings.push(warning);
-                }
-            }
-        }
-
-        Ok(MergeApproveResponse {
-            build: updated,
-            merged_sha,
-            target_branch: build.target_branch,
-            receipt_id,
+        let approval = crate::board::finalize::ApprovalContext {
+            receipt_id: receipt_id.clone(),
             waived_reason: waive_verify.map(ToString::to_string),
-            parent_build_slug,
-            parent_verify_invalidated,
-            parent_update_error,
-            warnings,
-        })
+            waived_by: waive_verify.map(|_| self.actor.clone()),
+            allow_active_children: (allow_active_children && !active_children.is_empty()).then(
+                || crate::board::finalize::AllowActiveChildren {
+                    actor: self.actor.clone(),
+                    remaining: active_children.iter().map(|c| c.slug.clone()).collect(),
+                },
+            ),
+        };
+        let request = crate::finalize::FinalizeRequest {
+            source: crate::board::finalize::FinalizeSource::LocalMerge,
+            actor: self.actor.clone(),
+            summary: "Merged into target branch".to_string(),
+            shas: crate::finalize::FinalizeShas {
+                merged_sha: Some(merged_sha.clone()),
+                sha_kind: crate::board::finalize::ShaKind::LocalMergeCommit,
+                approved_sha: Some(merged_sha.clone()),
+            },
+            pr_backed: false,
+            pr_number: None,
+            merged_by: None,
+            approval,
+        };
+        let gate = crate::finalize::CliGate;
+        let ctx = crate::finalize::FinalizeCtx::cli(&gate);
+        let outcome = match crate::finalize::finalize_merged_build(
+            &mut board,
+            self.finalize_env(),
+            &build.slug,
+            &request,
+            &ctx,
+        ) {
+            Ok(crate::board::forge::Guarded::Done(o)) => o,
+            Ok(crate::board::forge::Guarded::Fenced) => unreachable!("unguarded finalization"),
+            Err(err) => {
+                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                return Err(err);
+            }
+        };
+        let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+        Ok(self.merge_response_from_outcome(outcome, &build.target_branch, merged_sha))
     }
 
-    fn notify_parent_integration_landing(
-        &self,
-        board: &mut Board,
-        parent: &Build,
-        child_slug: &str,
-        merged_sha: &str,
-    ) -> Result<bool> {
-        let landing = board.record_integration_child_merged(&parent.id, merged_sha)?;
-        let short_sha = &merged_sha[..merged_sha.len().min(10)];
-        let mut parts = vec![format!(
-            "@lead:{} Child build `{child_slug}` merged into `{}` at `{short_sha}` ({}/{} child builds landed).",
-            parent.slug, parent.branch, landing.landed_children, landing.total_children
-        )];
-        if landing.verify_invalidated {
-            parts.push(format!(
-                "Previous verification (`{}`) is now stale and has been reset (`verify_status` -> `none`).",
-                landing.previous_verify_status
-            ));
+    /// A12 held-turn guard: refuses a merge while the build, or the active parent whose
+    /// worktree the landing writes or syncs, has an unreconciled orphaned turn.
+    pub(crate) fn refuse_held_turns(board: &Board, build: &Build) -> Result<()> {
+        let mut scoped = vec![build.clone()];
+        if let Some(parent) =
+            board.get_active_build_by_branch(&build.target_branch, Some(&build.id))?
+        {
+            scoped.push(parent);
         }
-        parts.push(
-            "Any in-flight review, verification, or acceptance run in the parent worktree is now stale and must be re-run against the new integrated HEAD."
-                .to_string(),
-        );
-        if !landing.active_children.is_empty() {
-            parts.push(format!(
-                "Remaining active child build(s): {}.",
-                landing.active_children.join(", ")
-            ));
-        } else {
-            parts.push(
-                "All child builds have settled. Run `ab verify` plus integration code review and acceptance testing on the integrated HEAD before requesting final merge in `#merges`."
-                    .to_string(),
-            );
+        for b in scoped {
+            if let Some(t) = board
+                .held_turns(crate::board::lifecycle::HoldScope::Build(&b.id))?
+                .into_iter()
+                .next()
+            {
+                bail!(
+                    "unreconciled orphaned turn {} ({}) on `{}`; see #escalations or run `ab build reconcile`",
+                    t.id,
+                    t.actor,
+                    b.slug
+                );
+            }
         }
+        Ok(())
+    }
 
-        let parent_ch = build_channel_id(&parent.slug);
-        if board.get_channel(&parent_ch)?.is_none() {
-            bail!("parent build channel `#{parent_ch}` does not exist");
+    pub(crate) fn finalize_env(&self) -> crate::finalize::FinalizeEnv<'_> {
+        crate::finalize::FinalizeEnv {
+            repo_root: &self.repo_root,
+            config: &self.config,
         }
-        board.post_message(
-            &parent_ch,
-            None,
-            &self.actor,
-            &parts.join(" "),
-            &[Attachment {
-                kind: "commit".to_string(),
-                reference: merged_sha.to_string(),
-            }],
-        )?;
-        Ok(landing.verify_invalidated)
+    }
+
+    /// Renders a `MergeApproveResponse` from a finalization outcome (durable journal facts).
+    fn merge_response_from_outcome(
+        &self,
+        outcome: crate::finalize::FinalizeOutcome,
+        target_branch: &str,
+        fallback_sha: String,
+    ) -> MergeApproveResponse {
+        let approval = outcome
+            .journal
+            .as_ref()
+            .map(|j| j.approval.clone())
+            .unwrap_or_default();
+        let merged_sha = outcome
+            .journal
+            .as_ref()
+            .and_then(|j| j.merged_sha.clone())
+            .unwrap_or(fallback_sha);
+        let cleanup_deferred = matches!(
+            outcome.cleanup,
+            Some(crate::finalize::CleanupReport::Deferred { .. })
+        );
+        MergeApproveResponse {
+            build: outcome.build,
+            merged_sha,
+            target_branch: target_branch.to_string(),
+            receipt_id: approval.receipt_id,
+            waived_reason: approval.waived_reason,
+            parent_build_slug: outcome.parent_build_slug,
+            parent_verify_invalidated: outcome.parent_verify_invalidated,
+            parent_update_error: outcome.parent_update_error,
+            cleanup_deferred,
+            resumed: outcome.resumed,
+            warnings: outcome.warnings,
+        }
     }
 }
 
