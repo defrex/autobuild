@@ -41,6 +41,7 @@ use crate::tickets::protocol::AdapterEvent;
 use crate::tickets::{convert_snapshot_tickets, wire_ticket_to_board};
 
 pub mod lifecycle;
+pub mod orphan;
 
 use lifecycle::{
     Acquired, Deadline, LEASE_RENEW_INTERVAL, LeaseKeeper, SHUTDOWN_DRAIN, ShutdownSignal,
