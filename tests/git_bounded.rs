@@ -1,0 +1,442 @@
+//! Phase 8 (T-63): bounded Git subprocesses, the worktree `flock`, and remote target sync.
+//! All subprocesses are local and controlled; nothing touches the network.
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use autobuild::git::{
+    self, BoundedGit, FetchOutcome, FfResult, InheritLock, SyncMode, run_bounded, run_git_bounded,
+};
+use autobuild::worktree_lock::WorktreeLock;
+
+fn sh(dir: &Path, script: &str) {
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{script}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn write_script(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Dead = gone or a zombie (an orphan zombie is reaped by init shortly).
+fn pid_dead(pid: i32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        Err(_) => {
+            // Non-Linux fallback.
+            // SAFETY: signal 0 only probes existence.
+            unsafe { libc::kill(pid, 0) != 0 }
+        }
+    }
+}
+
+fn wait_dead(pid: i32, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if pid_dead(pid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    pid_dead(pid)
+}
+
+fn wait_for_file(path: &Path, within: Duration) -> String {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Ok(s) = fs::read_to_string(path)
+            && s.ends_with('\n')
+        {
+            return s;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn pids(s: &str) -> Vec<i32> {
+    s.split_whitespace().map(|p| p.parse().unwrap()).collect()
+}
+
+/// A repo whose `origin` is `ssh://ab-test.invalid/x` with `core.sshCommand` = a script that
+/// records its pid and a `sleep 300` child's pid, then waits forever.
+fn hanging_ssh_repo(tmp: &Path) -> (PathBuf, PathBuf) {
+    let repo = tmp.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git commit -q --allow-empty -m init",
+    );
+    let marker = tmp.join("ssh.pids");
+    let script = tmp.join("fake-ssh.sh");
+    write_script(
+        &script,
+        &format!(
+            "#!/bin/sh\nsleep 300 &\necho \"$$ $!\" > {}\nwait\n",
+            marker.display()
+        ),
+    );
+    sh(
+        &repo,
+        &format!(
+            "git remote add origin ssh://ab-test.invalid/x && git config core.sshCommand {}",
+            script.display()
+        ),
+    );
+    (repo, marker)
+}
+
+#[test]
+fn bounded_fetch_times_out_and_kills_the_process_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, marker) = hanging_ssh_repo(tmp.path());
+    let started = Instant::now();
+    let out = git::fetch_origin_branch(&repo, "main", BoundedGit::new(Duration::from_secs(1)));
+    let elapsed = started.elapsed();
+    assert_eq!(out, FetchOutcome::TimedOut);
+    assert!(elapsed < Duration::from_millis(3500), "{elapsed:?}");
+    let ps = pids(&wait_for_file(&marker, Duration::from_secs(1)));
+    assert_eq!(ps.len(), 2);
+    for p in ps {
+        assert!(wait_dead(p, Duration::from_secs(2)), "pid {p} survived");
+    }
+}
+
+#[test]
+fn bounded_fetch_honours_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, marker) = hanging_ssh_repo(tmp.path());
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = Arc::clone(&stop);
+    let setter = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        s2.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let out = git::fetch_origin_branch(
+        &repo,
+        "main",
+        BoundedGit::new(Duration::from_secs(60)).with_stop(Some(&stop)),
+    );
+    let elapsed = started.elapsed();
+    setter.join().unwrap();
+    assert_eq!(out, FetchOutcome::Stopped);
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+    if let Ok(s) = fs::read_to_string(&marker) {
+        for p in pids(&s) {
+            assert!(wait_dead(p, Duration::from_secs(2)), "pid {p} survived");
+        }
+    }
+}
+
+#[test]
+fn bounded_large_output_does_not_deadlock_and_is_capped() {
+    let tmp = tempfile::tempdir().unwrap();
+    sh(tmp.path(), "git init -q");
+    let out = run_git_bounded(
+        tmp.path(),
+        &["-c", "alias.x=!yes | head -c 10000000", "x"],
+        BoundedGit::new(Duration::from_secs(30)),
+    )
+    .unwrap();
+    assert!(out.success(), "{out:?}");
+    assert!(out.stdout.len() <= 64 * 1024, "{}", out.stdout.len());
+    assert!(out.stdout.contains("bytes omitted"));
+}
+
+/// The lock becomes acquirable within a short window. A concurrent `fork` in another test thread
+/// can briefly hold a copy of the (CLOEXEC) fd until its `exec`; contention there fails closed
+/// and is retried, exactly as in production.
+fn eventually_free(root: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if WorktreeLock::try_acquire(root, "parent").unwrap().is_some() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn lock_with_holder(root: &Path) -> InheritLock {
+    InheritLock {
+        lock: WorktreeLock::try_acquire(root, "parent").unwrap().unwrap(),
+        holder: "test".to_string(),
+    }
+}
+
+/// R4-2: the lock follows the inherited fd through the production spawn/drop path. The executor
+/// drops its own fd (close only, never `LOCK_UN`), so the child and grandchild are the holders.
+#[test]
+fn worktree_lock_is_held_by_the_inheriting_process_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let pidfile = root.join("grandchild.pid");
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(format!("sleep 30 & echo $! > {}; wait", pidfile.display()));
+    let mut child = git::bounded::spawn_with_inherited_lock(cmd, lock_with_holder(root)).unwrap();
+    let grandchild: i32 = wait_for_file(&pidfile, Duration::from_secs(5))
+        .trim()
+        .parse()
+        .unwrap();
+
+    // The executor's fd is closed: a fresh open in this process still conflicts.
+    assert!(WorktreeLock::try_acquire(root, "parent").unwrap().is_none());
+    let diag = WorktreeLock::read_diag(root, "parent").unwrap();
+    assert_eq!(diag.pid, child.id());
+
+    // Kill only the leader: the grandchild still holds the description.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(WorktreeLock::try_acquire(root, "parent").unwrap().is_none());
+
+    // Kill the grandchild: the last holder is gone, the kernel releases the lock.
+    // SAFETY: plain signal to a pid we spawned (indirectly).
+    unsafe {
+        libc::kill(grandchild, libc::SIGKILL);
+    }
+    assert!(wait_dead(grandchild, Duration::from_secs(5)));
+    assert!(eventually_free(root), "lock never released");
+}
+
+#[test]
+fn bounded_timeout_kills_lock_holding_group_and_frees_the_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg("sleep 30 & sleep 30; wait");
+    let started = Instant::now();
+    let out = run_bounded(
+        cmd,
+        BoundedGit::new(Duration::from_secs(1)),
+        Some(lock_with_holder(root)),
+    )
+    .unwrap();
+    assert!(out.timed_out);
+    assert!(started.elapsed() < Duration::from_millis(3500));
+    assert!(
+        eventually_free(root),
+        "the whole group was killed, so the lock is free once it returns"
+    );
+}
+
+#[test]
+fn spawn_failure_is_propagated_and_releases_the_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cmd = Command::new(root.join("does-not-exist"));
+    let err = run_bounded(
+        cmd,
+        BoundedGit::new(Duration::from_secs(1)),
+        Some(lock_with_holder(root)),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("failed to spawn"), "{err:#}");
+    assert!(eventually_free(root));
+}
+
+// --- sync_target_from_origin -------------------------------------------------------------------
+
+struct Origin {
+    _tmp: tempfile::TempDir,
+    bare: PathBuf,
+    repo: PathBuf,
+    pusher: PathBuf,
+}
+
+/// `repo` (main checkout on `main`) cloned from a bare `origin`; `pusher` is a second clone used
+/// to move `origin/main` ahead.
+fn origin_repo() -> Origin {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    sh(
+        &seed,
+        &format!(
+            "git init -q -b main && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init && git clone -q --bare . {}",
+            bare.display()
+        ),
+    );
+    let repo = tmp.path().join("repo");
+    let pusher = tmp.path().join("pusher");
+    sh(
+        tmp.path(),
+        &format!(
+            "git clone -q {b} {r} && git clone -q {b} {p}",
+            b = bare.display(),
+            r = repo.display(),
+            p = pusher.display()
+        ),
+    );
+    Origin {
+        _tmp: tmp,
+        bare,
+        repo,
+        pusher,
+    }
+}
+
+fn push_ahead(o: &Origin) -> String {
+    sh(
+        &o.pusher,
+        "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m ahead && git push -q origin main",
+    );
+    git_out(&o.pusher, &["rev-parse", "HEAD"])
+}
+
+fn sync(repo: &Path, mode: SyncMode) -> git::TargetSync {
+    git::sync_target_from_origin(
+        repo,
+        "main",
+        mode,
+        BoundedGit::new(Duration::from_secs(20)),
+        &mut || Ok(true),
+    )
+    .unwrap()
+}
+
+#[test]
+fn sync_fast_forwards_checked_out_clean_target() {
+    let o = origin_repo();
+    let tip = push_ahead(&o);
+    let s = sync(&o.repo, SyncMode::StartPoint);
+    assert_eq!(s.start_point, tip);
+    assert!(
+        matches!(s.local_ff, FfResult::FastForwarded { .. }),
+        "{:?}",
+        s.local_ff
+    );
+    assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+    assert_eq!(git_out(&o.repo, &["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn sync_fast_forwards_target_not_checked_out_with_cas_update_ref() {
+    let o = origin_repo();
+    sh(&o.repo, "git checkout -q -b other");
+    let tip = push_ahead(&o);
+    let s = sync(&o.repo, SyncMode::RefreshOnly);
+    assert!(
+        matches!(s.local_ff, FfResult::FastForwarded { .. }),
+        "{:?}",
+        s.local_ff
+    );
+    assert_eq!(git_out(&o.repo, &["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn sync_dirty_checkout_roots_on_origin_but_leaves_local_behind() {
+    let o = origin_repo();
+    let before = git_out(&o.repo, &["rev-parse", "main"]);
+    fs::write(o.repo.join("dirty.txt"), "x").unwrap();
+    let tip = push_ahead(&o);
+    let s = sync(&o.repo, SyncMode::StartPoint);
+    assert_eq!(s.start_point, tip);
+    assert!(
+        matches!(s.local_ff, FfResult::LeftBehind(_)),
+        "{:?}",
+        s.local_ff
+    );
+    assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
+    assert_eq!(git_out(&o.repo, &["rev-parse", "main"]), before);
+}
+
+#[test]
+fn sync_diverged_and_local_ahead_keep_local() {
+    let o = origin_repo();
+    sh(
+        &o.repo,
+        "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m local",
+    );
+    let local = git_out(&o.repo, &["rev-parse", "main"]);
+    let s = sync(&o.repo, SyncMode::StartPoint);
+    assert_eq!(s.local_ff, FfResult::LocalAhead);
+    assert_eq!(s.start_point, "main");
+    push_ahead(&o);
+    let s = sync(&o.repo, SyncMode::StartPoint);
+    assert_eq!(s.local_ff, FfResult::Diverged);
+    assert_eq!(s.start_point, "main");
+    assert!(s.warnings[0].contains("diverged"), "{:?}", s.warnings);
+    assert_eq!(git_out(&o.repo, &["rev-parse", "main"]), local);
+}
+
+#[test]
+fn sync_unreachable_or_missing_origin_warns_and_uses_local_fast() {
+    let o = origin_repo();
+    sh(&o.repo, "git remote set-url origin /nonexistent/path");
+    let started = Instant::now();
+    let s = sync(&o.repo, SyncMode::StartPoint);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(matches!(s.fetch, FetchOutcome::Failed(_)), "{:?}", s.fetch);
+    assert_eq!(s.start_point, "main");
+    assert_eq!(s.warnings.len(), 1);
+
+    sh(&o.repo, "git remote remove origin");
+    let s = sync(&o.repo, SyncMode::StartPoint);
+    assert_eq!(s.fetch, FetchOutcome::NoRemote);
+    assert_eq!(s.start_point, "main");
+    assert!(
+        s.warnings[0].contains("no `origin` remote"),
+        "{:?}",
+        s.warnings
+    );
+    let _ = &o.bare;
+}
+
+#[test]
+fn sync_unauthorized_never_moves_the_local_branch() {
+    let o = origin_repo();
+    let before = git_out(&o.repo, &["rev-parse", "main"]);
+    push_ahead(&o);
+    let s = git::sync_target_from_origin(
+        &o.repo,
+        "main",
+        SyncMode::RefreshOnly,
+        BoundedGit::new(Duration::from_secs(20)),
+        &mut || Ok(false),
+    )
+    .unwrap();
+    assert_eq!(s.local_ff, FfResult::Unauthorized);
+    assert_eq!(git_out(&o.repo, &["rev-parse", "main"]), before);
+}
