@@ -165,6 +165,10 @@ pub struct RuntimeConfig {
     pub turn_timeout_seconds: u64,
     pub poll_interval_ms: u64,
     pub lease_ttl_seconds: i64,
+    /// Resume native CLI sessions of timed-out / interrupted turns (ADR 010).
+    pub resume_interrupted: bool,
+    /// Maximum consecutive resumes in one chain (`0` disables resume).
+    pub max_resume_chain: u32,
 }
 
 impl Default for RuntimeConfig {
@@ -175,6 +179,8 @@ impl Default for RuntimeConfig {
             turn_timeout_seconds: 1800,
             poll_interval_ms: 300,
             lease_ttl_seconds: 3600,
+            resume_interrupted: true,
+            max_resume_chain: 3,
         }
     }
 }
@@ -265,6 +271,8 @@ const KNOWN_RUNTIME_KEYS: &[&str] = &[
     "turn_timeout_seconds",
     "poll_interval_ms",
     "lease_ttl_seconds",
+    "resume_interrupted",
+    "max_resume_chain",
 ];
 const KNOWN_UI_KEYS: &[&str] = &["tui", "web", "host", "port"];
 const KNOWN_TICKETS_KEYS: &[&str] = &[

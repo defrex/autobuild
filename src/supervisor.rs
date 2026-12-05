@@ -11,20 +11,24 @@ use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use crate::board::failover::{DirectorFailure, LeadFailure, TurnCompletion};
+use crate::board::lifecycle::{
+    Classified, CompletionInput, CompletionResult, LaunchRefusal, LaunchSpec, ProcessIdentity,
+    PromptDelivery, ResumeContext, SessionSource, SpecialistLaunch, TurnOutcome,
+};
 use crate::board::overrides::LaunchRequest;
 use crate::board::{
     Board, Build, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, SpecialistJob,
     build_channel_id, new_turn_id, now_rfc3339, turn_transcript_rel_path,
 };
 use crate::config::{
-    CONFIG_FILE, Config, DirectorMode, TicketsConfig, artifacts_dir, board_db_path,
-    config_warnings_from_bytes,
+    CONFIG_FILE, Config, DirectorMode, ResolvedRoleRunner, TicketsConfig, artifacts_dir,
+    board_db_path, config_warnings_from_bytes,
 };
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
-    CancelReason, TurnControl, TurnOutput, TurnRequest, compose_lead_prompt,
-    compose_reactive_director_prompt, compose_specialist_prompt, is_shutdown_interruption,
-    run_headless_turn_with,
+    CancelReason, TurnControl, TurnOutput, TurnRequest, adapter_supports_resume,
+    compose_lead_prompt, compose_reactive_director_prompt, compose_specialist_prompt,
+    fresh_launch_mode, is_shutdown_interruption, run_headless_turn_with,
 };
 use crate::runner_overrides::EffectiveRunner;
 use crate::stream::{
@@ -547,6 +551,47 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Resume pre-check inputs for the next turn on `runner` in `workdir`.
+    fn resume_context(&self, runner: &ResolvedRoleRunner, workdir: &Path) -> ResumeContext {
+        ResumeContext {
+            runner: runner.runner.clone(),
+            model: runner.model.clone(),
+            adapter_supports_resume: adapter_supports_resume(runner),
+            workdir_exists: workdir.is_dir(),
+            resume_interrupted: self.config.runtime.resume_interrupted,
+            max_resume_chain: self.config.runtime.max_resume_chain,
+        }
+    }
+
+    /// Wires the guarded `on_spawn` (process identity) and `session_sink` (mid-turn session
+    /// capture) hooks for a turn. Hook failures are logged; reconciliation backfills.
+    fn install_turn_hooks(&self, ctl: &mut TurnControl, db_path: &Path, turn_id: &str) {
+        let holder = self.holder.clone();
+        let path = db_path.to_path_buf();
+        let tid = turn_id.to_string();
+        let log_sink = self.log_sink.clone();
+        ctl.on_spawn = Some(Arc::new(move |identity: &ProcessIdentity| {
+            let mut b = Board::open_and_init(&path)?;
+            if !b.record_turn_process(&tid, identity, holder.as_deref())? {
+                anyhow::bail!("fenced or finalized before the process identity was recorded");
+            }
+            Ok(())
+        }));
+        let holder = self.holder.clone();
+        let path = db_path.to_path_buf();
+        let tid = turn_id.to_string();
+        ctl.session_sink = Some(Arc::new(move |session: &str| {
+            let res = Board::open_and_init(&path).and_then(|mut b| {
+                b.set_turn_session_id(&tid, session, SessionSource::Observed, holder.as_deref())
+            });
+            if let Err(err) = res {
+                log_sink.log(format!(
+                    "[ab up] failed to persist session for turn `{tid}` (reconciliation will backfill): {err:#}"
+                ));
+            }
+        }));
+    }
+
     /// Registers a worker turn. A worker started after shutdown began is cancelled at once.
     fn begin_worker(&self, turn_id: &str) -> (WorkerGuard, TurnControl, Arc<AtomicBool>) {
         let ctl = TurnControl::default();
@@ -734,22 +779,6 @@ impl Supervisor {
             }
 
             let write_lease_key = format!("worktree-write:{}", build.slug);
-            if job.write_access {
-                let lease_ttl = self.turn_lease_ttl_seconds()?;
-                let got = board.acquire_lease(&write_lease_key, &job.id, lease_ttl)?;
-                if !got {
-                    continue;
-                }
-            }
-
-            if !board.mark_specialist_running(&job.id)? {
-                if job.write_access {
-                    let _ = board.release_lease(&write_lease_key, Some(&job.id));
-                }
-                continue;
-            }
-
-            let _ = board.increment_build_turns(&build.id)?;
             let ch_id = build_channel_id(&build.slug);
             let channel = board.get_channel(&ch_id)?;
             let recent = board.read_messages(Some(&ch_id), job.thread_id, None, 25)?;
@@ -764,27 +793,53 @@ impl Supervisor {
             )?;
 
             let actor = format!("{}:{}", job.role, build.slug);
-            let config_runner = self.config.resolve_role(&job.role);
+            let runner_cfg = self.config.resolve_role(&job.role);
+            let mode = fresh_launch_mode(&runner_cfg);
             let turn_id = new_turn_id();
             let transcript_rel = turn_transcript_rel_path(&turn_id);
-            let capture = match board.begin_turn_launch(&LaunchRequest {
+            let mut delivery = PromptDelivery::new();
+            delivery.launch_hwm = Some(last_msg_before);
+            let lease_ttl = self.turn_lease_ttl_seconds()?;
+            let launch_session = mode.launch_session_id().map(str::to_string);
+            let spec = LaunchSpec {
                 turn_id: &turn_id,
                 actor: &actor,
                 build_id: Some(&build.id),
-                role: &job.role,
-                transcript_rel: &transcript_rel,
-                config_runner: &config_runner,
-            }) {
-                Ok(c) => c,
-                Err(err) => {
-                    self.abandon_specialist_launch(&mut board, &build, &job, &err);
+                runner: &runner_cfg.runner,
+                model: runner_cfg.model.as_deref(),
+                transcript_path: &transcript_rel,
+                supervisor_holder: self.holder.as_deref(),
+                lease_holder: None,
+                resumed_from_turn_id: None,
+                runner_session_id: launch_session.as_deref(),
+                session_source: launch_session.as_ref().map(|_| SessionSource::Preassigned),
+                prompt_delivery: Some(&delivery),
+                claimed_wake_ids: &[],
+                specialist: Some(SpecialistLaunch {
+                    job_id: &job.id,
+                    write_lease: job
+                        .write_access
+                        .then_some((write_lease_key.as_str(), lease_ttl)),
+                }),
+            };
+            let turn_run = match board.launch_turn(&spec)? {
+                Ok(turn) => turn,
+                Err(LaunchRefusal::Fenced) => {
+                    self.log_sink
+                        .log("[ab up] fenced: skipped specialist launch (supervisor lease lost)");
+                    break;
+                }
+                Err(LaunchRefusal::Held(hold)) => {
+                    self.log_sink.log(format!(
+                        "[ab up] specialist `{actor}` ({}) waits: held orphaned turn {} ({})",
+                        job.id, hold.turn_id, hold.reason
+                    ));
                     continue;
                 }
+                Err(_) => continue,
             };
-            let turn_run = capture.turn_run;
-            let override_scope = capture.effective.override_scope().map(str::to_string);
-            let runner_cfg = capture.effective.runner;
 
+            let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
             let req = TurnRequest {
                 turn_id: turn_run.id.clone(),
                 actor: actor.clone(),
@@ -797,22 +852,20 @@ impl Supervisor {
                 prompt,
                 runner: runner_cfg,
                 timeout_seconds: self.config.runtime.turn_timeout_seconds,
-                override_scope,
+                override_scope: turn_run.override_scope.clone(),
                 process_registry: Some(Arc::clone(&self.process_registry)),
             };
 
-            let worker = self.begin_worker(&turn_run.id);
+            let (worker_guard, mut ctl, fenced) = self.begin_worker(&turn_run.id);
+            ctl.mode = mode;
+            self.install_turn_hooks(&mut ctl, &db_path, &turn_run.id);
             let db_path_clone = db_path.clone();
-            let build_slug = build.slug.clone();
             let job_id = job.id.clone();
-            let job_role = job.role.clone();
-            let job_thread = job.thread_id;
-            let job_write = job.write_access;
+            let holder = self.holder.clone();
             let log_sink = self.log_sink.clone();
 
             log_sink.log(format!("[ab up] spawning specialist `{actor}` ({job_id})"));
             thread::spawn(move || {
-                let (worker_guard, ctl, fenced) = worker;
                 let res = run_headless_turn_with(&req, &ctl);
                 if fenced.load(Ordering::SeqCst) {
                     log_sink.log(format!(
@@ -822,161 +875,13 @@ impl Supervisor {
                     drop(worker_guard);
                     return;
                 }
-                match Board::open_and_init(&db_path_clone) {
-                    Ok(mut b) => {
-                        if job_write
-                            && let Err(err) = b.release_lease(
-                                &format!("worktree-write:{build_slug}"),
-                                Some(&job_id),
-                            )
-                        {
-                            log_sink.log(format!(
-                                "[ab up] failed to release worktree-write lease for `{job_id}`: {err:#}"
-                            ));
-                        }
-                        let ch = build_channel_id(&build_slug);
-                        let wake_msg_id: Option<i64> = match res {
-                            Ok(out) => {
-                                let ok = out.exit_code == 0 && !out.timed_out;
-                                if let Err(err) = b.finish_turn_run(
-                                    &turn_run.id,
-                                    Some(out.exit_code),
-                                    out.duration_ms,
-                                    Some(&out.transcript_rel_path),
-                                    Some(&out.usage),
-                                ) {
-                                    log_sink.log(format!(
-                                        "[ab up] failed to finish turn_run `{}`: {err:#}",
-                                        turn_run.id
-                                    ));
-                                }
-                                if let Err(err) = b.finish_specialist_job(
-                                    &job_id,
-                                    ok,
-                                    Some(out.exit_code),
-                                    Some(&out.transcript_rel_path),
-                                    Some(&out.tail_excerpt),
-                                ) {
-                                    log_sink.log(format!(
-                                        "[ab up] failed to finish specialist_job `{job_id}`: {err:#}"
-                                    ));
-                                }
-                                // Check via SQL whether the specialist posted to the build channel
-                                // since launch; if not, post a fallback summary.
-                                // Note: actor identity is `role:slug`, so overlapping `--force`
-                                // jobs of the same role share an author and cannot be attributed
-                                // per-job by author alone.
-                                match b.latest_message_id_by_author_since(
-                                    &ch,
-                                    &actor,
-                                    last_msg_before,
-                                ) {
-                                    Ok(Some(msg_id)) => Some(msg_id),
-                                    Ok(None) => {
-                                        let status_str = if out.timed_out {
-                                            "TIMED OUT".to_string()
-                                        } else if ok {
-                                            "completed".to_string()
-                                        } else {
-                                            format!("failed (exit {})", out.exit_code)
-                                        };
-                                        let excerpt = if out.tail_excerpt.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!("\n\n```\n{}\n```", out.tail_excerpt)
-                                        };
-                                        match b.post_message_with_options(
-                                            &ch,
-                                            job_thread,
-                                            "system",
-                                            &format!(
-                                                "Specialist `{job_role}` ({job_id}) {status_str}. Transcript: `.autobuild/artifacts/{}`{excerpt}",
-                                                out.transcript_rel_path
-                                            ),
-                                            &[],
-                                            PostOptions {
-                                                suppress_lead_wake: true,
-                                                ..PostOptions::default()
-                                            },
-                                        ) {
-                                            Ok(msg) => Some(msg.id),
-                                            Err(err) => {
-                                                log_sink.log(format!(
-                                                    "[ab up] failed to post fallback summary for `{job_id}`: {err:#}"
-                                                ));
-                                                None
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        log_sink.log(format!(
-                                            "[ab up] failed to query specialist report for `{job_id}`: {err:#}"
-                                        ));
-                                        None
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                if let Err(e) =
-                                    b.finish_turn_run(&turn_run.id, Some(-1), 0, None, None)
-                                {
-                                    log_sink.log(format!(
-                                        "[ab up] failed to finish turn_run `{}`: {e:#}",
-                                        turn_run.id
-                                    ));
-                                }
-                                if let Err(e) = b.finish_specialist_job(
-                                    &job_id,
-                                    false,
-                                    Some(-1),
-                                    None,
-                                    Some(&err.to_string()),
-                                ) {
-                                    log_sink.log(format!(
-                                        "[ab up] failed to finish specialist_job `{job_id}`: {e:#}"
-                                    ));
-                                }
-                                match b.post_message_with_options(
-                                    &ch,
-                                    job_thread,
-                                    "system",
-                                    &format!(
-                                        "Specialist `{job_role}` ({job_id}) failed to launch: {err}"
-                                    ),
-                                    &[],
-                                    PostOptions {
-                                        suppress_lead_wake: true,
-                                        ..PostOptions::default()
-                                    },
-                                ) {
-                                    Ok(msg) => Some(msg.id),
-                                    Err(e) => {
-                                        log_sink.log(format!(
-                                            "[ab up] failed to post launch failure notice for `{job_id}`: {e:#}"
-                                        ));
-                                        None
-                                    }
-                                }
-                            }
-                        };
-
-                        if let Err(err) = b.enqueue_wake(
-                            &format!("lead:{build_slug}"),
-                            "specialist_done",
-                            Some(&ch),
-                            wake_msg_id,
-                        ) {
-                            log_sink.log(format!(
-                                "[ab up] failed to enqueue specialist_done wake for `lead:{build_slug}` ({job_id}): {err:#}"
-                            ));
-                        }
-                    }
-                    Err(err) => {
-                        log_sink.log(format!(
-                            "[ab up] failed to open board after specialist `{job_id}` finished: {err:#}"
-                        ));
-                    }
-                }
+                let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx));
+                finish_turn(
+                    &db_path_clone,
+                    &input,
+                    &log_sink,
+                    &format!("specialist `{job_id}`"),
+                );
                 drop(worker_guard);
             });
 
@@ -1606,6 +1511,56 @@ impl Supervisor {
         });
 
         Ok(true)
+    }
+}
+
+/// Builds the completion input from a runner result (runner errors become `failed`).
+fn completion_input(
+    turn_id: &str,
+    res: Result<TurnOutput>,
+    supervisor_holder: Option<String>,
+    resume_ctx: Option<ResumeContext>,
+) -> CompletionInput {
+    match res {
+        Ok(out) => CompletionInput {
+            turn_id: turn_id.to_string(),
+            classified: out.classified,
+            duration_ms: out.duration_ms,
+            transcript_path: Some(out.transcript_rel_path),
+            usage: Some(out.usage),
+            tail_excerpt: out.tail_excerpt,
+            error: None,
+            supervisor_holder,
+            resume_ctx,
+            note: None,
+        },
+        Err(err) => CompletionInput {
+            turn_id: turn_id.to_string(),
+            classified: Classified::new(TurnOutcome::Failed, None, Some(-1)),
+            duration_ms: 0,
+            transcript_path: None,
+            usage: None,
+            tail_excerpt: String::new(),
+            error: Some(format!("{err:#}")),
+            supervisor_holder,
+            resume_ctx,
+            note: None,
+        },
+    }
+}
+
+/// Runs the shared idempotent completion transaction for a finished worker turn.
+fn finish_turn(db_path: &Path, input: &CompletionInput, log_sink: &SupervisorLogSink, what: &str) {
+    let res = Board::open_and_init(db_path).and_then(|mut b| b.complete_turn(input));
+    match res {
+        Ok(CompletionResult::Completed(_)) | Ok(CompletionResult::AlreadyFinalized) => {}
+        Ok(CompletionResult::Fenced) => log_sink.log(format!(
+            "[ab up] fenced: skipped completion of {what} (supervisor lease lost)"
+        )),
+        Err(err) => log_sink.log(format!(
+            "[ab up] failed to complete {what} (turn `{}`): {err:#}",
+            input.turn_id
+        )),
     }
 }
 
