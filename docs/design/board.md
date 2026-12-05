@@ -150,7 +150,7 @@ Ephemeral Director-driven runner overrides; see [`runtime.md`](runtime.md) §2 f
 - `CHECK (activated_at IS NOT NULL OR (set_by = 'system' AND pending_ttl_seconds IS NOT NULL AND expires_at IS NULL))`
 - **Active** at `now`: `activated_at IS NULL OR expires_at IS NULL OR expires_at > now`. **Prunable**: `activated_at IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= now`. Pending rows are therefore never pruned; activated rows follow ordinary expiry.
 - **Activation** happens inside the first Director launch-capture transaction that selects the pending row: `activated_at = launch time`, `expires_at = activated_at + pending_ttl_seconds`, guarded by a compare-and-swap on the scope revision. Activation does **not** bump the revision.
-- **Revisions:** `counters` row `runner_override_rev:<scope>` is bumped by every set/clear (human or system failover) of that scope, never by pruning, activation, or give-up expiry alignment.
+- **Revisions:** `counters` row `runner_override_rev:<scope>` is bumped exactly once by every set/clear (human or system failover) of that scope, never by pruning, activation, or give-up expiry alignment. An explicit clear bumps each named scope even when it has no row; `clear --all` bumps every cleared row's scope plus `director`.
 - **Migration:** fresh databases create the table with its `CHECK`. A table from an intermediate development build lacking `activated_at`/`pending_ttl_seconds` is rebuilt transactionally (legacy rows get `activated_at = created_at`) so the `CHECK` is installed; the backfill never runs on an already-current table.
 
 ---

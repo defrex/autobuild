@@ -1138,14 +1138,30 @@ fn hot_reloaded_cooldown_applies_to_fallback_launched_after_reload() {
     assert_eq!(pending_director_timers(&board)[0].fire_at, hold.expires_at);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MidTurnChange {
+    /// `ab runner override director` during the primary turn.
+    Set,
+    /// `ab runner clear director` over an existing `director` row.
+    ClearRow,
+    /// `ab runner clear director` with no `director` row and no hold.
+    ClearNoRow,
+    /// `ab runner clear --all` with no `director` row and no hold.
+    ClearAllNoRow,
+    /// `ab runner clear director` after a previous `director` override was pruned.
+    ClearAfterPrune,
+}
+
 #[test]
-fn human_override_set_during_failing_turn_supersedes_failover() {
-    for clear in [false, true] {
+fn human_override_set_or_clear_during_failing_turn_supersedes_failover() {
+    use MidTurnChange::*;
+    for change in [Set, ClearRow, ClearNoRow, ClearAllNoRow, ClearAfterPrune] {
         let side = TempDir::new().unwrap();
         let gate = side.path().join("gate");
         let h = side.path().join("h.txt");
         let ok = side.path().join("ok");
         let started = side.path().join("started");
+        let fallback_ran = side.path().join("fallback_ran");
         // `started` is written only after the `ok` check, so the test can mutate the selection
         // (and create `ok` for the retry) without racing the first turn's check.
         let primary = format!(
@@ -1156,15 +1172,39 @@ fn human_override_set_during_failing_turn_supersedes_failover() {
         );
         let (_tmp, root, user) = setup_repo(&reactive_config(
             &primary,
-            Some("sh:cat >/dev/null; echo FALLBACK_RAN"),
+            Some(&format!(
+                "sh:cat >/dev/null; touch {}; echo FALLBACK_RAN",
+                fallback_ran.display()
+            )),
             "",
         ));
         user.runner_override("lead", "codex", None, &[], None, None)
             .unwrap();
-        if clear {
-            // Seed a director row so the clear changes the revision.
-            user.runner_override("director", &primary, None, &[], None, None)
-                .unwrap();
+        match change {
+            ClearRow => {
+                user.runner_override("director", &primary, None, &[], None, None)
+                    .unwrap();
+            }
+            ClearAfterPrune => {
+                user.runner_override("director", "codex", None, &[], Some("1s"), None)
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let pruned = open_board(&root).prune_expired_runner_overrides().unwrap();
+                    if !pruned.is_empty() {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "1s override never pruned");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                assert!(
+                    open_board(&root)
+                        .get_runner_override("director")
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            Set | ClearNoRow | ClearAllNoRow => {}
         }
         user.msg_post("general", "msg", None, &[]).unwrap();
         let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
@@ -1175,12 +1215,19 @@ fn human_override_set_during_failing_turn_supersedes_failover() {
             "primary past its ok check",
         );
         let human = format!("sh:cat > {}", h.display());
-        if clear {
-            user.runner_clear(Some("director"), false).unwrap();
-            fs::write(&ok, "").unwrap();
-        } else {
-            user.runner_override("director", &human, None, &[], None, None)
-                .unwrap();
+        match change {
+            Set => {
+                user.runner_override("director", &human, None, &[], None, None)
+                    .unwrap();
+            }
+            ClearAllNoRow => {
+                user.runner_clear(None, true).unwrap();
+                fs::write(&ok, "").unwrap();
+            }
+            ClearRow | ClearNoRow | ClearAfterPrune => {
+                user.runner_clear(Some("director"), false).unwrap();
+                fs::write(&ok, "").unwrap();
+            }
         }
         fs::write(&gate, "").unwrap();
         tick_until(
@@ -1191,25 +1238,29 @@ fn human_override_set_during_failing_turn_supersedes_failover() {
         );
         let board = open_board(&root);
         let turns = director_turns(&board);
-        assert_eq!(turns[0].exit_code, Some(3));
-        assert_eq!(turns[1].exit_code, Some(0));
+        assert_eq!(turns[0].exit_code, Some(3), "{change:?}");
+        assert_eq!(turns[1].exit_code, Some(0), "{change:?}");
         let row = board.get_runner_override("director").unwrap();
-        if clear {
-            assert!(row.is_none());
-            assert_eq!(turns[1].runner, primary);
-            assert_eq!(turns[1].override_scope, None);
-        } else {
+        if change == Set {
             assert_eq!(row.unwrap().set_by, "user");
             assert_eq!(turns[1].runner, human);
             assert!(fs::read_to_string(&h).unwrap().contains("msg"));
+        } else {
+            assert!(row.is_none(), "{change:?}: {row:?}");
+            assert_eq!(turns[1].runner, primary, "{change:?}");
+            assert_eq!(turns[1].override_scope, None, "{change:?}");
         }
+        assert!(!fallback_ran.exists(), "{change:?}: fallback launched");
         let notices = general_system_notices(&board);
         let sup_notice = notices.last().unwrap();
         assert!(
             sup_notice.contains("changed during the turn"),
-            "{sup_notice}"
+            "{change:?}: {sup_notice}"
         );
-        assert!(!notices.iter().any(|n| n.contains("failing over")));
+        assert!(
+            !notices.iter().any(|n| n.contains("failing over")),
+            "{change:?}: {notices:?}"
+        );
         assert!(board.director_fallback_hold().unwrap().is_none());
     }
 }

@@ -4,6 +4,8 @@
 //! pruning, launch capture (including activation of a pending Director failover row), and the
 //! Director failure transitions serialize against each other.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -519,7 +521,8 @@ impl Board {
     }
 
     /// Clears overrides in one IMMEDIATE transaction: deletes the requested rows (pending rows
-    /// included), bumps each cleared scope's revision, lifts an active Director fallback hold when
+    /// included), bumps each explicitly cleared scope's revision exactly once even when it had no
+    /// row (`All` bumps every row's scope plus `director`), lifts an active Director fallback hold when
     /// `director` is in scope (even if no `director` row exists), and posts one wake-suppressed
     /// `#general` notice per cleared scope (or one hold-lift notice when nothing was cleared).
     pub fn clear_runner_overrides(
@@ -552,17 +555,26 @@ impl Board {
                 "DELETE FROM runner_overrides WHERE scope = ?1",
                 params![r.scope],
             )?;
-            Self::bump_runner_override_rev_tx(&tx, &r.scope)?;
+        }
+        // Every explicitly cleared scope's revision is bumped exactly once, whether or not a row
+        // existed: an explicit clear is a selection change, so a primary Director turn that fails
+        // after `ab runner clear director` resolves to Superseded rather than failing over.
+        // `--all` bumps every cleared row's scope plus `director`.
+        let mut bump_scopes: BTreeSet<String> = rows.iter().map(|r| r.scope.clone()).collect();
+        match target {
+            ClearOverrides::All => {
+                bump_scopes.insert(DIRECTOR_SCOPE.to_string());
+            }
+            ClearOverrides::Scopes(scopes) => bump_scopes.extend(scopes.iter().cloned()),
+        }
+        for scope in &bump_scopes {
+            Self::bump_runner_override_rev_tx(&tx, scope)?;
         }
         let hold_timer = if director_in_scope {
             Self::lift_director_fallback_hold_tx(&tx, &now)?
         } else {
             None
         };
-        let cleared_director = rows.iter().any(|r| r.scope == DIRECTOR_SCOPE);
-        if hold_timer.is_some() && !cleared_director {
-            Self::bump_runner_override_rev_tx(&tx, DIRECTOR_SCOPE)?;
-        }
 
         let mut notice_ids = Vec::new();
         let mut hold_lift: Option<HoldLift> = None;
@@ -1172,14 +1184,74 @@ mod tests {
     }
 
     #[test]
-    fn clear_without_rows_or_hold_is_a_noop() {
+    fn clear_without_rows_or_hold_only_bumps_the_cleared_scope_revision() {
         let (_d, mut board) = temp_board();
         let out = board
             .clear_runner_overrides(&ClearOverrides::Scopes(vec!["coder".into()]), "user")
             .unwrap();
         assert!(out.cleared.is_empty() && !out.hold_lifted && out.notice_ids.is_empty());
         assert!(general_system_messages(&board).is_empty());
-        assert_eq!(board.runner_override_rev("coder").unwrap(), 0);
+        assert!(wakes_for(&board, "director").is_empty());
+        // An explicit clear is a selection change even with nothing to delete.
+        assert_eq!(board.runner_override_rev("coder").unwrap(), 1);
+        assert_eq!(board.runner_override_rev("director").unwrap(), 0);
+
+        // `clear director` with no row and no hold bumps `director` exactly once.
+        let out = board
+            .clear_runner_overrides(&ClearOverrides::Scopes(vec!["director".into()]), "user")
+            .unwrap();
+        assert!(out.cleared.is_empty() && !out.hold_lifted);
+        assert_eq!(board.runner_override_rev("director").unwrap(), 1);
+
+        // `--all` with nothing set still bumps `director` exactly once.
+        board
+            .clear_runner_overrides(&ClearOverrides::All, "user")
+            .unwrap();
+        assert_eq!(board.runner_override_rev("director").unwrap(), 2);
+        assert_eq!(board.runner_override_rev("coder").unwrap(), 1);
+        assert!(general_system_messages(&board).is_empty());
+    }
+
+    #[test]
+    fn clear_bumps_each_scope_exactly_once_with_rows_and_hold() {
+        // director row + active hold: one bump, not two.
+        let (_d, mut board) = temp_board();
+        install_hold(&mut board);
+        board
+            .set_runner_override(&new_override("director", "codex", None), "user")
+            .unwrap();
+        // The set lifted that hold; reinstall one so the clear lifts a hold too.
+        install_hold(&mut board);
+        let rev = board.runner_override_rev("director").unwrap();
+        board
+            .clear_runner_overrides(&ClearOverrides::Scopes(vec!["director".into()]), "user")
+            .unwrap();
+        assert_eq!(board.runner_override_rev("director").unwrap(), rev + 1);
+
+        // --all with a coder row and a hold but no director row: coder +1, director +1.
+        let (_d, mut board) = temp_board();
+        board
+            .set_runner_override(&new_override("coder", "codex", None), "user")
+            .unwrap();
+        install_hold(&mut board);
+        let out = board
+            .clear_runner_overrides(&ClearOverrides::All, "user")
+            .unwrap();
+        assert!(out.hold_lifted);
+        assert_eq!(board.runner_override_rev("coder").unwrap(), 2);
+        assert_eq!(board.runner_override_rev("director").unwrap(), 1);
+        assert_eq!(board.runner_override_rev("lead").unwrap(), 0);
+
+        // Clearing a scope whose override was already pruned still bumps it.
+        let (_d, mut board) = temp_board();
+        insert_raw_override(&board, "director", "user", "2020-01-01T00:10:00+00:00");
+        assert_eq!(board.prune_expired_runner_overrides().unwrap().len(), 1);
+        assert_eq!(board.runner_override_rev("director").unwrap(), 0);
+        let out = board
+            .clear_runner_overrides(&ClearOverrides::Scopes(vec!["director".into()]), "user")
+            .unwrap();
+        assert!(out.cleared.is_empty());
+        assert_eq!(board.runner_override_rev("director").unwrap(), 1);
     }
 
     #[test]
