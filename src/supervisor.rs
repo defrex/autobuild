@@ -1346,52 +1346,99 @@ impl Supervisor {
         }
         let wake_ids: Vec<i64> = claimed.iter().map(|w| w.id).collect();
 
-        let builds = board.list_builds(false)?;
-        let active_ticket_ids: HashSet<&str> = builds
-            .iter()
-            .filter_map(|b| b.ticket_id.as_deref())
-            .collect();
-        let expect_local = self.config.tickets.source == "local";
-        let ready_tickets: Vec<_> = board
-            .list_tickets(Some("ready"))?
-            .into_iter()
-            .filter(|t| {
-                !active_ticket_ids.contains(t.id.as_str())
-                    && if expect_local {
-                        t.source == "local"
-                    } else {
-                        t.source != "local"
-                    }
-            })
-            .collect();
+        let runner_cfg = self.config.resolve_role("director");
+        let resume_ctx = self.resume_context(&runner_cfg, &self.repo_root);
+        let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?.ok();
+        let turn_id = new_turn_id();
+        let transcript_rel = turn_transcript_rel_path(&turn_id);
+        let cross_channel_msgs =
+            board.cross_channel_wake_messages(&claimed, &target, REPO_CHANNELS)?;
+
         let mut unread_blocks = Vec::new();
-        let mut delivery = PromptDelivery::new();
+        let mut deltas = Vec::new();
+        let mut delivery = resume_plan
+            .as_ref()
+            .map(|p| p.prev_delivery.clone())
+            .unwrap_or_else(PromptDelivery::new);
         for &ch in REPO_CHANNELS {
             let cur = board.get_cursor(&target, ch)?;
-            let raw_msgs = board.read_messages(Some(ch), None, Some(cur), 100)?;
-            delivery.set_through(ch, raw_msgs.last().map(|m| m.id).unwrap_or(cur));
+            let since = match &resume_plan {
+                Some(plan) => crate::resume::delta_since(cur, &plan.prev_delivery, ch),
+                None => cur,
+            };
+            let raw_msgs = board.read_messages(Some(ch), None, Some(since), 100)?;
+            delivery.set_through(ch, raw_msgs.last().map(|m| m.id).unwrap_or(since));
             let msgs: Vec<_> = raw_msgs
                 .into_iter()
                 .filter(|m| m.author != target)
                 .collect();
-            if !msgs.is_empty() {
+            if resume_plan.is_some() {
+                deltas.push(crate::resume::ChannelDelta {
+                    channel: ch.to_string(),
+                    messages: msgs,
+                    more_unread: 0,
+                });
+            } else if !msgs.is_empty() {
                 unread_blocks.push((ch.to_string(), msgs));
             }
         }
 
-        let cross_channel_msgs =
-            board.cross_channel_wake_messages(&claimed, &target, REPO_CHANNELS)?;
-        let general_channel = board.get_channel("general")?;
-        let prompt = match compose_reactive_director_prompt(
-            &self.repo_root,
-            &builds,
-            &ready_tickets,
-            general_channel
-                .as_ref()
-                .and_then(|c| c.pinned_summary.as_deref()),
-            &unread_blocks,
-            &cross_channel_msgs,
-        ) {
+        let (composed, mode) = match &resume_plan {
+            Some(plan) => {
+                let (already, new_cross): (Vec<_>, Vec<_>) = cross_channel_msgs
+                    .iter()
+                    .cloned()
+                    .partition(|m| plan.prev_delivery.cross.contains(&m.id));
+                delivery.add_cross(new_cross.iter().map(|m| m.id));
+                let already_ids: Vec<i64> = already.iter().map(|m| m.id).collect();
+                let prompt =
+                    crate::resume::compose_continuation_prompt(&crate::resume::ContinuationInput {
+                        prev_turn_id: &plan.candidate.id,
+                        cause: plan.candidate.outcome_cause.as_deref(),
+                        ended_at: plan.candidate.ended_at.as_deref(),
+                        new_turn_id: &turn_id,
+                        updated_assignment: None,
+                        deltas: &deltas,
+                        cross_new: &new_cross,
+                        cross_already_delivered: &already_ids,
+                    });
+                (Ok(prompt), plan.mode.clone())
+            }
+            None => {
+                let builds = board.list_builds(false)?;
+                let active_ticket_ids: HashSet<&str> = builds
+                    .iter()
+                    .filter_map(|b| b.ticket_id.as_deref())
+                    .collect();
+                let expect_local = self.config.tickets.source == "local";
+                let ready_tickets: Vec<_> = board
+                    .list_tickets(Some("ready"))?
+                    .into_iter()
+                    .filter(|t| {
+                        !active_ticket_ids.contains(t.id.as_str())
+                            && if expect_local {
+                                t.source == "local"
+                            } else {
+                                t.source != "local"
+                            }
+                    })
+                    .collect();
+                let general_channel = board.get_channel("general")?;
+                delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
+                let prompt = compose_reactive_director_prompt(
+                    &self.repo_root,
+                    &builds,
+                    &ready_tickets,
+                    general_channel
+                        .as_ref()
+                        .and_then(|c| c.pinned_summary.as_deref()),
+                    &unread_blocks,
+                    &cross_channel_msgs,
+                );
+                (prompt, fresh_launch_mode(&runner_cfg))
+            }
+        };
+        let prompt = match composed {
             Ok(p) => p,
             Err(err) => {
                 let _ = board.requeue_unstamped_wakes(&wake_ids);
@@ -1399,13 +1446,12 @@ impl Supervisor {
                 return Err(err);
             }
         };
-        delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
-
-        let runner_cfg = self.config.resolve_role("director");
-        let mode = fresh_launch_mode(&runner_cfg);
         let launch_session = mode.launch_session_id().map(str::to_string);
-        let turn_id = new_turn_id();
-        let transcript_rel = turn_transcript_rel_path(&turn_id);
+        let session_source = match (&mode, &launch_session) {
+            (LaunchMode::Resume { .. }, _) => Some(SessionSource::Resumed),
+            (_, Some(_)) => Some(SessionSource::Preassigned),
+            _ => None,
+        };
         let spec = LaunchSpec {
             turn_id: &turn_id,
             actor: &target,
@@ -1415,9 +1461,9 @@ impl Supervisor {
             transcript_path: &transcript_rel,
             supervisor_holder: self.holder.as_deref(),
             lease_holder: Some(&lease_holder),
-            resumed_from_turn_id: None,
+            resumed_from_turn_id: mode.resumed_from(),
             runner_session_id: launch_session.as_deref(),
-            session_source: launch_session.as_ref().map(|_| SessionSource::Preassigned),
+            session_source,
             prompt_delivery: Some(&delivery),
             claimed_wake_ids: &wake_ids,
             specialist: None,
@@ -1436,7 +1482,6 @@ impl Supervisor {
             }
         };
 
-        let resume_ctx = self.resume_context(&runner_cfg, &self.repo_root);
         let req = TurnRequest {
             turn_id: turn_run.id.clone(),
             actor: target.clone(),
