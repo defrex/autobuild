@@ -8,6 +8,8 @@
 //! - Full-screen Feed mode (`#channels` + running `@agents`, zero unread badges) toggled
 //!   via `f` or `Enter`/double-click on a build
 
+use std::time::Duration;
+
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -989,22 +991,135 @@ fn split_numbered_item(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Full calm pulse cycle for the `● working` Director presence indicator.
+const PULSE_PERIOD: Duration = Duration::from_millis(1900);
+/// Bright active green at the pulse peak (truecolor).
+const PULSE_PEAK: (u8, u8, u8) = (95, 255, 135);
+/// Visibly dimmed (still readable) green at the pulse trough (truecolor).
+const PULSE_TROUGH: (u8, u8, u8) = (30, 90, 50);
+
+/// Sine-wave pulse intensity in `[0, 1]`: 1.0 (peak) at 0, 0.0 (trough) at half a period.
+fn pulse_intensity(elapsed: Duration) -> f64 {
+    let period = PULSE_PERIOD.as_secs_f64();
+    let phase = elapsed.as_secs_f64().rem_euclid(period) / period;
+    0.5 * (1.0 + (std::f64::consts::TAU * phase).cos())
+}
+
+/// Interpolates the truecolor pulse foreground between trough and peak along the sine wave.
+fn pulse_rgb(elapsed: Duration) -> Color {
+    let t = pulse_intensity(elapsed);
+    let lerp = |lo: u8, hi: u8| -> u8 {
+        let v = f64::from(lo) + (f64::from(hi) - f64::from(lo)) * t;
+        v.round().clamp(0.0, 255.0) as u8
+    };
+    Color::Rgb(
+        lerp(PULSE_TROUGH.0, PULSE_PEAK.0),
+        lerp(PULSE_TROUGH.1, PULSE_PEAK.1),
+        lerp(PULSE_TROUGH.2, PULSE_PEAK.2),
+    )
+}
+
+/// Glyph + style for the `working` indicator at `elapsed`: a sine-wave RGB brightness pulse
+/// on `●` for truecolor terminals, otherwise a slow `●`/`◉` toggle (half a period per state).
+fn working_indicator(elapsed: Duration, truecolor: bool) -> (&'static str, Style) {
+    if truecolor {
+        let style = Style::default()
+            .fg(pulse_rgb(elapsed))
+            .add_modifier(Modifier::BOLD);
+        return ("●", style);
+    }
+    let half_ms = PULSE_PERIOD.as_millis() / 2;
+    let glyph = if (elapsed.as_millis() / half_ms).is_multiple_of(2) {
+        "●"
+    } else {
+        "◉"
+    };
+    (
+        glyph,
+        Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+/// Director presence text for the chat pane's bottom-left border.
+struct PresenceLabel {
+    /// Preferred text (e.g. `○ idle · last seen HH:MM`).
+    full: String,
+    /// Shorter text used when the footer is too narrow for `full`.
+    compact: String,
+    style: Style,
+}
+
+fn director_presence(app: &App) -> PresenceLabel {
+    if app.director_active {
+        let (glyph, style) = working_indicator(app.anim_elapsed, app.truecolor);
+        let text = format!("{glyph} working");
+        return PresenceLabel {
+            full: text.clone(),
+            compact: text,
+            style,
+        };
+    }
+    // Explicitly drop BOLD: title cells inherit the focused border's BOLD modifier.
+    let style = Style::default()
+        .fg(Color::Gray)
+        .remove_modifier(Modifier::BOLD);
+    let compact = "○ idle".to_string();
+    let full = match &app.director_last_seen_at {
+        Some(ts) => format!("○ idle · last seen {}", format_hhmm(ts)),
+        None => compact.clone(),
+    };
+    PresenceLabel {
+        full,
+        compact,
+        style,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FooterPresence {
+    Full,
+    Compact,
+    Hidden,
+}
+
+/// Chooses which bottom-border titles fit in `available` columns. Widths include the two
+/// padding spaces of each title; a 1-column gap separates presence (left) from hints (right),
+/// and `hints_w == 0` means no hints. Presence outranks hints; ratatui does not clip left
+/// titles against right ones, so overlapping combinations are never returned.
+fn fit_chat_footer(
+    full_w: usize,
+    compact_w: usize,
+    hints_w: usize,
+    available: usize,
+) -> (FooterPresence, bool) {
+    if hints_w > 0 {
+        if full_w + 1 + hints_w <= available {
+            return (FooterPresence::Full, true);
+        }
+        if compact_w + 1 + hints_w <= available {
+            return (FooterPresence::Compact, true);
+        }
+    }
+    if full_w <= available {
+        (FooterPresence::Full, false)
+    } else if compact_w <= available {
+        (FooterPresence::Compact, false)
+    } else {
+        (FooterPresence::Hidden, false)
+    }
+}
+
 fn render_director_chat_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.director_chat_pane = Some(area);
     let focused = !app.feeds_open && app.focus == FocusPane::DirectorChat;
-    let presence = if app.director_active {
-        "● working".to_string()
-    } else if let Some(ts) = &app.director_last_seen_at {
-        format!("○ idle · last seen {}", format_hhmm(ts))
-    } else {
-        "○ idle".to_string()
-    };
     let zoom_tag = if app.zoom == ZoomPane::DirectorChat {
         " · ZOOM"
     } else {
         ""
     };
-    let title = format!("@director · {presence}{zoom_tag}");
+    let title = format!("@director{zoom_tag}");
     let pad = if area.height >= 10 {
         Padding::new(1, 1, 1, 0)
     } else {
@@ -1015,7 +1130,38 @@ fn render_director_chat_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mu
     } else {
         ""
     };
-    let block = with_pane_hints(pane_block(title, focused), pane_hints).padding(pad);
+
+    let presence = director_presence(app);
+    let padded_width = |text: &str| -> usize {
+        if text.is_empty() {
+            0
+        } else {
+            Span::raw(text).width() + 2
+        }
+    };
+    let available = area.width.saturating_sub(2) as usize;
+    let (fit, show_hints) = fit_chat_footer(
+        padded_width(&presence.full),
+        padded_width(&presence.compact),
+        padded_width(pane_hints),
+        available,
+    );
+
+    let mut block = pane_block(title, focused);
+    let presence_text = match fit {
+        FooterPresence::Full => Some(&presence.full),
+        FooterPresence::Compact => Some(&presence.compact),
+        FooterPresence::Hidden => None,
+    };
+    if let Some(text) = presence_text {
+        block = block.title_bottom(
+            Line::from(Span::styled(format!(" {text} "), presence.style)).left_aligned(),
+        );
+    }
+    if show_hints {
+        block = with_pane_hints(block, pane_hints);
+    }
+    let block = block.padding(pad);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -3362,18 +3508,327 @@ mod tests {
         );
     }
 
+    const SCROLL_HINTS: &str = "↑/↓ scroll · G bottom";
+
+    /// Returns the chat pane's bottom border row (directly above the composer title) and its y.
+    fn chat_footer_row(buf: &ratatui::buffer::Buffer) -> (String, u16) {
+        let (_, input_y) = find_substring_pos(buf, "┌ Message @dir").expect("composer title");
+        let y = input_y - 1;
+        let row: String = (0..buf.area.width)
+            .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
+            .collect();
+        (row, y)
+    }
+
+    /// (label, director_active, last_seen, zoom, expected footer needle)
+    fn presence_variants() -> Vec<(&'static str, bool, Option<String>, bool, String)> {
+        let ts = "2026-01-01T12:00:00Z";
+        vec![
+            ("idle", false, None, false, " ○ idle ".to_string()),
+            (
+                "idle+last-seen",
+                false,
+                Some(ts.to_string()),
+                false,
+                format!(" ○ idle · last seen {} ", format_hhmm(ts)),
+            ),
+            ("working", true, None, false, " ● working ".to_string()),
+            ("working+zoom", true, None, true, " ● working ".to_string()),
+        ]
+    }
+
+    #[test]
+    fn director_chat_top_title_is_plain_and_presence_sits_bottom_left() {
+        for (label, active, last_seen, zoom, needle) in presence_variants() {
+            let mut app = App::new(None, None);
+            app.director_active = active;
+            app.director_last_seen_at = last_seen;
+            if zoom {
+                app.zoom = ZoomPane::DirectorChat;
+            }
+            let buf = render_app_buffer(&app, 120, 30);
+            let txt = buffer_to_string(&buf);
+            let title = if zoom {
+                "┌ @director · ZOOM ─"
+            } else {
+                "┌ @director ─"
+            };
+            let (title_x, title_y) = find_substring_pos(&buf, title)
+                .unwrap_or_else(|| panic!("{label}: missing top title:\n{txt}"));
+
+            let (footer, footer_y) = chat_footer_row(&buf);
+            assert!(
+                footer.contains(&format!("└{needle}─")),
+                "{label}: presence not on chat bottom border: {footer}\n{txt}"
+            );
+            let (presence_x, presence_y) = find_substring_pos(&buf, &format!("└{needle}"))
+                .unwrap_or_else(|| panic!("{label}: missing presence:\n{txt}"));
+            assert_eq!(presence_y, footer_y, "{label}: presence row");
+            assert_eq!(presence_x, title_x, "{label}: presence left-aligned");
+
+            let top_row: String = (0..buf.area.width)
+                .filter_map(|x| buf.cell((x, title_y)).map(|c| c.symbol().to_string()))
+                .collect();
+            for forbidden in ["○", "●", "idle", "working", "last seen"] {
+                assert!(
+                    !top_row.contains(forbidden),
+                    "{label}: presence `{forbidden}` leaked into top row: {top_row}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn director_presence_coexists_with_scroll_hints() {
+        for (label, active, last_seen, zoom, needle) in presence_variants() {
+            let mut app = App::new(None, None);
+            app.director_active = active;
+            app.director_last_seen_at = last_seen;
+            if zoom {
+                app.zoom = ZoomPane::DirectorChat;
+            }
+            app.focus = FocusPane::DirectorChat;
+            app.director_chat_max_scroll = 5;
+            let buf = render_app_buffer(&app, 120, 30);
+            let (footer, _) = chat_footer_row(&buf);
+            let presence_idx = footer
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{label}: missing presence in {footer}"));
+            let hints_idx = footer
+                .find(&format!(" {SCROLL_HINTS} "))
+                .unwrap_or_else(|| panic!("{label}: missing intact hints in {footer}"));
+            assert!(presence_idx < hints_idx, "{label}: {footer}");
+        }
+    }
+
+    #[test]
+    fn director_presence_styles() {
+        let ts = "2026-01-01T12:00:00Z";
+        for focused in [true, false] {
+            let mut app = App::new(None, None);
+            app.director_last_seen_at = Some(ts.to_string());
+            app.director_chat_max_scroll = 5;
+            app.focus = if focused {
+                FocusPane::DirectorChat
+            } else {
+                FocusPane::Builds
+            };
+
+            // Idle: muted Gray, never BOLD (even under the focused BOLD border).
+            let buf = render_app_buffer(&app, 120, 30);
+            let (x, y) = find_substring_pos(&buf, "└ ○ idle").unwrap();
+            let idle_cell = buf.cell((x + 2, y)).unwrap();
+            assert_eq!(idle_cell.symbol(), "○");
+            assert_eq!(idle_cell.fg, Color::Gray, "focused={focused}");
+            assert!(
+                !idle_cell.modifier.contains(Modifier::BOLD),
+                "focused={focused}"
+            );
+
+            if focused {
+                let (hx, hy) = find_substring_pos(&buf, SCROLL_HINTS).unwrap();
+                assert_eq!(hy, y);
+                let hint_cell = buf.cell((hx, hy)).unwrap();
+                assert_eq!(hint_cell.fg, Color::DarkGray);
+                assert!(!hint_cell.modifier.contains(Modifier::BOLD));
+                assert_ne!(hint_cell.fg, idle_cell.fg);
+            } else {
+                assert!(find_substring_pos(&buf, SCROLL_HINTS).is_none());
+            }
+
+            // Working: active color + BOLD in both fallback and truecolor modes.
+            app.director_active = true;
+            for truecolor in [false, true] {
+                app.truecolor = truecolor;
+                let buf = render_app_buffer(&app, 120, 30);
+                let (x, y) = find_substring_pos(&buf, "└ ● working").unwrap();
+                let cell = buf.cell((x + 2, y)).unwrap();
+                assert_eq!(cell.symbol(), "●");
+                if truecolor {
+                    assert!(matches!(cell.fg, Color::Rgb(..)), "fg={:?}", cell.fg);
+                } else {
+                    assert_eq!(cell.fg, Color::Green);
+                }
+                assert!(
+                    cell.modifier.contains(Modifier::BOLD),
+                    "focused={focused} truecolor={truecolor}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fit_chat_footer_degrades_cleanly() {
+        use FooterPresence::*;
+        // `○ idle · last seen 12:00` (24) / `○ idle` (6) / hints (21), each + 2 padding.
+        let (full, compact, hints) = (26, 8, 23);
+        let full_hints = full + 1 + hints; // 50
+        let compact_hints = compact + 1 + hints; // 32
+        let cases = [
+            (200, (Full, true)),
+            (full_hints, (Full, true)),
+            (full_hints - 1, (Compact, true)),
+            (compact_hints, (Compact, true)),
+            (compact_hints - 1, (Full, false)),
+            (full, (Full, false)),
+            (full - 1, (Compact, false)),
+            (compact, (Compact, false)),
+            (compact - 1, (Hidden, false)),
+            (0, (Hidden, false)),
+        ];
+        for (available, expected) in cases {
+            assert_eq!(
+                fit_chat_footer(full, compact, hints, available),
+                expected,
+                "available={available}"
+            );
+        }
+        // No hints: no inter-title gap is required, so presence fits exactly.
+        assert_eq!(fit_chat_footer(full, compact, 0, full), (Full, false));
+        assert_eq!(
+            fit_chat_footer(full, compact, 0, full - 1),
+            (Compact, false)
+        );
+        assert_eq!(
+            fit_chat_footer(full, compact, 0, compact - 1),
+            (Hidden, false)
+        );
+    }
+
+    #[test]
+    fn narrow_chat_footer_drops_last_seen_then_hints_without_fragments() {
+        let mut app = App::new(None, None);
+        app.director_last_seen_at = Some("2026-01-01T12:00:00Z".to_string());
+        app.focus = FocusPane::DirectorChat;
+        app.director_chat_max_scroll = 5;
+
+        // 40 cols (stacked): compact presence + intact hints.
+        let buf = render_app_buffer(&app, 40, 30);
+        let (footer, _) = chat_footer_row(&buf);
+        assert!(footer.contains(" ○ idle "), "{footer}");
+        assert!(!footer.contains("last seen"), "{footer}");
+        assert!(footer.contains(&format!(" {SCROLL_HINTS} ")), "{footer}");
+        assert!(
+            footer.find("○ idle").unwrap() < footer.find(SCROLL_HINTS).unwrap(),
+            "{footer}"
+        );
+
+        // ~20 cols: presence kept, hints dropped entirely (no partial fragments).
+        for width in [20u16, 24] {
+            let buf = render_app_buffer(&app, width, 30);
+            let (footer, _) = chat_footer_row(&buf);
+            assert!(footer.contains(" ○ idle "), "w={width}: {footer}");
+            for frag in ["↑", "scroll", "bottom", "last seen"] {
+                assert!(!footer.contains(frag), "w={width}: `{frag}` in {footer}");
+            }
+        }
+    }
+
+    #[test]
+    fn pulse_rgb_interpolates_along_sine() {
+        let peak = Color::Rgb(PULSE_PEAK.0, PULSE_PEAK.1, PULSE_PEAK.2);
+        let trough = Color::Rgb(PULSE_TROUGH.0, PULSE_TROUGH.1, PULSE_TROUGH.2);
+        let quarter = PULSE_PERIOD / 4;
+        let half = PULSE_PERIOD / 2;
+
+        assert_eq!(pulse_rgb(Duration::ZERO), peak);
+        assert_eq!(pulse_rgb(half), trough);
+        assert_eq!(pulse_rgb(PULSE_PERIOD), peak, "periodic");
+        assert_eq!(pulse_rgb(PULSE_PERIOD + half), trough, "periodic");
+
+        let Color::Rgb(r, g, b) = pulse_rgb(quarter) else {
+            panic!("expected Rgb");
+        };
+        for (v, lo, hi) in [
+            (r, PULSE_TROUGH.0, PULSE_PEAK.0),
+            (g, PULSE_TROUGH.1, PULSE_PEAK.1),
+            (b, PULSE_TROUGH.2, PULSE_PEAK.2),
+        ] {
+            assert!(lo < v && v < hi, "{v} not strictly in ({lo}, {hi})");
+        }
+        let mid = pulse_rgb(quarter);
+        assert!(peak != mid && mid != trough && peak != trough);
+
+        // Monotonically dims from peak to trough over the first half period.
+        let mut last_green = u8::MAX;
+        for i in 0..=8u32 {
+            let t = half * i / 8;
+            let Color::Rgb(_, g, _) = pulse_rgb(t) else {
+                panic!("expected Rgb");
+            };
+            assert!(g <= last_green, "green increased at {t:?}");
+            last_green = g;
+            let (glyph, style) = working_indicator(t, true);
+            assert_eq!(glyph, "●");
+            assert_eq!(style.fg, Some(pulse_rgb(t)));
+        }
+    }
+
+    #[test]
+    fn fallback_indicator_toggles_slowly() {
+        for (ms, expected) in [
+            (0u64, "●"),
+            (949, "●"),
+            (950, "◉"),
+            (1899, "◉"),
+            (1900, "●"),
+            (2850, "◉"),
+        ] {
+            let (glyph, style) = working_indicator(Duration::from_millis(ms), false);
+            assert_eq!(glyph, expected, "at {ms}ms");
+            assert_eq!(style.fg, Some(Color::Green));
+        }
+
+        let mut app = App::new(None, None);
+        app.director_active = true;
+        app.anim_elapsed = Duration::from_millis(950);
+        let txt = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(txt.contains("└ ◉ working ─"), "{txt}");
+        app.anim_elapsed = Duration::ZERO;
+        let txt = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(txt.contains("└ ● working ─"), "{txt}");
+    }
+
+    #[test]
+    fn truecolor_working_indicator_pulses_rendered_cell_fg() {
+        let mut app = App::new(None, None);
+        app.director_active = true;
+        app.truecolor = true;
+        let mut seen = Vec::new();
+        for elapsed in [Duration::ZERO, PULSE_PERIOD / 4, PULSE_PERIOD / 2] {
+            app.anim_elapsed = elapsed;
+            let buf = render_app_buffer(&app, 120, 30);
+            let (x, y) = find_substring_pos(&buf, "└ ● working").unwrap();
+            let cell = buf.cell((x + 2, y)).unwrap();
+            assert_eq!(cell.symbol(), "●");
+            assert_eq!(cell.fg, pulse_rgb(elapsed));
+            seen.push(cell.fg);
+        }
+        assert_eq!(
+            seen[0],
+            Color::Rgb(PULSE_PEAK.0, PULSE_PEAK.1, PULSE_PEAK.2)
+        );
+        assert_eq!(
+            seen[2],
+            Color::Rgb(PULSE_TROUGH.0, PULSE_TROUGH.1, PULSE_TROUGH.2)
+        );
+        assert!(seen[0] != seen[1] && seen[1] != seen[2]);
+    }
+
     #[test]
     fn director_and_input_titles_use_dot_separators_and_no_focus_marker() {
         let mut app = App::new(None, None);
 
-        // Idle without last_seen
+        // Idle without last_seen: plain top title, presence on the bottom border.
         app.director_active = false;
         app.director_last_seen_at = None;
         let idle = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(
-            idle.contains(" @director · ○ idle "),
+            idle.contains("┌ @director ─"),
             "unexpected idle title:\n{idle}"
         );
+        assert!(idle.contains("└ ○ idle ─"), "missing idle footer:\n{idle}");
+        assert!(!idle.contains("@director · ○"));
         assert!(
             !idle.contains("@director ("),
             "unexpected parens on @director:\n{idle}"
@@ -3387,9 +3842,11 @@ mod tests {
         let expected_hhmm = format_hhmm(ts);
         let idle_seen = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(
-            idle_seen.contains(&format!(" @director · ○ idle · last seen {expected_hhmm} ")),
-            "missing dot-separated last seen:\n{idle_seen}"
+            idle_seen.contains(&format!("└ ○ idle · last seen {expected_hhmm} ─")),
+            "missing dot-separated last seen footer:\n{idle_seen}"
         );
+        assert!(idle_seen.contains("┌ @director ─"));
+        assert!(!idle_seen.contains("@director · ○"));
         assert!(!idle_seen.contains("@director ("));
 
         // Working + ZOOM
@@ -3397,9 +3854,14 @@ mod tests {
         app.zoom = ZoomPane::DirectorChat;
         let working_zoom = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(
-            working_zoom.contains(" @director · ● working · ZOOM "),
-            "missing working + ZOOM title:\n{working_zoom}"
+            working_zoom.contains("┌ @director · ZOOM ─"),
+            "missing ZOOM title:\n{working_zoom}"
         );
+        assert!(
+            working_zoom.contains("└ ● working ─"),
+            "missing working footer:\n{working_zoom}"
+        );
+        assert!(!working_zoom.contains("@director · ●"));
         assert!(!working_zoom.contains("@director ("));
         assert!(!working_zoom.contains("[*] "));
 
@@ -3453,7 +3915,7 @@ mod tests {
         let buf_builds = render_app_buffer(&app, 120, 32);
         let builds_pos = find_substring_pos(&buf_builds, " Builds ").unwrap();
         let briefing_pos = find_substring_pos(&buf_builds, " Briefing ").unwrap();
-        let director_pos = find_substring_pos(&buf_builds, " @director · ").unwrap();
+        let director_pos = find_substring_pos(&buf_builds, "┌ @director ").unwrap();
         let input_pos = find_substring_pos(&buf_builds, " Message @director ").unwrap();
 
         // Focused Builds title cell is Cyan + BOLD; unfocused Briefing is Gray + not BOLD.
@@ -3481,10 +3943,7 @@ mod tests {
             );
             assert_eq!(find_substring_pos(&buf, " Builds "), Some(builds_pos));
             assert_eq!(find_substring_pos(&buf, " Briefing "), Some(briefing_pos));
-            assert_eq!(
-                find_substring_pos(&buf, " @director · "),
-                Some(director_pos)
-            );
+            assert_eq!(find_substring_pos(&buf, "┌ @director "), Some(director_pos));
             assert_eq!(
                 find_substring_pos(&buf, " Message @director "),
                 Some(input_pos)

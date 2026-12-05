@@ -229,6 +229,22 @@ pub struct App {
     pub supervisor_logs: Vec<SupervisorLogEntry>,
     pub supervisor_stopped: bool,
     pub last_error: Option<String>,
+
+    /// Whether the terminal supports 24-bit color, used for the smooth `● working` pulse.
+    /// Set once by `run_live` from `COLORTERM`; headless/`TestBackend` rendering keeps the
+    /// deterministic default `false` (slow `●`/`◉` fallback).
+    pub truecolor: bool,
+    /// Elapsed time driving the `● working` pulse animation phase. Updated before each draw
+    /// by `run_live`; headless/`TestBackend` rendering keeps the deterministic default zero.
+    pub anim_elapsed: Duration,
+}
+
+/// Returns true when a `COLORTERM` value advertises 24-bit color (`truecolor` / `24bit`).
+pub fn colorterm_supports_truecolor(colorterm: Option<&str>) -> bool {
+    colorterm.is_some_and(|v| {
+        let v = v.to_ascii_lowercase();
+        v.contains("truecolor") || v.contains("24bit")
+    })
 }
 
 impl App {
@@ -285,6 +301,8 @@ impl App {
             supervisor_logs: Vec::new(),
             supervisor_stopped: false,
             last_error: None,
+            truecolor: false,
+            anim_elapsed: Duration::ZERO,
         }
     }
 
@@ -1631,6 +1649,24 @@ fn parse_single_key(token: &str) -> Result<KeyEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colorterm_supports_truecolor_detects_24bit_values() {
+        for yes in ["truecolor", "24bit", "TrueColor", "24BIT"] {
+            assert!(colorterm_supports_truecolor(Some(yes)), "{yes}");
+        }
+        assert!(!colorterm_supports_truecolor(None));
+        for no in ["", "256color", "xterm"] {
+            assert!(!colorterm_supports_truecolor(Some(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn app_new_uses_deterministic_animation_defaults() {
+        let app = App::new(None, None);
+        assert!(!app.truecolor);
+        assert_eq!(app.anim_elapsed, Duration::ZERO);
+    }
 
     #[test]
     fn parse_frame_size_valid_and_invalid() {

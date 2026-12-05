@@ -31,6 +31,17 @@ use terminal::TerminalGuard;
 
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(100);
+/// Shorter input-poll timeout used only while the Director is working, so the `● working`
+/// pulse animates smoothly without raising idle redraw cost.
+const ANIMATION_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+
+fn event_poll_timeout(director_active: bool) -> Duration {
+    if director_active {
+        ANIMATION_POLL_TIMEOUT
+    } else {
+        EVENT_POLL_TIMEOUT
+    }
+}
 
 pub struct TuiOptions {
     pub repo_root: PathBuf,
@@ -63,6 +74,7 @@ impl TuiOptions {
 pub fn run_live(opts: TuiOptions) -> Result<()> {
     let mut loader = TuiDataLoader::new(opts.repo_root.clone());
     let mut app = App::new(opts.web_url, opts.fixture_label);
+    app.truecolor = app::colorterm_supports_truecolor(std::env::var("COLORTERM").ok().as_deref());
 
     let initial = loader.load_full(app.active_feed_load_target())?;
     app.apply_snapshot(initial);
@@ -72,6 +84,7 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
 
     let mut guard = TerminalGuard::enter(opts.log_sink)?;
     let mut last_poll = Instant::now();
+    let anim_start = Instant::now();
 
     loop {
         if let Some(shutdown) = &opts.external_shutdown
@@ -88,6 +101,7 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
             app.supervisor_logs = buf.snapshot();
         }
 
+        app.anim_elapsed = anim_start.elapsed();
         let mut last_hits = HitRegions::default();
         guard.terminal_mut().draw(|frame| {
             last_hits = ui::render(frame, &app);
@@ -96,7 +110,7 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
 
         let mut force_refresh = false;
         let mut quit_now = false;
-        if event::poll(EVENT_POLL_TIMEOUT)? {
+        if event::poll(event_poll_timeout(app.director_active))? {
             // Drain queued input bursts (e.g. rapid mouse movement / trackpad scroll) before
             // redrawing so hover and scrolling stay crisp with zero backlog lag.
             loop {
@@ -227,6 +241,23 @@ mod tests {
     use crate::fixtures::{FixtureScenario, FixtureWorkspace};
 
     #[test]
+    fn event_poll_timeout_shortens_only_while_director_is_active() {
+        assert_eq!(event_poll_timeout(true), Duration::from_millis(50));
+        assert_eq!(event_poll_timeout(false), EVENT_POLL_TIMEOUT);
+        assert!(event_poll_timeout(true) < event_poll_timeout(false));
+    }
+
+    #[test]
+    fn headless_frame_dumps_are_deterministic() {
+        let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
+        let a =
+            render_frame_to_string(fixture.repo_root(), 120, 40, &[], Some("showcase")).unwrap();
+        let b =
+            render_frame_to_string(fixture.repo_root(), 120, 40, &[], Some("showcase")).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
     fn test_backend_renders_showcase_and_responds_to_keys_without_mutating_cursors() {
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
 
@@ -249,7 +280,11 @@ mod tests {
         assert!(frame_120.contains("t-102-streaming-log-tailer"));
         assert!(frame_120.contains("Briefing"));
         assert!(frame_120.contains("NEEDS YOUR INPUT"));
-        assert!(frame_120.contains("@director · "));
+        // Presence moved off the top title onto the chat pane's bottom-left border (idle in showcase).
+        assert!(frame_120.contains("┌ @director ─"));
+        assert!(!frame_120.contains("@director · ○"));
+        assert!(!frame_120.contains("@director · ●"));
+        assert!(frame_120.contains("└ ○ idle · last seen "));
         assert!(!frame_120.contains("@director ("));
 
         // Scripted keys: `j,Tab` changes build selection and focuses Briefing; `f` opens Feeds modal.

@@ -371,7 +371,11 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     assert!(frame_120.contains("t-102-streaming-log-tailer"));
     assert!(frame_120.contains("Briefing"));
     assert!(frame_120.contains("NEEDS YOUR INPUT"));
-    assert!(frame_120.contains("@director · "));
+    // Presence moved off the top title onto the chat pane's bottom-left border (idle in showcase).
+    assert!(frame_120.contains("┌ @director ─"));
+    assert!(!frame_120.contains("@director · ○"));
+    assert!(!frame_120.contains("@director · ●"));
+    assert!(frame_120.contains("└ ○ idle · last seen "));
     assert!(!frame_120.contains("@director ("));
 
     // Scripted keys at 80x24: `j,Tab` changes build selection and moves focus to Briefing (stacked vertically on narrow width).
