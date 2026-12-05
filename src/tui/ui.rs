@@ -346,7 +346,7 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     hits.builds_pane = Some(area);
     let focused = !app.feeds_open && app.focus == FocusPane::Builds;
     let rows = app.visible_build_rows();
-    let now = Utc::now();
+    let now = app.now();
     let window_secs = app.gantt_window_secs(&rows, now);
     let offset_secs = app.gantt_effective_offset_secs(&rows, now);
 
@@ -1104,7 +1104,7 @@ fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
 
 /// Compact runner-override / fallback-hold lines shown atop the Briefing (hidden when empty).
 fn runner_override_lines(app: &App) -> Vec<Line<'static>> {
-    let now = chrono::Utc::now();
+    let now = app.now();
     let mut lines = Vec::new();
     if let Some(summary) = compact_overrides_summary(&app.runner_overrides, now) {
         lines.push(Line::from(vec![
@@ -1632,7 +1632,7 @@ fn render_feed_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             Style::default().fg(Color::DarkGray),
         )));
     } else {
-        let now = Utc::now();
+        let now = app.now();
         for (turn, running) in &agents {
             let item = FeedItem::Agent {
                 turn_id: turn.id.clone(),
@@ -1848,7 +1848,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
             }
         }
         FeedLoadTarget::Agent(turn_id) => {
-            let now = Utc::now();
+            let now = app.now();
             let (title, meta_line) = if let Some(turn) = &app.loaded_agent_turn {
                 let running = turn.ended_at.is_none();
                 let state = if running {

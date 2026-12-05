@@ -18,7 +18,7 @@ use autobuild::cli::{
     UpUiFlags, resolve_up_ui,
 };
 use autobuild::config::{Config, config_warnings, supervisor_log_path};
-use autobuild::fixtures::FixtureWorkspace;
+use autobuild::fixtures::{FixtureWorkspace, fixture_fixed_now};
 use autobuild::runner::launch_interactive_director;
 use autobuild::runner_overrides::{format_hold_line, format_override_line};
 use autobuild::service::{BuildStartOptions, Service, parse_duration_seconds};
@@ -27,7 +27,7 @@ use autobuild::supervisor::{
 };
 use autobuild::tui::{
     DEFAULT_POLL_INTERVAL, TuiOptions, parse_frame_size, parse_key_sequence,
-    render_frame_to_string, run_live,
+    render_frame_to_string_at, run_live,
 };
 use autobuild::web::{WebServerConfig, spawn_web_server};
 
@@ -209,23 +209,34 @@ fn main() -> Result<()> {
         } => {
             // Keep `_fixture` bound for the entire command lifetime (never `let _ = ...`
             // and never `std::process::exit`) so Drop stops the simulator and deletes TempDir.
-            let (_fixture, repo_root, config, fixture_label) = if let Some(scenario) = fixture {
-                let start_sim = !no_sim && dump_frame.is_none();
-                let ws = FixtureWorkspace::create(scenario, start_sim)?;
-                let root = ws.repo_root().to_path_buf();
-                let cfg = Config::load(&root)?;
-                let label = Some(scenario.as_str().to_string());
-                (Some(ws), root, cfg, label)
-            } else {
-                let svc = Service::from_env(&cwd)?;
-                let _ = svc.open_board()?;
-                if dump_frame.is_none() {
-                    for warning in config_warnings(&svc.repo_root) {
-                        eprintln!("[ab ui] warning: {warning}");
+            //
+            // Headless fixture dumps use a fixed clock shared by the fixture builder and the
+            // renderer so separate processes produce byte-identical frames. Interactive and
+            // `--web` fixture sessions anchor to real time at startup.
+            let headless_dump = dump_frame.is_some() && !web;
+            let (_fixture, repo_root, config, fixture_label, fixed_now) =
+                if let Some(scenario) = fixture {
+                    let start_sim = !no_sim && dump_frame.is_none();
+                    let ws = if headless_dump {
+                        FixtureWorkspace::create_at(scenario, start_sim, fixture_fixed_now())?
+                    } else {
+                        FixtureWorkspace::create(scenario, start_sim)?
+                    };
+                    let fixed_now = headless_dump.then(|| ws.now());
+                    let root = ws.repo_root().to_path_buf();
+                    let cfg = Config::load(&root)?;
+                    let label = Some(scenario.as_str().to_string());
+                    (Some(ws), root, cfg, label, fixed_now)
+                } else {
+                    let svc = Service::from_env(&cwd)?;
+                    let _ = svc.open_board()?;
+                    if dump_frame.is_none() {
+                        for warning in config_warnings(&svc.repo_root) {
+                            eprintln!("[ab ui] warning: {warning}");
+                        }
                     }
-                }
-                (None, svc.repo_root, svc.config, None)
-            };
+                    (None, svc.repo_root, svc.config, None, None)
+                };
 
             let res = if web {
                 let host = host.unwrap_or_else(|| config.ui.host.clone());
@@ -270,12 +281,13 @@ fn main() -> Result<()> {
                     Some(seq) => parse_key_sequence(seq)?,
                     None => Vec::new(),
                 };
-                let frame = render_frame_to_string(
+                let frame = render_frame_to_string_at(
                     &repo_root,
                     width,
                     height,
                     &key_events,
                     fixture_label.as_deref(),
+                    fixed_now,
                 )?;
                 println!("{frame}");
                 Ok(())

@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind};
@@ -448,8 +449,25 @@ pub fn render_frame_to_string(
     keys: &[KeyEvent],
     fixture_label: Option<&str>,
 ) -> Result<String> {
+    render_frame_to_string_at(repo_root, width, height, keys, fixture_label, None)
+}
+
+/// Like [`render_frame_to_string`], but with an optional fixed wall clock. With
+/// `Some(now)`, every time-relative computation (Gantt window, elapsed labels, and
+/// clock-sensitive key replay such as `[`/`]` zoom and Gantt scrolling) uses `now`
+/// instead of the real clock, so the output is reproducible across processes.
+pub fn render_frame_to_string_at(
+    repo_root: &Path,
+    width: u16,
+    height: u16,
+    keys: &[KeyEvent],
+    fixture_label: Option<&str>,
+    now: Option<DateTime<Utc>>,
+) -> Result<String> {
     let mut loader = TuiDataLoader::new(repo_root.to_path_buf());
     let mut app = App::new(None, fixture_label.map(str::to_string));
+    // Set before the initial load and key replay: some keys (zoom/scroll) read the clock.
+    app.set_fixed_now(now);
 
     let initial = loader.load_full(app.active_feed_load_target())?;
     app.apply_snapshot(initial);

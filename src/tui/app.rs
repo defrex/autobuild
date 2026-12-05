@@ -298,6 +298,9 @@ pub struct App {
     /// Peak/trough endpoints for the truecolor pulse. Defaults to the muted-teal fallback;
     /// `run_live` replaces it when the terminal answers the OSC 4/11 color probe.
     pub pulse_palette: PulsePalette,
+    /// Fixed wall-clock instant for deterministic headless renders (`--fixture
+    /// --dump-frame`). `None` (the default, and always for live sessions) reads the real clock.
+    pub fixed_now: Option<DateTime<Utc>>,
 }
 
 /// Returns true when a `COLORTERM` value advertises 24-bit color (`truecolor` / `24bit`).
@@ -370,7 +373,19 @@ impl App {
             truecolor: false,
             anim_elapsed: Duration::ZERO,
             pulse_palette: PulsePalette::default(),
+            fixed_now: None,
         }
+    }
+
+    /// The wall-clock instant used for time-relative rendering and Gantt navigation:
+    /// [`App::fixed_now`] when set, otherwise the real current time.
+    pub fn now(&self) -> DateTime<Utc> {
+        self.fixed_now.unwrap_or_else(Utc::now)
+    }
+
+    /// Pins (or with `None`, releases) the clock returned by [`App::now`].
+    pub fn set_fixed_now(&mut self, now: Option<DateTime<Utc>>) {
+        self.fixed_now = now;
     }
 
     pub fn apply_snapshot(&mut self, snap: TuiDataSnapshot) {
@@ -561,7 +576,7 @@ impl App {
     }
 
     pub fn scroll_gantt_left(&mut self) {
-        let now = Utc::now();
+        let now = self.now();
         let rows = self.visible_build_rows();
         let window_secs = self.gantt_window_secs(&rows, now);
         let max_scroll = self.gantt_max_scroll_secs(&rows, now);
@@ -574,7 +589,7 @@ impl App {
     }
 
     pub fn scroll_gantt_right(&mut self) {
-        let now = Utc::now();
+        let now = self.now();
         let rows = self.visible_build_rows();
         let window_secs = self.gantt_window_secs(&rows, now);
         let max_scroll = self.gantt_max_scroll_secs(&rows, now);
@@ -1122,7 +1137,7 @@ impl App {
                 }
                 KeyCode::Char('[') => {
                     if self.focus == FocusPane::Builds {
-                        let now = Utc::now();
+                        let now = self.now();
                         let cur_win = {
                             let rows = self.visible_build_rows();
                             self.gantt_window_secs(&rows, now)
@@ -1134,7 +1149,7 @@ impl App {
                 }
                 KeyCode::Char(']') => {
                     if self.focus == FocusPane::Builds {
-                        let now = Utc::now();
+                        let now = self.now();
                         let cur_win = {
                             let rows = self.visible_build_rows();
                             self.gantt_window_secs(&rows, now)

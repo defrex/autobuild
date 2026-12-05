@@ -2,7 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -268,6 +268,9 @@ pub struct Supervisor {
     ticket_watch: Option<TicketWatchWorker>,
     watch_backoff_bounds: (Duration, Duration),
     watch_backoff_reset_after: Duration,
+    /// Count of real ticket adapter watch startup failures (deduplicated or
+    /// not), owned here so it survives worker restarts. Test observability only.
+    watch_startup_failures: Arc<AtomicUsize>,
     process_registry: Arc<TurnProcessRegistry>,
 }
 
@@ -293,6 +296,7 @@ impl Supervisor {
             ticket_watch: None,
             watch_backoff_bounds: (DEFAULT_WATCH_MIN_BACKOFF, DEFAULT_WATCH_MAX_BACKOFF),
             watch_backoff_reset_after: DEFAULT_WATCH_BACKOFF_RESET_AFTER,
+            watch_startup_failures: Arc::new(AtomicUsize::new(0)),
             process_registry: TurnProcessRegistry::new(),
         }
     }
@@ -307,6 +311,13 @@ impl Supervisor {
     ) {
         self.watch_backoff_bounds = (min_backoff, max_backoff);
         self.watch_backoff_reset_after = reset_after;
+    }
+
+    /// Number of ticket adapter watch startup failures observed so far, counted
+    /// before error-log deduplication. Lets tests wait for retries instead of sleeping.
+    #[doc(hidden)]
+    pub fn watch_startup_failure_count_for_tests(&self) -> usize {
+        self.watch_startup_failures.load(Ordering::SeqCst)
     }
 
     /// Stops and joins the background ticket adapter watch worker, if running.
@@ -351,6 +362,7 @@ impl Supervisor {
         let log_sink = self.log_sink.clone();
         let backoff_bounds = self.watch_backoff_bounds;
         let reset_after = self.watch_backoff_reset_after;
+        let startup_failures = Arc::clone(&self.watch_startup_failures);
 
         match thread::Builder::new()
             .name("ab-ticket-watch".to_string())
@@ -362,6 +374,7 @@ impl Supervisor {
                     worker_stop,
                     backoff_bounds,
                     reset_after,
+                    startup_failures,
                 );
             }) {
             Ok(handle) => {
@@ -1935,6 +1948,7 @@ fn run_ticket_watch_loop(
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     backoff_bounds: (Duration, Duration),
     backoff_reset_after: Duration,
+    startup_failures: Arc<AtomicUsize>,
 ) {
     let (min_backoff, max_backoff) = backoff_bounds;
     let max_backoff = max_backoff.max(min_backoff);
@@ -1966,6 +1980,8 @@ fn run_ticket_watch_loop(
                     wait_until_watch_stopped(&stop_signal);
                     break;
                 }
+                // Count every real startup failure, before deduplication below.
+                startup_failures.fetch_add(1, Ordering::SeqCst);
                 let err_msg = format!("{err:#}");
                 if last_startup_error.as_deref() != Some(err_msg.as_str()) {
                     log_sink.log(format!(
