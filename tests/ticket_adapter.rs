@@ -1849,3 +1849,167 @@ fn cli_ticket_list_show_diagnostics_and_canonical_missing_ids() {
     assert_ne!(code, Some(0));
     assert!(stdout.is_empty(), "{stdout}");
 }
+
+/// Zombie-aware liveness probe: a reaped or zombie PID counts as dead.
+fn pid_alive(pid: i32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        // SAFETY: signal 0 only probes existence.
+        Err(_) => unsafe { libc::kill(pid, 0) == 0 },
+    }
+}
+
+/// Every PID (adapter leader + descendant) recorded in a fake-adapter `--pid-log`.
+fn read_pid_log(path: &Path) -> Vec<i32> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}
+
+/// Failure-path cleanup for supervisor tests: on panic, stops the supervisor thread and
+/// SIGKILLs every logged adapter process group and PID so nothing leaks past the test.
+struct SupervisorTestGuard {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    pid_log: PathBuf,
+}
+
+impl Drop for SupervisorTestGuard {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        for line in fs::read_to_string(&self.pid_log)
+            .unwrap_or_default()
+            .lines()
+        {
+            let pids: Vec<i32> = line
+                .split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .filter(|p| *p > 0)
+                .collect();
+            // SAFETY: plain signal delivery; the first PID is the adapter's process-group leader.
+            unsafe {
+                if let Some(leader) = pids.first() {
+                    libc::kill(-leader, libc::SIGKILL);
+                }
+                for pid in &pids {
+                    libc::kill(*pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+/// T-49: `ab up` shutdown while the ticket watch is hung in the adapter's `initialize` handshake
+/// must not wait out the 30s RPC timeout. The stop-aware handshake kills and reaps the adapter
+/// group promptly, and a stop is never counted (or logged) as a watch startup failure.
+#[test]
+fn supervisor_shutdown_during_hung_watch_initialize_is_bounded() {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path().to_path_buf();
+    let state = root.join("tickets.json");
+    let trace = root.join("tickets.trace");
+    let pid_log = root.join("tickets.pids");
+    let runner = root.join("noop.sh");
+    fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+    let config_body = |tickets: &str| {
+        format!(
+            "base_branch = \"main\"\n[director]\nmode = \"interactive\"\n[runtime]\npoll_interval_ms = 50\n[roles.default]\nrunner = \"cmd:{}\"\n{tickets}[verify]\ncommands = [\"true\"]\n",
+            runner.display()
+        )
+    };
+    write_config(&root, &config_body(""));
+    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    svc.init(false).unwrap();
+
+    let cmd = adapter_cmd_args(
+        &state,
+        &[
+            "--hang-method",
+            "initialize",
+            "--spawn-descendant",
+            "--pid-log",
+            pid_log.to_str().unwrap(),
+            "--trace-file",
+            trace.to_str().unwrap(),
+        ],
+    );
+    write_config(
+        &root,
+        &config_body(&format!(
+            "[tickets]\nsource = \"command\"\ncommand = {}\n",
+            toml_string_array(&cmd)
+        )),
+    );
+    let cfg = autobuild::config::Config::load(&root).unwrap();
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _guard = SupervisorTestGuard {
+        stop: Arc::clone(&stop),
+        pid_log: pid_log.clone(),
+    };
+    let log_path = supervisor_log_path(&root);
+    let sup_root = root.clone();
+    let sup_stop = Arc::clone(&stop);
+    let sup_log = log_path.clone();
+    let sup = thread::spawn(move || {
+        let mut sup = Supervisor::with_log_sink(
+            sup_root,
+            cfg,
+            SupervisorLogSink::buffered(Arc::new(SupervisorLogBuffer::new(2000)), sup_log),
+        );
+        sup.set_watch_backoff_for_tests(
+            Duration::from_millis(50),
+            Duration::from_millis(400),
+            Duration::from_secs(2),
+        );
+        let res = sup.run_until_shutdown(sup_stop);
+        (res, sup.watch_startup_failure_count_for_tests())
+    });
+
+    // Barrier: the adapter logged its PIDs and received `initialize`. With no pending
+    // finalizations this is the ticket watch's handshake, now hung.
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            fs::read_to_string(&trace)
+                .unwrap_or_default()
+                .contains("initialize")
+                && !read_pid_log(&pid_log).is_empty()
+        }),
+        "ticket watch never reached its initialize handshake"
+    );
+    thread::sleep(Duration::from_millis(200));
+    let pids = read_pid_log(&pid_log);
+    assert!(pids.len() >= 2, "expected leader + descendant: {pids:?}");
+    assert!(pids.iter().all(|p| pid_alive(*p)), "adapter must be hung");
+
+    let stopped_at = Instant::now();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (res, startup_failures) = sup.join().expect("supervisor thread panicked");
+    let elapsed = stopped_at.elapsed();
+    res.expect("supervisor run");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "shutdown during a hung watch handshake took {elapsed:?} (must not wait out the RPC timeout)"
+    );
+
+    let pids = read_pid_log(&pid_log);
+    assert!(
+        wait_until(Duration::from_secs(5), || pids
+            .iter()
+            .all(|p| !pid_alive(*p))),
+        "adapter processes survived shutdown: {pids:?}"
+    );
+    assert_eq!(startup_failures, 0, "a stop is not a startup failure");
+    let log = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        !log.contains("ticket adapter watch failed to start"),
+        "stop logged as a startup failure:\n{log}"
+    );
+}

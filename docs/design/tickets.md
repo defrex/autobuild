@@ -194,6 +194,7 @@ Because push delivery is strictly decoupled from how events are discovered, a po
    - When `[tickets].source != "local"`, `Supervisor` spawns a dedicated background thread supervising the adapter process: `initialize` → `watch.start` → read `stdout` notifications continuously.
    - On unexpected exit, logs stderr tail to the supervisor log sink and restarts with exponential backoff (`2s`, `4s`, `8s`, ..., capped at `60s`).
    - On `autobuild.toml` `[tickets]` hot-reload or clean shutdown, sends `watch.stop` + `shutdown` (graceful timeout, then kill).
+   - The `initialize` / `watch.start` handshake is stop-aware (100ms slices). A shutdown or hot-reload during a hung handshake abandons it, then kills and reaps the adapter's process group, typically within about 2s, instead of waiting out the 30s RPC timeout. The stop is not counted as a startup failure. During `ab up` shutdown this teardown overlaps the turn TERM grace and never defers turn SIGKILL escalation ([`runtime.md`](runtime.md) §Graceful shutdown).
 2. **CLI / Service command mode (`ab ticket ...`, `ab build start`, `ab merge approve`, `ab build abort`, `ab init --validate`):**
    - Spawns a short-lived adapter invocation (`initialize` → single RPC → `shutdown`), applies a bounded request timeout, and writes the returned canonical `Ticket` through to the local `.autobuild/board.db` mirror immediately so the TUI reflects CLI mutations without waiting for the next watch event.
 

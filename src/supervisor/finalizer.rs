@@ -191,10 +191,16 @@ impl FinalizerWorker {
         self.nudge.clone()
     }
 
-    /// Sets `stop` (every blocking executor call observes it) and joins the thread.
-    pub fn stop_and_join(mut self) {
+    /// Sets `stop` (every blocking executor call observes it) and wakes the thread, without
+    /// joining it.
+    pub fn request_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.nudge.send(());
+    }
+
+    /// [`Self::request_stop`], then joins the thread.
+    pub fn stop_and_join(mut self) {
+        self.request_stop();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
