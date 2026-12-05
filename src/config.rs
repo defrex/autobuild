@@ -28,6 +28,7 @@ pub struct Config {
     pub runtime: RuntimeConfig,
     pub ui: UiConfig,
     pub tickets: TicketsConfig,
+    pub forge: ForgeConfig,
     pub commands: CommandsConfig,
     pub verify: VerifyConfig,
     pub roles: BTreeMap<String, RoleConfig>,
@@ -66,6 +67,7 @@ impl Default for Config {
             runtime: RuntimeConfig::default(),
             ui: UiConfig::default(),
             tickets: TicketsConfig::default(),
+            forge: ForgeConfig::default(),
             commands: CommandsConfig::default(),
             verify: VerifyConfig::default(),
             roles,
@@ -251,6 +253,64 @@ pub struct GitHubTicketsConfig {
     pub state_labels: BTreeMap<String, String>,
 }
 
+/// `[forge]`: out-of-process forge adapter (PR linkage, events, landing) — `docs/design/forge.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForgeConfig {
+    /// `"local"` (default, zero subprocesses) | `"github"` | `"command"`.
+    pub provider: String,
+    /// Adapter executable + args; required for `"command"`, optional override for `"github"`.
+    pub command: Option<Vec<String>>,
+    /// Advisory SOP hint surfaced in prompts: `"director"` (default) | `"human"`.
+    pub merge_policy: String,
+    /// Hint passed to polling adapters; must be `>= 5`.
+    pub poll_interval_seconds: u64,
+    pub github: GitHubForgeConfig,
+}
+
+impl Default for ForgeConfig {
+    fn default() -> Self {
+        Self {
+            provider: "local".to_string(),
+            command: None,
+            merge_policy: "director".to_string(),
+            poll_interval_seconds: 30,
+            github: GitHubForgeConfig::default(),
+        }
+    }
+}
+
+impl ForgeConfig {
+    /// True when a forge adapter is configured (`provider != "local"`).
+    pub fn is_enabled(&self) -> bool {
+        self.provider != "local"
+    }
+}
+
+/// `[forge.github]`: options forwarded to the adapter in `initialize.params.config.adapter`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitHubForgeConfig {
+    pub repo: Option<String>,
+    /// `"auto"` (default) | `"merge"` | `"squash"` | `"rebase"`.
+    pub merge_method: String,
+    pub auto_merge: bool,
+    pub delete_branch_on_merge: bool,
+    pub ignore_bot_comments: bool,
+}
+
+impl Default for GitHubForgeConfig {
+    fn default() -> Self {
+        Self {
+            repo: None,
+            merge_method: "auto".to_string(),
+            auto_merge: false,
+            delete_branch_on_merge: true,
+            ignore_bot_comments: true,
+        }
+    }
+}
+
 pub const DEPRECATED_UI_ENABLED_NOTICE: &str =
     "[ui].enabled is deprecated and ignored; use `web = true` to enable the Web UI";
 
@@ -260,6 +320,7 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "runtime",
     "ui",
     "tickets",
+    "forge",
     "commands",
     "verify",
     "roles",
@@ -298,6 +359,20 @@ const KNOWN_TICKETS_KEYS: &[&str] = &[
     "github",
 ];
 const KNOWN_TICKETS_GITHUB_KEYS: &[&str] = &["repo", "state_labels"];
+const KNOWN_FORGE_KEYS: &[&str] = &[
+    "provider",
+    "command",
+    "merge_policy",
+    "poll_interval_seconds",
+    "github",
+];
+const KNOWN_FORGE_GITHUB_KEYS: &[&str] = &[
+    "repo",
+    "merge_method",
+    "auto_merge",
+    "delete_branch_on_merge",
+    "ignore_bot_comments",
+];
 const KNOWN_COMMANDS_KEYS: &[&str] = &["setup"];
 const KNOWN_VERIFY_KEYS: &[&str] = &["command", "commands"];
 const KNOWN_ROLE_KEYS: &[&str] = &[
@@ -476,6 +551,37 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                             "unknown key `tickets.{subkey}` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`"
                         ),
                         other => format!("unknown key `tickets.{other}` in autobuild.toml"),
+                    };
+                    push_unique_warning(&mut warnings, &mut seen, msg);
+                }
+            }
+            "forge" => {
+                for (subkey, subval) in sorted_table_entries(section) {
+                    if subkey == "github" {
+                        if let Some(gh_table) = subval.as_table() {
+                            for (gh_key, _) in sorted_table_entries(gh_table) {
+                                if !KNOWN_FORGE_GITHUB_KEYS.contains(&gh_key) {
+                                    push_unique_warning(
+                                        &mut warnings,
+                                        &mut seen,
+                                        format!(
+                                            "unknown key `forge.github.{gh_key}` in autobuild.toml"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if KNOWN_FORGE_KEYS.contains(&subkey) {
+                        continue;
+                    }
+                    let msg = if KNOWN_FORGE_GITHUB_KEYS.contains(&subkey) {
+                        format!(
+                            "unknown key `forge.{subkey}` in autobuild.toml; use `[forge.github].{subkey}`"
+                        )
+                    } else {
+                        format!("unknown key `forge.{subkey}` in autobuild.toml")
                     };
                     push_unique_warning(&mut warnings, &mut seen, msg);
                 }
@@ -761,7 +867,53 @@ impl Config {
                 self.tickets.poll_interval_seconds
             );
         }
+        self.validate_forge()?;
 
+        Ok(())
+    }
+
+    fn validate_forge(&self) -> Result<()> {
+        let forge = &self.forge;
+        if !matches!(forge.provider.as_str(), "local" | "github" | "command") {
+            bail!(
+                "autobuild.toml: forge.provider `{}` is invalid (expected \"local\", \"github\", or \"command\")",
+                forge.provider
+            );
+        }
+        if let Some(cmd) = &forge.command
+            && (cmd.is_empty() || cmd[0].trim().is_empty())
+        {
+            bail!("autobuild.toml: forge.command must contain a non-empty executable in element 0");
+        }
+        if forge.provider == "command" && forge.command.is_none() {
+            bail!("autobuild.toml: forge.command is required when forge.provider = \"command\"");
+        }
+        if !matches!(forge.merge_policy.as_str(), "director" | "human") {
+            bail!(
+                "autobuild.toml: forge.merge_policy `{}` is invalid (expected \"director\" or \"human\")",
+                forge.merge_policy
+            );
+        }
+        if forge.poll_interval_seconds < 5 {
+            bail!(
+                "autobuild.toml: forge.poll_interval_seconds must be >= 5 (got {})",
+                forge.poll_interval_seconds
+            );
+        }
+        if !matches!(
+            forge.github.merge_method.as_str(),
+            "auto" | "merge" | "squash" | "rebase"
+        ) {
+            bail!(
+                "autobuild.toml: forge.github.merge_method `{}` is invalid (expected \"auto\", \"merge\", \"squash\", or \"rebase\")",
+                forge.github.merge_method
+            );
+        }
+        if let Some(repo) = &forge.github.repo
+            && (repo.is_empty() || repo != repo.trim())
+        {
+            bail!("autobuild.toml: forge.github.repo must be non-empty and trimmed (got `{repo}`)");
+        }
         Ok(())
     }
 
@@ -1135,6 +1287,19 @@ mod tests {
                 github: GitHubTicketsConfig {
                     repo: Some("owner/name".to_string()),
                     state_labels,
+                },
+            },
+            forge: ForgeConfig {
+                provider: "github".to_string(),
+                command: Some(vec!["ab-forge-github".to_string()]),
+                merge_policy: "human".to_string(),
+                poll_interval_seconds: 15,
+                github: GitHubForgeConfig {
+                    repo: Some("owner/name".to_string()),
+                    merge_method: "squash".to_string(),
+                    auto_merge: true,
+                    delete_branch_on_merge: false,
+                    ignore_bot_comments: false,
                 },
             },
             commands: CommandsConfig {
@@ -1615,5 +1780,108 @@ health_check_interval_seconds = 60
         let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
         assert!(cfg.director.fallback.is_none());
         assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
+    }
+
+    fn parse_cfg(raw: &str) -> Result<Config> {
+        Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml"))
+    }
+
+    #[test]
+    fn forge_defaults_when_section_omitted() {
+        let cfg = parse_cfg("base_branch = \"main\"\n").unwrap();
+        assert_eq!(cfg.forge, ForgeConfig::default());
+        assert_eq!(cfg.forge.provider, "local");
+        assert!(!cfg.forge.is_enabled());
+        assert_eq!(cfg.forge.merge_policy, "director");
+        assert_eq!(cfg.forge.poll_interval_seconds, 30);
+        assert_eq!(cfg.forge.github.merge_method, "auto");
+        assert!(!cfg.forge.github.auto_merge);
+        assert!(cfg.forge.github.delete_branch_on_merge);
+        assert!(cfg.forge.github.ignore_bot_comments);
+        // The default template stays free of `[forge]` (backward compatible).
+        assert!(!Config::default_toml("main", &[]).contains("[forge]"));
+    }
+
+    #[test]
+    fn forge_validation_matrix() {
+        let ok = [
+            "[forge]\nprovider = \"local\"\n",
+            "[forge]\nprovider = \"github\"\n",
+            "[forge]\nprovider = \"github\"\ncommand = [\"custom\", \"--x\"]\n",
+            "[forge]\nprovider = \"command\"\ncommand = [\"bridge\"]\nmerge_policy = \"human\"\npoll_interval_seconds = 5\n",
+            "[forge]\nprovider = \"github\"\n[forge.github]\nmerge_method = \"rebase\"\nrepo = \"o/r\"\n",
+        ];
+        for raw in ok {
+            parse_cfg(raw).unwrap_or_else(|e| panic!("{raw}: {e:#}"));
+        }
+        let bad = [
+            ("[forge]\nprovider = \"gitlab\"\n", "forge.provider"),
+            (
+                "[forge]\nprovider = \"command\"\n",
+                "forge.command is required",
+            ),
+            (
+                "[forge]\nprovider = \"github\"\ncommand = []\n",
+                "forge.command must contain",
+            ),
+            (
+                "[forge]\nprovider = \"github\"\ncommand = [\" \"]\n",
+                "forge.command must contain",
+            ),
+            ("[forge]\nmerge_policy = \"anyone\"\n", "forge.merge_policy"),
+            (
+                "[forge]\npoll_interval_seconds = 4\n",
+                "forge.poll_interval_seconds must be >= 5",
+            ),
+            (
+                "[forge.github]\nmerge_method = \"fast\"\n",
+                "forge.github.merge_method",
+            ),
+            ("[forge.github]\nrepo = \" o/r\"\n", "forge.github.repo"),
+        ];
+        for (raw, needle) in bad {
+            let err = format!("{:#}", parse_cfg(raw).unwrap_err());
+            assert!(err.contains(needle), "{raw}: {err}");
+            assert!(err.contains("autobuild.toml: forge."), "{raw}: {err}");
+        }
+    }
+
+    #[test]
+    fn forge_unknown_key_warnings() {
+        let raw = "[forge]\nprovider = \"github\"\nrepo = \"o/r\"\nbogus = 1\n[forge.github]\nmerge_method = \"auto\"\nwat = true\n";
+        let warnings = config_warnings_from_bytes(raw.as_bytes());
+        assert_eq!(
+            warnings,
+            vec![
+                "unknown key `forge.bogus` in autobuild.toml".to_string(),
+                "unknown key `forge.github.wat` in autobuild.toml".to_string(),
+                "unknown key `forge.repo` in autobuild.toml; use `[forge.github].repo`".to_string(),
+            ]
+        );
+        let clean = "[forge]\nprovider = \"local\"\nmerge_policy = \"human\"\npoll_interval_seconds = 9\ncommand = [\"x\"]\n[forge.github]\nrepo = \"o/r\"\nmerge_method = \"merge\"\nauto_merge = true\ndelete_branch_on_merge = false\nignore_bot_comments = false\n";
+        assert!(config_warnings_from_bytes(clean.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn forge_config_toml_round_trip() {
+        let cfg = Config {
+            forge: ForgeConfig {
+                provider: "command".to_string(),
+                command: Some(vec!["bridge".to_string(), "--port".to_string()]),
+                merge_policy: "human".to_string(),
+                poll_interval_seconds: 60,
+                github: GitHubForgeConfig {
+                    repo: Some("o/r".to_string()),
+                    merge_method: "squash".to_string(),
+                    auto_merge: true,
+                    delete_branch_on_merge: false,
+                    ignore_bot_comments: false,
+                },
+            },
+            ..Config::default()
+        };
+        let raw = toml::to_string(&cfg).unwrap();
+        let back = parse_cfg(&raw).unwrap();
+        assert_eq!(back.forge, cfg.forge);
     }
 }
