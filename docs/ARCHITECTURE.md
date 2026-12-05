@@ -59,7 +59,7 @@ Two complementary views backed by the exact same Board data:
 
 ## 2. How Reactive Execution Works
 
-Build Leads never stay running as permanent, idle LLM processes — they operate **reactively** via fresh CLI turns reconstructed from the Board. The **Director** uses the exact same Board and CLI contract in **reactive mode** (the default alongside Mission Control TUI, maintaining the `#general` Briefing via `ab briefing set`) or **interactive mode** (opt-in via `[director].mode = "interactive"` and `ab director` for a live user session in a native CLI like `claude`, `codex`, or `agy`).
+Build Leads never stay running as permanent, idle LLM processes — they operate **reactively** via fresh CLI turns reconstructed from the Board (a turn that Autobuild itself interrupts — timeout, `ab up` shutdown, or a supervisor crash — instead resumes its native CLI session with a short continuation prompt; see [ADR 010](decisions/010-interrupted-turn-resume.md)). The **Director** uses the exact same Board and CLI contract in **reactive mode** (the default alongside Mission Control TUI, maintaining the `#general` Briefing via `ab briefing set`) or **interactive mode** (opt-in via `[director].mode = "interactive"` and `ab director` for a live user session in a native CLI like `claude`, `codex`, or `agy`).
 
 For reactive agents (`lead`, and `director` in reactive mode):
 
@@ -70,7 +70,7 @@ For reactive agents (`lead`, and `director` in reactive mode):
    - A self-scheduled **Timer** fires (e.g., "re-check merge queue in 5 minutes").
    - A budget threshold or verification failure posts an alert.
 2. The Board enqueues a **Wake** targeting the responsible agent (`lead:build-42`, or `director` when in reactive mode), coalescing duplicate wakes if that agent already has a pending wake or active turn.
-3. The Runtime launches a fresh CLI turn for that agent with:
+3. The Runtime launches a fresh CLI turn for that agent (or resumes the native session of its interrupted previous turn with only the unseen Board delta) with:
    - Its role skill
    - The current Build record (or portfolio summary for `director`)
    - Rolling summary + unread messages / relevant thread context

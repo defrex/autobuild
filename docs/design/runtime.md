@@ -13,9 +13,9 @@ Running `ab up` in a repository starts the local supervisor daemon over `.autobu
    - **Cross-channel wake delivery:** When claimed wakes reference messages outside a coordinator's primary channel(s) (`#build-<slug>` for `lead:<slug>`, repo channels for reactive `director`), the dispatcher loads those deduplicated, non-self-authored messages and injects them under `## Cross-Channel Mentions / Directives` without mutating external-channel `actor_cursors`, so neither coordinator wakes blind.
    - **Director mode gating:** `[director].mode = "reactive"` is the default so `ab up` dispatches headless `director` turns automatically on incoming wakes alongside the Mission Control TUI. When `[director].mode = "interactive"` (retained for backward compatibility) or an active `director:interactive` lease exists, the daemon **does not** spawn background headless `director` turns; wakes targeting `director` remain visible in `ab inbox` / `ab wait --for director` for the interactive `ab director` session.
    - **Self-message unread & cursor hygiene:** Self-authored posts (such as `lead:<slug>`'s `Queued specialist ...` notices) never trigger self-wakes, are excluded from unread turn prompts and `ab inbox` / `ab wait` results, and advance `actor_cursors` past contiguous self-authored messages on post and at turn completion without skipping interleaved messages from other actors.
-3. **Specialist executor:** Picks queued `specialist_jobs` respecting global concurrency and per-build `worktree-write:<slug>` leases (ensuring at most one mutating specialist — `coder` or `reconciler` — edits a build worktree at a time while allowing read-only specialists safely).
+3. **Specialist executor:** Picks queued `specialist_jobs` respecting global concurrency, held builds (§1 "Held turns"), and per-build `worktree-write:<slug>` leases (ensuring at most one mutating specialist — `coder` or `reconciler` — edits a build worktree at a time while allowing read-only specialists safely).
    - **Atomic duplicate-spawn guard:** `ab spawn <role>` checks inside a `BEGIN IMMEDIATE` transaction whether the build already has an active (`queued` or `running`) `specialist_jobs` row for the same `(build_id, role)` and rejects duplicate spawns by default (naming the existing job ID and status) unless `--force` is passed. Concurrent spawns of *different* specialist roles on the same build and spawns across different builds remain permitted.
-   - **Single coalesced completion wake:** While a specialist job is `running`, posts by `<role>:<slug>` to `#build-<slug>` (both default channel routing and explicit `@lead` / `@lead:<slug>` mentions) suppress `lead:<slug>` wakes, and `ab verify` `system` posts to `#build-<slug>` suppress `lead:<slug>` wakes while any specialist job is `running` (or when `lead:<slug>` itself runs `ab verify`). Messages from `user` or `director` in `#build-<slug>`, `@director` escalations, and `@lead:<slug>` mentions from repo channels (e.g., `#merges`) still wake immediately. When a Specialist exits (success, failure, timeout, or launch error), the daemon first releases any write lease and finalizes `turn_runs` and `specialist_jobs`, checks via SQL whether `<role>:<slug>` posted to `#build-<slug>` since launch (posting a wake-suppressed fallback `system` notice if not; note that because specialist actor identities are `<role>:<slug>`, overlapping `--force` jobs of the same role share an author string and cannot be attributed per-job by author alone), and enqueues a single `specialist_done` Wake for `lead:<slug>`.
+   - **Single coalesced completion wake:** While a specialist job is `running`, posts by `<role>:<slug>` to `#build-<slug>` (both default channel routing and explicit `@lead` / `@lead:<slug>` mentions) suppress `lead:<slug>` wakes, and `ab verify` `system` posts to `#build-<slug>` suppress `lead:<slug>` wakes while any specialist job is `running` (or when `lead:<slug>` itself runs `ab verify`). Messages from `user` or `director` in `#build-<slug>`, `@director` escalations, and `@lead:<slug>` mentions from repo channels (e.g., `#merges`) still wake immediately. When a Specialist exits (success, failure, timeout, or launch error), the daemon finalizes `turn_runs` and `specialist_jobs` and releases the job's write lease (holder-checked) in one completion transaction. In that same transaction it checks via SQL whether `<role>:<slug>` posted to `#build-<slug>` since launch, posting a wake-suppressed fallback `system` notice if not. Because specialist actor identities are `<role>:<slug>`, overlapping `--force` jobs of the same role share an author string and cannot be attributed per-job by author alone. It then enqueues a single `specialist_done` Wake for `lead:<slug>`. Exactly one `specialist_done` is emitted per **terminal attempt**. A job that ends with an automatic successor (an operator-caused interruption resumes, and a failed resume gets one `fresh_retry`) emits none until its lineage reaches a terminal attempt (§2 outcome tables).
 4. **Live `autobuild.toml` hot-reload:** At the start of each tick, the supervisor checks `<repo_root>/autobuild.toml` for changes and reloads it without restarting `ab up`.
    - Valid updates apply immediately to the current and subsequent ticks (`roles.*`, `director.*` including `director.fallback*`, `runtime.max_concurrent_turns`, `runtime.turn_timeout_seconds`, `runtime.poll_interval_ms`, and `runtime.lease_ttl_seconds`).
    - In-flight turns retain the runner, model, arguments, and timeout they were launched with (reactive Director turns also keep their launch-time `[director.fallback]` and `fallback_cooldown_seconds`). Existing builds retain their persisted `turns_budget` (`default_turns_budget` is applied only when starting new builds).
@@ -37,13 +37,104 @@ A coordinator (`director` or `lead:<slug>`) can receive a new message while one 
 - **Live mid-turn injection (`[OPEN]`).** Another option is to stream new messages into the running turn. Today only `claude` stream-json input supports this, so it would not work on every runner.
 
 ### Shutdown & Startup Reconciliation
-- **Graceful shutdown.** When `ab up` stops (Ctrl-C, TUI quit, SIGTERM), the supervisor stops dispatching, sends SIGTERM to each in-flight turn's child process group, waits a short grace period, then sends SIGKILL. It finalizes each turn as `interrupted` (with a transcript footer `interrupted: shutdown`), releases its leases, and returns that turn's claimed wakes to `pending`. Specialist jobs are marked `interrupted` and flagged for automatic resume (§2).
-- **Startup reconciliation.** Before its first tick, and only after acquiring the supervisor lease (a second concurrent `ab up` never reconciles a live supervisor's turns), `ab up` reconciles state orphaned by a crashed or killed predecessor:
-  1. `turn_runs` with `ended_at IS NULL` are finalized as `interrupted`, with a transcript footer `interrupted: orphaned` added if one is missing.
-  2. `wakes` left `running` go back to `pending`.
-  3. `specialist_jobs` left `running` are marked `interrupted`, their `worktree-write` leases are released, and they are re-queued as resume jobs (or as fresh jobs if not resume-eligible). A wake-suppressed `system` notice goes to `#build-<slug>`.
-  4. `ab status` and Mission Control then show no phantom running turns.
-- Interrupted work then resumes through the normal dispatch path according to §2's resume rules.
+See [`decisions/010-interrupted-turn-resume.md`](../decisions/010-interrupted-turn-resume.md) and its implementation decisions (D1–D4).
+
+#### Supervisor lease
+- `ab up` holds the Board lease `resource = 'supervisor'` with holder `sup|<hostname>|<boot_id>|<pid>|<starttime>|<nonce>`. On Linux, `boot_id` comes from `/proc/sys/kernel/random/boot_id` and `starttime` is field 22 of `/proc/self/stat`. On other platforms both are `-`.
+- **Startup precedence.** The lease is checked before reconciliation or any dispatch:
+  1. No lease row: acquire.
+  2. Same host, different `boot_id`: the old holder's host rebooted, so it is dead. Take over.
+  3. Same host and boot: check the holder PID's start time. A match means the owner is **live: refuse, even if the lease has expired** (a live owner always beats expiry). No match means the owner is dead: take over. On non-Linux same-host, `kill(pid, 0)` alive means refuse (a reused PID can only cause a false refusal, never a takeover).
+  4. Different hostname (unsupported configuration): refuse while the lease is unexpired. After expiry, take over with a loud warning, logged and posted to `#escalations`. This case is **not fenced**.
+- **Atomic takeover.** One `BEGIN IMMEDIATE` transaction re-reads the holder. If it no longer equals the observed one, the attempt reports `Raced`, and the caller re-observes (up to 3 times) before refusing. Otherwise it deletes exactly the observed row and inserts ours. Generic lease acquisition and unconditional release refuse to touch `supervisor`, so no expiry path can remove it.
+- **TTL and renewal.** `TTL = 30s`, with checked timestamp arithmetic. A dedicated lease-keeper thread with its own connection renews every 5s using `UPDATE … WHERE holder = <ours>`. It waits on the shutdown signal, never on tick or poll work. Zero rows updated means the lease is lost. Busy or SQL errors are retried and are not treated as loss.
+- **Ownership-guarded writes.** Every launch, completion, process-identity, session-capture and reconciliation transaction begins by checking that the `supervisor` lease row still carries our holder. If it does not, the transaction rolls back and logs `fenced: skipped`. Turn updates also require `ended_at IS NULL`.
+- **Lease loss.** The supervisor stops dispatching and cancels every worker (TERM, grace, then KILL of its process group) within the drain deadline. Workers' completion transactions then no-op, and their write and turn leases are left for the successor to release after its own orphan scan. `ab up` exits non-zero.
+
+#### Graceful shutdown
+- **Trigger.** `ab up` stops on Ctrl-C, SIGTERM or SIGHUP (the signal handlers are installed before startup), or TUI quit. The supervisor waits on a shutdown signal, never a plain sleep, so it reacts within one wait slice. A second signal exits immediately and leaves the rest to the next startup's reconciliation.
+- **Readiness.** Once the lease, reconciliation and signal handlers are in place, the supervisor logs `[ab up] supervisor ready (pid N)`.
+- **Drain.** Shutdown stops dispatching and cancels every in-flight turn. One drain deadline (`15s` from the start of shutdown) bounds everything:
+  - TERM grace is `min(5s, remaining − 5s)`, then SIGKILL of the whole process group, then reap.
+  - The remaining time is recomputed before every blocking operation: SQLite `busy_timeout` is set to it before each statement, reader/writer threads are joined only after they signal completion (and are detached on timeout), and the worker registry lock is never held across I/O.
+- **Finalization.** Each cancelled turn is finalized as `interrupted` (transcript footer `interrupted: shutdown`). Coordinator wakes it claimed return to `pending`. Its `turn:` and `worktree-write` leases are released, and specialist jobs become `interrupted` with an automatic successor (§2).
+- **Lease release.** When every worker has finished, the supervisor deletes its own lease. If the deadline passes first, it **keeps** the lease and returns. Stragglers are fenced by the ownership guard and `ended_at IS NULL`, and the next startup takes over from the dead holder and reconciles them.
+
+#### Startup reconciliation
+Before its first dispatch, and only after acquiring the supervisor lease (a second concurrent `ab up` never reconciles a live supervisor's turns), `ab up` reconciles state orphaned by a crashed or killed predecessor. Every step is a separate guarded transaction and is safe to rerun.
+1. **Pending `ab build reconcile` requests** are processed first (R1 below).
+2. **Open turns** (`ended_at IS NULL`) go through the orphan scan below.
+   - **Proven dead (or killed and then proven dead):** the outcome comes from the transcript's authoritative footer when a complete one exists (§2 footer grammar), so a turn that finished before the crash gets completion semantics. Otherwise the outcome is `interrupted` with cause `orphaned`, and an `interrupted: orphaned` footer is appended. A missing `runner_session_id` is backfilled from the transcript header or Init record. The turn is then completed by the same completion transaction the workers use (§2 outcome tables).
+   - **Not provable:** the turn is **held** (see "Held turns" below).
+3. **Running specialist jobs whose linked turn has already ended** are finalized from that turn's outcome, never blindly resumed. A legacy running job with no linked turn becomes `interrupted` with no automatic successor, a notice, and exactly one `specialist_done` wake.
+4. **Running wakes.** Wakes with no owning turn (a crash between claim and launch) go back to `pending`. Wakes owned by a held turn are left untouched. Wakes owned by an already-ended turn are requeued if that turn was interrupted, and completed otherwise.
+5. **Stale leases.**
+   - A `turn:*` lease is deleted only if its holder is `supervisor:%` and no open turn records it as its `lease_holder`.
+   - A `worktree-write:*` lease is deleted only if its holder is a specialist job ID whose job is not `running`.
+   - `orphan-hold:*`, unknown holders (such as a CLI merge holder, left to its own TTL), `merge:*`, `ticket:*`, `director:interactive` and `supervisor` are never touched.
+6. `ab status` and Mission Control then show no phantom running turns. Interrupted work resumes through the normal dispatch path according to §2.
+
+Every tick then runs **R1** (pending reconcile requests) followed by **R2**, which re-scans held turns with the ordinary orphan reaper. When R2 proves a held turn dead, it finishes reconciliation through the normal path (cause `orphaned`, auto-resume eligible), releases the holds and unblocks the build if the block reason is ours.
+
+#### Orphan scan (Linux `/proc`)
+- **Recorded identity.** Turns spawn in their own process group (`process_group(0)`), and the leader sets `PR_SET_PDEATHSIG(SIGKILL)` on a best-effort basis. Immediately after spawn, the runner records `proc_pgid`, `proc_starttime` and `proc_boot_id` on the turn through a guarded write. If that write fails, the group is killed and the turn records a spawn error.
+- **Host and boot.** A turn recorded by a supervisor on another host is `Unknown("recorded on host X")`. On the same host, a recorded `boot_id` that differs from the current one is **proven dead**.
+- **Candidates.**
+  - Processes whose process group is the recorded `proc_pgid`.
+  - Any same-uid process whose `/proc/<pid>/environ` contains `AB_TURN_ID=<turn_id>`. This is a unique per-turn tag, and it catches `setsid` escapes.
+  - Processes in state `Z` or `X` count as dead.
+- **Verification.** A candidate is verified when either:
+  - it is the leader (`pid == pgid`) and its start time matches the record exactly; or
+  - its start time is at or after the recorded leader start time **and** it carries the turn tag (or the leader is verified alive).
+  
+  A process-group member with no tag while the leader is gone is **unverifiable**, because the group number can be reused once a group empties.
+- **Classification** (read-only, signal-free). In precedence order:
+  1. `AnyVerifiedAlive` if any member is verified alive, even when other members or the enumeration itself are unknown.
+  2. `Unverifiable` if anything is unknown.
+  3. `ProvenDead` otherwise. "No candidates" requires a **complete** scan.
+- **Errors fail closed.**
+  - A `/proc` enumeration error, or any non-`ENOENT`/`ESRCH` error reading a process's `stat`, `status` or `environ` (`EACCES`, `EPERM`, `EIO`, parse failure, …), makes the scan unknown. `ENOENT`/`ESRCH` mean the process exited mid-scan.
+  - A different-uid process-group member is unverifiable.
+  - `pidfd_open` `ENOSYS`/`EPERM` is unknown.
+- **Reaping.** The ordinary reaper (startup and R2) signals only verified PIDs, through `pidfd_open` → re-verify → `pidfd_send_signal`, which never hits a recycled PID. The sequence is SIGTERM, a poll of up to 5s, SIGKILL, then a re-scan to catch forks, within an overall 10s limit. Any survivor fails closed. **We never `killpg` a group whose identity we have not proven.**
+- **Missing identity.** A turn with no recorded `proc_pgid` (a crash before the identity write) gets only the tag scan. If it is proven dead that way and has no transcript Init record, it is not resumable.
+- **Other platforms.** Non-Linux hosts (including macOS) always fail closed.
+
+#### Held turns (fail closed)
+- **Marking.** A turn that cannot be proven dead keeps `ended_at NULL` and gets `turn_runs.reconcile_hold = <reason>`.
+- **Lease conversion.** In the same transaction, its `turn:<actor>` and `worktree-write:<slug>` leases are converted to holder `orphan-hold:<turn_id>`. If a slot has a foreign live holder (for example an `ab merge approve` that took an expired write lease during the crash window), the conversion is retried every tick. The durable hold still blocks dispatch in the meantime.
+- **`orphan-hold:` leases never expire.** Lease expiry never deletes them, unconditional `release_lease` never deletes them, and lease lookups always report them as active. Only the holder-checked hold release (`orphan-hold:<turn_id>` exactly) removes them, and the lease keeper does not renew them.
+- **Build-scoped holds.** A held turn of build B blocks **every** launch for B, as step 1b of every launch transaction. That includes the Lead, write specialists, **and read-only specialists**: a worktree that an unverifiable writer may still be mutating is not a safe review input. Wakes for a held target are never claimed or completed; they stay `pending`. The build is set to `blocked` with reason `orphaned turn <id> unverifiable: <reason>`, and one deduplicated `@director` post goes to `#escalations`. `ab merge approve` refuses while the build, or the parent whose worktree it writes, has a held turn.
+- **Repo-scoped Director holds.** A held `director` turn has no build to block. It blocks every reactive Director launch, including the Director fallback runner, and Director wakes stay `pending`. One deduplicated notice goes to `#escalations` **and** `#general`. Neither @-mentions the Director, because the Director is the held actor. Each notice names the turn, the reason and the resolution (kill the process, or `ab build reconcile --director --assume-dead --reason …`). Interactive `ab director` is unaffected.
+
+#### `ab build reconcile <slug> | --director --assume-dead --reason "<text>"`
+This is the administrative escape for held turns.
+- **Authorization.** `user` or `director` only, the same check as `ab merge approve`.
+- **Required flags.** `--assume-dead` and `--reason` are both required. There is no bare form.
+- **Scope.** It acts only on that build's (or the Director's) turns with `ended_at IS NULL AND reconcile_hold IS NOT NULL`. With none, it prints `no held turns for <target>; nothing to do`, exits `0`, and changes and posts nothing.
+- **Preflight (CLI, advisory).** The CLI prints each held turn's ID, actor, recorded host, pgid, member PIDs found, start time, `boot_id` and hold reason. It then classifies every held turn with the read-only classifier. If any turn is `AnyVerifiedAlive`, it prints the live PID/start-time pairs and refuses with exit code `3`, writing no request rows and posting nothing. Otherwise it inserts one `reconcile_requests` row per held turn, all sharing one `batch_id`. The CLI never writes reconciliation state itself.
+- **R1: supervisor processing (authoritative).** This runs at startup before any dispatch, and at the start of every tick before R2. Each pending batch is processed as a unit:
+  1. **Supersede sweep.** A request whose turn has already ended, or is no longer held, becomes `superseded`. Its result names the resolving outcome.
+  2. **Classify.** Every remaining turn in the batch is classified with the read-only classifier. **No signals are sent.** Request processing has no signalling capability at all.
+  3. **Refuse.** If any turn is `AnyVerifiedAlive`, one transaction marks the whole batch `refused` (the result lists the live PIDs and unknown reasons) and posts one refusal notice to `#escalations` with no @-mentions. Nothing else is written: no turn, hold, lease, wake, job or build change, and no footer. R2 may later reap and resolve those turns through the normal path (cause `orphaned`), independently of the request.
+  4. **Unverifiable → apply.** One guarded transaction does everything below. If either compare-and-set matches no row, the whole transaction rolls back and the request becomes `superseded`.
+     - CAS the request from `pending` to `applied`.
+     - CAS the turn (`ended_at IS NULL AND reconcile_hold IS NOT NULL`) to outcome `interrupted` with cause `assumed-dead` and a `reconcile_note` holding actor, reason and request.
+     - Requeue coordinator wakes by owner. A specialist job becomes `interrupted` with **no successor** and exactly one `specialist_done`.
+     - Release the `orphan-hold:` leases (holder-checked).
+     - Unblock the build only if its block reason is ours.
+     - Post the audit notices: `#build-<slug>` and `#escalations`, or `#escalations` and `#general` for the Director form. They name actor and reason and carry no @-mentions.
+     
+     An `assumed-dead` turn is **never auto-resumed**. The next coordinator turn runs fresh, and `ab spawn <role>` reuses the job's assignment and thread fresh.
+  5. **Proven dead → no action in R1.** The request stays `pending`, R2 resolves the turn through the normal proven-dead path, and the end-of-tick sweep marks the request `superseded`.
+
+  The `interrupted: assumed-dead (manual: <actor>)` footer is appended after commit, best effort and informational. The database columns are authoritative.
+- **CLI result.** The CLI polls up to 20s:
+  - `applied` → exit `0`;
+  - `refused` → exit `3`, printing the result;
+  - `superseded` → exit `0`, with `resolved by normal reconciliation: <cause>`.
+  
+  If no live supervisor holds the lease, it prints `queued; will apply when ab up starts` and exits `0`. Request processing holds no generic leases and releases only `orphan-hold:<turn_id>` rows.
 
 When no builds are active and no wakes are pending, `ab up` consumes negligible CPU and zero model tokens.
 
@@ -74,6 +165,7 @@ Every headless turn receives:
   | `AB_TARGET_BRANCH` | `build.target_branch` (base branch or parent integration branch) | Explicitly unset | Explicitly unset |
   | `AB_TURN_ID` | Current `turn_runs.id` | Current `turn_runs.id` | Explicitly unset |
   | `PATH` | Prepends the directory of the running `ab` binary | Prepends the directory of the running `ab` binary | Prepends the directory of the running `ab` binary |
+  | `AB_RESUME_SESSION_ID` / `AB_RESUME_FROM_TURN_ID` | Set on resumed turns (the native session ID and the interrupted turn ID); explicitly unset on fresh turns | Same | Explicitly unset |
 - Prompt payload: role skill + Build state / active builds + pinned summary (for `lead`/specialists) or `## Current Briefing` (for reactive `director`, loaded from `#general`'s `pinned_summary` and bounded to `8 KiB` via `PROMPT_BRIEFING_MAX_BYTES` on UTF-8 character boundaries with an empty placeholder when unset and a truncation notice pointing to `ab briefing show`) + recent specialist jobs + specialist assignment (always preserved in full), plus byte-bounded channel message windows:
   - Primary recent/unread channel message blocks are capped at `32 KiB` (`PROMPT_MESSAGES_MAX_BYTES`; multi-channel director blocks use water-filling fair allocation across channels) and cross-channel mention blocks are capped at `16 KiB` (`PROMPT_CROSS_CHANNEL_MAX_BYTES`). Within the supplied message slice, the newest messages are retained verbatim in chronological order; omitted older messages and oversized individual messages are bounded on UTF-8 character boundaries with notices pointing to `ab msg read <channel>` (plus `--thread <id>` when thread-scoped).
   - `agy` receives the prompt inline as a single final bound `-p=<prompt>` argument up to `64 KiB` (`AGY_PROMPT_INLINE_MAX_BYTES`) and reads EOF from null stdin. If the assembled `agy` prompt exceeds `64 KiB`, the runner writes the full prompt verbatim to `.autobuild/artifacts/prompts/<turn_id>.md` (after timeout validation) and passes a compact `-p=...` instruction referencing that absolute path so `agy` never hits Linux `execve()` `MAX_ARG_STRLEN` (`E2BIG`) even from a build worktree. `claude`, `codex`, `sh:`, and `cmd:` receive the prompt unchanged through piped stdin.
@@ -84,8 +176,29 @@ Every turn produces:
 - Full live-streamed stdout/stderr transcript saved under `.autobuild/artifacts/runs/<turn_id>.log`:
   - Created with an atomically flushed v2 metadata header (`# Autobuild Turn Transcript`, `format: v2`, `turn_id`, `actor`, `runner`, optional `model`, `started`, `=== STREAM ===`) **before** spawning the child process.
   - Pure safe Rust `std::thread::spawn` reader threads stream fixed 8 KiB stdout/stderr chunks incrementally under a shared file mutex and immediately `flush()` each record using unambiguous v2 prefixes (`out| ` / `out+ ` for stdout lines/chunks, `err| ` / `err+ ` for stderr lines/chunks), preventing sentinel spoofing and preserving intact JSON stdout lines across interleaved stderr writes.
-  - Prompt delivery on piped `stdin` runs concurrently on a dedicated writer thread under the `turn_timeout_seconds` deadline loop (process-group kill on timeout or transcript I/O error; see §5 bounded teardown), and any transcript write or pipe read error is latched, drains remaining pipes during teardown, and propagates as an error rather than silently succeeding.
-  - Appends an atomic `=== FOOTER ===` block (`exit_code`, `timed_out`, `duration_ms`, `ended`) on completion (or `spawn_error` footer if spawning fails).
+  - Prompt delivery on piped `stdin` runs concurrently on a dedicated writer thread under the `turn_timeout_seconds` deadline loop, and any transcript write or pipe read error is latched, drains remaining pipes during teardown, and propagates as an error rather than silently succeeding.
+  - **Process groups (Unix).** Every headless turn runs in its own process group (`process_group(0)`). On Linux the leader also sets `PR_SET_PDEATHSIG(SIGKILL)` (best effort: it fires when the spawning worker thread dies). The leader is observed with `waitid(…, WNOWAIT)`, so it stays unreaped and its PGID stays pinned until the group has been killed. A PGID is never signalled after the leader is reaped.
+    - **Timeout or cancellation** (shutdown, lease loss, liveness): SIGTERM to the group, a grace period (`5s`, or less near the shutdown drain deadline), then SIGKILL to the group, then reap.
+    - **Normal leader exit, I/O errors and early returns:** SIGKILL the remaining group while the leader is still unreaped, so lingering background descendants (`cargo run &`, dev servers) cannot hold the transcript pipes open.
+    - **Non-Unix:** leader-only `kill()`.
+  - **Footer (grammar v2).** On completion the runner appends a footer block, built as one string and written with a single write and flush:
+    ```
+    === FOOTER ===
+    [spawn_error: <text>]
+    [interrupted: shutdown|lease-lost]
+    [cancel: liveness|timeout]
+    exit_code: <i32> timed_out=<bool> duration_ms=<u64>
+    ended: <rfc3339>
+    ```
+    - `interrupted:` is written for a shutdown or lease-loss cancel.
+    - A timeout or liveness cancel writes `timed_out=true` plus a `cancel:` line. Plain wall-clock expiry writes `timed_out=true` with no `cancel:` line.
+    - Reconciliation appends its own block when no complete footer exists: `interrupted: orphaned`, or `interrupted: assumed-dead (manual: <actor>)`, with `exit_code: -1 timed_out=false`.
+    - **Authoritative footer.** The authoritative footer is the **last** `=== FOOTER ===` block that has exactly one `exit_code:` line and one valid `ended:` line, has its known keys only in grammar order, and ends with `\n` with nothing after it. A truncated or garbled last block is ignored, and legacy v1 footers still parse.
+    - **Outcome precedence** (shared by live workers and reconciliation):
+      1. `interrupted:` present → `interrupted`, with that cause. This holds even with `timed_out=true` or a non-zero exit, since a shutdown kill produces both.
+      2. Else `timed_out=true` → `timed_out`, with the `cancel:` value as cause (default `timeout`).
+      3. Else `spawn_error:` present or `exit_code != 0` → `failed`.
+      4. Else → `succeeded`.
   - Runner-aware stream parsing (`src/stream.rs`) extracts structured `TurnStreamEvent`s and non-double-counted `TurnUsage` (`input_tokens`, `output_tokens`, `cached_tokens`, `total_tokens`) from `agy` `stream-json`, `codex` `--json`, `claude` stream JSON (with plain-text `Raw` fallback), and shell runners.
   - Stateless offset tailing (`read_transcript_events_from_offset`) supports v2 framed transcripts, legacy v1 (`=== STDOUT ===` / `=== STDERR ===`) transcripts, and raw JSONL files across arbitrary poll boundaries without breaking on partial trailing lines. To keep its public offset API stateless and correctness-first in T-6, it performs a lightweight zero-JSON-parse `O(total transcript bytes)` sequential prefix scan of `0..offset` before streaming the newly appended suffix incrementally via `BufReader` (working I/O and logical-line buffers are bounded by `O(MAX_LINE_PARSE_BYTES)`, while the returned event vector scales with events emitted from the new suffix; T-7 SSE tailers may layer a stateful cursor if large-transcript polling warrants it).
 - Recorded `turn_runs` row on the Board (with `transcript_path` populated immediately at turn start while `ended_at IS NULL`, and extracted token counts persisted on completion)
@@ -109,22 +222,86 @@ Reactive turns (`lead`, and `director` in reactive mode) and specialist turns th
 
 Turns that Autobuild **interrupts** resume their native CLI session instead, so a long `coder` turn killed at minute 35 keeps its context (see [`decisions/010-interrupted-turn-resume.md`](../decisions/010-interrupted-turn-resume.md)):
 
-- **Session capture.** As soon as the stream yields the runner's session identifier (`TurnStreamEvent::Init`: `claude` `session_id`, `codex` `thread_id`, and `agy` where exposed), the runner persists it to `turn_runs.runner_session_id` mid-turn, not at completion, so it survives a crash. It also goes in the transcript header area as a `session_id:` record. Headless invocations must not disable harness session persistence.
-- **Turn outcome.** `turn_runs.outcome` records one of `succeeded` | `failed` (non-zero exit or spawn error) | `timed_out` | `interrupted` (shutdown or orphaned). Only `timed_out` and `interrupted` can be resumed.
+- **Session capture (D3).**
+  - **Fresh `claude` turns** get a preassigned `--session-id <uuid v4>`. It is stored in `turn_runs.runner_session_id` at launch (`session_source = 'preassigned'`), so it survives a crash from the first instant, and headless `claude` keeps its plain-text output.
+  - **Mid-stream capture.** As soon as the stream yields the runner's session identifier, the runner persists it to `turn_runs.runner_session_id` mid-turn through a guarded write. The identifier comes from `TurnStreamEvent::Init`: `claude` `session_id`, `codex` `thread.started` `thread_id`, or `agy` `init` `conversation_id`. A different non-empty observed ID overwrites a preassigned one (`observed`).
+  - **Resumed turns** record the ID they resumed (`resumed`).
+  - **Validation.** IDs must be non-empty; `claude` IDs must be UUIDs.
+  - **Transcript.** IDs known at launch (preassigned, or resumed) go in the transcript header as `session_id:`, together with `resumed_from:` for resumed turns. IDs discovered mid-stream stay in the framed `out|` Init record and in `turn_runs`.
+  - **Not resumable.** A turn is not resumable (and gets no preassigned ID) when the user-supplied runner args select a session or disable persistence: `claude` `--session-id`, `-r`/`--resume`, `-c`/`--continue`, `--fork-session`, `--no-session-persistence`; `codex` `--ephemeral`, `resume`, `--last`; `agy` `--conversation`/`-r`/`--resume`. Matching covers the exact token, `--flag=value`, and short options alone, with an attached value, or inside a short-option cluster. It is conservative: a false positive only makes a turn non-resumable.
+- **Turn outcome.** `turn_runs.outcome` records one of:
+  - `succeeded`;
+  - `failed` (non-zero exit or spawn error);
+  - `timed_out` (wall-clock expiry, or a Director liveness kill);
+  - `interrupted` (shutdown, lease loss, or orphaned).
+  
+  `turn_runs.outcome_cause` keeps the cause (`shutdown`, `lease-lost`, `orphaned`, `assumed-dead`, `timeout`, or `liveness`). Legacy rows with a NULL outcome are never resume-eligible. Only `timed_out` and `interrupted` can be resumed, and never with cause `assumed-dead`.
 - **Resume eligibility.** A turn is resume-eligible when *all* of these hold:
-  1. its outcome is `timed_out` or `interrupted`,
+  1. its outcome is `timed_out` or `interrupted` (and its cause is not `assumed-dead`),
   2. a `runner_session_id` was captured,
-  3. the runner adapter declares resume support,
+  3. the runner adapter declares resume support (args are not compared, but session-selecting/persistence-disabling args make an adapter unsupported, see D3 above),
   4. the effective runner **and** model resolved for the next turn (after `runner_overrides`) equal the interrupted turn's,
   5. the working directory (build worktree or repo root) still exists,
-  6. the resume chain (count of consecutive `resumed_from_turn_id` links) is `< runtime.max_resume_chain`, and
+  6. the resume chain (count of consecutive `resumed_from_turn_id` links, computed with a bounded recursive query that never truncates below the cap; a broken link means ineligible) is `< runtime.max_resume_chain`, and
   7. `runtime.resume_interrupted` is `true`.
-- **Resume invocation.** Each adapter maps resume to its native form (`claude -p --resume <id> …`; `codex exec resume <id> --json …`; `agy`'s equivalent if one exists, otherwise unsupported). Resumed turns use the same flags, model, env contract, cwd, and `turn_timeout_seconds` as a fresh turn. They get a **continuation prompt** instead of the full rebuilt prompt: an interruption notice (turn ID, cause, elapsed time, and a reminder to check `git status` for uncommitted work) plus the Board delta since the interrupted turn started (new unread primary-channel messages and cross-channel mentions, with the same byte bounds as fresh turns). The new `turn_runs` row sets `resumed_from_turn_id`, and the transcript header records `resumed_from` and `session_id`.
+  
+  For coordinators, the candidate is the actor's latest finished turn. For specialists, it is the turn linked to the job being resumed (`specialist_jobs.turn_id`).
+- **Resume invocation.** Each adapter maps resume to its native form:
+  - `claude -p --dangerously-skip-permissions --resume <id> [--model m] <args>` (prompt on stdin);
+  - `codex exec resume --dangerously-bypass-approvals-and-sandbox --json [-m m] <args> <id> -`;
+  - `agy --dangerously-skip-permissions --output-format stream-json [--model m] <args> --conversation=<id> -p=<prompt>`.
+  
+  `codex exec resume` rejects some `exec` flags (`-s/--sandbox`, `-C/--cd`, `--add-dir`, `-p/--profile`, `--oss`, `--local-provider`, `--color`). Role args containing them make the resumed invocation fail, which triggers the single fresh retry. Args are never filtered.
+  
+  Resumed turns use the same model, env contract, cwd, and `turn_timeout_seconds` as a fresh turn. They get a **continuation prompt** instead of the full rebuilt prompt, made of:
+  - an interruption notice: the old turn ID, the cause, the elapsed time, the new `AB_TURN_ID`, and a reminder to check `git status`/`git diff` for uncommitted work first;
+  - `## Updated Assignment`, when `ab spawn` supplied a new `--prompt`;
+  - the Board delta the session has not yet seen.
+  
+  The new `turn_runs` row sets `resumed_from_turn_id`.
+- **Fake runners opt in.** The test runners `sh+resume:<cmd>` and `cmd+resume:<path>` behave exactly like `sh:`/`cmd:`, but they support resume. On resume they receive `AB_RESUME_SESSION_ID`/`AB_RESUME_FROM_TURN_ID`, and a stdout line `ab-session-id: <id>` from any `sh*`/`cmd*` runner is parsed as the session Init. Plain `sh:`/`cmd:` never resume.
+- **Delivery and acknowledgement.** Each coordinator turn records in the launch transaction exactly what it was shown, in `turn_runs.prompt_delivery`:
+  `{"v":1,"channels":[{"channel":"build-x","through":<id>}],"cross":[<message ids>]}`.
+  - **`through`** is the last row actually read for that channel (or the cursor if none). It is never a high-water mark. The Lead has one entry, and the Director has one per repo channel.
+  - **Fresh reads** are unchanged: an oldest-first read of up to 100 rows after the cursor. Backlog beyond the read stays unread, and the prompt notes `N more unread after #<through>`.
+  - **Continuation delta**, computed per channel: read from `max(cursor, previous through)` with the same bounds. This respects any `ab inbox --ack` the session ran.
+  - **Cross-channel mentions on resume** include the messages of every newly claimed wake, regardless of age, except those already in the previous record's `cross`. Those are listed by ID only.
+  - **Cumulative record.** The resumed turn's record is cumulative (`through = max(previous, last delta row)`, `cross = previous ∪ new`).
+  - **Wake ownership.** Claimed wakes are stamped with `wakes.claimed_by_turn_id` in the launch transaction. Completion and recovery act on exactly the owned set, and a wake that arrives after launch is never consumed by the older turn.
+  - **Cursors** advance only in the completion transaction, per recorded channel (`MAX` upsert to `through`, then past contiguous self-authored posts). They advance for `succeeded`, non-resumed `failed`, and `timed_out`. They **never** advance for `interrupted` or a resume failure. Only the coordinator's own primary-channel cursors are written.
+- **Outcome tables (D1).** A *resume failure* is a resumed turn whose outcome is `failed`. A resumed turn that ends `timed_out` or `interrupted` is an ordinary interruption, capped by `max_resume_chain`.
+
+  Specialist jobs:
+
+  | Turn outcome | Job status | Successor | `specialist_done` |
+  |---|---|---|---|
+  | `succeeded` / `failed` (not a resume failure, including a finished `fresh_retry`) | `completed` / `failed` | none | 1 |
+  | `timed_out` (any) | `interrupted`, plus a resumable / not-resumable notice | none (the Lead decides with `ab spawn <role>` or `--fresh`) | 1 |
+  | `interrupted` (shutdown, lease loss, orphaned) | `interrupted` | `resume`, or `fresh_continuation` if the pre-check fails | 0 |
+  | `interrupted` (`assumed-dead`) | `interrupted` | none | 1 |
+  | resume failure | `failed` | one `fresh_retry` (never resumed, never retried again) | 0 (the retry's completion sends it) |
+
+  If the build is `merged` or `aborted` when a successor would be created, the job becomes `cancelled` with no successor and no wake. Successors copy the prompt, thread, `assignment_updated` flag and write access, so an updated assignment and the thread survive fallback.
+
+  Coordinators (`lead:<slug>`, reactive `director`):
+
+  | Turn outcome | Claimed wakes | Cursor ack | ADR 009 |
+  |---|---|---|---|
+  | `succeeded` | complete | yes | none |
+  | `failed` (not a resume failure) | complete | yes | lead escalation / Director failover |
+  | `timed_out`, resumed or not (also a Director liveness kill) | complete | yes | lead escalation, and the next lead turn resumes if eligible / Director failover unchanged (the fallback runner is never eligible, so it runs fresh) |
+  | `interrupted` | requeue (`pending`, owner cleared) | no | none |
+  | resume failure | requeue | no | **skipped**. The next dispatch is fresh because a `failed` candidate is never eligible, so this survives a restart. |
 - **Who triggers the resume.**
-  - *Operator-caused interruption* (`ab up` shutdown or supervisor crash): the supervisor re-dispatches automatically. Claimed wakes return to `pending`, so the next `lead`/`director` dispatch resumes. Interrupted `specialist_jobs` are re-queued as resume jobs with the original assignment preserved, and no Lead turn is spent.
-  - *Timeout:* timed-out specialist jobs end `interrupted` with a `system` notice in `#build-<slug>` saying the session is resumable, followed by the normal `specialist_done` wake for `lead:<slug>`. `ab spawn <role>` resumes the most recent resume-eligible interrupted job of that role in the build (keeping its assignment unless a new one is given), and `ab spawn <role> --fresh` starts over. Timed-out `lead` turns keep the §2 failure escalation to Director, and the next `lead:<slug>` turn resumes if eligible. Timed-out reactive `director` turns follow the Director fallback below. A fallback onto a different runner/model is never resume-eligible, so it runs fresh.
-- **Resume failure.** If a resumed invocation ends unsuccessfully for any reason, the supervisor re-dispatches the same wakes or job once as a **fresh** turn, with no error classification. A fresh turn that follows a failed resume never resumes.
-- `ab status`, `ab build show`, and Mission Control mark resumed turns (for example `↻ resumed from <turn_id>`).
+  - *Operator-caused interruption* (`ab up` shutdown, lease loss or supervisor crash): the supervisor re-dispatches automatically. Claimed wakes return to `pending`, so the next `lead`/`director` dispatch resumes. Interrupted `specialist_jobs` get an automatic `resume` successor with the original assignment and thread preserved, and no Lead turn is spent.
+  - *Timeout:* timed-out specialist jobs end `interrupted` with a `system` notice in `#build-<slug>`, which says whether the native session is resumable, followed by the normal `specialist_done` wake for `lead:<slug>`.
+    - `ab spawn <role>` considers only the **latest** job of `(build, role)`. It resumes that job only if the job is `interrupted` and passes the pre-check, which repeats eligibility points 1–7 against the job's linked turn. A later job of that role (a resume, `--fresh`, a new assignment, or a `--force` parallel) supersedes it.
+    - Without `--prompt`, the new job reuses the interrupted job's assignment. With `--prompt`, that text becomes the assignment and renders as `## Updated Assignment`. Without `--thread`, the interrupted job's thread is reused.
+    - `--fresh`, or a latest interrupted job that is not resumable, starts a `fresh_continuation` that reuses the assignment and thread. In every other case `--prompt` is required.
+    - Eligibility is re-checked at dispatch. If it now fails, the job runs fresh with its full prompt plus a note that the previous attempt was interrupted.
+  - Timed-out `lead` turns keep the §2 failure escalation to Director, and the next `lead:<slug>` turn resumes if eligible. Timed-out reactive `director` turns follow the Director fallback below. A fallback onto a different runner or model is never resume-eligible, so it runs fresh.
+- **Resume failure.** If a resumed invocation **fails** (outcome `failed`), the supervisor re-dispatches the same wakes or job once as a **fresh** turn, with no error classification, before any ADR 009 escalation or Director failover. A fresh turn that follows a failed resume never resumes.
+- `ab status`, `ab build show`, and Mission Control mark resumed turns (for example `↻ resumed from <turn_id>`) and job lineage (`↻ resumes job_x`, `⟲ fresh retry of job_x (resume failed)`, `→ fresh continuation of job_x`), and show held turns with their reasons.
 
 ### Runner Selection, Director-Driven Overrides & Director Fallback
 
@@ -147,14 +324,14 @@ Autobuild 2.0 does **not** rebuild 1.x's per-role `alternates` failover chain or
 - Every `turn_runs` row (`override_scope`) and transcript header (`override: <scope>`) records the effective `runner`/`model` and the override scope it came from (if any).
 
 **2. Failed `lead` turns escalate to Director.**
-- When a `lead:<slug>` turn ends unsuccessfully for **any** reason (non-zero exit, launch/spawn error, or timeout), the supervisor posts a `system` message to `#escalations` mentioning `@director` with the build slug, turn ID, exit status, and a bounded tail (≤ 4 KiB) of the transcript's stderr/stdout. There is no error classification — Director reads the snippet (e.g., `"Resets in 33m"`) and decides whether to apply an override, set a timer, and nudge `@lead:<slug>`.
+- When a `lead:<slug>` turn ends unsuccessfully for **any** reason (non-zero exit, launch/spawn error, or timeout), except a resume failure (a resumed turn with outcome `failed`, which first gets one fresh retry per §2), the supervisor posts a `system` message to `#escalations` mentioning `@director` with the build slug, turn ID, exit status, and a bounded tail (≤ 4 KiB) of the transcript's stderr/stdout. There is no error classification — Director reads the snippet (e.g., `"Resets in 33m"`) and decides whether to apply an override, set a timer, and nudge `@lead:<slug>`.
 - The tail is decoded from the framed transcript stream (seeking into large transcripts drops the partial leading record; only unprefixed `=== STREAM ===` / `=== FOOTER ===` lines are structural, so runner output cannot spoof them) and truncated on a UTF-8 boundary; launch-error text plus tail are bounded together to 4 KiB. The escalation is posted with mentions suppressed (transcript text cannot wake other actors) and wakes `director` with reason `lead_turn_failed`.
 - Turn finish, the escalation, wake completion, and the turn-lease release commit in one transaction. The consumed wake is not retried automatically; the escalation is what prevents the build from silently stalling. No escalation is posted if the build is already `merged`/`aborted`.
 - A turn interrupted by `ab up` shutdown is not a failure and is never escalated (see **Shutdown interruption** below).
 
 **3. Deterministic Director fallback (no error classification).**
 - Optional config: `[director.fallback]` with `runner`, optional `model`, optional `args`, plus `[director]` `fallback_after_seconds` (default `600`) and `fallback_cooldown_seconds` (default `1800`).
-- Applies to reactive headless `director` turns only (never to interactive `ab director`, which honours a `director` override — and activates a pending one — but never fails over). A reactive Director turn **fails** when either:
+- Applies to reactive headless `director` turns only (never to interactive `ab director`, which honours a `director` override — and activates a pending one — but never fails over), and never while a Director turn is held (§1 "Held turns"). A resume failure (a resumed Director turn with outcome `failed`) first gets one fresh retry on the same runner (§2); only a failure of that retry fails over. A reactive Director turn **fails** when either:
   - it ends unsuccessfully for any reason (non-zero exit, launch/spawn error, or timeout), or
   - it has not completed within `fallback_after_seconds` of launch (liveness timeout) — the supervisor terminates its process group. This liveness deadline (`min(turn_timeout_seconds, fallback_after_seconds)`) applies to **every** reactive headless Director turn, whether or not `[director.fallback]` is configured.
 - A failed Director turn never advances Director cursors, so the next attempt re-reads the same unread input. In-flight turns use the `[director.fallback]` and `fallback_cooldown_seconds` values snapshotted at their launch; hot reloads affect turns launched afterwards.
@@ -219,7 +396,7 @@ Hard deterministic caps configured in `autobuild.toml`:
   - **Bounded teardown:** on unix each headless turn leads its own process group, and every kill path (deadline, transcript I/O failure, wait error, shutdown) SIGKILLs the whole group, so pipe-holding descendants cannot outlive the turn. Pipe reader and stdin threads then get a bounded 2 s grace before being detached; the transcript sink is closed under its lock when the footer is written, so detached readers can never write after the footer. If the leader exits but a descendant keeps the pipes open, the runner waits for EOF only until the turn deadline, then kills the group and records the turn as timed out (exit `124`, footer `pipe_drain_timeout=true`). Once supervisor shutdown has begun, that wait is cut to `shutdown start + 2 s` instead of the turn deadline. This bounds the case where a descendant escaped the group (e.g. via `setsid`) and still holds stdout, which no group signal can reach. The runner then kills the group, gives readers the 2 s grace, detaches any still blocked, and finalizes the turn with the leader's own exit status (footer `pipe_drain_timeout=true shutdown=true`, not a timeout). Interactive `ab director` keeps the terminal's foreground group.
   - **Process registry:** the supervisor owns a registry of live turn process groups. A leader is never reaped while registered — exit is observed with `waitid(WNOWAIT)`, so the zombie keeps its PID (and PGID) reserved and no group signal can hit a recycled PGID; the turn deregisters before reaping, and an RAII guard does the same on panic or early return. Registration and shutdown share one mutex: `ab up` shutdown (Ctrl-C/SIGINT, SIGTERM, or SIGHUP; `ctrlc` is built with its `termination` feature so all three take the same path) marks the registry closing and SIGTERMs every registered group, waits up to 5 s for workers, then SIGKILLs any that remain; a turn spawned after shutdown began is killed immediately. After the SIGKILL it waits a bounded worker grace (`3 × 2 s + 1 s`) for every worker to close its transcript sink, deregister and reap its leader, and finish Board bookkeeping. Because pipe drains observe shutdown, an escaped pipe holder cannot keep a worker, or its registry entry, alive past that bound. Coordinator turns ended this way are recorded as shutdown interruptions (§2), not failures. They leave no open `turn_runs` row, no turn lease, and no orphan process group.
 - `lease_ttl_seconds` — Lease duration validated to `1..=31536000` seconds (365 days); supervisor turn and `worktree-write` leases use an effective TTL of `max(lease_ttl_seconds, turn_timeout_seconds + 60)` computed with checked arithmetic, and the Board enforces checked timestamp addition with a 4-digit RFC3339 year (`<= 9999`) guard.
-- `resume_interrupted` (default `true`) and `max_resume_chain` (default `3`, `>= 0`; `0` disables resume) control native session resume for interrupted turns (§2). A resumed turn counts against the build's turn budget like any other turn.
+- `resume_interrupted` (default `true`) and `max_resume_chain` (default `3`, `>= 0`; `0` disables resume) control native session resume for interrupted turns (§2). Both hot-reload. A resumed turn counts against the build's turn budget like any other turn. Shutdown timings are fixed constants: the drain deadline (`15s`) and the TERM grace (`5s`) are not configurable.
 - `director` or `user` can unblock a budget-paused Build with `ab build budget <slug> --add <n>`.
 
 ---
