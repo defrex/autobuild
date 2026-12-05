@@ -479,8 +479,10 @@ impl Board {
         guard: Option<&str>,
         commit: &FinalizeCommit,
     ) -> Result<Guarded<CommitOutcome>> {
-        let now = now_rfc3339();
         let tx = self.write_tx()?;
+        // Stamped under the write lock so `created_at` orders after every launch that
+        // committed first (a pre-lock stamp can predate a launch that won the lock race).
+        let now = now_rfc3339();
         if !supervisor_guard_tx(&tx, guard)? {
             return Ok(Guarded::Fenced);
         }
