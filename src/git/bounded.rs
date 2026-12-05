@@ -150,51 +150,13 @@ pub fn run_git_bounded(dir: &Path, args: &[&str], opts: BoundedGit<'_>) -> Resul
 /// `FD_CLOEXEC`, preserving the other fd flags) and the executor's fd is closed after spawn.
 /// Spawn and `pre_exec` failures are returned as errors (the lock is then released with our fd).
 pub fn run_bounded(
-    mut cmd: Command,
+    cmd: Command,
     opts: BoundedGit<'_>,
     inherit_lock: Option<InheritLock>,
 ) -> Result<BoundedOutput> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // A lock-carrying child must outlive a killed executor (the kernel then keeps the lock held
-    // until it exits), so it gets no parent-death signal.
-    proc_group::configure_group(&mut cmd, inherit_lock.is_none());
-    #[cfg(unix)]
-    if let Some(il) = &inherit_lock {
-        use std::os::unix::process::CommandExt;
-        let fd = il.lock.raw_fd();
-        // SAFETY: the closure runs in the forked child before `exec` and only calls the
-        // async-signal-safe `fcntl`; `fd` stays open in the parent until after `spawn` returns.
-        unsafe {
-            cmd.pre_exec(move || {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    let program = format!("{:?}", cmd.get_program());
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("failed to spawn {program}"))?;
+    let child = spawn_piped(cmd, inherit_lock)?;
     let mut group = GroupChild::new(child);
     let pid = group.pid();
-    if let Some(il) = inherit_lock {
-        let _ = il.lock.write_diag(&LockDiag {
-            pid,
-            pgid: pid,
-            started_at: crate::board::now_rfc3339(),
-            holder: il.holder.clone(),
-        });
-        // Close the executor's copy: from here on only the child (and its descendants) hold it.
-        drop(il.lock);
-    }
     let out_cap = Capture::new(opts.capture_limit);
     let err_cap = Capture::new(opts.capture_limit);
     let out_h = group
@@ -243,6 +205,66 @@ pub fn run_bounded(
         stopped,
         pid,
     })
+}
+
+/// The spawn half of [`run_bounded`]: own process group, piped stdout/stderr, null stdin, and,
+/// with `inherit_lock`, the lock fd made inheritable **in the child only** (`pre_exec` clears
+/// `FD_CLOEXEC`, preserving the other fd flags). After a successful spawn the lock's diagnostics
+/// are written and the executor's fd is closed (`WorktreeLock`'s drop: close only, never
+/// `LOCK_UN`), so the child's process tree is the sole holder. A spawn or `pre_exec` failure is
+/// returned as an error and the lock is released with our fd.
+fn spawn_piped(mut cmd: Command, inherit_lock: Option<InheritLock>) -> Result<std::process::Child> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // A lock-carrying child must outlive a killed executor (the kernel then keeps the lock held
+    // until it exits), so it gets no parent-death signal.
+    proc_group::configure_group(&mut cmd, inherit_lock.is_none());
+    #[cfg(unix)]
+    if let Some(il) = &inherit_lock {
+        use std::os::unix::process::CommandExt;
+        let fd = il.lock.raw_fd();
+        // SAFETY: the closure runs in the forked child before `exec` and only calls the
+        // async-signal-safe `fcntl`; `fd` stays open in the parent until after `spawn` returns.
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let program = format!("{:?}", cmd.get_program());
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn {program}"))?;
+    if let Some(il) = inherit_lock {
+        let pid = child.id();
+        let _ = il.lock.write_diag(&LockDiag {
+            pid,
+            pgid: pid,
+            started_at: crate::board::now_rfc3339(),
+            holder: il.holder,
+        });
+        // Close the executor's copy: from here on only the child (and its descendants) hold it.
+        drop(il.lock);
+    }
+    Ok(child)
+}
+
+/// Test seam: [`run_bounded`]'s production spawn + lock hand-off, without the wait loop. The
+/// caller owns (and must reap) the returned child, which runs in its own process group.
+#[doc(hidden)]
+pub fn spawn_with_inherited_lock(
+    cmd: Command,
+    inherit_lock: InheritLock,
+) -> Result<std::process::Child> {
+    spawn_piped(cmd, Some(inherit_lock))
 }
 
 /// Head + tail capture that drops the middle once `limit` is exceeded.
