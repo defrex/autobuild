@@ -104,10 +104,14 @@ impl Reconciler<'_> {
             .map(|rel| artifacts_dir(self.repo_root).join(rel))
     }
 
-    /// Resume inputs for the turn's role (used for a specialist successor's pre-check).
+    /// Resume inputs for the turn's role (used for a specialist successor's pre-check). Compares
+    /// against the *effective* runner/model (ADR 009 Board overrides included), exactly as the
+    /// dispatch-time recheck does; config alone would misjudge a turn launched on an override.
     fn resume_ctx(&self, board: &Board, turn: &TurnRun) -> Result<Option<ResumeContext>> {
         let role = turn.actor.split(':').next().unwrap_or(&turn.actor);
-        let runner = self.config.resolve_role(role);
+        let runner = board
+            .preview_effective_runner(role, &self.config.resolve_role(role))?
+            .runner;
         let workdir = match turn.build_id.as_deref() {
             Some(bid) => match board.get_build_by_slug(bid)? {
                 Some(b) => PathBuf::from(b.worktree_path),

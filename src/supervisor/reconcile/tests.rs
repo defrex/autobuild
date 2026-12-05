@@ -61,6 +61,19 @@ impl Env {
     /// Launches a running `coder` job on `turn_id` holding the write lease, with a recorded
     /// identity (`pgid`, starttime 1000, boot `boot-a`) and a transcript without a footer.
     fn coder_turn(&mut self, turn_id: &str, pgid: i64, session: Option<&str>) -> String {
+        let runner = self.config.resolve_role("coder").runner;
+        self.coder_turn_on(turn_id, pgid, session, &runner, None)
+    }
+
+    /// [`Env::coder_turn`] launched on an explicit runner/model (e.g. an override's).
+    fn coder_turn_on(
+        &mut self,
+        turn_id: &str,
+        pgid: i64,
+        session: Option<&str>,
+        runner: &str,
+        model: Option<&str>,
+    ) -> String {
         let job = self
             .board
             .enqueue_specialist_job(&self.build_id, "coder", None, "do it", true, true)
@@ -72,8 +85,8 @@ impl Env {
             turn_id,
             actor: "coder:alpha",
             build_id: Some(&self.build_id),
-            runner: &self.config.resolve_role("coder").runner,
-            model: None,
+            runner,
+            model,
             transcript_path: &rel,
             supervisor_holder: GUARD,
             lease_holder: None,
@@ -242,6 +255,86 @@ fn reconcile_proven_dead_without_footer_is_orphaned_and_appends_footer() {
         "write lease released"
     );
     assert!(sig.sent().is_empty());
+}
+
+/// Code-review #1113 (P2): startup recovery's successor pre-check compares against the
+/// *effective* runner/model (ADR 009 Board overrides), not config alone. A turn launched on a
+/// still-active override gets a `resume` successor; a genuinely changed override does not.
+#[test]
+fn reconcile_successor_precheck_honours_board_runner_overrides() {
+    use crate::board::overrides::NewRunnerOverride;
+    // (name, override now, turn launched on, expected successor mode, expected reason)
+    let cases: [(
+        &str,
+        (&str, Option<&str>),
+        (&str, Option<&str>),
+        &str,
+        Option<&str>,
+    ); 4] = [
+        (
+            "runner override unchanged",
+            ("codex", None),
+            ("codex", None),
+            "resume",
+            None,
+        ),
+        (
+            "model-only override unchanged",
+            ("claude", Some("override-model")),
+            ("claude", Some("override-model")),
+            "resume",
+            None,
+        ),
+        (
+            "runner override changed",
+            ("codex", None),
+            ("claude", None),
+            "fresh_continuation",
+            Some("the effective runner changed (`claude` -> `codex`)"),
+        ),
+        (
+            "model override changed",
+            ("claude", Some("model-b")),
+            ("claude", Some("model-a")),
+            "fresh_continuation",
+            Some("the effective model changed (`model-a` -> `model-b`)"),
+        ),
+    ];
+    for (name, (o_runner, o_model), (t_runner, t_model), mode, reason) in cases {
+        let mut e = env();
+        e.board
+            .set_runner_override(
+                &NewRunnerOverride {
+                    scope: "coder".into(),
+                    runner: o_runner.into(),
+                    model: o_model.map(str::to_string),
+                    args: Vec::new(),
+                    ttl_seconds: None,
+                    reason: "test".into(),
+                },
+                "user",
+            )
+            .unwrap();
+        let job = e.coder_turn_on(TURN, 500, Some("sess-1"), t_runner, t_model);
+        e.startup(&Fixture::new(), &RecordingSignaller::new());
+        assert_eq!(
+            e.turn(TURN).outcome_cause.as_deref(),
+            Some("orphaned"),
+            "{name}"
+        );
+        assert_eq!(e.job_status(&job), "interrupted", "{name}");
+        assert_eq!(successor_mode(&e, &job).as_deref(), Some(mode), "{name}");
+        if let Some(reason) = reason {
+            let notes: String = e
+                .board
+                .conn()
+                .query_row("SELECT group_concat(body, '\n') FROM messages", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(notes.contains(reason), "{name}: {notes}");
+        }
+    }
 }
 
 #[test]

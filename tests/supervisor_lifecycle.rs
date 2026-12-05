@@ -1991,3 +1991,121 @@ fn d2_interrupted_job_superseded_by_fresh_that_succeeds_is_never_revived() {
         .unwrap();
     assert_eq!(successors_of_first, 1, "only the --fresh job continues it");
 }
+
+/// Code-review #1113 (P2): the manual `ab spawn` continuation pre-check compares the interrupted
+/// turn against the *effective* runner/model (ADR 009 Board overrides included), not config
+/// alone. A turn launched on a still-active override resumes; a genuinely changed override still
+/// refuses with RunnerChanged/ModelChanged and falls back to `fresh_continuation`.
+#[test]
+fn ab_spawn_resume_precheck_honours_board_runner_overrides() {
+    struct Case {
+        name: &'static str,
+        /// Override active at spawn time: (runner, model).
+        override_now: (&'static str, Option<&'static str>),
+        /// Runner/model the interrupted turn launched with.
+        turn: (&'static str, Option<&'static str>),
+        expect_mode: &'static str,
+        expect_note: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            name: "runner override unchanged",
+            override_now: ("codex", None),
+            turn: ("codex", None),
+            expect_mode: "resume",
+            expect_note: None,
+        },
+        Case {
+            name: "model-only override unchanged",
+            override_now: ("claude", Some("override-model")),
+            turn: ("claude", Some("override-model")),
+            expect_mode: "resume",
+            expect_note: None,
+        },
+        Case {
+            name: "runner override changed",
+            override_now: ("codex", None),
+            turn: ("claude", None),
+            expect_mode: "fresh_continuation",
+            expect_note: Some("the effective runner changed (`claude` -> `codex`)"),
+        },
+        Case {
+            name: "model override changed",
+            override_now: ("claude", Some("model-b")),
+            turn: ("claude", Some("model-a")),
+            expect_mode: "fresh_continuation",
+            expect_note: Some("the effective model changed (`model-a` -> `model-b`)"),
+        },
+    ];
+    for (i, case) in cases.iter().enumerate() {
+        let repo = TempDir::new().unwrap();
+        let root = repo.path().to_path_buf();
+        init_repo(
+            &root,
+            "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n",
+        );
+        let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+        director.init(false).unwrap();
+        let slug = format!("ovr{i}");
+        let ticket = director.ticket_create("Ovr", &slug, "ready", None).unwrap();
+        let build = director.build_start(&ticket.id, Some(&slug), None).unwrap();
+        let first = director
+            .spawn_specialist("coder", "assignment", Some(1), Some(&slug), false)
+            .unwrap();
+        director
+            .runner_override(
+                "coder",
+                case.override_now.0,
+                case.override_now.1,
+                &[],
+                None,
+                Some("test"),
+            )
+            .unwrap();
+        // The interrupted turn the job ran, launched on `case.turn` with a native session.
+        let db = board_db_path(&root);
+        {
+            let b = Board::open_and_init(&db).unwrap();
+            b.conn()
+                .execute(
+                    "INSERT INTO turn_runs (id, actor, build_id, runner, model, started_at,
+                         ended_at, outcome, outcome_cause, runner_session_id)
+                     VALUES ('trn_ovr', ?1, ?2, ?3, ?4, '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:01:00Z', 'interrupted', 'orphaned', 'sess-ovr')",
+                    rusqlite::params![format!("coder:{slug}"), build.id, case.turn.0, case.turn.1],
+                )
+                .unwrap();
+            b.conn()
+                .execute(
+                    "UPDATE specialist_jobs SET status = 'interrupted', turn_id = 'trn_ovr'
+                      WHERE id = ?1",
+                    [&first.id],
+                )
+                .unwrap();
+        }
+        let cont = director
+            .spawn_specialist_with("coder", None, None, Some(&slug), false, false)
+            .unwrap();
+        assert_eq!(
+            cont.retry_mode.as_deref(),
+            Some(case.expect_mode),
+            "{}",
+            case.name
+        );
+        assert_eq!(cont.retry_of_job_id.as_deref(), Some(first.id.as_str()));
+        let b = Board::open_and_init(&db).unwrap();
+        let notice: String = b
+            .conn()
+            .query_row(
+                "SELECT body FROM messages WHERE body LIKE 'Queued specialist%'
+                  ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        match case.expect_note {
+            Some(note) => assert!(notice.contains(note), "{}: {notice}", case.name),
+            None => assert!(!notice.contains("not resumable"), "{}: {notice}", case.name),
+        }
+    }
+}

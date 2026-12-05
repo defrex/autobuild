@@ -1625,7 +1625,10 @@ impl Service {
         let Some(turn) = board.get_turn_run(turn_id)? else {
             return Ok(Err("linked turn is missing".into()));
         };
-        let runner = self.config.resolve_role(role);
+        // ADR 009: the effective runner/model (Board overrides included), as dispatch rechecks.
+        let runner = board
+            .preview_effective_runner(role, &self.config.resolve_role(role))?
+            .runner;
         let ctx = crate::board::lifecycle::ResumeContext {
             runner: runner.runner.clone(),
             model: runner.model.clone(),
