@@ -214,6 +214,7 @@ While watching (`watch.start` active), the adapter pushes factual JSON-RPC notif
 - **`event.pr_review`**: `{ build_id?, branch, pr_number, pr_url, event_id, kind: "review" | "comment", state?: "approved" | "changes_requested" | "commented", author, author_is_bot: bool, body_excerpt, url }`
   - Deduplicated by `event_id` via `forge_events_seen`.
   - When `[forge.github].ignore_bot_comments = true` (default) and `author_is_bot == true`, suppressed before waking.
+  - `agent_authored: bool` (additive, defaults to `false`) is `true` when the body carries an Autobuild attribution (§7.1). Agent-authored items are always suppressed before waking, regardless of `ignore_bot_comments`, and are still recorded in `forge_events_seen`.
   - Otherwise posts a concise summary (author, review state, excerpt, and URL) to `#build-<slug>` mentioning `@lead:<slug>`.
 - **`event.pr_merged`**: `{ build_id?, branch, target_branch, pr_number, pr_url, merge_commit_sha?, merged_by?, merged_at }`
   - **Deterministic auto-finalization:** Supervisor runs the idempotent `finalize_merged_build` routine (§5.1) so worktree cleanup, lease release, ticket `done` transition, and parent integration bookkeeping happen immediately regardless of who clicked Merge (human, Merge Queue, or CLI).
@@ -492,6 +493,7 @@ Inside `ab-forge-github`, `watch.start` runs a background polling loop at `poll_
    - A `PENDING` review is never emitted and never marked seen, so it is reported once submitted.
    - `DISMISSED` reviews, and `COMMENTED` reviews with an empty body (the wrapper around inline comments), are marked seen and skipped, in the baseline and in live mode alike. A wrapper that is later edited to gain text is therefore never surfaced as a new review.
    - `author_is_bot` is set from `user.type == "Bot"` or a `[bot]` login suffix. Bot items are still emitted; the host applies `ignore_bot_comments`.
+   - `agent_authored` is set by matching the full body against the §7.1 attribution forms, before `body_excerpt` truncation. Agent-authored items are still emitted; the host suppresses them.
    - `body_excerpt` is capped at 1000 chars.
    - **Startup baseline (in memory only).** Reviews and comments that already exist when the session starts are not replayed. A PR is baselined when it was known at `watch.start`: it was linked in the start set, or the build's first successful discovery request (or a host link applied before any discovery succeeded) found it.
      - The baseline clears in the first cycle where all three lists succeed for that PR. Every existing id except `PENDING` ones is recorded as seen, and nothing is emitted. If any list fails, nothing is recorded and the next cycle retries.
@@ -552,8 +554,18 @@ Inside `ab-forge-github`, `watch.start` runs a background polling loop at `poll_
 ## 7. Skills & TUI Surface
 
 - **Skills (strictly repo-agnostic):**
-  - `ab-lead` / `ab-coder` / `ab-reconciler`: When `[forge].provider != "local"`, push `ab/<slug>`, open a PR via `gh pr create` (with clear summary, verification evidence, and ticket reference), record it with `ab build update --pr <url>`, react to CI failure / human review events posted to `#build-<slug>` (using `gh run view --log-failed`, `gh pr view --comments`, etc.), and request merge in `#merges`.
+  - `ab-lead` / `ab-coder` / `ab-reconciler`: When `[forge].provider != "local"`, push `ab/<slug>`, open a PR via `gh pr create` (with clear summary, verification evidence, and ticket reference), record it with `ab build update --pr <url>`, react to CI failure / human review events posted to `#build-<slug>` (using `gh run view --log-failed`, `gh pr view --comments`, etc.), and request merge in `#merges`. Every PR comment or review they post carries the §7.1 attribution.
   - `ab-director`: Coordinates PR landing order in `#merges` to prevent CI/conflict thrash. Respects `[forge].merge_policy`: under `"director"`, merges verified & CI-green PRs with `ab merge approve <slug>`; under `"human"`, surfaces ready PRs in the `#general` Briefing (`NEEDS YOUR INPUT`) for human review/merge (relying on automatic finalization when merged). Handles Integration Branches flexibly (defaulting to local child merges into `ab/<parent>` and a single PR for the parent, while supporting stacked PRs when a repo's SOP wants them). On `upstream_unreachable` outages, can keep work moving locally with `ab merge approve --local` and sync back to GitHub on recovery.
 - **CLI / TUI:**
   - `ab status` and `ab build show` display linked PR number/state/URL (`PR #42 [open]`) when present.
   - Native TUI (`src/tui/`) displays PR badge/number in the Builds/inspector panes.
+
+### 7.1 Agent Attribution on Forge Posts
+
+Agents usually post on the forge with the same identity as the human (`gh` auth), so author filtering cannot tell them apart. Every PR comment and review an agent writes therefore carries an **Autobuild attribution**, which serves two purposes: humans can see which comments came from an agent, and the adapter can drop the agent's own posts so they never come back as `event.pr_review` and wake the Lead (§4.3, §6.2).
+
+- **Visible tag (default).** The body's first line starts with `🤖 Autobuild` and names the role and build, e.g. `🤖 Autobuild · lead · t-42-fix-login`.
+- **Hidden marker (opt-out form).** `<!-- autobuild -->` on the body's first line. Agents use it instead of the visible tag only when repository instructions (e.g. `AGENTS.md` / `CLAUDE.md`) ask them to turn off visible agent identification.
+- **Soft requirement.** The rule lives in the shipped skills, not in a core-enforced posting path. Repositories may opt out of the visible tag, but agents never post without one of the two forms, since that would reintroduce self-wakes.
+- **Detection.** A body is agent-authored when its first line, after leading whitespace, starts with `🤖 Autobuild` or contains `<!-- autobuild -->`. Only the first line is checked, so a human quote-reply (`> 🤖 Autobuild …`) or a mention of the tag later in a comment still wakes the Lead. A human who deliberately starts a comment with the tag is treated as an agent; that is accepted.
+- **Bot identities are optional.** A repository may give agents a separate bot account; `ignore_bot_comments` then also covers them. Autobuild never requires one.
