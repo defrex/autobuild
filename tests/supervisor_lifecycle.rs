@@ -15,6 +15,7 @@ use autobuild::config::{Config, board_db_path};
 use autobuild::runner::CancelReason;
 use autobuild::service::Service;
 use autobuild::supervisor::Supervisor;
+use autobuild::test_support::run_in_pid_namespace;
 
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -1209,6 +1210,13 @@ fn ab_up_subprocess_never_leaks_stale_resume_env() {
 #[cfg(target_os = "linux")]
 #[test]
 fn ab_up_drain_with_stuck_db_returns_by_the_deadline_keeping_the_lease() {
+    // The next-startup half classifies real /proc: isolate it (#1026).
+    if !run_in_pid_namespace(
+        module_path!(),
+        "ab_up_drain_with_stuck_db_returns_by_the_deadline_keeping_the_lease",
+    ) {
+        return;
+    }
     let repo = TempDir::new().unwrap();
     let side = TempDir::new().unwrap();
     let root = repo.path().canonicalize().unwrap();
@@ -1336,21 +1344,9 @@ fn ab_up_drain_with_stuck_db_returns_by_the_deadline_keeping_the_lease() {
             |r| r.get(0),
         )
         .unwrap();
-    if let Some(reason) = hold.as_deref() {
-        // Residual risk of the approved environ-permission rule (#988/#999): a same-uid
-        // non-dumpable process started after the leader (e.g. a browser renderer) makes the
-        // turn unverifiable, so it is held (fail closed) instead of finalized. Accept only that
-        // exact reason; anything else is a real failure.
-        assert!(
-            reason
-                .split("; ")
-                .all(|r| r.contains(": environ: Permission denied")),
-            "unexpected hold: {reason}"
-        );
-        eprintln!("held by an unrelated non-dumpable process (fail closed): {reason}");
-        next.shutdown_signal().trigger(CancelReason::Shutdown);
-        return;
-    }
+    // Inside the isolated namespace nothing unrelated is visible: the turn MUST be finalized
+    // (hold behaviour is covered by the fixture tests).
+    assert_eq!(hold, None, "the next startup must not hold the turn");
     assert!(ended.is_some(), "next startup finalized the turn");
     assert_eq!(outcome.as_deref(), Some("interrupted"));
     assert!(
@@ -1426,6 +1422,11 @@ impl Drop for OrphanGuard {
 #[cfg(target_os = "linux")]
 #[test]
 fn crash_restart_no_overlapping_writer() {
+    // Isolated PID namespace + namespace /proc (#1026). This test process is the namespace
+    // init and outlives the SIGKILLed supervisor; it adopts the orphaned descendants.
+    if !run_in_pid_namespace(module_path!(), "crash_restart_no_overlapping_writer") {
+        return;
+    }
     let repo = TempDir::new().unwrap();
     let side = TempDir::new().unwrap();
     let root = repo.path().canonicalize().unwrap();
@@ -1526,20 +1527,8 @@ fn crash_restart_no_overlapping_writer() {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
-    if let Some(reason) = hold.as_deref() {
-        // Same documented residual risk as the CP4 test (#1012): accept only that reason.
-        assert!(
-            reason
-                .split("; ")
-                .all(|r| r.contains(": environ: Permission denied")),
-            "unexpected hold: {reason}"
-        );
-        eprintln!("held by an unrelated non-dumpable process (fail closed): {reason}");
-        for pid in descendants {
-            assert!(!proc_dead(*pid), "a held turn is never signalled");
-        }
-        return;
-    }
+    assert_eq!(hold, None, "the restart must not hold the turn");
+    // Before any dispatch: every old PID is dead and the writer has stopped.
     for pid in &pids {
         assert!(proc_dead(*pid), "pid {pid} survived reconciliation");
     }
@@ -1563,6 +1552,39 @@ fn crash_restart_no_overlapping_writer() {
         )
         .unwrap();
     assert_eq!(write, 0);
+    // Wake ownership: nothing is left running or owned by the dead turn, no completion wake
+    // was sent (the lineage continues), and exactly one successor is queued (`cmd:` is not
+    // resumable, so it is a fresh continuation).
+    assert_eq!(
+        b.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM wakes WHERE status = 'running' OR (claimed_by_turn_id = ?1 AND status <> 'done')",
+                [&turn_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        b.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM wakes WHERE reason = 'specialist_done'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        b.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM specialist_jobs WHERE retry_of_job_id = ?1 AND status = 'queued'",
+                [&job.id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1
+    );
 
     // The successor runs only now and sees no old PID alive.
     let t0 = Instant::now();

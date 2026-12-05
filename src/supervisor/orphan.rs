@@ -251,12 +251,14 @@ impl<'a> ProcClassifier<'a> {
                 Err(e) if gone(&e) => continue,
                 Err(e)
                     if !member
-                        && matches!(e.kind(), io::ErrorKind::PermissionDenied)
+                        && matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM))
                         && id.starttime.is_some_and(|st| parsed.starttime < st) =>
                 {
-                    // Same-uid non-dumpable processes (agents, setgid binaries) refuse
-                    // `environ`. One that started before the turn's leader cannot be its
-                    // escape, so it does not make the turn unverifiable.
+                    // Same-uid non-dumpable processes (agents, setgid binaries, sandboxed
+                    // browser renderers) refuse `environ`. One that started strictly before
+                    // the turn's leader cannot be its escape, so it does not make the turn
+                    // unverifiable. This is the ONLY permission-error exception (#999, #1026):
+                    // parent age, executable name and ancestry never prove nonmembership.
                     continue;
                 }
                 Err(e) => {

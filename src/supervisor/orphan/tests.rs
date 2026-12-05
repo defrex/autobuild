@@ -470,6 +470,13 @@ impl Drop for ReapGuard {
 #[test]
 fn real_proc_tagged_setsid_child_is_verified_and_killed_by_pidfd() {
     use std::process::Command;
+    // Isolated PID namespace + namespace /proc (#1026): host processes are invisible.
+    if !crate::test_support::run_in_pid_namespace(
+        module_path!(),
+        "real_proc_tagged_setsid_child_is_verified_and_killed_by_pidfd",
+    ) {
+        return;
+    }
     let turn = format!("trn_real_{}", std::process::id());
     let mut cmd = Command::new("sleep");
     cmd.arg("600").env("AB_TURN_ID", &turn);
@@ -598,4 +605,182 @@ fn scan_older_nonmember_with_eio_environ_is_unverifiable() {
         classify(&fx, &ident()),
         TurnClass::Unverifiable(_)
     ));
+}
+
+// --- #1026 pins: no parent-based permission-error exception ----------------------------------
+
+/// A permission-denied entry for `pid` whose stat names `ppid` as its parent.
+fn env_err_with_parent(pid: u32, code: i32, pgrp: i64, start: i64, ppid: u32) -> Entry {
+    Entry::Err {
+        stat: None,
+        stat_raw: Some(format!(
+            "{pid} (renderer) S {ppid} {pgrp} {pgrp} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0 0"
+        )),
+        environ: Some(code),
+        pgrp,
+        start,
+    }
+}
+
+fn reasons(class: &TurnClass) -> Vec<String> {
+    match class {
+        TurnClass::AnyVerifiedAlive { unknowns, .. } => unknowns.clone(),
+        TurnClass::Unverifiable(r) => r.clone(),
+        TurnClass::ProvenDead => Vec::new(),
+    }
+}
+
+/// The parent contexts #1026 lists. Each returns the fixture without P; P (pid 600) names
+/// the returned parent pid. Leader starttime is 1000 and the recorded pgid 500 (`ident()`).
+fn parent_contexts() -> Vec<(&'static str, Arc<Fixture>, u32)> {
+    vec![
+        ("pid 1 parent", Fixture::new().with(1, p(1, 1, false)), 1),
+        // The current reconciler (or an ancestor of it), older than the leader.
+        (
+            "current-supervisor ancestor",
+            Fixture::new().with(300, p(300, 5, false)),
+            300,
+        ),
+        // A subreaper in the ORIGINAL supervisor's ancestry, older than the leader.
+        (
+            "old-supervisor ancestor (subreaper)",
+            Fixture::new().with(301, p(301, 6, false)),
+            301,
+        ),
+        (
+            "older ordinary parent",
+            Fixture::new().with(77, p(77, 50, false)),
+            77,
+        ),
+        (
+            "younger parent",
+            Fixture::new().with(77, p(77, 3000, false)),
+            77,
+        ),
+        (
+            "equal-age parent",
+            Fixture::new().with(77, p(77, 1000, false)),
+            77,
+        ),
+        // Unreadable parent: itself an older permission-denied nonmember (skipped on its own).
+        (
+            "unreadable parent",
+            Fixture::new().with(77, env_err(libc::EACCES, 77, 40)),
+            77,
+        ),
+        ("dead parent", Fixture::new(), 77),
+        // A parent that is a pgid member (an untagged member of a dead leader: Unknown itself).
+        (
+            "member parent",
+            Fixture::new().with(77, p(500, 1200, false)),
+            77,
+        ),
+        // The PID now naming the parent was reused by a process younger than P.
+        (
+            "reused parent pid",
+            Fixture::new().with(77, p(77, 2500, false)),
+            77,
+        ),
+        // Reparented: the original parent died and P was adopted by an old subreaper.
+        (
+            "reparented to subreaper",
+            Fixture::new().with(301, p(301, 6, false)),
+            301,
+        ),
+    ]
+}
+
+#[test]
+fn pin_older_permission_denied_nonmember_skips_regardless_of_parent() {
+    for (ctx, fx, ppid) in parent_contexts() {
+        for code in [libc::EACCES, libc::EPERM] {
+            let without = classify(&fx, &ident());
+            fx.procs
+                .lock()
+                .unwrap()
+                .insert(600, env_err_with_parent(600, code, 600, 900, ppid));
+            let with = classify(&fx, &ident());
+            assert_eq!(
+                with, without,
+                "{ctx} errno {code}: an older P never changes the class"
+            );
+            assert!(
+                !reasons(&with).iter().any(|r| r.contains("pid 600")),
+                "{ctx} errno {code}: {with:?}"
+            );
+            fx.remove(600);
+        }
+    }
+    // NULL recorded pgid: the nonmember condition holds trivially.
+    let id = TurnIdentity {
+        pgid: None,
+        ..ident()
+    };
+    let fx = Fixture::new().with(600, env_err_with_parent(600, libc::EACCES, 600, 900, 1));
+    assert_eq!(classify(&fx, &id), TurnClass::ProvenDead);
+}
+
+#[test]
+fn pin_equal_or_newer_permission_denied_nonmember_is_unknown_whatever_its_parent() {
+    for (ctx, fx, ppid) in parent_contexts() {
+        for code in [libc::EACCES, libc::EPERM] {
+            for start in [1000, 1001, 5000] {
+                fx.procs
+                    .lock()
+                    .unwrap()
+                    .insert(600, env_err_with_parent(600, code, 600, start, ppid));
+                let class = classify(&fx, &ident());
+                assert!(
+                    !matches!(class, TurnClass::ProvenDead),
+                    "{ctx} errno {code} start {start}: {class:?}"
+                );
+                assert!(
+                    reasons(&class)
+                        .iter()
+                        .any(|r| r.starts_with("pid 600: environ")),
+                    "{ctx} errno {code} start {start}: {class:?}"
+                );
+                fx.remove(600);
+            }
+        }
+    }
+}
+
+#[test]
+fn pin_eio_and_other_errnos_are_always_unknown_whatever_age_or_parent() {
+    for (ctx, fx, ppid) in parent_contexts() {
+        for code in [libc::EIO, libc::EINVAL, libc::ENOMEM] {
+            for start in [10, 900, 1000, 5000] {
+                fx.procs
+                    .lock()
+                    .unwrap()
+                    .insert(600, env_err_with_parent(600, code, 600, start, ppid));
+                let class = classify(&fx, &ident());
+                assert!(
+                    reasons(&class)
+                        .iter()
+                        .any(|r| r.starts_with("pid 600: environ")),
+                    "{ctx} errno {code} start {start}: {class:?}"
+                );
+                fx.remove(600);
+            }
+        }
+    }
+}
+
+#[test]
+fn pin_older_permission_denied_pgid_member_is_unknown_whatever_its_parent() {
+    for (ctx, fx, ppid) in parent_contexts() {
+        fx.procs
+            .lock()
+            .unwrap()
+            .insert(600, env_err_with_parent(600, libc::EACCES, 500, 900, ppid));
+        let class = classify(&fx, &ident());
+        assert!(
+            reasons(&class)
+                .iter()
+                .any(|r| r.starts_with("pid 600: environ")),
+            "{ctx}: {class:?}"
+        );
+    }
 }

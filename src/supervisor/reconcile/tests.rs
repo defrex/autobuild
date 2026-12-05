@@ -973,8 +973,16 @@ fn job_txn_completion_never_committed_after_timeout_footer_keeps_completion_sema
 #[cfg(target_os = "linux")]
 #[test]
 fn assume_dead_refuses_verified_live_term_killable_real_proc() {
-    use crate::supervisor::orphan::RealProcFs;
     use crate::supervisor::orphan::tests::ReapGuard;
+    use crate::supervisor::orphan::{PidfdSignaller, RealProcFs};
+    // Isolated PID namespace + namespace /proc (#1026): no host process can make the turn
+    // unverifiable, so the full-tick variant below must resolve it normally.
+    if !crate::test_support::run_in_pid_namespace(
+        module_path!(),
+        "assume_dead_refuses_verified_live_term_killable_real_proc",
+    ) {
+        return;
+    }
     let mut e = env();
     let turn_id = format!("trn_r1real_{}", std::process::id());
     let mut cmd = std::process::Command::new("sleep");
@@ -1031,5 +1039,39 @@ fn assume_dead_refuses_verified_live_term_killable_real_proc() {
             .as_deref()
             .unwrap()
             .contains(&format!("\"pid\":{pid}"))
+    );
+
+    // Independent R2 (full tick, real signaller): R1 has nothing pending; the ordinary reaper
+    // kills the live child and resolves the turn through the normal orphaned path.
+    let pidfd = PidfdSignaller;
+    let rec = Reconciler {
+        procfs: &real,
+        signaller: &pidfd,
+        ..mk(&dir, &config, &unused, &sig, &log)
+    };
+    rec.tick(&mut e.board).unwrap();
+    let st = crate::proc_group::proc_starttime(pid);
+    let state = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    assert!(
+        st.is_none()
+            || state
+                .rsplit_once(')')
+                .is_some_and(|(_, r)| r.trim_start().starts_with('Z')),
+        "the child was killed by R2: {state}"
+    );
+    let r = e.board.get_reconcile_request(&reqs[0].id).unwrap().unwrap();
+    assert_eq!(r.status, "refused", "the request stays refused");
+    let t = e.turn(&turn_id);
+    assert!(t.ended_at.is_some(), "{t:?}");
+    assert_eq!(t.outcome_cause.as_deref(), Some("orphaned"));
+    assert_eq!(t.reconcile_hold, None);
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM turn_runs WHERE outcome_cause = 'assumed-dead'"),
+        0
+    );
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM specialist_jobs WHERE retry_mode = 'resume'"),
+        1,
+        "auto-resume successor"
     );
 }

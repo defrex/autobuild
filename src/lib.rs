@@ -12,6 +12,8 @@ pub mod service;
 pub mod skills;
 pub mod stream;
 pub mod supervisor;
+#[doc(hidden)]
+pub mod test_support;
 pub mod tickets;
 pub mod tui;
 pub mod verify;
