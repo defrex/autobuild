@@ -2633,3 +2633,253 @@ fn watch_restarts_with_backoff_recovers_from_oversized_line_and_hot_reloads() {
     );
     assert!(wait_until(Duration::from_secs(10), || !pid_alive(pid)));
 }
+
+fn read_pids(path: &Path) -> Vec<i32> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}
+
+/// Stops `sup` and asserts it returned within 8s and every pid in `pids` is dead.
+fn assert_prompt_exit(sup: RunningSupervisor, pids: &[i32], tag: &str) {
+    let started = Instant::now();
+    drop(sup);
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(8),
+        "{tag}: supervisor took {took:?}"
+    );
+    for p in pids {
+        assert!(
+            wait_until(Duration::from_secs(5), || !pid_alive(*p)),
+            "{tag}: pid {p} survived"
+        );
+    }
+}
+
+/// F14 (a)-(d).
+#[test]
+fn hung_forge_adapter_does_not_stall_supervisor_exit() {
+    // (a) hung teardown after an established watch (ignores SIGTERM, has a descendant).
+    {
+        let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&[]);
+        let pid_file = root.join("forge.pid");
+        forge_supervised_config(
+            &root,
+            &["--hung-teardown", "--pid-file", pid_file.to_str().unwrap()],
+        );
+        let sup = RunningSupervisor::start(&root);
+        assert!(wait_until(Duration::from_secs(20), || read_pids(&pid_file)
+            .len()
+            == 2
+            && !traced_requests(&trace, "watch.start").is_empty()));
+        assert_prompt_exit(sup, &read_pids(&pid_file), "a");
+    }
+    // (b) shutdown during the handshake; (c) while a set_tracked call is pending.
+    for (tag, method) in [("b", "initialize"), ("c", "watch.set_tracked")] {
+        let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&[]);
+        let pid_file = root.join("forge.pid");
+        forge_supervised_config(
+            &root,
+            &[
+                "--hang-method",
+                method,
+                "--spawn-descendant",
+                "--pid-file",
+                pid_file.to_str().unwrap(),
+            ],
+        );
+        if method == "watch.set_tracked" {
+            second_build(&root, "two");
+        }
+        let sup = RunningSupervisor::start(&root);
+        if method == "watch.set_tracked" {
+            assert!(wait_until(Duration::from_secs(20), || !traced_requests(
+                &trace,
+                "watch.start"
+            )
+            .is_empty()));
+            link_pr(&root, "two", 7);
+        }
+        assert!(
+            wait_until(Duration::from_secs(20), || !traced_requests(&trace, method)
+                .is_empty()),
+            "{tag}: barrier"
+        );
+        let pids = read_pids(&pid_file);
+        assert_eq!(pids.len(), 2, "{tag}");
+        assert_prompt_exit(sup, &pids, tag);
+    }
+    // (d) shutdown while the finalizer's refresh step runs a hung `git fetch`.
+    {
+        let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&[]);
+        let events = forge_supervised_config(&root, &[]);
+        let marker = root.join("ssh.pids");
+        let script = root.join("fake-ssh.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 300 &\necho \"$$ $!\" > {}\nwait\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        run_cmd_chmod(&script);
+        run_git(
+            &root,
+            &["remote", "add", "origin", "ssh://ab-test.invalid/x"],
+        );
+        run_git(
+            &root,
+            &["config", "core.sshCommand", script.to_str().unwrap()],
+        );
+        let sup = RunningSupervisor::start(&root);
+        append_jsonl(&events, &pr_merged_event("ab/feat", "abcabcabcabc"));
+        assert!(
+            wait_until(Duration::from_secs(30), || read_pids(&marker).len() == 2),
+            "d: hung fetch barrier"
+        );
+        let pids = read_pids(&marker);
+        assert_prompt_exit(sup, &pids, "d");
+        let j = journal(&root, "feat");
+        assert_eq!(
+            j.refresh_state, "pending",
+            "d: interrupted refresh stays pending"
+        );
+    }
+}
+
+/// F14 (e)/(f): shutdown while the finalizer's ticket step talks to a hung external ticket
+/// adapter (during `initialize`, then during `ticket.update`).
+#[test]
+fn hung_ticket_adapter_in_finalizer_does_not_stall_supervisor_exit() {
+    use autobuild::board::finalize::FinalizeStep;
+    use autobuild::finalize::FinalizePoint;
+    let ticket_script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_ticket_adapter.py");
+    for (tag, method) in [("f", "ticket.update"), ("e", "initialize")] {
+        let tmp = init_temp_repo("main");
+        let root = tmp.path().to_path_buf();
+        let state = root.join("tickets.json");
+        let trace = root.join("tickets.trace");
+        let pid_log = root.join("tickets.pids");
+        let runner = root.join("noop.sh");
+        fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
+        run_cmd_chmod(&runner);
+        let cfg = |extra: &[&str]| {
+            let mut v = vec![
+                "python3".to_string(),
+                ticket_script.display().to_string(),
+                "--state-file".to_string(),
+                state.display().to_string(),
+            ];
+            v.extend(extra.iter().map(|s| s.to_string()));
+            format!(
+                "base_branch = \"main\"\n[director]\nmode = \"interactive\"\n[runtime]\npoll_interval_ms = 50\n[roles.default]\nrunner = \"cmd:{}\"\n[tickets]\nsource = \"command\"\ncommand = {}\n[verify]\ncommands = [\"true\"]\n",
+                runner.display(),
+                toml_string_array(&v)
+            )
+        };
+        write_config(&root, &cfg(&[]));
+        let d = svc(&root, "director", None);
+        d.init(false).unwrap();
+        let t = d.ticket_create("Feature", "Spec", "ready", None).unwrap();
+        d.build_start(&t.id, Some("ext"), None).unwrap();
+        let res = d.merge_complete_with_hooks(
+            "ext",
+            true,
+            Some(crash_at(FinalizePoint::BeforeStep(FinalizeStep::Ticket))),
+        );
+        assert!(res.is_err());
+        board(&root).expire_lease_for_tests("finalize:ext").unwrap();
+
+        // Every adapter process now hangs on `method` (for (e) the ticket watch's handshake
+        // hangs too); each process is logged to `pid_log`.
+        write_config(
+            &root,
+            &cfg(&[
+                "--hang-method",
+                method,
+                "--spawn-descendant",
+                "--pid-log",
+                pid_log.to_str().unwrap(),
+                "--trace-file",
+                trace.to_str().unwrap(),
+            ]),
+        );
+        let sup = RunningSupervisor::start(&root);
+        assert!(
+            wait_until(Duration::from_secs(30), || fs::read_to_string(&trace)
+                .unwrap_or_default()
+                .contains(method)),
+            "{tag}: barrier"
+        );
+        thread::sleep(Duration::from_millis(200));
+        let pids = read_pids(&pid_log);
+        assert!(!pids.is_empty());
+        assert_prompt_exit(sup, &pids, tag);
+        let j = journal(&root, "ext");
+        assert_eq!(j.ticket_state, "pending", "{tag}");
+        assert_eq!(j.ticket_attempts, 0, "{tag}: a stop is not an attempt");
+        assert_eq!(count_msgs(&root, "merges", "to `done` failed"), 0, "{tag}");
+
+        // The next start completes the step.
+        write_config(&root, &cfg(&[]));
+        let _sup = RunningSupervisor::start(&root);
+        assert!(
+            wait_until(Duration::from_secs(30), || journal(&root, "ext")
+                .is_complete()),
+            "{tag}: {:?}",
+            journal(&root, "ext")
+        );
+        assert_eq!(journal(&root, "ext").ticket_state, "done");
+    }
+}
+
+/// F14 (a) through a real `ab up` subprocess: SIGTERM ⇒ exit within 15s, adapter and its
+/// descendant dead.
+#[test]
+fn ab_up_sigterm_with_hung_forge_adapter_exits_promptly() {
+    let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&[]);
+    let pid_file = root.join("forge.pid");
+    forge_supervised_config(
+        &root,
+        &["--hung-teardown", "--pid-file", pid_file.to_str().unwrap()],
+    );
+    let mut child = ab_cmd(&root)
+        .args(["up", "--no-ui"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(30), || read_pids(&pid_file)
+        .len()
+        == 2
+        && !traced_requests(&trace, "watch.start").is_empty()));
+    let pids = read_pids(&pid_file);
+    // SAFETY: plain signal to our own child.
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if t0.elapsed() > Duration::from_secs(15) {
+            let _ = child.kill();
+            panic!("ab up did not exit within 15s of SIGTERM");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status:?}");
+    for p in pids {
+        assert!(
+            wait_until(Duration::from_secs(5), || !pid_alive(p)),
+            "pid {p} survived"
+        );
+    }
+}

@@ -186,6 +186,8 @@ def main():
     ap.add_argument("--validate-fail", action="store_true")
     ap.add_argument("--hung-teardown", action="store_true")
     ap.add_argument("--pid-file")
+    ap.add_argument("--spawn-descendant", action="store_true",
+                    help="start a `sleep 300` child; --pid-file then holds `<pid> <child>`")
     args = ap.parse_args()
 
     disabled = {c.strip() for c in args.disable_caps.split(",") if c.strip()}
@@ -199,9 +201,15 @@ def main():
     seq = [0]
     watch_thread = [None]
 
+    descendant = None
+    if args.spawn_descendant:
+        descendant = subprocess.Popen(["sleep", "300"])
     if args.pid_file:
         with open(args.pid_file, "w", encoding="utf-8") as f:
-            f.write(f"{os.getpid()}\n")
+            if descendant is not None:
+                f.write(f"{os.getpid()} {descendant.pid}\n")
+            else:
+                f.write(f"{os.getpid()}\n")
 
     def result(rid, res):
         writer.send({"jsonrpc": "2.0", "id": rid, "result": res})

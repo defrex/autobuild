@@ -227,13 +227,18 @@ def main():
     )
     parser.add_argument("--pid-file", default=None)
     parser.add_argument(
+        "--pid-log",
+        default=None,
+        help="Append `<pid> [<descendant>]` per adapter process (multi-process tests).",
+    )
+    parser.add_argument(
         "--spawn-descendant",
         action="store_true",
         help="Spawn a `sleep 300` child sharing stdout/stderr (recorded in --pid-file).",
     )
     args = parser.parse_args()
 
-    if args.pid_file or args.spawn_descendant:
+    if args.pid_file or args.spawn_descendant or args.pid_log:
         pids = [str(os.getpid())]
         if args.spawn_descendant:
             import subprocess
@@ -242,6 +247,9 @@ def main():
             pids.append(str(child.pid))
         if args.pid_file:
             with open(args.pid_file, "w", encoding="utf-8") as pf:
+                pf.write(" ".join(pids) + "\n")
+        if args.pid_log:
+            with open(args.pid_log, "a", encoding="utf-8") as pf:
                 pf.write(" ".join(pids) + "\n")
 
     if args.env_dump_file:

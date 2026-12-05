@@ -677,8 +677,26 @@ impl Supervisor {
             LEASE_RENEW_INTERVAL,
             move |line| log_sink.log(line),
         ));
-        // One synchronous finalizer pass after reconciliation, before the first dispatch.
+        // One synchronous finalizer pass after reconciliation, before the first dispatch. Its
+        // stop flag follows the shutdown signal (scoped watcher), so a hung adapter or Git
+        // child cannot hold up exit.
         let stop = Arc::new(AtomicBool::new(false));
+        let pass_done = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let (stop, done, signal) = (
+                Arc::clone(&stop),
+                Arc::clone(&pass_done),
+                self.shutdown.clone(),
+            );
+            thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    if signal.wait_timeout(Duration::from_millis(50)) {
+                        stop.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            })
+        };
         let log_sink = self.log_sink.clone();
         if let Err(err) = finalizer::finalizer_pass(
             &self.repo_root,
@@ -691,6 +709,8 @@ impl Supervisor {
             self.log_sink
                 .log(format!("[ab up] startup finalizer pass failed: {err:#}"));
         }
+        pass_done.store(true, Ordering::SeqCst);
+        let _ = watcher.join();
         self.holder = Some(encoded);
         Ok(())
     }
