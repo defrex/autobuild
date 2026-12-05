@@ -1,8 +1,10 @@
 //! RAII terminal setup/teardown and thread-scoped panic restoration for the native TUI.
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::sync::{Mutex, Once};
 use std::thread::{self, ThreadId};
+#[cfg(unix)]
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use ratatui::Terminal;
@@ -21,6 +23,15 @@ use crate::supervisor::SupervisorLogSink;
 struct ActiveTuiState {
     thread_id: ThreadId,
     log_sink: Option<SupervisorLogSink>,
+}
+
+/// One-shot color probe: OSC 11 (background) then OSC 4;6 (ANSI Cyan), BEL-terminated.
+pub(crate) const COLOR_QUERIES: &[u8] = b"\x1b]11;?\x07\x1b]4;6;?\x07";
+
+/// Writes the color probe as a single buffer and flushes it.
+pub(crate) fn write_color_queries<W: Write>(w: &mut W) -> io::Result<()> {
+    w.write_all(COLOR_QUERIES)?;
+    w.flush()
 }
 
 static ACTIVE_TUI: Mutex<Option<ActiveTuiState>> = Mutex::new(None);
@@ -134,6 +145,19 @@ impl TerminalGuard {
         Ok(Self { terminal })
     }
 
+    /// Writes the OSC 11 / OSC 4;6 color queries and returns the instant the write returned
+    /// (`sent_at`).
+    ///
+    /// This is an ordinary blocking terminal write, exactly like `enter()` and `draw()`; no
+    /// reply is awaited here. Write errors are ignored: the caller arms the reply filter
+    /// regardless, which only costs the Esc delay. A partially written OSC is aborted by
+    /// the next `ESC` that `draw()` writes.
+    #[cfg(unix)]
+    pub fn send_color_queries(&mut self) -> Instant {
+        let _ = write_color_queries(self.terminal.backend_mut());
+        Instant::now()
+    }
+
     pub fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {
         &mut self.terminal
     }
@@ -148,5 +172,33 @@ impl Drop for TerminalGuard {
         if should_restore {
             restore_terminal_best_effort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_color_queries_writes_exact_single_buffer() {
+        let mut out = Vec::new();
+        write_color_queries(&mut out).unwrap();
+        assert_eq!(out, b"\x1b]11;?\x07\x1b]4;6;?\x07");
+    }
+
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("boom"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_color_queries_reports_writer_errors() {
+        // The caller (`send_color_queries`) ignores this and still arms the filter.
+        assert!(write_color_queries(&mut FailingWriter).is_err());
     }
 }

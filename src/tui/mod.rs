@@ -10,11 +10,14 @@ pub mod composer;
 pub mod data;
 pub mod markdown;
 pub mod palette;
-#[allow(dead_code)] // Wired into run_live in the next commit.
 pub(crate) mod probe;
+#[cfg(test)]
+mod probe_loop_tests;
 pub mod terminal;
 pub mod ui;
 
+use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +38,8 @@ pub use app::{
 use clipboard::{IngestJob, IngestWorker};
 use composer::DirectorDraft;
 use data::{TuiDataLoader, TuiPollUpdate};
+use palette::{ProbedColors, derive_pulse_palette};
+use probe::{FilterOutput, ProbeReplyFilter, ProbeSlot};
 use terminal::TerminalGuard;
 
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -52,6 +57,10 @@ fn event_poll_timeout(director_active: bool) -> Duration {
         EVENT_POLL_TIMEOUT
     }
 }
+
+/// After a normal exit, keep consuming color-probe replies until `sent_at` + this window so
+/// a late reply does not reach the shell.
+const EXIT_DRAIN_WINDOW: Duration = Duration::from_millis(200);
 
 pub struct TuiOptions {
     pub repo_root: PathBuf,
@@ -132,6 +141,160 @@ fn dispatch_event(
     }
 }
 
+/// Input seam for the live loop so `pump_input` / `exit_drain` can be driven by a
+/// virtual clock in tests.
+pub(crate) trait EventSource {
+    fn now(&self) -> Instant;
+    fn poll(&mut self, timeout: Duration) -> io::Result<bool>;
+    fn read(&mut self) -> io::Result<Event>;
+}
+
+/// The real terminal: `Instant::now` + crossterm's `event::poll` / `event::read`.
+struct CrosstermSource;
+
+impl EventSource for CrosstermSource {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn poll(&mut self, timeout: Duration) -> io::Result<bool> {
+        event::poll(timeout)
+    }
+    fn read(&mut self) -> io::Result<Event> {
+        event::read()
+    }
+}
+
+/// Delivers filter outputs in order, stopping (and dropping the rest) on `Break`.
+fn drain_outputs(
+    out: &mut Vec<FilterOutput>,
+    on: &mut impl FnMut(FilterOutput) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    for o in out.drain(..) {
+        on(o)?;
+    }
+    ControlFlow::Continue(())
+}
+
+/// Waits up to `base` for input, then drains every queued event through the probe reply
+/// filter, handing its outputs to `on`.
+///
+/// Invariant: this never returns while the filter holds a header prefix. While a prefix is
+/// held it polls only until the hold's deadline, so `draw()` / `poll_updates` never run
+/// during a hold and bytes that queued while the loop was busy are read as one burst at
+/// the same `now` (never mistaken for a gap). Disarmed, the call sequence is exactly
+/// `poll(base)`, then `read` + `poll(0)` until it reports no input.
+fn pump_input<S: EventSource>(
+    src: &mut S,
+    filter: &mut ProbeReplyFilter,
+    base: Duration,
+    mut on: impl FnMut(FilterOutput) -> ControlFlow<()>,
+) -> io::Result<ControlFlow<()>> {
+    let (mut wait, mut out) = (base, Vec::new());
+    loop {
+        if let Some(deadline) = filter.next_deadline() {
+            wait = deadline.saturating_duration_since(src.now());
+        }
+        let got = src.poll(wait)?;
+        if got {
+            let ev = src.read()?;
+            filter.push(ev, src.now(), &mut out);
+        } else {
+            filter.expire(src.now(), &mut out);
+        }
+        // Outputs after a Quit are dropped.
+        if drain_outputs(&mut out, &mut on).is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+        if !got && filter.next_deadline().is_none() {
+            return Ok(ControlFlow::Continue(()));
+        }
+        wait = Duration::ZERO;
+    }
+}
+
+/// After a normal loop exit, keeps feeding input through the filter (discarding outputs)
+/// until it disarms or `deadline` passes, so a late probe reply is not echoed into the
+/// shell. Poll/read errors end the drain silently.
+fn exit_drain<S: EventSource>(src: &mut S, filter: &mut ProbeReplyFilter, deadline: Instant) {
+    let mut scratch = Vec::new();
+    loop {
+        let now = src.now();
+        if !filter.is_armed() || now >= deadline {
+            break;
+        }
+        match src.poll(deadline.saturating_duration_since(now)) {
+            Ok(true) => match src.read() {
+                Ok(ev) => {
+                    filter.push(ev, src.now(), &mut scratch);
+                    scratch.clear();
+                }
+                Err(_) => break,
+            },
+            Ok(false) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Records a probe reply and recomputes the pulse palette.
+fn apply_probe_reply(
+    app: &mut App,
+    probed: &mut ProbedColors,
+    slot: ProbeSlot,
+    rgb: Option<palette::Rgb>,
+) {
+    match slot {
+        ProbeSlot::Background => probed.background = rgb,
+        ProbeSlot::Cyan => probed.cyan = rgb,
+    }
+    app.pulse_palette = derive_pulse_palette(*probed);
+}
+
+/// The live loop's handler for one filter output.
+fn handle_output(
+    o: FilterOutput,
+    app: &mut App,
+    loader: &mut TuiDataLoader,
+    ingest: &mut IngestWorker,
+    last_hits: &HitRegions,
+    flags: &mut LoopFlags,
+    probed: &mut ProbedColors,
+) -> ControlFlow<()> {
+    match o {
+        FilterOutput::Deliver(ev) => {
+            dispatch_event(ev, app, loader, ingest, last_hits, flags);
+            if flags.quit_now {
+                return ControlFlow::Break(());
+            }
+        }
+        FilterOutput::Reply(slot, rgb) => apply_probe_reply(app, probed, slot, rgb),
+    }
+    ControlFlow::Continue(())
+}
+
+/// Sends the OSC 11 / OSC 4;6 color probe (unix truecolor terminals only) and returns the
+/// matching reply filter plus `sent_at`.
+#[cfg(unix)]
+fn start_color_probe(
+    guard: &mut TerminalGuard,
+    truecolor: bool,
+) -> (ProbeReplyFilter, Option<Instant>) {
+    if truecolor {
+        let sent_at = guard.send_color_queries();
+        (ProbeReplyFilter::armed(), Some(sent_at))
+    } else {
+        (ProbeReplyFilter::disarmed(), None)
+    }
+}
+
+#[cfg(not(unix))]
+fn start_color_probe(
+    _guard: &mut TerminalGuard,
+    _truecolor: bool,
+) -> (ProbeReplyFilter, Option<Instant>) {
+    (ProbeReplyFilter::disarmed(), None)
+}
+
 /// Runs the interactive live TUI until the user quits (`q` / `Ctrl-C`) or
 /// `external_shutdown` becomes true.
 pub fn run_live(opts: TuiOptions) -> Result<()> {
@@ -146,6 +309,11 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
     }
 
     let mut guard = TerminalGuard::enter(opts.log_sink)?;
+    // Probe before the first draw; replies are consumed by the input filter whenever they
+    // arrive (see `probe`), so startup never waits on the terminal.
+    let (mut filter, sent_at) = start_color_probe(&mut guard, app.truecolor);
+    let mut probed = ProbedColors::default();
+    let mut src = CrosstermSource;
     let mut last_poll = Instant::now();
     let anim_start = Instant::now();
     // Clipboard/dropped-path ingestion lives only here: headless rendering never creates it.
@@ -178,31 +346,23 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
         app.sync_layout_metrics(&last_hits);
 
         let mut flags = LoopFlags::default();
-        let mut poll_timeout = event_poll_timeout(app.director_active);
+        let mut base = event_poll_timeout(app.director_active);
         if ingest.busy() {
             // Surface ingest results promptly without raising idle redraw cost.
-            poll_timeout = poll_timeout.min(INGEST_POLL_TIMEOUT);
+            base = base.min(INGEST_POLL_TIMEOUT);
         }
-        if event::poll(poll_timeout)? {
-            // Drain queued input bursts (e.g. rapid mouse movement / trackpad scroll) before
-            // redrawing so hover and scrolling stay crisp with zero backlog lag.
-            loop {
-                dispatch_event(
-                    event::read()?,
-                    &mut app,
-                    &mut loader,
-                    &mut ingest,
-                    &last_hits,
-                    &mut flags,
-                );
-                if flags.quit_now {
-                    break;
-                }
-                if !event::poll(Duration::ZERO)? {
-                    break;
-                }
-            }
-        }
+        // A `Break` (Quit) is mirrored in `flags.quit_now`, checked below.
+        let _ = pump_input(&mut src, &mut filter, base, |o| {
+            handle_output(
+                o,
+                &mut app,
+                &mut loader,
+                &mut ingest,
+                &last_hits,
+                &mut flags,
+                &mut probed,
+            )
+        })?;
 
         if flags.quit_now || app.should_quit {
             break;
@@ -232,6 +392,12 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
                 }
             }
         }
+    }
+
+    // Normal exits only: error exits (`?` on draw/poll/read above) skip this drain, so a
+    // reply still in flight at that moment may reach the shell.
+    if let Some(sent_at) = sent_at {
+        exit_drain(&mut src, &mut filter, sent_at + EXIT_DRAIN_WINDOW);
     }
 
     Ok(())
