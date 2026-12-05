@@ -13,6 +13,7 @@ use ab_forge_protocol::TrackedBuild;
 use super::{
     SupervisorLogSink, is_watch_stopped, wait_until_watch_stopped, wait_watch_interruptible,
 };
+use crate::adapter_host::SessionStopped;
 use crate::board::{Board, Build, PostOptions};
 use crate::config::{Config, ForgeConfig, board_db_path};
 use crate::forge::router::{DiagState, RouteCtx, RouteOutcome, route_event};
@@ -57,16 +58,27 @@ pub(super) struct ForgeWatchWorker {
 }
 
 impl ForgeWatchWorker {
-    pub fn stop_and_join(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
+    /// Signals the worker to stop without waiting. The condvar flag is set before the handshake
+    /// flag, so any `SessionStopped` the worker observes already sees `is_watch_stopped`.
+    pub fn request_stop(&self) {
         let (lock, cvar) = &*self.stop_signal;
         if let Ok(mut stopped) = lock.lock() {
             *stopped = true;
             cvar.notify_all();
         }
+        self.stop_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// Joins the worker thread (bounded once [`Self::request_stop`] was called).
+    pub fn join(&mut self) {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+
+    pub fn stop_and_join(&mut self) {
+        self.request_stop();
+        self.join();
     }
 }
 
@@ -154,7 +166,10 @@ pub(super) fn run_forge_watch_loop(p: ForgeWatchParams) {
         ) {
             Ok(h) => h,
             Err(err) => {
-                if is_watch_stopped(&p.stop_signal) {
+                // A stop during the handshake is not a startup failure.
+                if err.downcast_ref::<SessionStopped>().is_some()
+                    || is_watch_stopped(&p.stop_signal)
+                {
                     break;
                 }
                 if let Some(unsup) = err.downcast_ref::<ForgeWatchUnsupportedError>() {

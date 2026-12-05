@@ -1298,6 +1298,83 @@ exit 0
         }
     }
 
+    /// On panic, SIGKILLs the recorded adapter process group so a failed assertion never leaks
+    /// the hung adapter (and unblocks a still-running handshake thread).
+    #[cfg(unix)]
+    struct KillGroupOnPanic<'a>(&'a Path);
+
+    #[cfg(unix)]
+    impl Drop for KillGroupOnPanic<'_> {
+        fn drop(&mut self) {
+            if !thread::panicking() {
+                return;
+            }
+            if let Ok(raw) = fs::read_to_string(self.0)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+                && pid > 0
+            {
+                // SAFETY: plain signal delivery to the adapter's own process group.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    /// T-49: a stop during a hung `initialize` returns `SessionStopped` promptly (not after the
+    /// RPC timeout) and kills + reaps the adapter.
+    #[cfg(unix)]
+    #[test]
+    fn start_with_stop_interrupts_hung_initialize() {
+        use std::sync::atomic::Ordering;
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("adapter.pid");
+        let _guard = KillGroupOnPanic(&pid_file);
+        // Never answers `initialize`.
+        let cfg = sh_cfg(&format!(
+            "echo $$ > '{}'; exec sleep 60",
+            pid_file.display()
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let root = tmp.path().to_path_buf();
+        let start = thread::spawn(move || {
+            TicketAdapterWatchHandle::start_with_stop(
+                &root,
+                &cfg,
+                Duration::from_secs(30),
+                None,
+                Some(&thread_stop),
+            )
+            .map(|_| ())
+        });
+        let leader = wait_for_pid_file(&pid_file);
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            pid_alive(leader),
+            "adapter must still be hung in initialize"
+        );
+
+        let stopped_at = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        let err = start
+            .join()
+            .unwrap()
+            .expect_err("a stopped handshake must not succeed");
+        let elapsed = stopped_at.elapsed();
+        assert!(
+            err.downcast_ref::<SessionStopped>().is_some(),
+            "expected SessionStopped, got {err:#}"
+        );
+        assert!(elapsed < Duration::from_secs(3), "stop took {elapsed:?}");
+        assert_eq!(
+            probe_child(leader as u32),
+            None,
+            "adapter leader must be reaped"
+        );
+        assert!(!pid_alive(leader), "adapter leader survived the stop");
+    }
+
     #[cfg(unix)]
     fn assert_descendant_killed(pid_file: &Path) {
         let pid: i32 = fs::read_to_string(pid_file)

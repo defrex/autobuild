@@ -33,7 +33,8 @@ use crate::runner::{
 use crate::runner_overrides::EffectiveRunner;
 use crate::stream::{FAILURE_TAIL_MAX_BYTES, failure_snippet, str_head, transcript_failure_tail};
 use crate::tickets::adapter::{
-    DEFAULT_RPC_TIMEOUT, TicketAdapterWatchHandle, WatchStreamItem, WatchUnsupportedError,
+    DEFAULT_RPC_TIMEOUT, SessionStopped, TicketAdapterWatchHandle, WatchStreamItem,
+    WatchUnsupportedError,
 };
 use crate::tickets::protocol::AdapterEvent;
 use crate::tickets::{convert_snapshot_tickets, wire_ticket_to_board};
@@ -208,19 +209,35 @@ struct TicketWatchConfigKey {
 struct TicketWatchWorker {
     config_key: TicketWatchConfigKey,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    /// Observed by the adapter `initialize` / `watch.start` handshake (100ms slices), so a stop
+    /// during a hung handshake never waits out the RPC timeout (T-49).
+    stop_flag: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl TicketWatchWorker {
-    fn stop_and_join(&mut self) {
+    /// Signals the worker to stop without waiting. The condvar flag is set before the handshake
+    /// flag, so any [`SessionStopped`] the worker observes already sees `is_watch_stopped`.
+    fn request_stop(&self) {
         let (lock, cvar) = &*self.stop_signal;
         if let Ok(mut stopped) = lock.lock() {
             *stopped = true;
             cvar.notify_all();
         }
+        self.stop_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// Joins the worker thread. Bounded once [`Self::request_stop`] was called: every adapter
+    /// teardown path kills and reaps the adapter's process group within a few seconds.
+    fn join(&mut self) {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+
+    fn stop_and_join(&mut self) {
+        self.request_stop();
+        self.join();
     }
 }
 
@@ -484,31 +501,27 @@ impl Supervisor {
         }
 
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_stop = Arc::clone(&stop_signal);
-        let repo_root = self.repo_root.clone();
-        let config = self.config.clone();
-        let log_sink = self.log_sink.clone();
-        let backoff_bounds = self.watch_backoff_bounds;
-        let reset_after = self.watch_backoff_reset_after;
-        let startup_failures = Arc::clone(&self.watch_startup_failures);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let params = TicketWatchParams {
+            repo_root: self.repo_root.clone(),
+            config: self.config.clone(),
+            log_sink: self.log_sink.clone(),
+            stop_signal: Arc::clone(&stop_signal),
+            stop_flag: Arc::clone(&stop_flag),
+            backoff_bounds: self.watch_backoff_bounds,
+            backoff_reset_after: self.watch_backoff_reset_after,
+            startup_failures: Arc::clone(&self.watch_startup_failures),
+        };
 
         match thread::Builder::new()
             .name("ab-ticket-watch".to_string())
-            .spawn(move || {
-                run_ticket_watch_loop(
-                    repo_root,
-                    config,
-                    log_sink,
-                    worker_stop,
-                    backoff_bounds,
-                    reset_after,
-                    startup_failures,
-                );
-            }) {
+            .spawn(move || run_ticket_watch_loop(params))
+        {
             Ok(handle) => {
                 self.ticket_watch = Some(TicketWatchWorker {
                     config_key: desired_key,
                     stop_signal,
+                    stop_flag,
                     handle: Some(handle),
                 });
             }
@@ -920,29 +933,29 @@ impl Supervisor {
         // Cancel every worker first, so each turn's reason is set before any signal reaches it.
         // Then mark the process registry closing: it SIGTERMs every registered turn group and
         // kills any turn spawned from now on at registration (T-29). Workers cut a pipe drain held
-        // by an escaped descendant to `shutdown start + PIPE_DRAIN_GRACE`. Turn groups are
-        // signalled before the ticket watch is joined so adapter teardown never delays them.
+        // by an escaped descendant to `shutdown start + PIPE_DRAIN_GRACE`.
         let cancelled = self.workers.cancel_all(reason, Some(deadline.at));
         self.process_registry.begin_shutdown();
-        if cancelled > 0 {
-            self.log_sink.log(format!(
-                "[ab up] draining {cancelled} running turn(s) ({reason:?})"
-            ));
-        }
-        self.stop_ticket_watch();
-        self.stop_forge_watch();
-        if let Some(f) = self.finalizer.take() {
-            f.stop_and_join();
-        }
-        // SIGKILL any group still registered after the TERM grace; its worker then finishes.
+        // The TERM grace is anchored at `begin_shutdown`, never after background teardown.
         let term_wait = Deadline {
             at: deadline
                 .at
                 .min(Instant::now() + crate::runner::TERM_GRACE_MAX),
         };
+        if cancelled > 0 {
+            self.log_sink.log(format!(
+                "[ab up] draining {cancelled} running turn(s) ({reason:?})"
+            ));
+        }
+        // Signal the background adapter / finalizer threads without waiting: their adapter
+        // teardown overlaps the TERM grace instead of deferring turn SIGKILL escalation (T-49).
+        self.request_background_stops();
+        // SIGKILL any group still registered after the TERM grace; its worker then finishes.
         if !self.workers.wait_empty(term_wait) {
             self.process_registry.kill_remaining();
         }
+        // Only now join the (already stopping, bounded) background threads.
+        self.join_background_workers();
         let drained = self.workers.wait_empty(deadline);
         if let Some(keeper) = self.keeper.take() {
             keeper.stop(deadline);
@@ -960,6 +973,28 @@ impl Supervisor {
             anyhow::bail!(LeaseLost);
         }
         Ok(())
+    }
+
+    /// Asks the ticket watch, forge watch and finalizer threads to stop, without joining.
+    fn request_background_stops(&self) {
+        if let Some(w) = &self.ticket_watch {
+            w.request_stop();
+        }
+        if let Some(w) = &self.forge_watch {
+            w.request_stop();
+        }
+        if let Some(f) = &self.finalizer {
+            f.request_stop();
+        }
+    }
+
+    /// Stops (if not already requested) and joins every background thread.
+    fn join_background_workers(&mut self) {
+        self.stop_ticket_watch();
+        self.stop_forge_watch();
+        if let Some(f) = self.finalizer.take() {
+            f.stop_and_join();
+        }
     }
 
     fn release_lease_within(&self, holder: &str, deadline: Deadline) {
@@ -2223,6 +2258,8 @@ fn finish_turn(
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
+        // Signal every background thread first so their adapter teardowns run concurrently.
+        self.request_background_stops();
         self.stop_ticket_watch();
         self.stop_forge_watch();
     }
@@ -2275,15 +2312,29 @@ pub(crate) fn wait_until_watch_stopped(stop_signal: &(Mutex<bool>, Condvar)) {
     }
 }
 
-fn run_ticket_watch_loop(
+struct TicketWatchParams {
     repo_root: PathBuf,
     config: Config,
     log_sink: SupervisorLogSink,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    /// Passed to the adapter handshake so a stop interrupts a hung `initialize` / `watch.start`.
+    stop_flag: Arc<AtomicBool>,
     backoff_bounds: (Duration, Duration),
     backoff_reset_after: Duration,
     startup_failures: Arc<AtomicUsize>,
-) {
+}
+
+fn run_ticket_watch_loop(params: TicketWatchParams) {
+    let TicketWatchParams {
+        repo_root,
+        config,
+        log_sink,
+        stop_signal,
+        stop_flag,
+        backoff_bounds,
+        backoff_reset_after,
+        startup_failures,
+    } = params;
     let (min_backoff, max_backoff) = backoff_bounds;
     let max_backoff = max_backoff.max(min_backoff);
     let mut backoff = min_backoff;
@@ -2296,15 +2347,18 @@ fn run_ticket_watch_loop(
             stderr_sink.log(format!("[ab up] [ticket-adapter stderr] {line}"));
         });
 
-        let handle = match TicketAdapterWatchHandle::start(
+        let handle = match TicketAdapterWatchHandle::start_with_stop(
             &repo_root,
             &config,
             DEFAULT_RPC_TIMEOUT,
             Some(stderr_cb),
+            Some(&stop_flag),
         ) {
             Ok(h) => h,
             Err(err) => {
-                if is_watch_stopped(&stop_signal) {
+                // A stop during the handshake is not a startup failure.
+                if err.downcast_ref::<SessionStopped>().is_some() || is_watch_stopped(&stop_signal)
+                {
                     break;
                 }
                 if let Some(unsup) = err.downcast_ref::<WatchUnsupportedError>() {
