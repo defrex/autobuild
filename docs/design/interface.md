@@ -42,7 +42,7 @@ The default native TUI (`src/tui/`) treats the **Director** as the primary human
   - **Director presence (bottom-left of the chat pane):** Sits on the chat pane's bottom-left border, directly above the composer, so a freshly sent message's pickup is visible where the user's eyes already are. It is styled independently of the muted bottom-right `↑/↓ scroll · G bottom` hints.
     - **Idle:** muted `○ idle` or `○ idle · last seen HH:MM`.
     - **Working:** bold green `● working` with a calm ~1.9s pulse. Truecolor terminals (`COLORTERM` contains `truecolor` / `24bit`) get a smooth sine-wave RGB brightness pulse on a fixed `●`; other terminals get a slow `●` ↔ `◉` glyph toggle (~950ms per state). The live loop redraws every ~50ms only while the Director is working and stays at its normal 100ms input poll when idle.
-    - **Narrow widths:** presence is always kept; the `last seen` detail is dropped first, then the scroll hints, so the two titles never overlap.
+    - **Narrow widths:** presence takes priority over the scroll hints. The `last seen` detail is dropped first to keep the hints; if compact presence plus hints still cannot fit, the hints are dropped instead (and the full `last seen` label may return). Presence is hidden only when even `○ idle` / `● working` cannot fit. The two titles never overlap.
     - **Headless rendering** (`--dump-frame`, `TestBackend`) is deterministic: no truecolor and a fixed animation phase (static `●`).
 
 ### Full-Screen Feed Mode (Read-Only Inspector)
