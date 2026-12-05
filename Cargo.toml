@@ -1,6 +1,7 @@
 [workspace]
 members = [
     ".",
+    "crates/ab-forge-github",
     "crates/ab-forge-protocol",
     "crates/ab-github",
     "crates/ab-ticket-protocol",
@@ -8,6 +9,7 @@ members = [
 ]
 default-members = [
     ".",
+    "crates/ab-forge-github",
     "crates/ab-forge-protocol",
     "crates/ab-github",
     "crates/ab-ticket-protocol",
