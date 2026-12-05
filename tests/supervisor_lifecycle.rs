@@ -140,6 +140,47 @@ fn supervisor_shutdown_drains_running_turn_and_releases_lease() {
         b.observe_supervisor_lease().unwrap().is_none(),
         "lease must be released after a complete drain"
     );
+    let (outcome, cause, ended): (Option<String>, Option<String>, Option<String>) = b
+        .conn()
+        .query_row(
+            "SELECT outcome, outcome_cause, ended_at FROM turn_runs WHERE actor = 'lead:drain'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(outcome.as_deref(), Some("interrupted"));
+    assert_eq!(cause.as_deref(), Some("shutdown"));
+    assert!(ended.is_some());
+    let (pending, running): (i64, i64) = b
+        .conn()
+        .query_row(
+            "SELECT SUM(status = 'pending'), SUM(status = 'running') FROM wakes WHERE target = 'lead:drain'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(pending >= 1, "interrupted lead wakes are requeued");
+    assert_eq!(running, 0);
+    let turn_leases: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM leases WHERE resource = 'turn:lead:drain'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(turn_leases, 0, "turn: lease released");
+    let transcript = fs::read_to_string(
+        root.join(".autobuild/artifacts/runs")
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+    )
+    .unwrap();
+    assert!(transcript.contains("interrupted: shutdown"), "{transcript}");
 }
 
 #[cfg(target_os = "linux")]
@@ -168,4 +209,103 @@ fn second_supervisor_refuses_while_first_is_live() {
     first.run().unwrap();
     let b = Board::open_and_init(&board_db_path(&root)).unwrap();
     assert!(b.observe_supervisor_lease().unwrap().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shutdown_interrupts_specialist_with_successor_and_no_specialist_done() {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    let dir = side.path();
+    let script = dir.join("fake.sh");
+    // Each role writes `<role>.ready` with its leader and grandchild PIDs, then blocks.
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 143' TERM\ncat >/dev/null\nsleep 1000 &\necho \"$$ $!\" > {d}/$AB_ROLE.tmp && mv {d}/$AB_ROLE.tmp {d}/$AB_ROLE.ready\nwait\n",
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    init_repo(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd:{}\"\n",
+            script.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director
+        .ticket_create("Drain2", "drain test", "ready", None)
+        .unwrap();
+    director
+        .build_start(&ticket.id, Some("drain2"), None)
+        .unwrap();
+    let job = director
+        .spawn_specialist("coder", "implement it", None, Some("drain2"), false)
+        .unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let sup_root = root.clone();
+    let handle = thread::spawn(move || {
+        let mut sup = Supervisor::new(sup_root.clone(), Config::load(&sup_root).unwrap());
+        tx.send(sup.shutdown_signal()).unwrap();
+        sup.run()
+    });
+    let signal = rx.recv().unwrap();
+    let pids: Vec<i32> = wait_for(&dir.join("coder.ready"), Duration::from_secs(30))
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    let b = Board::open_and_init(&board_db_path(&root)).unwrap();
+    let done_before: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE target = 'lead:drain2' AND reason = 'specialist_done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+    for pid in pids {
+        assert!(proc_dead(pid), "pid {pid} survived the drain");
+    }
+    let (status, successor_mode): (String, Option<String>) = b
+        .conn()
+        .query_row(
+            "SELECT j.status, s.retry_mode FROM specialist_jobs j
+             LEFT JOIN specialist_jobs s ON s.retry_of_job_id = j.id WHERE j.id = ?1",
+            [&job.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "interrupted");
+    // The plain `cmd:` runner cannot resume, so the successor is a fresh continuation.
+    assert!(successor_mode.is_some(), "a queued successor exists");
+    let done_after: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE target = 'lead:drain2' AND reason = 'specialist_done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        done_after, done_before,
+        "no specialist_done for an interrupted job"
+    );
+    let write_leases: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM leases WHERE resource = 'worktree-write:drain2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(write_leases, 0, "write lease released");
 }
