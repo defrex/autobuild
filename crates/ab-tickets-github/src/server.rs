@@ -185,10 +185,10 @@ impl Session {
                     capabilities: Capabilities {
                         validate: true,
                         watch: false,
-                        priority: false,
-                        assignees: false,
-                        blockers: false,
-                        integration_tree: false,
+                        priority: true,
+                        assignees: true,
+                        blockers: true,
+                        integration_tree: true,
                     },
                     warnings: ctx.init_warnings(),
                 };
@@ -199,9 +199,14 @@ impl Session {
                 self.shutdown = true;
                 to_value(&ShutdownResult { ok: true })
             }
-            METHOD_TICKET_ADD_BLOCKER | METHOD_TICKET_REMOVE_BLOCKER => Err(
-                AdapterError::unsupported("blockers unsupported by github adapter until T-26"),
-            ),
+            METHOD_TICKET_ADD_BLOCKER => {
+                let ctx = self.ctx()?;
+                to_value(&ctx.add_blocker(parse_params(params)?)?)
+            }
+            METHOD_TICKET_REMOVE_BLOCKER => {
+                let ctx = self.ctx()?;
+                to_value(&ctx.remove_blocker(parse_params(params)?)?)
+            }
             METHOD_WATCH_START | METHOD_WATCH_STOP => Err(AdapterError::unsupported(
                 "watch unsupported by github adapter until T-27",
             )),

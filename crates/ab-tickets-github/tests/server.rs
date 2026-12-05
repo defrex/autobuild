@@ -144,7 +144,7 @@ fn handshake_and_capabilities() {
     assert_eq!(r["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         r["capabilities"],
-        json!({"watch": false, "priority": false, "assignees": false, "blockers": false, "integration_tree": false, "validate": true})
+        json!({"watch": false, "priority": true, "assignees": true, "blockers": true, "integration_tree": true, "validate": true})
     );
     assert_eq!(r["warnings"], json!([]));
     assert_eq!(t.requests(), 0, "initialize performs no HTTP");
@@ -159,7 +159,7 @@ fn initialize_reports_config_problems_as_warnings() {
     }));
     let warnings: Vec<String> = serde_json::from_value(r["warnings"].clone()).unwrap();
     assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert!(warnings[0].contains("T-26"));
+    assert!(warnings[0].contains("compares ready_assignee literally"));
     assert!(warnings[1].contains("ready_labels entry `autobuild:ready`"));
 }
 
@@ -168,16 +168,19 @@ fn method_level_errors() {
     let mut t = harness(MockRepo::new());
     t.init(json!({}));
     assert_eq!(t.err("ticket.search", json!({})).0, -32601);
-    for m in [
-        "ticket.add_blocker",
-        "ticket.remove_blocker",
-        "watch.start",
-        "watch.stop",
-    ] {
+    for m in ["watch.start", "watch.stop"] {
         assert_eq!(
             t.err(m, json!({"id": "#1", "blocker_id": "#2"})).0,
             ERR_UNSUPPORTED_CAPABILITY,
             "{m}"
+        );
+    }
+    for m in ["ticket.add_blocker", "ticket.remove_blocker"] {
+        assert_eq!(t.err(m, json!({"id": "#1"})).0, -32602, "{m}");
+        assert_eq!(
+            t.err(m, json!({"id": "#1", "blocker_id": "#2"})).0,
+            -32001,
+            "{m}: dispatched; the target is missing"
         );
     }
     assert_eq!(t.err("ticket.get", json!({"id": 5})).0, -32602);
@@ -367,30 +370,41 @@ fn unresolvable_repo_is_invalid_input_without_http() {
 }
 
 #[test]
-fn b2_create_refusals_happen_before_http() {
+fn create_refusals_happen_before_http() {
     let mut t = harness(MockRepo::new());
     t.init(json!({}));
-    for (extra, field) in [
-        (json!({"blocked_by": ["#2"]}), "blockers"),
-        (json!({"assignees": ["octocat"]}), "assignees"),
-        (json!({"priority": "high"}), "priority"),
-        (json!({"kind": "epic"}), "kind"),
-        (json!({"parent_id": "#9"}), "parent_id"),
-        (json!({"target_branch": "release"}), "target_branch"),
-    ] {
-        let (code, msg, _) = t.err("ticket.create", create("x", extra.clone()));
-        assert_eq!(code, ERR_UNSUPPORTED_CAPABILITY, "{extra}");
-        assert!(msg.contains(field), "{msg}");
-    }
     for (extra, needle) in [
         (json!({"title": "   "}), "title"),
         (json!({"status": "doing"}), "status"),
         (json!({"labels": ["bug", "autobuild:ready"]}), "reserved"),
+        (json!({"labels": ["Priority:High"]}), "--priority"),
+        (json!({"labels": ["NODE"]}), "--kind node"),
+        (json!({"labels": ["node"], "kind": "work"}), "--kind node"),
+        (json!({"priority": "p1"}), "priority"),
+        (json!({"kind": "epic"}), "kind"),
+        (json!({"assignees": ["-bad"]}), "login"),
+        (
+            json!({"blocked_by": ["other/repo#7"]}),
+            "cross-repository blockers",
+        ),
+        (json!({"blocked_by": ["o/#7"]}), "invalid issue reference"),
+        (json!({"blocked_by": ["#0"]}), "invalid GitHub ticket id"),
+        (
+            json!({"parent_id": "other/repo#5"}),
+            "cross-repository parents",
+        ),
+        (json!({"parent_id": "x/y#"}), "invalid issue reference"),
     ] {
-        let (code, msg, _) = t.err("ticket.create", create("x", extra));
-        assert_eq!(code, ERR_INVALID_INPUT);
-        assert!(msg.contains(needle), "{msg}");
+        let (code, msg, _) = t.err("ticket.create", create("x", extra.clone()));
+        assert_eq!(code, ERR_INVALID_INPUT, "{extra}: {msg}");
+        assert!(msg.contains(needle), "{extra}: {msg}");
     }
+    let (code, msg, _) = t.err(
+        "ticket.create",
+        create("x", json!({"target_branch": "release"})),
+    );
+    assert_eq!(code, ERR_UNSUPPORTED_CAPABILITY);
+    assert!(msg.contains("target_branch"), "{msg}");
     assert_eq!(t.requests(), 0, "no transport request of any method");
 
     let r = t.ok(
@@ -405,37 +419,43 @@ fn b2_create_refusals_happen_before_http() {
     );
     assert_eq!(r["ticket"]["id"], "#1");
     assert_eq!(r["ticket"]["status"], "triage");
+    assert_eq!(r["ticket"]["priority"], "normal");
+    assert_eq!(r["ticket"]["kind"], "work");
 }
 
 #[test]
-fn b2_update_refusals_and_accepted_noops() {
+fn update_refusals_and_accepted_noops() {
     let mut mock = MockRepo::new();
     mock.add_open("one", &["bug"]);
     let mut t = harness(mock);
     t.init(json!({}));
-    for (extra, field) in [
-        (json!({"assignees": ["x"]}), "assignees"),
-        (json!({"priority": "high"}), "priority"),
-        (json!({"kind": "epic"}), "kind"),
-        (json!({"parent_id": "#3"}), "parent_id"),
-        (json!({"target_branch": "release"}), "target_branch"),
-    ] {
-        let mut p = json!({"id": "#1"});
-        for (k, v) in extra.as_object().unwrap() {
-            p[k] = v.clone();
-        }
-        let (code, msg, _) = t.err("ticket.update", p);
-        assert_eq!(code, ERR_UNSUPPORTED_CAPABILITY, "{extra}");
-        assert!(msg.contains(field), "{msg}");
-    }
     for p in [
         json!({"id": "#1", "title": " "}),
         json!({"id": "#1", "status": "doing"}),
         json!({"id": "#1", "labels": ["AUTOBUILD:icebox"]}),
+        json!({"id": "#1", "labels": ["priority:low"]}),
+        json!({"id": "#1", "labels": ["Node"]}),
+        json!({"id": "#1", "priority": "high!"}),
+        json!({"id": "#1", "kind": "epic"}),
+        json!({"id": "#1", "assignees": ["a b"]}),
+        json!({"id": "#1", "parent_id": "#1"}),
+        json!({"id": "#1", "parent_id": "other/repo#3"}),
         json!({"id": "nope"}),
     ] {
-        assert_eq!(t.err("ticket.update", p).0, ERR_INVALID_INPUT);
+        assert_eq!(
+            t.err("ticket.update", p.clone()).0,
+            ERR_INVALID_INPUT,
+            "{p}"
+        );
     }
+    assert_eq!(
+        t.err(
+            "ticket.update",
+            json!({"id": "#1", "target_branch": "release"})
+        )
+        .0,
+        ERR_UNSUPPORTED_CAPABILITY
+    );
     assert_eq!(t.requests(), 0);
 
     let r = t.ok(
@@ -607,7 +627,11 @@ fn list_paginates_past_one_page() {
     t.init(json!({}));
     let r = t.ok("ticket.list", json!({}));
     assert_eq!(r["tickets"].as_array().unwrap().len(), 230);
-    let gets = lock(&t.mock).requests("GET", "/issues");
+    let gets: Vec<_> = lock(&t.mock)
+        .requests("GET", "/issues")
+        .into_iter()
+        .filter(|g| g.path == "/repos/octo/widgets/issues")
+        .collect();
     assert_eq!(gets.len(), 3);
     assert!(gets.iter().all(|g| g.query.contains("per_page=100")));
 }

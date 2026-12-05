@@ -13,6 +13,8 @@ use serde_json::{Map, Value};
 use crate::config::{STATE_LABEL_PREFIX, StateLabels};
 use crate::error::AdapterError;
 use crate::ids::fmt_id;
+use crate::priority::{Priority, is_priority_label, priority_of};
+use crate::tree::{Kind, NODE_LABEL, is_node_label, kind_of};
 
 /// The six canonical ticket statuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -84,10 +86,32 @@ pub struct Label {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct User {
+    pub login: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct SubIssuesSummary {
+    #[serde(default)]
+    pub total: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct DependencySummary {
+    #[serde(default)]
+    pub total_blocked_by: Option<u64>,
+    #[serde(default)]
+    pub blocked_by: Option<u64>,
+}
+
 /// The subset of a GitHub REST issue the adapter reads.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct Issue {
     pub number: u64,
+    /// The database id (dependency and sub-issue endpoints take it).
+    #[serde(default)]
+    pub id: u64,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -105,9 +129,42 @@ pub struct Issue {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+    #[serde(default)]
+    pub assignees: Vec<User>,
+    /// The API URL of the sub-issue parent (any repository).
+    #[serde(default)]
+    pub parent_issue_url: Option<String>,
+    /// `…/repos/{owner}/{repo}` of the issue itself.
+    #[serde(default)]
+    pub repository_url: Option<String>,
+    /// The issue's own API URL.
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub sub_issues_summary: Option<SubIssuesSummary>,
+    #[serde(default)]
+    pub issue_dependencies_summary: Option<DependencySummary>,
 }
 
 impl Issue {
+    /// Assignee logins, deduplicated case-insensitively in API order.
+    pub fn assignee_logins(&self) -> Vec<String> {
+        let logins: Vec<String> = self.assignees.iter().map(|u| u.login.clone()).collect();
+        union_dedup_ci(&logins, &[])
+    }
+
+    /// Whether the issue is closed as `completed` (or with no reason).
+    pub fn is_closed_completed(&self) -> bool {
+        !self.is_open() && matches!(self.state_reason.as_deref(), None | Some("completed"))
+    }
+
+    /// `issue_dependencies_summary` says there are no blockers at all.
+    pub fn summary_says_unblocked(&self) -> bool {
+        self.issue_dependencies_summary
+            .and_then(|s| s.total_blocked_by.or(s.blocked_by))
+            == Some(0)
+    }
+
     pub fn label_names(&self) -> Vec<String> {
         self.labels.iter().map(|l| l.name.clone()).collect()
     }
@@ -139,9 +196,14 @@ pub fn state_labels_of(issue: &Issue, sl: &StateLabels) -> Vec<String> {
         .collect()
 }
 
-/// Every label without the reserved `autobuild:` prefix.
+/// Every label except the managed ones: `autobuild:*`, `priority:*` and the
+/// exact `node` label.
 pub fn visible_labels(names: &[String]) -> Vec<String> {
-    names.iter().filter(|n| !is_reserved(n)).cloned().collect()
+    names
+        .iter()
+        .filter(|n| !is_reserved(n) && !is_priority_label(n) && !is_node_label(n))
+        .cloned()
+        .collect()
 }
 
 /// Every `autobuild:*` label, configured state labels and unknown ones alike.
@@ -311,8 +373,22 @@ pub fn reopen_verdict(nodes: &[TimelineNode], label: &str) -> ReopenVerdict {
     ReopenVerdict::Undecidable
 }
 
+/// Hydrated relations of one issue (blockers and integration parent).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Relations {
+    pub blocked_by: Vec<String>,
+    pub unresolved_blockers: Vec<String>,
+    pub parent_id: Option<String>,
+}
+
+/// Case-insensitive set equality of logins/labels.
+pub fn set_eq_ci(a: &[String], b: &[String]) -> bool {
+    labels_eq_ci(a, b)
+}
+
 /// Projects an issue onto the canonical wire ticket.
-pub fn to_wire(issue: &Issue, status: Status) -> WireTicket {
+pub fn to_wire(issue: &Issue, status: Status, rel: &Relations) -> WireTicket {
+    let labels = issue.label_names();
     WireTicket {
         id: fmt_id(issue.number),
         title: issue.title.clone(),
@@ -320,14 +396,14 @@ pub fn to_wire(issue: &Issue, status: Status) -> WireTicket {
         status: status.as_str().to_string(),
         // OPEN-4: not stored; core defaults to `base_branch`.
         target_branch: None,
-        labels: visible_labels(&issue.label_names()),
-        priority: "normal".to_string(),
-        assignees: Vec::new(),
-        blocked_by: Vec::new(),
-        blockers_resolved: true,
-        unresolved_blockers: Vec::new(),
-        kind: "work".to_string(),
-        parent_id: None,
+        labels: visible_labels(&labels),
+        priority: priority_of(&labels).as_str().to_string(),
+        assignees: issue.assignee_logins(),
+        blocked_by: rel.blocked_by.clone(),
+        blockers_resolved: rel.unresolved_blockers.is_empty(),
+        unresolved_blockers: rel.unresolved_blockers.clone(),
+        kind: kind_of(issue).as_str().to_string(),
+        parent_id: rel.parent_id.clone(),
         external_url: (!issue.html_url.is_empty()).then(|| issue.html_url.clone()),
         created_at: issue.created_at.clone(),
         updated_at: issue.updated_at.clone(),
@@ -355,7 +431,12 @@ pub struct WriteParams {
     pub title: Option<String>,
     pub body: Option<String>,
     pub status: Option<Status>,
+    /// Visible labels only (managed labels already refused).
     pub labels: Option<Vec<String>>,
+    pub priority: Option<Priority>,
+    pub kind: Option<Kind>,
+    /// Already-resolved logins (`Some([])` clears).
+    pub assignees: Option<Vec<String>>,
 }
 
 /// One `PATCH /repos/{o}/{r}/issues/{n}`.
@@ -367,6 +448,8 @@ pub struct Patch {
     pub labels: Option<Vec<String>>,
     pub title: Option<String>,
     pub body: Option<String>,
+    /// The full assignee set (GitHub replaces assignees wholesale).
+    pub assignees: Option<Vec<String>>,
     /// Names the partial state if this (second) step fails.
     pub failure_context: Option<&'static str>,
 }
@@ -378,6 +461,7 @@ impl Patch {
             && self.labels.is_none()
             && self.title.is_none()
             && self.body.is_none()
+            && self.assignees.is_none()
     }
 
     pub fn to_json(&self) -> Value {
@@ -398,6 +482,12 @@ impl Patch {
             map.insert(
                 "labels".into(),
                 Value::Array(l.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        if let Some(a) = &self.assignees {
+            map.insert(
+                "assignees".into(),
+                Value::Array(a.iter().cloned().map(Value::String).collect()),
             );
         }
         Value::Object(map)
@@ -462,7 +552,31 @@ pub fn plan_write(
         .into_iter()
         .filter(|l| !sl.is_state_label(l))
         .collect();
-    let without_target = union_dedup_ci(&visible, &reserved_keep);
+    // A priority write replaces every `priority:*` label (collapsing
+    // hand-added duplicates); otherwise they are kept verbatim.
+    let prio_part: Vec<String> = match params.priority {
+        Some(p) => p.label().map(str::to_string).into_iter().collect(),
+        None => current
+            .iter()
+            .filter(|l| is_priority_label(l))
+            .cloned()
+            .collect(),
+    };
+    let node_part: Vec<String> = match params.kind {
+        Some(Kind::Node) => vec![NODE_LABEL.to_string()],
+        Some(Kind::Work) => Vec::new(),
+        None => current
+            .iter()
+            .filter(|l| is_node_label(l))
+            .cloned()
+            .collect(),
+    };
+    let label_intent =
+        params.labels.is_some() || params.priority.is_some() || params.kind.is_some();
+    let without_target = union_dedup_ci(
+        &union_dedup_ci(&union_dedup_ci(&visible, &reserved_keep), &prio_part),
+        &node_part,
+    );
     let target_label = sl.for_status(target);
     let full = match target_label {
         Some(t) => union_dedup_ci(&without_target, &[t.to_string()]),
@@ -482,7 +596,7 @@ pub fn plan_write(
             if cur_status == Some(target) {
                 // Same done-ness: never rewrite the reason or reopen.
                 patches.push(Patch {
-                    labels: (params.labels.is_some() && labels_differ).then(|| full.clone()),
+                    labels: (label_intent && labels_differ).then(|| full.clone()),
                     title,
                     body,
                     ..Patch::default()
@@ -500,18 +614,18 @@ pub fn plan_write(
                     title,
                     body,
                     failure_context: Some("reopened but re-close failed"),
+                    ..Patch::default()
                 });
             }
         } else {
-            let needs_labels =
-                (params.labels.is_some() || !cur_state_labels.is_empty()) && labels_differ;
+            let needs_labels = (label_intent || !cur_state_labels.is_empty()) && labels_differ;
             patches.push(Patch {
                 state: Some("closed"),
                 state_reason,
                 labels: needs_labels.then_some(full),
                 title,
                 body,
-                failure_context: None,
+                ..Patch::default()
             });
         }
     } else {
@@ -564,7 +678,7 @@ pub fn plan_write(
                 });
             } else {
                 let state_change = !labels_eq_ci(&cur_state_labels, &desired_state_labels);
-                let needs_labels = (params.labels.is_some() || state_change) && labels_differ;
+                let needs_labels = (label_intent || state_change) && labels_differ;
                 patches.push(Patch {
                     labels: needs_labels.then_some(full),
                     title,
@@ -581,6 +695,17 @@ pub fn plan_write(
     } else {
         projection
     };
+    if let Some(wanted) = &params.assignees
+        && !set_eq_ci(wanted, &issue.assignee_logins())
+    {
+        match patches.first_mut() {
+            Some(first) => first.assignees = Some(wanted.clone()),
+            None => patches.push(Patch {
+                assignees: Some(wanted.clone()),
+                ..Patch::default()
+            }),
+        }
+    }
     Ok(WritePlan {
         patches,
         projection,
@@ -617,6 +742,7 @@ mod tests {
             html_url: "https://github.com/octo/widgets/issues/7".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-02T00:00:00Z".into(),
+            ..Issue::default()
         }
     }
 
@@ -786,7 +912,7 @@ mod tests {
             }
         );
         assert_eq!(
-            to_wire(&i, Status::Ready).labels,
+            to_wire(&i, Status::Ready, &Relations::default()).labels,
             Vec::<String>::new(),
             "every autobuild:* label is hidden"
         );
@@ -897,18 +1023,49 @@ mod tests {
 
     #[test]
     fn to_wire_projection() {
-        let mut i = open(&["bug", "autobuild:ready", "priority:high"]);
+        let mut i = open(&[
+            "bug",
+            "autobuild:ready",
+            "Priority:HIGH",
+            "priority:p1",
+            "node",
+        ]);
         i.body = None;
-        let t = to_wire(&i, Status::Ready);
+        i.assignees = vec![
+            User {
+                login: "alice".into(),
+            },
+            User {
+                login: "ALICE".into(),
+            },
+            User {
+                login: "bob".into(),
+            },
+        ];
+        let t = to_wire(&i, Status::Ready, &Relations::default());
         assert_eq!(t.id, "#7");
         assert_eq!(t.body, "");
         assert_eq!(t.status, "ready");
-        assert_eq!(t.labels, s(&["bug", "priority:high"]));
+        assert_eq!(t.labels, s(&["bug"]), "managed labels are hidden");
         assert_eq!(t.target_branch, None);
-        assert_eq!(t.priority, "normal");
-        assert_eq!(t.kind, "work");
-        assert!(t.assignees.is_empty() && t.blocked_by.is_empty());
+        assert_eq!(t.priority, "high");
+        assert_eq!(t.kind, "node");
+        assert_eq!(t.assignees, s(&["alice", "bob"]));
+        assert!(t.blocked_by.is_empty());
         assert!(t.blockers_resolved);
+        assert_eq!(t.parent_id, None);
+        let rel = Relations {
+            blocked_by: s(&["#2", "other/repo#3"]),
+            unresolved_blockers: s(&["other/repo#3"]),
+            parent_id: Some("#1".into()),
+        };
+        let t = to_wire(&open(&["Node"]), Status::Triage, &rel);
+        assert_eq!(t.kind, "work", "a `Node` stand-in is not a node");
+        assert_eq!(t.labels, s(&["Node"]));
+        assert_eq!(t.blocked_by, rel.blocked_by);
+        assert!(!t.blockers_resolved);
+        assert_eq!(t.unresolved_blockers, s(&["other/repo#3"]));
+        assert_eq!(t.parent_id.as_deref(), Some("#1"));
         assert_eq!(
             t.external_url.as_deref(),
             Some("https://github.com/octo/widgets/issues/7")
@@ -1223,6 +1380,7 @@ mod tests {
                 body: Some("Body".into()),
                 status: Some(Status::Ready),
                 labels: Some(s(&["BUG"])),
+                ..Default::default()
             },
         );
         assert!(p.patches.is_empty(), "{p:?}");
@@ -1286,5 +1444,271 @@ mod tests {
             json!({"labels": ["autobuild:ready"]})
         );
         assert!(plan_write(&i, &sl(), &ResolvedState::Repair, &WriteParams::default()).is_err());
+    }
+
+    // --- T-26 label composition ---
+
+    fn labels_of(p: &WritePlan) -> Vec<Option<Vec<String>>> {
+        p.patches.iter().map(|x| x.labels.clone()).collect()
+    }
+
+    #[test]
+    fn plan_priority_only_keeps_visible_and_state() {
+        let i = open(&["bug", "autobuild:ready", "autobuild:doing"]);
+        let p = plan(
+            &i,
+            ResolvedState::Known(Status::Ready),
+            WriteParams {
+                priority: Some(Priority::High),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            labels_of(&p),
+            vec![Some(s(&[
+                "bug",
+                "autobuild:doing",
+                "priority:high",
+                "autobuild:ready"
+            ]))]
+        );
+        assert_eq!(p.projection, Projection::Status(Status::Ready));
+    }
+
+    #[test]
+    fn plan_priority_collapses_and_normal_strips() {
+        let i = open(&["bug", "priority:low", "Priority:Urgent", "priority:p1"]);
+        let k = ResolvedState::Known(Status::Triage);
+        let p = plan(
+            &i,
+            k.clone(),
+            WriteParams {
+                priority: Some(Priority::Urgent),
+                ..Default::default()
+            },
+        );
+        assert_eq!(labels_of(&p), vec![Some(s(&["bug", "priority:urgent"]))]);
+        let n = plan(
+            &i,
+            k.clone(),
+            WriteParams {
+                priority: Some(Priority::Normal),
+                ..Default::default()
+            },
+        );
+        assert_eq!(labels_of(&n), vec![Some(s(&["bug"]))]);
+        // Writing the priority already present sends nothing.
+        let same = plan(
+            &open(&["bug", "priority:high"]),
+            k,
+            WriteParams {
+                priority: Some(Priority::High),
+                ..Default::default()
+            },
+        );
+        assert!(same.patches.is_empty(), "{same:?}");
+    }
+
+    #[test]
+    fn plan_labels_only_keeps_priority_and_node() {
+        let i = open(&["bug", "priority:high", "node", "autobuild:icebox"]);
+        let p = plan(
+            &i,
+            ResolvedState::Known(Status::Icebox),
+            WriteParams {
+                labels: Some(s(&["docs"])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            labels_of(&p),
+            vec![Some(s(&[
+                "docs",
+                "priority:high",
+                "node",
+                "autobuild:icebox"
+            ]))]
+        );
+    }
+
+    #[test]
+    fn plan_kind_promotes_and_demotes() {
+        let k = ResolvedState::Known(Status::Triage);
+        let up = plan(
+            &open(&["bug", "Node.js"]),
+            k.clone(),
+            WriteParams {
+                kind: Some(Kind::Node),
+                ..Default::default()
+            },
+        );
+        assert_eq!(labels_of(&up), vec![Some(s(&["bug", "Node.js", "node"]))]);
+        let down = plan(
+            &open(&["bug", "node", "priority:low"]),
+            k.clone(),
+            WriteParams {
+                kind: Some(Kind::Work),
+                ..Default::default()
+            },
+        );
+        assert_eq!(labels_of(&down), vec![Some(s(&["bug", "priority:low"]))]);
+        let same = plan(
+            &open(&["node"]),
+            k,
+            WriteParams {
+                kind: Some(Kind::Node),
+                ..Default::default()
+            },
+        );
+        assert!(same.patches.is_empty());
+    }
+
+    #[test]
+    fn plan_assignees_attach_to_first_patch_or_stand_alone() {
+        let mut i = open(&["bug"]);
+        i.assignees = vec![User {
+            login: "Alice".into(),
+        }];
+        let k = ResolvedState::Known(Status::Triage);
+        let same = plan(
+            &i,
+            k.clone(),
+            WriteParams {
+                assignees: Some(s(&["alice"])),
+                ..Default::default()
+            },
+        );
+        assert!(same.patches.is_empty(), "case-insensitive set compare");
+        let lone = plan(
+            &i,
+            k.clone(),
+            WriteParams {
+                assignees: Some(Vec::new()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lone.patches.iter().map(Patch::to_json).collect::<Vec<_>>(),
+            vec![json!({"assignees": []})]
+        );
+        assert_eq!(lone.projection, Projection::Status(Status::Triage));
+        let combined = plan(
+            &i,
+            k,
+            WriteParams {
+                status: Some(Status::Ready),
+                priority: Some(Priority::Low),
+                kind: Some(Kind::Node),
+                labels: Some(s(&["docs"])),
+                assignees: Some(s(&["bob"])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            combined
+                .patches
+                .iter()
+                .map(Patch::to_json)
+                .collect::<Vec<_>>(),
+            vec![json!({
+                "labels": ["docs", "priority:low", "node", "autobuild:ready"],
+                "assignees": ["bob"],
+            })]
+        );
+        // A two-step reopen carries the assignees on the first PATCH.
+        let mut c = closed(Some("completed"), &["bug"]);
+        c.assignees = Vec::new();
+        let r = plan(
+            &c,
+            ResolvedState::Known(Status::Done),
+            WriteParams {
+                status: Some(Status::Ready),
+                assignees: Some(s(&["bob"])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r.patches.len(), 2);
+        assert_eq!(r.patches[0].assignees, Some(s(&["bob"])));
+        assert_eq!(r.patches[1].assignees, None);
+    }
+
+    #[test]
+    fn plan_stale_heal_with_default_params() {
+        let i = issue(
+            "open",
+            Some("reopened"),
+            &["bug", "autobuild:ready", "priority:high", "node"],
+        );
+        let p = plan(
+            &i,
+            ResolvedState::StaleLabel {
+                label: "autobuild:ready".into(),
+            },
+            WriteParams::default(),
+        );
+        assert_eq!(
+            labels_of(&p),
+            vec![Some(s(&["bug", "priority:high", "node"]))]
+        );
+        assert_eq!(p.projection, Projection::Status(Status::Triage));
+        let k = plan(
+            &closed(Some("duplicate"), &[]),
+            ResolvedState::Known(Status::Closed),
+            WriteParams::default(),
+        );
+        assert!(k.patches.is_empty());
+        assert_eq!(k.projection, Projection::Status(Status::Closed));
+    }
+
+    #[test]
+    fn visible_labels_hide_managed() {
+        assert_eq!(
+            visible_labels(&s(&[
+                "bug",
+                "autobuild:ready",
+                "priority:x",
+                "PRIORITY:HIGH",
+                "node",
+                "Node",
+                "nodes"
+            ])),
+            s(&["bug", "Node", "nodes"])
+        );
+    }
+
+    #[test]
+    fn summaries_and_helpers() {
+        let mut i = closed(Some("completed"), &[]);
+        assert!(i.is_closed_completed());
+        i.state_reason = None;
+        assert!(i.is_closed_completed());
+        i.state_reason = Some("not_planned".into());
+        assert!(!i.is_closed_completed());
+        assert!(!open(&[]).is_closed_completed());
+        assert!(!i.summary_says_unblocked());
+        i.issue_dependencies_summary = Some(DependencySummary {
+            total_blocked_by: None,
+            blocked_by: Some(0),
+        });
+        assert!(i.summary_says_unblocked());
+        i.issue_dependencies_summary = Some(DependencySummary {
+            total_blocked_by: Some(1),
+            blocked_by: Some(0),
+        });
+        assert!(!i.summary_says_unblocked());
+        let v: Issue = serde_json::from_value(json!({
+            "number": 3, "id": 1003, "state": "open",
+            "assignees": [{"login": "a"}],
+            "parent_issue_url": null,
+            "sub_issues_summary": {"total": 2, "completed": 0, "percent_completed": 0},
+            "issue_dependencies_summary": {"blocked_by": 1, "total_blocked_by": 2, "blocking": 0, "total_blocking": 0},
+        }))
+        .unwrap();
+        assert_eq!(v.id, 1003);
+        assert_eq!(v.sub_issues_summary.unwrap().total, 2);
+        assert_eq!(
+            v.issue_dependencies_summary.unwrap().total_blocked_by,
+            Some(2)
+        );
     }
 }

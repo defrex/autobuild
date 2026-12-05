@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 
-use ab_github::{Clock, GitHubApiError, GitHubClient, Method, RepoSlug, encode_path_segment};
+use ab_github::{
+    Clock, GitHubApiError, GitHubClient, Method, RepoSlug, RestRequest, encode_path_segment,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -63,6 +65,11 @@ pub struct GitHubRepo<'a> {
 
 fn is_gone(e: &GitHubApiError) -> bool {
     matches!(e, GitHubApiError::Http(h) if matches!(h.status(), 404 | 410))
+}
+
+/// A plain HTTP error with exactly `status` (never a rate limit).
+pub fn is_http(e: &GitHubApiError, status: u16) -> bool {
+    matches!(e, GitHubApiError::Http(h) if h.status() == status)
 }
 
 impl GitHubRepo<'_> {
@@ -230,5 +237,137 @@ impl GitHubRepo<'_> {
                 ))
             })?;
         Ok(nodes.iter().map(TimelineNode::from_graphql).collect())
+    }
+
+    // --- T-26: users, assignees, dependencies, sub-issues, raw labels ---
+
+    /// `GET /user` (raw error for the caller to classify).
+    pub fn get_user_raw(&self) -> Result<Value, GitHubApiError> {
+        self.client.get_json("/user")
+    }
+
+    /// `GET /assignees/{login}`: 204 → assignable, 404 → not.
+    pub fn is_assignable(&self, login: &str) -> Result<bool, AdapterError> {
+        let path = format!("{}/assignees/{}", self.base(), encode_path_segment(login));
+        match self.client.get_json::<Value>(&path) {
+            Ok(_) => Ok(true),
+            Err(e) if is_http(&e, 404) => Ok(false),
+            Err(e) => Err(self.map(&e)),
+        }
+    }
+
+    fn blocked_by_path(&self, n: u64) -> String {
+        format!("{}/issues/{n}/dependencies/blocked_by", self.base())
+    }
+
+    /// Every issue blocking `n` (paginated).
+    pub fn blocked_by(&self, n: u64) -> Result<Vec<Issue>, AdapterError> {
+        let page = self
+            .client
+            .paginate(&format!("{}?per_page=100", self.blocked_by_path(n)), None)
+            .map_err(|e| self.map(&e))?;
+        page.items
+            .into_iter()
+            .map(|v| self.decode_issue(v))
+            .collect()
+    }
+
+    /// `POST …/dependencies/blocked_by {"issue_id": blocker_db_id}`.
+    pub fn add_blocked_by_raw(&self, n: u64, blocker_db_id: u64) -> Result<(), GitHubApiError> {
+        self.client
+            .send_json::<Value>(
+                Method::Post,
+                &self.blocked_by_path(n),
+                json!({ "issue_id": blocker_db_id }),
+            )
+            .map(drop)
+    }
+
+    /// `DELETE …/dependencies/blocked_by/{blocker_db_id}`.
+    pub fn remove_blocked_by_raw(&self, n: u64, blocker_db_id: u64) -> Result<(), GitHubApiError> {
+        self.client
+            .rest(RestRequest::new(
+                Method::Delete,
+                format!("{}/{blocker_db_id}", self.blocked_by_path(n)),
+            ))
+            .map(drop)
+    }
+
+    /// The first page (up to 100) of `n`'s sub-issues, any repository. Items
+    /// that do not decode as issues are kept as `None` (still children).
+    pub fn sub_issues_first_page(&self, n: u64) -> Result<Vec<Option<Issue>>, AdapterError> {
+        let v: Value = self
+            .client
+            .get_json(&format!(
+                "{}/issues/{n}/sub_issues?per_page=100",
+                self.base()
+            ))
+            .map_err(|e| self.map(&e))?;
+        let Value::Array(items) = v else {
+            return Err(AdapterError::upstream(format!(
+                "unexpected GitHub sub-issues shape for {}",
+                fmt_id(n)
+            )));
+        };
+        Ok(items
+            .into_iter()
+            .map(|i| serde_json::from_value::<Issue>(i).ok())
+            .collect())
+    }
+
+    /// `POST /issues/{parent}/sub_issues {"sub_issue_id", "replace_parent": true}`.
+    pub fn add_sub_issue_raw(&self, parent: u64, child_db_id: u64) -> Result<(), GitHubApiError> {
+        self.client
+            .send_json::<Value>(
+                Method::Post,
+                &format!("{}/issues/{parent}/sub_issues", self.base()),
+                json!({ "sub_issue_id": child_db_id, "replace_parent": true }),
+            )
+            .map(drop)
+    }
+
+    /// `DELETE /issues/{parent}/sub_issue {"sub_issue_id"}` (JSON body).
+    pub fn remove_sub_issue_raw(
+        &self,
+        parent: u64,
+        child_db_id: u64,
+    ) -> Result<(), GitHubApiError> {
+        self.client
+            .rest(
+                RestRequest::new(
+                    Method::Delete,
+                    format!("{}/issues/{parent}/sub_issue", self.base()),
+                )
+                .json(json!({ "sub_issue_id": child_db_id })),
+            )
+            .map(drop)
+    }
+
+    /// The repository's spelling of label `name` (GitHub matches label
+    /// names case-insensitively); `None` if absent.
+    pub fn label_name_raw(&self, name: &str) -> Result<Option<String>, GitHubApiError> {
+        match self.client.get_json::<Value>(&self.label_path(name)) {
+            Ok(v) => Ok(Some(
+                v.get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            )),
+            Err(e) if is_gone(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `POST /labels` (raw error for the caller to classify).
+    pub fn post_label_raw(
+        &self,
+        name: &str,
+        color: &str,
+        description: &str,
+    ) -> Result<(), GitHubApiError> {
+        let body = json!({ "name": name, "color": color, "description": description });
+        self.client
+            .send_json::<Value>(Method::Post, &format!("{}/labels", self.base()), body)
+            .map(drop)
     }
 }

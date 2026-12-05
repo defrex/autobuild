@@ -15,10 +15,12 @@ use ab_ticket_protocol::{
     ERR_AUTH_OR_PERMISSION, ERR_INVALID_INPUT, ERR_NOT_FOUND, ERR_UNSUPPORTED_CAPABILITY,
     ERR_UPSTREAM_ERROR, TicketCreateParams, TicketListResult, TicketUpdateParams, WireTicket,
 };
+use autobuild::board::{CreateTicketOptions, UpdateTicketOptions};
 use autobuild::config::Config;
+use autobuild::service::Service;
 use autobuild::tickets::adapter::{AdapterRpcError, TicketAdapterClient};
 use serde_json::{Value, json};
-use support::mock_github::{Ev, MockRepo, MockServer};
+use support::mock_github::{Ev, MockRepo, MockServer, local};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ab-tickets-github");
@@ -217,8 +219,9 @@ fn e2e_handshake_caps() {
     assert_eq!(init.name, "github");
     assert_eq!(init.version, env!("CARGO_PKG_VERSION"));
     let c = &init.capabilities;
-    assert!(c.validate && !c.watch && !c.priority && !c.assignees && !c.blockers);
-    assert!(!c.integration_tree);
+    assert!(c.validate && !c.watch && c.priority && c.assignees && c.blockers);
+    assert!(c.integration_tree);
+    assert!(init.warnings.is_empty(), "{:?}", init.warnings);
     assert!(v.ok, "{v:?}");
 
     let out = Command::new(BIN).arg("--version").output().unwrap();
@@ -1040,23 +1043,10 @@ fn e2e_validate_no_credential_and_missing_ready_label() {
 // --- unsupported fields ---
 
 #[test]
-fn e2e_unsupported_fields_refused() {
+fn e2e_target_branch_and_missing_tickets_refused() {
     let mut m = MockRepo::new();
     m.add_open("x", &[]);
     let e = setup(m);
-    // Core's capability gate refuses before the adapter sees the request.
-    let mut p = new_ticket("x", "triage", &[]);
-    p.blocked_by = s(&["#1"]);
-    let err = e.create(p).unwrap_err();
-    assert!(format!("{err:#}").contains("blockers"), "{err:#}");
-    let err = e
-        .update(TicketUpdateParams {
-            priority: Some("high".into()),
-            ..upd("#1")
-        })
-        .unwrap_err();
-    assert!(format!("{err:#}").contains("priority"), "{err:#}");
-    // The adapter itself refuses what core does not gate.
     let mut p = new_ticket("x", "triage", &[]);
     p.target_branch = Some("release".into());
     let err = e.create(p).unwrap_err();
@@ -1071,6 +1061,11 @@ fn e2e_unsupported_fields_refused() {
     assert_eq!(e.writes(), 0);
     let err = e.update(with_status("#7", "ready")).unwrap_err();
     assert_eq!(code(&err), ERR_NOT_FOUND);
+    let err = e.client().add_blocker("#7", "#1").unwrap_err();
+    assert_eq!(code(&err), ERR_NOT_FOUND);
+    let err = e.client().add_blocker("#1", "other/repo#7").unwrap_err();
+    assert_eq!(code(&err), ERR_INVALID_INPUT);
+    assert_eq!(e.writes(), 0);
 }
 
 #[test]
@@ -1084,4 +1079,366 @@ fn e2e_tickets_round_trip_into_board_tickets() {
     assert_eq!(ticket.target_branch, "main");
     assert_eq!(ticket.labels, s(&["bug"]));
     assert!(Path::new(BIN).is_file());
+}
+
+// --- T-26 primitives through the real binary (E1) ---
+
+fn primitives_fixture() -> MockRepo {
+    let mut m = MockRepo::new();
+    m.add_open("Prereq", &[]); // #1
+    m.add_node("Epic", &[]); // #2
+    m.assignable.push("bob".into());
+    m
+}
+
+#[test]
+fn e2e_primitives_through_the_stdio_bridge() {
+    let e = setup(primitives_fixture());
+    let mut p = new_ticket("Child", "ready", &["bug"]);
+    p.priority = Some("high".into());
+    p.assignees = s(&["me"]);
+    p.parent_id = Some("#2".into());
+    p.blocked_by = s(&["#1"]);
+    let t = e.create(p).unwrap();
+    assert_eq!(t.id, "#3");
+    assert_eq!(t.status, "ready");
+    assert_eq!(t.priority, "high");
+    assert_eq!(t.assignees, s(&["octocat"]));
+    assert_eq!(t.parent_id.as_deref(), Some("#2"));
+    assert_eq!(t.blocked_by, s(&["#1"]));
+    assert!(!t.blockers_resolved);
+    assert_eq!(t.labels, s(&["bug"]));
+    {
+        let m = e.mock();
+        let i = m.issue(3);
+        assert_eq!(i.labels, s(&["bug", "priority:high", "autobuild:ready"]));
+        assert_eq!(i.parent, Some(local(2)));
+        assert_eq!(i.blocked_by, vec![local(1)]);
+    }
+    assert_eq!(e.get("#3").unwrap(), t);
+
+    // DELETE with a JSON body through real ureq.
+    let t = e
+        .update(TicketUpdateParams {
+            priority: Some("low".into()),
+            assignees: Some(s(&["bob"])),
+            parent_id: Some(None),
+            ..upd("#3")
+        })
+        .unwrap();
+    assert_eq!(t.priority, "low");
+    assert_eq!(t.assignees, s(&["bob"]));
+    assert_eq!(t.parent_id, None);
+    {
+        let m = e.mock();
+        let del = m.requests("DELETE", "/issues/2/sub_issue");
+        assert_eq!(del.len(), 1);
+        assert_eq!(del[0].body, Some(json!({"sub_issue_id": 1003})));
+        assert_eq!(m.issue(3).parent, None);
+    }
+
+    let c = e.client();
+    let r = c.add_blocker("#3", "#2").unwrap();
+    assert_eq!(r.ticket.blocked_by, s(&["#1", "#2"]));
+    let r = c.remove_blocker("#3", "#1").unwrap();
+    assert_eq!(r.ticket.blocked_by, s(&["#2"]));
+    assert!(
+        e.mock()
+            .logged("DELETE /issues/3/dependencies/blocked_by/1001")
+    );
+    let got = e.get("#3").unwrap();
+    assert_eq!(got.blocked_by, s(&["#2"]));
+    assert_eq!(got.priority, "low");
+
+    // Promotion creates the exact `node` label; a node with a child refuses
+    // demotion.
+    let t = e
+        .update(TicketUpdateParams {
+            kind: Some("node".into()),
+            ..upd("#3")
+        })
+        .unwrap();
+    assert_eq!(t.kind, "node");
+    assert_eq!(
+        e.mock().issue(3).labels,
+        s(&["bug", "priority:low", "node", "autobuild:ready"])
+    );
+    e.mock().set_parent(1, 3);
+    let err = e
+        .update(TicketUpdateParams {
+            kind: Some("work".into()),
+            ..upd("#3")
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), ERR_INVALID_INPUT, "{err:#}");
+    assert!(
+        message(&err).contains("still has 1 sub-issue(s) (#1)"),
+        "{err:#}"
+    );
+}
+
+// --- Service-level tests (the `ab ticket …` code path) ---
+
+struct Svc {
+    e: E,
+    root: TempDir,
+}
+
+impl Svc {
+    fn new(mock: MockRepo) -> Self {
+        let e = setup(mock);
+        let root = tempfile::tempdir().unwrap();
+        let st = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root.path())
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let cmd = e.config.tickets.command.clone().unwrap();
+        let cmd_toml = format!(
+            "[{}]",
+            cmd.iter()
+                .map(|a| format!("{a:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        std::fs::write(
+            root.path().join("autobuild.toml"),
+            format!(
+                "base_branch = \"main\"\n\n[tickets]\nsource = \"github\"\ncommand = {cmd_toml}\nintake_wake = true\n\n[tickets.github]\nrepo = \"octo/widgets\"\n"
+            ),
+        )
+        .unwrap();
+        Self { e, root }
+    }
+
+    fn svc(&self) -> Service {
+        Service::for_repo(self.root.path().to_path_buf(), "director".into(), None).unwrap()
+    }
+
+    fn row(&self, id: &str) -> autobuild::board::Ticket {
+        self.svc()
+            .open_board()
+            .unwrap()
+            .get_ticket(id)
+            .unwrap()
+            .expect("mirror row")
+    }
+
+    fn intake(&self) -> usize {
+        self.svc()
+            .msg_read("intake", None, None, 100)
+            .unwrap()
+            .len()
+    }
+}
+
+#[test]
+fn sv1_sv3_sv4_service_results_and_mirror_rows_are_hydrated() {
+    let sv = Svc::new(primitives_fixture());
+    let svc = sv.svc();
+
+    // SV1: a staged, blocked ready create posts nothing to #intake.
+    let t = svc
+        .ticket_create_with_options(
+            "Child",
+            "body",
+            "ready",
+            None,
+            CreateTicketOptions {
+                priority: Some("high".into()),
+                assignees: s(&["me"]),
+                blocked_by: s(&["#1"]),
+                parent_id: Some("#2".into()),
+                ..CreateTicketOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(t.id, "#3");
+    assert_eq!(t.status, "ready");
+    assert_eq!(t.blocked_by, s(&["#1"]));
+    assert!(!t.blockers_resolved);
+    assert_eq!(t.unresolved_blockers, s(&["#1"]));
+    assert_eq!(t.priority, "high");
+    assert_eq!(t.assignees, s(&["octocat"]));
+    assert_eq!(t.parent_id.as_deref(), Some("#2"));
+    let row = sv.row("#3");
+    assert_eq!(row.blocked_by, s(&["#1"]));
+    assert!(!row.blockers_resolved);
+    assert_eq!(row.parent_id.as_deref(), Some("#2"));
+    assert_eq!(row.priority, "high");
+    assert_eq!(sv.intake(), 0);
+
+    // A title-only update keeps the blockers in the result and the mirror.
+    let t = svc
+        .ticket_update_with_options(
+            "#3",
+            UpdateTicketOptions {
+                title: Some("Renamed".into()),
+                ..UpdateTicketOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(t.title, "Renamed");
+    assert_eq!(t.blocked_by, s(&["#1"]));
+    assert!(!t.blockers_resolved);
+    let row = sv.row("#3");
+    assert_eq!(row.title, "Renamed");
+    assert_eq!(row.blocked_by, s(&["#1"]));
+    assert!(!row.blockers_resolved);
+    assert_eq!(sv.intake(), 0, "a blocked ready ticket is never announced");
+
+    // SV4: block / unblock / update results and mirror rows before any show.
+    let t = svc.ticket_block("#3", "#2").unwrap();
+    assert_eq!(t.blocked_by, s(&["#1", "#2"]));
+    assert_eq!(sv.row("#3").blocked_by, s(&["#1", "#2"]));
+    let t = svc.ticket_unblock("#3", "#2").unwrap();
+    assert_eq!(t.blocked_by, s(&["#1"]));
+    assert_eq!(sv.row("#3").blocked_by, s(&["#1"]));
+    let t = svc
+        .ticket_update_with_options(
+            "#3",
+            UpdateTicketOptions {
+                priority: Some("low".into()),
+                parent_id: Some(None),
+                ..UpdateTicketOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(t.priority, "low");
+    assert_eq!(t.parent_id, None);
+    let row = sv.row("#3");
+    assert_eq!(row.priority, "low");
+    assert_eq!(row.parent_id, None);
+    assert_eq!(row.blocked_by, s(&["#1"]));
+    assert!(!row.blockers_resolved);
+    let shown = svc.ticket_show("#3").unwrap();
+    assert_eq!(shown.blocked_by, row.blocked_by);
+    assert_eq!(shown.priority, row.priority);
+    assert_eq!(sv.intake(), 0);
+
+    // SV3: closing the blocker on GitHub resolves it on the next show.
+    {
+        let mut m = sv.e.mock();
+        let b = m.issue_mut(1);
+        b.state = "closed".into();
+        b.state_reason = Some("completed".into());
+    }
+    let shown = svc.ticket_show("#3").unwrap();
+    assert!(shown.blockers_resolved);
+    assert!(shown.unresolved_blockers.is_empty());
+}
+
+#[test]
+fn sv2_hydration_failure_leaves_the_mirror_untouched() {
+    let sv = Svc::new(primitives_fixture());
+    let svc = sv.svc();
+    svc.ticket_create_with_options(
+        "Child",
+        "body",
+        "ready",
+        None,
+        CreateTicketOptions {
+            blocked_by: s(&["#1"]),
+            ..CreateTicketOptions::default()
+        },
+    )
+    .unwrap();
+    let before = sv.row("#3");
+    sv.e.mock()
+        .force("GET", "/issues/3/dependencies/blocked_by", 0, 500);
+    let err = svc
+        .ticket_update_with_options(
+            "#3",
+            UpdateTicketOptions {
+                title: Some("Renamed".into()),
+                ..UpdateTicketOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(code(&err), ERR_UPSTREAM_ERROR, "{err:#}");
+    assert_eq!(sv.e.mock().issue(3).title, "Renamed", "the PATCH landed");
+    let after = sv.row("#3");
+    assert_eq!(after.title, before.title, "no mirror upsert on failure");
+    assert_eq!(after.blocked_by, before.blocked_by);
+    assert_eq!(after.blockers_resolved, before.blockers_resolved);
+    assert_eq!(after.updated_at, before.updated_at);
+    assert_eq!(sv.intake(), 0);
+}
+
+// --- manual acceptance fixture ---
+
+/// Serves the manual-acceptance fixture on loopback for `T26_MOCK_SECS`
+/// (default 600) seconds and prints a runnable `ab` command block. Run with
+/// `cargo test -p ab-tickets-github --test e2e -- --ignored serve_mock_for_manual_acceptance --nocapture`.
+#[test]
+#[ignore]
+fn serve_mock_for_manual_acceptance() {
+    let mut m = MockRepo::new();
+    let epic = m.add_node("Epic", &[]); // #1
+    let prereq = m.add_open("Prereq", &[]); // #2
+    let other = m.add_node("Other node", &[]); // #3
+    let fparent = m.add_foreign("other/repo", 5, "Foreign parent", "open", None);
+    let aliased = m.add_open("Foreign-parented", &[]); // #4
+    m.set_parent_key(local(aliased), fparent);
+    let five = m.add_node("Local five", &[]); // #5
+    let keep = m.add_open("Persistent child of Epic", &[]); // #6
+    m.set_parent(keep, epic);
+    let f7 = m.add_foreign("other/repo", 7, "Foreign blocker", "open", None);
+    m.add_blocker_edge(prereq, f7);
+    m.assignable.push("bob".into());
+    let next = m.next_number; // the ticket the script creates
+    let server = MockServer::start(m);
+    let wt = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .to_path_buf();
+    let bin = wt.join("target/debug/ab-tickets-github");
+    let url = &server.base;
+    println!("MOCK_URL={url}");
+    println!(
+        "fixture (octo/widgets; viewer octocat; assignable octocat, bob): #{epic} node Epic (child #{keep}), #{prereq} Prereq (blocked by other/repo#7), #{other} node Other node, #{aliased} parented by other/repo#5, #{five} node Local five"
+    );
+    let script = [
+        "# Terminal B".to_string(),
+        "S=$(mktemp -d) && cd \"$S\" && git init -q && export AB_REPO_ROOT=\"$PWD\"".into(),
+        "ab init".into(),
+        "cat >> autobuild.toml <<'TOML'".into(),
+        "[tickets]".into(),
+        "source = \"github\"".into(),
+        format!(
+            "command = [\"env\", \"AB_GITHUB_API_BASE={url}\", \"GITHUB_TOKEN=x\", \"{}\"]",
+            bin.display()
+        ),
+        "[tickets.github]".into(),
+        "repo = \"octo/widgets\"".into(),
+        "TOML".into(),
+        "ab ticket validate".into(),
+        format!("ab ticket update '#{epic}' --kind work   # refused: still has sub-issues"),
+        format!(
+            "ab ticket create \"Child work\" --status ready --priority high --assignee me --kind work --parent '#{epic}' --blocked-by '#{prereq}'   # -> #{next}"
+        ),
+        format!("ab ticket show '#{next}'"),
+        format!("ab ticket update '#{next}' --priority low --assignees bob --parent '#{other}'"),
+        format!("ab ticket show '#{next}'"),
+        format!("ab ticket update '#{next}' --clear-parent && ab ticket show '#{next}'"),
+        format!("ab ticket block '#{next}' --by '#{aliased}' && ab ticket show '#{next}'"),
+        format!("ab ticket unblock '#{next}' --by '#{aliased}' && ab ticket show '#{next}'"),
+        format!(
+            "ab ticket block '#{next}' --by 'other/repo#7'   # refused: add cross-repo deps on GitHub"
+        ),
+        format!("ab ticket unblock '#{prereq}' --by 'other/repo#7' && ab ticket show '#{prereq}'"),
+        format!(
+            "ab ticket show '#{aliased}'   # parent none (foreign parent; local #{five} unused)"
+        ),
+        format!("ab ticket update '#{epic}' --kind work   # still refused (#{keep} remains)"),
+        "ab ticket list --status ready".into(),
+    ];
+    println!("\n{}\n", script.join("\n"));
+    let secs: u64 = std::env::var("T26_MOCK_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
+    std::thread::sleep(std::time::Duration::from_secs(secs));
 }

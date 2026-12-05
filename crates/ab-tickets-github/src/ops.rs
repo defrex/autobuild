@@ -1,4 +1,5 @@
-//! `ticket.list/get/create/update/validate` against one repository.
+//! The per-session context and `ticket.list/get/validate` against one
+//! repository. Writes live in [`crate::writes`] and [`crate::blockers`].
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -9,21 +10,21 @@ use ab_github::{
     RepoSlug, resolve_repo,
 };
 use ab_ticket_protocol::{
-    ERR_RATE_LIMITED, InitializeParams, TicketCreateParams, TicketCreateResult, TicketGetParams,
-    TicketGetResult, TicketListParams, TicketListResult, TicketUpdateParams, TicketUpdateResult,
-    TicketValidateResult, WireTicket,
+    ERR_RATE_LIMITED, InitializeParams, TicketGetParams, TicketGetResult, TicketListParams,
+    TicketListResult, TicketValidateResult,
 };
 use serde_json::json;
 
+use crate::assignees::{check_login_form, unassigned_ready_diagnostics};
 use crate::config::{AdapterConfig, ConfigReport};
 use crate::error::AdapterError;
 use crate::github::GitHubRepo;
 use crate::ids::{fmt_id, parse_id};
 use crate::mapping::{
-    Classified, Issue, Projection, ReopenVerdict, ResolvedState, Status, WriteParams, classify,
-    conflict_message, labels_eq_ci, plan_write, refuse_reserved, reopen_verdict, to_wire,
-    union_dedup_ci,
+    Classified, Issue, ReopenVerdict, ResolvedState, Status, classify, conflict_message,
+    labels_eq_ci, reopen_verdict, to_wire,
 };
+use crate::relations::RelCache;
 
 /// Per-session state built at `initialize`. Repository and client failures
 /// are kept and surfaced per call (and by `ticket.validate`).
@@ -34,11 +35,18 @@ pub struct Ctx {
     pub client: Result<GitHubClient, GitHubApiError>,
     pub clock: Arc<dyn Clock>,
     pub known_labels: Mutex<HashSet<String>>,
+    /// Positive-only memo of `GET /user`.
+    pub viewer: Mutex<Option<String>>,
+    /// Lowercased logins known to be assignable (positive-only).
+    pub assignable: Mutex<HashSet<String>>,
+    /// The exact `node` label is known to exist.
+    pub node_label_ok: Mutex<bool>,
 }
 
-/// The outcome of mapping one issue on the read path.
-enum Read {
-    Ticket(Box<WireTicket>, Option<String>),
+/// The outcome of classifying one issue on the read path (relations are
+/// hydrated afterwards, only for issues that survive filtering).
+pub(crate) enum Read {
+    Ticket(Box<Issue>, Status, Option<String>),
     Pr,
     Conflict(String),
     Undecidable(String),
@@ -59,16 +67,12 @@ fn undecidable_update_message(n: u64) -> String {
     )
 }
 
-fn dropped_labels(op: &str, issue: &Issue) -> AdapterError {
+pub(crate) fn dropped_labels(op: &str, issue: &Issue) -> AdapterError {
     AdapterError::auth(format!(
         "github {op}: token lacks triage/push access; label changes were dropped on {} ({})",
         fmt_id(issue.number),
         issue.html_url
     ))
-}
-
-fn unsupported_until_t26(field: &str) -> AdapterError {
-    AdapterError::unsupported(format!("{field} unsupported by github adapter until T-26"))
 }
 
 impl Ctx {
@@ -95,6 +99,9 @@ impl Ctx {
             client,
             clock,
             known_labels: Mutex::new(HashSet::new()),
+            viewer: Mutex::new(None),
+            assignable: Mutex::new(HashSet::new()),
+            node_label_ok: Mutex::new(false),
         }
     }
 
@@ -112,7 +119,7 @@ impl Ctx {
 
     /// The common pre-request gate: config errors (B1), then repository and
     /// credential resolution. Never performs HTTP.
-    fn gate(&self) -> Result<GitHubRepo<'_>, AdapterError> {
+    pub(crate) fn gate(&self) -> Result<GitHubRepo<'_>, AdapterError> {
         if !self.report.errors.is_empty() {
             return Err(AdapterError::invalid_input(format!(
                 "github adapter configuration is invalid (run `ab ticket validate`): {}",
@@ -153,32 +160,28 @@ impl Ctx {
         Ok(healed)
     }
 
-    fn read_one(&self, gh: &GitHubRepo<'_>, issue: Issue) -> Result<Read, AdapterError> {
+    pub(crate) fn read_one(&self, gh: &GitHubRepo<'_>, issue: Issue) -> Result<Read, AdapterError> {
         let sl = &self.cfg.state_labels;
         Ok(match classify(&issue, sl) {
             Classified::Pr => Read::Pr,
             Classified::Conflict { labels } => {
                 Read::Conflict(conflict_message(issue.number, &labels))
             }
-            Classified::Open { state } => Read::Ticket(Box::new(to_wire(&issue, state)), None),
+            Classified::Open { state } => Read::Ticket(Box::new(issue), state, None),
             Classified::Closed { state, diagnostic } => {
-                Read::Ticket(Box::new(to_wire(&issue, state)), diagnostic)
+                Read::Ticket(Box::new(issue), state, diagnostic)
             }
             Classified::NeedsReopenCheck { label, state } => {
                 match gh.reopen_timeline(issue.number) {
                     Err(e) if e.code == ERR_RATE_LIMITED => return Err(e),
                     Err(e) => Read::Failed(e.context("could not check reopen history: ")),
                     Ok(nodes) => match reopen_verdict(&nodes, &label) {
-                        ReopenVerdict::Fresh => {
-                            Read::Ticket(Box::new(to_wire(&issue, state)), None)
-                        }
+                        ReopenVerdict::Fresh => Read::Ticket(Box::new(issue), state, None),
                         ReopenVerdict::Undecidable => {
                             Read::Undecidable(undecidable_list_message(issue.number, &label))
                         }
                         ReopenVerdict::Stale => match self.heal(gh, &issue, &label) {
-                            Ok(healed) => {
-                                Read::Ticket(Box::new(to_wire(&healed, Status::Triage)), None)
-                            }
+                            Ok(healed) => Read::Ticket(Box::new(healed), Status::Triage, None),
                             Err(e) if e.is_fatal_for_reads() => return Err(e),
                             Err(e) => Read::Failed(e.context("stale label heal failed: ")),
                         },
@@ -202,21 +205,37 @@ impl Ctx {
         };
         let mut issues = gh.list_issues(state)?;
         issues.sort_by_key(|i| i.number);
+        let mut cache: RelCache = issues.iter().map(|i| (i.number, Some(i.clone()))).collect();
+        // `ready_assignee` filters only ready listings; unfiltered listings
+        // stay complete because they feed the mirror.
+        let ready_login = match (status, &self.cfg.ready_assignee) {
+            (Some(Status::Ready), Some(a)) => {
+                self.resolve_logins(&gh, std::slice::from_ref(a))?.pop()
+            }
+            _ => None,
+        };
         let mut out = TicketListResult::default();
+        let mut ready_open: Vec<Issue> = Vec::new();
+        let mut kept: Vec<(Issue, Status)> = Vec::new();
         for issue in issues {
             let n = issue.number;
             match self.read_one(&gh, issue)? {
-                Read::Ticket(t, diag) => {
+                Read::Ticket(i, st, diag) => {
                     out.diagnostics.extend(diag);
+                    if st == Status::Ready && i.is_open() {
+                        ready_open.push((*i).clone());
+                    }
                     let keep = match status {
-                        Some(s) => t.status == s.as_str(),
-                        None => {
-                            params.include_closed
-                                || !Status::parse(&t.status).is_some_and(Status::is_closed)
-                        }
+                        Some(s) => st == s,
+                        None => params.include_closed || !st.is_closed(),
                     };
-                    if keep {
-                        out.tickets.push(*t);
+                    let assigned = ready_login.as_ref().is_none_or(|login| {
+                        i.assignee_logins()
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(login))
+                    });
+                    if keep && assigned {
+                        kept.push((*i, st));
                     }
                 }
                 Read::Pr => {}
@@ -225,6 +244,29 @@ impl Ctx {
                     out.diagnostics
                         .push(format!("github {}: {}; omitted", fmt_id(n), e.message))
                 }
+            }
+        }
+        if matches!(status, None | Some(Status::Ready))
+            && let Some(ra) = &self.cfg.ready_assignee
+        {
+            let refs: Vec<&Issue> = ready_open.iter().collect();
+            out.diagnostics.extend(unassigned_ready_diagnostics(
+                ra,
+                &self.cfg.ready_labels,
+                &refs,
+            ));
+        }
+        for (issue, st) in kept {
+            let n = issue.number;
+            cache.insert(n, Some(issue.clone()));
+            match self.hydrate(&gh, &issue, &mut cache, None) {
+                Ok(rel) => out.tickets.push(to_wire(&issue, st, &rel)),
+                Err(e) if e.is_fatal_for_reads() => return Err(e),
+                Err(e) => out.diagnostics.push(format!(
+                    "github {}: could not read relations: {}; omitted",
+                    fmt_id(n),
+                    e.message
+                )),
             }
         }
         Ok(out)
@@ -237,10 +279,14 @@ impl Ctx {
             return Ok(TicketGetResult::default());
         };
         match self.read_one(&gh, issue)? {
-            Read::Ticket(t, diag) => Ok(TicketGetResult {
-                ticket: Some(*t),
-                diagnostics: diag.into_iter().collect(),
-            }),
+            Read::Ticket(i, st, diag) => {
+                let mut cache = RelCache::from([(i.number, Some((*i).clone()))]);
+                let rel = self.hydrate(&gh, &i, &mut cache, None)?;
+                Ok(TicketGetResult {
+                    ticket: Some(to_wire(&i, st, &rel)),
+                    diagnostics: diag.into_iter().collect(),
+                })
+            }
             Read::Pr => Ok(TicketGetResult {
                 ticket: None,
                 diagnostics: vec![format!("{} is a pull request", fmt_id(n))],
@@ -250,118 +296,10 @@ impl Ctx {
         }
     }
 
-    fn check_target_branch(&self, branch: Option<&str>) -> Result<(), AdapterError> {
-        match branch {
-            Some(b) if b != self.cfg.base_branch => Err(AdapterError::unsupported(format!(
-                "target_branch `{b}` unsupported by github adapter: tickets always target the base branch `{}`",
-                self.cfg.base_branch
-            ))),
-            _ => Ok(()),
-        }
-    }
-
-    fn check_create(&self, p: &TicketCreateParams) -> Result<Status, AdapterError> {
-        if p.title.trim().is_empty() {
-            return Err(AdapterError::invalid_input(
-                "ticket title must not be empty",
-            ));
-        }
-        let status = Status::parse_param(&p.status)?;
-        refuse_reserved(&p.labels)?;
-        if !p.blocked_by.is_empty() {
-            return Err(unsupported_until_t26("blockers"));
-        }
-        if !p.assignees.is_empty() {
-            return Err(unsupported_until_t26("assignees"));
-        }
-        if p.priority.as_deref().is_some_and(|v| v != "normal") {
-            return Err(unsupported_until_t26("priority"));
-        }
-        if p.kind.as_deref().is_some_and(|v| v != "work") {
-            return Err(unsupported_until_t26("kind"));
-        }
-        if p.parent_id.is_some() {
-            return Err(unsupported_until_t26("parent_id"));
-        }
-        self.check_target_branch(p.target_branch.as_deref())?;
-        Ok(status)
-    }
-
-    pub fn create(&self, p: TicketCreateParams) -> Result<TicketCreateResult, AdapterError> {
-        let gh = self.gate()?;
-        let status = self.check_create(&p)?;
-        let sl = &self.cfg.state_labels;
-        let mut labels = union_dedup_ci(&p.labels, &self.cfg.create_labels);
-        if let Some(l) = sl.for_status(status) {
-            labels = union_dedup_ci(&labels, &[l.to_string()]);
-        }
-        gh.ensure_labels(&labels, sl)?;
-        let created = gh.create_issue(json!({
-            "title": p.title.trim(),
-            "body": p.body,
-            "labels": labels,
-        }))?;
-        if !labels_eq_ci(&created.label_names(), &labels) {
-            return Err(AdapterError::auth(format!(
-                "github create: token lacks triage/push access; labels were dropped on created issue {} ({}); it was left open — fix the token's permissions, then update or close it",
-                fmt_id(created.number),
-                created.html_url
-            )));
-        }
-        let mut issue = created;
-        if let Some(reason) = status.close_reason() {
-            let n = issue.number;
-            let closed = gh
-                .patch_issue(n, json!({ "state": "closed", "state_reason": reason }))
-                .map_err(|e| e.context(format!("{} created but closing failed: ", fmt_id(n))))?;
-            if !labels_eq_ci(&closed.label_names(), &labels) {
-                return Err(dropped_labels("create", &closed));
-            }
-            issue = closed;
-        }
-        Ok(TicketCreateResult {
-            ticket: to_wire(&issue, status),
-            diagnostics: Vec::new(),
-        })
-    }
-
-    fn check_update(&self, p: &TicketUpdateParams) -> Result<(u64, WriteParams), AdapterError> {
-        let n = parse_id(&p.id)?;
-        if p.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
-            return Err(AdapterError::invalid_input(
-                "ticket title must not be empty",
-            ));
-        }
-        let status = p.status.as_deref().map(Status::parse_param).transpose()?;
-        if let Some(labels) = &p.labels {
-            refuse_reserved(labels)?;
-        }
-        if p.assignees.as_ref().is_some_and(|a| !a.is_empty()) {
-            return Err(unsupported_until_t26("assignees"));
-        }
-        if p.priority.as_deref().is_some_and(|v| v != "normal") {
-            return Err(unsupported_until_t26("priority"));
-        }
-        if p.kind.as_deref().is_some_and(|v| v != "work") {
-            return Err(unsupported_until_t26("kind"));
-        }
-        if matches!(p.parent_id, Some(Some(_))) {
-            return Err(unsupported_until_t26("parent_id"));
-        }
-        self.check_target_branch(p.target_branch.as_deref())?;
-        Ok((
-            n,
-            WriteParams {
-                title: p.title.as_deref().map(|t| t.trim().to_string()),
-                body: p.body.clone(),
-                status,
-                labels: p.labels.clone(),
-            },
-        ))
-    }
-
-    /// Step U1: resolve the current state before planning (B3).
-    fn resolve_for_update(
+    /// Step U1: resolve the current state before planning (B3). Never
+    /// writes; a stale label comes back as [`ResolvedState::StaleLabel`] for
+    /// the caller's write phase to heal.
+    pub(crate) fn resolve_for_update(
         &self,
         gh: &GitHubRepo<'_>,
         issue: &Issue,
@@ -392,63 +330,6 @@ impl Ctx {
                     }
                 },
             },
-        })
-    }
-
-    pub fn update(&self, p: TicketUpdateParams) -> Result<TicketUpdateResult, AdapterError> {
-        let gh = self.gate()?;
-        let (n, params) = self.check_update(&p)?;
-        let Some(issue) = gh.get_issue(n)? else {
-            return Err(AdapterError::not_found(format!(
-                "ticket {} not found",
-                fmt_id(n)
-            )));
-        };
-        let resolved = self.resolve_for_update(&gh, &issue, params.status)?;
-        let sl = &self.cfg.state_labels;
-        let plan = plan_write(&issue, sl, &resolved, &params)?;
-
-        if !plan.patches.is_empty() {
-            gh.seed_known(issue.label_names().iter());
-            let to_send: Vec<String> = plan
-                .patches
-                .iter()
-                .filter_map(|p| p.labels.clone())
-                .fold(Vec::new(), |acc, l| union_dedup_ci(&acc, &l));
-            gh.ensure_labels(&to_send, sl)?;
-        }
-
-        let mut last = issue;
-        for patch in &plan.patches {
-            let resp =
-                gh.patch_issue(n, patch.to_json())
-                    .map_err(|e| match patch.failure_context {
-                        Some(ctx) => e.context(format!("{} {ctx}: ", fmt_id(n))),
-                        None => e,
-                    })?;
-            if let Some(sent) = &patch.labels
-                && !labels_eq_ci(&resp.label_names(), sent)
-            {
-                return Err(dropped_labels("update", &resp));
-            }
-            last = resp;
-        }
-
-        let status = match plan.projection {
-            Projection::Status(s) => s,
-            Projection::ClassifyClosed => match classify(&last, sl) {
-                Classified::Closed { state, .. } => state,
-                _ => {
-                    return Err(AdapterError::upstream(format!(
-                        "GitHub did not close {}; re-run the update",
-                        fmt_id(n)
-                    )));
-                }
-            },
-        };
-        Ok(TicketUpdateResult {
-            ticket: to_wire(&last, status),
-            diagnostics: Vec::new(),
         })
     }
 
@@ -534,6 +415,36 @@ impl Ctx {
                 )),
                 Err(e) => warnings.push(format!(
                     "could not check [tickets].ready_labels entry `{label}` on {slug}: {e}"
+                )),
+            }
+        }
+
+        for (key, value) in [
+            ("ready_assignee", &self.cfg.ready_assignee),
+            ("create_assignee", &self.cfg.create_assignee),
+        ] {
+            let Some(v) = value else { continue };
+            if check_login_form(v).is_err() {
+                continue; // already a configuration error
+            }
+            let login = match self.resolve_logins(&gh, std::slice::from_ref(v)) {
+                Ok(mut l) => l.pop().unwrap_or_default(),
+                Err(e) => {
+                    errors.push(format!(
+                        "[tickets].{key} `{v}` cannot be resolved: {}",
+                        e.message
+                    ));
+                    continue;
+                }
+            };
+            match self.check_assignable(&gh, &login) {
+                Ok(true) => {}
+                Ok(false) => errors.push(format!(
+                    "[tickets].{key} `{login}` cannot be assigned issues in {slug}"
+                )),
+                Err(e) => warnings.push(format!(
+                    "could not check whether [tickets].{key} `{login}` can be assigned issues in {slug}: {}",
+                    e.message
                 )),
             }
         }
