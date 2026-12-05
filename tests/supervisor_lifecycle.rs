@@ -422,3 +422,105 @@ fn interrupted_lead_resumes_native_session_on_next_startup() {
     signal.trigger(CancelReason::Shutdown);
     handle.join().unwrap().unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_specialist_resume_successor_resumes_its_session() {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    let d = side.path().display().to_string();
+    let script = side.path().join("fake-resume.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 143' TERM\n\
+             if [ -n \"$AB_RESUME_SESSION_ID\" ]; then\n\
+               cat > {d}/$AB_ROLE.prompt\n\
+               echo \"$AB_RESUME_SESSION_ID $AB_RESUME_FROM_TURN_ID\" > {d}/$AB_ROLE.tmp && mv {d}/$AB_ROLE.tmp {d}/$AB_ROLE.resumed\n\
+               exit 0\n\
+             fi\n\
+             cat >/dev/null\n\
+             echo \"ab-session-id: S-$AB_ROLE\"\n\
+             echo \"$$\" > {d}/$AB_ROLE.tmp && mv {d}/$AB_ROLE.tmp {d}/$AB_ROLE.ready\n\
+             sleep 1000 &\nwait\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    init_repo(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd+resume:{}\"\n",
+            script.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director
+        .ticket_create("SpecResume", "resume test", "ready", None)
+        .unwrap();
+    director
+        .build_start(&ticket.id, Some("sres"), None)
+        .unwrap();
+    let job = director
+        .spawn_specialist("coder", "implement it", None, Some("sres"), false)
+        .unwrap();
+    let db = board_db_path(&root);
+
+    let run_supervisor = |root: std::path::PathBuf| {
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+            tx.send(sup.shutdown_signal()).unwrap();
+            sup.run()
+        });
+        (rx.recv().unwrap(), handle)
+    };
+
+    let (signal, handle) = run_supervisor(root.clone());
+    wait_for(&side.path().join("coder.ready"), Duration::from_secs(30));
+    let t0 = Instant::now();
+    let first_turn: String = loop {
+        let b = Board::open_and_init(&db).unwrap();
+        let row: Option<(String, Option<String>)> = b
+            .conn()
+            .query_row(
+                "SELECT t.id, t.runner_session_id FROM turn_runs t
+                 JOIN specialist_jobs j ON j.turn_id = t.id WHERE j.id = ?1",
+                [&job.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((id, Some(_))) = row {
+            break id;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "session never captured"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+    {
+        let b = Board::open_and_init(&db).unwrap();
+        let mode: String = b
+            .conn()
+            .query_row(
+                "SELECT retry_mode FROM specialist_jobs WHERE retry_of_job_id = ?1",
+                [&job.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mode, "resume");
+    }
+
+    let (signal, handle) = run_supervisor(root.clone());
+    let env = wait_for(&side.path().join("coder.resumed"), Duration::from_secs(30));
+    assert_eq!(env.trim(), format!("S-coder {first_turn}"));
+    let prompt = fs::read_to_string(side.path().join("coder.prompt")).unwrap();
+    assert!(prompt.contains("session resumed"), "{prompt}");
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+}

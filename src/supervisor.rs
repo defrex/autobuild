@@ -784,23 +784,100 @@ impl Supervisor {
             let recent = board.read_messages(Some(&ch_id), job.thread_id, None, 25)?;
             let last_msg_before = board.latest_message_id(&ch_id)?;
 
-            let prompt = compose_specialist_prompt(
-                &self.repo_root,
-                &build,
-                &job,
-                channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
-                &recent,
-            )?;
-
             let actor = format!("{}:{}", job.role, build.slug);
             let runner_cfg = self.config.resolve_role(&job.role);
-            let mode = fresh_launch_mode(&runner_cfg);
             let turn_id = new_turn_id();
             let transcript_rel = turn_transcript_rel_path(&turn_id);
+            let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
+
+            // A `resume` successor resumes the turn linked to its predecessor job; eligibility is
+            // re-checked here and a failing pre-check falls back to a fresh turn.
+            let mut resume_plan = None;
+            let mut fallback_note = None;
+            if job.retry_mode.as_deref() == Some("resume")
+                && let Some(prev_job_id) = job.resume_of_job_id.as_deref()
+            {
+                let prev_turn = match board.get_specialist_job(prev_job_id)? {
+                    Some(prev) => match prev.turn_id.as_deref() {
+                        Some(tid) => board.get_turn_run(tid)?,
+                        None => None,
+                    },
+                    None => None,
+                };
+                match prev_turn {
+                    Some(turn) => {
+                        match crate::resume::turn_resume_plan(&board, turn, &resume_ctx, false)? {
+                            Ok(plan) => resume_plan = Some(plan),
+                            Err(reason) => {
+                                fallback_note = Some(format!(
+                                    "previous attempt {prev_job_id} was interrupted ({reason}); check `git status` before continuing"
+                                ))
+                            }
+                        }
+                    }
+                    None => {
+                        fallback_note = Some(format!(
+                            "previous attempt {prev_job_id} was interrupted; check `git status` before continuing"
+                        ))
+                    }
+                }
+            }
+
+            let (prompt, mode) = match &resume_plan {
+                Some(plan) => {
+                    let since = plan
+                        .prev_delivery
+                        .launch_hwm
+                        .unwrap_or(last_msg_before)
+                        .min(last_msg_before);
+                    let delta: Vec<_> = board
+                        .read_messages(Some(&ch_id), job.thread_id, Some(since), 25)?
+                        .into_iter()
+                        .filter(|m| m.author != actor)
+                        .collect();
+                    let prompt = crate::resume::compose_continuation_prompt(
+                        &crate::resume::ContinuationInput {
+                            prev_turn_id: &plan.candidate.id,
+                            cause: plan.candidate.outcome_cause.as_deref(),
+                            ended_at: plan.candidate.ended_at.as_deref(),
+                            new_turn_id: &turn_id,
+                            updated_assignment: job
+                                .assignment_updated
+                                .then_some(job.prompt.as_str()),
+                            deltas: &[crate::resume::ChannelDelta {
+                                channel: ch_id.clone(),
+                                messages: delta,
+                                more_unread: 0,
+                            }],
+                            cross_new: &[],
+                            cross_already_delivered: &[],
+                        },
+                    );
+                    (prompt, plan.mode.clone())
+                }
+                None => {
+                    let mut prompt = compose_specialist_prompt(
+                        &self.repo_root,
+                        &build,
+                        &job,
+                        channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
+                        &recent,
+                    )?;
+                    if let Some(note) = &fallback_note {
+                        prompt.push_str(&format!("\n\nNote: {note}.\n"));
+                    }
+                    (prompt, fresh_launch_mode(&runner_cfg))
+                }
+            };
             let mut delivery = PromptDelivery::new();
             delivery.launch_hwm = Some(last_msg_before);
             let lease_ttl = self.turn_lease_ttl_seconds()?;
             let launch_session = mode.launch_session_id().map(str::to_string);
+            let session_source = match (&mode, &launch_session) {
+                (LaunchMode::Resume { .. }, _) => Some(SessionSource::Resumed),
+                (_, Some(_)) => Some(SessionSource::Preassigned),
+                _ => None,
+            };
             let spec = LaunchSpec {
                 turn_id: &turn_id,
                 actor: &actor,
@@ -810,9 +887,9 @@ impl Supervisor {
                 transcript_path: &transcript_rel,
                 supervisor_holder: self.holder.as_deref(),
                 lease_holder: None,
-                resumed_from_turn_id: None,
+                resumed_from_turn_id: mode.resumed_from(),
                 runner_session_id: launch_session.as_deref(),
-                session_source: launch_session.as_ref().map(|_| SessionSource::Preassigned),
+                session_source,
                 prompt_delivery: Some(&delivery),
                 claimed_wake_ids: &[],
                 specialist: Some(SpecialistLaunch {
@@ -839,7 +916,6 @@ impl Supervisor {
                 Err(_) => continue,
             };
 
-            let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
             let req = TurnRequest {
                 turn_id: turn_run.id.clone(),
                 actor: actor.clone(),
