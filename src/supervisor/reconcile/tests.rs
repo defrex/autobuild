@@ -965,3 +965,70 @@ fn job_txn_completion_never_committed_after_timeout_footer_keeps_completion_sema
     );
     no_stuck_rows(&e);
 }
+
+/// #749 (a), real `/proc`: a live `setsid` child tagged with the turn, running plain
+/// `sleep 600` (default SIGTERM disposition, so it WOULD die on TERM). R1 refuses the batch,
+/// the same pid and starttime stay alive, and nothing but the request rows and one notice change.
+#[cfg(target_os = "linux")]
+#[test]
+fn assume_dead_refuses_verified_live_term_killable_real_proc() {
+    use crate::supervisor::orphan::RealProcFs;
+    use crate::supervisor::orphan::tests::ReapGuard;
+    let mut e = env();
+    let turn_id = format!("trn_r1real_{}", std::process::id());
+    let mut cmd = std::process::Command::new("sleep");
+    cmd.arg("600").env("AB_TURN_ID", &turn_id);
+    crate::proc_group::configure_group(&mut cmd, false);
+    let _guard = ReapGuard::new(cmd.spawn().expect("spawn sleep"));
+    let pid = _guard.pid;
+    let start = crate::proc_group::proc_starttime(pid);
+    e.coder_turn(&turn_id, i64::from(pid), Some("sess-1"));
+    e.board
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET proc_starttime = ?2, proc_boot_id = ?3 WHERE id = ?1",
+            params![turn_id, start, crate::proc_group::current_boot_id()],
+        )
+        .unwrap();
+    // Seeded hold (recorded as Unknown when it was created).
+    e.board
+        .place_hold(&turn_id, "seeded: unknown at hold time", GUARD)
+        .unwrap();
+    let (_, reqs) = e
+        .board
+        .insert_reconcile_requests(std::slice::from_ref(&turn_id), "director", "looks dead")
+        .unwrap();
+    let before = state_snapshot(&e.board);
+    let esc_before = escalations(&e);
+    let transcript_before = fs::read(e.transcript(&turn_id)).unwrap();
+    let real = RealProcFs;
+    let sig = RecordingSignaller::new();
+    let log = |_: String| {};
+    let dir = e.dir.path().to_path_buf();
+    let config = e.config.clone();
+    let unused = Fixture::new();
+    let rec = Reconciler {
+        procfs: &real,
+        ..mk(&dir, &config, &unused, &sig, &log)
+    };
+    let mut report = ReconcileReport::default();
+    rec.r1(&mut e.board, &mut report).unwrap();
+    assert_eq!(report.refused_batches.len(), 1, "{report:?}");
+    assert!(sig.sent().is_empty());
+    assert_eq!(
+        crate::proc_group::proc_starttime(pid),
+        start,
+        "same pid and starttime still alive"
+    );
+    assert_eq!(state_snapshot(&e.board), before);
+    assert_eq!(escalations(&e), esc_before + 1);
+    assert_eq!(fs::read(e.transcript(&turn_id)).unwrap(), transcript_before);
+    let r = e.board.get_reconcile_request(&reqs[0].id).unwrap().unwrap();
+    assert_eq!(r.status, "refused");
+    assert!(
+        r.result
+            .as_deref()
+            .unwrap()
+            .contains(&format!("\"pid\":{pid}"))
+    );
+}
