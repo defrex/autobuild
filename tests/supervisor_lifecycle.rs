@@ -1020,3 +1020,119 @@ fn ab_up_subprocess_sigterm_drains_and_exits() {
     drop(b);
     assert_eq!(cursors(&db), before, "coordinator cursors unchanged");
 }
+
+/// CP4 §2: renewal failure with an active writer. Once the keeper sees its holder overwritten,
+/// the writer's process group is killed (writer.log stops growing), the turn stays unfinalized
+/// (`ended_at` NULL), the job keeps its write lease, and `run()` returns `Err(LeaseLost)`.
+#[cfg(target_os = "linux")]
+#[test]
+fn renewal_failure_kills_active_writer_and_keeps_its_rows() {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    let dir = side.path();
+    let script = dir.join("writer.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 143' TERM\n\
+             if [ \"$AB_ROLE\" != coder ]; then cat >/dev/null; exit 0; fi\n\
+             cat >/dev/null\n\
+             (while true; do echo w >> {d}/writer.log; sleep 0.05; done) &\n\
+             echo \"$$ $!\" > {d}/coder.tmp && mv {d}/coder.tmp {d}/coder.ready\n\
+             wait\n",
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    init_repo(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd:{}\"\n",
+            script.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director.ticket_create("W", "w", "ready", None).unwrap();
+    director.build_start(&ticket.id, Some("wr"), None).unwrap();
+    let job = director
+        .spawn_specialist("coder", "write", None, Some("wr"), false)
+        .unwrap();
+    let db = board_db_path(&root);
+
+    let (tx, rx) = mpsc::channel();
+    let sup_root = root.clone();
+    let handle = thread::spawn(move || {
+        let mut sup = Supervisor::new(sup_root.clone(), Config::load(&sup_root).unwrap());
+        tx.send(sup.shutdown_signal()).unwrap();
+        sup.run()
+    });
+    let _signal = rx.recv().unwrap();
+    let ready = wait_for(&dir.join("coder.ready"), Duration::from_secs(30));
+    let pids: Vec<i32> = ready
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    let log = dir.join("writer.log");
+    let t0 = Instant::now();
+    while fs::metadata(&log).map(|m| m.len()).unwrap_or(0) == 0 {
+        assert!(t0.elapsed() < Duration::from_secs(10), "writer never wrote");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Another supervisor takes the lease: the keeper's next renewal changes 0 rows.
+    Board::open_and_init(&db)
+        .unwrap()
+        .conn()
+        .execute(
+            "UPDATE leases SET holder = 'sup|elsewhere|-|1|-|n' WHERE resource = 'supervisor'",
+            [],
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    let res = handle.join().unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(25),
+        "run() outlived renew interval + drain"
+    );
+    let err = res.expect_err("lease loss must surface as an error");
+    assert!(
+        err.downcast_ref::<autobuild::supervisor::LeaseLost>()
+            .is_some(),
+        "{err:#}"
+    );
+    for pid in &pids {
+        assert!(proc_dead(*pid), "pid {pid} survived lease loss");
+    }
+    let len = fs::metadata(&log).unwrap().len();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        fs::metadata(&log).unwrap().len(),
+        len,
+        "writer.log still growing"
+    );
+
+    let b = Board::open_and_init(&db).unwrap();
+    let (ended, status): (Option<String>, String) = b
+        .conn()
+        .query_row(
+            "SELECT t.ended_at, j.status FROM specialist_jobs j JOIN turn_runs t ON t.id = j.turn_id
+             WHERE j.id = ?1",
+            [&job.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(ended.is_none(), "a fenced supervisor never finalizes");
+    assert_eq!(status, "running");
+    let holder: String = b
+        .conn()
+        .query_row(
+            "SELECT holder FROM leases WHERE resource = 'worktree-write:wr'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(holder, job.id, "the write lease stays with the job");
+}
