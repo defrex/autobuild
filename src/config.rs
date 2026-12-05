@@ -771,8 +771,22 @@ impl Config {
     pub(crate) fn from_toml_bytes(bytes: &[u8], path: &Path) -> Result<Self> {
         let raw = std::str::from_utf8(bytes)
             .with_context(|| format!("failed to read {} as UTF-8", path.display()))?;
-        let cfg: Self =
-            toml::from_str(raw).with_context(|| format!("failed to parse {}", path.display()))?;
+        let cfg: Self = match toml::from_str(raw) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                // 1.x had a scalar `forge = "github" | "local-git"`; 2.0's `[forge]` is a table, so
+                // serde's "invalid type" error would otherwise be opaque.
+                if let Ok(toml::Value::Table(t)) = raw.parse::<toml::Value>()
+                    && let Some(toml::Value::String(v)) = t.get("forge")
+                {
+                    bail!(
+                        "{}: 1.x scalar `forge = \"{v}\"` → use a `[forge]` table (e.g. `[forge] provider = \"github\"`, or omit for the local default); see docs/notes/upgrade-1x-to-2x.md",
+                        path.display()
+                    );
+                }
+                return Err(err).with_context(|| format!("failed to parse {}", path.display()));
+            }
+        };
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1181,6 +1195,29 @@ mod tests {
         let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
         assert_eq!(cfg.runtime.max_concurrent_turns, 4);
         assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn from_toml_bytes_hints_1x_scalar_forge() {
+        for v in ["github", "local-git"] {
+            let raw = format!("base_branch = \"main\"\nforge = \"{v}\"\n");
+            let err = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&format!("1.x scalar `forge = \"{v}\"`")), "{err}");
+            assert!(err.contains("[forge]"), "{err}");
+            assert!(err.contains("docs/notes/upgrade-1x-to-2x.md"), "{err}");
+        }
+        // The 2.0 table still parses; other parse errors keep their original message.
+        let cfg = Config::from_toml_bytes(
+            b"[forge]\nprovider = \"github\"\n",
+            Path::new("autobuild.toml"),
+        )
+        .unwrap();
+        assert_eq!(cfg.forge.provider, "github");
+        let err = Config::from_toml_bytes(b"base_branch = 3\n", Path::new("autobuild.toml"))
+            .unwrap_err();
+        assert!(!format!("{err:#}").contains("1.x scalar"), "{err:#}");
     }
 
     #[test]

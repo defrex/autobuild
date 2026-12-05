@@ -1910,7 +1910,9 @@ pub fn compose_lead_prompt_with(
     forge: Option<&crate::forge::PromptForgeContext>,
 ) -> Result<String> {
     let skill = skills::load_skill(repo_root, "lead")?;
-    let forge_section = forge.map(|f| f.render_section()).unwrap_or_default();
+    let forge_section = forge
+        .map(|f| f.render_build_section(build))
+        .unwrap_or_default();
     let ch = build_channel_id(&build.slug);
 
     let pinned_block =
@@ -2118,6 +2120,11 @@ fn format_active_build_line(b: &Build) -> String {
         (Some(n), Some(st)) => format!(" PR #{n} [{st}]"),
         (Some(n), None) => format!(" PR #{n}"),
         _ => String::new(),
+    };
+    let pr = match b.pr_url.as_deref() {
+        Some(url) if !pr.is_empty() => format!("{pr} `{url}`"),
+        Some(url) => format!(" PR `{url}`"),
+        None => pr,
     };
     format!(
         "- `{}`{ticket}{pr} [status={}, stage={}, verify={}, turns={}/{}] — {}",
@@ -4249,6 +4256,80 @@ echo "OK:${{#p_arg}}"
             .unwrap();
             assert!(director.contains("## Forge\n- Provider:"), "{director}");
             assert!(director.contains("## Current Briefing"));
+            assert!(
+                !director.contains("Linked PR"),
+                "Director gets PR facts on build lines, not in ## Forge"
+            );
+            // Unlinked build: pointer to the agent-led PR workflow inside the Forge block.
+            assert!(
+                lead.contains("merge_policy: `director`") && lead.contains(&format!(
+                    "\n- Linked PR: none yet — push `{}`, open one with `gh pr create`, record it with `ab build update --pr <url>`",
+                    build.branch
+                )),
+                "{lead}"
+            );
+            let forge_block = extract_between(&lead, "## Forge\n", "## Pinned Rolling Summary");
+            assert!(forge_block.contains("Linked PR: none yet"), "{forge_block}");
+            assert!(forge_block.ends_with("\n\n"), "{forge_block:?}");
+        }
+
+        // Linked build: number, state, URL and short forge head.
+        let mut linked = sample_build();
+        linked.pr_number = Some(42);
+        linked.pr_state = Some("open".into());
+        linked.pr_url = Some("https://github.com/org/name/pull/42".into());
+        linked.pr_head_sha = Some("abc1234def5678".into());
+        cfg.forge.provider = "github".into();
+        cfg.forge.merge_policy = "human".into();
+        let ctx = crate::forge::prompt_context(&cfg).unwrap();
+        let lead =
+            compose_lead_prompt_with(tmp.path(), &linked, None, &[], &[], &[], Some(&ctx)).unwrap();
+        assert!(lead.contains("merge_policy: `human`"), "{lead}");
+        assert!(
+            lead.contains("\n- Linked PR: #42 [open] `https://github.com/org/name/pull/42` (forge head `abc1234`)\n\n## Pinned Rolling Summary"),
+            "{lead}"
+        );
+        // URL-only link (no number yet) still renders; no head when unknown.
+        let mut url_only = sample_build();
+        url_only.pr_url = Some("https://github.com/org/name/pull/7".into());
+        assert_eq!(
+            ctx.render_build_pr_line(&url_only),
+            "- Linked PR: `https://github.com/org/name/pull/7`"
+        );
+
+        // Local provider with a PR set: no section, no PR line.
+        cfg.forge.provider = "local".into();
+        assert_eq!(crate::forge::prompt_context(&cfg), None);
+        let lead = compose_lead_prompt_with(tmp.path(), &linked, None, &[], &[], &[], None).unwrap();
+        assert!(!lead.contains("## Forge"), "{lead}");
+        assert!(!lead.contains("Linked PR"), "{lead}");
+    }
+
+    /// The specialist forge SOP gate (T-65, B1) rests on this: specialist prompts add no
+    /// `## Forge` section but pass the Lead's `Forge:` assignment line through verbatim. If
+    /// forge context is ever added here, the SOP gate in `skills/{coder,reconciler}` can be
+    /// revisited.
+    #[test]
+    fn specialist_prompt_has_no_forge_section_but_keeps_forge_assignment() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut build = sample_build();
+        build.pr_url = Some("https://example.com/o/r/pull/1".into());
+        build.pr_number = Some(1);
+        build.pr_state = Some("open".into());
+        let assignment =
+            "Forge: github — PR https://example.com/o/r/pull/1 linked; push after verify.";
+        for role in ["coder", "reconciler"] {
+            let job = sample_job(role, None, assignment);
+            let prompt = compose_specialist_prompt(tmp.path(), &build, &job, None, &[]).unwrap();
+            let tail = prompt
+                .split("## Your Assignment (from Build Lead)\n")
+                .nth(1)
+                .unwrap();
+            assert!(tail.starts_with(assignment), "{prompt}");
+            assert!(
+                !prompt.replace(assignment, "").contains("## Forge"),
+                "{role} prompt grew a forge section; revisit the specialist SOP gate"
+            );
         }
     }
 
@@ -4259,6 +4340,13 @@ echo "OK:${{#p_arg}}"
         b.pr_state = Some("open".into());
         assert!(
             format_active_build_line(&b).contains("(ticket: `T-5`) PR #42 [open] [status="),
+            "{}",
+            format_active_build_line(&b)
+        );
+        b.pr_url = Some("https://github.com/o/r/pull/42".into());
+        assert!(
+            format_active_build_line(&b)
+                .contains("(ticket: `T-5`) PR #42 [open] `https://github.com/o/r/pull/42` [status="),
             "{}",
             format_active_build_line(&b)
         );

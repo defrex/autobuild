@@ -25,6 +25,9 @@ Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]` so unknown keys r
 | `[[merge]]` (`from = "leaf" mode = "auto"`, `from = "node" mode = "consent"`) | Director SOP policy (and `AGENTS.md`) | Merge authority belongs to the Director. Document repo-specific consent rules (e.g., ask user via Briefing `NEEDS YOUR INPUT` before merging integration branches) where `ab init --overwrite-skills` won't clobber them (see §3). |
 | `[tickets]` (`source = "file"`, `createLabels`, `readyLabels`, `createAssignee`, `readyAssignee`, `readyState` / `claimedState` / `doneState`) | `[tickets]` (`source = "local"` default, `create_labels`, `ready_labels`, `create_assignee`, `ready_assignee`, `intake_wake`, `poll_interval_seconds`, `[tickets.github]`) | 2.0 stores local tickets in `.autobuild/board.db` via `ab ticket ...` rather than markdown files in `.autobuild/tickets/`. `source = "file"` is **rejected by config validation** — remove `source = "file"` (or set `source = "local"`). Rename 1.x `camelCase` keys (`createLabels` → `create_labels`, `readyLabels` → `ready_labels`, `createAssignee` → `create_assignee`, `readyAssignee` → `ready_assignee`); replace `readyState`/`claimedState`/`doneState` with canonical 2.0 statuses (`triage`, `icebox`, `ready`, `in_progress`, `done`, `closed`) or `[tickets.github].state_labels`. |
 | `[finalize]` `steps = []` | *(Dropped)* | No separate finalize phase in 2.0. |
+| `forge = "github"` | `[forge]` `provider = "github"`, `merge_policy = "director"` (or `"human"`) + optional `[forge.github]` (`repo`, `merge_method`, `auto_merge`, `delete_branch_on_merge`, `ignore_bot_comments`) | 1.x's top-level scalar becomes a table. A leftover scalar `forge = "…"` fails config parsing with a pointer to this table. Agents push `ab/<slug>`, open the PR with `gh pr create`, and record it with `ab build update --pr <url>`; `ab up` watches the PR via the `ab-forge-github` adapter (`docs/design/forge.md`). |
+| `forge = "local-git"` | *(Omit `[forge]`)* | `provider = "local"` is the default: builds land locally with `ab merge approve`. |
+| `[pr]` (`imageHost`, …) | *(Dropped)* | Core no longer renders PR bodies; agents write them with `gh pr create`. Put any PR-body conventions in your repo SOP (`AGENTS.md`). |
 
 ---
 
@@ -45,8 +48,9 @@ Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]` so unknown keys r
    - Inspect `.autobuild/tickets/triage/*.md` (and `ready/*.md` if any).
    - **Gotcha:** In 1.x's file tracker, rejected proposals stay inside `triage/` with `"rejected"` in their TOML `labels` array — map those to `--status closed` instead of `--status triage`!
    - Import via `ab ticket create "<title>" --body "<body>" --status <triage|icebox|ready|closed> [--label <l>...] [--priority <p>] [--assignee <a>...] [--kind <work|node>] [--parent <id>] [--blocked-by <id>...]`, preserving any original IDs in the body footer if helpful. Leave `.autobuild/tickets/` and `.autobuild/autobuild.sqlite` intact as backups until the team is confident on 2.0.
-6. **Clean stale `.ab/` scratch:** Remove leftover 1.x harvest/context JSON files in `.ab/`, keeping `.ab/.gitignore`.
-7. **Verify end-to-end:**
+6. **Forge (GitHub PR) repos:** Replace `forge = "github"` with a `[forge]` table (§1). `ab-forge-github` ships in the npm and release-tarball bundles next to `ab` (a `cargo install --git` install does not include it; build it separately or set `[forge] command`). Run `ab init --validate` to confirm the adapter is found and can reach the repo, and authenticate with `gh auth login` or `GITHUB_TOKEN`.
+7. **Clean stale `.ab/` scratch:** Remove leftover 1.x harvest/context JSON files in `.ab/`, keeping `.ab/.gitignore`.
+8. **Verify end-to-end:**
    - Run `ab status` and `ab ui --dump-frame 120x34` against the live `.autobuild/board.db`.
    - Run all commands in `[verify].commands` to confirm nothing broke.
 

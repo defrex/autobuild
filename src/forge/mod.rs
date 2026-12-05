@@ -329,6 +329,42 @@ impl PromptForgeContext {
             self.provider, self.merge_policy
         )
     }
+
+    /// The Lead's `- Linked PR: …` line for `build` (no trailing newline). Unlinked builds get a
+    /// short pointer to the agent-led PR workflow instead.
+    pub fn render_build_pr_line(&self, build: &crate::board::Build) -> String {
+        let has_link = build.pr_url.is_some() || build.pr_number.is_some();
+        if !has_link {
+            return format!(
+                "- Linked PR: none yet — push `{}`, open one with `gh pr create`, record it with `ab build update --pr <url>` (Autobuild also auto-attaches PRs found by branch).",
+                build.branch
+            );
+        }
+        let mut line = String::from("- Linked PR:");
+        if let Some(n) = build.pr_number {
+            line.push_str(&format!(" #{n}"));
+        }
+        if let Some(st) = build.pr_state.as_deref() {
+            line.push_str(&format!(" [{st}]"));
+        }
+        if let Some(url) = build.pr_url.as_deref() {
+            line.push_str(&format!(" `{url}`"));
+        }
+        if let Some(head) = build.pr_head_sha.as_deref().filter(|h| !h.is_empty()) {
+            line.push_str(&format!(" (forge head `{}`)", short_sha(head, 7)));
+        }
+        line
+    }
+
+    /// [`Self::render_section`] plus the build's [`Self::render_build_pr_line`] (Lead prompts).
+    pub fn render_build_section(&self, build: &crate::board::Build) -> String {
+        let section = self.render_section();
+        format!(
+            "{}\n{}\n\n",
+            section.trim_end(),
+            self.render_build_pr_line(build)
+        )
+    }
 }
 
 /// `None` for `provider = "local"`.

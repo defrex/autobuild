@@ -587,6 +587,178 @@ mod tests {
         }
     }
 
+    /// Phrases that must survive verbatim in forge SOPs; each matches an actual CLI example in
+    /// the skill text (command and placeholder together, so a reworded example fails loudly).
+    const LEAD_CODER_FORGE_PHRASES: &[&str] = &[
+        "gh pr create --base <target> --head ab/<slug>",
+        "ab build update --pr <url>",
+        "git push --force-with-lease origin ab/<slug>",
+        "gh run view <run-id> --log-failed",
+        "gh pr view <url> --comments",
+        "verification evidence",
+        "Closes #N",
+    ];
+
+    /// Words that would tie a shipped SOP to this repository (or to one forge layout).
+    const FORGE_SOP_REPO_SPECIFIC: &[&str] = &[
+        "main-v2",
+        "autobuild-v2",
+        "cargo",
+        "src/",
+        "origin/main",
+        "defrex",
+        "T-6",
+    ];
+
+    fn assert_forge_sop_repo_agnostic(role: &str, skill: &str) {
+        for repo_specific in FORGE_SOP_REPO_SPECIFIC {
+            assert!(
+                !skill.contains(repo_specific),
+                "{role} skill must remain repo-agnostic; found `{repo_specific}`"
+            );
+        }
+    }
+
+    #[test]
+    fn lead_and_coder_skills_document_agent_led_pr_workflow() {
+        let lead = include_str!("../skills/lead/SKILL.md");
+        let coder = include_str!("../skills/coder/SKILL.md");
+        for (role, skill) in [("lead", lead), ("coder", coder)] {
+            for phrase in LEAD_CODER_FORGE_PHRASES {
+                assert!(skill.contains(phrase), "{role} skill missing `{phrase}`");
+            }
+            assert_forge_sop_repo_agnostic(role, skill);
+            assert!(!skill.contains("--force "), "{role}: never document a bare --force");
+        }
+        for phrase in [
+            "## Pull Request Workflow (forge repos)",
+            "gh pr checks <url>",
+            "gh run rerun <run-id> --failed",
+            "`changes_requested`",
+            "`#merges`",
+            "stacked PRs",
+            "`upstream_unreachable`",
+            "ab merge approve <slug> --local",
+            "Only the verified `HEAD` may be the PR head.",
+            "`sha_mismatch`",
+        ] {
+            assert!(lead.contains(phrase), "lead skill missing `{phrase}`");
+        }
+        // The PR section sits with the other workflow sections, before the newer-messages check.
+        assert!(
+            lead.find("## Pull Request Workflow (forge repos)").unwrap()
+                < lead.find(MIDTURN_HEADING).unwrap()
+        );
+        assert!(coder.contains("## Pull Requests (forge repos)"));
+        // The Lead SOP's CI notice wording must keep matching the router's posted text.
+        let router = include_str!("forge/router.rs");
+        assert!(router.contains("CI failed on {} at `{sha7}`"));
+        assert!(router.contains("inspect with `gh run view --log-failed`"));
+        assert!(lead.contains("CI failed on PR #n"));
+        assert!(router.contains("{} New {} {} by {}{state}{quote}{url}"));
+        assert!(lead.contains("New PR #n review by"));
+    }
+
+    #[test]
+    fn director_skill_documents_forge_landing_and_merge_policy() {
+        let director = include_str!("../skills/director/SKILL.md");
+        for phrase in [
+            "## Pull Requests & Forge Landing",
+            "`merge_policy = \"director\"`",
+            "`merge_policy = \"human\"`",
+            "never `ab merge approve` a PR-backed build",
+            "NEEDS YOUR INPUT: <slug> — PR #n ready for review/merge: <url>",
+            "ab merge approve <slug> --local",
+            "ab merge complete <slug>",
+            "ab merge complete <slug> [--force]",
+            "[--method <merge|squash|rebase>] [--auto]",
+            "stacked PRs",
+            "`upstream_unreachable`",
+            "`upstream_recovered`",
+            "`sha_mismatch`",
+            "one PR at a time per target branch",
+            "CI green",
+        ] {
+            assert!(director.contains(phrase), "director skill missing `{phrase}`");
+        }
+        assert_forge_sop_repo_agnostic("director", director);
+        // Merge-policy names in the SOP must be the ones config validation accepts.
+        for policy in ["director", "human"] {
+            let mut cfg = crate::config::Config::default();
+            cfg.forge.merge_policy = policy.to_string();
+            let ctx = crate::forge::PromptForgeContext {
+                provider: "github".into(),
+                merge_policy: cfg.forge.merge_policy.clone(),
+                repo: None,
+            };
+            assert!(ctx.render_section().contains(&format!("merge_policy: `{policy}`")));
+        }
+    }
+
+    /// B1 (T-65 plan review): specialist prompts never carry a `## Forge` section, so the
+    /// coder/reconciler SOPs must gate on the Lead's assignment or repo state, never on it.
+    #[test]
+    fn specialist_forge_sops_gate_on_assignment_or_repo_state_not_prompt_section() {
+        let specialists = [
+            (
+                "coder",
+                include_str!("../skills/coder/SKILL.md"),
+                include_str!("../.agents/skills/ab-coder/SKILL.md"),
+            ),
+            (
+                "reconciler",
+                include_str!("../skills/reconciler/SKILL.md"),
+                include_str!("../.agents/skills/ab-reconciler/SKILL.md"),
+            ),
+        ];
+        for (role, canonical, vendored) in specialists {
+            for (copy, skill) in [("product", canonical), ("vendored", vendored)] {
+                for phrase in [
+                    "ab build show <slug>",
+                    "`pr:`",
+                    "[forge] provider",
+                    "autobuild.toml",
+                    "assignment",
+                    "`Forge:`",
+                    "keep the build local",
+                    "git push --force-with-lease origin ab/<slug>",
+                ] {
+                    assert!(
+                        skill.contains(phrase),
+                        "{copy} {role} skill missing `{phrase}`"
+                    );
+                }
+                assert!(
+                    !skill.contains("## Forge"),
+                    "{copy} {role} skill must not gate on a `## Forge` prompt section"
+                );
+                assert_forge_sop_repo_agnostic(role, skill);
+            }
+        }
+        let reconciler = include_str!("../skills/reconciler/SKILL.md");
+        assert!(reconciler.contains("do not force it; report to the Lead"));
+
+        // The Lead is told to hand forge context to specialists, with local-only precedence.
+        let lead = include_str!("../skills/lead/SKILL.md");
+        assert!(lead.contains("every `coder` and `reconciler` assignment must include a `Forge:` line"));
+        assert!(lead.contains("keep this build local; do not push or open a PR"));
+        assert!(lead.contains("always wins over the repo's provider"));
+
+        // `runner::tests::specialist_prompt_has_no_forge_section_but_keeps_forge_assignment`
+        // pins the prompt-side assumption this gate rests on.
+    }
+
+    #[test]
+    fn reconciler_skill_copies_match() {
+        let canonical = include_str!("../skills/reconciler/SKILL.md");
+        let vendored = include_str!("../.agents/skills/ab-reconciler/SKILL.md");
+        assert_eq!(
+            canonical, vendored,
+            "skills/reconciler/SKILL.md and .agents/skills/ab-reconciler/SKILL.md must stay byte-for-byte identical"
+        );
+        assert_eq!(Some(canonical), default_skill_content("reconciler"));
+    }
+
     #[test]
     fn install_default_skills_vendors_midturn_check() {
         let tmp = TempDir::new().unwrap();

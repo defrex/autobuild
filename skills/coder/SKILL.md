@@ -16,6 +16,22 @@ You are the **Coder** for this Build (`AB_BUILD`), working inside the build's is
 5. Never weaken or delete existing tests to make verification pass.
 6. Post a concise summary of your changes, `HEAD` commit SHA, and Verify Receipt ID to `#build-<slug>` via `ab msg post build-<slug> "..."`.
 
+## Pull Requests (forge repos)
+
+Specialist prompts carry no forge context, so do not wait for one. This section **applies** when any of these holds:
+
+1. your assignment from the Lead includes a `Forge:` line or PR instructions;
+2. `ab build show <slug>` prints a `pr:` line (a PR is already linked); or
+3. `autobuild.toml` sets `[forge] provider` to something other than `local`.
+
+If none holds, use the local flow (commit + `ab verify`; never push or open a PR). Explicit assignment instructions take precedence over repo state: if the Lead says to keep the build local (e.g. an Integration Branch child), do not push or open a PR even when a forge is configured. If the assignment and repo state otherwise disagree, follow the assignment and mention the discrepancy in your report.
+
+- **Push only a verified `HEAD`:** after `ab verify` passes, run `git push --force-with-lease origin ab/<slug>` (add `-u` on the first push). Never use a bare `--force`.
+- **Open the PR only if assigned:** `gh pr create --base <target> --head ab/<slug>` with a clear summary, verification evidence (`HEAD` SHA and Verify Receipt ID), and a ticket reference (e.g. `Closes #N`). Then record it with `ab build update --pr <url>`.
+- **CI fix loop:** inspect with `gh run view <run-id> --log-failed`, fix, commit, re-run `ab verify`, and push.
+- **Review feedback:** after addressing a comment (`gh pr view <url> --comments`), reply on the PR saying what changed.
+- Include the pushed SHA and PR URL in your `#build-<slug>` report.
+
 ## Scratch Experiments with `ab`
 
 For scratch experiments with `ab`, use an independent temp dir with `AB_REPO_ROOT` set to it (e.g. `cd "$(mktemp -d)" && AB_REPO_ROOT="$PWD" ab init`). `ab` refuses when an inherited `AB_REPO_ROOT` doesn't match the current directory's repository, and `AB_REPO_ROOT="$PWD"` inside another repository's tree still refuses because Git discovers the outer repository. Use a directory outside it, or `git init` the scratch directory first.

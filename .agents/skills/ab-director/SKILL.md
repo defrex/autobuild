@@ -61,6 +61,17 @@ Use an **Integration Branch** when a larger initiative splits into multiple coor
 4. **Land the parent only after integration completes:** `ab merge approve <parent>` refuses while any non-merged, non-aborted child build still targets `ab/<parent>`. Wait until all child builds have merged or been aborted and `@lead:<parent>` has re-verified (`ab verify`), reviewed, and acceptance-tested the integrated `HEAD`.
 5. **Override discipline:** Never pass `--allow-active-children` (or `--waive-verify`) without explicit user consent or a clear, publicly logged rationale.
 
+## Pull Requests & Forge Landing
+
+**Applies when** your prompt has a `## Forge` section (provider ≠ `local`). If it is missing (e.g. an interactive session), check `[forge] provider` in `autobuild.toml`; if it is absent or `local`, every merge is local and this section does not apply. Active-build lines show the linked PR as `PR #n [state] <url>`.
+
+- **Extra merge gates** for a PR-backed build: CI green, no unresolved human `changes_requested` review, and the remote PR head equal to the verified `HEAD`.
+- **Landing order:** land one PR at a time per target branch. Hold siblings in `#merges`, land the fragile build first, and expect siblings to need a rebase plus a CI rerun before they land.
+- **`merge_policy = "director"`:** `ab merge approve <slug>` merges the PR through the forge at the verified SHA and finalizes the build. A `queued` outcome (auto-merge or merge queue) finalizes automatically once the PR lands. On `sha_mismatch`, ask `@lead:<slug>` to push the verified commit.
+- **`merge_policy = "human"`:** never `ab merge approve` a PR-backed build. When a build is ready, add `NEEDS YOUR INPUT: <slug> — PR #n ready for review/merge: <url>` to the Briefing. When a human merges on the forge, Autobuild finalizes the build automatically and posts in `#merges`; then drop the Briefing item. If `ab up` was offline when the PR merged, run `ab merge complete <slug>` as the fallback.
+- **Integration Branches:** default to local child merges into `ab/<parent>` (a child with no linked PR takes the local path) and a single PR for the parent. Use stacked PRs (child PRs targeting `ab/<parent>`, with the parent branch pushed first) when the repo's SOP wants them.
+- **Forge outage** (`upstream_unreachable` in `#escalations`): keep work moving with `ab merge approve <slug> --local` (under `merge_policy = "human"`, only with user consent). After `upstream_recovered` (`recovered … cleared` in `#escalations`), push `<target>` to the remote and close or annotate the PRs that landed locally.
+
 ## Briefing Format
 
 Mission Control's Briefing pane renders `#general`'s pinned summary using a structured layout. Format the Briefing like this:
@@ -128,6 +139,7 @@ Your prompt is a snapshot taken when this turn started. Messages posted since th
 - `ab build abort <slug> [--reason "<text>"]` — Tear down an active or blocked build and reset its ticket to `ready`
 - `ab msg post <channel> "<message>"` / `ab msg read <channel>`
 - `ab msg read <channel> --since <id> --limit <n>` — Read messages newer than `<id>` (read-only; does not move your cursor)
-- `ab merge approve <slug> [--allow-active-children]`
+- `ab merge approve <slug> [--allow-active-children] [--local] [--method <merge|squash|rebase>] [--auto]` — `--local` lands locally even when a PR is linked (forge outage fallback)
+- `ab merge complete <slug> [--force]` — Finalize a build whose PR merged on the forge while `ab up` was offline
 - `ab runner override <scope> --runner <r> [--model <m>] [--arg <a>]... [--ttl <dur>] [--reason "<text>"]` — Temporarily swap the runner for `director`, `default`, or a role
 - `ab runner clear <scope> | --all` / `ab runner list` — End overrides early (lifting any Director fallback hold) / list active overrides
