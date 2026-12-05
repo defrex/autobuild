@@ -28,6 +28,7 @@ dependencies = [
 name = "ab-github"
 version = "0.1.0"
 dependencies = [
+ "ab-ticket-protocol",
  "axum",
  "http",
  "rustls",

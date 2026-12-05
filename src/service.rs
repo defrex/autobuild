@@ -143,6 +143,9 @@ pub struct BuildDetailResponse {
     pub recent_turns: Vec<TurnRun>,
     /// The build's held turns (see [`StatusResponse::held_turns`]).
     pub held_turns: Vec<TurnRun>,
+    /// Finalization journal `source` (`local_merge`, `forge_merge`, …) for a merged build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_source: Option<String>,
 }
 
 /// One held turn as printed by the `ab build reconcile` preflight.
@@ -1437,6 +1440,7 @@ impl Service {
         let specialist_jobs = board.list_specialist_jobs(Some(&build.id), None)?;
         let recent_turns = board.list_turn_runs(Some(&build.id), BUILD_SHOW_RECENT_TURNS)?;
         let held_turns = board.held_turns(HoldScope::Build(&build.id))?;
+        let landing_source = board.get_build_finalization(&build.id)?.map(|j| j.source);
         Ok(BuildDetailResponse {
             build,
             channel,
@@ -1444,6 +1448,7 @@ impl Service {
             specialist_jobs,
             recent_turns,
             held_turns,
+            landing_source,
         })
     }
 
@@ -2251,7 +2256,10 @@ impl Service {
                 res.outcome = "already_merged".to_string();
                 return Ok(res);
             }
-            bail!("build `{}` is already merged", build.slug);
+            // Already merged and finalized: a successful no-op (no posts, lease or
+            // finalization), matching `ab merge complete` (forge.md §5.2).
+            let journal = board.get_build_finalization(&build.id)?;
+            return Ok(Self::already_finalized_response(build, journal));
         }
         if build.status == "aborted" {
             bail!("cannot merge `{}`: build is aborted", build.slug);
@@ -2510,10 +2518,10 @@ impl Service {
             auto_merge: Some(opts.auto || gh.auto_merge),
             delete_branch: Some(gh.delete_branch_on_merge),
         };
-        let pr_label = build
-            .pr_number
-            .map(|n| format!("PR #{n}"))
-            .unwrap_or_else(|| "PR".to_string());
+        // The PR this request names, captured from the same snapshot as `params`: the queued
+        // record is refused as stale if the build is relinked while `pr.merge` is in flight.
+        let requested = crate::board::forge::PrIdentity::of(build);
+        let pr_label = requested.label();
         let res =
             crate::forge::client::ForgeAdapterClient::for_config(&self.repo_root, &self.config)
                 .and_then(|c| c.pr_merge(&params));
@@ -2523,16 +2531,16 @@ impl Service {
                 let _ = board.release_lease(&merge_lease, Some(&lease_holder));
                 if let Some(rpc) = err.downcast_ref::<crate::forge::ForgeRpcError>() {
                     if rpc.is_sha_mismatch() {
-                        let remote = rpc
-                            .remote_head_sha()
-                            .map(|s| s[..s.len().min(7)].to_string())
-                            .unwrap_or_else(|| "(unknown)".to_string());
                         bail!(
-                            "refusing to merge `{}`: {pr_label} head {} does not match verified HEAD {}. Push the verified commit (`git push --force-with-lease origin {}` from the build worktree) or pull remote changes and re-run `ab verify`.",
+                            "refusing to merge `{}`: {pr_label} {} does not match verified HEAD {}. Push the verified commit (`git push --force-with-lease origin {}` from the build worktree) or pull remote changes and re-run `ab verify`. Adapter: {}",
                             build.slug,
-                            crate::forge::ForgeText(&remote),
-                            &head_sha[..head_sha.len().min(7)],
-                            build.branch
+                            sha_mismatch_head(rpc.remote_head_sha(), build.pr_head_sha.as_deref()),
+                            crate::forge::short_sha(head_sha, 7),
+                            build.branch,
+                            crate::forge::ForgeText(&crate::git::bounded::bound_chars(
+                                &rpc.message,
+                                300
+                            ))
                         );
                     }
                     if rpc.is_not_mergeable() {
@@ -2560,35 +2568,78 @@ impl Service {
                 );
             }
             PrMergeStatus::Queued => {
-                let updated =
-                    board.record_merge_queued(&build.id, &self.actor, head_sha, &approval);
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                let updated = updated?;
+                use crate::board::forge::{ForgePost, QueuedMergeOutcome, QueuedMergeRequest};
+                let sha7 = crate::forge::short_sha(head_sha, 7);
                 let notice = format!(
-                    "{pr_label} for `{}` queued for merge (auto-merge/merge queue) at `{}`; finalization runs when the forge reports the merge.",
+                    "{pr_label} for `{}` queued for merge (auto-merge/merge queue) at `{sha7}`; finalization runs when the forge reports the merge.",
                     build.slug,
-                    &head_sha[..head_sha.len().min(7)]
                 );
-                let opts = PostOptions {
+                let quiet = PostOptions {
                     suppress_lead_wake: true,
                     ..PostOptions::default()
                 };
-                let _ = board.post_message_with_options(
-                    "merges",
-                    None,
-                    &self.actor,
-                    &notice,
-                    &[],
-                    opts,
-                );
-                let _ = board.post_message_with_options(
-                    &build_channel_id(&build.slug),
-                    None,
-                    &self.actor,
-                    &notice,
-                    &[],
-                    opts,
-                );
+                let notices = [
+                    ForgePost {
+                        channel: "merges".to_string(),
+                        body: notice.clone(),
+                        options: quiet,
+                    },
+                    ForgePost {
+                        channel: build_channel_id(&build.slug),
+                        body: notice,
+                        options: quiet,
+                    },
+                ];
+                let recorded = board.record_merge_queued(&QueuedMergeRequest {
+                    build_id: &build.id,
+                    actor: &self.actor,
+                    head_sha,
+                    approval: &approval,
+                    requested: &requested,
+                    notices: &notices,
+                });
+                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                let mut warnings: Vec<String> = res
+                    .diagnostics
+                    .iter()
+                    .map(|d| crate::forge::neutralize_mentions(d))
+                    .collect();
+                let updated = match recorded? {
+                    QueuedMergeOutcome::Recorded(b) => b,
+                    QueuedMergeOutcome::AlreadyQueued(b) => {
+                        warnings.push(format!(
+                            "`{}` was already queued for merge at `{sha7}` ({pr_label}); no new notice posted",
+                            build.slug
+                        ));
+                        b
+                    }
+                    QueuedMergeOutcome::Stale { current } => {
+                        let msg = format!(
+                            "forge queued {pr_label} for `{slug}` at `{sha7}`, but the build was relinked to {} while `pr.merge` was in flight; the approval was NOT recorded and the stage is unchanged. If {pr_label} should not auto-merge, disable auto-merge on the forge; then re-run `ab merge approve {slug}` for the currently linked PR.",
+                            current.label(),
+                            slug = build.slug,
+                        );
+                        // Best-effort and separate from any marker: the CLI error below is the
+                        // authoritative report. Routing follows the usual actor-based rules.
+                        let _ = board.post_message_with_options(
+                            "merges",
+                            None,
+                            &self.actor,
+                            &msg,
+                            &[],
+                            PostOptions::default(),
+                        );
+                        let _ = board.post_message_with_options(
+                            &build_channel_id(&build.slug),
+                            None,
+                            &self.actor,
+                            &msg,
+                            &[],
+                            quiet,
+                        );
+                        bail!(msg);
+                    }
+                };
                 Ok(MergeApproveResponse {
                     build: updated,
                     merged_sha: None,
@@ -2604,11 +2655,7 @@ impl Service {
                     outcome: "queued".to_string(),
                     pr_number: build.pr_number,
                     merged_sha_kind: None,
-                    warnings: res
-                        .diagnostics
-                        .iter()
-                        .map(|d| crate::forge::neutralize_mentions(d))
-                        .collect(),
+                    warnings,
                 })
             }
             PrMergeStatus::Merged | PrMergeStatus::AlreadyMerged => {
@@ -2619,7 +2666,7 @@ impl Service {
                 let request = crate::finalize::FinalizeRequest {
                     source: crate::board::finalize::FinalizeSource::ForgeMerge,
                     actor: self.actor.clone(),
-                    summary: format!("Merged into target branch via {pr_label}"),
+                    summary: "Merged into target branch via the forge".to_string(),
                     shas,
                     pr_backed: true,
                     pr_number: build.pr_number,
@@ -2819,6 +2866,58 @@ impl Service {
         }
     }
 
+    /// `ab merge approve` on a build that is already merged with a complete (or absent) journal.
+    /// Facts come from the journal; a pre-journal row reports no SHA and infers the path from
+    /// its PR linkage.
+    fn already_finalized_response(
+        build: Build,
+        journal: Option<crate::board::finalize::BuildFinalization>,
+    ) -> MergeApproveResponse {
+        let (merged_sha, merged_sha_kind, path, pr_number, approval) = match journal {
+            Some(j) => {
+                let path = match j.source_kind() {
+                    Some(crate::board::finalize::FinalizeSource::LocalMerge) => "local",
+                    _ => "forge",
+                };
+                (
+                    j.merged_sha,
+                    Some(j.sha_kind),
+                    path,
+                    j.pr_number.or(build.pr_number),
+                    j.approval,
+                )
+            }
+            None => (
+                None,
+                None,
+                if build.pr_number.is_some() {
+                    "forge"
+                } else {
+                    "local"
+                },
+                build.pr_number,
+                crate::board::finalize::ApprovalContext::default(),
+            ),
+        };
+        MergeApproveResponse {
+            target_branch: build.target_branch.clone(),
+            build,
+            merged_sha,
+            receipt_id: approval.receipt_id,
+            waived_reason: approval.waived_reason,
+            parent_build_slug: None,
+            parent_verify_invalidated: false,
+            parent_update_error: None,
+            cleanup_deferred: false,
+            resumed: false,
+            path: path.to_string(),
+            outcome: "already_merged".to_string(),
+            pr_number,
+            merged_sha_kind,
+            warnings: Vec::new(),
+        }
+    }
+
     /// Renders a `MergeApproveResponse` from a finalization outcome (durable journal facts).
     fn merge_response_from_outcome(
         &self,
@@ -2868,6 +2967,20 @@ impl Service {
             merged_sha_kind,
             warnings: outcome.warnings,
         }
+    }
+}
+
+/// `head <sha7>` for a `sha_mismatch` refusal (forge.md §5.2): the adapter's
+/// `data.remote_head_sha`, else the cached last-observed PR head, else `head unknown`. Only
+/// ASCII-hex values of 7..=64 chars are trusted, so adapter text is never sliced or echoed.
+fn sha_mismatch_head(remote: Option<&str>, cached: Option<&str>) -> String {
+    let valid = |s: &&str| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some(r) = remote.filter(valid) {
+        format!("head {}", crate::forge::short_sha(r, 7))
+    } else if let Some(c) = cached.filter(valid) {
+        format!("head {} (last observed)", crate::forge::short_sha(c, 7))
+    } else {
+        "head unknown".to_string()
     }
 }
 

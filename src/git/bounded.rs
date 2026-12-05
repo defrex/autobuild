@@ -102,6 +102,72 @@ impl BoundedOutput {
             (true, None) => "killed by a signal".to_string(),
         }
     }
+
+    /// Multi-line failure cause for user-facing warnings (forge.md §5.4).
+    ///
+    /// Same `timed out` / `stopped` precedence as [`Self::failure_text`]. Otherwise git's
+    /// `fatal:`/`error:` stderr lines (at most [`SUMMARY_MAX_LINES`]) joined with `; `, falling
+    /// back to [`Self::failure_text`] when there are none. URL credentials are redacted over the
+    /// complete text *before* it is bounded to [`SUMMARY_MAX_CHARS`], so a cut can never leave a
+    /// fragment of a secret behind. Mention neutralization is the caller's job (`src/git` stays
+    /// forge-free).
+    pub fn failure_summary(&self) -> String {
+        if self.timed_out || self.stopped {
+            return self.failure_text();
+        }
+        let selected: Vec<&str> = self
+            .stderr
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("fatal:") || l.starts_with("error:"))
+            .take(SUMMARY_MAX_LINES)
+            .collect();
+        let text = if selected.is_empty() {
+            self.failure_text()
+        } else {
+            selected.join("; ")
+        };
+        bound_chars(&redact_url_credentials(&text), SUMMARY_MAX_CHARS)
+    }
+}
+
+/// Maximum `fatal:`/`error:` lines kept by [`BoundedOutput::failure_summary`].
+pub const SUMMARY_MAX_LINES: usize = 3;
+/// Character bound (before the `…` marker) of [`BoundedOutput::failure_summary`].
+pub const SUMMARY_MAX_CHARS: usize = 300;
+
+/// Replace the userinfo of every `scheme://<userinfo>@` with `***`.
+///
+/// userinfo is the maximal run of non-`/`, non-whitespace characters after `://` up to the
+/// *last* `@` before the next `/` or whitespace (so `u:p@ss@h` redacts `u:p@ss`).
+pub fn redact_url_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("://") {
+        let (head, tail) = rest.split_at(idx + 3);
+        out.push_str(head);
+        let authority_end = tail
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let authority = &tail[..authority_end];
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                rest = &tail[at..];
+            }
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Cap `text` at `max` chars on a char boundary, appending `…` when cut.
+pub fn bound_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
 }
 
 /// A [`WorktreeLock`] handed to the spawned child: the child inherits the fd (the executor's copy
@@ -598,5 +664,103 @@ mod tests {
         let small = Capture::new(1024);
         small.push(b"hello");
         assert_eq!(small.render(), "hello");
+    }
+
+    fn failed(stderr: &str) -> BoundedOutput {
+        BoundedOutput {
+            code: Some(128),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            timed_out: false,
+            stopped: false,
+            pid: 1,
+        }
+    }
+
+    #[test]
+    fn failure_summary_prefers_fatal_lines() {
+        let o = failed(
+            "warning: something minor\n\
+             fatal: '/nonexistent.git' does not appear to be a git repository\n\
+             fatal: Could not read from remote repository.\n\
+             \n\
+             Please make sure you have the correct access rights\n\
+             and the repository exists.\n",
+        );
+        let s = o.failure_summary();
+        assert_eq!(
+            s,
+            "fatal: '/nonexistent.git' does not appear to be a git repository; \
+             fatal: Could not read from remote repository."
+        );
+        assert!(!s.contains("repository exists."));
+        // `failure_text` is unchanged for its other callers.
+        assert_eq!(o.failure_text(), "and the repository exists.");
+
+        let many = failed("error: a\nerror: b\nfatal: c\nfatal: d\n");
+        assert_eq!(many.failure_summary(), "error: a; error: b; fatal: c");
+    }
+
+    #[test]
+    fn failure_summary_redacts_before_truncating() {
+        let o = failed("fatal: unable to access 'https://u:Zq9SECRETzq9@h/x': 403\n");
+        let s = o.failure_summary();
+        assert!(!s.contains("Zq9SECRETzq9"), "{s}");
+        assert!(s.contains("https://***@h/x"), "{s}");
+
+        // A credential straddling the 300-char cut leaves no fragment behind.
+        let secret = "Zq9S3CR3TabcdefghijklmnopqrstuvwxyzQ9Zq9";
+        assert_eq!(secret.len(), 40);
+        let pad = "x".repeat(280);
+        let o = failed(&format!("fatal: {pad} https://u:{secret}@h/x\n"));
+        let s = o.failure_summary();
+        assert!(s.chars().count() <= SUMMARY_MAX_CHARS + 1, "{}", s.len());
+        let chars: Vec<char> = secret.chars().collect();
+        for w in chars.windows(8) {
+            let w: String = w.iter().collect();
+            assert!(!s.contains(&w), "fragment {w} leaked: {s}");
+        }
+    }
+
+    #[test]
+    fn failure_summary_fallback_path() {
+        let o = failed("remote: https://u:Zq9SECRETzq9@h/x denied\n");
+        let s = o.failure_summary();
+        assert!(!s.contains("Zq9SECRETzq9"), "{s}");
+        assert_eq!(s, "remote: https://***@h/x denied");
+
+        let long = failed(&format!("remote: {}\n", "y".repeat(2048)));
+        let s = long.failure_summary();
+        assert!(s.chars().count() <= SUMMARY_MAX_CHARS + 1);
+        assert!(s.ends_with('…'));
+
+        assert_eq!(failed("").failure_summary(), "exit status 128");
+        let multibyte = failed(&format!("remote: {}\n", "é".repeat(400)));
+        assert_eq!(multibyte.failure_summary().chars().count(), 301);
+    }
+
+    #[test]
+    fn failure_summary_precedence() {
+        let mut o = failed("fatal: nope\n");
+        o.timed_out = true;
+        assert_eq!(o.failure_summary(), "timed out");
+        let mut o = failed("fatal: nope\n");
+        o.stopped = true;
+        assert_eq!(o.failure_summary(), "stopped");
+    }
+
+    #[test]
+    fn redact_url_credentials_cases() {
+        assert_eq!(redact_url_credentials("no url here"), "no url here");
+        assert_eq!(
+            redact_url_credentials("ssh://git@h:22/x and https://h/y"),
+            "ssh://***@h:22/x and https://h/y"
+        );
+        assert_eq!(
+            redact_url_credentials("https://u:p@ss@h/x"),
+            "https://***@h/x"
+        );
+        assert_eq!(redact_url_credentials("a https://u:p@h"), "a https://***@h");
+        assert_eq!(redact_url_credentials("trailing ://"), "trailing ://");
     }
 }

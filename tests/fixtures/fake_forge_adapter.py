@@ -20,6 +20,12 @@ Tests use these lines as barriers.
     {"action": "sleep", "ms": N}              pause the emitter
 The cursor is persisted atomically BEFORE acting on each line (a crash is never replayed).
 
+`--pre-merge-exec <shell>`: runs `sh -c <shell>` synchronously before answering each `pr.merge`
+(outside the state lock), so a test can mutate the Board while the RPC is outstanding. The hook's
+stdout/stderr are captured (never inherited: stdout is the protocol channel), every inherited
+`AB_*` variable is removed and `--pre-merge-env KEY=VALUE` pins the hook's environment (scratch
+repo, actor). A non-zero exit answers `pr.merge` with an upstream error naming the hook.
+
 Exits cleanly on `shutdown` or stdin EOF (unless --hung-teardown).
 """
 
@@ -183,6 +189,8 @@ def main():
     ap.add_argument("--hang-count", type=int, default=None)
     ap.add_argument("--emit-after-method")
     ap.add_argument("--merge-mode", default="merged", choices=["merged", "queued", "not_mergeable", "unknown_status", "omitted_status"])
+    ap.add_argument("--pre-merge-exec")
+    ap.add_argument("--pre-merge-env", action="append", default=[])
     ap.add_argument("--validate-fail", action="store_true")
     ap.add_argument("--hung-teardown", action="store_true")
     ap.add_argument("--pid-file")
@@ -224,6 +232,18 @@ def main():
         writer.send({"jsonrpc": "2.0", "method": method, "params": params})
         seq[0] += 1
         append_line(args.trace_file, {"emitted": method, "seq": seq[0]})
+
+    def run_pre_merge_hook():
+        """Returns None on success, else a short failure description."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AB_")}
+        for pair in args.pre_merge_env:
+            key, _, value = pair.partition("=")
+            env[key] = value
+        proc = subprocess.run(["sh", "-c", args.pre_merge_exec], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if proc.returncode != 0:
+            return f"pre-merge-exec exited {proc.returncode}: {proc.stderr.strip()[-500:]}"
+        return None
 
     def run_watch():
         cursor = args.events_cursor_file
@@ -321,6 +341,12 @@ def main():
                 pr = store.with_state(lambda d: find_pr(d, params))
                 result(rid, {"pr": pr, "diagnostics": []})
             elif method == "pr.merge":
+                if args.pre_merge_exec:
+                    failure = run_pre_merge_hook()
+                    if failure is not None:
+                        error(rid, ERR_UPSTREAM_ERROR, failure)
+                        continue
+
                 def do_merge(data):
                     pr = find_pr(data, params)
                     if pr is None:

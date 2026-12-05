@@ -2,11 +2,13 @@
 //! deduplication, and ownership-guarded writes for Supervisor-originated forge routing.
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 
+use super::finalize::ApprovalContext;
 use super::lifecycle::supervisor_guard_tx;
 use super::queries::row_to_build;
-use super::{Board, Build, PostOptions, now_rfc3339};
+use super::{Board, Build, PostOptions, normalize_channel_id, now_rfc3339};
 
 /// Result of a write that a Supervisor thread performs under its ownership guard (B3).
 ///
@@ -71,6 +73,124 @@ pub struct ForgePost {
     pub options: PostOptions,
 }
 
+/// The PR a build names (`pr_url`, `pr_number`): what a `pr.merge` request was built from, and
+/// the queued-merge marker's identity (forge.md §5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PrIdentity {
+    pub url: Option<String>,
+    pub number: Option<i64>,
+}
+
+impl PrIdentity {
+    pub fn of(build: &Build) -> Self {
+        Self {
+            url: build.pr_url.clone(),
+            number: build.pr_number,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.url.is_none() && self.number.is_none()
+    }
+
+    /// True when `current` still names the PR `self` named: `self` is non-empty and every field
+    /// `self` has is present and equal in `current`. `current` may have *gained* a field (an
+    /// explicit `--pr-number` completing a numberless URL, or a forge observation filling a
+    /// gap); a field that changed or disappeared (relink, clear, or an observation that
+    /// replaced it) does not name the same PR.
+    pub fn still_names(&self, current: &PrIdentity) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let url_ok = self.url.is_none() || self.url == current.url;
+        let number_ok = self.number.is_none() || self.number == current.number;
+        url_ok && number_ok
+    }
+
+    /// `PR #n`, `PR <url>` (mentions neutralized), or `no PR`.
+    pub fn label(&self) -> String {
+        match (self.number, self.url.as_deref()) {
+            (Some(n), _) => format!("PR #{n}"),
+            (None, Some(url)) => format!("PR {}", crate::forge::ForgeText(url)),
+            (None, None) => "no PR".to_string(),
+        }
+    }
+}
+
+/// `builds.merge_approval_json` as written by [`Board::record_merge_queued`]: the plain
+/// [`ApprovalContext`] plus the identity of the PR the queued notice was posted for.
+/// `ApprovalContext` ignores unknown keys, so every other reader (and the finalization journal
+/// transfer) drops `queued_pr`.
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct QueuedApprovalRecord {
+    #[serde(flatten)]
+    approval: ApprovalContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queued_pr: Option<PrIdentity>,
+}
+
+impl QueuedApprovalRecord {
+    /// Parses a stored approval; legacy or unparsable JSON yields `None` (fail open).
+    fn parse(raw: Option<&str>) -> Option<Self> {
+        raw.and_then(|j| serde_json::from_str(j).ok())
+    }
+}
+
+/// Inputs to [`Board::record_merge_queued`].
+#[derive(Debug, Clone, Copy)]
+pub struct QueuedMergeRequest<'a> {
+    pub build_id: &'a str,
+    pub actor: &'a str,
+    pub head_sha: &'a str,
+    pub approval: &'a ApprovalContext,
+    /// The PR identity `PrMergeParams` was built from.
+    pub requested: &'a PrIdentity,
+    /// Notices posted (author = `actor`) in the same transaction, only on a fresh record.
+    pub notices: &'a [ForgePost],
+}
+
+/// Result of [`Board::record_merge_queued`].
+#[derive(Debug, Clone)]
+pub enum QueuedMergeOutcome {
+    /// Recorded and the notices were posted.
+    Recorded(Build),
+    /// Recorded (latest approval wins), but the same PR was already queued at the same SHA:
+    /// no notices were posted.
+    AlreadyQueued(Build),
+    /// The build no longer names the requested PR (relinked or cleared while `pr.merge` was
+    /// in flight). Nothing was written.
+    Stale { current: PrIdentity },
+}
+
+/// `builds.merge_approval_json` for `build_id` (`None` when unset or the row is missing).
+fn approval_json_tx(tx: &Transaction<'_>, build_id: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT merge_approval_json FROM builds WHERE id = ?1",
+            params![build_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Clears the queued-PR marker in `merge_approval_json` (keeping the approval) after the build's
+/// PR identity changed, so the next queued result for the new PR posts its notice.
+fn invalidate_queued_marker_tx(tx: &Transaction<'_>, build: &Build) -> Result<()> {
+    let raw = approval_json_tx(tx, &build.id)?;
+    let Some(mut rec) = QueuedApprovalRecord::parse(raw.as_deref()) else {
+        return Ok(());
+    };
+    if rec.queued_pr.take().is_none() {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE builds SET merge_approval_json = ?2 WHERE id = ?1",
+        params![build.id, serde_json::to_string(&rec)?],
+    )?;
+    Ok(())
+}
+
 impl Board {
     /// Links, relinks or clears a build's PR (CLI only; authorized by actor checks).
     ///
@@ -96,6 +216,7 @@ impl Board {
                      WHERE id = ?1",
                     params![existing.id, now],
                 )?;
+                invalidate_queued_marker_tx(&tx, &existing)?;
             }
             PrLinkUpdate::Set { url, number } => {
                 if url.is_none() && number.is_none() {
@@ -104,8 +225,15 @@ impl Board {
                 let (new_url, new_number) = match url {
                     Some(u) => (Some(u), number),
                     None => {
-                        // Number-only relink keeps the URL only when it still names this number.
-                        let keep_url = existing.pr_number == number;
+                        // Number-only relink keeps the URL when it still names this number: the
+                        // same number, or a numberless link whose URL names no other number (the
+                        // explicit number completes it). A URL naming a different number is stale.
+                        let keep_url = existing.pr_number == number
+                            || (existing.pr_number.is_none()
+                                && existing.pr_url.as_deref().is_some_and(|u| {
+                                    crate::forge::parse_pr_number(u)
+                                        .is_none_or(|n| Some(n) == number)
+                                }));
                         (
                             if keep_url {
                                 existing.pr_url.clone()
@@ -125,6 +253,7 @@ impl Board {
                          WHERE id = ?1",
                         params![existing.id, new_url, new_number, now],
                     )?;
+                    invalidate_queued_marker_tx(&tx, &existing)?;
                 } else {
                     tx.execute(
                         "UPDATE builds
@@ -358,40 +487,90 @@ impl Board {
 
     /// Records a queued forge merge (auto-merge / merge queue): approver, verified SHA and time,
     /// and `stage = 'merging'`. The build stays active until `event.pr_merged` finalizes it.
+    ///
+    /// Runs in one `BEGIN IMMEDIATE` transaction (forge.md §5.2):
+    /// - if the row no longer names `req.requested` (relinked or cleared while `pr.merge` was in
+    ///   flight) nothing is written and the result is [`QueuedMergeOutcome::Stale`];
+    /// - otherwise the approval is written (latest wins) with the queued-PR marker, and
+    ///   `req.notices` are posted in the same transaction unless the same PR was already queued
+    ///   at the same SHA while still `merging` and not closed ([`QueuedMergeOutcome::AlreadyQueued`]).
+    ///
+    /// A notice whose channel does not exist is skipped; any other insert error rolls back the
+    /// whole record, so the marker never commits without its notices.
     pub fn record_merge_queued(
         &mut self,
-        build_id: &str,
-        actor: &str,
-        head_sha: &str,
-        approval: &super::finalize::ApprovalContext,
-    ) -> Result<Build> {
-        let approval_json = serde_json::to_string(approval)?;
+        req: &QueuedMergeRequest<'_>,
+    ) -> Result<QueuedMergeOutcome> {
         let tx = self.write_tx()?;
         let now = now_rfc3339();
-        let n = tx.execute(
+        let row = tx
+            .query_row(
+                "SELECT * FROM builds WHERE id = ?1",
+                params![req.build_id],
+                row_to_build,
+            )
+            .optional()?
+            .filter(|b| !matches!(b.status.as_str(), "merged" | "aborted"));
+        let Some(row) = row else {
+            bail!(
+                "cannot record queued merge: build `{}` is missing or already finished",
+                req.build_id
+            );
+        };
+        let current = PrIdentity::of(&row);
+        if !req.requested.still_names(&current) {
+            // Dropping `tx` rolls back; nothing was written.
+            return Ok(QueuedMergeOutcome::Stale { current });
+        }
+        let stored = approval_json_tx(&tx, &row.id)?;
+        let already_queued = QueuedApprovalRecord::parse(stored.as_deref())
+            .is_some_and(|rec| rec.queued_pr.as_ref() == Some(&current))
+            && row.merge_approved_sha.as_deref() == Some(req.head_sha)
+            && row.stage == "merging"
+            && row.pr_state.as_deref() != Some("closed");
+        let approval_json = serde_json::to_string(&QueuedApprovalRecord {
+            approval: req.approval.clone(),
+            queued_pr: Some(current),
+        })?;
+        tx.execute(
             "UPDATE builds
              SET merge_approved_by = ?2, merge_approved_sha = ?3, merge_approved_at = ?4,
                  merge_approval_json = ?5, stage = 'merging', updated_at = ?4
-             WHERE id = ?1 AND status NOT IN ('merged', 'aborted')",
-            params![build_id, actor, head_sha, now, approval_json],
+             WHERE id = ?1",
+            params![row.id, req.actor, req.head_sha, now, approval_json],
         )?;
-        if n == 0 {
-            bail!("cannot record queued merge: build `{build_id}` is missing or already finished");
+        if !already_queued {
+            for post in req.notices {
+                if Self::get_channel_tx(&tx, &normalize_channel_id(&post.channel))?.is_none() {
+                    continue;
+                }
+                Self::post_message_with_options_tx(
+                    &tx,
+                    &post.channel,
+                    None,
+                    req.actor,
+                    &post.body,
+                    &[],
+                    post.options,
+                    &now,
+                )?;
+            }
         }
         let build = tx.query_row(
             "SELECT * FROM builds WHERE id = ?1",
-            params![build_id],
+            params![row.id],
             row_to_build,
         )?;
         tx.commit()?;
-        Ok(build)
+        Ok(if already_queued {
+            QueuedMergeOutcome::AlreadyQueued(build)
+        } else {
+            QueuedMergeOutcome::Recorded(build)
+        })
     }
 
     /// The approval recorded by [`Board::record_merge_queued`], if any.
-    pub fn queued_merge_approval(
-        &self,
-        build_id: &str,
-    ) -> Result<Option<super::finalize::ApprovalContext>> {
+    pub fn queued_merge_approval(&self, build_id: &str) -> Result<Option<ApprovalContext>> {
         queued_merge_approval_conn(&self.conn, build_id)
     }
 }
@@ -401,7 +580,7 @@ impl Board {
 pub(crate) fn queued_merge_approval_conn(
     conn: &rusqlite::Connection,
     build_id: &str,
-) -> Result<Option<super::finalize::ApprovalContext>> {
+) -> Result<Option<ApprovalContext>> {
     let raw: Option<Option<String>> = conn
         .query_row(
             "SELECT merge_approval_json FROM builds WHERE id = ?1",
@@ -411,7 +590,7 @@ pub(crate) fn queued_merge_approval_conn(
         .optional()?;
     Ok(raw
         .flatten()
-        .and_then(|j| serde_json::from_str::<super::finalize::ApprovalContext>(&j).ok()))
+        .and_then(|j| serde_json::from_str::<ApprovalContext>(&j).ok()))
 }
 
 #[cfg(test)]
@@ -681,22 +860,539 @@ mod tests {
             receipt_id: Some("vfy_1".into()),
             ..Default::default()
         };
-        let q = board
-            .record_merge_queued(&a.id, "director", "sha1", &approval)
+        let requested = PrIdentity::default();
+        // An empty requested identity never names the row's PR: stale, nothing written.
+        let stale = board
+            .record_merge_queued(&QueuedMergeRequest {
+                build_id: &a.id,
+                actor: "director",
+                head_sha: "sha1",
+                approval: &approval,
+                requested: &requested,
+                notices: &[],
+            })
             .unwrap();
+        assert!(matches!(stale, QueuedMergeOutcome::Stale { .. }));
+        let a = link(
+            &mut board,
+            "a",
+            Some("https://github.com/o/r/pull/1"),
+            Some(1),
+        );
+        let q = record(&mut board, &a, &PrIdentity::of(&a), "sha1", &approval, &[]);
+        let QueuedMergeOutcome::Recorded(q) = q else {
+            panic!("{q:?}")
+        };
         assert_eq!(q.stage, "merging");
         assert_eq!(q.status, "active");
         assert_eq!(q.merge_approved_by.as_deref(), Some("director"));
         assert_eq!(q.merge_approved_sha.as_deref(), Some("sha1"));
+        // The queued-PR marker never leaks into the plain approval (or the journal).
         assert_eq!(
             board.queued_merge_approval(&a.id).unwrap(),
             Some(approval.clone())
         );
         assert!(
             board
-                .record_merge_queued("bld_missing", "d", "x", &approval)
+                .record_merge_queued(&QueuedMergeRequest {
+                    build_id: "bld_missing",
+                    actor: "d",
+                    head_sha: "x",
+                    approval: &approval,
+                    requested: &PrIdentity::of(&a),
+                    notices: &[],
+                })
                 .is_err()
         );
+    }
+
+    fn link(board: &mut Board, slug: &str, url: Option<&str>, number: Option<i64>) -> Build {
+        board
+            .set_build_pr(
+                slug,
+                PrLinkUpdate::Set {
+                    url: url.map(str::to_string),
+                    number,
+                },
+            )
+            .unwrap()
+    }
+
+    fn record(
+        board: &mut Board,
+        build: &Build,
+        requested: &PrIdentity,
+        sha: &str,
+        approval: &ApprovalContext,
+        notices: &[ForgePost],
+    ) -> QueuedMergeOutcome {
+        board
+            .record_merge_queued(&QueuedMergeRequest {
+                build_id: &build.id,
+                actor: "director",
+                head_sha: sha,
+                approval,
+                requested,
+                notices,
+            })
+            .unwrap()
+    }
+
+    fn notices_for(slug: &str, label: &str) -> Vec<ForgePost> {
+        let quiet = PostOptions {
+            suppress_lead_wake: true,
+            ..PostOptions::default()
+        };
+        ["merges".to_string(), format!("build-{slug}")]
+            .into_iter()
+            .map(|channel| ForgePost {
+                channel,
+                body: format!("{label} for `{slug}` queued for merge"),
+                options: quiet,
+            })
+            .collect()
+    }
+
+    fn queued_notice_count(board: &Board, label: &str) -> i64 {
+        board
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE body LIKE ?1",
+                params![format!("{label} for %queued for merge")],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn message_count(board: &Board) -> i64 {
+        board
+            .conn()
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// `(merge_approved_by, merge_approved_sha, merge_approval_json, stage)`.
+    fn approval_row(
+        board: &Board,
+        id: &str,
+    ) -> (Option<String>, Option<String>, Option<String>, String) {
+        board
+            .conn()
+            .query_row(
+                "SELECT merge_approved_by, merge_approved_sha, merge_approval_json, stage
+                 FROM builds WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn pr_identity_still_names_table() {
+        let id = |url: Option<&str>, number: Option<i64>| PrIdentity {
+            url: url.map(str::to_string),
+            number,
+        };
+        let a = Some("https://x/o/r/pull/1");
+        let b = Some("https://x/o/r/pull/2");
+        let cases = [
+            (id(a, Some(1)), id(a, Some(1)), true),
+            (id(a, None), id(a, Some(1)), true),
+            (id(None, Some(1)), id(a, Some(1)), true),
+            (id(a, Some(1)), id(a, Some(2)), false),
+            (id(a, Some(1)), id(b, Some(1)), false),
+            (id(a, None), id(b, None), false),
+            (id(a, Some(1)), id(None, Some(1)), false),
+            (id(a, Some(1)), id(None, None), false),
+            (id(None, None), id(None, None), false),
+            (id(None, None), id(a, Some(1)), false),
+        ];
+        for (requested, current, want) in cases {
+            assert_eq!(
+                requested.still_names(&current),
+                want,
+                "{requested:?} vs {current:?}"
+            );
+        }
+        assert_eq!(id(a, Some(7)).label(), "PR #7");
+        assert_eq!(
+            id(Some("https://x/@director"), None).label(),
+            "PR https://x/\u{FF20}director"
+        );
+        assert_eq!(id(None, None).label(), "no PR");
+    }
+
+    #[test]
+    fn record_merge_queued_dedupes_only_same_pr_same_sha() {
+        let (_tmp, mut board) = board();
+        build(&mut board, "a");
+        let approval = ApprovalContext {
+            receipt_id: Some("vfy_1".into()),
+            ..Default::default()
+        };
+        let a = link(
+            &mut board,
+            "a",
+            Some("https://github.com/o/r/pull/5"),
+            Some(5),
+        );
+        let req_a = PrIdentity::of(&a);
+        let na = notices_for("a", "PR #5");
+        let check_plain = |board: &Board| {
+            assert_eq!(
+                board.queued_merge_approval(&a.id).unwrap(),
+                Some(approval.clone()),
+                "(h) the marker never leaks into ApprovalContext"
+            );
+        };
+
+        // (a) first record posts both notices.
+        let out = record(&mut board, &a, &req_a, "s1", &approval, &na);
+        assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
+        assert_eq!(queued_notice_count(&board, "PR #5"), 2);
+        check_plain(&board);
+        // (b) same PR, same SHA: no new notice.
+        let out = record(&mut board, &a, &req_a, "s1", &approval, &na);
+        assert!(
+            matches!(out, QueuedMergeOutcome::AlreadyQueued(_)),
+            "{out:?}"
+        );
+        assert_eq!(queued_notice_count(&board, "PR #5"), 2);
+        check_plain(&board);
+        // (c) a new SHA re-arms.
+        let out = record(&mut board, &a, &req_a, "s2", &approval, &na);
+        assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
+        assert_eq!(queued_notice_count(&board, "PR #5"), 4);
+        // (d) a closed PR re-arms.
+        board
+            .apply_forge_pr_observation(
+                None,
+                &a.id,
+                &PrObservation {
+                    state: Some("closed"),
+                    ..PrObservation::default()
+                },
+            )
+            .unwrap();
+        let out = record(&mut board, &a, &req_a, "s2", &approval, &na);
+        assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
+        assert_eq!(queued_notice_count(&board, "PR #5"), 6);
+        check_plain(&board);
+
+        // (e) a sequential relink to B re-arms at the same SHA; a repeat dedupes.
+        let b = link(
+            &mut board,
+            "a",
+            Some("https://github.com/o/r/pull/6"),
+            Some(6),
+        );
+        let req_b = PrIdentity::of(&b);
+        let nb = notices_for("a", "PR #6");
+        let out = record(&mut board, &b, &req_b, "s2", &approval, &nb);
+        assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
+        assert_eq!(queued_notice_count(&board, "PR #6"), 2);
+        let out = record(&mut board, &b, &req_b, "s2", &approval, &nb);
+        assert!(
+            matches!(out, QueuedMergeOutcome::AlreadyQueued(_)),
+            "{out:?}"
+        );
+        assert_eq!(queued_notice_count(&board, "PR #6"), 2);
+        check_plain(&board);
+
+        // (f) clear then relink to the same PR re-arms.
+        board.set_build_pr("a", PrLinkUpdate::Clear).unwrap();
+        check_plain(&board);
+        let b = link(
+            &mut board,
+            "a",
+            Some("https://github.com/o/r/pull/6"),
+            Some(6),
+        );
+        let out = record(&mut board, &b, &req_b, "s2", &approval, &nb);
+        assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
+        assert_eq!(queued_notice_count(&board, "PR #6"), 4);
+
+        // (g) legacy JSON without `queued_pr` fails open.
+        board
+            .conn()
+            .execute(
+                "UPDATE builds SET merge_approval_json = ?2 WHERE id = ?1",
+                params![a.id, serde_json::to_string(&approval).unwrap()],
+            )
+            .unwrap();
+        let out = record(&mut board, &b, &req_b, "s2", &approval, &nb);
+        assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
+        assert_eq!(queued_notice_count(&board, "PR #6"), 6);
+        check_plain(&board);
+    }
+
+    #[test]
+    fn record_merge_queued_rejects_pr_relinked_during_rpc() {
+        let (_tmp, mut board) = board();
+        build(&mut board, "a");
+        let approval = ApprovalContext {
+            receipt_id: Some("vfy_1".into()),
+            ..Default::default()
+        };
+        // 1. A queued once at S0: the row is `merging` with marker A.
+        let a = link(
+            &mut board,
+            "a",
+            Some("https://github.com/o/r/pull/5"),
+            Some(5),
+        );
+        let req_a = PrIdentity::of(&a);
+        let out = record(
+            &mut board,
+            &a,
+            &req_a,
+            "s0",
+            &approval,
+            &notices_for("a", "PR #5"),
+        );
+        assert!(matches!(out, QueuedMergeOutcome::Recorded(_)));
+
+        // 2-3. The service snapshots A, then the build is relinked to B while `pr.merge(A)` is
+        // still outstanding.
+        let b = link(
+            &mut board,
+            "a",
+            Some("https://github.com/o/r/pull/6"),
+            Some(6),
+        );
+        let before = approval_row(&board, &a.id);
+        let messages_before = message_count(&board);
+
+        // 4. A's queued result is stale: nothing written, nothing posted.
+        let newer = ApprovalContext {
+            receipt_id: Some("vfy_2".into()),
+            ..Default::default()
+        };
+        let out = record(
+            &mut board,
+            &a,
+            &req_a,
+            "s1",
+            &newer,
+            &notices_for("a", "PR #5"),
+        );
+        let QueuedMergeOutcome::Stale { current } = out else {
+            panic!("{out:?}")
+        };
+        assert_eq!(current, PrIdentity::of(&b));
+        assert_eq!(approval_row(&board, &a.id), before);
+        assert_eq!(message_count(&board), messages_before);
+
+        // 5. B's first approval at the same SHA is recorded and posted (not deduped).
+        let req_b = PrIdentity::of(&b);
+        let nb = notices_for("a", "PR #6");
+        let out = record(&mut board, &b, &req_b, "s1", &newer, &nb);
+        assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
+        assert_eq!(queued_notice_count(&board, "PR #6"), 2);
+        let out = record(&mut board, &b, &req_b, "s1", &newer, &nb);
+        assert!(
+            matches!(out, QueuedMergeOutcome::AlreadyQueued(_)),
+            "{out:?}"
+        );
+
+        // 6a. Clear during the "RPC": stale with an empty current identity.
+        board.set_build_pr("a", PrLinkUpdate::Clear).unwrap();
+        let before = approval_row(&board, &a.id);
+        let out = record(&mut board, &b, &req_b, "s2", &newer, &nb);
+        let QueuedMergeOutcome::Stale { current } = out else {
+            panic!("{out:?}")
+        };
+        assert!(current.is_empty());
+        assert_eq!(approval_row(&board, &a.id), before);
+
+        // 6b. An observation that only fills a gap (number on a URL-only link) still names the
+        // requested PR; the stored marker is the fuller identity.
+        let url_only = link(
+            &mut board,
+            "a",
+            Some("https://forge.example/x/review/abc"),
+            None,
+        );
+        let req_url = PrIdentity::of(&url_only);
+        board
+            .apply_forge_pr_observation(
+                None,
+                &a.id,
+                &PrObservation {
+                    number: Some(9),
+                    ..PrObservation::default()
+                },
+            )
+            .unwrap();
+        let out = record(&mut board, &url_only, &req_url, "s3", &newer, &[]);
+        let QueuedMergeOutcome::Recorded(row) = out else {
+            panic!("{out:?}")
+        };
+        let (_, _, json, _) = approval_row(&board, &a.id);
+        let stored: QueuedApprovalRecord = serde_json::from_str(&json.unwrap()).unwrap();
+        assert_eq!(stored.queued_pr, Some(PrIdentity::of(&row)));
+        assert_eq!(row.pr_number, Some(9));
+
+        // 6c. An observation that *replaces* a requested field (`obs.url.or(..)`) is stale.
+        let req_full = PrIdentity::of(&row);
+        board
+            .apply_forge_pr_observation(
+                None,
+                &a.id,
+                &PrObservation {
+                    url: Some("https://forge.example/x/review/other"),
+                    ..PrObservation::default()
+                },
+            )
+            .unwrap();
+        let before = approval_row(&board, &a.id);
+        let out = record(&mut board, &row, &req_full, "s4", &newer, &[]);
+        assert!(matches!(out, QueuedMergeOutcome::Stale { .. }), "{out:?}");
+        assert_eq!(approval_row(&board, &a.id), before);
+    }
+
+    #[test]
+    fn record_merge_queued_skips_missing_channel_but_commits_atomically() {
+        let (_tmp, mut board) = board();
+        build(&mut board, "a");
+        let a = link(&mut board, "a", None, Some(3));
+        let notices = vec![
+            ForgePost {
+                channel: "merges".into(),
+                body: "PR #3 for `a` queued for merge".into(),
+                options: PostOptions::default(),
+            },
+            ForgePost {
+                channel: "build-does-not-exist".into(),
+                body: "PR #3 for `a` queued for merge".into(),
+                options: PostOptions::default(),
+            },
+        ];
+        let out = record(
+            &mut board,
+            &a,
+            &PrIdentity::of(&a),
+            "s1",
+            &ApprovalContext::default(),
+            &notices,
+        );
+        assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
+        assert_eq!(queued_notice_count(&board, "PR #3"), 1);
+        let (_, sha, json, stage) = approval_row(&board, &a.id);
+        assert_eq!(sha.as_deref(), Some("s1"));
+        assert_eq!(stage, "merging");
+        assert!(json.unwrap().contains("queued_pr"));
+    }
+
+    #[test]
+    fn record_merge_queued_rolls_back_on_notice_insert_failure() {
+        let (_tmp, mut board) = board();
+        build(&mut board, "a");
+        let a = link(&mut board, "a", None, Some(3));
+        // Fail the *second* notice's insert (the build channel), after `#merges` succeeded.
+        board
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_build_notice BEFORE INSERT ON main.messages
+                 WHEN NEW.channel_id = 'build-a'
+                 BEGIN SELECT RAISE(ABORT, 'injected notice failure'); END;",
+            )
+            .unwrap();
+        let before = approval_row(&board, &a.id);
+        let messages_before = message_count(&board);
+        let err = board
+            .record_merge_queued(&QueuedMergeRequest {
+                build_id: &a.id,
+                actor: "director",
+                head_sha: "s1",
+                approval: &ApprovalContext::default(),
+                requested: &PrIdentity::of(&a),
+                notices: &notices_for("a", "PR #3"),
+            })
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("injected notice failure"),
+            "{err:#}"
+        );
+        assert_eq!(
+            message_count(&board),
+            messages_before,
+            "no notice committed"
+        );
+        assert_eq!(
+            approval_row(&board, &a.id),
+            before,
+            "no marker/stage committed"
+        );
+
+        // Once inserts work again the record (and both notices) commit together.
+        board
+            .conn()
+            .execute_batch("DROP TRIGGER temp.fail_build_notice")
+            .unwrap();
+        let out = record(
+            &mut board,
+            &a,
+            &PrIdentity::of(&a),
+            "s1",
+            &ApprovalContext::default(),
+            &notices_for("a", "PR #3"),
+        );
+        assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
+        assert_eq!(queued_notice_count(&board, "PR #3"), 2);
+    }
+
+    #[test]
+    fn number_only_relink_completes_numberless_url_but_drops_stale_one() {
+        let (_tmp, mut board) = board();
+        build(&mut board, "a");
+        link(
+            &mut board,
+            "a",
+            Some("https://forge.example/x/review/abc"),
+            None,
+        );
+        let b = link(&mut board, "a", None, Some(7));
+        assert_eq!(
+            b.pr_url.as_deref(),
+            Some("https://forge.example/x/review/abc")
+        );
+        assert_eq!(b.pr_number, Some(7));
+
+        link(&mut board, "a", Some("https://github.com/o/r/pull/5"), None);
+        let b = board.set_build_pr("a", PrLinkUpdate::Clear).unwrap();
+        assert!(!b.has_pr());
+        link(&mut board, "a", Some("https://github.com/o/r/pull/5"), None);
+        let b = link(&mut board, "a", None, Some(6));
+        assert_eq!(b.pr_url, None, "a URL naming #5 is stale for #6");
+        assert_eq!(b.pr_number, Some(6));
+
+        link(&mut board, "a", Some("https://github.com/o/r/pull/5"), None);
+        let b = link(&mut board, "a", None, Some(5));
+        assert_eq!(b.pr_url.as_deref(), Some("https://github.com/o/r/pull/5"));
+        assert_eq!(b.pr_number, Some(5));
+
+        // An explicit different number on a numbered link still drops the URL.
+        let b = link(&mut board, "a", None, Some(8));
+        assert_eq!(b.pr_url, None);
+        assert_eq!(b.pr_number, Some(8));
+    }
+
+    #[test]
+    fn pr_label_marks_local_landing() {
+        let (_tmp, mut board) = board();
+        build(&mut board, "a");
+        let b = link(&mut board, "a", None, Some(99));
+        assert_eq!(b.pr_label().as_deref(), Some("PR #99 [open]"));
+        let mut merged = b.clone();
+        merged.status = "merged".into();
+        assert_eq!(
+            merged.pr_label().as_deref(),
+            Some("PR #99 [open; landed locally]")
+        );
+        merged.pr_state = Some("merged".into());
+        assert_eq!(merged.pr_label().as_deref(), Some("PR #99 [merged]"));
+        assert_eq!(merged.pr_inline_label().as_deref(), Some("PR #99 merged"));
     }
 
     fn seed_legacy_builds_db(db_path: &std::path::Path) {

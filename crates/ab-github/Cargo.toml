@@ -12,6 +12,7 @@ publish = false
 test-support = []
 
 [dependencies]
+ab-ticket-protocol = { path = "../ab-ticket-protocol" }
 http = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = "1"

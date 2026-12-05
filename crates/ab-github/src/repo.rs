@@ -11,6 +11,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::str::FromStr;
 
+use ab_ticket_protocol::repo_slug::{split_repo_slug, valid_name, valid_owner};
+
 use crate::sys::CommandRunner;
 
 const CONFIG_HINT: &str = "set `[tickets.github].repo` / `[forge.github].repo` to `owner/name`";
@@ -43,47 +45,13 @@ impl FromStr for RepoSlug {
 
     /// Parses an override value. The rejected value is never echoed.
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let invalid = |problem| RepoError::InvalidOverride { problem };
-        let value = raw.trim();
-        if value.is_empty() {
-            return Err(invalid(OverrideProblem::Empty));
-        }
-        let (owner, name) = match value.matches('/').count() {
-            0 => return Err(invalid(OverrideProblem::MissingSlash)),
-            1 => value.split_once('/').expect("one slash"),
-            _ => return Err(invalid(OverrideProblem::TooManySlashes)),
-        };
-        if !valid_owner(owner) {
-            return Err(invalid(OverrideProblem::InvalidOwner));
-        }
-        let name = name.strip_suffix(".git").unwrap_or(name);
-        if name == "." || name == ".." {
-            return Err(invalid(OverrideProblem::DotName));
-        }
-        if !valid_name(name) {
-            return Err(invalid(OverrideProblem::InvalidName));
-        }
+        let (owner, name) =
+            split_repo_slug(raw).map_err(|problem| RepoError::InvalidOverride { problem })?;
         Ok(Self {
             owner: owner.to_owned(),
             name: name.to_owned(),
         })
     }
-}
-
-fn valid_owner(owner: &str) -> bool {
-    !owner.is_empty()
-        && owner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// A validated remote host: a strict lowercase DNS name, a dotted IPv4
@@ -245,29 +213,8 @@ impl fmt::Display for OriginFailure {
     }
 }
 
-/// What was wrong with an `owner/name` override.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OverrideProblem {
-    Empty,
-    MissingSlash,
-    TooManySlashes,
-    InvalidOwner,
-    InvalidName,
-    DotName,
-}
-
-impl fmt::Display for OverrideProblem {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Empty => "empty value",
-            Self::MissingSlash => "missing `/`",
-            Self::TooManySlashes => "more than one `/`",
-            Self::InvalidOwner => "invalid owner",
-            Self::InvalidName => "invalid name",
-            Self::DotName => "name cannot be `.` or `..`",
-        })
-    }
-}
+/// What was wrong with an `owner/name` override (shared with the host's config validation).
+pub use ab_ticket_protocol::repo_slug::RepoSlugProblem as OverrideProblem;
 
 /// Repository resolution failure. Every field is an enum or a [`SafeHost`],
 /// so `Display` and `Debug` never contain remote or override text.

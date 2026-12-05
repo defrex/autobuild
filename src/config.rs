@@ -767,6 +767,19 @@ pub struct ResolvedRoleRunner {
     pub args: Vec<String>,
 }
 
+/// `[tickets.github].repo` / `[forge.github].repo` must be a GitHub `owner/name` (optional
+/// `.git`), checked before any adapter is spawned. Errors name the key and the classified
+/// problem but never echo the value: a misplaced secret must not reach logs or the Board.
+fn validate_github_repo(key: &str, repo: &str) -> Result<()> {
+    if repo.is_empty() || repo != repo.trim() {
+        bail!("autobuild.toml: {key} must be a non-empty, trimmed `owner/name`");
+    }
+    if let Err(problem) = ab_ticket_protocol::repo_slug::split_repo_slug(repo) {
+        bail!("autobuild.toml: {key} is not a valid `owner/name` ({problem})");
+    }
+    Ok(())
+}
+
 impl Config {
     pub(crate) fn from_toml_bytes(bytes: &[u8], path: &Path) -> Result<Self> {
         let raw = std::str::from_utf8(bytes)
@@ -877,12 +890,8 @@ impl Config {
                 "autobuild.toml: tickets.ready_assignee must be non-empty and trimmed (got `{a}`)"
             );
         }
-        if let Some(repo) = &self.tickets.github.repo
-            && (repo.is_empty() || repo != repo.trim())
-        {
-            bail!(
-                "autobuild.toml: tickets.github.repo must be non-empty and trimmed (got `{repo}`)"
-            );
+        if let Some(repo) = &self.tickets.github.repo {
+            validate_github_repo("tickets.github.repo", repo)?;
         }
         for (state_key, label_val) in &self.tickets.github.state_labels {
             if label_val.is_empty() || label_val != label_val.trim() {
@@ -962,10 +971,8 @@ impl Config {
                 forge.github.merge_method
             );
         }
-        if let Some(repo) = &forge.github.repo
-            && (repo.is_empty() || repo != repo.trim())
-        {
-            bail!("autobuild.toml: forge.github.repo must be non-empty and trimmed (got `{repo}`)");
+        if let Some(repo) = &forge.github.repo {
+            validate_github_repo("forge.github.repo", repo)?;
         }
         Ok(())
     }
@@ -2037,6 +2044,53 @@ health_check_interval_seconds = 60
             let err = format!("{:#}", parse_cfg(raw).unwrap_err());
             assert!(err.contains(needle), "{raw}: {err}");
             assert!(err.contains("autobuild.toml: forge."), "{raw}: {err}");
+        }
+    }
+
+    #[test]
+    fn github_repo_slugs_validated_before_adapter() {
+        for (section, key) in [
+            ("tickets.github", "tickets.github.repo"),
+            ("forge.github", "forge.github.repo"),
+        ] {
+            let cfg = |repo: &str| parse_cfg(&format!("[{section}]\nrepo = {repo:?}\n"));
+            for (repo, problem) in [
+                ("o", "missing `/`"),
+                ("a/b/c", "more than one `/`"),
+                ("o_x/n", "invalid owner"),
+                ("o/..", "name cannot be `.` or `..`"),
+                ("o/n!", "invalid name"),
+            ] {
+                let err = format!("{:#}", cfg(repo).unwrap_err());
+                assert!(err.contains(key), "{repo}: {err}");
+                assert!(err.contains(problem), "{repo}: {err}");
+                assert!(err.contains("is not a valid `owner/name`"), "{repo}: {err}");
+            }
+            for repo in ["o/r", "o/r.git", "my-org/re.po_x"] {
+                cfg(repo).unwrap_or_else(|e| panic!("{key}={repo}: {e:#}"));
+            }
+        }
+    }
+
+    #[test]
+    fn github_repo_errors_never_echo_value() {
+        for (section, key) in [
+            ("tickets.github", "tickets.github.repo"),
+            ("forge.github", "forge.github.repo"),
+        ] {
+            for repo in [
+                "ghp_Zq9SECRETzq9",
+                "o/Zq9SECRETzq9!",
+                "a/b/Zq9SECRETzq9",
+                " Zq9SECRETzq9/x",
+                "",
+            ] {
+                let raw = format!("[{section}]\nrepo = {repo:?}\n");
+                let err = format!("{:#}", parse_cfg(&raw).unwrap_err());
+                assert!(!err.contains("Zq9SECRETzq9"), "{key}={repo:?}: {err}");
+                assert!(err.contains(key), "{key}={repo:?}: {err}");
+                assert!(err.contains("owner/name"), "{key}={repo:?}: {err}");
+            }
         }
     }
 

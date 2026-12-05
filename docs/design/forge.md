@@ -45,6 +45,8 @@ poll_interval_seconds = 30         # hint passed to polling adapters (e.g. githu
 - `merge_policy` must be `"director"` or `"human"` (default `"director"`). It is an **advisory SOP hint** surfaced in Director and Lead prompt context — never a hard lock preventing a human or Director from adapting.
 - `poll_interval_seconds` must be `>= 5` (validated in `Config::validate`).
 - `[forge.github].merge_method` must be one of `"auto"`, `"merge"`, `"squash"`, `"rebase"`.
+- `[forge.github].repo` must match `owner/name` (owner `[A-Za-z0-9-]+`, name `[A-Za-z0-9._-]+`, not `.`/`..`, optional `.git`). It is checked in `Config::validate` (so `ab up`, hot reload, `ab init --validate` and short-lived clients refuse it before any adapter is spawned). Errors name the key and the problem (e.g. `forge.github.repo is not a valid `owner/name` (more than one `/`)`) but never echo the value.
+- `provider = "github"` and `[tickets] source = "github"` share one companion-binary lookup (`AdapterCommand::companion`) and one argv-override check (`AdapterCommand::from_argv`).
 - Unknown-key warnings (`config_warnings_from_bytes`) recognize `[forge]` and `[forge.github]` and emit clear hints for unrecognized keys.
 
 ---
@@ -58,11 +60,11 @@ Migrated online in a `BEGIN IMMEDIATE` transaction with backward-compatible `NUL
 - `pr_number INTEGER` — Optional forge-native PR number (e.g., `42`), parsed automatically from standard URLs when `--pr <url>` is given or populated by forge events.
 - `pr_state TEXT CHECK (pr_state IS NULL OR pr_state IN ('draft', 'open', 'merged', 'closed'))` — Cached last-observed PR state.
 - `pr_head_sha TEXT` — Cached last-observed PR head commit SHA from the forge.
-- `merge_approval_json TEXT` — JSON approval context (receipt, verify waiver, `--allow-active-children` override) recorded when `pr.merge` returns `queued`; transferred into the finalization journal by the landing commit (§5.1).
+- `merge_approval_json TEXT` — JSON approval context (receipt, verify waiver, `--allow-active-children` override) recorded when `pr.merge` returns `queued`; transferred into the finalization journal by the landing commit (§5.1). The row may also carry a `queued_pr: { url, number }` key: the identity of the PR the queued notice was posted for. Only the queued-notice dedupe (§5.2) reads it; relinking or clearing the PR drops it, and the journal transfer drops it (the journal's `approval_context_json` is the plain approval).
 
-`ab build update` adds:
+`ab build update` adds (the human-readable output echoes the result as `pr: PR #n [state]` or `pr: cleared`):
 - `--pr <url>` (parses `pr_number` when recognizable; sets `pr_state = 'open'` if previously `NULL`)
-- `--pr-number <n>` (optional explicit number)
+- `--pr-number <n>` (optional explicit number). Given alone, it keeps the existing `pr_url` when the URL still names this PR: the existing `pr_number` equals `n`, or there is no existing number and the URL names no number (or names `n`). A URL naming a different number, or an existing different `pr_number`, is dropped as stale.
 - `--clear-pr` (clears `pr_url`, `pr_number`, `pr_state`, `pr_head_sha`)
 
 ### 3.2 Inbound Event Deduplication Table (`forge_events_seen`)
@@ -246,7 +248,7 @@ Local merges, immediate `pr.merge` landings, `event.pr_merged` auto-finalization
 One `BEGIN IMMEDIATE` transaction does all of the following:
 - CAS-marks the Build `merged` (`status NOT IN ('merged','aborted')` picks exactly one committer when a CLI and an event race);
 - records `merge_approved_by/sha/at` with `COALESCE`, so a queued approver and its verified SHA survive `event.pr_merged`. External merges record `forge:<merged_by|external>` only when no approver was recorded;
-- sets `pr_state = 'merged'` when PR-backed;
+- sets `pr_state = 'merged'` only when the landing went through the forge (PR-backed: `forge_merge`, `forge_event`, or `merge_complete` with a PR or without `--force`). A `local_merge` leaves the cached PR state untouched, so a `--local` landing on a PR-linked build keeps e.g. `open`; the journal's `source = local_merge` is the authoritative record. `ab status` renders such a row as `PR #n open; landed locally`, and `ab build show` prints a journal-derived `landing:` line (`local merge (PR not merged on the forge)` or `forge (<source>)`). Limitations: builds landed locally before this rule keep `merged` (no backfill), and a relink or observation after finalization can mislead the `ab status` heuristic; the `landing:` line is authoritative;
 - releases `ticket:<id>` and `merge:<target_branch>`;
 - drains pending work: queued specialist jobs are cancelled, `lead:<slug>` wakes (including running-unstamped ones) are retired, and build timers are cancelled;
 - inserts the `build_finalizations` journal row.
@@ -397,15 +399,18 @@ Always enforces Director/User identity, no held orphaned turns, active-children 
   - Executes the existing local Git worktree merge ([`design/runtime.md`](runtime.md) §3) and `finalize_merged_build`.
 - **Forge PR merge path** — selected when `[forge].provider != "local"`, the build has a linked PR, and `--local` is not set:
   - Calls `pr.merge` on the forge adapter passing the verified local `HEAD` SHA as `head_sha`, plus resolved `method`, `auto_merge`, and `delete_branch`.
-  - If the remote PR head does not match `head_sha` (`-32007` `sha_mismatch`), fails cleanly with an actionable error telling the caller to push the verified commit (or re-verify after pulling remote changes).
+  - If the remote PR head does not match `head_sha` (`-32007` `sha_mismatch`), fails cleanly with an actionable error telling the caller to push the verified commit (or re-verify after pulling remote changes). The error names the remote head from `data.remote_head_sha`, else the cached `pr_head_sha` (`head <sha7> (last observed)`), else `head unknown`; only ASCII-hex values of 7–64 characters are used. It ends with `Adapter: <message>`, the adapter's own message (mentions neutralized, bounded to 300 characters).
   - If `pr.merge` returns `merged` or `already_merged`: runs `finalize_merged_build` immediately.
   - If `pr.merge` returns `queued` (GitHub auto-merge / Merge Queue): records `merge_approved_by`, `merge_approved_sha`, `merge_approved_at` and the full approval context (`builds.merge_approval_json`: receipt id, verify waiver and waiver actor, `--allow-active-children` actor and remaining children), sets stage `merging`, releases `merge:<target_branch>`, and posts to `#merges`; finalization runs automatically when `event.pr_merged` arrives. The finalization commit that lands the build (event or `ab merge complete`) moves the queued approval context into the journal's `approval_context_json` in the same transaction, so the once-only `#merges`/build notices carry the waiver and active-children suffixes of the approval that actually authorized the auto-merge.
+    - **Requested-PR identity.** The PR identity (`pr_url`, `pr_number`) is captured from the same snapshot that builds `PrMergeParams`. No Board transaction is held across the RPC. The queued result is recorded in one `BEGIN IMMEDIATE` transaction that first compares that identity with the current row: every field the request named must still be present and equal (the row may have *gained* a field, e.g. a number completing a URL-only link). If the build was relinked or cleared while `pr.merge` was in flight, nothing is written (no approval, stage, marker or notice) and `approve` fails with an error naming the requested PR and telling the operator to disable auto-merge on it if needed and re-approve the currently linked PR. A best-effort copy of that error is posted to `#merges` and `#build-<slug>` with the usual actor-based wake routing; the CLI error is authoritative.
+    - **Dedupe.** A repeat approval of the same PR at the same verified SHA while still `merging` (and not `closed`) re-calls `pr.merge` and re-records the approval (latest wins) but posts no new notice; the response keeps `outcome = queued` with a warning. Relinking or clearing the PR, a new SHA, or a closed PR re-arms it. Legacy or unparsable approval JSON counts as not queued (the notice is posted).
+    - **Delivery limits.** The queued marker and both notices commit in one Board transaction, so they land together or not at all; any notice insert error rolls the whole record back. This is not end-to-end exactly-once: a crash or error between the forge accepting `pr.merge` and that commit leaves the forge queued with nothing recorded on the Board. The next `approve` re-calls `pr.merge` (idempotent on the forge) and posts the notice only if it still returns `queued`; if the PR landed meanwhile it finalizes (`merged` / `already_merged`) instead. A notice whose channel does not exist is deliberately skipped.
   - Any other status (an unrecognized value, or a response with `status` omitted) **fails closed**: nothing is finalized, the build stays active with its ticket, worktree and branch intact, `merge:<target_branch>` is released, and the CLI returns a protocol error telling the operator to check the PR and use `ab merge complete` once it has landed. Only an explicit `merged` / `already_merged` confirms a landing.
 
 Additional rules:
 - **Held-turn guard (A12):** `merge_preflight` refuses when a turn on the build is held for reconciliation. It also refuses when the target is an active parent's branch and that parent has a held turn, since the local merge or the A6 sync writes the parent.
 - **`--method` / `--auto` on the local path (A10):** `--local` combined with either flag is a CLI conflict. When the local path is chosen implicitly (local provider, or no linked PR), the flags are ignored with a warning.
-- **Already merged:** on a build that is already `merged`, `approve` resumes an incomplete journal (`outcome = already_merged`, `resumed = true`) or reports the completed one. It never merges twice.
+- **Already merged:** on a build that is already `merged`, `approve` resumes an incomplete journal (`outcome = already_merged`, `resumed = true`) or reports the completed one as a successful no-op (exit 0, `outcome = already_merged`, `resumed = false`, SHA, kind and path from the journal; a pre-journal row reports `merged_sha: null`). The no-op posts nothing, takes no lease and runs no finalization. The Director/User check still applies. It never merges twice.
 - **JSON response (A9):** `merged_sha` is `null` for `queued` and for a forge landing with no known SHA. The response also carries `outcome` (`merged` | `queued` | `already_merged`), `path` (`local` | `forge`), `pr_number`, `merged_sha_kind`, `cleanup_deferred`, `resumed` and `warnings`.
 - **Local merge into a parent:** the local merge path takes the parent's `worktree-write:<parent>` lease and then the parent worktree `flock` (Unix). If the lock is held, it releases both the `merge:` and the parent lease and fails with an error naming the lock holder. The merge itself then delegates to `finalize_merged_build` ([runtime.md](runtime.md) §3).
 
@@ -420,7 +425,7 @@ Manual Director/User fallback for a PR that merged externally while `ab up` was 
 When `[forge].provider != "local"` and `<target_branch>` is not an active local integration branch (`ab/<parent>`):
 - `ab build start` performs a bounded, best-effort `git fetch origin <target_branch>`.
 - If `origin/<target_branch>` is strictly ahead of local `<target_branch>` (fast-forwardable), the new worktree roots from `origin/<target_branch>` (and local `<target_branch>` is fast-forwarded if not checked out dirty).
-- If `origin` is unreachable (offline / GitHub outage) or `<target_branch>` does not exist on `origin`, `ab build start` records a non-fatal warning and roots cleanly from local `<target_branch>`.
+- If `origin` is unreachable (offline / GitHub outage) or `<target_branch>` does not exist on `origin`, `ab build start` records a non-fatal warning and roots cleanly from local `<target_branch>`. The fetch failure cause is git's `fatal:`/`error:` lines (at most 3, falling back to the last stderr line), with URL credentials redacted, then bounded to 300 chars, and mentions neutralized.
 - Implementation details:
   - The fetch is bounded (§5.1.7, 20s) and writes only `refs/remotes/origin/<target_branch>`.
   - When `origin` is strictly ahead, a target that is not checked out is fast-forwarded with a CAS `update-ref`, and a clean checked-out target uses `merge --ff-only`. A dirty checkout is left behind, with a warning, and the worktree still roots from `origin/<target_branch>`.
@@ -486,7 +491,7 @@ Inside `ab-forge-github`, `watch.start` runs a background polling loop at `poll_
    - **Settle-first:** any pending check makes the aggregate `pending`, even when another check has already failed. So a failure is only reported once every check has settled, and a check that never settles keeps the build `pending` indefinitely. Otherwise any failure means `failed`, else `passed`.
    - A commit with no check runs and no statuses produces no event. The combined status `state` field is ignored.
    - Aggregation only runs on two **complete** chains. A page error yields a `ci_unavailable` diagnostic and no event.
-   - `failed_checks` is sorted by name and capped at 50. `summary` reads `N checks: a passed, b failed, c pending`.
+   - `failed_checks` is sorted by name and capped at 50. `summary` reads `N checks: a passed[, b failed][, c pending]`: `passed` is always shown (even `0`); `failed`/`pending` only when non-zero; `check` is singular when `N = 1` (e.g. `4 checks: 4 passed`, `2 checks: 0 passed, 1 failed, 1 pending`).
 4. **Reviews & comments.** The adapter fetches PR reviews (`GET .../pulls/{number}/reviews`), review comments (`GET .../pulls/{number}/comments`) and issue comments (`GET .../issues/{number}/comments`).
    - `event_id` is `review:<id>`, `review_comment:<id>` or `issue_comment:<id>`. Items are emitted in `(submitted_at | created_at, id)` order.
    - Review states map `APPROVED`, `CHANGES_REQUESTED` and `COMMENTED` to `approved`, `changes_requested` and `commented`.

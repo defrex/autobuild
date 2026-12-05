@@ -1095,17 +1095,34 @@ impl Build {
     }
 
     /// Compact PR label such as `PR #42 [open]` (or `PR <url> [open]` without a number).
+    ///
+    /// A merged build whose cached PR state is not `merged` landed locally (`--local`), so the
+    /// state reads e.g. `[open; landed locally]`. This is a heuristic over cached fields; the
+    /// finalization journal (`ab build show`'s `landing:` line) is authoritative.
     pub fn pr_label(&self) -> Option<String> {
-        if !self.has_pr() {
-            return None;
-        }
+        let (ident, state) = self.pr_label_parts()?;
+        Some(format!("PR {ident} [{state}]"))
+    }
+
+    /// [`Self::pr_label`] without brackets (`PR #42 open`), for bracketed status lines.
+    pub fn pr_inline_label(&self) -> Option<String> {
+        let (ident, state) = self.pr_label_parts()?;
+        Some(format!("PR {ident} {state}"))
+    }
+
+    fn pr_label_parts(&self) -> Option<(String, String)> {
         let ident = match (self.pr_number, self.pr_url.as_deref()) {
             (Some(n), _) => format!("#{n}"),
             (None, Some(url)) => url.to_string(),
             (None, None) => return None,
         };
         let state = self.pr_state.as_deref().unwrap_or("unknown");
-        Some(format!("PR {ident} [{state}]"))
+        let state = if self.status == "merged" && self.pr_state.as_deref() != Some("merged") {
+            format!("{state}; landed locally")
+        } else {
+            state.to_string()
+        };
+        Some((ident, state))
     }
 }
 

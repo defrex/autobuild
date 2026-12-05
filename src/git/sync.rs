@@ -47,6 +47,12 @@ impl FetchOutcome {
     }
 }
 
+/// User-facing cause of a failed fetch: git's `fatal:`/`error:` lines (credentials redacted,
+/// bounded) with `@` neutralized so remote-supplied text can never form a Board mention.
+fn fetch_failure_cause(o: &super::bounded::BoundedOutput) -> String {
+    crate::forge::neutralize_mentions(&o.failure_summary())
+}
+
 /// `git fetch --no-tags origin +refs/heads/<b>:refs/remotes/origin/<b>`, bounded.
 pub fn fetch_origin_branch(repo_root: &Path, branch: &str, opts: BoundedGit<'_>) -> FetchOutcome {
     let probe = run_git_bounded(
@@ -80,7 +86,7 @@ pub fn fetch_origin_branch(repo_root: &Path, branch: &str, opts: BoundedGit<'_>)
             {
                 FetchOutcome::MissingRemoteBranch
             } else {
-                FetchOutcome::Failed(o.failure_text())
+                FetchOutcome::Failed(fetch_failure_cause(&o))
             }
         }
         Err(e) => FetchOutcome::Failed(format!("{e:#}")),
@@ -323,4 +329,33 @@ pub fn sync_target_from_origin(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::bounded::BoundedOutput;
+
+    #[test]
+    fn fetch_failure_cause_neutralizes_mentions_on_both_paths() {
+        let out = |stderr: &str| BoundedOutput {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            timed_out: false,
+            stopped: false,
+            pid: 1,
+        };
+        for stderr in [
+            "remote: ping @director now\n",
+            "fatal: repo '@lead:other' not found\n",
+        ] {
+            let cause = fetch_failure_cause(&out(stderr));
+            assert!(!cause.contains('@'), "{cause}");
+            assert!(
+                crate::board::queries::parse_mentions(&cause).is_empty(),
+                "{cause}"
+            );
+        }
+    }
 }

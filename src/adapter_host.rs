@@ -66,6 +66,34 @@ pub struct AdapterCommand {
     pub args: Vec<String>,
 }
 
+impl AdapterCommand {
+    /// A companion binary (`ab-forge-github`, `ab-tickets-github`): `<stem><EXE_SUFFIX>` beside
+    /// `current_exe` when that is a file, else the bare name for a `PATH` lookup.
+    pub(crate) fn companion(stem: &str, current_exe: Option<&Path>) -> Self {
+        let bin_name = format!("{stem}{}", std::env::consts::EXE_SUFFIX);
+        let program = current_exe
+            .and_then(Path::parent)
+            .map(|dir| dir.join(&bin_name))
+            .filter(|sibling| sibling.is_file())
+            .unwrap_or_else(|| PathBuf::from(bin_name));
+        Self {
+            program,
+            args: Vec::new(),
+        }
+    }
+
+    /// A `[<key>]` argv override from `autobuild.toml`; element 0 must be a non-blank program.
+    pub(crate) fn from_argv(argv: &[String], key: &str) -> Result<Self> {
+        match argv.split_first() {
+            Some((program, args)) if !program.trim().is_empty() => Ok(Self {
+                program: PathBuf::from(program),
+                args: args.to_vec(),
+            }),
+            _ => bail!("autobuild.toml: {key} must contain a non-empty executable in element 0"),
+        }
+    }
+}
+
 /// Returned when a stop flag interrupts a short-lived session or a stop-aware wait.
 ///
 /// Callers detect it with `err.downcast_ref::<SessionStopped>()` and treat the operation as
@@ -1354,6 +1382,56 @@ mod tests {
     use super::*;
     use ab_ticket_protocol::InitializeResult;
     use tempfile::TempDir;
+
+    #[test]
+    fn companion_prefers_sibling_then_path() {
+        let tmp = TempDir::new().unwrap();
+        let exe = tmp.path().join("ab");
+        let bin = format!("ab-thing{}", std::env::consts::EXE_SUFFIX);
+        // No sibling yet: bare name for a PATH lookup.
+        assert_eq!(
+            AdapterCommand::companion("ab-thing", Some(&exe)),
+            AdapterCommand {
+                program: PathBuf::from(&bin),
+                args: Vec::new()
+            }
+        );
+        assert_eq!(
+            AdapterCommand::companion("ab-thing", None).program,
+            PathBuf::from(&bin)
+        );
+        // A directory with the companion's name is not a file.
+        std::fs::create_dir(tmp.path().join(&bin)).unwrap();
+        assert_eq!(
+            AdapterCommand::companion("ab-thing", Some(&exe)).program,
+            PathBuf::from(&bin)
+        );
+        std::fs::remove_dir(tmp.path().join(&bin)).unwrap();
+        std::fs::write(tmp.path().join(&bin), b"").unwrap();
+        assert_eq!(
+            AdapterCommand::companion("ab-thing", Some(&exe)).program,
+            tmp.path().join(&bin)
+        );
+    }
+
+    #[test]
+    fn from_argv_rejects_blank_program() {
+        for argv in [
+            vec![],
+            vec!["".to_string()],
+            vec!["  ".to_string(), "x".to_string()],
+        ] {
+            let err = AdapterCommand::from_argv(&argv, "forge.command").unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "autobuild.toml: forge.command must contain a non-empty executable in element 0"
+            );
+        }
+        let ok =
+            AdapterCommand::from_argv(&["py".into(), "a.py".into()], "tickets.command").unwrap();
+        assert_eq!(ok.program, PathBuf::from("py"));
+        assert_eq!(ok.args, vec!["a.py".to_string()]);
+    }
 
     static TEST_HOST: HostLabel = HostLabel {
         kind: "test adapter",

@@ -6,7 +6,7 @@ pub mod router;
 pub mod watch;
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ab_forge_protocol::{ForgeAdapterConfig, ForgeInitConfig, JsonRpcError, error_code_name};
 use anyhow::{Result, bail};
@@ -24,43 +24,22 @@ pub(crate) fn resolve_forge_command_with_exe(
     cfg: &ForgeConfig,
     current_exe: Option<&Path>,
 ) -> Result<Option<AdapterCommand>> {
-    let explicit = |cmd: &Vec<String>| -> Result<AdapterCommand> {
-        if cmd.is_empty() || cmd[0].trim().is_empty() {
-            bail!("autobuild.toml: forge.command must contain a non-empty executable in element 0");
-        }
-        Ok(AdapterCommand {
-            program: PathBuf::from(&cmd[0]),
-            args: cmd[1..].to_vec(),
-        })
-    };
     match cfg.provider.as_str() {
         "local" => Ok(None),
-        "github" => {
-            if let Some(cmd) = &cfg.command {
-                return explicit(cmd).map(Some);
-            }
-            let bin_name = format!("ab-forge-github{}", std::env::consts::EXE_SUFFIX);
-            if let Some(dir) = current_exe.and_then(|p| p.parent()) {
-                let sibling = dir.join(&bin_name);
-                if sibling.is_file() {
-                    return Ok(Some(AdapterCommand {
-                        program: sibling,
-                        args: Vec::new(),
-                    }));
-                }
-            }
-            Ok(Some(AdapterCommand {
-                program: PathBuf::from(bin_name),
-                args: Vec::new(),
-            }))
-        }
+        "github" => match &cfg.command {
+            Some(cmd) => AdapterCommand::from_argv(cmd, "forge.command").map(Some),
+            None => Ok(Some(AdapterCommand::companion(
+                "ab-forge-github",
+                current_exe,
+            ))),
+        },
         "command" => {
             let Some(cmd) = &cfg.command else {
                 bail!(
                     "autobuild.toml: forge.command is required when forge.provider = \"command\""
                 );
             };
-            explicit(cmd).map(Some)
+            AdapterCommand::from_argv(cmd, "forge.command").map(Some)
         }
         other => bail!(
             "autobuild.toml: forge.provider `{other}` is invalid (expected \"local\", \"github\", or \"command\")"
@@ -130,9 +109,13 @@ impl fmt::Display for ForgeText<'_> {
     }
 }
 
-/// Short SHA (first `n` chars) for notices.
+/// Short SHA (first `n` chars) for notices. Char-boundary safe, so adapter-supplied text can
+/// never panic the slice.
 pub fn short_sha(sha: &str, n: usize) -> &str {
-    &sha[..sha.len().min(n)]
+    match sha.char_indices().nth(n) {
+        Some((cut, _)) => &sha[..cut],
+        None => sha,
+    }
 }
 
 /// Definitive JSON-RPC error returned by a forge adapter.
@@ -201,6 +184,7 @@ impl std::error::Error for ForgeRpcError {}
 mod tests {
     use super::*;
     use crate::board::queries::parse_mentions;
+    use std::path::PathBuf;
 
     #[test]
     fn parse_pr_number_matrix() {
@@ -222,6 +206,15 @@ mod tests {
         for (url, want) in cases {
             assert_eq!(parse_pr_number(url), *want, "{url}");
         }
+    }
+
+    #[test]
+    fn short_sha_is_char_boundary_safe() {
+        assert_eq!(short_sha("0123456789abcdef", 7), "0123456");
+        assert_eq!(short_sha("abc", 7), "abc");
+        assert_eq!(short_sha("", 7), "");
+        assert_eq!(short_sha("éééééééééé", 7), "ééééééé");
+        assert_eq!(short_sha("ab😀cdefgh", 3), "ab😀");
     }
 
     #[test]

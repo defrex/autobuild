@@ -180,6 +180,11 @@ mod tests {
         let r = aggregate(&[], &[status(1, "s", "error", "t1")]).unwrap();
         assert_eq!(r.state, CiState::Failed);
         assert_eq!(r.failed[0].url.as_deref(), Some("https://st/1"));
+        assert_eq!(r.summary, "1 check: 0 passed, 1 failed");
+
+        // `check` is singular for N = 1 (forge.md §6.2).
+        let r = aggregate(&[run(1, "a", "completed", Some("success"))], &[]).unwrap();
+        assert_eq!(r.summary, "1 check: 1 passed");
 
         // Duplicate name: the highest id wins, across pages (order-free).
         let r = aggregate(

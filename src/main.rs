@@ -101,6 +101,51 @@ fn format_ticket_list_line(t: &Ticket) -> String {
     line
 }
 
+/// One `ab status` build row: `<slug> [status | stage | verify:… | turns:u/b[ | PR #n state]]
+/// <summary>[ BLOCKED: …]`. The PR sits inside the brackets so a summary that names the PR never
+/// repeats it next to the label.
+fn format_status_build_line(b: &autobuild::board::Build) -> String {
+    let blocked = b
+        .blocked_reason
+        .as_deref()
+        .map(|r| format!(" BLOCKED: {r}"))
+        .unwrap_or_default();
+    let pr = b
+        .pr_inline_label()
+        .map(|l| format!(" | {l}"))
+        .unwrap_or_default();
+    format!(
+        "{} [{} | {} | verify:{} | turns:{}/{}{pr}] {}{blocked}",
+        b.slug, b.status, b.stage, b.verify_status, b.turns_used, b.turns_budget, b.summary,
+    )
+}
+
+/// `ab build show`'s `landing:` line for a merged build: from the finalization journal's
+/// `source` when present (authoritative), else the cached-PR heuristic for pre-journal rows.
+fn landing_line(b: &autobuild::board::Build, source: Option<&str>) -> String {
+    use autobuild::board::finalize::FinalizeSource;
+    let local = || {
+        if b.has_pr() {
+            "local merge (PR not merged on the forge)".to_string()
+        } else {
+            "local merge".to_string()
+        }
+    };
+    match source {
+        Some(src) => match FinalizeSource::parse(src) {
+            Some(FinalizeSource::LocalMerge) => local(),
+            _ => format!("forge ({src})"),
+        },
+        None if b.has_pr() && b.pr_state.as_deref() == Some("merged") => {
+            "forge (no finalization journal)".to_string()
+        }
+        None if b.has_pr() => {
+            "local merge (PR not merged on the forge; no finalization journal)".to_string()
+        }
+        None => "local merge (no finalization journal)".to_string(),
+    }
+}
+
 /// `<id> <actor> <outcome>[ ↻ resumed from X]` for `ab status` / `ab build show`.
 fn format_turn_line(t: &TurnRun) -> String {
     let marker = t
@@ -462,24 +507,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     println!("  (none)");
                 }
                 for b in &res.builds {
-                    let blocked = b
-                        .blocked_reason
-                        .as_deref()
-                        .map(|r| format!(" BLOCKED: {r}"))
-                        .unwrap_or_default();
-                    let pr = b.pr_label().map(|l| format!(" {l}")).unwrap_or_default();
-                    println!(
-                        "  - {} [{} | {} | verify:{} | turns:{}/{}] {}{}{}",
-                        b.slug,
-                        b.status,
-                        b.stage,
-                        b.verify_status,
-                        b.turns_used,
-                        b.turns_budget,
-                        b.summary,
-                        blocked,
-                        pr
-                    );
+                    println!("  - {}", format_status_build_line(b));
                 }
                 println!(
                     "\nRunning turns: {} | Pending wakes: {} | Open tickets: {}",
@@ -782,9 +810,18 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                             line.push_str(&format!(" {url}"));
                         }
                         if let Some(head) = &b.pr_head_sha {
-                            line.push_str(&format!(" (head {})", &head[..head.len().min(7)]));
+                            line.push_str(&format!(
+                                " (head {})",
+                                autobuild::forge::short_sha(head, 7)
+                            ));
                         }
                         println!("{line}");
+                    }
+                    if b.status == "merged" {
+                        println!(
+                            "  landing: {}",
+                            landing_line(b, detail.landing_source.as_deref())
+                        );
                     }
                     println!("  summary: {}", b.summary);
                     if let Some(reason) = &b.blocked_reason {
@@ -823,6 +860,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 } else {
                     blocked.as_deref().map(Some)
                 };
+                let pr_set = pr.is_some() || pr_number.is_some();
                 let pr_arg = if clear_pr {
                     Some(autobuild::service::PrLinkArg::Clear)
                 } else if pr.is_some() || pr_number.is_some() {
@@ -848,6 +886,11 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         "Updated `{}` -> [{} | {}] {}",
                         b.slug, b.status, b.stage, b.summary
                     );
+                    if clear_pr {
+                        println!("  pr: cleared");
+                    } else if let Some(label) = b.pr_label().filter(|_| pr_set) {
+                        println!("  pr: {label}");
+                    }
                 }
             }
             BuildCmd::Budget { slug, add } => {
@@ -1236,6 +1279,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                             "Queued{pr} `{}` for merge into `{}`; finalization runs when the forge reports the merge",
                             res.build.slug, res.target_branch
                         ),
+                        "already_merged" if !res.resumed => {
+                            println!("`{}` is already merged and finalized", res.build.slug)
+                        }
                         _ => println!(
                             "Merged `{}`{pr} into `{}` at {}",
                             res.build.slug,
@@ -1328,4 +1374,67 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build(status: &str, summary: &str, pr: Option<(i64, &str)>) -> autobuild::board::Build {
+        let json = serde_json::json!({
+            "id": "bld_1", "slug": "feat", "ticket_id": null, "target_branch": "main",
+            "branch": "ab/feat", "worktree_path": "/tmp/feat", "status": status,
+            "stage": status, "summary": summary, "head_sha": null, "verify_receipt_id": null,
+            "verify_sha": null, "verify_status": "passed", "blocked_reason": null,
+            "turns_used": 1, "turns_budget": 25, "merge_approved_by": null,
+            "merge_approved_sha": null, "merge_approved_at": null,
+            "pr_url": null, "pr_number": pr.map(|p| p.0), "pr_state": pr.map(|p| p.1),
+            "pr_head_sha": null, "created_at": "t", "updated_at": "t",
+        });
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn status_line_separates_pr_without_repeating() {
+        let b = build(
+            "merged",
+            "Merged into target branch via the forge",
+            Some((77, "merged")),
+        );
+        let line = format_status_build_line(&b);
+        assert_eq!(
+            line,
+            "feat [merged | merged | verify:passed | turns:1/25 | PR #77 merged] Merged into target branch via the forge"
+        );
+        assert_eq!(line.matches("PR #77").count(), 1);
+
+        let local = build("merged", "Merged into target branch", Some((99, "open")));
+        assert!(
+            format_status_build_line(&local).contains("| PR #99 open; landed locally]"),
+            "{}",
+            format_status_build_line(&local)
+        );
+        let none = build("active", "Working", None);
+        assert_eq!(
+            format_status_build_line(&none),
+            "feat [active | active | verify:passed | turns:1/25] Working"
+        );
+    }
+
+    #[test]
+    fn landing_line_prefers_journal() {
+        let b = build("merged", "x", Some((99, "open")));
+        assert_eq!(
+            landing_line(&b, Some("local_merge")),
+            "local merge (PR not merged on the forge)"
+        );
+        assert_eq!(landing_line(&b, Some("forge_event")), "forge (forge_event)");
+        let merged = build("merged", "x", Some((99, "merged")));
+        assert_eq!(
+            landing_line(&merged, None),
+            "forge (no finalization journal)"
+        );
+        let plain = build("merged", "x", None);
+        assert_eq!(landing_line(&plain, Some("local_merge")), "local merge");
+    }
 }

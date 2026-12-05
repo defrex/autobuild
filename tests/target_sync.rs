@@ -205,6 +205,17 @@ fn build_start_unreachable_or_missing_origin_warns_and_uses_local() {
     let out = start(&fx, "feat", None);
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    // T-71: the warning carries git's `fatal:` cause, not the "…repository exists." trailer.
+    assert!(
+        out.warnings[0].contains("does not appear to be a git repository"),
+        "{:?}",
+        out.warnings
+    );
+    assert!(
+        !out.warnings[0].contains("repository exists."),
+        "{:?}",
+        out.warnings
+    );
     assert_eq!(
         git(Path::new(&out.build.worktree_path), &["rev-parse", "HEAD"]),
         local

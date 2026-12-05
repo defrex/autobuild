@@ -214,7 +214,9 @@ pub struct FinalizeCommit {
     pub sha_kind: ShaKind,
     /// `merge_approved_sha` when none is recorded yet (COALESCE keeps a queued approval).
     pub approved_sha: Option<String>,
-    /// The landing went through a PR (forces `pr_state = 'merged'` even without linkage).
+    /// The landing went through a PR: the only case that sets `pr_state = 'merged'` (even
+    /// without linkage). A local landing keeps the cached forge state; the journal's
+    /// `source = local_merge` is the authoritative record that the PR was not merged.
     pub pr_backed: bool,
     pub pr_number: Option<i64>,
     pub merged_by: Option<String>,
@@ -520,8 +522,7 @@ impl Board {
                  merge_approved_by = COALESCE(merge_approved_by, ?4),
                  merge_approved_sha = COALESCE(merge_approved_sha, ?5),
                  merge_approved_at = COALESCE(merge_approved_at, ?6),
-                 pr_state = CASE WHEN pr_url IS NOT NULL OR pr_number IS NOT NULL OR ?7
-                            THEN 'merged' ELSE pr_state END,
+                 pr_state = CASE WHEN ?7 THEN 'merged' ELSE pr_state END,
                  blocked_reason = NULL, updated_at = ?6
              WHERE id = ?1 AND status NOT IN ('merged', 'aborted')",
             params![

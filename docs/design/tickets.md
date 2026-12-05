@@ -71,6 +71,7 @@ poll_interval_seconds = 30       # hint passed to polling adapters (e.g. github)
 - `source = "github"` resolves the companion `ab-tickets-github` binary in the same directory as the running `ab` binary first, then on `PATH` (unless `command` overrides it).
 - `poll_interval_seconds` must be `>= 5` (validated in `Config::validate`).
 - `create_labels` and `ready_labels` entries must be non-empty and trimmed (`entry == entry.trim()`).
+- `[tickets.github].repo` must match `owner/name` (owner `[A-Za-z0-9-]+`, name `[A-Za-z0-9._-]+`, not `.`/`..`, optional `.git`); errors name the key and the problem but never echo the value. The grammar is shared with `ab-github` via `ab_ticket_protocol::repo_slug`.
 - `[tickets.github].state_labels` (validated by `ab-tickets-github`, surfaced through `initialize` warnings and `ticket.validate`):
   - Keys must be `icebox`, `ready` or `in_progress`; any other key is an error.
   - Values are trimmed **suffixes** resolved to `autobuild:<value>` (`ready = "go"` → `autobuild:go`). A value already starting with `autobuild:` (case-insensitive) is accepted as the full label name for compatibility.

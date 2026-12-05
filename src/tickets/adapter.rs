@@ -76,48 +76,20 @@ pub(crate) fn resolve_adapter_command_with_exe(
 ) -> Result<Option<AdapterCommand>> {
     match cfg.source.as_str() {
         "local" => Ok(None),
-        "github" => {
-            if let Some(cmd) = &cfg.command {
-                if cmd.is_empty() || cmd[0].trim().is_empty() {
-                    bail!(
-                        "autobuild.toml: tickets.command must contain a non-empty executable in element 0"
-                    );
-                }
-                return Ok(Some(AdapterCommand {
-                    program: PathBuf::from(&cmd[0]),
-                    args: cmd[1..].to_vec(),
-                }));
-            }
-            let bin_name = format!("ab-tickets-github{}", std::env::consts::EXE_SUFFIX);
-            if let Some(exe_dir) = current_exe.and_then(|p| p.parent()) {
-                let sibling = exe_dir.join(&bin_name);
-                if sibling.is_file() {
-                    return Ok(Some(AdapterCommand {
-                        program: sibling,
-                        args: Vec::new(),
-                    }));
-                }
-            }
-            Ok(Some(AdapterCommand {
-                program: PathBuf::from(bin_name),
-                args: Vec::new(),
-            }))
-        }
+        "github" => match &cfg.command {
+            Some(cmd) => AdapterCommand::from_argv(cmd, "tickets.command").map(Some),
+            None => Ok(Some(AdapterCommand::companion(
+                "ab-tickets-github",
+                current_exe,
+            ))),
+        },
         "command" => {
             let Some(cmd) = &cfg.command else {
                 bail!(
                     "autobuild.toml: tickets.command is required when tickets.source = \"command\""
                 );
             };
-            if cmd.is_empty() || cmd[0].trim().is_empty() {
-                bail!(
-                    "autobuild.toml: tickets.command must contain a non-empty executable in element 0"
-                );
-            }
-            Ok(Some(AdapterCommand {
-                program: PathBuf::from(&cmd[0]),
-                args: cmd[1..].to_vec(),
-            }))
+            AdapterCommand::from_argv(cmd, "tickets.command").map(Some)
         }
         other => bail!(
             "invalid tickets.source `{other}` (expected \"local\", \"github\", or \"command\")"

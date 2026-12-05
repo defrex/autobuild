@@ -468,10 +468,9 @@ fn route_pr_merged(
                 .map(super::neutralize_mentions)
                 .unwrap_or_else(|| "external".into())
         ),
-        summary: format!(
-            "Merged into target branch via {}",
-            pr_label(ev.pr_number.or(build.pr_number.map(|n| n as u64)))
-        ),
+        // The PR stays in `pr_number`, the PR label and the journal; repeating it here made
+        // `ab status` print "via PR #77 PR #77 [merged]".
+        summary: "Merged into target branch via the forge".to_string(),
         shas: FinalizeShas::from_pr_fields(
             ev.merge_commit_sha.as_deref(),
             build.pr_head_sha.as_deref(),

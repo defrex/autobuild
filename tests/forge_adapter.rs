@@ -146,7 +146,8 @@ fn status_and_build_show_display_linked_pr() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&status.stdout);
-    assert!(text.contains("PR #42 [open]"), "{text}");
+    // T-71: the PR sits inside the bracketed metadata (`| PR #42 open]`).
+    assert!(text.contains("| PR #42 open]"), "{text}");
 
     let show = ab_cmd(&root)
         .args(["build", "show", "feat"])
@@ -787,7 +788,6 @@ fn finalize_commit_is_idempotent_and_drains_work() {
 
     let (_tmp, root) = repo_with_build("feat");
     let mut b = board(&root);
-    let build = b.get_build_by_slug("feat").unwrap().unwrap();
     b.post_message(
         "build-feat",
         None,
@@ -798,8 +798,29 @@ fn finalize_commit_is_idempotent_and_drains_work() {
     .unwrap();
     assert!(b.acquire_lease("merge:main", "merge:feat", 300).unwrap());
     // A queued approval (A5) must survive the commit.
-    b.record_merge_queued(&build.id, "director", "approvedsha", &Default::default())
+    let build = b
+        .set_build_pr(
+            "feat",
+            autobuild::board::forge::PrLinkUpdate::Set {
+                url: None,
+                number: Some(7),
+            },
+        )
         .unwrap();
+    let recorded = b
+        .record_merge_queued(&autobuild::board::forge::QueuedMergeRequest {
+            build_id: &build.id,
+            actor: "director",
+            head_sha: "approvedsha",
+            approval: &Default::default(),
+            requested: &autobuild::board::forge::PrIdentity::of(&build),
+            notices: &[],
+        })
+        .unwrap();
+    assert!(matches!(
+        recorded,
+        autobuild::board::forge::QueuedMergeOutcome::Recorded(_)
+    ));
 
     let commit = FinalizeCommit::local_merge(&build.id, "someone-else", "mergesha");
     let first = b.commit_build_finalization(None, &commit).unwrap();
@@ -1624,7 +1645,15 @@ fn merge_approve_sha_mismatch_fails_cleanly() {
         .unwrap_err();
     let text = format!("{err:#}");
     assert!(text.contains("git push --force-with-lease"), "{text}");
-    assert!(text.contains("0123456"), "{text}");
+    assert!(
+        text.contains("PR #42 head 0123456 does not match"),
+        "{text}"
+    );
+    // T-71: the adapter's own message is included.
+    assert!(
+        text.contains("Adapter: head 0123456789abcdef does not match"),
+        "{text}"
+    );
     let b = board(&root);
     let build = b.get_build_by_slug("feat").unwrap().unwrap();
     assert_ne!(build.status, "merged");
@@ -3712,4 +3741,380 @@ fn launch_vs_finalize_serialization() {
         )
         .unwrap();
     assert_eq!(late, 0, "no turn launched after its build's merge commit");
+}
+
+// --- T-71: forge protocol polish -----------------------------------------------------------------
+
+fn msg_count(root: &Path, channel: &str) -> usize {
+    svc(root, "director", None)
+        .msg_read(channel, None, None, 500)
+        .unwrap()
+        .len()
+}
+
+fn ab_ok(root: &Path, actor: &str, args: &[&str]) -> String {
+    let out = ab_cmd(root)
+        .args(args)
+        .env("AB_ACTOR", actor)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ab {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Item 3: a repeat approval of the same PR at the same verified SHA posts no new notice;
+/// relinking the PR or a new SHA re-arms it.
+#[test]
+fn merge_approve_requeue_is_idempotent() {
+    let (_tmp, root, state, _trace, head) = forge_build_with_pr(&["--merge-mode", "queued"]);
+    let d = svc(&root, "director", None);
+    let queued = "queued for merge (auto-merge/merge queue)";
+
+    let first = d
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap();
+    assert_eq!(first.outcome, "queued");
+    assert!(first.warnings.is_empty(), "{:?}", first.warnings);
+    let second = d
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap();
+    assert_eq!(second.outcome, "queued");
+    assert!(
+        second
+            .warnings
+            .iter()
+            .any(|w| w.contains("was already queued for merge") && w.contains("PR #42")),
+        "{:?}",
+        second.warnings
+    );
+    assert_eq!(count_msgs(&root, "merges", queued), 1);
+    assert_eq!(count_msgs(&root, "build-feat", queued), 1);
+
+    // Relink to another PR (same verified SHA): a fresh notice naming it.
+    seed_pr(&state, 43, "ab/feat", &head);
+    ab_ok(
+        &root,
+        "director",
+        &[
+            "build",
+            "update",
+            "--build",
+            "feat",
+            "--pr",
+            "https://forge.example/o/r/pull/43",
+        ],
+    );
+    let third = d
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap();
+    assert!(third.warnings.is_empty(), "{:?}", third.warnings);
+    assert_eq!(count_msgs(&root, "merges", queued), 2);
+    assert_eq!(count_msgs(&root, "build-feat", queued), 2);
+    assert_eq!(
+        count_msgs(&root, "merges", &format!("PR #43 for `feat` {queued}")),
+        1
+    );
+
+    // A new verified SHA re-arms.
+    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    fs::write(wt.join("second.txt"), "second change\n").unwrap();
+    run_git(&wt, &["add", "."]);
+    run_git(&wt, &["commit", "-m", "second change"]);
+    let receipt = d.verify_build(Some("feat")).unwrap();
+    assert!(receipt.clean && receipt.passed);
+    let head2 = run_git(&wt, &["rev-parse", "HEAD"]);
+    assert_ne!(head2, head);
+    seed_pr(&state, 43, "ab/feat", &head2);
+    d.merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap();
+    assert_eq!(count_msgs(&root, "merges", queued), 3);
+    assert_eq!(count_msgs(&root, "build-feat", queued), 3);
+}
+
+/// Item 3 (#1879): a relink while `pr.merge` is in flight never stamps the new PR with the old
+/// PR's queued result; the approval is refused as stale and the new PR's first approval posts.
+#[test]
+fn merge_approve_relink_during_queued_rpc_is_stale() {
+    let (_tmp, root, state, trace, head) = forge_build_with_pr(&["--merge-mode", "queued"]);
+    seed_pr(&state, 43, "ab/feat", &head);
+    let canonical = fs::canonicalize(&root).unwrap();
+    let hook = format!(
+        "{} build update --build feat --pr {}",
+        shell_quote(&ab_bin().display().to_string()),
+        shell_quote("https://forge.example/o/r/pull/43"),
+    );
+    let pin_root = format!("AB_REPO_ROOT={}", canonical.display());
+    let with_hook = forge_cmd(
+        &state,
+        &trace,
+        &[
+            "--merge-mode",
+            "queued",
+            "--pre-merge-exec",
+            &hook,
+            "--pre-merge-env",
+            &pin_root,
+            "--pre-merge-env",
+            "AB_ACTOR=director",
+        ],
+    );
+    write_config(&root, &forge_config(&with_hook));
+    let before = board(&root).get_build_by_slug("feat").unwrap().unwrap();
+    assert_ne!(before.stage, "merging");
+    let merges_before = msg_count(&root, "merges");
+
+    let err = svc(&root, "director", None)
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("forge queued PR #42 for `feat`"), "{text}");
+    assert!(text.contains("relinked to PR #43"), "{text}");
+    assert!(text.contains("approval was NOT recorded"), "{text}");
+    let after = board(&root).get_build_by_slug("feat").unwrap().unwrap();
+    assert_eq!(after.pr_number, Some(43), "the hook relinked mid-RPC");
+    assert_eq!(after.stage, before.stage);
+    assert_eq!(after.merge_approved_sha, before.merge_approved_sha);
+    assert_eq!(after.merge_approved_by, before.merge_approved_by);
+    assert!(
+        board(&root)
+            .get_active_lease("merge:main")
+            .unwrap()
+            .is_none()
+    );
+    let queued = "queued for merge (auto-merge/merge queue)";
+    assert_eq!(count_msgs(&root, "merges", queued), 0);
+    assert_eq!(
+        count_msgs(&root, "merges", "forge queued PR #42 for `feat`"),
+        1
+    );
+    assert_eq!(msg_count(&root, "merges"), merges_before + 1);
+
+    // Without the hook, approving the currently linked PR posts its first notice (not deduped).
+    write_config(
+        &root,
+        &forge_config(&forge_cmd(&state, &trace, &["--merge-mode", "queued"])),
+    );
+    let res = svc(&root, "director", None)
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap();
+    assert_eq!(res.outcome, "queued");
+    assert!(res.warnings.is_empty(), "{:?}", res.warnings);
+    assert_eq!(
+        count_msgs(&root, "merges", &format!("PR #43 for `feat` {queued}")),
+        1
+    );
+    assert_eq!(
+        count_msgs(&root, "build-feat", &format!("PR #43 for `feat` {queued}")),
+        1
+    );
+    let b = board(&root).get_build_by_slug("feat").unwrap().unwrap();
+    assert_eq!(b.stage, "merging");
+    assert_eq!(b.merge_approved_sha.as_deref(), Some(head.as_str()));
+}
+
+/// Item 4: `sha_mismatch` without `data` falls back to the cached PR head and keeps the
+/// adapter's message.
+#[test]
+fn merge_approve_sha_mismatch_without_data_uses_cached_head_and_message() {
+    let (_tmp, root, _state, _trace, _head) =
+        forge_build_with_pr(&["--fail-method", "pr.merge", "--fail-code", "-32007"]);
+    let d = svc(&root, "director", None);
+    let err = d
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("PR #42 head unknown does not match"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Adapter: injected failure for pr.merge"),
+        "{text}"
+    );
+
+    let id = board(&root).get_build_by_slug("feat").unwrap().unwrap().id;
+    board(&root)
+        .apply_forge_pr_observation(
+            None,
+            &id,
+            &autobuild::board::forge::PrObservation {
+                head_sha: Some("feedfacecafe0123"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let err = d
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("PR #42 head feedfac (last observed) does not match"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Adapter: injected failure for pr.merge"),
+        "{text}"
+    );
+    assert!(
+        board(&root)
+            .get_active_lease("merge:main")
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Item 5: a `--local` landing on a PR-linked build keeps the cached forge state.
+#[test]
+fn merge_approve_local_on_pr_build_keeps_forge_pr_state() {
+    let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&[]);
+    let res = svc(&root, "director", None)
+        .merge_approve_with("feat", &approve_opts(None, false, true))
+        .unwrap();
+    assert_eq!(res.path, "local");
+    let b = board(&root).get_build_by_slug("feat").unwrap().unwrap();
+    assert_eq!(b.status, "merged");
+    assert_eq!(b.pr_state.as_deref(), Some("open"));
+    assert_eq!(journal(&root, "feat").source, "local_merge");
+    assert_eq!(
+        b.pr_label().as_deref(),
+        Some("PR #42 [open; landed locally]")
+    );
+    let show = ab_ok(&root, "user", &["build", "show", "feat"]);
+    assert!(
+        show.contains("landing: local merge (PR not merged on the forge)"),
+        "{show}"
+    );
+    let status = ab_ok(&root, "user", &["status", "--all"]);
+    assert!(
+        status.contains("| PR #42 open; landed locally]"),
+        "{status}"
+    );
+}
+
+/// Item 6a/6b: the status line names the PR once; `build update --pr` echoes the link.
+#[test]
+fn build_update_pr_echoes_link_and_status_names_pr_once() {
+    let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&[]);
+    let out = ab_ok(
+        &root,
+        "director",
+        &[
+            "build",
+            "update",
+            "--build",
+            "feat",
+            "--pr",
+            "https://forge.example/o/r/pull/42",
+        ],
+    );
+    assert!(out.contains("  pr: PR #42 [open]"), "{out}");
+    let out = ab_ok(
+        &root,
+        "director",
+        &["build", "update", "--build", "feat", "--clear-pr"],
+    );
+    assert!(out.contains("  pr: cleared"), "{out}");
+    let out = ab_ok(
+        &root,
+        "director",
+        &["build", "update", "--build", "feat", "--summary", "x"],
+    );
+    assert!(!out.contains("pr:"), "{out}");
+    ab_ok(
+        &root,
+        "director",
+        &[
+            "build",
+            "update",
+            "--build",
+            "feat",
+            "--pr",
+            "https://forge.example/o/r/pull/42",
+        ],
+    );
+
+    svc(&root, "director", None)
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap();
+    let status = ab_ok(&root, "user", &["status", "--all"]);
+    let line = status
+        .lines()
+        .find(|l| l.contains("feat ["))
+        .unwrap_or_else(|| panic!("{status}"));
+    assert_eq!(line.matches("PR #42").count(), 1, "{line}");
+    assert!(line.contains("| PR #42 merged]"), "{line}");
+    assert!(
+        line.contains("Merged into target branch via the forge"),
+        "{line}"
+    );
+}
+
+/// Item 6c: approving an already merged and finalized build is a successful no-op.
+#[test]
+fn merge_approve_on_finalized_build_is_noop_success() {
+    // (a) complete journal.
+    let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&[]);
+    let d = svc(&root, "director", None);
+    let merged = d
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap();
+    let merges = msg_count(&root, "merges");
+    let build_msgs = msg_count(&root, "build-feat");
+    let pr_merges = traced_requests(&trace, "pr.merge").len();
+    let again = d
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap();
+    assert_eq!(again.outcome, "already_merged");
+    assert!(!again.resumed);
+    assert_eq!(again.path, "forge");
+    assert_eq!(again.merged_sha, merged.merged_sha);
+    assert_eq!(again.merged_sha_kind, merged.merged_sha_kind);
+    assert_eq!(msg_count(&root, "merges"), merges);
+    assert_eq!(msg_count(&root, "build-feat"), build_msgs);
+    assert_eq!(traced_requests(&trace, "pr.merge").len(), pr_merges);
+    let out = ab_cmd(&root)
+        .args(["merge", "approve", "feat"])
+        .env("AB_ACTOR", "director")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("`feat` is already merged and finalized")
+    );
+
+    // (c) a non-director/non-user actor is still refused.
+    let lead = svc(&root, "lead:feat", Some("feat"));
+    assert!(
+        lead.merge_approve_with("feat", &approve_opts(None, false, false))
+            .is_err()
+    );
+
+    // (b) a pre-journal merged row reports no SHA.
+    let (_tmp2, root2) = repo_with_build("old");
+    board(&root2)
+        .conn()
+        .execute(
+            "UPDATE builds SET status = 'merged', stage = 'merged' WHERE slug = 'old'",
+            [],
+        )
+        .unwrap();
+    let res = svc(&root2, "director", None)
+        .merge_approve_with("old", &approve_opts(None, false, false))
+        .unwrap();
+    assert_eq!(res.outcome, "already_merged");
+    assert_eq!(res.merged_sha, None);
+    assert_eq!(res.path, "local");
+    assert!(!res.resumed);
 }
