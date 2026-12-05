@@ -355,9 +355,14 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 let shutdown = Arc::new(AtomicBool::new(false));
                 let s_clone = Arc::clone(&shutdown);
                 let web_shutdown = web_server.as_ref().map(|s| s.shutdown_trigger());
+                // SIGINT/SIGTERM/SIGHUP (ctrlc `termination`). A second signal exits at once;
+                // the next startup reconciles whatever was still running.
                 ctrlc::set_handler(move || {
+                    if s_clone.swap(true, Ordering::SeqCst) {
+                        eprintln!("\n[ab up] second signal; exiting immediately");
+                        std::process::exit(130);
+                    }
                     eprintln!("\n[ab up] shutting down...");
-                    s_clone.store(true, Ordering::SeqCst);
                     if let Some(tx) = &web_shutdown {
                         let _ = tx.send(true);
                     }

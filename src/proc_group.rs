@@ -13,7 +13,7 @@
 
 use std::io::ErrorKind;
 use std::process::{Child, Command};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::board::lifecycle::ProcessIdentity;
@@ -310,6 +310,17 @@ pub(crate) fn current_boot_id() -> Option<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let id = id.trim();
     (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Joins `handle` if it finishes before `deadline`; otherwise detaches it and returns `None`.
+pub(crate) fn join_until<T>(handle: JoinHandle<T>, deadline: Instant) -> Option<thread::Result<T>> {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Some(handle.join())
 }
 
 #[cfg(test)]

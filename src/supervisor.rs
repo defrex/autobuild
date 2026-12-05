@@ -2,7 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,8 +22,9 @@ use crate::config::{
 };
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
-    TurnOutput, TurnRequest, compose_lead_prompt, compose_reactive_director_prompt,
-    compose_specialist_prompt, is_shutdown_interruption, run_headless_turn,
+    CancelReason, TurnControl, TurnOutput, TurnRequest, compose_lead_prompt,
+    compose_reactive_director_prompt, compose_specialist_prompt, is_shutdown_interruption,
+    run_headless_turn_with,
 };
 use crate::runner_overrides::EffectiveRunner;
 use crate::stream::{
@@ -34,6 +35,13 @@ use crate::tickets::adapter::{
 };
 use crate::tickets::protocol::AdapterEvent;
 use crate::tickets::{convert_snapshot_tickets, wire_ticket_to_board};
+
+pub mod lifecycle;
+
+use lifecycle::{
+    Acquired, Deadline, LEASE_RENEW_INTERVAL, LeaseKeeper, SHUTDOWN_DRAIN, ShutdownSignal,
+    SupervisorHolder, WorkerGuard, WorkerRegistry, acquire_supervisor_lease,
+};
 
 const TURN_LEASE_GRACE_SECONDS: i64 = 60;
 const DEFAULT_WATCH_MIN_BACKOFF: Duration = Duration::from_secs(2);
@@ -213,7 +221,13 @@ impl BoundedDedupSet {
 pub struct Supervisor {
     pub repo_root: PathBuf,
     pub config: Config,
-    active_workers: Arc<AtomicUsize>,
+    workers: WorkerRegistry,
+    shutdown: ShutdownSignal,
+    /// Our encoded supervisor lease holder once [`Supervisor::startup`] succeeded.
+    holder: Option<String>,
+    fenced: Arc<AtomicBool>,
+    keeper: Option<LeaseKeeper>,
+    ready: bool,
     last_config_state: ConfigFileState,
     last_config_error: Option<String>,
     last_config_warnings: Vec<String>,
@@ -233,7 +247,12 @@ impl Supervisor {
         Self {
             repo_root,
             config,
-            active_workers: Arc::new(AtomicUsize::new(0)),
+            workers: WorkerRegistry::new(),
+            shutdown: ShutdownSignal::new(),
+            holder: None,
+            fenced: Arc::new(AtomicBool::new(false)),
+            keeper: None,
+            ready: false,
             last_config_state: ConfigFileState::Unobserved,
             last_config_error: None,
             last_config_warnings: Vec::new(),
@@ -333,7 +352,7 @@ impl Supervisor {
     }
 
     pub fn active_count(&self) -> usize {
-        self.active_workers.load(Ordering::SeqCst)
+        self.workers.active_count()
     }
 
     fn current_poll_interval(&self) -> Duration {
@@ -459,60 +478,190 @@ impl Supervisor {
         }
     }
 
-    /// Runs the reactive supervisor loop until `shutdown` becomes true (e.g. via Ctrl-C).
-    pub fn run_until_shutdown(&mut self, shutdown: Arc<AtomicBool>) -> Result<()> {
-        self.run_until_shutdown_with_sleep(shutdown, thread::sleep)
+    /// Handle that stops [`Supervisor::run`] (ctrlc handlers, TUI quit).
+    pub fn shutdown_signal(&self) -> ShutdownSignal {
+        self.shutdown.clone()
     }
 
-    fn run_until_shutdown_with_sleep<F: FnMut(Duration)>(
+    /// Our supervisor lease holder string, once [`Supervisor::startup`] succeeded.
+    pub fn lease_holder(&self) -> Option<&str> {
+        self.holder.as_deref()
+    }
+
+    /// Whether this supervisor lost its lease (all Board writes are then skipped).
+    pub fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::SeqCst)
+    }
+
+    /// Fenced startup: acquires the `supervisor` lease with the runtime.md §1 precedence (a live
+    /// owner always refuses, even with an expired lease) and starts the [`LeaseKeeper`].
+    /// Idempotent.
+    pub fn startup(&mut self) -> Result<()> {
+        if self.holder.is_some() {
+            return Ok(());
+        }
+        let db_path = board_db_path(&self.repo_root);
+        let mut board = Board::open_and_init(&db_path)?;
+        let ours = SupervisorHolder::current();
+        match acquire_supervisor_lease(&mut board, &ours)? {
+            Acquired::Fresh => {}
+            Acquired::TookOver {
+                previous,
+                cross_host: false,
+            } => self.log_sink.log(format!(
+                "[ab up] took over supervisor lease from dead holder `{previous}`"
+            )),
+            Acquired::TookOver {
+                previous,
+                cross_host: true,
+            } => {
+                let msg = format!(
+                    "Supervisor lease taken over from expired cross-host holder `{previous}`. Cross-host supervisors are NOT fenced; make sure the other `ab up` is stopped."
+                );
+                self.log_sink.log(format!("[ab up] WARNING: {msg}"));
+                if let Err(err) = board.post_message_with_options(
+                    "escalations",
+                    None,
+                    "system",
+                    &msg,
+                    &[],
+                    PostOptions::default(),
+                ) {
+                    self.log_sink.log(format!(
+                        "[ab up] failed to post cross-host warning: {err:#}"
+                    ));
+                }
+            }
+        }
+        let encoded = ours.encode();
+        let log_sink = self.log_sink.clone();
+        self.keeper = Some(LeaseKeeper::spawn(
+            db_path,
+            encoded.clone(),
+            self.shutdown.clone(),
+            Arc::clone(&self.fenced),
+            LEASE_RENEW_INTERVAL,
+            move |line| log_sink.log(line),
+        ));
+        self.holder = Some(encoded);
+        Ok(())
+    }
+
+    /// Registers a worker turn. A worker started after shutdown began is cancelled at once.
+    fn begin_worker(&self, turn_id: &str) -> (WorkerGuard, TurnControl, Arc<AtomicBool>) {
+        let ctl = TurnControl::default();
+        let guard = self.workers.register(turn_id, ctl.cancel.clone());
+        if let Some(reason) = self.shutdown.reason() {
+            ctl.cancel
+                .cancel(reason, Some(Instant::now() + SHUTDOWN_DRAIN));
+        }
+        (guard, ctl, Arc::clone(&self.fenced))
+    }
+
+    /// Cancels one running turn (same path as deadline expiry or a liveness kill).
+    #[doc(hidden)]
+    pub fn cancel_turn(&self, turn_id: &str, reason: CancelReason) -> bool {
+        self.workers.cancel(turn_id, reason, None)
+    }
+
+    /// Runs the reactive supervisor loop until `shutdown` becomes true (e.g. via Ctrl-C).
+    pub fn run_until_shutdown(&mut self, shutdown: Arc<AtomicBool>) -> Result<()> {
+        self.shutdown.bridge_flag(shutdown);
+        self.run()
+    }
+
+    /// Fenced startup, then the reactive loop until the [`ShutdownSignal`] fires, then a drain
+    /// bounded by [`SHUTDOWN_DRAIN`]. Returns `Err` when the supervisor lease was lost.
+    pub fn run(&mut self) -> Result<()> {
+        self.run_with_wait(|signal, poll| signal.wait_timeout(poll))
+    }
+
+    /// [`Supervisor::run`] with an injectable between-tick wait (returns `true` to stop).
+    fn run_with_wait<F: FnMut(&ShutdownSignal, Duration) -> bool>(
         &mut self,
-        shutdown: Arc<AtomicBool>,
-        mut sleep_fn: F,
+        mut wait: F,
     ) -> Result<()> {
-        while !shutdown.load(Ordering::SeqCst) {
+        self.startup()?;
+        if !self.ready {
+            self.ready = true;
+            self.log_sink.log(format!(
+                "[ab up] supervisor ready (pid {})",
+                std::process::id()
+            ));
+        }
+        while !self.shutdown.is_set() {
             if let Err(err) = self.tick_once() {
                 self.log_sink
                     .log(format!("[ab up] supervisor tick error: {err:#}"));
             }
-            if shutdown.load(Ordering::SeqCst) {
-                break;
-            }
             let poll = self.current_poll_interval();
-            sleep_fn(poll);
-        }
-        // Children run in their own process groups (no longer receiving the terminal's Ctrl-C),
-        // so terminate live turn groups explicitly: SIGTERM now (and refuse new registrations),
-        // wait briefly for workers, then SIGKILL stragglers and let their workers deregister.
-        // Workers observe the registry closing and cut any pipe drain (e.g. a `setsid`
-        // descendant still holding stdout) to `shutdown start + PIPE_DRAIN_GRACE`, so each
-        // finishes — sink closed, leader deregistered and reaped, Board bookkeeping done —
-        // within SHUTDOWN_WORKER_GRACE of its leader's exit.
-        // Turn groups are signalled before the ticket watch is joined so adapter teardown
-        // latency never delays turn termination.
-        self.process_registry.begin_shutdown();
-        // Stop ticket adapter watch worker cleanly on shutdown.
-        self.stop_ticket_watch();
-        for _ in 0..50 {
-            if self.active_count() == 0 {
+            if wait(&self.shutdown, poll) {
                 break;
             }
-            thread::sleep(Duration::from_millis(100));
         }
-        if self.active_count() > 0 {
-            self.process_registry.kill_remaining();
-            let start = std::time::Instant::now();
-            while self.active_count() > 0 && start.elapsed() < crate::runner::SHUTDOWN_WORKER_GRACE
-            {
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-        if self.active_count() > 0 {
+        self.drain()
+    }
+
+    /// Stops dispatch and cancels every worker (TERM, grace, KILL of each process group) within
+    /// one drain deadline. The supervisor lease is released only when every worker finished and
+    /// we still own it; otherwise it is kept for the next startup to take over.
+    fn drain(&mut self) -> Result<()> {
+        let reason = self.shutdown.reason().unwrap_or(CancelReason::Shutdown);
+        let deadline = Deadline::after(SHUTDOWN_DRAIN);
+        // Cancel every worker first, so each turn's reason is set before any signal reaches it.
+        // Then mark the process registry closing: it SIGTERMs every registered turn group and
+        // kills any turn spawned from now on at registration (T-29). Workers cut a pipe drain held
+        // by an escaped descendant to `shutdown start + PIPE_DRAIN_GRACE`. Turn groups are
+        // signalled before the ticket watch is joined so adapter teardown never delays them.
+        let cancelled = self.workers.cancel_all(reason, Some(deadline.at));
+        self.process_registry.begin_shutdown();
+        if cancelled > 0 {
             self.log_sink.log(format!(
-                "[ab up] shutdown: {} turn worker(s) still running after the grace period",
-                self.active_count()
+                "[ab up] draining {cancelled} running turn(s) ({reason:?})"
             ));
         }
+        self.stop_ticket_watch();
+        // SIGKILL any group still registered after the TERM grace; its worker then finishes.
+        let term_wait = Deadline {
+            at: deadline
+                .at
+                .min(Instant::now() + crate::runner::TERM_GRACE_MAX),
+        };
+        if !self.workers.wait_empty(term_wait) {
+            self.process_registry.kill_remaining();
+        }
+        let drained = self.workers.wait_empty(deadline);
+        if let Some(keeper) = self.keeper.take() {
+            keeper.stop(deadline);
+        }
+        let fenced = self.is_fenced() || reason == CancelReason::LeaseLost;
+        if !drained {
+            self.log_sink.log(format!(
+                "[ab up] drain deadline passed with {} turn(s) still running; keeping the supervisor lease for the next startup",
+                self.workers.active_count()
+            ));
+        } else if !fenced && let Some(holder) = self.holder.take() {
+            self.release_lease_within(&holder, deadline);
+        }
+        if fenced {
+            anyhow::bail!(LeaseLost);
+        }
         Ok(())
+    }
+
+    fn release_lease_within(&self, holder: &str, deadline: Deadline) {
+        let Ok(left) = deadline.remaining() else {
+            return;
+        };
+        let res = Board::open(&board_db_path(&self.repo_root)).and_then(|mut b| {
+            b.conn().busy_timeout(left)?;
+            b.release_supervisor_lease(holder)
+        });
+        if let Err(err) = res {
+            self.log_sink.log(format!(
+                "[ab up] failed to release supervisor lease: {err:#}"
+            ));
+        }
     }
 
     /// Executes one non-blocking supervisor pass:
@@ -652,8 +801,7 @@ impl Supervisor {
                 process_registry: Some(Arc::clone(&self.process_registry)),
             };
 
-            let counter = Arc::clone(&self.active_workers);
-            counter.fetch_add(1, Ordering::SeqCst);
+            let worker = self.begin_worker(&turn_run.id);
             let db_path_clone = db_path.clone();
             let build_slug = build.slug.clone();
             let job_id = job.id.clone();
@@ -664,7 +812,16 @@ impl Supervisor {
 
             log_sink.log(format!("[ab up] spawning specialist `{actor}` ({job_id})"));
             thread::spawn(move || {
-                let res = run_headless_turn(&req);
+                let (worker_guard, ctl, fenced) = worker;
+                let res = run_headless_turn_with(&req, &ctl);
+                if fenced.load(Ordering::SeqCst) {
+                    log_sink.log(format!(
+                        "[ab up] fenced: skipped completion of turn `{}` (supervisor lease lost)",
+                        req.turn_id
+                    ));
+                    drop(worker_guard);
+                    return;
+                }
                 match Board::open_and_init(&db_path_clone) {
                     Ok(mut b) => {
                         if job_write
@@ -820,7 +977,7 @@ impl Supervisor {
                         ));
                     }
                 }
-                counter.fetch_sub(1, Ordering::SeqCst);
+                drop(worker_guard);
             });
 
             launched += 1;
@@ -1093,8 +1250,7 @@ impl Supervisor {
             process_registry: Some(Arc::clone(&self.process_registry)),
         };
 
-        let counter = Arc::clone(&self.active_workers);
-        counter.fetch_add(1, Ordering::SeqCst);
+        let worker = self.begin_worker(&turn_run.id);
         let db_path_clone = db_path.to_path_buf();
         let log_sink = self.log_sink.clone();
 
@@ -1106,7 +1262,16 @@ impl Supervisor {
         let timeout_seconds = req.timeout_seconds;
         let slug = build.slug.clone();
         thread::spawn(move || {
-            let res = run_headless_turn(&req);
+            let (worker_guard, ctl, fenced) = worker;
+            let res = run_headless_turn_with(&req, &ctl);
+            if fenced.load(Ordering::SeqCst) {
+                log_sink.log(format!(
+                    "[ab up] fenced: skipped completion of turn `{}` (supervisor lease lost)",
+                    req.turn_id
+                ));
+                drop(worker_guard);
+                return;
+            }
             let interrupted = shutdown_interrupted(&res);
             match Board::open_and_init(&db_path_clone) {
                 Ok(mut b) if interrupted => record_shutdown_interruption(
@@ -1199,7 +1364,7 @@ impl Supervisor {
                     ));
                 }
             }
-            counter.fetch_sub(1, Ordering::SeqCst);
+            drop(worker_guard);
         });
 
         Ok(true)
@@ -1316,8 +1481,7 @@ impl Supervisor {
             process_registry: Some(Arc::clone(&self.process_registry)),
         };
 
-        let counter = Arc::clone(&self.active_workers);
-        counter.fetch_add(1, Ordering::SeqCst);
+        let worker = self.begin_worker(&turn_run.id);
         let db_path_clone = db_path.to_path_buf();
         let log_sink = self.log_sink.clone();
 
@@ -1337,7 +1501,16 @@ impl Supervisor {
         let fallback = self.config.director.fallback.clone();
         let cooldown_seconds = self.config.director.fallback_cooldown_seconds;
         thread::spawn(move || {
-            let res = run_headless_turn(&req);
+            let (worker_guard, ctl, fenced) = worker;
+            let res = run_headless_turn_with(&req, &ctl);
+            if fenced.load(Ordering::SeqCst) {
+                log_sink.log(format!(
+                    "[ab up] fenced: skipped completion of turn `{}` (supervisor lease lost)",
+                    req.turn_id
+                ));
+                drop(worker_guard);
+                return;
+            }
             let interrupted = shutdown_interrupted(&res);
             match Board::open_and_init(&db_path_clone) {
                 Ok(mut b) if interrupted => record_shutdown_interruption(
@@ -1429,7 +1602,7 @@ impl Supervisor {
                     ));
                 }
             }
-            counter.fetch_sub(1, Ordering::SeqCst);
+            drop(worker_guard);
         });
 
         Ok(true)
@@ -1441,6 +1614,18 @@ impl Drop for Supervisor {
         self.stop_ticket_watch();
     }
 }
+
+/// `ab up` lost its supervisor lease to another holder and drained without writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseLost;
+
+impl std::fmt::Display for LeaseLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("supervisor lease lost")
+    }
+}
+
+impl std::error::Error for LeaseLost {}
 
 fn is_watch_stopped(stop_signal: &(Mutex<bool>, Condvar)) -> bool {
     stop_signal.0.lock().map(|g| *g).unwrap_or(true)
@@ -2392,12 +2577,10 @@ poll_interval_ms = 10
         );
         let initial = Config::load(tmp.path()).unwrap();
         let mut sup = Supervisor::new(tmp.path().to_path_buf(), initial);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_for_cb = Arc::clone(&shutdown);
         let root = tmp.path().to_path_buf();
         let mut observed = Vec::new();
 
-        sup.run_until_shutdown_with_sleep(shutdown, |dur| {
+        sup.run_with_wait(|signal, dur| {
             observed.push(dur);
             match observed.len() {
                 1 => {
@@ -2413,9 +2596,10 @@ poll_interval_ms = 10
                     fs::remove_file(root.join(CONFIG_FILE)).unwrap();
                 }
                 _ => {
-                    shutdown_for_cb.store(true, Ordering::SeqCst);
+                    signal.trigger(CancelReason::Shutdown);
                 }
             }
+            signal.is_set()
         })
         .unwrap();
 
