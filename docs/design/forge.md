@@ -269,6 +269,12 @@ When `[forge].provider != "local"` and `<target_branch>` is not an active local 
 
 ---
 
+### 5.5 Finalization Test Hooks (debug builds only)
+Release builds ignore these. They exist so subprocess tests can crash or pause the executor at a named `FinalizePoint` (`before_commit`, `after_commit`, `before_<step>`, `after_<step>`, `before_destructive_git_<step>`, `parent_after_git`, `before_parent_publish_<variant>`):
+- `AB_TEST_FINALIZE_ABORT_AT=<point>` kills the process with SIGKILL at `<point>` (no unwinding, destructors, atexit handlers or clean SQLite close).
+- `AB_TEST_FINALIZE_PAUSE_AT=<point>:<dir>` writes `<dir>/<pid>.paused` and waits for `<dir>/release`.
+- **Rule:** test-induced crashes must use SIGKILL, never abort/SIGABRT/SIGSEGV (those dump core and trigger desktop crash reporters).
+
 ## 6. First-Party GitHub Forge Adapter (`ab-forge-github`) & Shared `crates/ab-github`
 
 ### 6.1 Shared Internal Workspace Library (`crates/ab-github`)

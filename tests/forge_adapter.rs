@@ -1599,7 +1599,16 @@ fn finalization_resumes_after_crash_between_effects() {
             .env("AB_TEST_FINALIZE_ABORT_AT", point)
             .output()
             .unwrap();
-        assert!(!out.status.success(), "{point}: CLI must abort");
+        assert!(!out.status.success(), "{point}: CLI must crash");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                out.status.signal(),
+                Some(9),
+                "{point}: test-induced crashes use SIGKILL, never abort/SIGABRT"
+            );
+        }
         assert_eq!(
             board(&root)
                 .get_build_by_slug("child")

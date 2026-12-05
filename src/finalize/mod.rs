@@ -84,11 +84,26 @@ fn fire(hooks: Option<&FinalizeHooks>, point: FinalizePoint) -> Result<()> {
     }
 }
 
+/// Debug-build environment hooks for subprocess crash tests:
+/// - `AB_TEST_FINALIZE_ABORT_AT=<point>` kills this process with **SIGKILL** at `<point>` (Unix;
+///   `abort()` elsewhere): no unwinding, destructors, atexit handlers or clean SQLite close, the
+///   same as the OOM killer or `kill -9`.
+/// - `AB_TEST_FINALIZE_PAUSE_AT=<point>:<dir>` writes `<dir>/<pid>.paused` and waits for
+///   `<dir>/release`.
+///
+/// Rule: test-induced crashes must use SIGKILL, never abort/SIGABRT/SIGSEGV (those dump core and
+/// trigger desktop crash reporters).
 #[cfg(debug_assertions)]
 fn debug_env_hooks(point: &FinalizePoint) {
     let name = point.name();
     if std::env::var("AB_TEST_FINALIZE_ABORT_AT").ok().as_deref() == Some(name.as_str()) {
-        eprintln!("[ab test] AB_TEST_FINALIZE_ABORT_AT={name}: aborting");
+        eprintln!("[ab test] AB_TEST_FINALIZE_ABORT_AT={name}: SIGKILL");
+        #[cfg(unix)]
+        // SAFETY: `kill`/`getpid` take plain integers; SIGKILL never returns control here.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+        }
+        // Unreachable on Unix; the only crash primitive elsewhere.
         std::process::abort();
     }
     if let Ok(spec) = std::env::var("AB_TEST_FINALIZE_PAUSE_AT")
