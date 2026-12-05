@@ -10,6 +10,8 @@ pub mod composer;
 pub mod data;
 pub mod markdown;
 pub mod palette;
+#[allow(dead_code)] // Wired into run_live in the next commit.
+pub(crate) mod probe;
 pub mod terminal;
 pub mod ui;
 
