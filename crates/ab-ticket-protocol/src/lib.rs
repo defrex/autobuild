@@ -384,6 +384,12 @@ pub struct TicketGetParams {
 pub struct TicketGetResult {
     pub ticket: Option<WireTicket>,
     pub diagnostics: Vec<String>,
+    /// Canonical id the adapter resolved the requested id to (e.g. `5` -> `#5`).
+    ///
+    /// Optional and adapter-owned; core treats it as opaque display text. May be set
+    /// even when `ticket` is `null` so a not-found message can name the canonical id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -558,31 +564,100 @@ pub enum AdapterEvent {
 }
 
 impl AdapterEvent {
+    /// Decodes a push notification into a typed event.
+    ///
+    /// Decode errors name the event method and, where available, the ticket id the
+    /// payload refers to (or the failing `event.snapshot` entry index). Only that
+    /// contextual id is sanitized (control characters stripped, length capped,
+    /// debug-quoted); serde's own error text may still quote adapter-supplied strings.
     pub fn from_notification(notif: &JsonRpcNotification) -> Result<Self, ProtocolError> {
+        let params = &notif.params;
         match notif.method.as_str() {
-            EVENT_SNAPSHOT => {
-                let params: EventSnapshotParams = serde_json::from_value(notif.params.clone())
-                    .map_err(|e| ProtocolError::Deserialize(e.to_string()))?;
-                Ok(Self::Snapshot(params))
-            }
+            EVENT_SNAPSHOT => decode_snapshot(params).map(Self::Snapshot),
             EVENT_TICKET_UPSERTED => {
-                let params: EventTicketUpsertedParams =
-                    serde_json::from_value(notif.params.clone())
-                        .map_err(|e| ProtocolError::Deserialize(e.to_string()))?;
-                Ok(Self::TicketUpserted(Box::new(params)))
+                let decoded: EventTicketUpsertedParams = serde_json::from_value(params.clone())
+                    .map_err(|e| {
+                        let id = params.get("ticket").and_then(|t| t.get("id"));
+                        ProtocolError::Deserialize(format!(
+                            "`{EVENT_TICKET_UPSERTED}` for ticket {}: {e}",
+                            context_id(id)
+                        ))
+                    })?;
+                Ok(Self::TicketUpserted(Box::new(decoded)))
             }
             EVENT_TICKET_REMOVED => {
-                let params: EventTicketRemovedParams = serde_json::from_value(notif.params.clone())
-                    .map_err(|e| ProtocolError::Deserialize(e.to_string()))?;
-                Ok(Self::TicketRemoved(params))
+                let decoded: EventTicketRemovedParams = serde_json::from_value(params.clone())
+                    .map_err(|e| {
+                        ProtocolError::Deserialize(format!(
+                            "`{EVENT_TICKET_REMOVED}` for ticket {}: {e}",
+                            context_id(params.get("id"))
+                        ))
+                    })?;
+                Ok(Self::TicketRemoved(decoded))
             }
             EVENT_DIAGNOSTIC => {
-                let params: EventDiagnosticParams = serde_json::from_value(notif.params.clone())
-                    .map_err(|e| ProtocolError::Deserialize(e.to_string()))?;
-                Ok(Self::Diagnostic(params))
+                let decoded: EventDiagnosticParams = serde_json::from_value(params.clone())
+                    .map_err(|e| {
+                        ProtocolError::Deserialize(format!("`{EVENT_DIAGNOSTIC}`: {e}"))
+                    })?;
+                Ok(Self::Diagnostic(decoded))
             }
             other => Err(ProtocolError::UnknownEventMethod(other.to_string())),
         }
+    }
+}
+
+/// Intermediate `event.snapshot` envelope. Keeps the same container-level defaults as
+/// [`EventSnapshotParams`] so omitted `tickets`/`diagnostics` still decode as empty.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SnapshotEnvelope {
+    tickets: Vec<Value>,
+    diagnostics: Vec<String>,
+}
+
+fn decode_snapshot(params: &Value) -> Result<EventSnapshotParams, ProtocolError> {
+    let envelope: SnapshotEnvelope = serde_json::from_value(params.clone())
+        .map_err(|e| ProtocolError::Deserialize(format!("`{EVENT_SNAPSHOT}` envelope: {e}")))?;
+    let mut tickets = Vec::with_capacity(envelope.tickets.len());
+    for (i, entry) in envelope.tickets.into_iter().enumerate() {
+        let ticket: WireTicket = serde_json::from_value(entry.clone()).map_err(|e| {
+            ProtocolError::Deserialize(format!(
+                "`{EVENT_SNAPSHOT}` entry {i} (ticket {}): {e}",
+                context_id(entry.get("id"))
+            ))
+        })?;
+        tickets.push(ticket);
+    }
+    Ok(EventSnapshotParams {
+        tickets,
+        diagnostics: envelope.diagnostics,
+    })
+}
+
+/// Maximum number of characters of an adapter-supplied id quoted in an error message.
+const CONTEXT_ID_MAX_CHARS: usize = 120;
+
+/// Strips every control character (C0, DEL and C1, including ESC) from `s` so it is
+/// safe to print on a terminal. Does not truncate.
+pub fn sanitize_display(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Renders an adapter-supplied ticket id for inclusion in a decode error message:
+/// sanitized, capped at [`CONTEXT_ID_MAX_CHARS`] characters and debug-quoted.
+fn context_id(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => {
+            let clean = sanitize_display(s);
+            let mut capped: String = clean.chars().take(CONTEXT_ID_MAX_CHARS).collect();
+            if clean.chars().nth(CONTEXT_ID_MAX_CHARS).is_some() {
+                capped.push('…');
+            }
+            format!("{capped:?}")
+        }
+        Some(_) => "(non-string id)".to_string(),
+        None => "(ticket id unavailable)".to_string(),
     }
 }
 
@@ -1109,5 +1184,173 @@ mod tests {
         };
         let res3: TicketUpdateResult = serde_json::from_value(resp3.result.unwrap()).unwrap();
         assert_eq!(res3.ticket.parent_id.as_deref(), Some("#99"));
+    }
+
+    fn notif(method: &str, params: Value) -> JsonRpcNotification {
+        JsonRpcNotification {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            method: method.to_string(),
+            params,
+        }
+    }
+
+    fn decode_err(method: &str, params: Value) -> String {
+        match AdapterEvent::from_notification(&notif(method, params)) {
+            Err(ProtocolError::Deserialize(msg)) => msg,
+            other => panic!("expected Deserialize error, got {other:?}"),
+        }
+    }
+
+    fn ticket_json(id: &str) -> Value {
+        json!({
+            "id": id,
+            "title": "t",
+            "status": "ready",
+            "created_at": "2024-01-01T00:00:00Z",
+            "updated_at": "2024-01-01T00:00:00Z",
+        })
+    }
+
+    #[test]
+    fn upsert_decode_error_names_event_and_ticket() {
+        let mut t = ticket_json("#42");
+        t.as_object_mut().unwrap().remove("status");
+        let msg = decode_err(EVENT_TICKET_UPSERTED, json!({ "ticket": t }));
+        assert!(msg.contains("`event.ticket_upserted`"), "{msg}");
+        assert!(msg.contains("\"#42\""), "{msg}");
+        assert!(msg.contains("status"), "{msg}");
+    }
+
+    #[test]
+    fn snapshot_bad_entry_names_index_and_rejects_whole_snapshot() {
+        let mut bad = ticket_json("#7");
+        bad.as_object_mut().unwrap().remove("title");
+        let msg = decode_err(
+            EVENT_SNAPSHOT,
+            json!({ "tickets": [ticket_json("#1"), bad], "diagnostics": [] }),
+        );
+        assert!(msg.contains("`event.snapshot` entry 1"), "{msg}");
+        assert!(msg.contains("\"#7\""), "{msg}");
+        assert!(!msg.contains("entry 0"), "{msg}");
+    }
+
+    #[test]
+    fn snapshot_envelope_keeps_defaults() {
+        for params in [
+            json!({}),
+            json!({ "diagnostics": ["x"] }),
+            json!({ "tickets": [ticket_json("#1")] }),
+        ] {
+            let expected: EventSnapshotParams = serde_json::from_value(params.clone()).unwrap();
+            match AdapterEvent::from_notification(&notif(EVENT_SNAPSHOT, params)).unwrap() {
+                AdapterEvent::Snapshot(s) => assert_eq!(s, expected),
+                other => panic!("expected snapshot, got {other:?}"),
+            }
+        }
+        match AdapterEvent::from_notification(&notif(EVENT_SNAPSHOT, json!({}))).unwrap() {
+            AdapterEvent::Snapshot(s) => {
+                assert!(s.tickets.is_empty());
+                assert!(s.diagnostics.is_empty());
+            }
+            other => panic!("expected snapshot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn snapshot_envelope_type_errors_name_envelope() {
+        for params in [
+            json!({ "tickets": 5 }),
+            json!({ "diagnostics": 5 }),
+            json!("not an object"),
+        ] {
+            let msg = decode_err(EVENT_SNAPSHOT, params);
+            assert!(msg.contains("`event.snapshot` envelope"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn snapshot_valid_entries_apply_wire_defaults() {
+        let ev = AdapterEvent::from_notification(&notif(
+            EVENT_SNAPSHOT,
+            json!({ "tickets": [ticket_json("#1"), ticket_json("#2")], "diagnostics": ["d"] }),
+        ))
+        .unwrap();
+        let AdapterEvent::Snapshot(s) = ev else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(s.tickets.len(), 2);
+        assert_eq!(s.diagnostics, vec!["d"]);
+        assert_eq!(s.tickets[0].priority, "normal");
+        assert_eq!(s.tickets[0].kind, "work");
+        assert!(s.tickets[0].blockers_resolved);
+        assert_eq!(s.tickets[1].id, "#2");
+    }
+
+    #[test]
+    fn removed_decode_error_context_for_odd_ids() {
+        let msg = decode_err(EVENT_TICKET_REMOVED, json!({ "id": 5 }));
+        assert!(msg.contains("`event.ticket_removed`"), "{msg}");
+        assert!(msg.contains("(non-string id)"), "{msg}");
+        let msg = decode_err(EVENT_TICKET_REMOVED, json!({ "reason": "gone" }));
+        assert!(msg.contains("(ticket id unavailable)"), "{msg}");
+    }
+
+    #[test]
+    fn diagnostic_decode_error_names_method() {
+        let msg = decode_err(EVENT_DIAGNOSTIC, json!({ "level": "loud", "message": "x" }));
+        assert!(msg.starts_with("`event.diagnostic`: "), "{msg}");
+    }
+
+    #[test]
+    fn context_id_strips_controls_caps_and_keeps_unicode() {
+        let msg = decode_err(
+            EVENT_TICKET_UPSERTED,
+            json!({ "ticket": { "id": "#4\u{1b}[31m2\nX" } }),
+        );
+        assert!(!msg.contains('\u{1b}'), "{msg:?}");
+        assert!(!msg.contains('\n'), "{msg:?}");
+        assert!(msg.contains("\"#4[31m2X\""), "{msg}");
+
+        let long = "a".repeat(500);
+        let ctx = context_id(Some(&Value::String(long)));
+        assert_eq!(ctx, format!("\"{}…\"", "a".repeat(120)));
+        let exact = "b".repeat(120);
+        assert_eq!(
+            context_id(Some(&Value::String(exact.clone()))),
+            format!("\"{exact}\"")
+        );
+
+        let msg = decode_err(
+            EVENT_TICKET_UPSERTED,
+            json!({ "ticket": { "id": "#票-1" } }),
+        );
+        assert!(msg.contains("\"#票-1\""), "{msg}");
+    }
+
+    #[test]
+    fn sanitize_display_strips_controls_without_truncating() {
+        let long = "d".repeat(500);
+        assert_eq!(sanitize_display(&long), long);
+        assert_eq!(sanitize_display("a\u{1b}[0mb\u{7f}c\u{9b}d\te"), "a[0mbcde");
+        assert_eq!(sanitize_display("票"), "票");
+    }
+
+    #[test]
+    fn ticket_get_result_resolved_id_is_optional_on_the_wire() {
+        let old: TicketGetResult =
+            serde_json::from_value(json!({ "ticket": null, "diagnostics": [] })).unwrap();
+        assert_eq!(old.resolved_id, None);
+        let encoded = serde_json::to_value(&old).unwrap();
+        assert!(encoded.get("resolved_id").is_none(), "{encoded}");
+
+        let with = TicketGetResult {
+            ticket: None,
+            diagnostics: vec!["d".to_string()],
+            resolved_id: Some("#9".to_string()),
+        };
+        let encoded = serde_json::to_value(&with).unwrap();
+        assert_eq!(encoded["resolved_id"], "#9");
+        let back: TicketGetResult = serde_json::from_value(encoded).unwrap();
+        assert_eq!(back, with);
     }
 }
