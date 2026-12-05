@@ -3061,3 +3061,274 @@ fn cli_finalize_defers_cleanup_while_turn_active_and_supervisor_completes() {
         1
     );
 }
+
+fn insert_turn_row(root: &Path, id: &str, holder: &str, hold: Option<&str>, pgid: Option<i64>) {
+    let b = board(root);
+    let build = b.get_build_by_slug("feat").unwrap().unwrap();
+    b.conn()
+        .execute(
+            "INSERT INTO turn_runs (id, actor, build_id, runner, started_at, transcript_path,
+                                    supervisor_holder, reconcile_hold, proc_pgid)
+             VALUES (?1, 'coder:feat', ?2, 'cmd:true', '2026-01-01T00:00:00+00:00', 'runs/x.log',
+                     ?3, ?4, ?5)",
+            rusqlite::params![id, build.id, holder, hold, pgid],
+        )
+        .unwrap();
+}
+
+fn close_turn_row(root: &Path, id: &str) {
+    board(root)
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET ended_at = '2026-01-01T00:01:00+00:00', outcome = 'interrupted',
+             reconcile_hold = NULL WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+}
+
+/// F21.
+#[test]
+fn cleanup_gate_fails_closed_for_held_and_unowned_turns() {
+    for variant in ["held", "unowned"] {
+        let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&[]);
+        let events = forge_supervised_config(&root, &[]);
+        let wt = PathBuf::from(
+            &svc(&root, "director", None)
+                .build_show(Some("feat"))
+                .unwrap()
+                .build
+                .worktree_path,
+        );
+        let _sup = RunningSupervisor::start(&root);
+        assert!(wait_until(Duration::from_secs(20), || !traced_requests(
+            &trace,
+            "watch.start"
+        )
+        .is_empty()));
+        let mut sleeper = None;
+        match variant {
+            "held" => insert_turn_row(&root, "trn_held", "sup|other|1", Some("test hold"), None),
+            _ => {
+                use std::os::unix::process::CommandExt;
+                let child = Command::new("sleep")
+                    .arg("300")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                insert_turn_row(
+                    &root,
+                    "trn_foreign",
+                    "sup|other|1",
+                    None,
+                    Some(i64::from(child.id())),
+                );
+                sleeper = Some(child);
+            }
+        }
+        let turn = if variant == "held" {
+            "trn_held"
+        } else {
+            "trn_foreign"
+        };
+        append_jsonl(&events, &pr_merged_event("ab/feat", "abcabcabcabc"));
+        assert!(wait_until(Duration::from_secs(20), || count_msgs(
+            &root,
+            "build-feat",
+            "cleanup deferred"
+        ) == 1));
+        assert_eq!(
+            board(&root)
+                .get_build_by_slug("feat")
+                .unwrap()
+                .unwrap()
+                .status,
+            "merged"
+        );
+        let notice = svc(&root, "director", None)
+            .msg_read("build-feat", None, None, 200)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.body.contains("cleanup deferred"))
+            .unwrap()
+            .body;
+        assert!(notice.contains(turn), "{variant}: {notice}");
+        thread::sleep(Duration::from_millis(1500)); // several finalizer passes
+        assert!(wt.exists(), "{variant}: fail closed");
+        if let Some(child) = &sleeper {
+            assert!(
+                pid_alive(child.id() as i32),
+                "an unowned turn is never signalled"
+            );
+        }
+        assert_eq!(journal(&root, "feat").cleanup_state, "pending");
+
+        close_turn_row(&root, turn);
+        assert!(
+            wait_until(Duration::from_secs(20), || !wt.exists()),
+            "{variant}: cleanup completes once the turn ends"
+        );
+        assert!(wait_until(Duration::from_secs(20), || journal(
+            &root, "feat"
+        )
+        .is_complete()));
+        assert_eq!(
+            count_msgs(
+                &root,
+                "build-feat",
+                "Cleanup for `feat`: worktree and branch removed"
+            ),
+            1,
+            "{variant}"
+        );
+        if let Some(mut child) = sleeper {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn launch_coder(
+    root: &Path,
+    slug: &str,
+    job_id: &str,
+    turn_id: &str,
+) -> Result<(), autobuild::board::lifecycle::LaunchRefusal> {
+    use autobuild::board::lifecycle::{LaunchSpec, SpecialistLaunch};
+    let mut b = board(root);
+    let build = b.get_build_by_slug(slug).unwrap().unwrap();
+    let transcript = format!("runs/{turn_id}.log");
+    let actor = format!("coder:{slug}");
+    let lease = format!("worktree-write:{slug}");
+    let spec = LaunchSpec {
+        turn_id,
+        actor: &actor,
+        build_id: Some(&build.id),
+        runner: "cmd:true",
+        model: None,
+        transcript_path: &transcript,
+        supervisor_holder: None,
+        lease_holder: None,
+        resumed_from_turn_id: None,
+        runner_session_id: None,
+        session_source: None,
+        prompt_delivery: None,
+        claimed_wake_ids: &[],
+        specialist: Some(SpecialistLaunch {
+            job_id,
+            write_lease: Some((&lease, 300)),
+        }),
+        resume: None,
+        capture: None,
+        review_turns_interval: 0,
+    };
+    b.launch_turn_captured(&spec).unwrap().map(|_| ())
+}
+
+/// F22.
+#[test]
+fn launch_vs_finalize_serialization() {
+    use autobuild::board::finalize::FinalizeCommit;
+    use autobuild::board::lifecycle::LaunchRefusal;
+
+    // Finalize first ⇒ the launch is refused and the queued job was cancelled by the drain.
+    let (_tmp, root) = repo_with_build("feat");
+    let mut b = board(&root);
+    let build = b.get_build_by_slug("feat").unwrap().unwrap();
+    let job = b
+        .enqueue_specialist_job(&build.id, "coder", None, "work", true, false)
+        .unwrap();
+    b.commit_build_finalization(
+        None,
+        &FinalizeCommit::local_merge(&build.id, "director", "sha"),
+    )
+    .unwrap();
+    drop(b);
+    assert_eq!(
+        launch_coder(&root, "feat", &job.id, "trn_late"),
+        Err(LaunchRefusal::BuildFinished)
+    );
+    assert!(board(&root).get_turn_run("trn_late").unwrap().is_none());
+    let status: String = board(&root)
+        .conn()
+        .query_row(
+            "SELECT status FROM specialist_jobs WHERE id = ?1",
+            [&job.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(status, "queued", "the commit drain cancelled the job");
+    assert_ne!(status, "running");
+
+    // Launch first ⇒ cleanup deferred until the turn ends, then completed.
+    let (_tmp2, root2) = repo_with_build("feat");
+    let wt = PathBuf::from(
+        &board(&root2)
+            .get_build_by_slug("feat")
+            .unwrap()
+            .unwrap()
+            .worktree_path,
+    );
+    let mut b = board(&root2);
+    let build = b.get_build_by_slug("feat").unwrap().unwrap();
+    let job = b
+        .enqueue_specialist_job(&build.id, "coder", None, "work", true, false)
+        .unwrap();
+    drop(b);
+    launch_coder(&root2, "feat", &job.id, "trn_first").unwrap();
+    board(&root2)
+        .commit_build_finalization(
+            None,
+            &FinalizeCommit::local_merge(&build.id, "director", "sha"),
+        )
+        .unwrap();
+    let out = run_cli_finalization(&root2, "feat");
+    assert!(matches!(
+        out.cleanup,
+        Some(autobuild::finalize::CleanupReport::Deferred { .. })
+    ));
+    assert!(wt.exists());
+    end_turn(&root2, "trn_first");
+    let out = run_cli_finalization(&root2, "feat");
+    assert!(out.finalization_complete, "{:?}", out.status);
+    assert!(!wt.exists());
+
+    // Stress (not a deterministic interleaving): a queued job and `event.pr_merged` in the
+    // same tick window, 20 builds ⇒ never a turn started after that build's merge commit.
+    let (_tmp3, root3, _state, trace, _head) = forge_build_with_pr(&[]);
+    let events = forge_supervised_config(&root3, &[]);
+    let slugs: Vec<String> = (0..20).map(|i| format!("s{i}")).collect();
+    for s in &slugs {
+        second_build(&root3, s);
+    }
+    let _sup = RunningSupervisor::start(&root3);
+    assert!(wait_until(Duration::from_secs(20), || !traced_requests(
+        &trace,
+        "watch.start"
+    )
+    .is_empty()));
+    let d = svc(&root3, "director", None);
+    for s in &slugs {
+        d.spawn_specialist("coder", "work", None, Some(s), false)
+            .unwrap();
+        append_jsonl(
+            &events,
+            &json!({"notify": "event.pr_merged", "params": {
+                "branch": format!("ab/{s}"), "target_branch": "main",
+                "merge_commit_sha": "abcabcabcabc", "merged_by": "octo"}}),
+        );
+    }
+    assert!(wait_until(Duration::from_secs(60), || slugs.iter().all(
+        |s| journal_opt(&root3, s).is_some_and(|j| j.is_complete())
+    )));
+    let late: i64 = board(&root3)
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM turn_runs t JOIN build_finalizations f ON f.build_id = t.build_id
+             WHERE t.started_at > f.created_at",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(late, 0, "no turn launched after its build's merge commit");
+}
