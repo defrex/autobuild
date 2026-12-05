@@ -1508,6 +1508,19 @@ fn fail_closed_real_proc_untagged_member_holds_then_unblocks_after_kill() {
         }
     }
     let _guard = KillOnDrop(kill_member);
+    // `$!` is the forked subshell; wait until it has exec'd `env -i` -> `sleep`.
+    let t0 = std::time::Instant::now();
+    while fs::read_to_string(format!("/proc/{member}/comm"))
+        .unwrap_or_default()
+        .trim()
+        != "sleep"
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "member never exec'd sleep"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let environ = fs::read(format!("/proc/{member}/environ")).unwrap();
     assert!(
         !environ.windows(10).any(|w| w == b"AB_TURN_ID"),
