@@ -120,7 +120,8 @@ Execution queue for Specialists spawned by a Build Lead, plus full telemetry for
   - `thread_id INTEGER REFERENCES messages(id)`
   - `prompt TEXT NOT NULL`
   - `write_access INTEGER NOT NULL` (`1` for `coder`/`reconciler`, `0` for read-only roles)
-  - `status TEXT NOT NULL` (`queued` | `running` | `completed` | `failed` | `cancelled`)
+  - `status TEXT NOT NULL` (`queued` | `running` | `completed` | `failed` | `interrupted` | `cancelled`)
+  - `resume_of_job_id TEXT REFERENCES specialist_jobs(id)` (nullable; set when the job resumes an interrupted job's native session, see [`runtime.md`](runtime.md) §2)
   - `exit_code INTEGER`, `transcript_path TEXT`, `result_summary TEXT`
   - `created_at TEXT NOT NULL`, `started_at TEXT`, `ended_at TEXT`
 - `turn_runs`:
@@ -131,6 +132,7 @@ Execution queue for Specialists spawned by a Build Lead, plus full telemetry for
   - `started_at TEXT NOT NULL`, `ended_at TEXT`
   - `exit_code INTEGER`, `duration_ms INTEGER`, `transcript_path TEXT` (populated immediately on turn start as `runs/<turn_id>.log` so live UI tailers can stream while `ended_at IS NULL`)
   - `input_tokens INTEGER`, `output_tokens INTEGER`, `cached_tokens INTEGER`, `total_tokens INTEGER` (nullable additive telemetry columns, migrated online via double-checked `PRAGMA table_info` + `BEGIN IMMEDIATE` `ALTER TABLE` for existing databases)
+  - `outcome TEXT` (`succeeded` | `failed` | `timed_out` | `interrupted`; nullable while running), `runner_session_id TEXT` (native CLI session/thread ID, persisted mid-turn when first observed), `resumed_from_turn_id TEXT REFERENCES turn_runs(id)` (nullable additive columns, migrated online; see [`runtime.md`](runtime.md) §2 and [ADR 010](../decisions/010-interrupted-turn-resume.md))
 - `actor_cursors`:
   - `actor TEXT NOT NULL`, `channel_id TEXT NOT NULL`, `last_read_message_id INTEGER NOT NULL DEFAULT 0` (`PRIMARY KEY (actor, channel_id)`)
 

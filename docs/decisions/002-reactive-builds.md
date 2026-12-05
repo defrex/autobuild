@@ -14,7 +14,7 @@ At the same time, the **Director** is the user's primary conversational partner.
 1. **Build Leads (`lead`) are always reactive:**
    - They run discrete, fresh CLI turns triggered by durable **Wakes** on the Board (incoming messages/`@mentions`, completed specialists, or budget alerts) and exit cleanly when their turn completes.
    - They have an explicit **Timer** affordance (`ab timer set`) to schedule a future self-wake when waiting on external conditions or sibling builds.
-   - Reconstructing each turn from the durable Board (Build record + rolling summary + unread messages) is the default; optional native CLI session resume may be added later purely as a prompt-cache optimization.
+   - Reconstructing each turn from the durable Board (Build record + rolling summary + unread messages) is the default; native CLI session resume is used only for turns interrupted by timeout, shutdown, or crash (amended by [ADR 010](010-interrupted-turn-resume.md)).
 2. **Director (`director`) supports two hosting modes over the exact same Board and CLI:**
    - **Interactive mode (bootstrap default):** The user chats directly with Director inside a native interactive coding CLI (`claude`, `codex`, `agy`) loaded with the `director` skill (optionally launched via `ab director`). While interactive mode is active, the daemon does not spawn competing headless `director` turns; the interactive Director reads `#merges`, `#escalations`, and `#intake` on demand via `ab inbox` / `ab msg read` (or blocks for events with `ab wait`).
    - **Reactive mode (unattended / UI mode):** Once a chat UI exists or when running unattended, the daemon wakes `director` reactively on `#general`, `#intake`, `#merges`, and `#escalations` using the exact same Wake mechanism as Build Leads.
