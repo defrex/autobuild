@@ -2362,3 +2362,188 @@ fn diagnostics_dedupe_outage_alerts_to_escalations() {
         "info diagnostics are logged"
     );
 }
+
+fn link_pr(root: &Path, slug: &str, n: u64) {
+    svc(root, "director", None)
+        .build_update_detailed(
+            Some(slug),
+            None,
+            None,
+            None,
+            None,
+            Some(PrLinkArg::Set {
+                url: Some(format!("https://forge.example/o/r/pull/{n}")),
+                number: Some(n as i64),
+            }),
+        )
+        .unwrap();
+}
+
+fn watch_starts_with(trace: &Path, slug: &str, n: u64) -> bool {
+    traced_requests(trace, "watch.start")
+        .iter()
+        .any(|v| tracked_of(v).contains(&(slug.to_string(), Some(n))))
+}
+
+/// F24.
+#[test]
+fn set_tracked_rejected_or_unanswered_triggers_resync() {
+    // (a) one rejection ⇒ full resync via a new initialize + watch.start.
+    let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&[]);
+    let events = forge_supervised_config(
+        &root,
+        &[
+            "--fail-method",
+            "watch.set_tracked",
+            "--fail-code",
+            "-32002",
+            "--fail-count",
+            "1",
+        ],
+    );
+    second_build(&root, "two");
+    {
+        let _sup = RunningSupervisor::start(&root);
+        assert!(wait_until(Duration::from_secs(20), || !traced_requests(
+            &trace,
+            "watch.start"
+        )
+        .is_empty()));
+        let inits = traced_requests(&trace, "initialize").len();
+        link_pr(&root, "two", 7);
+        assert!(wait_until(Duration::from_secs(20), || watch_starts_with(
+            &trace, "two", 7
+        )));
+        assert!(!traced_requests(&trace, "watch.set_tracked").is_empty());
+        assert!(
+            traced_requests(&trace, "initialize").len() > inits,
+            "new handshake"
+        );
+        // The adapter is otherwise live: events are still routed.
+        append_jsonl(
+            &events,
+            &ci_event("failed", "h-a", &[("lint", "https://ci/1")]),
+        );
+        assert!(wait_until(Duration::from_secs(20), || count_msgs(
+            &root,
+            "build-feat",
+            "CI failed"
+        ) == 1));
+    }
+
+    // (b) an unanswered set_tracked ⇒ restart after the ack timeout.
+    autobuild::supervisor::forge_watch::set_forge_ack_timeout_for_tests(Duration::from_millis(500));
+    let (_tmp2, root2, _s2, trace2, _h2) = forge_build_with_pr(&[]);
+    forge_supervised_config(
+        &root2,
+        &["--hang-method", "watch.set_tracked", "--hang-count", "1"],
+    );
+    second_build(&root2, "two");
+    {
+        let _sup = RunningSupervisor::start(&root2);
+        assert!(wait_until(Duration::from_secs(20), || !traced_requests(
+            &trace2,
+            "watch.start"
+        )
+        .is_empty()));
+        link_pr(&root2, "two", 7);
+        assert!(wait_until(Duration::from_secs(20), || watch_starts_with(
+            &trace2, "two", 7
+        )));
+    }
+
+    // (c) three consecutive rejections ⇒ exactly one #escalations notice.
+    let (_tmp3, root3, _s3, trace3, _h3) = forge_build_with_pr(&[]);
+    forge_supervised_config(
+        &root3,
+        &[
+            "--fail-method",
+            "watch.set_tracked",
+            "--fail-code",
+            "-32002",
+            "--fail-count",
+            "10",
+        ],
+    );
+    second_build(&root3, "two");
+    let _sup = RunningSupervisor::start(&root3);
+    assert!(wait_until(Duration::from_secs(20), || !traced_requests(
+        &trace3,
+        "watch.start"
+    )
+    .is_empty()));
+    for n in [7, 8, 9, 10] {
+        link_pr(&root3, "two", n);
+        assert!(wait_until(Duration::from_secs(20), || watch_starts_with(
+            &trace3, "two", n
+        )));
+    }
+    assert_eq!(
+        count_msgs(&root3, "escalations", "keeps rejecting `watch.set_tracked`"),
+        1
+    );
+}
+
+/// F23 (routing half; the `BeforeDestructiveGit(cleanup)` takeover is
+/// `finalize_is_fenced_by_supervisor_ownership`).
+#[test]
+fn forge_routing_and_finalizer_respect_supervisor_ownership() {
+    let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&[]);
+    let events = forge_supervised_config(&root, &[]);
+    let wt = PathBuf::from(
+        &svc(&root, "director", None)
+            .build_show(Some("feat"))
+            .unwrap()
+            .build
+            .worktree_path,
+    );
+    let log = root.join("sup-f23.log");
+    {
+        let _sup = RunningSupervisor::start_with_log(&root, Some(log.clone()));
+        assert!(wait_until(Duration::from_secs(20), || !traced_requests(
+            &trace,
+            "watch.start"
+        )
+        .is_empty()));
+        board(&root)
+            .conn()
+            .execute(
+                "UPDATE leases SET holder = 'sup|foreign|1' WHERE resource = 'supervisor'",
+                [],
+            )
+            .unwrap();
+        append_jsonl(
+            &events,
+            &ci_event("failed", "h-f", &[("lint", "https://ci/1")]),
+        );
+        append_jsonl(&events, &pr_merged_event("ab/feat", "abcabcabcabc"));
+        assert!(
+            wait_until(Duration::from_secs(20), || fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("fenced: skipped")),
+            "{}",
+            fs::read_to_string(&log).unwrap_or_default()
+        );
+        let seen: i64 = board(&root)
+            .conn()
+            .query_row("SELECT COUNT(*) FROM forge_events_seen", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seen, 0);
+        assert_eq!(count_msgs(&root, "build-feat", "CI failed"), 0);
+        let b = board(&root).get_build_by_slug("feat").unwrap().unwrap();
+        assert_ne!(b.status, "merged");
+        assert!(wt.exists());
+    }
+    // Restore ownership: a new supervisor replays the stream and completes.
+    board(&root)
+        .conn()
+        .execute("DELETE FROM leases WHERE resource = 'supervisor'", [])
+        .unwrap();
+    let _ = fs::remove_file(root.join("forge-events.cursor"));
+    let _sup = RunningSupervisor::start(&root);
+    assert!(wait_until(Duration::from_secs(20), || {
+        journal_opt(&root, "feat").is_some_and(|j| j.is_complete())
+    }));
+    assert!(!wt.exists());
+    assert_eq!(count_msgs(&root, "build-feat", "CI failed"), 1);
+}
