@@ -102,21 +102,23 @@ fn cli_losing_the_claim_to_the_supervisor_finalizer_fails_cleanly_and_writes_not
         claim_paused_at.elapsed()
     );
 
-    // 8. Release the finalizer: it runs every step exactly once.
+    // 8. Release the finalizer: it runs every step exactly once, then releases its claim. The
+    //    journal completes inside the notices step tx, but the claim is released in a later,
+    //    separate tx (after `run_steps` returns), so wait for both rather than assuming one
+    //    implies the other.
     release(&sup_dir);
     assert!(
-        wait_until(Duration::from_secs(30), || fx
-            .journal()
-            .is_some_and(|j| j.is_complete())),
-        "the Supervisor finalizer completes: {:#?}",
+        wait_until(Duration::from_secs(30), || {
+            fx.journal().is_some_and(|j| j.is_complete())
+                && fx.claim_holder().as_deref() != Some(holder_a.as_str())
+        }),
+        "the Supervisor finalizer completes and releases its claim ({holder_a}): \
+         holder {:?}, journal {:#?}",
+        fx.claim_holder(),
         fx.journal()
     );
+    // Notices post in the same tx that completes the journal.
     assert_eq!(fx.notice_counts(), (1, 1), "exactly one set of notices");
-    assert_ne!(
-        fx.claim_holder().as_deref(),
-        Some(holder_a.as_str()),
-        "the finalizer released its claim"
-    );
 
     // 9. A retry gets the documented `already_finalized` outcome.
     let mut retry = fx.merge_complete_cmd();

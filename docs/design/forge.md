@@ -295,7 +295,7 @@ When every step is settled, `completed_at` is set. A duplicate trigger on a **co
 
   A second executor finds the claim held and reports the finalization as in progress.
 - **Event path and claim contention:** `event.pr_merged` does not execute inline. It commits the landing and nudges the Supervisor finalizer, which claims `finalize:<slug>` in a separate transaction. A concurrent `ab merge complete` therefore races the finalizer for the claim, and the first to claim runs every step:
-  - a losing CLI fails with "finalization of `<slug>` is in progress" before writing anything, even when its own commit landed the build;
+  - a losing CLI fails with "finalization of `<slug>` is in progress" before running any post-merge steps, even when its own commit landed the build;
   - a losing finalizer stays silent and retries on its next pass.
 
   A successful `ab merge complete` may report `already_finalized` even though its own commit landed the build (another executor finished every step first). It may also report `resumed` and `already_finalized` together (the journal completed between its commit check and its executor read).
