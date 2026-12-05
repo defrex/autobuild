@@ -1346,6 +1346,7 @@ intake_wake = true
     );
 
     // NB8: Repeated startup failures (missing binary) deduplicate startup error log!
+    let failures_before = sup.watch_startup_failure_count_for_tests();
     let missing_bin = root.join("missing-watch-adapter");
     write_config(
         &root,
@@ -1361,8 +1362,14 @@ intake_wake = true
             .into_iter()
             .any(|e| e.message.contains("ticket adapter watch failed to start"))
     }));
-    // Wait long enough for several 50ms..200ms backoff retries
-    thread::sleep(Duration::from_millis(350));
+    // Wait for at least three startup attempts (two deduplicated retries).
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            sup.watch_startup_failure_count_for_tests() >= failures_before + 3
+        }),
+        "expected >=3 watch startup attempts, saw {}",
+        sup.watch_startup_failure_count_for_tests() - failures_before
+    );
     sup.stop_ticket_watch();
     let startup_err_count = log_buf
         .snapshot()
