@@ -170,6 +170,7 @@ Execution queue for Specialists spawned by a Build Lead, plus full telemetry for
     - `proc_pgid INTEGER`, `proc_starttime INTEGER`, `proc_boot_id TEXT`: the process identity recorded right after spawn.
     - `reconcile_hold TEXT` (the reason a crashed turn could not be proven dead; non-NULL means **held**) and `reconcile_note TEXT` (a JSON audit of a manual `--assume-dead` resolution).
   - `override_scope TEXT` (nullable, additive): the runner-override scope the turn launched with (`NULL` when it used `autobuild.toml`). Dispatch writes it inside the atomic launch transaction, which also captures the effective runner.
+  - `director_launch TEXT` (nullable, additive; T-58): versioned JSON `DirectorLaunchFacts` (`v`, `runner`, `model`, `args`, `selected_override`, `scope_rev`, `fallback`, `cooldown_seconds`) written in the launch transaction of reactive Director turns only. Recovery and `ab build reconcile` rebuild the ADR 009 failover inputs from it (`docs/design/runtime.md` §2). It is NULL on legacy rows and non-Director turns; malformed or unknown-version JSON is treated like NULL. It is not exposed in service/UI turn snapshots.
 - `actor_cursors`:
   - `actor TEXT NOT NULL`, `channel_id TEXT NOT NULL`, `last_read_message_id INTEGER NOT NULL DEFAULT 0` (`PRIMARY KEY (actor, channel_id)`)
 

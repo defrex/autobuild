@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use chrono::Utc;
 
+use crate::board::failover::DirectorLaunchFacts;
 use crate::board::lifecycle::{
     ApplyResult, Classified, CompletionInput, CompletionResult, HoldScope, OutcomeCause,
     RepairResult, ResumeContext, SessionSource, TurnOutcome,
@@ -26,7 +27,10 @@ use crate::board::{Board, TurnRun};
 use crate::config::{Config, artifacts_dir};
 use crate::duration_fmt::wall_clock_ms;
 use crate::runner::adapter_supports_resume;
-use crate::stream::{TurnFooter, read_authoritative_footer, read_transcript_sessions};
+use crate::stream::{
+    FAILURE_TAIL_MAX_BYTES, TurnFooter, read_authoritative_footer, read_transcript_sessions,
+    transcript_failure_tail,
+};
 
 use super::orphan::{
     LiveMember, OrphanReaper, ProcClassifier, ProcFs, ScanOutcome, Signaller, TurnClass,
@@ -384,6 +388,8 @@ impl Reconciler<'_> {
         {
             board.set_turn_session_id(&turn.id, &session, SessionSource::Observed, self.guard)?;
         }
+        let (tail_excerpt, primary_tail_excerpt) =
+            self.recovered_director_tails(board, turn, path.as_deref(), &classified);
         let input = CompletionInput {
             coordinator_failure: None,
             turn_id: turn.id.clone(),
@@ -391,7 +397,8 @@ impl Reconciler<'_> {
             duration_ms,
             transcript_path: None,
             usage: None,
-            tail_excerpt: String::new(),
+            tail_excerpt,
+            primary_tail_excerpt,
             error: None,
             supervisor_holder: self.guard.map(str::to_string),
             resume_ctx: self.resume_ctx(board, turn)?,
@@ -415,6 +422,47 @@ impl Reconciler<'_> {
             report.finalized.push((turn.id.clone(), outcome, cause));
         }
         Ok(())
+    }
+}
+
+impl Reconciler<'_> {
+    /// T-58: transcript tails for a recovered failed/timed-out reactive Director turn, which the
+    /// completion transaction runs the ADR 009 transition for from its persisted launch facts:
+    /// the turn's own tail, plus (for a fallback attempt) the primary turn's tail. Empty for
+    /// every other turn (and for legacy rows, which requeue without a notice).
+    fn recovered_director_tails(
+        &self,
+        board: &Board,
+        turn: &TurnRun,
+        path: Option<&Path>,
+        classified: &Classified,
+    ) -> (String, String) {
+        if turn.actor != "director"
+            || !matches!(
+                classified.outcome,
+                TurnOutcome::Failed | TurnOutcome::TimedOut
+            )
+        {
+            return (String::new(), String::new());
+        }
+        let Some(facts) = turn
+            .director_launch
+            .as_deref()
+            .and_then(DirectorLaunchFacts::parse)
+        else {
+            return (String::new(), String::new());
+        };
+        let tail = path
+            .map(|p| transcript_failure_tail(p, FAILURE_TAIL_MAX_BYTES))
+            .unwrap_or_default();
+        let launch = facts.effective();
+        let primary = match launch.selected_override.as_ref() {
+            Some(sel) if launch.is_director_fallback() => {
+                super::primary_failure_tail(board, self.repo_root, sel)
+            }
+            _ => String::new(),
+        };
+        (tail, primary)
     }
 }
 

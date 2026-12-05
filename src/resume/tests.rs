@@ -348,6 +348,7 @@ mod delivery {
                 transcript_path: None,
                 usage: None,
                 tail_excerpt: String::new(),
+                primary_tail_excerpt: String::new(),
                 error: None,
                 supervisor_holder: Some(SUP.into()),
                 resume_ctx: None,
