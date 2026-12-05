@@ -631,3 +631,719 @@ fn watch_handle_streams_events_and_acks_set_tracked() {
             .any(|v| v["method"] == "shutdown" || v["event"] == "stdin_eof")
     }));
 }
+
+// --- Phase 5: durable finalization ---
+
+mod finalize_support {
+    use super::*;
+    use autobuild::board::finalize::BuildFinalization;
+    use autobuild::finalize::{FinalizeHooks, FinalizePoint};
+    use std::sync::Arc;
+
+    pub const VERIFY_TOML: &str = "base_branch = \"main\"\n[verify]\ncommands = [\"true\"]\n";
+
+    pub fn board(root: &Path) -> Board {
+        Board::open_and_init(&board_db_path(root)).unwrap()
+    }
+
+    pub fn commit_and_verify(svc: &Service, slug: &str) {
+        let detail = svc.build_show(Some(slug)).unwrap();
+        let wt = PathBuf::from(&detail.build.worktree_path);
+        fs::write(wt.join(format!("{slug}.txt")), "feature change\n").unwrap();
+        run_git(&wt, &["add", "."]);
+        run_git(&wt, &["commit", "-m", "implement feature"]);
+        let receipt = svc.verify_build(Some(slug)).unwrap();
+        assert!(receipt.clean && receipt.passed);
+    }
+
+    /// Repo with a parent integration build and one verified child targeting it.
+    pub fn parent_child_repo() -> (TempDir, PathBuf) {
+        let tmp = init_temp_repo("main");
+        let root = tmp.path().to_path_buf();
+        write_config(&root, VERIFY_TOML);
+        let d = svc(&root, "director", None);
+        d.init(false).unwrap();
+        let tp = d.ticket_create("Parent", "Body", "ready", None).unwrap();
+        let parent = d.build_start(&tp.id, Some("parent"), None).unwrap();
+        let tc = d
+            .ticket_create("Child", "Body", "ready", Some(&parent.branch))
+            .unwrap();
+        d.build_start(&tc.id, Some("child"), Some(&parent.branch))
+            .unwrap();
+        commit_and_verify(&d, "child");
+        (tmp, root)
+    }
+
+    pub fn journal(root: &Path, slug: &str) -> BuildFinalization {
+        let b = board(root);
+        let build = b.get_build_by_slug(slug).unwrap().unwrap();
+        b.get_build_finalization(&build.id).unwrap().unwrap()
+    }
+
+    pub fn count_msgs(root: &Path, channel: &str, needle: &str) -> usize {
+        svc(root, "director", None)
+            .msg_read(channel, None, None, 500)
+            .unwrap()
+            .iter()
+            .filter(|m| m.body.contains(needle))
+            .count()
+    }
+
+    pub fn crash_at(point: FinalizePoint) -> FinalizeHooks {
+        Arc::new(move |p: &FinalizePoint| {
+            if *p == point {
+                anyhow::bail!("injected crash at {}", p.name());
+            }
+            Ok(())
+        })
+    }
+
+    pub fn insert_supervisor_lease(root: &Path, holder: &str) {
+        board(root)
+            .conn()
+            .execute(
+                "INSERT OR REPLACE INTO leases (resource, holder, expires_at, acquired_at)
+                 VALUES ('supervisor', ?1, '9999-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                [holder],
+            )
+            .unwrap();
+    }
+
+    pub fn insert_open_turn(root: &Path, build_slug: &str, turn_id: &str, holder: Option<&str>) {
+        let b = board(root);
+        let build = b.get_build_by_slug(build_slug).unwrap().unwrap();
+        b.conn()
+            .execute(
+                "INSERT INTO turn_runs (id, actor, build_id, runner, started_at, transcript_path, supervisor_holder)
+                 VALUES (?1, ?2, ?3, 'cmd:true', '2026-01-01T00:00:00+00:00', 'runs/x.log', ?4)",
+                rusqlite::params![turn_id, format!("coder:{build_slug}"), build.id, holder],
+            )
+            .unwrap();
+    }
+
+    pub fn end_turn(root: &Path, turn_id: &str) {
+        board(root)
+            .conn()
+            .execute(
+                "UPDATE turn_runs SET ended_at = '2026-01-01T00:01:00+00:00', outcome = 'succeeded' WHERE id = ?1",
+                [turn_id],
+            )
+            .unwrap();
+    }
+}
+
+use finalize_support::*;
+
+fn run_cli_finalization(root: &Path, slug: &str) -> autobuild::finalize::FinalizeOutcome {
+    use autobuild::finalize::{CliGate, FinalizeCtx, FinalizeEnv, run_finalization};
+    let cfg = autobuild::config::Config::load(root).unwrap();
+    let gate = CliGate;
+    let ctx = FinalizeCtx::cli(&gate);
+    let mut b = board(root);
+    run_finalization(
+        &mut b,
+        FinalizeEnv {
+            repo_root: root,
+            config: &cfg,
+        },
+        slug,
+        &ctx,
+    )
+    .unwrap()
+}
+
+fn run_supervisor_pass(root: &Path, holder: &str) -> usize {
+    use autobuild::supervisor::finalizer::finalizer_pass;
+    use autobuild::supervisor::lifecycle::WorkerRegistry;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let cfg = autobuild::config::Config::load(root).unwrap();
+    insert_supervisor_lease(root, holder);
+    let stop = Arc::new(AtomicBool::new(false));
+    finalizer_pass(
+        root,
+        &cfg,
+        holder,
+        &WorkerRegistry::new(),
+        &stop,
+        &|_line: String| {},
+    )
+    .unwrap()
+}
+
+/// `merge_approve` through `finalize_merged_build` with an injected hook.
+fn merge_with_hooks(
+    root: &Path,
+    slug: &str,
+    hooks: Option<autobuild::finalize::FinalizeHooks>,
+) -> anyhow::Result<autobuild::service::MergeApproveResponse> {
+    svc(root, "director", None).merge_approve_with_hooks(slug, None, false, hooks)
+}
+
+#[test]
+fn finalize_commit_is_idempotent_and_drains_work() {
+    use autobuild::board::finalize::{CommitOutcome, FinalizeCommit};
+    use autobuild::board::forge::Guarded;
+
+    let (_tmp, root) = repo_with_build("feat");
+    let mut b = board(&root);
+    let build = b.get_build_by_slug("feat").unwrap().unwrap();
+    b.post_message(
+        "build-feat",
+        None,
+        "user",
+        "@lead:feat please continue",
+        &[],
+    )
+    .unwrap();
+    assert!(b.acquire_lease("merge:main", "merge:feat", 300).unwrap());
+    // A queued approval (A5) must survive the commit.
+    b.record_merge_queued(&build.id, "director", "approvedsha")
+        .unwrap();
+
+    let commit = FinalizeCommit::local_merge(&build.id, "someone-else", "mergesha");
+    let first = b.commit_build_finalization(None, &commit).unwrap();
+    let Guarded::Done(CommitOutcome::Committed {
+        build: merged,
+        journal,
+        ..
+    }) = first
+    else {
+        panic!("expected Committed, got {first:?}");
+    };
+    assert_eq!(merged.status, "merged");
+    assert_eq!(merged.head_sha.as_deref(), Some("mergesha"));
+    assert_eq!(merged.merge_approved_by.as_deref(), Some("director"));
+    assert_eq!(merged.merge_approved_sha.as_deref(), Some("approvedsha"));
+    assert_eq!(journal.cleanup_state, "pending");
+    assert_eq!(journal.ticket_state, "not_applicable");
+    assert_eq!(journal.refresh_state, "not_applicable");
+    assert_eq!(journal.parent_state, "not_applicable");
+    assert_eq!(journal.intake_state, "not_applicable");
+    assert_eq!(journal.notices_state, "pending");
+    assert!(b.get_active_lease("merge:main").unwrap().is_none());
+    let pending_wakes: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE target = 'lead:feat' AND status IN ('pending','running')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_wakes, 0);
+
+    let msgs_before: i64 = b
+        .conn()
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    let second = b.commit_build_finalization(None, &commit).unwrap();
+    assert!(matches!(
+        second,
+        Guarded::Done(CommitOutcome::AlreadyMerged {
+            journal: Some(_),
+            ..
+        })
+    ));
+    let msgs_after: i64 = b
+        .conn()
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(msgs_before, msgs_after);
+}
+
+#[test]
+fn finalize_resumes_after_crash_at_every_point_exactly_once() {
+    use autobuild::board::finalize::FinalizeStep;
+    use autobuild::finalize::FinalizePoint;
+
+    let points = [
+        FinalizePoint::AfterCommit,
+        FinalizePoint::AfterStep(FinalizeStep::Cleanup),
+        FinalizePoint::AfterStep(FinalizeStep::Parent),
+        FinalizePoint::BeforeStep(FinalizeStep::Notices),
+    ];
+    for (i, point) in points.into_iter().enumerate() {
+        let (_tmp, root) = parent_child_repo();
+        let child_wt = PathBuf::from(
+            board(&root)
+                .get_build_by_slug("child")
+                .unwrap()
+                .unwrap()
+                .worktree_path,
+        );
+        let err = merge_with_hooks(&root, "child", Some(crash_at(point.clone())))
+            .expect_err("injected crash must surface");
+        assert!(format!("{err:#}").contains("injected crash"), "{err:#}");
+        assert_eq!(
+            board(&root)
+                .get_build_by_slug("child")
+                .unwrap()
+                .unwrap()
+                .status,
+            "merged"
+        );
+        assert!(!journal(&root, "child").is_complete());
+
+        // Resume: alternate between a CLI retry and a supervisor pass; then run both again.
+        if i % 2 == 0 {
+            let out = run_cli_finalization(&root, "child");
+            assert!(out.finalization_complete, "{point:?}: {:?}", out.status);
+        } else {
+            assert_eq!(run_supervisor_pass(&root, "sup-test"), 1, "{point:?}");
+        }
+        run_cli_finalization(&root, "child");
+        run_supervisor_pass(&root, "sup-test");
+
+        let j = journal(&root, "child");
+        assert!(j.is_complete(), "{point:?}: {j:?}");
+        assert!(!child_wt.exists(), "{point:?}: worktree must be gone");
+        assert_eq!(
+            count_msgs(&root, "build-parent", "Child build `child` merged"),
+            1,
+            "{point:?}: parent wake exactly once"
+        );
+        assert_eq!(
+            count_msgs(&root, "merges", "Merged `child`"),
+            1,
+            "{point:?}: #merges notice exactly once"
+        );
+        assert_eq!(
+            count_msgs(&root, "build-child", "Merged `child`"),
+            1,
+            "{point:?}: #build notice exactly once"
+        );
+    }
+}
+
+#[test]
+fn finalize_durable_inputs_survive_crash_after_commit() {
+    use autobuild::finalize::FinalizePoint;
+
+    for leased_before_resume in [false, true] {
+        let tmp = init_temp_repo("main");
+        let root = tmp.path().to_path_buf();
+        write_config(&root, VERIFY_TOML);
+        let d = svc(&root, "director", None);
+        d.init(false).unwrap();
+        let tp = d.ticket_create("Parent", "Body", "ready", None).unwrap();
+        let parent = d.build_start(&tp.id, Some("parent"), None).unwrap();
+        let tc = d
+            .ticket_create("Child", "Body", "ready", Some(&parent.branch))
+            .unwrap();
+        d.build_start(&tc.id, Some("child"), Some(&parent.branch))
+            .unwrap();
+        // T-dep is blocked only by the parent's ticket and otherwise ready-eligible.
+        let dep = d.ticket_create("Dep", "Body", "ready", None).unwrap();
+        d.ticket_block(&dep.id, &tp.id).unwrap();
+        let wt = PathBuf::from(&parent.worktree_path);
+        fs::write(wt.join("p.txt"), "x\n").unwrap();
+        run_git(&wt, &["add", "."]);
+        run_git(&wt, &["commit", "-m", "parent"]);
+        let intake_before = count_msgs(&root, "intake", &dep.id);
+
+        let err = svc(&root, "director", None)
+            .merge_approve_with_hooks(
+                "parent",
+                Some("flaky"),
+                true,
+                Some(crash_at(FinalizePoint::AfterCommit)),
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("injected crash"));
+        let j = journal(&root, "parent");
+        assert_eq!(j.owed_intake, vec![dep.id.clone()]);
+        assert_eq!(j.intake_state, "pending");
+        assert_eq!(j.approval.waived_reason.as_deref(), Some("flaky"));
+        assert_eq!(
+            j.approval.allow_active_children.as_ref().unwrap().remaining,
+            vec!["child".to_string()]
+        );
+        // The false→true flip already committed: recomputing would find nothing.
+        assert!(
+            board(&root)
+                .get_ticket(&dep.id)
+                .unwrap()
+                .unwrap()
+                .blockers_resolved
+        );
+        if leased_before_resume {
+            svc(&root, "director", None)
+                .build_start(&dep.id, Some("dep"), None)
+                .unwrap();
+        }
+
+        // Resume twice: a CLI retry, then a supervisor pass.
+        let resumed = svc(&root, "director", None)
+            .merge_approve("parent", None, false)
+            .unwrap();
+        assert!(resumed.resumed);
+        assert_eq!(resumed.waived_reason.as_deref(), Some("flaky"));
+        assert_eq!(run_supervisor_pass(&root, "sup-x"), 0);
+
+        let expected_intake = if leased_before_resume { 0 } else { 1 };
+        assert_eq!(
+            count_msgs(&root, "intake", &dep.id) - intake_before,
+            expected_intake
+        );
+        let notice = "(verify waived by `director`: flaky) (merged with `--allow-active-children` by `director`; remaining active children: child)";
+        assert_eq!(count_msgs(&root, "merges", notice), 1);
+        let j = journal(&root, "parent");
+        assert_eq!(j.intake_state, "done");
+        assert!(j.is_complete());
+    }
+}
+
+#[test]
+fn finalize_ticket_retry_and_failure_warning() {
+    let ticket_script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_ticket_adapter.py");
+    for (fails, expect_failed) in [(2, false), (5, true)] {
+        let tmp = init_temp_repo("main");
+        let root = tmp.path().to_path_buf();
+        let state = root.join("tickets.json");
+        let cmd = |extra: &[&str]| {
+            let mut v = vec![
+                "python3".to_string(),
+                ticket_script.display().to_string(),
+                "--state-file".to_string(),
+                state.display().to_string(),
+            ];
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+        let cfg = |c: Vec<String>| {
+            format!(
+                "base_branch = \"main\"\n[tickets]\nsource = \"command\"\ncommand = {}\n[verify]\ncommands = [\"true\"]\n",
+                toml_string_array(&c)
+            )
+        };
+        write_config(&root, &cfg(cmd(&[])));
+        let d = svc(&root, "director", None);
+        d.init(false).unwrap();
+        let t = d.ticket_create("Feature", "Spec", "ready", None).unwrap();
+        d.build_start(&t.id, Some("ext"), None).unwrap();
+        commit_and_verify(&d, "ext");
+        let fail_arg = fails.to_string();
+        write_config(&root, &cfg(cmd(&["--fail-update-count", &fail_arg])));
+        let res = svc(&root, "director", None)
+            .merge_approve("ext", None, false)
+            .unwrap();
+        let j = journal(&root, "ext");
+        let state_json: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+        let upstream = state_json["tickets"][&t.id]["status"].clone();
+        if expect_failed {
+            assert_eq!(j.ticket_state, "failed");
+            assert_eq!(j.ticket_attempts, 3);
+            assert_eq!(res.warnings.len(), 1);
+            assert_eq!(
+                count_msgs(&root, "merges", "to `done` failed"),
+                1,
+                "exactly one #merges warning"
+            );
+        } else {
+            assert_eq!(j.ticket_state, "done");
+            assert!(res.warnings.is_empty());
+            assert_eq!(upstream, "done");
+            assert_eq!(count_msgs(&root, "merges", "to `done` failed"), 0);
+        }
+        assert!(j.is_complete());
+    }
+}
+
+#[test]
+fn finalize_defers_cleanup_while_a_turn_is_open() {
+    let (_tmp, root) = repo_with_build("feat");
+    let d = svc(&root, "director", None);
+    commit_and_verify(&d, "feat");
+    insert_open_turn(&root, "feat", "trn_open1", Some("sup-other"));
+    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+
+    let res = d.merge_approve("feat", None, false).unwrap();
+    assert!(res.cleanup_deferred);
+    assert!(wt.exists(), "worktree must survive an open turn");
+    assert_eq!(
+        count_msgs(&root, "merges", "cleanup deferred: turn `trn_open1`"),
+        1
+    );
+    assert_eq!(journal(&root, "feat").notices_state, "deferred_posted");
+
+    // A supervisor pass with a foreign-held turn defers and takes no action.
+    run_supervisor_pass(&root, "sup-mine");
+    assert!(wt.exists());
+
+    end_turn(&root, "trn_open1");
+    let out = run_cli_finalization(&root, "feat");
+    assert!(out.finalization_complete);
+    assert!(!wt.exists());
+    assert_eq!(
+        count_msgs(
+            &root,
+            "build-feat",
+            "Cleanup for `feat`: worktree and branch removed"
+        ),
+        1
+    );
+    assert_eq!(count_msgs(&root, "merges", "Merged `feat`"), 1);
+}
+
+#[test]
+fn finalize_cleanup_warning_is_rendered_not_claimed_removed() {
+    let (_tmp, root) = repo_with_build("feat");
+    let d = svc(&root, "director", None);
+    commit_and_verify(&d, "feat");
+    let build = d.build_show(Some("feat")).unwrap().build;
+    // Make `git branch -D` fail: the branch stays checked out in a scratch worktree.
+    let scratch_dir = TempDir::new().unwrap();
+    let scratch = scratch_dir.path().join("scratch-wt");
+    let wt = PathBuf::from(&build.worktree_path);
+    run_git(&wt, &["checkout", "--detach"]);
+    run_git(
+        &root,
+        &["worktree", "add", scratch.to_str().unwrap(), &build.branch],
+    );
+
+    d.merge_approve("feat", None, false).unwrap();
+    let j = journal(&root, "feat");
+    assert!(
+        j.cleanup_result.as_deref().unwrap().starts_with("warn:"),
+        "{j:?}"
+    );
+    assert_eq!(count_msgs(&root, "merges", "finished with warnings"), 1);
+    assert_eq!(
+        count_msgs(&root, "merges", "worktree and branch removed"),
+        0
+    );
+    let out = run_cli_finalization(&root, "feat");
+    assert!(matches!(
+        out.cleanup,
+        Some(autobuild::finalize::CleanupReport::Failed { .. })
+    ));
+}
+
+#[test]
+fn finalize_refuses_launch_and_retires_claimed_lead_wakes() {
+    use autobuild::board::finalize::FinalizeCommit;
+    use autobuild::board::lifecycle::{LaunchRefusal, LaunchSpec};
+
+    let (_tmp, root) = repo_with_build("feat");
+    let mut b = board(&root);
+    let build = b.get_build_by_slug("feat").unwrap().unwrap();
+    b.post_message("build-feat", None, "user", "@lead:feat go", &[])
+        .unwrap();
+    assert!(b.acquire_lease("turn:lead:feat", "sup:lead1", 300).unwrap());
+    let claimed = b.claim_wakes_for_target("lead:feat").unwrap();
+    assert!(!claimed.is_empty());
+    let ids: Vec<i64> = claimed.iter().map(|w| w.id).collect();
+
+    b.commit_build_finalization(
+        None,
+        &FinalizeCommit::local_merge(&build.id, "director", "sha"),
+    )
+    .unwrap();
+    for id in &ids {
+        let status: String = b
+            .conn()
+            .query_row("SELECT status FROM wakes WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            status, "done",
+            "the commit drain retires running unstamped wakes"
+        );
+    }
+
+    let spec = LaunchSpec {
+        turn_id: "trn_refused",
+        actor: "lead:feat",
+        build_id: Some(&build.id),
+        runner: "cmd:true",
+        model: None,
+        transcript_path: "runs/trn_refused.log",
+        supervisor_holder: None,
+        lease_holder: Some("sup:lead1"),
+        resumed_from_turn_id: None,
+        runner_session_id: None,
+        session_source: None,
+        prompt_delivery: None,
+        claimed_wake_ids: &ids,
+        specialist: None,
+        resume: None,
+        capture: None,
+        review_turns_interval: 0,
+    };
+    assert_eq!(
+        b.launch_turn_captured(&spec).unwrap().err(),
+        Some(LaunchRefusal::BuildFinished)
+    );
+    assert!(b.get_turn_run("trn_refused").unwrap().is_none());
+    let released = b
+        .release_unlaunched_lead_wakes(&ids, &build.id, "turn:lead:feat", "sup:lead1")
+        .unwrap();
+    assert_eq!((released.requeued, released.retired), (0, 0));
+    assert!(b.get_active_lease("turn:lead:feat").unwrap().is_none());
+
+    // retired = 1: a running unstamped wake the drain did not see.
+    b.conn()
+        .execute(
+            "INSERT INTO wakes (target, reason, status, created_at) VALUES ('lead:feat', 'mention', 'running', '2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+    let late = b.conn().last_insert_rowid();
+    assert!(b.acquire_lease("turn:lead:feat", "sup:lead2", 300).unwrap());
+    let released = b
+        .release_unlaunched_lead_wakes(&[late], &build.id, "turn:lead:feat", "sup:lead2")
+        .unwrap();
+    assert_eq!((released.requeued, released.retired), (0, 1));
+    assert!(b.get_active_lease("turn:lead:feat").unwrap().is_none());
+
+    // Control: an active build requeues.
+    let (_tmp2, root2) = repo_with_build("live");
+    let mut b2 = board(&root2);
+    let live = b2.get_build_by_slug("live").unwrap().unwrap();
+    b2.post_message("build-live", None, "user", "@lead:live go", &[])
+        .unwrap();
+    let ids2: Vec<i64> = b2
+        .claim_wakes_for_target("lead:live")
+        .unwrap()
+        .iter()
+        .map(|w| w.id)
+        .collect();
+    let released = b2
+        .release_unlaunched_lead_wakes(&ids2, &live.id, "turn:lead:live", "x")
+        .unwrap();
+    assert_eq!((released.requeued, released.retired), (ids2.len(), 0));
+}
+
+#[test]
+fn finalize_is_fenced_by_supervisor_ownership() {
+    use autobuild::board::finalize::FinalizeStep;
+    use autobuild::finalize::{
+        CliGate, FinalizeCtx, FinalizeEnv, FinalizePoint, RunStatus, run_finalization,
+    };
+    use std::sync::Arc;
+
+    for point in [
+        FinalizePoint::BeforeStep(FinalizeStep::Cleanup),
+        FinalizePoint::BeforeDestructiveGit(FinalizeStep::Cleanup),
+    ] {
+        let (_tmp, root) = repo_with_build("feat");
+        let d = svc(&root, "director", None);
+        commit_and_verify(&d, "feat");
+        let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+        // Commit through the CLI with a crash right after the commit: the journal is pending.
+        merge_with_hooks(&root, "feat", Some(crash_at(FinalizePoint::AfterCommit))).unwrap_err();
+        insert_supervisor_lease(&root, "sup-A");
+        let root_c = root.clone();
+        let swap_at = point.clone();
+        let swap: autobuild::finalize::FinalizeHooks = Arc::new(move |p: &FinalizePoint| {
+            if *p == swap_at {
+                insert_supervisor_lease(&root_c, "sup-B");
+            }
+            Ok(())
+        });
+        let cfg = autobuild::config::Config::load(&root).unwrap();
+        let gate = CliGate;
+        let ctx = FinalizeCtx {
+            guard: Some("sup-A".into()),
+            claimant: autobuild::finalize::Claimant::Supervisor {
+                holder: "sup-A".into(),
+            },
+            cleaner: &gate,
+            stop: None,
+            hooks: Some(swap),
+            respect_backoff: false,
+            ticket_inline_retries: false,
+        };
+        let mut b = board(&root);
+        let out = run_finalization(
+            &mut b,
+            FinalizeEnv {
+                repo_root: &root,
+                config: &cfg,
+            },
+            "feat",
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(out.status, RunStatus::Fenced);
+        assert!(wt.exists(), "no destructive git after losing ownership");
+        let j = journal(&root, "feat");
+        assert_eq!(j.cleanup_state, "pending");
+        assert_eq!(j.notices_state, "pending");
+        assert_eq!(count_msgs(&root, "merges", "Merged `feat`"), 0);
+
+        // A fresh owner completes the journal.
+        assert_eq!(run_supervisor_pass(&root, "sup-B"), 1);
+        assert!(!wt.exists());
+        assert!(journal(&root, "feat").is_complete());
+    }
+
+    // A guarded commit with a foreign lease leaves the build active.
+    let (_tmp, root) = repo_with_build("guarded");
+    insert_supervisor_lease(&root, "sup-foreign");
+    let mut b = board(&root);
+    let build = b.get_build_by_slug("guarded").unwrap().unwrap();
+    let r = b
+        .commit_build_finalization(
+            Some("sup-mine"),
+            &autobuild::board::finalize::FinalizeCommit::local_merge(&build.id, "director", "s"),
+        )
+        .unwrap();
+    assert!(r.is_fenced());
+    assert_ne!(
+        b.get_build_by_slug("guarded").unwrap().unwrap().status,
+        "merged"
+    );
+}
+
+#[test]
+fn worker_registry_preempt_tombstones_and_cap() {
+    use autobuild::runner::{CancelReason, TurnCancel};
+    use autobuild::supervisor::lifecycle::{
+        PREEMPT_TOMBSTONE_CAP, PreemptOutcome, WorkerKind, WorkerRegistry,
+    };
+
+    let reg = WorkerRegistry::new();
+    // Registered ⇒ cancelled immediately.
+    let live = TurnCancel::new();
+    let _g = reg.register("live", live.clone(), WorkerKind::Specialist);
+    assert_eq!(
+        reg.preempt("live", CancelReason::BuildFinalized),
+        PreemptOutcome::Cancelled
+    );
+    assert_eq!(
+        live.requested().map(|c| c.reason),
+        Some(CancelReason::BuildFinalized)
+    );
+
+    // Unregistered ⇒ tombstone; a later register is cancelled at once.
+    assert_eq!(
+        reg.preempt("late", CancelReason::BuildFinalized),
+        PreemptOutcome::Tombstoned
+    );
+    let late = TurnCancel::new();
+    let _g2 = reg.register("late", late.clone(), WorkerKind::Specialist);
+    assert_eq!(
+        late.requested().map(|c| c.reason),
+        Some(CancelReason::BuildFinalized)
+    );
+    assert!(reg.tombstones().is_empty());
+
+    // At the cap nothing is evicted; once a tombstone is dropped the retry succeeds.
+    for i in 0..PREEMPT_TOMBSTONE_CAP {
+        assert_eq!(
+            reg.preempt(&format!("t{i}"), CancelReason::BuildFinalized),
+            PreemptOutcome::Tombstoned
+        );
+    }
+    assert_eq!(
+        reg.preempt("overflow", CancelReason::BuildFinalized),
+        PreemptOutcome::Full
+    );
+    assert_eq!(reg.tombstones().len(), PREEMPT_TOMBSTONE_CAP);
+    assert!(reg.drop_tombstone("t0"));
+    assert_eq!(
+        reg.preempt("overflow", CancelReason::BuildFinalized),
+        PreemptOutcome::Tombstoned
+    );
+}

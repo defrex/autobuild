@@ -1999,12 +1999,49 @@ impl Service {
         waive_verify: Option<&str>,
         allow_active_children: bool,
     ) -> Result<MergeApproveResponse> {
+        self.merge_approve_with_hooks(slug, waive_verify, allow_active_children, None)
+    }
+
+    /// [`Service::merge_approve`] with test-only finalization fault injection.
+    #[doc(hidden)]
+    pub fn merge_approve_with_hooks(
+        &self,
+        slug: &str,
+        waive_verify: Option<&str>,
+        allow_active_children: bool,
+        hooks: Option<crate::finalize::FinalizeHooks>,
+    ) -> Result<MergeApproveResponse> {
         self.require_director_or_user("approve and execute a merge")?;
         let mut board = self.open_board()?;
         let build = board
             .get_build_by_slug(slug)?
             .with_context(|| format!("build not found: {slug}"))?;
         if build.status == "merged" {
+            // A4: a retry of an approval whose finalization is still owed resumes it.
+            if let Some(j) = board.get_build_finalization(&build.id)?
+                && !j.is_complete()
+            {
+                let gate = crate::finalize::CliGate;
+                let mut ctx = crate::finalize::FinalizeCtx::cli(&gate);
+                ctx.hooks = hooks;
+                let mut outcome = crate::finalize::run_finalization(
+                    &mut board,
+                    self.finalize_env(),
+                    &build.slug,
+                    &ctx,
+                )?;
+                if let crate::finalize::RunStatus::InProgressElsewhere { claimant } =
+                    &outcome.status
+                {
+                    bail!(
+                        "finalization of `{}` is in progress (claimant {claimant})",
+                        build.slug
+                    );
+                }
+                outcome.resumed = true;
+                let target = build.target_branch.clone();
+                return Ok(self.merge_response_from_outcome(outcome, &target, String::new()));
+            }
             bail!("build `{}` is already merged", build.slug);
         }
         if build.status == "aborted" {
@@ -2157,7 +2194,8 @@ impl Service {
             approval,
         };
         let gate = crate::finalize::CliGate;
-        let ctx = crate::finalize::FinalizeCtx::cli(&gate);
+        let mut ctx = crate::finalize::FinalizeCtx::cli(&gate);
+        ctx.hooks = hooks;
         let outcome = match crate::finalize::finalize_merged_build(
             &mut board,
             self.finalize_env(),

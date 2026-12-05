@@ -38,6 +38,7 @@ use crate::tickets::adapter::{
 use crate::tickets::protocol::AdapterEvent;
 use crate::tickets::{convert_snapshot_tickets, wire_ticket_to_board};
 
+pub mod finalizer;
 pub mod health_check;
 pub mod lifecycle;
 pub mod orphan;
@@ -266,6 +267,7 @@ pub struct Supervisor {
     last_config_warnings: Vec<String>,
     log_sink: SupervisorLogSink,
     ticket_watch: Option<TicketWatchWorker>,
+    finalizer: Option<finalizer::FinalizerWorker>,
     watch_backoff_bounds: (Duration, Duration),
     watch_backoff_reset_after: Duration,
     /// Count of real ticket adapter watch startup failures (deduplicated or
@@ -294,6 +296,7 @@ impl Supervisor {
             last_config_warnings: Vec::new(),
             log_sink,
             ticket_watch: None,
+            finalizer: None,
             watch_backoff_bounds: (DEFAULT_WATCH_MIN_BACKOFF, DEFAULT_WATCH_MAX_BACKOFF),
             watch_backoff_reset_after: DEFAULT_WATCH_BACKOFF_RESET_AFTER,
             watch_startup_failures: Arc::new(AtomicUsize::new(0)),
@@ -600,8 +603,46 @@ impl Supervisor {
             LEASE_RENEW_INTERVAL,
             move |line| log_sink.log(line),
         ));
+        // One synchronous finalizer pass after reconciliation, before the first dispatch.
+        let stop = Arc::new(AtomicBool::new(false));
+        let log_sink = self.log_sink.clone();
+        if let Err(err) = finalizer::finalizer_pass(
+            &self.repo_root,
+            &self.config,
+            &encoded,
+            &self.workers,
+            &stop,
+            &move |line| log_sink.log(line),
+        ) {
+            self.log_sink
+                .log(format!("[ab up] startup finalizer pass failed: {err:#}"));
+        }
         self.holder = Some(encoded);
         Ok(())
+    }
+
+    /// Spawns the background finalizer thread (after `startup`).
+    fn start_finalizer(&mut self) {
+        if self.finalizer.is_some() {
+            return;
+        }
+        let Some(holder) = self.holder.clone() else {
+            return;
+        };
+        self.finalizer = Some(finalizer::FinalizerWorker::spawn(
+            self.repo_root.clone(),
+            self.config.clone(),
+            holder,
+            self.workers.clone(),
+            self.log_sink.clone(),
+        ));
+    }
+
+    /// Wakes the finalizer for an immediate pass (no-op before `run`).
+    pub fn nudge_finalizer(&self) {
+        if let Some(f) = &self.finalizer {
+            let _ = f.nudger().send(());
+        }
     }
 
     /// Resume pre-check inputs for the next turn on `runner` in `workdir`.
@@ -704,6 +745,7 @@ impl Supervisor {
         mut wait: F,
     ) -> Result<()> {
         self.startup()?;
+        self.start_finalizer();
         if !self.ready {
             self.ready = true;
             self.log_sink.log(format!(
@@ -743,6 +785,9 @@ impl Supervisor {
             ));
         }
         self.stop_ticket_watch();
+        if let Some(f) = self.finalizer.take() {
+            f.stop_and_join();
+        }
         // SIGKILL any group still registered after the TERM grace; its worker then finishes.
         let term_wait = Deadline {
             at: deadline
@@ -795,7 +840,15 @@ impl Supervisor {
     ///
     /// Returns the number of worker threads launched during this tick.
     pub fn tick_once(&mut self) -> Result<usize> {
-        let _ = self.reload_config_if_changed();
+        if matches!(
+            self.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        ) && let Some(f) = self.finalizer.take()
+        {
+            // The finalizer runs against a config snapshot: restart it on reload.
+            f.stop_and_join();
+            self.start_finalizer();
+        }
         self.sync_ticket_watch();
 
         let db_path = board_db_path(&self.repo_root);
@@ -1050,6 +1103,22 @@ impl Supervisor {
                     ));
                     continue;
                 }
+                Err(LaunchRefusal::BuildFinished) => {
+                    // Finalization committed between the preview and the launch tx: same
+                    // handling as the finished-build branch above.
+                    if job.retry_of_job_id.is_some() {
+                        board.cancel_queued_job(&job.id, "build already finished")?;
+                    } else {
+                        board.finish_specialist_job(
+                            &job.id,
+                            false,
+                            None,
+                            None,
+                            Some("build already finished"),
+                        )?;
+                    }
+                    continue;
+                }
                 Err(_) => continue,
             };
 
@@ -1258,11 +1327,35 @@ impl Supervisor {
             "[ab up] launch capture failed for `{target}`; requeueing {} wake(s): {err:#}",
             wake_ids.len()
         ));
-        if let Err(e) = board.requeue_wakes_and_release_lease(wake_ids, lease_key, lease_holder) {
+        let res = match target.strip_prefix("lead:") {
+            Some(slug) => self.release_lead_wakes(board, slug, wake_ids, lease_key, lease_holder),
+            None => board
+                .requeue_wakes_and_release_lease(wake_ids, lease_key, lease_holder)
+                .map(|_| ()),
+        };
+        if let Err(e) = res {
             self.log_sink.log(format!(
                 "[ab up] failed to requeue wakes / release `{lease_key}` for `{target}`: {e:#}"
             ));
         }
+    }
+
+    /// Lead back-out (R3-2): retires the claimed wakes when the build finished meanwhile (else
+    /// requeues them) and releases the `turn:lead:<slug>` lease, in one transaction.
+    fn release_lead_wakes(
+        &self,
+        board: &mut Board,
+        slug: &str,
+        wake_ids: &[i64],
+        lease_key: &str,
+        lease_holder: &str,
+    ) -> Result<()> {
+        let build_id = board
+            .get_build_by_slug(slug)?
+            .map(|b| b.id)
+            .unwrap_or_else(|| slug.to_string());
+        board.release_unlaunched_lead_wakes(wake_ids, &build_id, lease_key, lease_holder)?;
+        Ok(())
     }
 
     fn dispatch_reactive_lead(
@@ -1375,8 +1468,12 @@ impl Supervisor {
             Ok(p) => p,
             Err(err) => {
                 // A compose error changes no state: give the wakes and the lease back.
-                let _ = board.requeue_unstamped_wakes(&wake_ids);
-                let _ = board.release_lease(&lease_key, Some(&lease_holder));
+                let _ = board.release_unlaunched_lead_wakes(
+                    &wake_ids,
+                    &build.id,
+                    &lease_key,
+                    &lease_holder,
+                );
                 return Err(err);
             }
         };
@@ -1411,9 +1508,16 @@ impl Supervisor {
         let turn_run = match board.launch_turn_captured(&spec) {
             Ok(Ok(l)) => l.turn,
             Ok(Err(refusal)) => {
-                let _ = board.requeue_unstamped_wakes(&wake_ids);
-                let _ = board.release_lease(&lease_key, Some(&lease_holder));
-                if !matches!(refusal, LaunchRefusal::StampMismatch { .. }) {
+                let _ = board.release_unlaunched_lead_wakes(
+                    &wake_ids,
+                    &build.id,
+                    &lease_key,
+                    &lease_holder,
+                );
+                if !matches!(
+                    refusal,
+                    LaunchRefusal::StampMismatch { .. } | LaunchRefusal::BuildFinished
+                ) {
                     self.log_sink
                         .log(format!("[ab up] `{target}` not launched: {refusal}"));
                 }

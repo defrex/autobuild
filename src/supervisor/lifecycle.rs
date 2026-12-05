@@ -160,6 +160,28 @@ type WorkerMap = HashMap<String, (TurnCancel, WorkerKind)>;
 #[derive(Debug, Clone, Default)]
 pub struct WorkerRegistry {
     inner: Arc<(Mutex<WorkerMap>, Condvar)>,
+    /// Cancellations requested for turns that committed a launch but are not registered yet
+    /// (forge.md §5.3). Lock order: `inner` before `preempted`.
+    preempted: Arc<Mutex<HashMap<String, CancelReason>>>,
+}
+
+/// Soft cap of the preemption tombstone map (far above the real bound: committed-but-
+/// unregistered launches ≤ worker concurrency). At the cap nothing is evicted.
+pub const PREEMPT_TOMBSTONE_CAP: usize = 1024;
+
+/// Result of [`WorkerRegistry::preempt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreemptOutcome {
+    /// The turn was registered and has been cancelled.
+    Cancelled,
+    /// A tombstone was recorded; `register` cancels the turn immediately.
+    Tombstoned,
+    /// The tombstone map is full; the caller retries on its next pass.
+    Full,
+}
+
+fn finalize_cancel_deadline() -> Instant {
+    Instant::now() + crate::runner::TERM_GRACE_MAX + Duration::from_secs(2)
 }
 
 /// Removes its turn from the registry when dropped (including on worker panic).
@@ -188,10 +210,18 @@ impl WorkerRegistry {
     /// the caller via [`WorkerRegistry::cancel_all`] semantics (see `Supervisor`).
     pub fn register(&self, turn_id: &str, cancel: TurnCancel, kind: WorkerKind) -> WorkerGuard {
         let (lock, cvar) = &*self.inner;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(turn_id.to_string(), (cancel, kind));
+        let tombstone = {
+            let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(turn_id.to_string(), (cancel.clone(), kind));
+            self.preempted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(turn_id)
+        };
         cvar.notify_all();
+        if let Some(reason) = tombstone {
+            cancel.cancel(reason, Some(finalize_cancel_deadline()));
+        }
         WorkerGuard {
             registry: self.clone(),
             turn_id: turn_id.to_string(),
@@ -241,6 +271,51 @@ impl WorkerRegistry {
             }
             None => false,
         }
+    }
+
+    /// Cancels `turn_id` if registered, else records a tombstone that `register` honours
+    /// (the turn committed its launch but its worker has not registered yet).
+    pub fn preempt(&self, turn_id: &str, reason: CancelReason) -> PreemptOutcome {
+        let handle = {
+            let map = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(turn_id) {
+                Some((h, _)) => Some(h.clone()),
+                None => {
+                    let mut tomb = self.preempted.lock().unwrap_or_else(|e| e.into_inner());
+                    if !tomb.contains_key(turn_id) && tomb.len() >= PREEMPT_TOMBSTONE_CAP {
+                        return PreemptOutcome::Full;
+                    }
+                    tomb.insert(turn_id.to_string(), reason);
+                    None
+                }
+            }
+        };
+        match handle {
+            Some(h) => {
+                h.cancel(reason, Some(finalize_cancel_deadline()));
+                PreemptOutcome::Cancelled
+            }
+            None => PreemptOutcome::Tombstoned,
+        }
+    }
+
+    /// Turn IDs with an open preemption tombstone.
+    pub fn tombstones(&self) -> Vec<String> {
+        self.preempted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Drops a tombstone whose turn row has ended (never an open cancellation).
+    pub fn drop_tombstone(&self, turn_id: &str) -> bool {
+        self.preempted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(turn_id)
+            .is_some()
     }
 
     /// Cancels every running turn. Handles are cloned out before signalling.
