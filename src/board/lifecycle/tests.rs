@@ -1486,3 +1486,150 @@ fn launch_tx_picks_resume_only_while_the_candidate_is_still_valid() {
     let t6 = launch_with_choice(&mut f, "t6", "c0", false);
     assert_eq!(t6.resumed_from_turn_id.as_deref(), Some("c0"));
 }
+
+fn complete_with_error(f: &mut Fixture, turn_id: &str, outcome: TurnOutcome) -> CompletionResult {
+    f.board
+        .complete_turn(&CompletionInput {
+            turn_id: turn_id.into(),
+            classified: Classified::new(outcome, None, Some(1)),
+            duration_ms: 1000,
+            transcript_path: None,
+            usage: None,
+            tail_excerpt: String::new(),
+            error: Some("unknown session".into()),
+            supervisor_holder: GUARD.map(str::to_string),
+            resume_ctx: Some(ctx("claude", None)),
+            note: None,
+        })
+        .unwrap()
+}
+
+fn escalation_count(board: &Board) -> i64 {
+    board
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = 'escalations'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// D1 (#716), pre-T-29 rows: a resume failure (resumed + `failed`) requeues coordinator wakes
+/// for a forced fresh turn without escalating; a non-resumed failure keeps today's escalation.
+#[test]
+fn d1_coordinator_resume_failure_requeues_without_escalation() {
+    for (actor, resumed, escalates, requeued) in [
+        ("lead:alpha", true, false, true),
+        ("lead:alpha", false, true, false),
+        ("director", true, false, true),
+    ] {
+        let mut f = fixture();
+        f.board.enqueue_wake(actor, "timer", None, None).unwrap();
+        let claimed = claim(&mut f.board, actor);
+        if resumed {
+            insert_turn(&f.board, "t_prev", None);
+        }
+        let mut delivery = PromptDelivery::new();
+        delivery.set_through("general", 0);
+        let spec = LaunchSpec {
+            turn_id: "t_now",
+            actor,
+            build_id: actor.starts_with("lead:").then_some(f.build_id.as_str()),
+            runner: "claude",
+            model: None,
+            transcript_path: "runs/d.log",
+            supervisor_holder: GUARD,
+            lease_holder: Some("supervisor:abc"),
+            resumed_from_turn_id: resumed.then_some("t_prev"),
+            runner_session_id: None,
+            session_source: None,
+            prompt_delivery: Some(&delivery),
+            claimed_wake_ids: &claimed,
+            specialist: None,
+            resume: None,
+        };
+        f.board.launch_turn(&spec).unwrap().unwrap();
+        let before = escalation_count(&f.board);
+        let CompletionResult::Completed(s) =
+            complete_with_error(&mut f, "t_now", TurnOutcome::Failed)
+        else {
+            panic!()
+        };
+        assert_eq!(s.resume_failure, resumed, "{actor}/{resumed}");
+        assert_eq!(
+            escalation_count(&f.board) - before,
+            escalates as i64,
+            "{actor}/{resumed}"
+        );
+        assert_eq!(s.wakes_requeued, requeued as usize, "{actor}/{resumed}");
+        assert_eq!(s.cursors_acked, !requeued, "{actor}/{resumed}");
+    }
+}
+
+/// D1: a specialist lineage interrupted → resumed → resume failure → `fresh_retry` → success
+/// enqueues exactly one `specialist_done`, only after the lineage ends.
+#[test]
+fn d1_specialist_lineage_with_resume_failure_enqueues_exactly_one_wake() {
+    let mut f = fixture();
+    let job = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "assignment", true, false)
+        .unwrap();
+    launch_job(&mut f, &job, "t1", None);
+    let CompletionResult::Completed(s1) = complete(
+        &mut f,
+        "t1",
+        TurnOutcome::Interrupted,
+        Some(OutcomeCause::Shutdown),
+    ) else {
+        panic!()
+    };
+    assert_eq!(s1.successor_mode, Some("resume"));
+    assert_eq!(specialist_done_count(&f.board), 0);
+    let resume_job = f
+        .board
+        .get_specialist_job(s1.successor_job_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resume_job.resume_of_job_id.as_deref(),
+        Some(job.id.as_str())
+    );
+
+    launch_job(&mut f, &resume_job, "t2", Some("t1"));
+    let CompletionResult::Completed(s2) = complete(&mut f, "t2", TurnOutcome::Failed, None) else {
+        panic!()
+    };
+    assert!(s2.resume_failure);
+    assert_eq!(s2.successor_mode, Some("fresh_retry"));
+    assert_eq!(specialist_done_count(&f.board), 0, "lineage not ended yet");
+    assert_eq!(
+        escalation_count(&f.board),
+        0,
+        "a resume failure never escalates"
+    );
+    let retry = f
+        .board
+        .get_specialist_job(s2.successor_job_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.prompt, "assignment", "the retry keeps the assignment");
+    assert!(retry.resume_of_job_id.is_none());
+
+    launch_job(&mut f, &retry, "t3", None);
+    let CompletionResult::Completed(s3) = complete(&mut f, "t3", TurnOutcome::Failed, None) else {
+        panic!()
+    };
+    // A failed fresh retry ends the lineage: no second retry, exactly one wake.
+    assert!(s3.successor_job_id.is_none());
+    assert_eq!(specialist_done_count(&f.board), 1);
+    assert_eq!(
+        f.board
+            .get_specialist_job(&retry.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+}
