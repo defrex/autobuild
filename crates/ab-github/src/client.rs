@@ -183,8 +183,10 @@ pub(crate) fn parse_api_base(raw: &str) -> Result<ApiBase, ApiBaseProblem> {
     })
 }
 
-/// Percent-encodes everything except RFC 3986 unreserved characters.
-pub(crate) fn encode_component(s: &str) -> String {
+/// Percent-encodes everything except RFC 3986 unreserved characters, making
+/// `s` safe as a single URL path segment or query component. Re-exported as
+/// [`crate::encode_path_segment`].
+pub fn encode_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {

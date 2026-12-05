@@ -32,6 +32,7 @@ pub mod transport;
 mod tests;
 
 pub use auth::{AuthError, Credential, CredentialProvider, GhStatus, Token, TokenSource};
+pub use client::encode_component as encode_path_segment;
 pub use client::{
     API_BASE_ENV, API_VERSION, ApiResponse, DEFAULT_API_BASE, DEFAULT_USER_AGENT, GitHubClient,
     GitHubClientBuilder, MAX_PAGES, Paginated, RestOutcome, RestRequest, parse_link_next,
