@@ -517,6 +517,40 @@ mod tests {
         assert!(event_poll_timeout(true) < event_poll_timeout(false));
     }
 
+    /// T-36: Shift+Enter in the composer adds lines and the composer box grows to fit them.
+    #[test]
+    fn headless_shift_enter_grows_composer_with_new_lines() {
+        let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
+        let render = |keys: &str| {
+            render_frame_to_string(
+                fixture.repo_root(),
+                120,
+                40,
+                &app::parse_key_sequence(keys).unwrap(),
+                Some("showcase"),
+            )
+            .unwrap()
+        };
+        let title_row = |frame: &str| {
+            frame
+                .lines()
+                .position(|l| l.contains("┌ Message @director"))
+                .unwrap_or_else(|| panic!("no composer title in frame:\n{frame}"))
+        };
+        let base = render("i,a");
+        let multi = render("i,a,Shift+Enter,b,Shift+Enter,c");
+        assert_eq!(
+            title_row(&base) - title_row(&multi),
+            2,
+            "composer must grow by two rows:\n{multi}"
+        );
+        let lines: Vec<&str> = multi.lines().collect();
+        let t = title_row(&multi);
+        assert!(lines[t + 1].contains("│ > a "), "{}", lines[t + 1]);
+        assert!(lines[t + 2].contains("│   b "), "{}", lines[t + 2]);
+        assert!(lines[t + 3].contains("│   c "), "{}", lines[t + 3]);
+    }
+
     #[test]
     fn headless_frame_dumps_are_deterministic() {
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();

@@ -168,7 +168,8 @@ pub enum Commands {
         #[arg(long = "dump-frame", value_name = "WxH", conflicts_with = "web")]
         dump_frame: Option<String>,
 
-        /// Comma-separated key sequence to feed before dumping the frame (requires `--dump-frame`)
+        /// Comma-separated key sequence to feed before dumping the frame (requires `--dump-frame`),
+        /// e.g. `i,a,Shift+Enter,b,Enter`
         #[arg(
             long,
             value_name = "SEQ",

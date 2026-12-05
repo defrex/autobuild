@@ -1,4 +1,5 @@
-//! pty acceptance harness for the live TUI's OSC 11 / OSC 4;6 color probe (T-53).
+//! pty acceptance harness for the live TUI's OSC 11 / OSC 4;6 color probe (T-53) and its
+//! keyboard-protocol handling (T-36).
 //!
 //! Each scenario runs the real `ab ui` binary on the slave side of a 120x40 pty against a
 //! showcase fixture board (whose active Director turn redraws the `●` pulse about every
@@ -8,6 +9,10 @@
 //!
 //! The harness assumes nothing about how master writes are split or merged into child
 //! reads; every script is decoding-independent by construction (see the plan, §5.2).
+//!
+//! The same harness also covers T-36: Kitty keyboard-protocol disambiguation (flag 1 pushed
+//! on the alternate screen), the Shift+Enter / Alt+Enter / Ctrl+J composer newlines in their
+//! encoded forms, and the push/pop lifecycle on quit and on a TUI-thread panic (K1–K8).
 #![cfg(target_os = "linux")]
 
 use std::ffi::OsString;
@@ -100,6 +105,54 @@ fn stub_path_dir() -> &'static Path {
     .path()
 }
 
+/// Opens a 120x40 pty. The master is close-on-exec: the child must not inherit it, or
+/// closing it would never hang up the pty.
+fn open_pty() -> (OwnedFd, OwnedFd) {
+    let (mut master_fd, mut slave_fd) = (-1, -1);
+    let ws = libc::winsize {
+        ws_row: 40,
+        ws_col: 120,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty writes two fds into the provided out-params.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &ws,
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    // SAFETY: plain fcntl on an fd we own.
+    unsafe { libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    // SAFETY: both fds were just returned by openpty and are owned here.
+    unsafe {
+        (
+            OwnedFd::from_raw_fd(master_fd),
+            OwnedFd::from_raw_fd(slave_fd),
+        )
+    }
+}
+
+/// Makes the child a session leader whose controlling terminal is its stdin (the pty slave).
+fn set_controlling_tty(cmd: &mut std::process::Command) {
+    // SAFETY: only async-signal-safe libc calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 type OutLog = Arc<Mutex<Vec<(Instant, Vec<u8>)>>>;
 
 struct Session {
@@ -146,30 +199,7 @@ impl Session {
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
         let root = fixture.repo_root().to_path_buf();
 
-        let (mut master_fd, mut slave_fd) = (-1, -1);
-        let ws = libc::winsize {
-            ws_row: 40,
-            ws_col: 120,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: openpty writes two fds into the provided out-params.
-        let rc = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                &ws,
-            )
-        };
-        assert_eq!(rc, 0, "openpty failed");
-        // The child must not inherit the master, or closing it would never hang up the pty.
-        // SAFETY: plain fcntl on an fd we own.
-        unsafe { libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-        // SAFETY: both fds were just returned by openpty and are owned here.
-        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
-        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+        let (master, slave) = open_pty();
 
         let mut cmd = support::ab_command(&PathBuf::from(env!("CARGO_BIN_EXE_ab")), &root);
         let mut dirs: Vec<PathBuf> = opts.path_prepend.iter().cloned().collect();
@@ -196,18 +226,7 @@ impl Session {
             cmd.env_remove(k);
         }
         cmd.envs(opts.env.iter().map(|(k, v)| (k, v)));
-        // SAFETY: only async-signal-safe libc calls between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        set_controlling_tty(&mut cmd);
 
         let master_file = File::from(master);
         let reader_file = master_file.try_clone().unwrap();
@@ -427,6 +446,16 @@ impl Session {
             .rev()
             .find(|m| m.author == "user")
             .map(|m| m.body)
+    }
+
+    fn user_post_count(&self) -> usize {
+        let board = Board::open(&board_db_path(self.fixture.repo_root())).unwrap();
+        board
+            .read_messages(Some("general"), None, None, 100_000)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.author == "user")
+            .count()
     }
 
     fn assert_body(&self, want: &str, ctx: &str) {
@@ -1024,6 +1053,295 @@ fn s16_quit_kills_in_flight_clipboard_group() {
         );
         sleep_ms(10);
     }
+}
+
+// --- T-36: Kitty keyboard disambiguation (Shift+Enter newline) ------------------------
+//
+// The TUI pushes Kitty keyboard-protocol flag 1 (`CSI >1u`) on the alternate screen and pops
+// it (`CSI <1u`) before leaving. These scenarios play a terminal that sends the encoded key
+// forms and check what the composer posts, plus the mode bytes the TUI writes.
+
+const KITTY_SHIFT_ENTER: &[u8] = b"\x1b[13;2u";
+const PUSH_KBD: &[u8] = b"\x1b[>1u";
+const POP_KBD: &[u8] = b"\x1b[<1u";
+const ENTER_ALT: &[u8] = b"\x1b[?1049h";
+const LEAVE_ALT: &[u8] = b"\x1b[?1049l";
+
+fn positions(hay: &[u8], needle: &[u8]) -> Vec<usize> {
+    hay.windows(needle.len())
+        .enumerate()
+        .filter(|(_, w)| *w == needle)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn no_probe() -> Opts<'static> {
+    Opts {
+        colorterm: false,
+        ..Opts::default()
+    }
+}
+
+/// Asserts that, 300ms after the last key, the draft has still not been posted.
+fn assert_not_submitted(s: &Session, before: usize, ctx: &str) {
+    sleep_ms(300);
+    assert_eq!(s.user_post_count(), before, "{ctx}: draft was submitted");
+}
+
+#[test]
+fn k1_kitty_shift_enter_inserts_newline() {
+    let mut s = Session::start_with(no_probe());
+    s.first_frame();
+    let before = s.user_post_count();
+    s.type_keys(&[b"i", b"ab", KITTY_SHIFT_ENTER, b"cd"], 20);
+    assert_not_submitted(&s, before, "K1");
+    s.write(b"\r");
+    sleep_ms(300);
+    s.quit(b"q");
+    s.assert_body("ab\ncd", "K1");
+}
+
+#[test]
+fn k2_mid_line_shift_enter_with_num_lock_state() {
+    let mut s = Session::start_with(no_probe());
+    s.first_frame();
+    // Modifier 130 = 1 + SHIFT(1) + NUM_LOCK(128): SHIFT with a Num Lock state bit.
+    s.type_keys(
+        &[b"i", b"abcd", b"\x1b[D", b"\x1b[D", b"\x1b[13;130u", b"\r"],
+        20,
+    );
+    sleep_ms(300);
+    s.quit(b"q");
+    s.assert_body("ab\ncd", "K2");
+}
+
+/// xterm modifyOtherKeys `CSI 27;2;13~` is not decoded (T-66). It must be dropped without
+/// submitting or leaking bytes into the draft.
+#[test]
+fn k3_modify_other_keys_shift_enter_is_dropped_harmlessly() {
+    let mut s = Session::start_with(no_probe());
+    s.first_frame();
+    let before = s.user_post_count();
+    s.type_keys(&[b"i", b"ab", b"\x1b[27;2;13~", b"cd"], 20);
+    assert_not_submitted(&s, before, "K3");
+    s.write(b"\r");
+    sleep_ms(300);
+    s.quit(b"q");
+    s.assert_body("abcd", "K3");
+}
+
+#[test]
+fn k4_newline_fallbacks_in_legacy_and_kitty_forms() {
+    let mut s = Session::start_with(no_probe());
+    s.first_frame();
+    s.type_keys(
+        &[
+            b"i",
+            b"a",
+            b"\x1b\r", // Alt+Enter, legacy
+            b"b",
+            b"\n", // Ctrl+J, legacy
+            b"c",
+            b"\x1b[13;3u", // Alt+Enter, Kitty
+            b"d",
+            b"\x1b[106;5u", // Ctrl+J, Kitty
+            b"e",
+            b"\r",
+        ],
+        20,
+    );
+    sleep_ms(300);
+    s.quit(b"q");
+    s.assert_body("a\nb\nc\nd\ne", "K4");
+}
+
+#[test]
+fn k5_kitty_encoded_bindings_do_not_regress() {
+    let mut s = Session::start_with(no_probe());
+    s.first_frame();
+    // Main screen: Tab, legacy Shift+Tab, and an (undecoded) modifyOtherKeys Shift+Tab.
+    s.type_keys(&[b"\t", b"\x1b[Z", b"\x1b[27;2;9~"], 20);
+    s.type_keys(
+        &[
+            b"i",
+            b"x",
+            b"\x1b[117;5u", // Ctrl+U clears
+            b"Hi",
+            // In the composer, Tab / Shift+Tab forms leave the draft untouched.
+            b"\t",
+            b"\x1b[Z",
+            b"\x1b[27;2;9~",
+            KITTY_SHIFT_ENTER,
+            b"There",
+            b"\r",
+        ],
+        20,
+    );
+    sleep_ms(300);
+    s.assert_body("Hi\nThere", "K5");
+    // Esc (`CSI 27u`) leaves the composer, so `z` is a main-screen key (zoom), not text.
+    s.type_keys(&[b"i", b"\x1b[27u", b"z"], 20);
+    sleep_ms(100);
+    s.quit(b"\x1b[99;5u"); // Kitty Ctrl+C
+    s.assert_body("Hi\nThere", "K5");
+}
+
+#[test]
+fn k6_keyboard_flags_pushed_once_and_popped_before_leaving_alt_screen() {
+    // The harness answers nothing (no DA1, no keyboard-protocol reply).
+    let mut s = Session::start();
+    let f = s.first_frame();
+    assert!(f - s.spawned < ms(5000), "K6: first frame too late");
+    sleep_ms(300);
+    s.quit(b"q");
+    sleep_ms(100);
+    let (bytes, _) = s.output();
+    let push = positions(&bytes, PUSH_KBD);
+    let pop = positions(&bytes, POP_KBD);
+    let enter = positions(&bytes, ENTER_ALT);
+    let leave = positions(&bytes, LEAVE_ALT);
+    assert_eq!(push.len(), 1, "K6: push count");
+    assert_eq!(pop.len(), 1, "K6: pop count");
+    assert_eq!(
+        (enter.len(), leave.len()),
+        (1, 1),
+        "K6: alt-screen enter/leave"
+    );
+    assert!(
+        enter[0] < push[0],
+        "K6: push must follow entering the alt screen"
+    );
+    assert!(push[0] < pop[0] && pop[0] < leave[0], "K6: pop order");
+    assert!(
+        positions(&bytes, b"\x1b[?u").is_empty(),
+        "K6: keyboard capability query sent"
+    );
+}
+
+#[test]
+fn k7_shift_enter_with_color_probe_replies() {
+    let mut s = Session::start();
+    s.q();
+    let r = s.write(&[BG_BEL, CY_BEL].concat());
+    s.first_frame();
+    s.type_keys(&[b"i", b"ab", KITTY_SHIFT_ENTER, b"cd", b"\r"], 20);
+    s.assert_post(r, SEG_D, "K7");
+    s.quit(CTRL_C);
+    s.assert_body("ab\ncd", "K7");
+}
+
+const K8_CHILD_ENV: &str = "AB_T36_PANIC_CHILD";
+const K8_MARKER: &[u8] = b"T36-K8-GUARD-ACTIVE";
+
+/// Kills and reaps the child if the test bails out early.
+struct ReapOnDrop(Child);
+
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// Reads `master` until EOF/EIO (every slave fd closed). `None` once `deadline` passes.
+fn read_until_eof(master: &mut File, deadline: Instant) -> Option<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let mut pfd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let wait = (deadline - now).as_millis().min(100) as i32;
+        // SAFETY: one valid pollfd for the duration of the call.
+        if unsafe { libc::poll(&mut pfd, 1, wait) } <= 0 {
+            continue;
+        }
+        match master.read(&mut buf) {
+            Ok(0) => return Some(out),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Some(out),
+        }
+    }
+}
+
+/// K8: a TUI-thread panic runs the real panic hook (restore, including the keyboard pop)
+/// and then `Drop` during unwind, which must not restore a second time. The test re-runs
+/// itself as the child on a pty; no production panic trigger is needed.
+#[test]
+fn k8_tui_thread_panic_pops_keyboard_flags_exactly_once() {
+    if std::env::var_os(K8_CHILD_ENV).is_some() {
+        let _guard = autobuild::tui::terminal::TerminalGuard::enter(None).expect("enter TUI");
+        let mut out = std::io::stdout();
+        out.write_all(K8_MARKER).unwrap();
+        out.flush().unwrap();
+        panic!("T-36 K8: deliberate TUI-thread panic");
+    }
+
+    let _slot = session_slot();
+    let (master, slave) = open_pty();
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "k8_tui_thread_panic_pops_keyboard_flags_exactly_once",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env(K8_CHILD_ENV, "1")
+    .env("TERM", "xterm-256color")
+    .stdin(Stdio::from(slave.try_clone().unwrap()))
+    .stdout(Stdio::from(slave.try_clone().unwrap()))
+    .stderr(Stdio::from(slave.try_clone().unwrap()));
+    set_controlling_tty(&mut cmd);
+    let mut child = ReapOnDrop(cmd.spawn().expect("spawn K8 child"));
+    // Close every parent-side slave fd (including the Command's copies) so EOF can arrive.
+    drop(cmd);
+    drop(slave);
+
+    let mut master = File::from(master);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let bytes = read_until_eof(&mut master, deadline);
+    let status = loop {
+        if let Some(st) = child.0.try_wait().unwrap() {
+            break Some(st);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        sleep_ms(5);
+    };
+    let (Some(bytes), Some(status)) = (bytes, status) else {
+        panic!("K8: child did not finish before the deadline");
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        !status.success(),
+        "K8: child should fail: {status:?}\n{text}"
+    );
+
+    let marker = positions(&bytes, K8_MARKER);
+    let push = positions(&bytes, PUSH_KBD);
+    let pop = positions(&bytes, POP_KBD);
+    let leave = positions(&bytes, LEAVE_ALT);
+    assert_eq!(marker.len(), 1, "K8: guard never became active:\n{text}");
+    assert_eq!(push.len(), 1, "K8: push count:\n{text}");
+    assert_eq!(pop.len(), 1, "K8: pop count:\n{text}");
+    assert_eq!(leave.len(), 1, "K8: Drop restored again:\n{text}");
+    assert!(push[0] < marker[0], "K8: push must precede the marker");
+    assert!(
+        marker[0] < pop[0] && pop[0] < leave[0],
+        "K8: expected marker < pop < leave:\n{text}"
+    );
+    assert!(text.contains("deliberate TUI-thread panic"), "{text}");
 }
 
 /// Measures that probing adds no startup latency: spawn → first frame, with and without

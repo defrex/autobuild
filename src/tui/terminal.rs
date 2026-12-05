@@ -1,6 +1,7 @@
 //! RAII terminal setup/teardown and thread-scoped panic restoration for the native TUI.
 
 use std::io::{self, Stdout, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
 use std::thread::{self, ThreadId};
 #[cfg(unix)]
@@ -12,7 +13,10 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{Hide, Show};
 use ratatui::crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    PopKeyboardEnhancementFlags,
 };
+#[cfg(unix)]
+use ratatui::crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -37,14 +41,51 @@ pub(crate) fn write_color_queries<W: Write>(w: &mut W) -> io::Result<()> {
 static ACTIVE_TUI: Mutex<Option<ActiveTuiState>> = Mutex::new(None);
 static PANIC_HOOK_ONCE: Once = Once::new();
 
-fn restore_terminal_best_effort() {
-    let _ = disable_raw_mode();
+/// Whether a Kitty keyboard-protocol push (`CSI >1u`) may have reached the terminal and is
+/// still owed a pop. Swapped to `false` by the single restore that pops it.
+static KEYBOARD_ENHANCEMENT_PUSHED: AtomicBool = AtomicBool::new(false);
+
+/// Pushes Kitty keyboard-protocol flag 1 (disambiguate escape codes) so terminals that
+/// implement it report Shift+Enter as `CSI 13;2u`. No capability query is sent, so startup
+/// never waits on a reply; terminals without the protocol ignore the private-marker CSI.
+///
+/// `pushed` is set *before* the write: part or all of `CSI >1u` may reach the terminal even
+/// when the write or flush reports an error, so the attempt itself is what owes a pop.
+#[cfg(unix)]
+fn push_keyboard_enhancement<W: Write>(w: &mut W, pushed: &AtomicBool) {
+    pushed.store(true, Ordering::SeqCst);
     let _ = execute!(
-        io::stdout(),
+        w,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
+}
+
+/// crossterm's Windows command path returns `Unsupported` without writing anything, so
+/// there is nothing to push and nothing to pop.
+#[cfg(not(unix))]
+fn push_keyboard_enhancement<W: Write>(_w: &mut W, _pushed: &AtomicBool) {}
+
+/// Writes the terminal-mode teardown. The keyboard pop (if owed) goes first, while still on
+/// the alternate screen whose flag stack it was pushed on, and in its own `execute!` so a
+/// failed pop write or flush never skips leaving the alternate screen.
+fn write_restore_sequence<W: Write>(w: &mut W, pop_keyboard: bool) {
+    if pop_keyboard {
+        let _ = execute!(w, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(
+        w,
         DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen,
         Show
+    );
+}
+
+fn restore_terminal_best_effort() {
+    let _ = disable_raw_mode();
+    write_restore_sequence(
+        &mut io::stdout(),
+        KEYBOARD_ENHANCEMENT_PUSHED.swap(false, Ordering::SeqCst),
     );
 }
 
@@ -99,7 +140,9 @@ fn install_panic_hook_once() {
     });
 }
 
-/// RAII guard owning raw mode and the alternate screen for the active TUI thread.
+/// RAII guard owning the active TUI thread's terminal modes: raw mode, the alternate
+/// screen, mouse capture, bracketed paste, hidden cursor, and Kitty keyboard-protocol
+/// disambiguation (flag 1, pushed on the alternate screen).
 ///
 /// Restores terminal state cleanly on normal exit or TUI-thread panic, while preventing
 /// panics in background supervisor/worker threads from tearing down or corrupting the
@@ -124,6 +167,9 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(err).context("failed to enter alternate terminal screen");
         }
+        // After the alternate screen is entered: main and alternate screens keep independent
+        // keyboard-flag stacks, so the user's shell screen is never touched. Never fails startup.
+        push_keyboard_enhancement(&mut stdout, &KEYBOARD_ENHANCEMENT_PUSHED);
 
         let backend = CrosstermBackend::new(stdout);
         let terminal = match Terminal::new(backend) {
@@ -200,5 +246,110 @@ mod tests {
     fn write_color_queries_reports_writer_errors() {
         // The caller (`send_color_queries`) ignores this and still arms the filter.
         assert!(write_color_queries(&mut FailingWriter).is_err());
+    }
+
+    const PUSH: &[u8] = b"\x1b[>1u";
+    const POP: &[u8] = b"\x1b[<1u";
+    const LEAVE_ALT: &[u8] = b"\x1b[?1049l";
+
+    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+
+    fn count(hay: &[u8], needle: &[u8]) -> usize {
+        hay.windows(needle.len()).filter(|w| *w == needle).count()
+    }
+
+    /// Accepts every byte, then fails every flush.
+    #[derive(Default)]
+    struct FlushFailWriter(Vec<u8>);
+    impl Write for FlushFailWriter {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
+
+    /// Fails any write containing the keyboard pop; accepts everything else.
+    #[derive(Default)]
+    struct PopFailWriter(Vec<u8>);
+    impl Write for PopFailWriter {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if find(b, POP).is_some() {
+                return Err(io::Error::other("pop failed"));
+            }
+            self.0.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_keyboard_enhancement_writes_flag_one_and_records_it() {
+        let pushed = AtomicBool::new(false);
+        let mut out = Vec::new();
+        push_keyboard_enhancement(&mut out, &pushed);
+        assert_eq!(out, PUSH);
+        assert!(pushed.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_with_failed_flush_still_owes_exactly_one_pop_before_leaving_alt_screen() {
+        let pushed = AtomicBool::new(false);
+        let mut w = FlushFailWriter::default();
+        push_keyboard_enhancement(&mut w, &pushed);
+        assert_eq!(w.0, PUSH, "the full push reached the writer");
+        assert!(
+            pushed.load(Ordering::SeqCst),
+            "ambiguous push must be recorded"
+        );
+
+        let mut r = FlushFailWriter::default();
+        write_restore_sequence(&mut r, pushed.swap(false, Ordering::SeqCst));
+        let pop = find(&r.0, POP).expect("pop attempted");
+        let leave = find(&r.0, LEAVE_ALT).expect("leave alt screen still written");
+        assert!(pop < leave, "pop must precede leaving the alternate screen");
+        assert_eq!(count(&r.0, POP), 1);
+
+        // A second restore (e.g. Drop after the panic hook) owes no pop.
+        let mut again = Vec::new();
+        write_restore_sequence(&mut again, pushed.swap(false, Ordering::SeqCst));
+        assert_eq!(count(&again, POP), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_with_writer_failing_from_the_start_is_still_recorded() {
+        let pushed = AtomicBool::new(false);
+        push_keyboard_enhancement(&mut FailingWriter, &pushed);
+        assert!(pushed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn failed_pop_does_not_skip_leaving_the_alt_screen() {
+        let mut w = PopFailWriter::default();
+        write_restore_sequence(&mut w, true);
+        assert_eq!(count(&w.0, POP), 0, "the pop write was rejected");
+        assert!(
+            find(&w.0, LEAVE_ALT).is_some(),
+            "{:?}",
+            String::from_utf8_lossy(&w.0)
+        );
+        assert!(find(&w.0, b"\x1b[?25h").is_some(), "cursor shown");
+    }
+
+    #[test]
+    fn restore_without_push_never_pops() {
+        let mut out = Vec::new();
+        write_restore_sequence(&mut out, false);
+        assert!(find(&out, b"\x1b[<").is_none());
+        assert!(find(&out, LEAVE_ALT).is_some());
     }
 }

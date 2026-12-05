@@ -697,4 +697,117 @@ mod tests {
         c.handle_key(key(KeyCode::Backspace), 60);
         assert!(!c.has_draft());
     }
+
+    fn key_mod(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn shift_enter() -> KeyEvent {
+        key_mod(KeyCode::Enter, KeyModifiers::SHIFT)
+    }
+
+    #[test]
+    fn shift_enter_inserts_newline_mid_line_without_submitting() {
+        let mut c = Composer::new();
+        c.insert_str("abcd");
+        c.handle_key(key(KeyCode::Left), 60);
+        c.handle_key(key(KeyCode::Left), 60);
+        assert_eq!(c.cursor(), 2);
+        assert_eq!(c.handle_key(shift_enter(), 60), ComposerEvent::None);
+        assert_eq!(c.text(), "ab\ncd");
+        assert_eq!(c.cursor(), 3);
+        let lines = c.wrap_lines(60);
+        assert_eq!(lines.len(), 2, "composer grows by a line");
+        assert_eq!(
+            c.cursor_visual_pos(&lines),
+            (1, 0),
+            "cursor on the new line"
+        );
+    }
+
+    #[test]
+    fn shift_enter_with_lock_state_bits_still_inserts_newline() {
+        // Kitty `CSI 13;194u`: SHIFT plus Caps Lock and Num Lock, which crossterm reports in
+        // `state` rather than `modifiers`.
+        let mut c = Composer::new();
+        c.insert_str("ab");
+        let mut k = shift_enter();
+        k.state = KeyEventState::CAPS_LOCK | KeyEventState::NUM_LOCK;
+        assert_eq!(c.handle_key(k, 60), ComposerEvent::None);
+        assert_eq!(c.text(), "ab\n");
+    }
+
+    #[test]
+    fn multiline_draft_submits_on_plain_enter_with_trailing_newline_trimmed() {
+        let mut c = Composer::new();
+        for k in [
+            key(KeyCode::Char('a')),
+            shift_enter(),
+            key(KeyCode::Char('b')),
+            shift_enter(),
+            key(KeyCode::Char('c')),
+            shift_enter(),
+        ] {
+            assert_eq!(c.handle_key(k, 60), ComposerEvent::None);
+        }
+        let ComposerEvent::Submit(draft) = c.handle_key(key(KeyCode::Enter), 60) else {
+            panic!("plain Enter must submit");
+        };
+        assert_eq!(draft.text, "a\nb\nc");
+    }
+
+    #[test]
+    fn alt_enter_and_ctrl_j_fallbacks_still_insert_newlines() {
+        let mut c = Composer::new();
+        for k in [
+            key_mod(KeyCode::Enter, KeyModifiers::ALT),
+            ctrl('j'),
+            ctrl('J'),
+            key_mod(
+                KeyCode::Char('j'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        ] {
+            assert_eq!(c.handle_key(k, 60), ComposerEvent::None);
+        }
+        assert_eq!(c.text(), "\n\n\n\n");
+    }
+
+    #[test]
+    fn kitty_shaped_events_keep_existing_bindings() {
+        let mut c = Composer::new();
+        // Shifted printable: uppercase char with SHIFT inserts the char.
+        c.handle_key(key_mod(KeyCode::Char('A'), KeyModifiers::SHIFT), 60);
+        assert_eq!(c.text(), "A");
+        // Ctrl+Shift+U arrives as lowercase `u` with CONTROL|SHIFT and still clears.
+        c.handle_key(
+            key_mod(
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            60,
+        );
+        assert_eq!(c.text(), "");
+        // Ctrl+Shift+Enter stays a no-op (neither newline nor send).
+        c.insert_str("x");
+        assert_eq!(
+            c.handle_key(
+                key_mod(KeyCode::Enter, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+                60
+            ),
+            ComposerEvent::None
+        );
+        assert_eq!(c.text(), "x");
+        // Esc (`CSI 27u`) cancels; plain Enter submits.
+        assert_eq!(c.handle_key(key(KeyCode::Esc), 60), ComposerEvent::Cancel);
+        assert!(matches!(
+            c.handle_key(key(KeyCode::Enter), 60),
+            ComposerEvent::Submit(d) if d.text == "x"
+        ));
+    }
 }

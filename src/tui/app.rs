@@ -1898,6 +1898,16 @@ fn make_key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
 
 fn parse_single_key(token: &str) -> Result<KeyEvent> {
     let lower = token.to_ascii_lowercase();
+    // Named modified-Enter chords, matched before the single-char `alt+` prefix branch.
+    match lower.as_str() {
+        "shift+enter" | "shift-enter" | "shift+return" | "shift-return" => {
+            return Ok(make_key(KeyCode::Enter, KeyModifiers::SHIFT));
+        }
+        "alt+enter" | "alt-enter" | "alt+return" | "alt-return" => {
+            return Ok(make_key(KeyCode::Enter, KeyModifiers::ALT));
+        }
+        _ => {}
+    }
     if let Some(rest) = lower
         .strip_prefix("ctrl+")
         .or_else(|| lower.strip_prefix("ctrl-"))
@@ -2010,6 +2020,109 @@ mod tests {
         assert!(parse_key_sequence("j,,k").is_err());
         assert!(parse_key_sequence("NotAKey").is_err());
         assert!(parse_key_sequence("Ctrl+long").is_err());
+    }
+
+    #[test]
+    fn parse_key_sequence_supports_modified_enter_tokens() {
+        let keys = parse_key_sequence(
+            "Shift+Enter,shift-enter,Shift+Return,SHIFT-RETURN,Alt+Enter,alt-enter,Alt+Return,alt-return,Ctrl+J",
+        )
+        .unwrap();
+        assert_eq!(keys.len(), 9);
+        for k in &keys[..4] {
+            assert_eq!((k.code, k.modifiers), (KeyCode::Enter, KeyModifiers::SHIFT));
+        }
+        for k in &keys[4..8] {
+            assert_eq!((k.code, k.modifiers), (KeyCode::Enter, KeyModifiers::ALT));
+        }
+        assert_eq!(
+            (keys[8].code, keys[8].modifiers),
+            (KeyCode::Char('j'), KeyModifiers::CONTROL)
+        );
+        // Plain Enter is unchanged; unknown Shift chords still error.
+        assert_eq!(
+            parse_key_sequence("Enter").unwrap()[0].modifiers,
+            KeyModifiers::NONE
+        );
+        assert!(parse_key_sequence("Shift+Foo").is_err());
+        assert!(parse_key_sequence("Alt+Foo").is_err());
+    }
+
+    fn key_with(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        make_key(code, modifiers)
+    }
+
+    #[test]
+    fn director_input_shift_enter_inserts_newline_then_enter_sends_multiline() {
+        let mut app = App::new(None, None);
+        assert_eq!(press(&mut app, "i"), AppAction::None);
+        assert_eq!(app.focus, FocusPane::DirectorInput);
+        for k in parse_key_sequence("a,Shift+Enter,b").unwrap() {
+            assert_eq!(app.handle_key(k), AppAction::None);
+        }
+        assert_eq!(app.composer.text(), "a\nb");
+        assert_eq!(app.focus, FocusPane::DirectorInput);
+        let AppAction::SendDirectorMessage(draft) = press(&mut app, "Enter") else {
+            panic!("Enter must send");
+        };
+        assert_eq!(draft.text, "a\nb");
+        assert!(draft.attachments.is_empty());
+    }
+
+    #[test]
+    fn director_input_newline_fallbacks_still_insert_newlines() {
+        let mut app = App::new(None, None);
+        press(&mut app, "i");
+        let action = press(&mut app, "a,Alt+Enter,b,Ctrl+J,c");
+        assert_eq!(action, AppAction::None);
+        // Kitty reports Ctrl+Shift+J as `j` with CONTROL|SHIFT.
+        app.handle_key(key_with(
+            KeyCode::Char('j'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        press(&mut app, "d");
+        assert_eq!(app.composer.text(), "a\nb\nc\nd");
+    }
+
+    #[test]
+    fn kitty_encoded_ctrl_c_with_shift_still_quits() {
+        for focus_composer in [false, true] {
+            let mut app = App::new(None, None);
+            if focus_composer {
+                press(&mut app, "i");
+            }
+            let action = app.handle_key(key_with(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ));
+            assert_eq!(action, AppAction::Quit, "focus_composer={focus_composer}");
+            assert!(app.should_quit);
+        }
+    }
+
+    #[test]
+    fn tab_and_shift_tab_keep_their_behavior_with_shift_carrying_events() {
+        // Main screen: Tab cycles forward, BackTab+SHIFT (legacy `CSI Z` / Kitty) cycles back.
+        let mut app = App::new(None, None);
+        assert_eq!(app.focus, FocusPane::Builds);
+        app.handle_key(key_with(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Briefing);
+        app.handle_key(key_with(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.focus, FocusPane::Builds);
+        app.handle_key(key_with(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.focus, FocusPane::DirectorChat);
+
+        // Composer: Tab / Shift+Tab are ignored (no focus change, draft untouched).
+        let mut app = App::new(None, None);
+        press(&mut app, "i,a,b");
+        for k in [
+            key_with(KeyCode::Tab, KeyModifiers::NONE),
+            key_with(KeyCode::BackTab, KeyModifiers::SHIFT),
+        ] {
+            assert_eq!(app.handle_key(k), AppAction::None);
+            assert_eq!(app.focus, FocusPane::DirectorInput);
+        }
+        assert_eq!(app.composer.text(), "ab");
     }
 
     #[test]
