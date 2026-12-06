@@ -2,6 +2,7 @@
 
 - **Status:** Decided
 - **Date:** 2026-12-05
+- **Amended:** 2026-12-06 by [ADR 017](017-skill-upgrades.md) §5 (pristine skill baseline exemption)
 
 ## Context
 
@@ -25,6 +26,7 @@ Two Git behaviours constrain the fix. If a merge would add a path that exists **
    - **Pristine installed skill artifacts**, matched exactly against what `ab init` writes:
      - `.claude/skills/ab-<role>` for a canonical role: it must be a symlink whose target is exactly `../../.agents/skills/ab-<role>` (`skills::claude_skill_link_target`, shared with the installer).
      - `.agents/skills/ab-<role>/SKILL.md` for a canonical role: it must be a regular file whose bytes equal the embedded default skill.
+     - `.agents/skills/.ab-pristine/ab-<role>/<file>` for a canonical role and a file Autobuild distributes for it (*amended by ADR 017 §5, 2026-12-06*): it must be a regular file whose bytes equal the embedded file. A baseline that differs is a pending upgrade and blocks like a customized skill. Anything else under `.ab-pristine/` (unknown or 1.x roles, extra files) blocks.
      - The parent directories must be real directories, not symlinks.
 
    Everything else is a user change and blocks. That includes customized skills, retargeted links, links replaced by directories, extra files, non-role `ab-*` names, untracked `autobuild.toml`, and paths that are not valid UTF-8. Malformed `git status` output and I/O errors also fail closed.
@@ -44,3 +46,7 @@ Two Git behaviours constrain the fix. If a merge would add a path that exists **
 - After a fresh `ab init` and a commit of `autobuild.toml`, `ab merge approve` lands without manual cleanup. Real dirt, including edits to vendored skills, still refuses, and the error says which paths.
 - If a build branch commits a skill path that exists untracked in the target, Git refuses the merge without touching the untracked copy. The operator commits or removes the local copy and retries.
 - Anything a user puts under `.autobuild/` is invisible to the guard by design. The directory is reserved for Autobuild.
+
+## Amendments
+
+- **2026-12-06, ADR 017 §5.** The pristine skill baseline that `ab init` and `ab skills upgrade` record under `.agents/skills/.ab-pristine/ab-<role>/` is a managed artifact too. An untracked baseline file byte-equal to the embedded default is exempt (`managed_paths` rule 4); a differing one blocks. See [`design/runtime.md`](../design/runtime.md) §3 and "Skill Upgrades".

@@ -1,0 +1,397 @@
+//! Real-binary coverage for `ab skills upgrade` / `--check` and `ab init` skill path safety
+//! (ADR 017; docs/design/runtime.md "Skill upgrades").
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+use autobuild::service::Service;
+use autobuild::skills::default_skill_content;
+
+mod support;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn temp_repo() -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.email", "test@autobuild.local"]);
+    git(root, &["config", "user.name", "Autobuild Test"]);
+    fs::write(root.join("README.md"), "# Test\n").unwrap();
+    fs::write(root.join(".gitignore"), ".autobuild/\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    tmp
+}
+
+/// `ab` with `AB_REPO_ROOT` set to `main_root`, run from `cwd`.
+fn ab(main_root: &Path, cwd: &Path, args: &[&str]) -> Output {
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), main_root);
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .current_dir(fs::canonicalize(cwd).unwrap())
+        .args(args);
+    cmd.output().expect("run ab")
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn json(out: &Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON ({e}): {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            stderr(out)
+        )
+    })
+}
+
+/// The embedded coder skill with body line `idx` replaced, and two distant editable lines.
+struct Coder {
+    lines: Vec<String>,
+    conflict_line: usize,
+    clean_line: usize,
+}
+
+impl Coder {
+    fn new() -> Self {
+        let embedded = default_skill_content("coder").unwrap();
+        let lines: Vec<String> = embedded.split_inclusive('\n').map(String::from).collect();
+        let heading = lines
+            .iter()
+            .position(|l| l.starts_with("## Repository Customizations"))
+            .unwrap();
+        let candidates: Vec<usize> = (6..heading)
+            .filter(|&i| {
+                lines[i].trim().len() > 10 && lines.iter().filter(|l| **l == lines[i]).count() == 1
+            })
+            .collect();
+        Self {
+            conflict_line: candidates[candidates.len() / 2],
+            clean_line: candidates[0],
+            lines,
+        }
+    }
+
+    fn with(&self, edits: &[(usize, &str)]) -> String {
+        let mut out = self.lines.clone();
+        for (i, t) in edits {
+            out[*i] = format!("{t}\n");
+        }
+        out.concat()
+    }
+
+    fn embedded(&self) -> String {
+        self.lines.concat()
+    }
+}
+
+const LIVE: &str = ".agents/skills/ab-coder/SKILL.md";
+const PRISTINE: &str = ".agents/skills/.ab-pristine/ab-coder/SKILL.md";
+
+#[test]
+fn clean_merge_then_conflict_then_check_until_resolved() {
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    assert!(ab(&root, &root, &["init"]).status.success());
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "ab init"]);
+    let coder = Coder::new();
+
+    // Fresh install: everything current, check passes.
+    let out = ab(&root, &root, &["skills", "upgrade"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("All Autobuild skills are current."));
+    assert!(
+        ab(&root, &root, &["skills", "upgrade", "--check"])
+            .status
+            .success()
+    );
+
+    // "Bump the embedded default" by rewinding the baseline to OLD; edit a different line.
+    let old = coder.with(&[(coder.conflict_line, "OLD VARIANT")]);
+    fs::write(root.join(PRISTINE), &old).unwrap();
+    fs::write(
+        root.join(LIVE),
+        coder.with(&[
+            (coder.conflict_line, "OLD VARIANT"),
+            (coder.clean_line, "LOCAL EDIT"),
+        ]),
+    )
+    .unwrap();
+    let out = ab(&root, &root, &["skills", "upgrade"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("merged"));
+    assert_eq!(
+        fs::read_to_string(root.join(LIVE)).unwrap(),
+        coder.with(&[(coder.clean_line, "LOCAL EDIT")])
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(PRISTINE)).unwrap(),
+        coder.embedded()
+    );
+    assert!(
+        ab(&root, &root, &["skills", "upgrade", "--check"])
+            .status
+            .success()
+    );
+
+    // Overlapping edit → conflicted, exit 1, trees untouched; --check fails until resolved.
+    fs::write(root.join(PRISTINE), &old).unwrap();
+    let local = coder.with(&[(coder.conflict_line, "LOCAL VARIANT")]);
+    fs::write(root.join(LIVE), &local).unwrap();
+    let out = ab(&root, &root, &["--json", "skills", "upgrade"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let report = json(&out);
+    assert_eq!(report["ok"], false);
+    let f = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["skill"] == "ab-coder")
+        .unwrap();
+    assert_eq!(f["outcome"], "conflicted");
+    assert_eq!(f["evidence"], "recorded");
+    assert_eq!(fs::read_to_string(root.join(LIVE)).unwrap(), local);
+    assert_eq!(fs::read_to_string(root.join(PRISTINE)).unwrap(), old);
+    let incoming = PathBuf::from(f["conflict"]["incoming"].as_str().unwrap());
+    assert!(incoming.is_absolute() && incoming.is_file());
+    assert!(Path::new(report["report_path"].as_str().unwrap()).is_file());
+
+    let out = ab(&root, &root, &["--json", "skills", "upgrade", "--check"]);
+    assert_eq!(out.status.code(), Some(1));
+    let check = json(&out);
+    assert_eq!(check["ok"], false);
+    let rules: Vec<&str> = check["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["rule"].as_str().unwrap())
+        .collect();
+    assert!(
+        rules.contains(&"baseline") && rules.contains(&"clean_regions"),
+        "{rules:?}"
+    );
+
+    // Resolve inside the hunk and copy incoming: check passes, a rerun retires evidence.
+    fs::write(
+        root.join(LIVE),
+        coder.with(&[(coder.conflict_line, "RESOLVED VARIANT")]),
+    )
+    .unwrap();
+    fs::copy(&incoming, root.join(PRISTINE)).unwrap();
+    let out = ab(&root, &root, &["skills", "upgrade", "--check"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = ab(&root, &root, &["--json", "skills", "upgrade"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = json(&out);
+    let f = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["skill"] == "ab-coder")
+        .unwrap();
+    assert_eq!(f["outcome"], "current");
+    assert_eq!(f["evidence"], "retired");
+}
+
+#[test]
+fn linked_worktree_runs_write_the_worktree_and_keep_state_in_the_main_root() {
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    assert!(ab(&root, &root, &["init"]).status.success());
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "ab init"]);
+    let wt = root.join(".autobuild/worktrees/upgrade");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "upgrade",
+            wt.to_str().unwrap(),
+        ],
+    );
+    let coder = Coder::new();
+    fs::write(
+        wt.join(PRISTINE),
+        coder.with(&[(coder.conflict_line, "OLD VARIANT")]),
+    )
+    .unwrap();
+    fs::write(wt.join(LIVE), coder.with(&[(coder.conflict_line, "LOCAL")])).unwrap();
+    let main_live_before = fs::read(root.join(LIVE)).unwrap();
+
+    let out = ab(&root, &wt, &["--json", "skills", "upgrade"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let report = json(&out);
+    let f = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["skill"] == "ab-coder")
+        .unwrap();
+    assert_eq!(f["outcome"], "conflicted");
+    assert!(
+        f["live_path"]
+            .as_str()
+            .unwrap()
+            .starts_with(wt.to_str().unwrap())
+    );
+    let artifacts = root.join(".autobuild/artifacts/skills-upgrade");
+    assert!(
+        f["conflict"]["conflict"]
+            .as_str()
+            .unwrap()
+            .starts_with(artifacts.to_str().unwrap())
+    );
+    let pending: Vec<_> = fs::read_dir(root.join(".autobuild/skills-upgrade/pending"))
+        .unwrap()
+        .collect();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(fs::read(root.join(LIVE)).unwrap(), main_live_before);
+    // Other roles in the worktree were current; the main checkout's check is unaffected.
+    assert!(
+        ab(&root, &root, &["skills", "upgrade", "--check"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        ab(&root, &wt, &["skills", "upgrade", "--check"])
+            .status
+            .code(),
+        Some(1)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refusals_for_symlinked_skills_tree_and_malformed_evidence() {
+    use std::os::unix::fs::symlink;
+    // Shared parent symlink: refused, nothing written outside.
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let outside = TempDir::new().unwrap();
+    fs::create_dir_all(root.join(".agents")).unwrap();
+    symlink(outside.path(), root.join(".agents/skills")).unwrap();
+    let out = ab(&root, &root, &["skills", "upgrade"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("refusing"), "{}", stderr(&out));
+    assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    let out = ab(&root, &root, &["--json", "skills", "upgrade", "--check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        json(&out)["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["rule"] == "unsafe_path")
+    );
+
+    // Malformed pending record: refused, stderr names the file; --check fails.
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    assert!(ab(&root, &root, &["init"]).status.success());
+    let pending = root.join(".autobuild/skills-upgrade/pending");
+    fs::create_dir_all(&pending).unwrap();
+    fs::write(pending.join("bad.json"), "{").unwrap();
+    let out = ab(&root, &root, &["skills", "upgrade"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("bad.json"), "{}", stderr(&out));
+    let out = ab(&root, &root, &["skills", "upgrade", "--check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("malformed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn init_skips_symlinked_skill_leaf_with_warning_in_both_modes() {
+    use std::os::unix::fs::symlink;
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let outside = TempDir::new().unwrap();
+    let outside_file = outside.path().join("f.md");
+    fs::write(&outside_file, "OUTSIDE").unwrap();
+    fs::create_dir_all(root.join(".agents/skills/ab-coder")).unwrap();
+    symlink(&outside_file, root.join(LIVE)).unwrap();
+
+    let out = ab(&root, &root, &["init"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "warning: skipped installing ab-coder: .agents/skills/ab-coder/SKILL.md is a symlink"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    let out = ab(&root, &root, &["--json", "init", "--overwrite-skills"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let warnings = json(&out)["warnings"].as_array().unwrap().clone();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .unwrap()
+            .starts_with("skipped installing ab-coder")),
+        "{warnings:?}"
+    );
+    assert_eq!(fs::read_to_string(&outside_file).unwrap(), "OUTSIDE");
+    assert!(!root.join(".agents/skills/.ab-pristine/ab-coder").exists());
+    assert!(
+        root.join(".agents/skills/.ab-pristine/ab-lead/SKILL.md")
+            .is_file()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn init_with_options_returns_install_warnings_first() {
+    use std::os::unix::fs::symlink;
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let outside = TempDir::new().unwrap();
+    fs::create_dir_all(root.join(".agents/skills/ab-plan")).unwrap();
+    symlink(
+        outside.path().join("missing.md"),
+        root.join(".agents/skills/ab-coder"),
+    )
+    .unwrap();
+    let svc = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let res = svc.init_with_options(false, false).unwrap();
+    assert!(
+        res.warnings[0].starts_with("skipped installing ab-coder: .agents/skills/ab-coder is a"),
+        "{:?}",
+        res.warnings
+    );
+    assert!(
+        res.warnings
+            .iter()
+            .skip(1)
+            .any(|w| w.contains(".agents/skills/ab-plan")),
+        "legacy warning follows: {:?}",
+        res.warnings
+    );
+    assert!(!res.skills_installed.contains(&"ab-coder".to_string()));
+    assert!(!outside.path().join("missing.md").exists());
+}

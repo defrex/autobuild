@@ -5351,7 +5351,16 @@ fn init_warns_on_leftover_1x_skills_without_deleting_or_breaking_json() {
 
     let agents_skills = root.join(".agents").join("skills");
     let claude_skills = root.join(".claude").join("skills");
-    fs::create_dir_all(agents_skills.join(".ab-pristine")).unwrap();
+    // A 1.x baseline entry (`.ab-pristine/ab-plan`); 2.0 role baselines are not leftovers.
+    fs::create_dir_all(agents_skills.join(".ab-pristine").join("ab-plan")).unwrap();
+    fs::write(
+        agents_skills
+            .join(".ab-pristine")
+            .join("ab-plan")
+            .join("SKILL.md"),
+        "1.x plan baseline",
+    )
+    .unwrap();
     fs::create_dir_all(agents_skills.join("ab-plan")).unwrap();
     fs::write(agents_skills.join("ab-plan").join("SKILL.md"), "1.x plan").unwrap();
     fs::create_dir_all(agents_skills.join("ab-operate")).unwrap();
@@ -5392,7 +5401,7 @@ fn init_warns_on_leftover_1x_skills_without_deleting_or_breaking_json() {
     assert_eq!(
         parsed["legacy_skills_detected"],
         serde_json::json!([
-            ".agents/skills/.ab-pristine",
+            ".agents/skills/.ab-pristine/ab-plan",
             ".agents/skills/ab-operate",
             ".agents/skills/ab-plan",
             ".claude/skills/ab-tickets",

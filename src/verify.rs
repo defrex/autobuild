@@ -10,6 +10,12 @@ use uuid::Uuid;
 use crate::board::{Board, Build, CommandResultRecord, VerifyReceipt};
 use crate::config::{Config, artifacts_dir};
 use crate::git;
+use crate::skill_upgrade;
+use crate::skills::SkillDistribution;
+
+/// Recorded command name for the automatic skills check.
+pub const SKILLS_CHECK_CMD: &str = "ab skills upgrade --check";
+const SKILLS_PATHSPEC: &str = ".agents/skills/";
 
 fn build_verify_command(
     cmd: &str,
@@ -63,10 +69,65 @@ pub fn run_verify(
     writeln!(log_file, "tree_before: {tree_before}")?;
     writeln!(log_file, "clean_before: {clean_before}\n")?;
 
-    let mut results = Vec::with_capacity(commands.len());
+    let mut results = Vec::with_capacity(commands.len() + 1);
     let mut all_passed = true;
 
-    for cmd in &commands {
+    // ADR 017 §4.5: validate vendored skills when the build touches them.
+    let probe = git::diff_touches(worktree_dir, &build.target_branch, SKILLS_PATHSPEC);
+    let run_skills_check = match &probe {
+        Ok(touches) => *touches,
+        Err(_) => true,
+    };
+    if run_skills_check {
+        match &probe {
+            Ok(_) => writeln!(
+                log_file,
+                "==> $ {SKILLS_CHECK_CMD} (auto: diff touches {SKILLS_PATHSPEC})"
+            )?,
+            Err(err) => writeln!(
+                log_file,
+                "==> $ {SKILLS_CHECK_CMD} (auto: diff probe failed: {err:#}; running check conservatively)"
+            )?,
+        }
+        let started = Instant::now();
+        let passed = match skill_upgrade::check(
+            worktree_dir,
+            &SkillDistribution::embedded(),
+            Some(repo_root),
+        ) {
+            Ok(report) => {
+                for v in &report.violations {
+                    writeln!(log_file, "{} [{}] {}", v.path, v.rule, v.problem)?;
+                }
+                for note in &report.notes {
+                    writeln!(log_file, "note: {note}")?;
+                }
+                report.ok
+            }
+            Err(err) => {
+                writeln!(log_file, "error: {err:#}")?;
+                false
+            }
+        };
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let exit_code = if passed { 0 } else { 1 };
+        writeln!(
+            log_file,
+            "\n<== exit_code={exit_code} duration_ms={duration_ms}\n"
+        )?;
+        results.push(CommandResultRecord {
+            cmd: SKILLS_CHECK_CMD.to_string(),
+            exit_code,
+            duration_ms,
+        });
+        if !passed {
+            all_passed = false;
+        }
+    }
+
+    // A failed skills check skips the configured commands (the receipt is still recorded).
+    let configured: &[String] = if all_passed { &commands } else { &[] };
+    for cmd in configured {
         writeln!(log_file, "==> $ {cmd}")?;
         let started = Instant::now();
         let output = build_verify_command(cmd, repo_root, build, worktree_dir)
@@ -124,6 +185,7 @@ pub fn run_verify(
 mod tests {
     use std::collections::BTreeMap;
     use std::ffi::OsStr;
+    use std::path::PathBuf;
 
     use tempfile::TempDir;
 
@@ -258,5 +320,228 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&out1).unwrap(), expected);
         assert_eq!(fs::read_to_string(&out2).unwrap(), expected);
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    struct SkillsFx {
+        _tmp: TempDir,
+        _marker_dir: TempDir,
+        root: PathBuf,
+        marker: PathBuf,
+        board: Board,
+        build: Build,
+        config: Config,
+    }
+
+    /// A repo on branch `feat` cut from `main`, a build targeting `target`, and one configured
+    /// command that records whether it ran.
+    fn skills_fx(target: &str) -> SkillsFx {
+        let tmp = TempDir::new().unwrap();
+        let marker_dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        init_git_repo(&root, "main");
+        git(&root, &["checkout", "-q", "-b", "feat"]);
+        let mut board = Board::open_and_init(&board_db_path(&root)).unwrap();
+        let head = git::head_sha(&root).unwrap();
+        let build = board
+            .create_build(
+                "feat",
+                None,
+                target,
+                "feat",
+                &root.to_string_lossy(),
+                Some(&head),
+                10,
+            )
+            .unwrap();
+        let marker = marker_dir.path().join("ran");
+        let mut config = Config::default();
+        config.verify.commands = vec![format!("touch '{}'", marker.display())];
+        SkillsFx {
+            _tmp: tmp,
+            _marker_dir: marker_dir,
+            root,
+            marker,
+            board,
+            build,
+            config,
+        }
+    }
+
+    impl SkillsFx {
+        fn commit_all(&self, msg: &str) {
+            git(&self.root, &["add", "-A"]);
+            git(&self.root, &["commit", "-q", "-m", msg]);
+        }
+        fn verify(&mut self) -> (VerifyReceipt, String) {
+            let _ = fs::remove_file(&self.marker);
+            let r = run_verify(
+                &self.root,
+                &self.config,
+                &mut self.board,
+                &self.build,
+                &self.root,
+            )
+            .unwrap();
+            let log = fs::read_to_string(artifacts_dir(&self.root).join(&r.log_path)).unwrap();
+            (r, log)
+        }
+        fn skills_record(r: &VerifyReceipt) -> Option<&CommandResultRecord> {
+            r.commands.iter().find(|c| c.cmd == SKILLS_CHECK_CMD)
+        }
+    }
+
+    #[test]
+    fn verify_skips_skills_check_when_diff_does_not_touch_skills() {
+        let mut fx = skills_fx("main");
+        fs::write(fx.root.join("x.txt"), "x\n").unwrap();
+        fx.commit_all("x");
+        let (r, log) = fx.verify();
+        assert!(r.passed && r.clean);
+        assert!(SkillsFx::skills_record(&r).is_none());
+        assert!(!log.contains(SKILLS_CHECK_CMD));
+        assert!(fx.marker.exists());
+    }
+
+    #[test]
+    fn verify_runs_skills_check_when_diff_touches_skills() {
+        let mut fx = skills_fx("main");
+        crate::skills::install_default_skills(&fx.root, false).unwrap();
+        fx.commit_all("skills");
+        let (r, log) = fx.verify();
+        assert!(r.passed, "{log}");
+        assert_eq!(SkillsFx::skills_record(&r).unwrap().exit_code, 0);
+        assert_eq!(r.commands[0].cmd, SKILLS_CHECK_CMD);
+        assert!(log.contains("(auto: diff touches .agents/skills/)"));
+        assert!(fx.marker.exists());
+
+        // A baseline mismatch fails, skips configured commands, and still records a receipt.
+        fs::write(
+            fx.root
+                .join(".agents/skills/.ab-pristine/ab-coder/SKILL.md"),
+            "old baseline\n",
+        )
+        .unwrap();
+        fx.commit_all("rewind baseline");
+        let (r, log) = fx.verify();
+        assert!(!r.passed && r.clean);
+        assert_eq!(SkillsFx::skills_record(&r).unwrap().exit_code, 1);
+        assert_eq!(r.commands.len(), 1, "configured commands skipped");
+        assert!(!fx.marker.exists());
+        assert!(log.contains("differs from embedded default"), "{log}");
+
+        // A conflict marker fails too.
+        fs::write(
+            fx.root
+                .join(".agents/skills/.ab-pristine/ab-coder/SKILL.md"),
+            crate::skills::default_skill_content("coder").unwrap(),
+        )
+        .unwrap();
+        let live = fx.root.join(".agents/skills/ab-coder/SKILL.md");
+        let mut text = fs::read_to_string(&live).unwrap();
+        text.push_str("<<<<<<< live\n");
+        fs::write(&live, text).unwrap();
+        fx.commit_all("marker");
+        let (r, log) = fx.verify();
+        assert!(!r.passed);
+        assert!(log.contains("[conflict_marker]"), "{log}");
+    }
+
+    #[test]
+    fn verify_probe_failure_runs_check_conservatively() {
+        let mut fx = skills_fx("no-such-branch");
+        let (r, log) = fx.verify();
+        assert!(r.passed, "{log}");
+        assert!(log.contains("auto: diff probe failed"), "{log}");
+        assert_eq!(SkillsFx::skills_record(&r).unwrap().exit_code, 0);
+    }
+
+    #[test]
+    fn verify_fails_on_malformed_pending_evidence() {
+        let mut fx = skills_fx("no-such-branch");
+        let pending = fx.root.join(".autobuild/skills-upgrade/pending");
+        fs::create_dir_all(&pending).unwrap();
+        fs::write(pending.join("bad.json"), "{").unwrap();
+        let (r, log) = fx.verify();
+        assert!(!r.passed);
+        assert!(
+            log.contains("[clean_regions]") && log.contains("malformed"),
+            "{log}"
+        );
+        assert!(!fx.marker.exists());
+    }
+
+    #[test]
+    fn verify_fails_on_committed_out_of_hunk_edit_with_pending_evidence() {
+        let mut fx = skills_fx("main");
+        let root = fx.root.clone();
+        crate::skills::install_default_skills(&root, false).unwrap();
+        let embedded = crate::skills::default_skill_content("coder").unwrap();
+        let lines: Vec<&str> = embedded.split_inclusive('\n').collect();
+        // Two distant, distinct, non-empty body lines before the customization section.
+        let heading = lines
+            .iter()
+            .position(|l| l.starts_with("## Repository Customizations"))
+            .unwrap();
+        let candidates: Vec<usize> = (6..heading)
+            .filter(|&i| {
+                lines[i].trim().len() > 10 && lines.iter().filter(|l| **l == lines[i]).count() == 1
+            })
+            .collect();
+        let (conflict_line, clean_line) = (candidates[candidates.len() / 2], candidates[0]);
+        assert!(conflict_line > clean_line + 3);
+        let with = |edits: &[(usize, &str)]| {
+            let mut out = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+            for (i, t) in edits {
+                out[*i] = format!("{t}\n");
+            }
+            out.concat()
+        };
+        let live = root.join(".agents/skills/ab-coder/SKILL.md");
+        let base = root.join(".agents/skills/.ab-pristine/ab-coder/SKILL.md");
+        // Rewind the baseline to OLD and conflict on the OLD-changed line.
+        let old = with(&[(conflict_line, "OLD VARIANT")]);
+        fs::write(&base, &old).unwrap();
+        fs::write(&live, with(&[(conflict_line, "LOCAL VARIANT")])).unwrap();
+        let report = crate::skill_upgrade::upgrade(
+            &root,
+            &crate::skills::SkillDistribution::embedded(),
+            &root,
+        )
+        .unwrap();
+        let f = report.files.iter().find(|f| f.skill == "ab-coder").unwrap();
+        assert_eq!(f.outcome, crate::skill_upgrade::Outcome::Conflicted);
+        // Resolve inside the hunk AND change a clean line; copy incoming.
+        fs::write(
+            &live,
+            with(&[(conflict_line, "RESOLVED"), (clean_line, "SNEAKY EDIT")]),
+        )
+        .unwrap();
+        fs::write(&base, embedded).unwrap();
+        fx.commit_all("resolve");
+        let (r, log) = fx.verify();
+        assert!(!r.passed, "{log}");
+        assert!(
+            log.contains("[clean_regions]") && log.contains("clean lines"),
+            "{log}"
+        );
+
+        // Fix the clean line: passes.
+        fs::write(&live, with(&[(conflict_line, "RESOLVED")])).unwrap();
+        fx.commit_all("fix");
+        let (r, log) = fx.verify();
+        assert!(r.passed, "{log}");
     }
 }
