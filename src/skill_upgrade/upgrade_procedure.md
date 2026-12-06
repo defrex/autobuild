@@ -18,7 +18,8 @@ That is a mechanical merge, not feature implementation, so "never implement the 
    It exits non-zero when any file is `conflicted` or `blocked`, so capture its JSON output and read it before deciding anything; do not let a fail-fast shell skip the next steps.
    Note `artifacts_dir` and each file's `outcome`.
 2. Stage only the skill paths that exist and changed (for example `git add -A .agents/skills`, plus `.claude/skills` only if that directory exists and `git status` shows changes in it).
-   Commit as `Upgrade Autobuild skills to {{VERSION}}: <outcome counts>`.
+   Commit only when the index has staged changes (`git diff --cached --quiet` exits non-zero), as `Upgrade Autobuild skills to {{VERSION}}: <outcome counts>`.
+   Otherwise skip the commit and go straight to step 3: a report that is all `current`, `conflicted` or `blocked` can leave nothing to commit, and an empty commit would fail.
 3. Handle the outcomes:
    - every file `current`: there is nothing to upgrade; tell `@director` and recommend closing the ticket or aborting the build.
    - any `blocked`: escalate to `@director` in `#escalations` with the file, `kind` and `reason`.

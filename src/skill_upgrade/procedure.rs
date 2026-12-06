@@ -177,6 +177,8 @@ mod tests {
             "exits non-zero when any file is `conflicted` or `blocked`",
             "capture its JSON",
             "Stage only the skill paths that exist and changed",
+            "Commit only when the index has staged changes (`git diff --cached --quiet` exits non-zero)",
+            "skip the commit and go straight to step 3",
             "Upgrade Autobuild skills to 2.1.0: <outcome counts>",
             "ab skills upgrade --check",
             "ab verify",

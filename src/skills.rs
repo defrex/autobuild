@@ -1172,6 +1172,8 @@ mod tests {
                     "#escalations",
                     "Upgrade Autobuild skills to",
                     "Stage only the skill paths that exist and changed",
+                    "Commit only when the index has staged changes (`git diff --cached --quiet` exits non-zero)",
+                    "skip the commit and go straight to step 3",
                 ][..],
             ),
             (

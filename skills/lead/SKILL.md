@@ -57,7 +57,8 @@ In short:
 1. **Workflow exception:** you run the deterministic `ab skills upgrade --json` in the worktree and commit its outcomes yourself, before any write-access specialist runs.
    It is a mechanical merge, not feature implementation, and it replaces the `planner` and `coder` steps.
    It exits non-zero for `conflicted` or `blocked` files, so read its JSON before deciding the next step.
-2. Stage only the skill paths that exist and changed, and commit as `Upgrade Autobuild skills to <version>: <outcome counts>`.
+2. Stage only the skill paths that exist and changed.
+   Commit only when the index has staged changes (`git diff --cached --quiet` exits non-zero), as `Upgrade Autobuild skills to <version>: <outcome counts>`; otherwise skip the commit and go straight to step 3.
 3. All `current`: tell `@director` and recommend closing the ticket.
    Any `blocked`: escalate to `@director` in `#escalations` and never delete evidence.
    Any `conflicted`: spawn `reconciler` with the ticket's `## Reconciler handoff` section pasted verbatim, plus the report's paths.
