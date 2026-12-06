@@ -28,10 +28,20 @@ pub const READY_ASSIGNEE_ME: &str = "me";
 ///   treated as resolved by eligibility).
 /// - `"me"` without one: an actionable error asking for a literal login (including the
 ///   adapter's initialize warnings, which usually name the real cause).
+///
+/// It is also the scope gate (tickets.md §1, Tracker Scope): with `scope_label` set, an adapter
+/// that does not advertise `capabilities.scope` is refused here, before any operation RPC or
+/// `watch.start`, so it can never manage the whole tracker.
 pub fn effective_tickets_config(
     cfg: &TicketsConfig,
     init: &InitializeResult,
 ) -> Result<TicketsConfig> {
+    if cfg.scope_label.is_some() && !init.capabilities.scope {
+        bail!(
+            "ticket adapter `{}` does not support [tickets].scope_label (capabilities.scope = false); upgrade the adapter or remove scope_label from autobuild.toml",
+            init.name
+        );
+    }
     if cfg.ready_assignee.as_deref() != Some(READY_ASSIGNEE_ME) {
         return Ok(cfg.clone());
     }
@@ -65,6 +75,7 @@ pub fn build_init_config(config: &Config) -> AdapterInitConfig {
         serde_json::json!({})
     };
     AdapterInitConfig {
+        scope_label: config.tickets.scope_label.clone(),
         create_labels: config.tickets.create_labels.clone(),
         ready_labels: config.tickets.ready_labels.clone(),
         create_assignee: config.tickets.create_assignee.clone(),
@@ -222,6 +233,46 @@ mod tests {
             effective_tickets_config(&cfg, &init_with(None, &[])).unwrap(),
             cfg
         );
+    }
+
+    #[test]
+    fn effective_tickets_config_gates_scope_label_on_capability() {
+        let mut init = init_with(Some("octocat"), &[]);
+        // Unset scope: the capability is irrelevant either way.
+        let cfg = external(None);
+        assert_eq!(effective_tickets_config(&cfg, &init).unwrap(), cfg);
+
+        // Set scope without the capability: refused, even when `me` would otherwise resolve.
+        let mut scoped = external(Some("me"));
+        scoped.scope_label = Some("ab-managed".to_string());
+        let err = effective_tickets_config(&scoped, &init)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ticket adapter `fake`"), "{err}");
+        assert!(err.contains("capabilities.scope = false"), "{err}");
+        assert!(err.contains("scope_label"), "{err}");
+
+        // With the capability: accepted, scope_label preserved, `me` still resolved.
+        init.capabilities.scope = true;
+        let eff = effective_tickets_config(&scoped, &init).unwrap();
+        assert_eq!(eff.scope_label.as_deref(), Some("ab-managed"));
+        assert_eq!(eff.ready_assignee.as_deref(), Some("octocat"));
+    }
+
+    #[test]
+    fn build_init_config_omits_scope_label_when_unset() {
+        let mut config = Config {
+            tickets: external(None),
+            ..Config::default()
+        };
+        let wire = serde_json::to_value(build_init_config(&config)).unwrap();
+        assert!(wire.get("scope_label").is_none(), "{wire}");
+
+        config.tickets.scope_label = Some("ab-managed".to_string());
+        let init = build_init_config(&config);
+        assert_eq!(init.scope_label.as_deref(), Some("ab-managed"));
+        let wire = serde_json::to_value(&init).unwrap();
+        assert_eq!(wire["scope_label"], "ab-managed");
     }
 
     #[test]

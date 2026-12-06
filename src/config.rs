@@ -263,6 +263,9 @@ impl Default for UiConfig {
 pub struct TicketsConfig {
     pub source: String,
     pub command: Option<Vec<String>>,
+    /// Optional label marking the subset of an external tracker managed by this install
+    /// (tickets.md §1, Tracker Scope). Ignored, with a warning, for `source = "local"`.
+    pub scope_label: Option<String>,
     pub create_labels: Vec<String>,
     pub ready_labels: Vec<String>,
     pub create_assignee: Option<String>,
@@ -284,6 +287,7 @@ impl Default for TicketsConfig {
         Self {
             source: "local".to_string(),
             command: None,
+            scope_label: None,
             create_labels: Vec::new(),
             ready_labels: Vec::new(),
             create_assignee: None,
@@ -408,6 +412,7 @@ const REMOVED_WEB_UI_KEYS: &[&str] = &["web", "host", "port"];
 const KNOWN_TICKETS_KEYS: &[&str] = &[
     "source",
     "command",
+    "scope_label",
     "create_labels",
     "ready_labels",
     "create_assignee",
@@ -574,6 +579,9 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                 }
             }
             "tickets" => {
+                for msg in scope_label_warnings(section) {
+                    push_unique_warning(&mut warnings, &mut seen, msg);
+                }
                 for (subkey, subval) in sorted_table_entries(section) {
                     if subkey == "github" {
                         if let Some(gh_table) = subval.as_table() {
@@ -778,6 +786,63 @@ pub struct ResolvedRoleRunner {
 /// `[tickets.github].repo` / `[forge.github].repo` must be a GitHub `owner/name` (optional
 /// `.git`), checked before any adapter is spawned. Errors name the key and the classified
 /// problem but never echo the value: a misplaced secret must not reach logs or the Board.
+/// Format rules for `[tickets].scope_label` (tickets.md §1), checked for every source.
+/// Adapter-specific reserved names (e.g. GitHub's `autobuild:` prefix) stay in the adapter.
+fn validate_scope_label_format(scope: &str) -> Result<()> {
+    let problem = if scope.is_empty() {
+        Some("must be non-empty")
+    } else if scope != scope.trim() {
+        Some("must be trimmed")
+    } else if scope.chars().count() > 50 {
+        Some("must be at most 50 characters")
+    } else if scope.contains(',') {
+        Some("must not contain `,`")
+    } else if scope.chars().any(char::is_control) {
+        Some("must not contain control characters")
+    } else {
+        None
+    };
+    if let Some(problem) = problem {
+        bail!(
+            "autobuild.toml: tickets.scope_label {problem} (got `{}`)",
+            scope.escape_debug()
+        );
+    }
+    Ok(())
+}
+
+/// Advisory warnings for `[tickets].scope_label`, read from the raw `[tickets]` table.
+fn scope_label_warnings(section: &toml::map::Map<String, toml::Value>) -> Vec<String> {
+    let Some(scope) = section.get("scope_label").and_then(|v| v.as_str()) else {
+        return Vec::new();
+    };
+    let source = section
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("local");
+    if source == "local" {
+        return vec![
+            "tickets.scope_label is ignored with tickets.source = \"local\" (every local ticket is already Autobuild's)"
+                .to_string(),
+        ];
+    }
+    let listed = section
+        .get("ready_labels")
+        .and_then(|v| v.as_array())
+        .is_some_and(|labels| {
+            labels
+                .iter()
+                .filter_map(|l| l.as_str())
+                .any(|l| l.to_lowercase() == scope.to_lowercase())
+        });
+    if listed {
+        return vec![format!(
+            "tickets.scope_label `{scope}` is also listed in tickets.ready_labels; every in-scope ticket carries it, so that entry is always satisfied"
+        )];
+    }
+    Vec::new()
+}
+
 fn validate_github_repo(key: &str, repo: &str) -> Result<()> {
     if repo.is_empty() || repo != repo.trim() {
         bail!("autobuild.toml: {key} must be a non-empty, trimmed `owner/name`");
@@ -869,6 +934,9 @@ impl Config {
         }
         if self.tickets.source == "command" && self.tickets.command.is_none() {
             bail!("autobuild.toml: tickets.command is required when tickets.source = \"command\"");
+        }
+        if let Some(scope) = &self.tickets.scope_label {
+            validate_scope_label_format(scope)?;
         }
         for label in &self.tickets.create_labels {
             if label.is_empty() || label != label.trim() {
@@ -1384,6 +1452,7 @@ mod tests {
             tickets: TicketsConfig {
                 source: "github".to_string(),
                 command: Some(vec!["ab-tickets-github".to_string()]),
+                scope_label: Some("ab-managed".to_string()),
                 create_labels: vec!["autobuild".to_string()],
                 ready_labels: vec!["autobuild-ready".to_string()],
                 create_assignee: Some("me".to_string()),
@@ -1510,6 +1579,75 @@ steps = []
                 "unknown key `verify.steps` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)",
                 "unknown section `[verify.unit]` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)",
             ]
+        );
+    }
+
+    #[test]
+    fn scope_label_format_validation_matrix() {
+        let parse = |scope: &str, source: &str| {
+            let raw = format!(
+                "base_branch = \"main\"\n[tickets]\nsource = \"{source}\"\nscope_label = {}\n",
+                toml::Value::String(scope.to_string())
+            );
+            Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml"))
+        };
+        assert_eq!(TicketsConfig::default().scope_label, None);
+        let fifty = "a".repeat(50);
+        for ok in ["ab-managed", "Auto Build ✓", fifty.as_str()] {
+            for source in ["github", "local"] {
+                let cfg = parse(ok, source).unwrap();
+                assert_eq!(cfg.tickets.scope_label.as_deref(), Some(ok));
+            }
+        }
+        let fifty_one = "é".repeat(51);
+        for (bad, problem) in [
+            ("", "non-empty"),
+            (" ab", "trimmed"),
+            ("ab ", "trimmed"),
+            (fifty_one.as_str(), "at most 50"),
+            ("a,b", "`,`"),
+            ("a\u{7}b", "control"),
+        ] {
+            // Format rules apply for every source, including local (where it is ignored).
+            for source in ["github", "local"] {
+                let err = format!("{:#}", parse(bad, source).unwrap_err());
+                assert!(err.contains("tickets.scope_label"), "{bad:?}: {err}");
+                assert!(err.contains(problem), "{bad:?}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn scope_label_warnings() {
+        let warnings = |raw: &str| config_warnings_from_bytes(raw.as_bytes());
+        // Known key: no unknown-key warning; github without overlap is silent.
+        assert!(warnings("[tickets]\nsource = \"github\"\nscope_label = \"ab\"\n").is_empty());
+        // Ignored for local (explicit or defaulted).
+        for raw in [
+            "[tickets]\nscope_label = \"ab\"\n",
+            "[tickets]\nsource = \"local\"\nscope_label = \"ab\"\n",
+        ] {
+            assert_eq!(
+                warnings(raw),
+                vec![
+                    "tickets.scope_label is ignored with tickets.source = \"local\" (every local ticket is already Autobuild's)"
+                ],
+                "{raw}"
+            );
+        }
+        // Listed in ready_labels (case-insensitive) for an external source.
+        assert_eq!(
+            warnings(
+                "[tickets]\nsource = \"github\"\nscope_label = \"AB\"\nready_labels = [\"x\", \"ab\"]\n"
+            ),
+            vec![
+                "tickets.scope_label `AB` is also listed in tickets.ready_labels; every in-scope ticket carries it, so that entry is always satisfied"
+            ]
+        );
+        // Local + ready_labels overlap: only the local warning.
+        assert_eq!(
+            warnings("[tickets]\nscope_label = \"ab\"\nready_labels = [\"ab\"]\n").len(),
+            1
         );
     }
 

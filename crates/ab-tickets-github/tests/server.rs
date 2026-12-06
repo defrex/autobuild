@@ -146,7 +146,7 @@ fn handshake_and_capabilities() {
     assert_eq!(r["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         r["capabilities"],
-        json!({"watch": true, "priority": true, "assignees": true, "blockers": true, "integration_tree": true, "validate": true})
+        json!({"watch": true, "priority": true, "assignees": true, "blockers": true, "integration_tree": true, "scope": true, "validate": true})
     );
     assert_eq!(r["warnings"], json!([]));
     assert_eq!(t.requests(), 0, "initialize performs no HTTP");

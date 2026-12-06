@@ -454,6 +454,7 @@ impl Session {
                         assignees: true,
                         blockers: true,
                         integration_tree: true,
+                        scope: true,
                     },
                     warnings,
                     authenticated_user,

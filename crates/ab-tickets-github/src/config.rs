@@ -75,6 +75,10 @@ pub struct AdapterConfig {
     pub repo_root: PathBuf,
     pub base_branch: String,
     pub state_labels: StateLabels,
+    /// `[tickets].scope_label` (tickets.md §1, Tracker Scope): only issues
+    /// carrying it are managed. `None` manages the whole tracker. Invalid
+    /// values are config errors, so a bad scope never widens to everything.
+    pub scope_label: Option<String>,
     pub create_labels: Vec<String>,
     pub ready_labels: Vec<String>,
     pub create_assignee: Option<String>,
@@ -159,6 +163,14 @@ impl AdapterConfig {
             }
         }
 
+        if let Some(scope) = &cfg.scope_label
+            && let Some(problem) = scope_label_problem(scope)
+        {
+            report
+                .errors
+                .push(format!("[tickets].scope_label {problem}"));
+        }
+
         for (key, value) in [
             ("create_assignee", &cfg.create_assignee),
             ("ready_assignee", &cfg.ready_assignee),
@@ -178,6 +190,7 @@ impl AdapterConfig {
                 repo_root: PathBuf::from(&params.repo_root),
                 base_branch: params.base_branch.clone(),
                 state_labels,
+                scope_label: cfg.scope_label.clone(),
                 create_labels: cfg.create_labels.clone(),
                 ready_labels: cfg.ready_labels.clone(),
                 create_assignee: cfg.create_assignee.clone(),
@@ -186,6 +199,32 @@ impl AdapterConfig {
             report,
         )
     }
+}
+
+/// Why `[tickets].scope_label` is unusable on GitHub, if it is: the shared
+/// format rules (tickets.md §1) plus the same reserved names as
+/// `create_labels`.
+fn scope_label_problem(scope: &str) -> Option<String> {
+    let problem = if scope.is_empty() {
+        "must be non-empty".to_string()
+    } else if scope != scope.trim() {
+        "must be trimmed".to_string()
+    } else if scope.chars().count() > MAX_LABEL_LEN {
+        format!("must be at most {MAX_LABEL_LEN} characters (GitHub's label limit)")
+    } else if scope.contains(',') || scope.chars().any(char::is_control) {
+        "must not contain commas or control characters".to_string()
+    } else if is_reserved(scope) {
+        format!(
+            "`{scope}` uses the reserved `autobuild:` prefix; ticket states are managed by Autobuild"
+        )
+    } else if is_priority_label(scope) {
+        format!("`{scope}` uses the reserved `priority:` prefix; priority is managed by Autobuild")
+    } else if scope.eq_ignore_ascii_case(NODE_LABEL) {
+        format!("`{scope}` names the managed `node` label")
+    } else {
+        return None;
+    };
+    Some(problem)
 }
 
 /// Resolves `[tickets.github].state_labels` (OPEN-1): values are suffixes
@@ -377,6 +416,45 @@ mod tests {
         assert!(report.errors[1].contains("create_labels entry `NODE`"));
         assert!(report.errors[2].contains("ready_labels entry `node`"));
         assert!(report.errors[3].contains("ready_labels entry `priority:p1`"));
+    }
+
+    #[test]
+    fn scope_label_settings() {
+        let scoped = |scope: &str| {
+            AdapterConfig::from_init(&params(AdapterInitConfig {
+                scope_label: Some(scope.to_string()),
+                ..Default::default()
+            }))
+        };
+        for ok in ["ab-managed", "Auto Build ✓", &"x".repeat(50), "nodes"] {
+            let (cfg, report) = scoped(ok);
+            assert_eq!(report, ConfigReport::default(), "{ok}");
+            assert_eq!(cfg.scope_label.as_deref(), Some(ok));
+        }
+        let (cfg, report) = with_adapter(json!({}));
+        assert_eq!(report, ConfigReport::default());
+        assert_eq!(cfg.scope_label, None);
+
+        for (bad, needle) in [
+            ("", "non-empty"),
+            (" ab", "trimmed"),
+            ("ab\t", "trimmed"),
+            (&"x".repeat(51), "50 characters"),
+            ("a,b", "commas"),
+            ("a\u{7}b", "control"),
+            ("autobuild:mine", "`autobuild:`"),
+            ("AutoBuild:Ready", "`autobuild:`"),
+            ("Priority:High", "`priority:`"),
+            ("NODE", "`node`"),
+        ] {
+            let (_, report) = scoped(bad);
+            assert_eq!(report.errors.len(), 1, "{bad:?}: {report:?}");
+            assert!(
+                report.errors[0].starts_with("[tickets].scope_label"),
+                "{bad:?}: {report:?}"
+            );
+            assert!(report.errors[0].contains(needle), "{bad:?}: {report:?}");
+        }
     }
 
     #[test]

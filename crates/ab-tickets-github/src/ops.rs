@@ -23,7 +23,7 @@ use crate::github::GitHubRepo;
 use crate::ids::{fmt_id, parse_id};
 use crate::mapping::{
     Classified, Issue, ReopenVerdict, ResolvedState, Status, classify, conflict_message,
-    labels_eq_ci, reopen_verdict, to_wire,
+    has_label_ci, is_scope_label, labels_eq_ci, reopen_verdict, to_wire,
 };
 use crate::relations::RelCache;
 
@@ -102,6 +102,9 @@ pub struct Projection {
     pub transient: BTreeSet<u64>,
     /// Listed pull requests (never tickets).
     pub prs: BTreeSet<u64>,
+    /// Listed issues observed without `[tickets].scope_label` (omitted
+    /// silently; the watch removes them as `out_of_scope`).
+    pub out_of_scope: BTreeSet<u64>,
     /// Diagnostics in `ticket.list` order.
     pub diags: Vec<Diag>,
 }
@@ -146,6 +149,8 @@ impl<'m> ReopenMemo<'m> {
 /// hydrated afterwards, only for issues that survive filtering).
 pub(crate) enum Read {
     Ticket(Box<Issue>, Status, Option<String>),
+    /// The issue (as listed, re-read or healed) lacks the scope label.
+    OutOfScope,
     Pr,
     Conflict(String),
     Undecidable(String),
@@ -164,6 +169,57 @@ fn undecidable_update_message(n: u64) -> String {
         "state of {} cannot be determined (reopened; label history beyond the last 100 events); pass --status to repair",
         fmt_id(n)
     )
+}
+
+/// How the labels in a write response compare with the labels the write
+/// expected (tickets.md §5.3, "Scope during writes").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LabelCheck {
+    /// GitHub kept exactly the expected set.
+    Kept,
+    /// A non-empty response equal to the expected set minus only the scope
+    /// label: a concurrent removal of the scope label was observed.
+    ScopeLost,
+    /// Anything else, including an empty response (a token without
+    /// triage/push access drops every label; when the scope label was the
+    /// only expected label the two causes are indistinguishable and this is
+    /// reported as dropped labels).
+    Dropped,
+}
+
+/// Classifies a write response's labels `got` against `expected`. Without a
+/// scope this is exactly the plain `labels_eq_ci` check.
+pub(crate) fn classify_labels(
+    scope: Option<&str>,
+    got: &[String],
+    expected: &[String],
+) -> LabelCheck {
+    if labels_eq_ci(got, expected) {
+        return LabelCheck::Kept;
+    }
+    if got.is_empty() {
+        return LabelCheck::Dropped;
+    }
+    if let Some(sc) = scope
+        && expected.iter().any(|l| is_scope_label(l, sc))
+    {
+        let rest: Vec<String> = expected
+            .iter()
+            .filter(|l| !is_scope_label(l, sc))
+            .cloned()
+            .collect();
+        if labels_eq_ci(got, &rest) {
+            return LabelCheck::ScopeLost;
+        }
+    }
+    LabelCheck::Dropped
+}
+
+/// The read-path heal's outcome.
+enum Healed {
+    Issue(Box<Issue>),
+    /// The heal response kept every label except the scope label.
+    ScopeLost,
 }
 
 pub(crate) fn dropped_labels(op: &str, issue: &Issue) -> AdapterError {
@@ -284,18 +340,78 @@ impl Ctx {
         })
     }
 
+    /// `[tickets].scope_label`, if configured.
+    pub(crate) fn scope(&self) -> Option<&str> {
+        self.cfg.scope_label.as_deref()
+    }
+
+    /// Whether `issue` is in this tracker's scope (always, when unset).
+    pub(crate) fn in_scope(&self, issue: &Issue) -> bool {
+        self.scope().is_none_or(|sc| has_label_ci(issue, sc))
+    }
+
+    /// `-32001` for an issue first observed outside the scope.
+    pub(crate) fn out_of_scope(&self, n: u64) -> AdapterError {
+        AdapterError::not_found(format!(
+            "ticket {} is outside this tracker's scope (missing label `{}`)",
+            fmt_id(n),
+            self.scope().unwrap_or_default()
+        ))
+    }
+
+    /// The pre-write target check: `-32001` unless `issue` is in scope.
+    pub(crate) fn require_in_scope(&self, issue: &Issue) -> Result<(), AdapterError> {
+        if self.in_scope(issue) {
+            Ok(())
+        } else {
+            Err(self.out_of_scope(issue.number))
+        }
+    }
+
+    /// `-32001` for an issue whose response (after earlier checks passed)
+    /// shows the scope label lost: nothing further is written.
+    pub(crate) fn scope_lost(&self, n: u64) -> AdapterError {
+        AdapterError::not_found(format!(
+            "{} lost the scope label `{}`; it is outside this tracker's scope, so no further writes were made",
+            fmt_id(n),
+            self.scope().unwrap_or_default()
+        ))
+    }
+
+    /// Checks one authoritative observation of a managed issue (a PATCH
+    /// response, a re-fetch, a read-back) before anything else is written,
+    /// hydrated or returned.
+    pub(crate) fn guard_scope(&self, issue: &Issue) -> Result<(), AdapterError> {
+        if self.in_scope(issue) {
+            Ok(())
+        } else {
+            Err(self.scope_lost(issue.number))
+        }
+    }
+
+    /// [`classify_labels`] with this session's scope.
+    pub(crate) fn classify_labels(&self, got: &[String], expected: &[String]) -> LabelCheck {
+        classify_labels(self.scope(), got, expected)
+    }
+
     /// Strips the stale state label and verifies GitHub kept the result.
-    fn heal(&self, gh: &GitHubRepo<'_>, issue: &Issue, label: &str) -> Result<Issue, AdapterError> {
+    fn heal(
+        &self,
+        gh: &GitHubRepo<'_>,
+        issue: &Issue,
+        label: &str,
+    ) -> Result<Healed, AdapterError> {
         let sent: Vec<String> = issue
             .label_names()
             .into_iter()
             .filter(|l| !l.eq_ignore_ascii_case(label))
             .collect();
         let healed = gh.patch_issue(issue.number, json!({ "labels": sent }))?;
-        if !labels_eq_ci(&healed.label_names(), &sent) {
-            return Err(dropped_labels("heal", issue));
+        match self.classify_labels(&healed.label_names(), &sent) {
+            LabelCheck::Kept if self.in_scope(&healed) => Ok(Healed::Issue(Box::new(healed))),
+            LabelCheck::Kept | LabelCheck::ScopeLost => Ok(Healed::ScopeLost),
+            LabelCheck::Dropped => Err(dropped_labels("heal", issue)),
         }
-        Ok(healed)
     }
 
     /// Classifies one issue on the read path. With `memo` (the watch), a
@@ -310,6 +426,11 @@ impl Ctx {
         memo: Option<&mut ReopenMemo<'_>>,
     ) -> Result<Read, AdapterError> {
         let sl = &self.cfg.state_labels;
+        // A server-side label filter race (or an issue fetched by number):
+        // nothing about an out-of-scope issue is classified, checked or healed.
+        if !self.in_scope(&issue) {
+            return Ok(Read::OutOfScope);
+        }
         let mut issue = issue;
         let mut tag: Option<String> = None;
         if memo.is_some() && matches!(classify(&issue, sl), Classified::NeedsReopenCheck { .. }) {
@@ -327,6 +448,10 @@ impl Ctx {
                 }
                 Err(e) if e.is_fatal_for_reads() => return Err(e),
                 Err(e) => return Ok(Read::Failed(e.context("could not read issue detail: "))),
+            }
+            // The detail is authoritative: an observed loss removes it.
+            if !self.in_scope(&issue) {
+                return Ok(Read::OutOfScope);
             }
         }
         Ok(match classify(&issue, sl) {
@@ -366,7 +491,8 @@ impl Ctx {
                         Read::Undecidable(undecidable_list_message(n, &label))
                     }
                     ReopenVerdict::Stale => match self.heal(gh, &issue, &label) {
-                        Ok(healed) => Read::Ticket(Box::new(healed), Status::Triage, None),
+                        Ok(Healed::Issue(healed)) => Read::Ticket(healed, Status::Triage, None),
+                        Ok(Healed::ScopeLost) => Read::OutOfScope,
                         Err(e) if e.is_fatal_for_reads() => return Err(e),
                         Err(e) => Read::Failed(e.context("stale label heal failed: ")),
                     },
@@ -405,6 +531,9 @@ impl Ctx {
                         kept.push((*i, st));
                     }
                 }
+                Read::OutOfScope => {
+                    out.out_of_scope.insert(n);
+                }
                 Read::Pr => {
                     out.prs.insert(n);
                 }
@@ -437,7 +566,7 @@ impl Ctx {
             let n = issue.number;
             cache.insert(n, Some(issue.clone()));
             match self.hydrate(gh, &issue, &mut cache, None) {
-                Ok(rel) => out.tickets.push(to_wire(&issue, st, &rel)),
+                Ok(rel) => out.tickets.push(to_wire(&issue, st, &rel, self.scope())),
                 Err(e) if e.is_fatal_for_reads() => return Err(e),
                 Err(e) => {
                     out.transient.insert(n);
@@ -467,7 +596,7 @@ impl Ctx {
             None if params.include_closed => "all",
             _ => "open",
         };
-        let issues = gh.list_issues(state)?;
+        let issues = gh.list_issues(state, self.scope())?;
         // `ready_assignee` filters only ready listings; unfiltered listings
         // stay complete because they feed the mirror.
         let ready_login = match (status, &self.cfg.ready_assignee) {
@@ -511,11 +640,12 @@ impl Ctx {
                 let mut cache = RelCache::from([(i.number, Some((*i).clone()))]);
                 let rel = self.hydrate(&gh, &i, &mut cache, None)?;
                 Ok(TicketGetResult {
-                    ticket: Some(to_wire(&i, st, &rel)),
+                    ticket: Some(to_wire(&i, st, &rel, self.scope())),
                     diagnostics: diag.into_iter().collect(),
                     resolved_id: Some(fmt_id(n)),
                 })
             }
+            Read::OutOfScope => Err(self.out_of_scope(n)),
             Read::Pr => Ok(TicketGetResult {
                 ticket: None,
                 diagnostics: vec![format!("{} is a pull request", fmt_id(n))],
@@ -651,6 +781,20 @@ impl Ctx {
             }
         }
 
+        if let Some(scope) = self.scope()
+            && self.report.errors.is_empty()
+        {
+            match gh.label_exists_raw(scope) {
+                Ok(true) => {}
+                Ok(false) => warnings.push(format!(
+                    "[tickets].scope_label `{scope}` does not exist on {slug}; no issue is in scope until it is created (the first `ab ticket create` creates it) or added on GitHub"
+                )),
+                Err(e) => warnings.push(format!(
+                    "could not check [tickets].scope_label `{scope}` on {slug}: {e}"
+                )),
+            }
+        }
+
         for (key, value) in [
             ("ready_assignee", &self.cfg.ready_assignee),
             ("create_assignee", &self.cfg.create_assignee),
@@ -681,5 +825,55 @@ impl Ctx {
             }
         }
         finish(errors, warnings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn classify_labels_precedence() {
+        use LabelCheck::*;
+        let sc = Some("ab-managed");
+        let cases: &[(&[&str], &[&str], LabelCheck)] = &[
+            // Exact (case-insensitive) match first.
+            (&["ab-managed", "a"], &["ab-managed", "a"], Kept),
+            (&["AB-Managed", "A"], &["ab-managed", "a"], Kept),
+            // An empty response is always dropped labels, even when the scope
+            // label was the only expected label (the ambiguous case).
+            (&[], &["ab-managed"], Dropped),
+            (&[], &["ab-managed", "a"], Dropped),
+            // Only a non-empty response equal to expected minus scope.
+            (&["a"], &["ab-managed", "a"], ScopeLost),
+            (&["A"], &["AB-Managed", "a"], ScopeLost),
+            // Anything else is dropped.
+            (&["a"], &["ab-managed", "a", "b"], Dropped),
+            (&["a", "x"], &["ab-managed", "a"], Dropped),
+        ];
+        for (got, expected, want) in cases {
+            assert_eq!(
+                classify_labels(sc, &s(got), &s(expected)),
+                *want,
+                "got {got:?} expected {expected:?}"
+            );
+        }
+        // No scope: exactly the plain equality check.
+        assert_eq!(
+            classify_labels(None, &s(&["a"]), &s(&["ab-managed", "a"])),
+            Dropped
+        );
+        assert_eq!(classify_labels(None, &[], &[]), Kept);
+        assert_eq!(classify_labels(None, &s(&["A"]), &s(&["a"])), Kept);
+        assert_eq!(classify_labels(None, &[], &s(&["a"])), Dropped);
+        // A scope the expected set does not name never yields ScopeLost.
+        assert_eq!(
+            classify_labels(sc, &s(&["a"]), &s(&["other", "a"])),
+            Dropped
+        );
     }
 }

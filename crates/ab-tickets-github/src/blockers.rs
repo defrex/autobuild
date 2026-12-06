@@ -22,7 +22,7 @@ use crate::writes::has_edge;
 
 enum Action {
     Add(Box<Issue>),
-    Remove { db_id: u64 },
+    Remove { blocker: String, db_id: u64 },
 }
 
 struct BlockerPlan {
@@ -33,8 +33,10 @@ struct BlockerPlan {
 }
 
 impl Ctx {
-    /// The target issue (missing/PR → `-32001`), its non-mutating state
-    /// resolution (conflict/undecidable → `-32002`) and the heal plan.
+    /// The target issue (missing/PR/out of scope → `-32001`), its
+    /// non-mutating state resolution (conflict/undecidable → `-32002`) and
+    /// the heal plan. The blocker itself may be outside the scope: it is only
+    /// linked, never written.
     fn blocker_target(
         &self,
         gh: &GitHubRepo<'_>,
@@ -43,12 +45,14 @@ impl Ctx {
         let issue = gh
             .get_issue(n)?
             .ok_or_else(|| AdapterError::not_found(format!("ticket {} not found", fmt_id(n))))?;
+        self.require_in_scope(&issue)?;
         let resolved = self.resolve_for_update(gh, &issue, None)?;
         let heal = plan_write(
             &issue,
             &self.cfg.state_labels,
             &resolved,
             &WriteParams::default(),
+            self.scope(),
         )?;
         Ok((issue, heal))
     }
@@ -116,7 +120,10 @@ impl Ctx {
                     b_ref.canonical(gh.slug)
                 )));
             }
-            Some(e) => Some(Action::Remove { db_id: e.issue.id }),
+            Some(e) => Some(Action::Remove {
+                blocker: e.r.canonical(gh.slug),
+                db_id: e.issue.id,
+            }),
         };
         self.execute_blocker(
             &gh,
@@ -142,6 +149,7 @@ impl Ctx {
         } = plan;
         let n = issue.number;
         let mut wrote = false;
+        let healed = !heal.patches.is_empty();
         for patch in &heal.patches {
             self.run_patch(gh, n, patch, "heal")?;
             wrote = true;
@@ -151,7 +159,7 @@ impl Ctx {
                 self.attach_blocker(gh, n, blocker)?;
                 wrote = true;
             }
-            Some(Action::Remove { db_id }) => {
+            Some(Action::Remove { db_id, .. }) => {
                 match gh.remove_blocked_by_raw(n, *db_id) {
                     Ok(()) => {}
                     Err(e) if is_http(&e, 404) => {}
@@ -164,6 +172,19 @@ impl Ctx {
         let (base, reuse_edges) = if wrote {
             let fresh = gh.get_issue(n)?.ok_or_else(|| {
                 AdapterError::not_found(format!("ticket {} not found", fmt_id(n)))
+            })?;
+            self.guard_scope(&fresh).map_err(|e| {
+                let did = match &action {
+                    Some(Action::Add(b)) => format!("blocker {} added", fmt_id(b.number)),
+                    Some(Action::Remove { blocker, .. }) => format!("blocker {blocker} removed"),
+                    None => "stale label healed".to_string(),
+                };
+                let heal_note = if healed && action.is_some() {
+                    " (and stale label healed)"
+                } else {
+                    ""
+                };
+                e.context(format!("{}: {did}{heal_note}, but ", fmt_id(n)))
             })?;
             (fresh, None)
         } else {
@@ -184,7 +205,7 @@ impl Ctx {
         let mut cache = RelCache::from([(n, Some(base.clone()))]);
         let rel = self.hydrate(gh, &base, &mut cache, reuse_edges.as_deref())?;
         Ok(TicketBlockerResult {
-            ticket: to_wire(&base, status, &rel),
+            ticket: to_wire(&base, status, &rel, self.scope()),
             diagnostics: Vec::new(),
         })
     }

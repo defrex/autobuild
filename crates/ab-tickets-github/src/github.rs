@@ -154,11 +154,21 @@ impl<'a> GitHubRepo<'a> {
     }
 
     /// Every issue (and PR) in `state`, oldest first.
-    pub fn list_issues(&self, state: &str) -> Result<Vec<Issue>, AdapterError> {
-        let path = format!(
+    /// Lists issues (and pull requests) in `state`. With `scope`, only those
+    /// carrying that label (`labels=`, filtered server-side).
+    pub fn list_issues(
+        &self,
+        state: &str,
+        scope: Option<&str>,
+    ) -> Result<Vec<Issue>, AdapterError> {
+        let mut path = format!(
             "{}/issues?state={state}&sort=created&direction=asc&per_page=100",
             self.base()
         );
+        if let Some(sc) = scope {
+            path.push_str("&labels=");
+            path.push_str(&encode_path_segment(sc));
+        }
         let page = self
             .api()
             .paginate(&path, self.etags)

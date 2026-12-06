@@ -7,6 +7,11 @@
 //! concurrent upstream edit, a post-write hydration error) are execution
 //! failures and may leave earlier writes applied; their messages name what
 //! was done.
+//!
+//! With `[tickets].scope_label` set, the target must be in scope before any
+//! write, and every later issue response (PATCH, POST, read-back, re-fetch)
+//! is checked before anything further is written, hydrated or returned
+//! (tickets.md §5.3, "Scope during writes").
 
 use std::sync::PoisonError;
 
@@ -20,10 +25,10 @@ use crate::error::AdapterError;
 use crate::github::{GitHubRepo, is_http};
 use crate::ids::{fmt_id, parse_id};
 use crate::mapping::{
-    Classified, Issue, Patch, Projection, Status, WriteParams, WritePlan, classify, labels_eq_ci,
+    Classified, Issue, Patch, Projection, Status, WriteParams, WritePlan, classify, is_scope_label,
     plan_write, refuse_reserved, to_wire, union_dedup_ci,
 };
-use crate::ops::{Ctx, dropped_labels};
+use crate::ops::{Ctx, LabelCheck, dropped_labels};
 use crate::priority::{Priority, refuse_priority_labels};
 use crate::refs::{parse_ref, require_local};
 use crate::relations::{Edge, ParentWrite, RelCache, current_parent};
@@ -38,11 +43,36 @@ fn stand_in(name: &str) -> AdapterError {
 }
 
 /// Refuses managed labels in a raw label write; drops a redundant `node`
-/// when the request also sets `kind: node`.
-fn check_labels(labels: &[String], kind: Option<Kind>) -> Result<Vec<String>, AdapterError> {
+/// when the request also sets `kind: node`, and a redundant scope label (it
+/// is always applied and kept).
+fn check_labels(
+    labels: &[String],
+    kind: Option<Kind>,
+    scope: Option<&str>,
+) -> Result<Vec<String>, AdapterError> {
     refuse_reserved(labels)?;
     refuse_priority_labels(labels)?;
-    refuse_node_label(labels, kind)
+    let labels = refuse_node_label(labels, kind)?;
+    Ok(match scope {
+        Some(sc) => labels
+            .into_iter()
+            .filter(|l| !is_scope_label(l, sc))
+            .collect(),
+        None => labels,
+    })
+}
+
+/// A failed post-PATCH check; `scope_lost` marks an observed loss of the
+/// scope label (the PATCH itself was applied).
+pub(crate) struct PatchFailure {
+    pub err: AdapterError,
+    pub scope_lost: bool,
+}
+
+impl From<PatchFailure> for AdapterError {
+    fn from(f: PatchFailure) -> Self {
+        f.err
+    }
 }
 
 /// Labels minus `node` (any case): the managed label never goes through the
@@ -141,7 +171,7 @@ impl Ctx {
     }
 
     /// Runs one PATCH and verifies GitHub kept the sent labels and
-    /// assignees (`-32004` otherwise).
+    /// assignees (`-32004` otherwise) and the scope label (`-32001`).
     pub(crate) fn run_patch(
         &self,
         gh: &GitHubRepo<'_>,
@@ -149,21 +179,56 @@ impl Ctx {
         patch: &Patch,
         op: &str,
     ) -> Result<Issue, AdapterError> {
-        let resp = gh
-            .patch_issue(n, patch.to_json())
+        let resp = self.send_patch(gh, n, patch)?;
+        self.check_patch(op, patch, &resp)?;
+        Ok(resp)
+    }
+
+    /// Sends one PATCH (no response checks).
+    fn send_patch(
+        &self,
+        gh: &GitHubRepo<'_>,
+        n: u64,
+        patch: &Patch,
+    ) -> Result<Issue, AdapterError> {
+        gh.patch_issue(n, patch.to_json())
             .map_err(|e| match patch.failure_context {
                 Some(ctx) => e.context(format!("{} {ctx}: ", fmt_id(n))),
                 None => e,
-            })?;
-        if let Some(sent) = &patch.labels
-            && !labels_eq_ci(&resp.label_names(), sent)
-        {
-            return Err(dropped_labels(op, &resp));
+            })
+    }
+
+    /// Verifies one PATCH response. With labels sent, the shared label
+    /// classification decides between dropped labels and an observed scope
+    /// loss; without, the scope check runs first, so a concurrent removal is
+    /// never reported as a permissions problem.
+    fn check_patch(&self, op: &str, patch: &Patch, resp: &Issue) -> Result<(), PatchFailure> {
+        let lost = |ctx: &Self| PatchFailure {
+            err: ctx.scope_lost(resp.number),
+            scope_lost: true,
+        };
+        if let Some(sent) = &patch.labels {
+            match self.classify_labels(&resp.label_names(), sent) {
+                LabelCheck::Kept => {}
+                LabelCheck::ScopeLost => return Err(lost(self)),
+                LabelCheck::Dropped => {
+                    return Err(PatchFailure {
+                        err: dropped_labels(op, resp),
+                        scope_lost: false,
+                    });
+                }
+            }
+        }
+        if !self.in_scope(resp) {
+            return Err(lost(self));
         }
         if let Some(sent) = &patch.assignees {
-            verify_assignees(op, &resp, sent)?;
+            verify_assignees(op, resp, sent).map_err(|err| PatchFailure {
+                err,
+                scope_lost: false,
+            })?;
         }
-        Ok(resp)
+        Ok(())
     }
 
     /// `POST …/dependencies/blocked_by`; a 422 is success only if a
@@ -241,7 +306,7 @@ impl Ctx {
         }
         let status = Status::parse_param(&p.status)?;
         let kind = p.kind.as_deref().map(Kind::parse_param).transpose()?;
-        let labels = check_labels(&p.labels, kind)?;
+        let labels = check_labels(&p.labels, kind, self.scope())?;
         let priority = p
             .priority
             .as_deref()
@@ -303,6 +368,9 @@ impl Ctx {
 
         let sl = &self.cfg.state_labels;
         let mut full = union_dedup_ci(&labels, &self.cfg.create_labels);
+        if let Some(sc) = self.scope() {
+            full = union_dedup_ci(&full, &[sc.to_string()]);
+        }
         if let Some(l) = priority.and_then(Priority::label) {
             full = union_dedup_ci(&full, &[l.to_string()]);
         }
@@ -364,12 +432,27 @@ impl Ctx {
         }
         let created = gh.create_issue(req)?;
         let n = created.number;
-        if !labels_eq_ci(&created.label_names(), &initial) {
-            return Err(AdapterError::auth(format!(
-                "github create: token lacks triage/push access; labels were dropped on created issue {} ({}); it was left open — fix the token's permissions, then update or close it",
+        let scope_lost_on_create = || {
+            AdapterError::not_found(format!(
+                "{} ({}) was created, but GitHub's response lacks the scope label `{}`; it is outside this tracker's scope, so no further writes were made",
                 fmt_id(n),
-                created.html_url
-            )));
+                created.html_url,
+                self.scope().unwrap_or_default()
+            ))
+        };
+        match self.classify_labels(&created.label_names(), &initial) {
+            LabelCheck::Kept => {}
+            LabelCheck::ScopeLost => return Err(scope_lost_on_create()),
+            LabelCheck::Dropped => {
+                return Err(AdapterError::auth(format!(
+                    "github create: token lacks triage/push access; labels were dropped on created issue {} ({}); it was left open — fix the token's permissions, then update or close it",
+                    fmt_id(n),
+                    created.html_url
+                )));
+            }
+        }
+        if !self.in_scope(&created) {
+            return Err(scope_lost_on_create());
         }
         verify_assignees("create", &created, &assignees)?;
         let left_in = if staged || status.is_closed() {
@@ -387,8 +470,13 @@ impl Ctx {
         };
         let mut related = false;
         if let Some(pn) = parent {
-            self.attach_parent(gh, n, created.id, pn)
-                .map_err(|e| e.context(partial(format!("setting parent {}", fmt_id(pn)))))?;
+            let what = || partial(format!("setting parent {}", fmt_id(pn)));
+            let read_back = self
+                .attach_parent(gh, n, created.id, pn)
+                .map_err(|e| e.context(what()))?;
+            if let Some(child) = read_back {
+                self.guard_scope(&child).map_err(|e| e.context(what()))?;
+            }
             related = true;
         }
         for b in &blockers {
@@ -410,18 +498,32 @@ impl Ctx {
             let closed = gh
                 .patch_issue(n, json!({ "state": "closed", "state_reason": reason }))
                 .map_err(|e| e.context(format!("{} created but closing failed: ", fmt_id(n))))?;
-            if !labels_eq_ci(&closed.label_names(), &labels) {
-                return Err(dropped_labels("create", &closed));
+            let closed_ctx = format!("{} ({url}) was created and closed, but ", fmt_id(n));
+            match self.classify_labels(&closed.label_names(), &labels) {
+                LabelCheck::Kept => {}
+                LabelCheck::ScopeLost => {
+                    return Err(self.scope_lost(n).context(closed_ctx));
+                }
+                LabelCheck::Dropped => return Err(dropped_labels("create", &closed)),
             }
+            self.guard_scope(&closed)
+                .map_err(|e| e.context(&closed_ctx))?;
             issue = closed;
         }
         if related {
             issue = gh.get_issue(n)?.ok_or_else(|| not_found(n))?;
+            self.guard_scope(&issue).map_err(|e| {
+                e.context(format!(
+                    "{} ({url}) was created as {}, but ",
+                    fmt_id(n),
+                    status.as_str()
+                ))
+            })?;
         }
         cache.insert(n, Some(issue.clone()));
         let rel = self.hydrate(gh, &issue, &mut cache, None)?;
         Ok(TicketCreateResult {
-            ticket: to_wire(&issue, status, &rel),
+            ticket: to_wire(&issue, status, &rel, self.scope()),
             diagnostics: Vec::new(),
         })
     }
@@ -451,7 +553,7 @@ impl Ctx {
         let labels = p
             .labels
             .as_deref()
-            .map(|l| check_labels(l, kind))
+            .map(|l| check_labels(l, kind, self.scope()))
             .transpose()?;
         let priority = p
             .priority
@@ -481,6 +583,7 @@ impl Ctx {
 
         // Network reads (GETs and GraphQL only).
         let issue = gh.get_issue(n)?.ok_or_else(|| not_found(n))?;
+        self.require_in_scope(&issue)?;
         let resolved = self.resolve_for_update(gh, &issue, status)?;
         let mut cache = RelCache::from([(n, Some(issue.clone()))]);
         if kind == Some(Kind::Work) && is_node(&issue) {
@@ -513,7 +616,13 @@ impl Ctx {
             kind,
             assignees,
         };
-        let write = plan_write(&issue, &self.cfg.state_labels, &resolved, &params)?;
+        let write = plan_write(
+            &issue,
+            &self.cfg.state_labels,
+            &resolved,
+            &params,
+            self.scope(),
+        )?;
         let labels_to_ensure = without_node(
             &write
                 .patches
@@ -580,20 +689,47 @@ impl Ctx {
             None => {}
         }
 
+        let with_parent_ctx = |e: AdapterError| match &parent_ctx {
+            Some(ctx) => e.context(ctx),
+            None => e,
+        };
+        if let Some(child) = &read_back {
+            self.guard_scope(child).map_err(with_parent_ctx)?;
+        }
+
         let mut last = issue;
-        for patch in &write.patches {
-            last = self
-                .run_patch(gh, n, patch, "update")
-                .map_err(|e| match &parent_ctx {
-                    Some(ctx) => e.context(ctx),
-                    None => e,
-                })?;
+        let m = write.patches.len();
+        for (i, patch) in write.patches.iter().enumerate() {
+            let resp = self.send_patch(gh, n, patch).map_err(with_parent_ctx)?;
+            self.check_patch("update", patch, &resp).map_err(|f| {
+                // The PATCH landed: name what a multi-step write left behind.
+                let err = if f.scope_lost && m > 1 {
+                    let left = if patch.state == Some("open") {
+                        " (left reopened)"
+                    } else {
+                        ""
+                    };
+                    f.err.context(format!(
+                        "{}: {} of {m} writes applied{left}; ",
+                        fmt_id(n),
+                        i + 1
+                    ))
+                } else {
+                    f.err
+                };
+                with_parent_ctx(err)
+            })?;
+            last = resp;
         }
 
         let base = match (parent_write, read_back) {
             (None, _) => last,
             (Some(_), Some(fresh)) if write.patches.is_empty() => fresh,
-            (Some(_), _) => gh.get_issue(n)?.ok_or_else(|| not_found(n))?,
+            (Some(_), _) => {
+                let fresh = gh.get_issue(n)?.ok_or_else(|| not_found(n))?;
+                self.guard_scope(&fresh).map_err(with_parent_ctx)?;
+                fresh
+            }
         };
         let status = match write.projection {
             Projection::Status(s) => s,
@@ -610,7 +746,7 @@ impl Ctx {
         cache.insert(n, Some(base.clone()));
         let rel = self.hydrate(gh, &base, &mut cache, None)?;
         Ok(TicketUpdateResult {
-            ticket: to_wire(&base, status, &rel),
+            ticket: to_wire(&base, status, &rel, self.scope()),
             diagnostics: Vec::new(),
         })
     }

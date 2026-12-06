@@ -25,8 +25,18 @@ pub fn is_ticket_ready_eligible_fields(ticket: &Ticket, cfg: &TicketsConfig) -> 
     {
         return false;
     }
+    // An in-scope external ticket always carries `scope_label`, but adapters hide it from
+    // visible `labels`, so a `ready_labels` entry naming it is always satisfied (tickets.md §1).
+    let scope_lower = cfg
+        .scope_label
+        .as_deref()
+        .filter(|_| cfg.source != "local")
+        .map(str::to_lowercase);
     for required_label in &cfg.ready_labels {
         let req_lower = required_label.to_lowercase();
+        if scope_lower.as_deref() == Some(req_lower.as_str()) {
+            continue;
+        }
         if !ticket.labels.iter().any(|l| l.to_lowercase() == req_lower) {
             return false;
         }
@@ -171,6 +181,43 @@ mod tests {
             ready_assignee: Some(ready_assignee.to_string()),
             ..TicketsConfig::default()
         }
+    }
+
+    #[test]
+    fn ready_labels_entry_naming_scope_label_is_satisfied_for_external_sources() {
+        let mut t = ticket("#1", "t");
+        t.source = "github".to_string();
+        let mut c = TicketsConfig {
+            source: "github".to_string(),
+            scope_label: Some("AB-Managed".to_string()),
+            ready_labels: vec!["ab-managed".to_string()],
+            ..TicketsConfig::default()
+        };
+        // The scope label is hidden from visible labels, yet the entry is satisfied.
+        assert!(is_ticket_ready_eligible_fields(&t, &c));
+
+        // Mixed list: the scope entry is skipped; every other entry is still required.
+        c.ready_labels = vec!["ab-managed".to_string(), "approved".to_string()];
+        assert!(!is_ticket_ready_eligible_fields(&t, &c));
+        t.labels = vec!["Approved".to_string()];
+        assert!(is_ticket_ready_eligible_fields(&t, &c));
+
+        // Without a scope_label the entry is an ordinary required label.
+        c.scope_label = None;
+        assert!(!is_ticket_ready_eligible_fields(&t, &c));
+
+        // Local sources ignore scope_label: the literal ready_labels rule applies.
+        let mut local = ticket("T-1", "t");
+        local.labels = vec!["approved".to_string()];
+        let lc = TicketsConfig {
+            source: "local".to_string(),
+            scope_label: Some("ab-managed".to_string()),
+            ready_labels: vec!["ab-managed".to_string(), "approved".to_string()],
+            ..TicketsConfig::default()
+        };
+        assert!(!is_ticket_ready_eligible_fields(&local, &lc));
+        local.labels.push("ab-managed".to_string());
+        assert!(is_ticket_ready_eligible_fields(&local, &lc));
     }
 
     #[test]

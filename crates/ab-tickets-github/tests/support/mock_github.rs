@@ -209,6 +209,9 @@ pub struct MockRepo {
     pub listing_frozen: BTreeMap<u64, MockIssue>,
     /// Run (in order, outside the mock lock) before each in-process request.
     pub hooks: Vec<Hook>,
+    /// The listing ignores `labels=` (a server-side filter race), so the
+    /// adapter's own scope check is exercised.
+    pub ignore_label_filter: bool,
     next_foreign_id: u64,
     tick: u64,
     last_forced: bool,
@@ -274,6 +277,7 @@ impl MockRepo {
             listing_hidden: Vec::new(),
             listing_frozen: BTreeMap::new(),
             hooks: Vec::new(),
+            ignore_label_filter: false,
             next_foreign_id: 900_001,
             tick: 0,
             last_forced: false,
@@ -616,6 +620,17 @@ impl MockRepo {
         )
     }
 
+    /// Issue `n`'s REST representation with `labels` substituted (a forced
+    /// reply body for a response GitHub might send).
+    pub fn issue_value_with_labels(&self, n: u64, labels: &[&str]) -> Value {
+        let mut v = self.issue_json(&self.issues[&n]);
+        v["labels"] = labels
+            .iter()
+            .map(|l| json!({"name": l, "color": "ededed"}))
+            .collect();
+        v
+    }
+
     fn issue_json(&self, i: &MockIssue) -> Value {
         let key = Self::key_of(i);
         let repo = self.repo_name(&key);
@@ -909,12 +924,25 @@ impl MockRepo {
 
     fn list(&self, base: &str, path: &str, query: &str) -> MockReply {
         let state = query_param(query, "state").unwrap_or("open");
+        // `labels=a,b`: every listed label is required (case-insensitive).
+        let required: Vec<String> = match query_param(query, "labels") {
+            Some(raw) if !self.ignore_label_filter => percent_decode(raw)
+                .split(',')
+                .map(str::to_lowercase)
+                .collect(),
+            _ => Vec::new(),
+        };
         let all: Vec<Value> = self
             .issues
             .values()
             .map(|i| self.listing_frozen.get(&i.number).unwrap_or(i))
             .filter(|i| state == "all" || i.state == state)
             .filter(|i| !self.listing_hidden.contains(&i.number))
+            .filter(|i| {
+                required
+                    .iter()
+                    .all(|r| i.labels.iter().any(|l| l.to_lowercase() == *r))
+            })
             .map(|i| self.issue_json(i))
             .collect();
         self.page(base, path, query, all)

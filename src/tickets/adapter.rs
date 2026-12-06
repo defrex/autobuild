@@ -1001,10 +1001,13 @@ exit 0
     const SH_INIT_OK: &str = r#"printf '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":1,"name":"sh","version":"0.1","capabilities":{"watch":true},"warnings":[]}}\n'"#;
 
     /// Generic Python adapter for `ready_assignee = "me"` tests: records every method in
-    /// `argv[1]`, answers `initialize` with `authenticated_user = argv[2]` when non-empty.
+    /// `argv[1]`, answers `initialize` with `authenticated_user = argv[2]` when non-empty, and
+    /// advertises `capabilities.scope` when `argv[3] == "scope"` (recording any received
+    /// `config.scope_label` as a `scope_label=<x>` trace line).
     const PY_IDENTITY_ADAPTER: &str = r##"
 import json, sys
 trace, user = sys.argv[1], sys.argv[2]
+scope = len(sys.argv) > 3 and sys.argv[3] == "scope"
 def out(i, r):
     sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":i,"result":r}) + "\n"); sys.stdout.flush()
 T = {"id":"#1","title":"t","status":"ready","assignees":["octocat"],
@@ -1014,8 +1017,11 @@ for line in sys.stdin:
     with open(trace, "a") as f: f.write(m + "\n")
     if m == "initialize":
         r = {"protocol_version":1,"name":"py","version":"0","warnings":["token lacks a user"],
-             "capabilities":{"watch":True,"validate":True,"assignees":True}}
+             "capabilities":{"watch":True,"validate":True,"assignees":True,"scope":scope}}
         if user: r["authenticated_user"] = user
+        sl = req.get("params", {}).get("config", {}).get("scope_label")
+        if sl is not None:
+            with open(trace, "a") as f: f.write("scope_label=" + sl + "\n")
         out(i, r)
     elif m == "ticket.list": out(i, {"tickets":[T],"diagnostics":[]})
     elif m == "ticket.get": out(i, {"ticket":T,"diagnostics":[]})
@@ -1095,6 +1101,91 @@ for line in sys.stdin:
         assert_identity_error(&err);
         let seen = traced(&trace);
         assert!(!seen.iter().any(|m| m == "watch.start"), "{seen:?}");
+    }
+
+    #[test]
+    fn scope_label_requires_adapter_scope_capability_before_any_operation_rpc() {
+        let tmp = TempDir::new().unwrap();
+        let trace = tmp.path().join("trace");
+        let scoped = |caps: &str| {
+            let mut cfg = identity_cfg(&trace, "", None);
+            cfg.tickets.scope_label = Some("ab-managed".to_string());
+            cfg.tickets.command.as_mut().unwrap().push(caps.to_string());
+            cfg
+        };
+        let assert_scope_error = |err: &anyhow::Error| {
+            let msg = format!("{err:#}");
+            assert!(msg.contains("ticket adapter `py`"), "{msg}");
+            assert!(msg.contains("capabilities.scope = false"), "{msg}");
+        };
+
+        // An adapter that does not advertise `scope` is refused for every operation.
+        let client = TicketAdapterClient::for_config(tmp.path(), &scoped("noscope"))
+            .unwrap()
+            .with_timeout(Duration::from_secs(10));
+        assert_scope_error(&client.list(None, false).unwrap_err());
+        let create = TicketCreateParams {
+            title: "t".to_string(),
+            body: String::new(),
+            status: "triage".to_string(),
+            target_branch: None,
+            labels: vec![],
+            priority: None,
+            assignees: vec![],
+            blocked_by: vec![],
+            kind: None,
+            parent_id: None,
+        };
+        assert_scope_error(&client.create(&create).unwrap_err());
+        assert_scope_error(&client.validate().unwrap_err());
+        let seen = traced(&trace);
+        assert!(
+            seen.iter()
+                .all(|m| m == "initialize" || m == "shutdown" || m == "scope_label=ab-managed"),
+            "no operation RPC may be sent: {seen:?}"
+        );
+        assert_eq!(seen.iter().filter(|m| *m == "initialize").count(), 3);
+        assert_eq!(
+            seen.iter()
+                .filter(|m| *m == "scope_label=ab-managed")
+                .count(),
+            3,
+            "core passes scope_label in initialize.config: {seen:?}"
+        );
+
+        fs::remove_file(&trace).unwrap();
+        let err = match TicketAdapterWatchHandle::start(
+            tmp.path(),
+            &scoped("noscope"),
+            Duration::from_secs(10),
+            None,
+        ) {
+            Ok(_) => panic!("watch must not start against an adapter without scope"),
+            Err(err) => err,
+        };
+        assert_scope_error(&err);
+        assert!(!traced(&trace).iter().any(|m| m == "watch.start"));
+
+        // The same adapter advertising `scope` is accepted.
+        fs::remove_file(&trace).unwrap();
+        let client = TicketAdapterClient::for_config(tmp.path(), &scoped("scope"))
+            .unwrap()
+            .with_timeout(Duration::from_secs(10));
+        let list = client.list(None, false).unwrap();
+        assert_eq!(list.tickets.scope_label.as_deref(), Some("ab-managed"));
+        assert!(traced(&trace).iter().any(|m| m == "ticket.list"));
+
+        // Unset scope_label: an adapter without the capability is fine (and sees no key).
+        fs::remove_file(&trace).unwrap();
+        TicketAdapterClient::for_config(tmp.path(), &identity_cfg(&trace, "", None))
+            .unwrap()
+            .with_timeout(Duration::from_secs(10))
+            .list(None, false)
+            .unwrap();
+        assert!(
+            !traced(&trace).iter().any(|m| m.starts_with("scope_label=")),
+            "unset scope_label must be omitted from initialize.config"
+        );
     }
 
     #[test]

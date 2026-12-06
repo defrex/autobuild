@@ -57,6 +57,9 @@ pub const EVENT_TICKET_UPSERTED: &str = "event.ticket_upserted";
 pub const EVENT_TICKET_REMOVED: &str = "event.ticket_removed";
 pub const EVENT_DIAGNOSTIC: &str = "event.diagnostic";
 
+/// `event.ticket_removed` reason for an issue that lost `[tickets].scope_label`.
+pub const REMOVED_OUT_OF_SCOPE: &str = "out_of_scope";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
     LineTooLong { len: usize, max: usize },
@@ -261,6 +264,9 @@ pub struct Capabilities {
     pub assignees: bool,
     pub blockers: bool,
     pub integration_tree: bool,
+    /// The adapter honours `config.scope_label` (tickets.md §1, Tracker
+    /// Scope). Core refuses an adapter without it while `scope_label` is set.
+    pub scope: bool,
     pub validate: bool,
 }
 
@@ -271,6 +277,10 @@ fn default_poll_interval_seconds() -> u64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdapterInitConfig {
+    /// `[tickets].scope_label`: only issues carrying this label are managed.
+    /// Omitted from the wire when unset, so unscoped installs are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_label: Option<String>,
     pub create_labels: Vec<String>,
     pub ready_labels: Vec<String>,
     pub create_assignee: Option<String>,
@@ -284,6 +294,7 @@ pub struct AdapterInitConfig {
 impl Default for AdapterInitConfig {
     fn default() -> Self {
         Self {
+            scope_label: None,
             create_labels: Vec::new(),
             ready_labels: Vec::new(),
             create_assignee: None,
@@ -874,6 +885,41 @@ mod tests {
     }
 
     #[test]
+    fn init_config_scope_label_is_omitted_when_unset_and_round_trips_when_set() {
+        let unset = serde_json::to_value(AdapterInitConfig::default()).unwrap();
+        assert!(
+            unset.get("scope_label").is_none(),
+            "unset scope_label must not appear on the wire: {unset}"
+        );
+        let decoded: AdapterInitConfig = serde_json::from_value(unset).unwrap();
+        assert_eq!(decoded.scope_label, None);
+
+        let set = AdapterInitConfig {
+            scope_label: Some("Auto Build ✓".to_string()),
+            ..AdapterInitConfig::default()
+        };
+        let json = serde_json::to_value(&set).unwrap();
+        assert_eq!(json["scope_label"], "Auto Build ✓");
+        let decoded: AdapterInitConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, set);
+    }
+
+    #[test]
+    fn capabilities_without_scope_decode_as_unscoped() {
+        let caps: Capabilities = serde_json::from_value(json!({
+            "watch": true,
+            "priority": true,
+            "assignees": true,
+            "blockers": true,
+            "integration_tree": true,
+            "validate": true
+        }))
+        .unwrap();
+        assert!(!caps.scope);
+        assert!(caps.watch);
+    }
+
+    #[test]
     fn round_trip_all_rpc_and_notification_messages() {
         let init_req = JsonRpcRequest::new(
             JsonRpcId::Number(1),
@@ -883,6 +929,7 @@ mod tests {
                 repo_root: "/tmp/repo".to_string(),
                 base_branch: "main-v2".to_string(),
                 config: AdapterInitConfig {
+                    scope_label: Some("ab-managed".to_string()),
                     create_labels: vec!["autobuild".to_string()],
                     ready_labels: vec!["ready".to_string()],
                     create_assignee: Some("alice".to_string()),
@@ -912,6 +959,7 @@ mod tests {
                     assignees: true,
                     blockers: true,
                     integration_tree: true,
+                    scope: true,
                     validate: true,
                 },
                 warnings: vec!["heads up".to_string()],

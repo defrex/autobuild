@@ -196,12 +196,25 @@ pub fn state_labels_of(issue: &Issue, sl: &StateLabels) -> Vec<String> {
         .collect()
 }
 
-/// Every label except the managed ones: `autobuild:*`, `priority:*` and the
-/// exact `node` label.
-pub fn visible_labels(names: &[String]) -> Vec<String> {
+/// Whether `name` is the configured scope label (case-insensitive, the same
+/// comparison as [`labels_eq_ci`]).
+pub fn is_scope_label(name: &str, scope: &str) -> bool {
+    name.to_lowercase() == scope.to_lowercase()
+}
+
+/// Whether `issue` carries a label named `name` (case-insensitive, as
+/// [`is_scope_label`]).
+pub fn has_label_ci(issue: &Issue, name: &str) -> bool {
+    issue.labels.iter().any(|l| is_scope_label(&l.name, name))
+}
+
+/// Every label except the managed ones: `autobuild:*`, `priority:*`, the
+/// exact `node` label and the scope label (when one is configured).
+pub fn visible_labels(names: &[String], scope: Option<&str>) -> Vec<String> {
     names
         .iter()
         .filter(|n| !is_reserved(n) && !is_priority_label(n) && !is_node_label(n))
+        .filter(|n| !scope.is_some_and(|sc| is_scope_label(n, sc)))
         .cloned()
         .collect()
 }
@@ -387,7 +400,7 @@ pub fn set_eq_ci(a: &[String], b: &[String]) -> bool {
 }
 
 /// Projects an issue onto the canonical wire ticket.
-pub fn to_wire(issue: &Issue, status: Status, rel: &Relations) -> WireTicket {
+pub fn to_wire(issue: &Issue, status: Status, rel: &Relations, scope: Option<&str>) -> WireTicket {
     let labels = issue.label_names();
     WireTicket {
         id: fmt_id(issue.number),
@@ -396,7 +409,7 @@ pub fn to_wire(issue: &Issue, status: Status, rel: &Relations) -> WireTicket {
         status: status.as_str().to_string(),
         // OPEN-4: not stored; core defaults to `base_branch`.
         target_branch: None,
-        labels: visible_labels(&labels),
+        labels: visible_labels(&labels, scope),
         priority: priority_of(&labels).as_str().to_string(),
         assignees: issue.assignee_logins(),
         blocked_by: rel.blocked_by.clone(),
@@ -520,11 +533,14 @@ pub struct WritePlan {
 ///   `ReopenedEvent` and reads back as Fresh.
 /// - Closing strips only configured state labels; unknown `autobuild:*`
 ///   labels are preserved (OPEN-2).
+/// - Every label set sent keeps the scope label (`scope`, when configured),
+///   in the issue's own casing when it already carries it.
 pub fn plan_write(
     issue: &Issue,
     sl: &StateLabels,
     resolved: &ResolvedState,
     params: &WriteParams,
+    scope: Option<&str>,
 ) -> Result<WritePlan, AdapterError> {
     let current = issue.label_names();
     let cur_open = issue.is_open();
@@ -546,12 +562,20 @@ pub fn plan_write(
 
     let visible = match &params.labels {
         Some(l) => union_dedup_ci(l, &[]),
-        None => visible_labels(&current),
+        None => visible_labels(&current, scope),
     };
-    let reserved_keep: Vec<String> = reserved_labels_of(&current)
+    let mut reserved_keep: Vec<String> = reserved_labels_of(&current)
         .into_iter()
         .filter(|l| !sl.is_state_label(l))
         .collect();
+    if let Some(sc) = scope {
+        let present: Vec<String> = current
+            .iter()
+            .filter(|l| is_scope_label(l, sc))
+            .cloned()
+            .collect();
+        reserved_keep = union_dedup_ci(&union_dedup_ci(&reserved_keep, &present), &[sc.into()]);
+    }
     // A priority write replaces every `priority:*` label (collapsing
     // hand-added duplicates); otherwise they are kept verbatim.
     let prio_part: Vec<String> = match params.priority {
@@ -762,7 +786,7 @@ mod tests {
     }
 
     fn plan(i: &Issue, r: ResolvedState, p: WriteParams) -> WritePlan {
-        plan_write(i, &sl(), &r, &p).unwrap()
+        plan_write(i, &sl(), &r, &p, None).unwrap()
     }
 
     /// The issue as it looks after applying `plan` (labels and state only).
@@ -912,7 +936,7 @@ mod tests {
             }
         );
         assert_eq!(
-            to_wire(&i, Status::Ready, &Relations::default()).labels,
+            to_wire(&i, Status::Ready, &Relations::default(), None).labels,
             Vec::<String>::new(),
             "every autobuild:* label is hidden"
         );
@@ -1042,7 +1066,7 @@ mod tests {
                 login: "bob".into(),
             },
         ];
-        let t = to_wire(&i, Status::Ready, &Relations::default());
+        let t = to_wire(&i, Status::Ready, &Relations::default(), None);
         assert_eq!(t.id, "#7");
         assert_eq!(t.body, "");
         assert_eq!(t.status, "ready");
@@ -1059,7 +1083,7 @@ mod tests {
             unresolved_blockers: s(&["other/repo#3"]),
             parent_id: Some("#1".into()),
         };
-        let t = to_wire(&open(&["Node"]), Status::Triage, &rel);
+        let t = to_wire(&open(&["Node"]), Status::Triage, &rel, None);
         assert_eq!(t.kind, "work", "a `Node` stand-in is not a node");
         assert_eq!(t.labels, s(&["Node"]));
         assert_eq!(t.blocked_by, rel.blocked_by);
@@ -1443,7 +1467,16 @@ mod tests {
             p.patches[1].to_json(),
             json!({"labels": ["autobuild:ready"]})
         );
-        assert!(plan_write(&i, &sl(), &ResolvedState::Repair, &WriteParams::default()).is_err());
+        assert!(
+            plan_write(
+                &i,
+                &sl(),
+                &ResolvedState::Repair,
+                &WriteParams::default(),
+                None
+            )
+            .is_err()
+        );
     }
 
     // --- T-26 label composition ---
@@ -1663,17 +1696,114 @@ mod tests {
     #[test]
     fn visible_labels_hide_managed() {
         assert_eq!(
-            visible_labels(&s(&[
-                "bug",
-                "autobuild:ready",
-                "priority:x",
-                "PRIORITY:HIGH",
-                "node",
-                "Node",
-                "nodes"
-            ])),
+            visible_labels(
+                &s(&[
+                    "bug",
+                    "autobuild:ready",
+                    "priority:x",
+                    "PRIORITY:HIGH",
+                    "node",
+                    "Node",
+                    "nodes"
+                ]),
+                None
+            ),
             s(&["bug", "Node", "nodes"])
         );
+    }
+
+    #[test]
+    fn scope_label_is_hidden_and_detected_case_insensitively() {
+        let names = s(&["bug", "AB-Managed", "autobuild:ready"]);
+        assert_eq!(visible_labels(&names, None), s(&["bug", "AB-Managed"]));
+        assert_eq!(visible_labels(&names, Some("ab-managed")), s(&["bug"]));
+        let i = open(&["bug", "Auto Build ✓"]);
+        assert!(has_label_ci(&i, "auto build ✓"));
+        assert!(has_label_ci(&i, "AUTO BUILD ✓"));
+        assert!(!has_label_ci(&i, "auto build"));
+        let t = to_wire(
+            &i,
+            Status::Triage,
+            &Relations::default(),
+            Some("AUTO build ✓"),
+        );
+        assert_eq!(t.labels, s(&["bug"]));
+    }
+
+    fn scoped_plan(i: &Issue, r: ResolvedState, p: WriteParams) -> WritePlan {
+        plan_write(i, &sl(), &r, &p, Some("ab-managed")).unwrap()
+    }
+
+    #[test]
+    fn every_label_write_keeps_the_scope_label() {
+        // Explicit labels replace the visible set; the scope label survives in the
+        // issue's own casing and is not duplicated.
+        let i = open(&["bug", "AB-Managed", "autobuild:ready"]);
+        let p = scoped_plan(
+            &i,
+            ResolvedState::Known(Status::Ready),
+            WriteParams {
+                labels: Some(s(&["feature"])),
+                ..WriteParams::default()
+            },
+        );
+        assert_eq!(
+            labels_of(&p),
+            vec![Some(s(&["feature", "AB-Managed", "autobuild:ready"]))]
+        );
+
+        // Status change and close keep it.
+        let p = scoped_plan(
+            &i,
+            ResolvedState::Known(Status::Ready),
+            status_params(Status::InProgress),
+        );
+        assert_eq!(
+            labels_of(&p),
+            vec![Some(s(&["bug", "AB-Managed", "autobuild:in-progress"]))]
+        );
+        let p = scoped_plan(
+            &i,
+            ResolvedState::Known(Status::Ready),
+            status_params(Status::Done),
+        );
+        assert_eq!(labels_of(&p), vec![Some(s(&["bug", "AB-Managed"]))]);
+
+        // Reopen two-step (closed → ready): both steps keep it.
+        let c = closed(Some("completed"), &["bug", "ab-managed"]);
+        let p = scoped_plan(
+            &c,
+            ResolvedState::Known(Status::Done),
+            status_params(Status::Ready),
+        );
+        assert_eq!(
+            labels_of(&p),
+            vec![
+                Some(s(&["bug", "ab-managed"])),
+                Some(s(&["bug", "ab-managed", "autobuild:ready"]))
+            ]
+        );
+
+        // Heal of a stale label keeps it.
+        let p = scoped_plan(
+            &i,
+            ResolvedState::StaleLabel {
+                label: "autobuild:ready".into(),
+            },
+            WriteParams::default(),
+        );
+        assert_eq!(labels_of(&p), vec![Some(s(&["bug", "AB-Managed"]))]);
+
+        // A title-only edit sends no labels at all.
+        let p = scoped_plan(
+            &i,
+            ResolvedState::Known(Status::Ready),
+            WriteParams {
+                title: Some("New".into()),
+                ..WriteParams::default()
+            },
+        );
+        assert_eq!(labels_of(&p), vec![None]);
     }
 
     #[test]

@@ -1262,6 +1262,15 @@ intake_wake = true
             }
         }),
     );
+    // T-88: an issue that lost `[tickets].scope_label` is removed with reason `out_of_scope`,
+    // handled exactly like `transferred` (the unpinned mirror row is deleted).
+    append_jsonl(
+        &events_file,
+        &json!({
+            "method": "event.ticket_removed",
+            "params": { "id": "#12", "reason": "out_of_scope" }
+        }),
+    );
     append_jsonl(
         &events_file,
         &json!({
@@ -1284,6 +1293,14 @@ intake_wake = true
             .is_some()
     }));
 
+    assert!(
+        svc.open_board()
+            .unwrap()
+            .get_ticket("#12")
+            .unwrap()
+            .is_none(),
+        "out_of_scope removal must delete the unpinned mirror row"
+    );
     assert_eq!(svc.msg_read("intake", None, None, 20).unwrap().len(), 2);
     let logs: Vec<String> = log_buf.snapshot().into_iter().map(|e| e.message).collect();
     assert_eq!(

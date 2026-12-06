@@ -26,7 +26,7 @@ use ab_ticket_protocol::{
     DiagnosticLevel, ERR_AUTH_OR_PERMISSION, ERR_INVALID_INPUT, ERR_RATE_LIMITED, EVENT_DIAGNOSTIC,
     EVENT_SNAPSHOT, EVENT_TICKET_REMOVED, EVENT_TICKET_UPSERTED, EventDiagnosticParams,
     EventSnapshotParams, EventTicketRemovedParams, EventTicketUpsertedParams, JsonRpcNotification,
-    MAX_NDJSON_LINE_BYTES, ProtocolError, WireTicket, encode_ndjson_line,
+    MAX_NDJSON_LINE_BYTES, ProtocolError, REMOVED_OUT_OF_SCOPE, WireTicket, encode_ndjson_line,
 };
 
 use crate::error::AdapterError;
@@ -278,7 +278,7 @@ impl WatchEngine {
     fn attempt(&self, ctx: &Ctx, cancelled: &dyn Fn() -> bool) -> Result<Draft, AdapterError> {
         let proceed = || !cancelled();
         let gh = ctx.gate_with(Some(&self.etags), Some(&proceed))?;
-        let issues = gh.list_issues("open")?;
+        let issues = gh.list_issues("open", ctx.scope())?;
         let listed: BTreeSet<u64> = issues.iter().map(|i| i.number).collect();
         let mut memo = ReopenMemo::new(&self.reopen_memo);
         let proj = ctx.project(&gh, issues, &|_, st| !st.is_closed(), true, Some(&mut memo))?;
@@ -312,7 +312,13 @@ impl WatchEngine {
             if draft.next_last.contains_key(&n) {
                 continue;
             }
-            if proj.quarantined.contains_key(&n) {
+            if proj.out_of_scope.contains(&n) {
+                // Listed (a filter race) or re-read/healed without the label.
+                draft.diff.push(Emit::Removed {
+                    id: old.id.clone(),
+                    reason: REMOVED_OUT_OF_SCOPE.into(),
+                });
+            } else if proj.quarantined.contains_key(&n) {
                 draft.diff.push(Emit::Removed {
                     id: old.id.clone(),
                     reason: "quarantined".into(),
@@ -333,8 +339,8 @@ impl WatchEngine {
     }
 
     /// An issue that left the open listing (or is listed open but its detail
-    /// read closed): closed, deleted, transferred, or still open (listing
-    /// lag).
+    /// read closed): closed, deleted, transferred, out of scope (it lost the
+    /// scope label, open or closed), or still open (listing lag).
     fn disappeared(
         &self,
         ctx: &Ctx,
@@ -381,6 +387,18 @@ impl WatchEngine {
                 return Ok(());
             }
         };
+        let out_of_scope = |draft: &mut Draft| {
+            draft.diff.push(Emit::Removed {
+                id: old.id.clone(),
+                reason: REMOVED_OUT_OF_SCOPE.into(),
+            });
+        };
+        // Checked before the open/closed handling: an issue that lost the
+        // label while closed is removed, not upserted as a terminal state.
+        if !ctx.in_scope(&issue) {
+            out_of_scope(draft);
+            return Ok(());
+        }
         if issue.is_open() {
             // Listing lag: the next listing settles it.
             carry(draft, None);
@@ -393,7 +411,7 @@ impl WatchEngine {
                     Ok(rel) => {
                         draft
                             .diff
-                            .push(Emit::Upsert(Box::new(to_wire(&i, st, &rel))));
+                            .push(Emit::Upsert(Box::new(to_wire(&i, st, &rel, ctx.scope()))));
                         draft.diags.extend(closed_diag.map(|message| Diag {
                             level: DiagnosticLevel::Warn,
                             code: diag_code::CLOSED_STATE,
@@ -407,6 +425,7 @@ impl WatchEngine {
                     ),
                 }
             }
+            Read::OutOfScope => out_of_scope(draft),
             Read::Pr => draft.diff.push(Emit::Removed {
                 id: old.id.clone(),
                 reason: "not an issue".into(),
