@@ -1,0 +1,18 @@
+{
+  "name": "@defrex/autobuild-website",
+  "version": "1.24.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "private": true,
+  "engines": {
+    "bun": ">=1.4.0"
+  },
+  "scripts": {
+    "dev": "bun src/dev.ts",
+    "build": "bun src/build.ts",
+    "docs:baseline": "bun src/docs-baseline.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5"
+  }
+}

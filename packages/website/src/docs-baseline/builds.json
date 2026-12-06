@@ -1,0 +1,20 @@
+{
+  "path": "/docs/builds/",
+  "label": "Builds",
+  "title": "One build, end to end",
+  "group": "concepts",
+  "description": "Follow a work ticket through planning, review, verification, pull request creation, and merge.",
+  "textHash": "fdb194d3a84d28a4b8094c0b415bfe7e7e4ed583f8028ce42a789266175bb56b",
+  "headings": [
+    "The spec is the contract",
+    "Produce, then review",
+    "Verify, then publish",
+    "When a human is needed",
+    "The reconcile epilogue"
+  ],
+  "code": [
+    "spec → plan ⇄ plan-review → implement ⇄ code-review → verify:* → finalize",
+    "bun ab answer <slug> --revise-spec revised-spec.md",
+    "(pr.conflicted → reconcile → verify:*)* → merged or closed"
+  ]
+}

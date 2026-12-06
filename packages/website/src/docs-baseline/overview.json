@@ -1,0 +1,14 @@
+{
+  "path": "/docs/",
+  "label": "Overview",
+  "title": "How Autobuild works",
+  "group": "start",
+  "description": "The ticket-driven development lifecycle, its review and verification gates, and the repositories it fits.",
+  "textHash": "f8fb45bc0e29543239ed728dc31119177216a185643a0b419604b973bc08484f",
+  "headings": [
+    "From a ticket to a change",
+    "Where it fits",
+    "Using these docs"
+  ],
+  "code": []
+}

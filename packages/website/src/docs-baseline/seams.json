@@ -1,0 +1,16 @@
+{
+  "path": "/docs/seams/",
+  "label": "Seams",
+  "title": "Infrastructure seams",
+  "group": "reference",
+  "description": "Choose stores, agent runtimes, forges, workspaces, and ticket sources, and understand where local and remote execution run.",
+  "textHash": "32abd73eb75849ab37cd9a25790813a187e7a620796e418aeca0fc08879d4acc",
+  "headings": [
+    "Storage and tickets",
+    "Agents, code, and workspaces",
+    "What runs where",
+    "Extend the boundaries",
+    "Seam guides"
+  ],
+  "code": []
+}
