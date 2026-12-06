@@ -220,6 +220,12 @@ pub enum Commands {
         build: Option<String>,
     },
 
+    /// Upgrade or check the vendored Autobuild skills (never invokes an agent)
+    Skills {
+        #[command(subcommand)]
+        cmd: SkillsCmd,
+    },
+
     /// Merge management (Director / User authority)
     Merge {
         #[command(subcommand)]
@@ -234,6 +240,19 @@ pub enum Commands {
         /// Number of recent messages to print initially
         #[arg(long, default_value_t = 20)]
         last: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillsCmd {
+    /// Three-way merge the embedded default skills into `.agents/skills/ab-*` (base = pristine
+    /// baseline, local = live, incoming = default). Applies clean outcomes, reports conflicts with
+    /// their inputs, and never invokes an agent
+    Upgrade {
+        /// Validate instead of upgrading: no conflict markers, intact frontmatter `name`, baseline
+        /// equal to the embedded defaults, and unchanged clean regions of any pending merge
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -1164,6 +1183,23 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        // `ab skills upgrade [--check]`, with `--json` after the subcommand.
+        match parse_cli(&["ab", "skills", "upgrade"]).unwrap().command {
+            Commands::Skills {
+                cmd: SkillsCmd::Upgrade { check },
+            } => assert!(!check),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = parse_cli(&["ab", "skills", "upgrade", "--check", "--json"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Commands::Skills {
+                cmd: SkillsCmd::Upgrade { check },
+            } => assert!(check),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(parse_cli(&["ab", "skills"]).is_err());
 
         // Validate subcommand and `ab init --validate`
         assert!(matches!(

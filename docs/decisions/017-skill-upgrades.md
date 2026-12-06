@@ -82,3 +82,27 @@ The untracked-artifact exemption also covers `.agents/skills/.ab-pristine/ab-<ro
 - The baseline doubles the skill files on disk and in the repository (eight small Markdown files today).
 - `ab skills upgrade` becomes a product command, documented in `docs/design/runtime.md`. The skill-customization item in `docs/notes/upgrade-1x-to-2x.md` §3 points here.
 - The Director starts upgrade builds on its own, since the merge gates and review still apply. It adds a Briefing `FYI` when a conflict needed agent resolution.
+
+## Implementation Notes
+
+**2026-12-06 (§1, §2, §4.3, §4.5, §5; ticket #1553).** Full behavior is specified in [`design/runtime.md`](../design/runtime.md) §4 "Skill Upgrades".
+
+- **Additive outcomes.** Beyond the §2 table, `ab skills upgrade` reports:
+  - `removed`: an upstream-removed file whose live copy is unedited or already gone; live and pristine are deleted.
+  - `released`: an upstream-removed file whose live copy is customized; only pristine is deleted.
+  - `blocked`, with `kind` set to `unsafe_path`, `io_error`, `merge_failed`, `live_changed`, `unresolved_evidence` or `evidence_corrupt`.
+
+  `adopted` also covers *resolution completion*. A rerun that finds a validated resolution whose pristine was not yet copied writes pristine ← incoming. Content conflicts (`conflicted`) stay separate from operator-fixable failures (`blocked`).
+- **Path safety.** No skill tree is ever read or written through a symlink. A symlinked `.agents`, `.agents/skills`, role directory or leaf makes `ab init` (with or without `--overwrite-skills`) skip the affected roles with a warning (exit 0). A baseline-side fault only skips the baseline; the live install stands. Upgrade blocks the affected file, or refuses the run for shared parents.
+- **"Unchanged clean regions" (§4.5).** Clean regions are defined by an anchor match against retained local evidence:
+  - For each `conflicted` file, upgrade keeps the merge output (`.merged`) in a per-root record under `.autobuild/skills-upgrade/pending/`.
+  - A resolution passes iff its lines are the merge's clean segments in order, with arbitrary content where the hunks were (exact prefix and suffix, greedy-leftmost middles, byte-exact whole lines).
+  - Evidence is retired only by a later `ab skills upgrade` whose end-of-run re-probes show validated bytes (or, for removals, absence). Blocked outcomes, faults, crashes, recomputation and `--check` always carry it. A failing entry blocks recomputation of that file, so an out-of-hunk edit cannot be laundered into the next merge's "local".
+  - Malformed or ambiguous records fail closed. Only an operator may delete them; agents escalate.
+  - With no record (clean merges, other clones, CI), the rule passes vacuously.
+- **R9: customization section (Lead ruling #2244).**
+  - If a *clean* segment of the merge contains `## Repository Customizations`, everything after its first occurrence is exempt.
+  - The heading must survive byte-unchanged, apart from trailing whitespace/CR, and text before it is still strictly checked.
+  - A heading that appears only inside a conflict hunk gives no exemption.
+  - Limitation: moving clean-merged text out of upstream sections into the customization section is a removal outside the hunks and fails `--check`. Make such moves in a follow-up change after the evidence retires.
+- **Out of scope here:** `ab up` detection and the `#intake` notice (§4.1), Director/reconciler skill changes (§4.2, §4.4).

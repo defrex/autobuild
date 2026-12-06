@@ -482,10 +482,16 @@ impl Service {
         };
 
         let effective_config = Config::load(&self.repo_root)?;
-        let skills_installed = skills::install_default_skills(&self.repo_root, overwrite_skills)?;
+        let install = skills::install_skills(
+            &self.repo_root,
+            &skills::SkillDistribution::embedded(),
+            overwrite_skills,
+        )?;
+        let skills_installed = install.installed;
 
         let mut claude_skills_synced = Vec::new();
-        let mut warnings = Vec::new();
+        // Install warnings (skipped unsafe paths, unrecorded baselines) come first.
+        let mut warnings = install.warnings;
         if skills::should_sync_claude_skills(&self.repo_root, &effective_config) {
             let sync = skills::sync_claude_skills(&self.repo_root, overwrite_skills)?;
             claude_skills_synced = sync.synced;
@@ -534,6 +540,44 @@ impl Service {
             ticket_validation,
             forge_validation,
         })
+    }
+
+    // --- Skills ---
+
+    /// The tree `ab skills upgrade` operates on: the Git toplevel of `cwd` (a linked worktree or
+    /// the main checkout), falling back to the repository root outside Git.
+    fn skills_tree_root(&self, cwd: &Path) -> PathBuf {
+        git::worktree_toplevel(cwd).unwrap_or_else(|_| self.repo_root.clone())
+    }
+
+    /// `ab skills upgrade` (ADR 017 §2): merges the embedded defaults into the tree at `cwd`.
+    /// Artifacts and retained merge evidence live under the main checkout's `.autobuild/`.
+    pub fn skills_upgrade(&self, cwd: &Path) -> Result<crate::skill_upgrade::UpgradeReport> {
+        let root = self.skills_tree_root(cwd);
+        let mut report = crate::skill_upgrade::upgrade(
+            &root,
+            &skills::SkillDistribution::embedded(),
+            &self.repo_root,
+        )?;
+        if report.wrote_live() && skills::should_sync_claude_skills(&root, &self.config) {
+            match skills::sync_claude_skills(&root, false) {
+                Ok(sync) => report.warnings.extend(sync.warnings),
+                Err(err) => report
+                    .warnings
+                    .push(format!("could not sync .claude/skills: {err:#}")),
+            }
+        }
+        Ok(report)
+    }
+
+    /// `ab skills upgrade --check` (ADR 017 §4.5): read-only validation of the tree at `cwd`.
+    pub fn skills_check(&self, cwd: &Path) -> Result<crate::skill_upgrade::CheckReport> {
+        let root = self.skills_tree_root(cwd);
+        crate::skill_upgrade::check(
+            &root,
+            &skills::SkillDistribution::embedded(),
+            Some(&self.repo_root),
+        )
     }
 
     // --- Status / Inbox / Wait ---

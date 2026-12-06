@@ -14,8 +14,8 @@ use autobuild::board::{
     format_attachments_inline,
 };
 use autobuild::cli::{
-    BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, RunnerCmd, TicketCmd, TimerCmd,
-    UpUiFlags, resolve_up_ui,
+    BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, RunnerCmd, SkillsCmd, TicketCmd,
+    TimerCmd, UpUiFlags, resolve_up_ui,
 };
 use autobuild::config::{Config, config_warnings, supervisor_log_path};
 use autobuild::fixtures::{FixtureWorkspace, fixture_fixed_now};
@@ -45,6 +45,83 @@ fn warn_ticket_adapter_diagnostics(diagnostics: &[String]) {
         eprintln!(
             "warning: ticket adapter: {}",
             autobuild::tickets::protocol::sanitize_display(diag)
+        );
+    }
+}
+
+fn print_skills_upgrade(report: &autobuild::skill_upgrade::UpgradeReport) {
+    use autobuild::skill_upgrade::Outcome;
+    let mut shown = 0;
+    for f in &report.files {
+        if f.outcome == Outcome::Current && f.evidence.is_none() {
+            continue;
+        }
+        shown += 1;
+        let mut line = format!("{:<10} {}/{}", f.outcome.as_str(), f.skill, f.file);
+        if let Some(kind) = f.kind {
+            line.push_str(&format!(" [{}]", kind.as_str()));
+        }
+        if let Some(evidence) = f.evidence {
+            line.push_str(&format!(" (evidence: {})", evidence.as_str()));
+        }
+        println!("{line}");
+        if let Some(reason) = &f.reason {
+            println!("    reason: {reason}");
+        }
+        if let Some(c) = &f.conflict
+            && matches!(f.outcome, Outcome::Conflicted | Outcome::Blocked)
+        {
+            println!("    live:     {}", f.live_path.display());
+            println!("    pristine: {}", f.pristine_path.display());
+            println!("    conflict: {}", c.conflict.display());
+            if let Some(base) = &c.base {
+                println!("    base:     {}", base.display());
+            }
+            println!("    local:    {}", c.local.display());
+            println!("    incoming: {}", c.incoming.display());
+            if let Some(diff3) = &c.diff3 {
+                println!("    diff3:    {}", diff3.display());
+            }
+        }
+    }
+    if shown == 0 {
+        println!("All Autobuild skills are current.");
+    }
+    let counts = report
+        .counts
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("counts: {counts}");
+    println!("report: {}", report.report_path.display());
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    if report
+        .files
+        .iter()
+        .any(|f| f.outcome == Outcome::Conflicted)
+    {
+        println!(
+            "Resolve each conflict: edit the live file from `conflict` (change text only inside its hunks or after `## Repository Customizations`), copy `incoming` to the pristine path, then run `ab skills upgrade --check`."
+        );
+    }
+}
+
+fn print_skills_check(report: &autobuild::skill_upgrade::CheckReport) {
+    for v in &report.violations {
+        println!("{} [{}] {}", v.path, v.rule, v.problem);
+    }
+    for note in &report.notes {
+        println!("note: {note}");
+    }
+    if report.ok {
+        println!("ab skills upgrade --check: ok");
+    } else {
+        println!(
+            "ab skills upgrade --check: {} violation(s)",
+            report.violations.len()
         );
     }
 }
@@ -1247,6 +1324,33 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             }
             if !receipt.passed || !receipt.clean {
                 std::process::exit(1);
+            }
+        }
+
+        Commands::Skills {
+            cmd: SkillsCmd::Upgrade { check },
+        } => {
+            let cwd = std::env::current_dir()?;
+            if check {
+                let report = svc.skills_check(&cwd)?;
+                if cli_json {
+                    print_json(&report)?;
+                } else {
+                    print_skills_check(&report);
+                }
+                if !report.ok {
+                    std::process::exit(1);
+                }
+            } else {
+                let report = svc.skills_upgrade(&cwd)?;
+                if cli_json {
+                    print_json(&report)?;
+                } else {
+                    print_skills_upgrade(&report);
+                }
+                if !report.ok {
+                    std::process::exit(1);
+                }
             }
         }
 

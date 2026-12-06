@@ -9,12 +9,18 @@
 //! - **Reserved local state (`.autobuild/`)**: Autobuild's board, artifacts, and build worktrees.
 //!   Its contents are deliberately *not* inspected; the directory is reserved for Autobuild.
 //! - **Pristine installed skill artifacts**: matched exactly against what `ab init` writes, so a
-//!   customized, retargeted, or replaced artifact counts as a user change.
+//!   customized, retargeted, or replaced artifact counts as a user change. This includes the
+//!   pristine skill baseline under `.agents/skills/.ab-pristine/` (ADR 017 §5, amending ADR 014):
+//!   a baseline byte-equal to the embedded default is exempt; one that differs is a pending
+//!   upgrade and blocks like a customized skill.
 
 use std::fs;
 use std::path::Path;
 
-use crate::skills::{ALL_ROLES, claude_skill_link_target, default_skill_content};
+use crate::skill_fs::{self, Node};
+use crate::skills::{
+    ALL_ROLES, SkillDistribution, claude_skill_link_target, default_skill_content,
+};
 
 /// Reserved local-state directory prefix (as reported by `git status`, relative to the root).
 pub const RESERVED_STATE_PREFIX: &str = ".autobuild/";
@@ -27,7 +33,10 @@ pub const RESERVED_STATE_PREFIX: &str = ".autobuild/";
 /// 2. `.claude/skills/ab-<role>` for a canonical role, when it is a symlink whose target is
 ///    byte-for-byte exactly `../../.agents/skills/ab-<role>`;
 /// 3. `.agents/skills/ab-<role>/SKILL.md` for a canonical role, when it is a regular file whose
-///    bytes equal the embedded default skill.
+///    bytes equal the embedded default skill;
+/// 4. `.agents/skills/.ab-pristine/ab-<role>/<file>` for a canonical role and a distributed file
+///    of that role, when every ancestor is a real directory and the leaf is a regular file whose
+///    bytes equal the embedded file. Anything else under `.ab-pristine/` blocks.
 ///
 /// Callers must only pass **untracked** paths; tracked, staged, or deleted entries are always user
 /// changes regardless of path. Paths that are not valid UTF-8, unknown roles, extra files, symlinked
@@ -43,6 +52,9 @@ pub fn is_pristine_managed_artifact(worktree_root: &Path, rel_path: &Path) -> bo
         return canonical_skill_role(skill_name).is_some()
             && real_dirs(worktree_root, &[".claude", ".claude/skills"])
             && is_pristine_claude_link(worktree_root, skill_name);
+    }
+    if let Some(rest) = rel.strip_prefix(".agents/skills/.ab-pristine/") {
+        return is_pristine_baseline(worktree_root, rel, rest);
     }
     if let Some(skill_name) = rel
         .strip_prefix(".agents/skills/")
@@ -79,6 +91,21 @@ fn is_pristine_claude_link(root: &Path, skill_name: &str) -> bool {
         && fs::read_link(&link).is_ok_and(|target| {
             target.as_os_str() == claude_skill_link_target(skill_name).as_os_str()
         })
+}
+
+/// Rule 4: `rest` is `ab-<role>/<file>` under `.agents/skills/.ab-pristine/`.
+fn is_pristine_baseline(root: &Path, rel: &str, rest: &str) -> bool {
+    let Some((skill_name, file)) = rest.split_once('/') else {
+        return false;
+    };
+    if canonical_skill_role(skill_name).is_none() {
+        return false;
+    }
+    let dist = SkillDistribution::embedded();
+    let Some(expected) = dist.file(skill_name, file) else {
+        return false;
+    };
+    matches!(skill_fs::probe(root, rel), Ok(Node::File(bytes)) if bytes == expected)
 }
 
 fn is_pristine_vendored_skill(root: &Path, rel: &str, role: &str) -> bool {
@@ -265,5 +292,91 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let rel = PathBuf::from(OsStr::from_bytes(b".autobuild/\xff.db"));
         assert!(!is_pristine_managed_artifact(tmp.path(), &rel));
+    }
+
+    #[test]
+    fn pristine_baseline_matches_only_embedded_bytes_for_distributed_files() {
+        let tmp = installed();
+        let root = tmp.path();
+        for role in ALL_ROLES {
+            assert!(
+                check(
+                    root,
+                    &format!(".agents/skills/.ab-pristine/ab-{role}/SKILL.md")
+                ),
+                "{role}"
+            );
+        }
+        // Unknown or 1.x role, extra files, non-distributed names, directories.
+        fs::create_dir_all(root.join(".agents/skills/.ab-pristine/ab-plan")).unwrap();
+        fs::write(
+            root.join(".agents/skills/.ab-pristine/ab-plan/SKILL.md"),
+            "x",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".agents/skills/.ab-pristine/ab-coder/extra.md"),
+            "x",
+        )
+        .unwrap();
+        fs::write(root.join(".agents/skills/.ab-pristine/stray.md"), "x").unwrap();
+        for rel in [
+            ".agents/skills/.ab-pristine/ab-plan/SKILL.md",
+            ".agents/skills/.ab-pristine/ab-coder/extra.md",
+            ".agents/skills/.ab-pristine/stray.md",
+            ".agents/skills/.ab-pristine/ab-coder/",
+            ".agents/skills/.ab-pristine/ab-coder",
+            ".agents/skills/.ab-pristine/ab-unknown/SKILL.md",
+        ] {
+            assert!(!check(root, rel), "{rel}");
+        }
+        // Modified bytes block (a pending upgrade).
+        let base = root.join(".agents/skills/.ab-pristine/ab-coder/SKILL.md");
+        let mut bytes = fs::read(&base).unwrap();
+        bytes.extend_from_slice(b"\n");
+        fs::write(&base, &bytes).unwrap();
+        assert!(!check(
+            root,
+            ".agents/skills/.ab-pristine/ab-coder/SKILL.md"
+        ));
+        fs::remove_file(&base).unwrap();
+        assert!(!check(
+            root,
+            ".agents/skills/.ab-pristine/ab-coder/SKILL.md"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pristine_baseline_symlinks_at_every_level_block() {
+        use std::os::unix::fs::symlink;
+        let rel = ".agents/skills/.ab-pristine/ab-coder/SKILL.md";
+        // Leaf symlink to an identical copy.
+        let tmp = installed();
+        let root = tmp.path();
+        let elsewhere = TempDir::new().unwrap();
+        let copy = elsewhere.path().join("SKILL.md");
+        fs::copy(root.join(rel), &copy).unwrap();
+        fs::remove_file(root.join(rel)).unwrap();
+        symlink(&copy, root.join(rel)).unwrap();
+        assert!(!check(root, rel));
+
+        // Role dir symlink.
+        let tmp = installed();
+        let root = tmp.path();
+        let elsewhere = TempDir::new().unwrap();
+        let role_dir = root.join(".agents/skills/.ab-pristine/ab-coder");
+        fs::rename(&role_dir, elsewhere.path().join("ab-coder")).unwrap();
+        symlink(elsewhere.path().join("ab-coder"), &role_dir).unwrap();
+        assert!(!check(root, rel));
+
+        // `.ab-pristine` symlink.
+        let tmp = installed();
+        let root = tmp.path();
+        let elsewhere = TempDir::new().unwrap();
+        let pristine = root.join(".agents/skills/.ab-pristine");
+        fs::rename(&pristine, elsewhere.path().join("p")).unwrap();
+        symlink(elsewhere.path().join("p"), &pristine).unwrap();
+        assert!(!check(root, rel));
     }
 }

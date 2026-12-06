@@ -247,6 +247,30 @@ fn discover_main_repo_root(start: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(top))
 }
 
+/// The toplevel of the working tree containing `dir` (a linked worktree's own root, not the main
+/// checkout).
+pub fn worktree_toplevel(dir: &Path) -> Result<PathBuf> {
+    Ok(PathBuf::from(git_stdout(
+        dir,
+        &["rev-parse", "--show-toplevel"],
+    )?))
+}
+
+/// `true` if `git diff --name-only <base_ref>...HEAD -- <pathspec>` lists any path.
+pub fn diff_touches(dir: &Path, base_ref: &str, pathspec: &str) -> Result<bool> {
+    let range = format!("{base_ref}...HEAD");
+    let out = run_git(dir, &["diff", "--name-only", "-z", &range, "--", pathspec])?;
+    if !out.status.success() {
+        bail!(
+            "`git diff --name-only {range} -- {pathspec}` failed in {} (status {}): {}",
+            dir.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(!out.stdout.is_empty())
+}
+
 pub fn current_branch(dir: &Path) -> Result<String> {
     git_stdout(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
 }
@@ -1864,6 +1888,29 @@ bare
         assert_dirty_refusal(root, "A .autobuild/board.db");
         git_ok(root, &["rm", "--cached", "-q", ".autobuild/board.db"]);
 
+        // Pristine baseline (ADR 017 §5): modified, extra or unknown-role entries block.
+        let baseline = root.join(".agents/skills/.ab-pristine/ab-coder/SKILL.md");
+        let base_bytes = fs::read(&baseline).unwrap();
+        fs::write(&baseline, "pending upgrade\n").unwrap();
+        assert_dirty_refusal(root, "?? .agents/skills/.ab-pristine/ab-coder/SKILL.md");
+        fs::write(&baseline, &base_bytes).unwrap();
+        fs::write(
+            root.join(".agents/skills/.ab-pristine/ab-coder/extra.md"),
+            "x",
+        )
+        .unwrap();
+        assert_dirty_refusal(root, "?? .agents/skills/.ab-pristine/ab-coder/extra.md");
+        fs::remove_file(root.join(".agents/skills/.ab-pristine/ab-coder/extra.md")).unwrap();
+        fs::create_dir_all(root.join(".agents/skills/.ab-pristine/ab-plan")).unwrap();
+        fs::write(
+            root.join(".agents/skills/.ab-pristine/ab-plan/SKILL.md"),
+            "1.x",
+        )
+        .unwrap();
+        assert_dirty_refusal(root, "?? .agents/skills/.ab-pristine/ab-plan/SKILL.md");
+        fs::remove_dir_all(root.join(".agents/skills/.ab-pristine/ab-plan")).unwrap();
+        assert!(merge_blocking_changes(root).unwrap().is_empty());
+
         // Tracked edit.
         fs::write(root.join("shared.txt"), "edited\n").unwrap();
         assert_dirty_refusal(root, "M shared.txt");
@@ -1881,6 +1928,7 @@ bare
             PathBuf::from("../../.agents/skills/ab-coder")
         );
         assert_eq!(fs::read(&skill).unwrap(), pristine);
+        assert_eq!(fs::read(&baseline).unwrap(), base_bytes);
 
         // Conflict with artifacts present still aborts and verifies a clean restore.
         let feat = root.join(".autobuild/worktrees/feat");

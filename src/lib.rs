@@ -14,6 +14,8 @@ pub mod resume;
 pub mod runner;
 pub mod runner_overrides;
 pub mod service;
+pub mod skill_fs;
+pub mod skill_upgrade;
 pub mod skills;
 pub mod stream;
 pub mod supervisor;

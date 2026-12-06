@@ -388,7 +388,7 @@ Autobuild 2.0 does **not** rebuild 1.x's per-role `alternates` failover chain or
   3. Inspects `HEAD` of the build worktree (requiring a clean working tree) and verifies an immutable, **clean, passing** `verify_receipts` row exists matching that exact `commit_sha` and `tree_sha` (unless an explicit `--waive-verify "<reason>"` override is supplied by `user`/`director`, which is logged publicly to `#merges`).
   4. Acquires the `merge:<target_branch>` lease using holder `merge:<slug>` (so concurrent merges into the same target branch are serialized even when invoked by the same actor). If an active parent build owns `<target_branch>`, also acquires `worktree-write:<parent_slug>` with holder `merge:<slug>` before touching Git, preventing a child merge from racing with a write-access specialist (`coder` or `reconciler`) running in the parent worktree.
   5. Executes the local merge (`git::merge_branch_locally`) and releases `worktree-write:<parent_slug>` (if acquired) immediately afterward:
-     - **Target cleanliness (ADR 014):** A target checkout is clean when `git status --porcelain=v1 -z --untracked-files=all` lists no blocking entries. Only **untracked** (`??`) entries can be exempt, and only two kinds of them. First, anything under `.autobuild/`, which is reserved local state whose contents are deliberately not inspected. Second, pristine installed skill artifacts: a `.claude/skills/ab-<role>` symlink whose target is exactly (byte-for-byte, not merely lexically equivalent) `../../.agents/skills/ab-<role>`, and a regular `.agents/skills/ab-<role>/SKILL.md` whose bytes equal the embedded default (canonical roles only, with real, non-symlink parent directories). Every other entry blocks. That includes tracked, staged, deleted, or typechanged entries on managed paths, customized or replaced skills, untracked `autobuild.toml`, non-UTF-8 paths, and malformed status output. The `DirtyTargetWorktreeError` lists up to five offending entries (`?? notes.txt, M README.md (+N more)`). The same predicate re-checks the target after a conflict's `git merge --abort`. If the source branch adds a path that exists untracked in the target, Git itself refuses the merge without touching the untracked copy. No merge is started (no `MERGE_HEAD`), so there is nothing to abort; the error reports Git's refusal and the worktree is still verified clean at its pre-merge `HEAD`. The build-worktree check (step 3) and `ab verify`'s before/after check stay strictly `git status --porcelain`-empty.
+     - **Target cleanliness (ADR 014):** A target checkout is clean when `git status --porcelain=v1 -z --untracked-files=all` lists no blocking entries. Only **untracked** (`??`) entries can be exempt, and only two kinds of them. First, anything under `.autobuild/`, which is reserved local state whose contents are deliberately not inspected. Second, pristine installed skill artifacts: a `.claude/skills/ab-<role>` symlink whose target is exactly (byte-for-byte, not merely lexically equivalent) `../../.agents/skills/ab-<role>`, a regular `.agents/skills/ab-<role>/SKILL.md` whose bytes equal the embedded default, and (amended by ADR 017 §5) a regular pristine baseline file `.agents/skills/.ab-pristine/ab-<role>/<file>` for a distributed file of that role whose bytes equal the embedded file (canonical roles only, with real, non-symlink parent directories). A baseline that differs from the embedded default is a pending upgrade and blocks like a customized skill, as does anything else under `.ab-pristine/`. Every other entry blocks. That includes tracked, staged, deleted, or typechanged entries on managed paths, customized or replaced skills, untracked `autobuild.toml`, non-UTF-8 paths, and malformed status output. The `DirtyTargetWorktreeError` lists up to five offending entries (`?? notes.txt, M README.md (+N more)`). The same predicate re-checks the target after a conflict's `git merge --abort`. If the source branch adds a path that exists untracked in the target, Git itself refuses the merge without touching the untracked copy. No merge is started (no `MERGE_HEAD`), so there is nothing to abort; the error reports Git's refusal and the worktree is still verified clean at its pre-merge `HEAD`. The build-worktree check (step 3) and `ab verify`'s before/after check stay strictly `git status --porcelain`-empty.
      - **Target checked out in `repo_root`:** Requires a clean working tree (as defined above) and no in-progress Git operation (`MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`); otherwise returns a typed `DirtyTargetWorktreeError` (which surfaces the actionable error directly without posting a misleading `@lead:<slug> please rebase` message to `#merges`).
      - **Target checked out in a linked worktree:** Detects the worktree via `git worktree list --porcelain` (matching exact `refs/heads/<target_branch>`). Supports active parent Integration Branch worktrees as well as any other clean linked worktree (even one not managed by Autobuild). Requires a clean working tree (as defined above) and no in-progress Git operation (`DirtyTargetWorktreeError` if dirty), runs `git merge --no-edit -m ...` directly inside that worktree, and on conflict runs `git merge --abort` and verifies the worktree is clean at its pre-merge `HEAD` before failing and notifying `@lead:<slug>` in `#merges`. Stale/prunable missing worktrees are pruned automatically before falling back to a temporary worktree, unless the entry is `locked` (which fails with an actionable unlock/prune error).
      - **Target not checked out anywhere:** Merges inside a short-lived temporary `_merge-<id>` worktree and removes it on both success and failure.
@@ -418,11 +418,228 @@ The repository declares deterministic verification command(s) in `autobuild.toml
 
 1. Checks `git status --porcelain` before running (`clean_before`).
 2. Records `HEAD` `commit_sha` and `tree_sha` (`git rev-parse HEAD` and `git rev-parse HEAD^{tree}`).
-3. Executes each configured command in order inside the worktree, explicitly setting `AB_BUILD` (`build.slug`), `AB_BUILD_BRANCH` (`build.branch`), `AB_TARGET_BRANCH` (`build.target_branch` — matching the build's target branch even for integration-branch child builds), and `AB_REPO_ROOT` (main repository root path) on every command subprocess to override any stale inherited shell values, while streaming combined output to `.autobuild/artifacts/verify/<receipt_id>.log`.
-4. Checks `git status --porcelain` and `HEAD` again after running (`clean_after`, ensuring verification neither started dirty nor mutated tracked files).
-5. Writes an immutable `verify_receipts` row (`clean = clean_before && clean_after && head_unchanged`, `passed = all exit codes 0`) and atomically updates `builds.head_sha`, `builds.verify_receipt_id`, `builds.verify_sha`, and `builds.verify_status`.
+3. **Skills auto-check (ADR 017 §4.5).** If `git diff --name-only <target_branch>...HEAD -- .agents/skills/` lists any path, runs `ab skills upgrade --check` in-process against the worktree (with the main root's retained merge evidence, see "Skill Upgrades" below) before the configured commands. It logs `==> $ ab skills upgrade --check (auto: diff touches .agents/skills/)` and every violation, and records a `CommandResultRecord` named `ab skills upgrade --check` (exit 0 or 1). A failure sets `passed = false`, skips the configured commands, and still records the receipt. If the diff probe itself fails, the check runs anyway (`auto: diff probe failed: <err>; running check conservatively`), so a passing check still gives a passing receipt. The check is read-only, so cleanliness and commit/tree binding are unaffected.
+4. Executes each configured command in order inside the worktree, explicitly setting `AB_BUILD` (`build.slug`), `AB_BUILD_BRANCH` (`build.branch`), `AB_TARGET_BRANCH` (`build.target_branch` — matching the build's target branch even for integration-branch child builds), and `AB_REPO_ROOT` (main repository root path) on every command subprocess to override any stale inherited shell values, while streaming combined output to `.autobuild/artifacts/verify/<receipt_id>.log`.
+5. Checks `git status --porcelain` and `HEAD` again after running (`clean_after`, ensuring verification neither started dirty nor mutated tracked files).
+6. Writes an immutable `verify_receipts` row (`clean = clean_before && clean_after && head_unchanged`, `passed = all exit codes 0`) and atomically updates `builds.head_sha`, `builds.verify_receipt_id`, `builds.verify_sha`, and `builds.verify_status`.
 
 `code-reviewer`, `tester`, `lead`, `director`, and `ab merge approve` check the Receipt for `HEAD` rather than trusting prose claims.
+
+### Skill Upgrades (`ab skills upgrade`)
+
+Specified by [ADR 017](../decisions/017-skill-upgrades.md). `ab skills upgrade` merges the embedded default skills into the vendored ones. `ab skills upgrade --check` validates the result. Both run on the Git toplevel of the current directory: a linked build worktree, or the main checkout. Artifacts and retained merge evidence always go under the **main** checkout's `.autobuild/` (reserved local state, ADR 014). The command never invokes an agent and never touches the Board.
+
+#### Baseline and path safety
+
+- **Pristine baseline.** `.agents/skills/.ab-pristine/ab-<role>/<file>` holds the exact bytes Autobuild last installed or adopted for every distributed file. It is repository content and is meant to be committed. It is never edited by hand, never loaded as a skill, and never linked from `.claude/skills/`.
+- **`ab init`** records the baseline for every file it writes. It never records one for a customized live file it leaves alone. `--overwrite-skills` also resets the role's baseline, which removes extra files. The leftover-1.x warning flags only `.ab-pristine/` entries that are not 2.0 roles, or the whole path when `.ab-pristine` is not a directory.
+- **No writes through links.** Every read, write and delete in either skill tree goes through `skill_fs`:
+  - each ancestor must be a real directory;
+  - leaves are opened `O_NOFOLLOW` and must be regular files;
+  - writes are temp-file-and-rename after re-checking the expected bytes (new files get 0644, overwrites keep the mode);
+  - any other I/O error is an error, never "absent".
+
+  This is **not a lock**: a writer racing between the check and the rename is not detected. Run one upgrade per tree at a time.
+
+| Fault | `ab init` | `ab skills upgrade` | `--check` |
+|---|---|---|---|
+| `.agents` or `.agents/skills` is a symlink or not a directory | warns `skipped installing Autobuild skills: …`, installs nothing | refuses the run (CLI error, nothing written) | `unsafe_path`; tree rules skipped |
+| `.agents/skills/.ab-pristine` redirected or unreadable | warns `baseline not recorded: …`; live install proceeds | refuses the run | `unsafe_path` / `io_error` |
+| Live role dir, nested dir or leaf redirected or not a regular file | warns `skipped installing ab-<role>: …`, skips the role (live and baseline) | file `blocked unsafe_path` | `unsafe_path` |
+| Other live I/O error | init fails | file `blocked io_error` | `io_error` |
+| Pristine role, nested dir or leaf fault | warns, skips that role's baseline | file `blocked` | `unsafe_path` / `io_error` |
+
+Behavior change: a repository that deliberately symlinks `.agents`, `.agents/skills` or a role skill now gets an init warning (exit 0) instead of writes through the link. `ab init` exits 0 with warnings; human mode prints them as `warning: …` on stderr, and `--json` lists them first in `warnings`. Reading skills (`load_skill`) is unchanged.
+
+#### Outcomes
+
+Each distributed role is upgraded per file. Base = pristine, local = live, incoming = embedded default. The file set is the distributed files plus any regular files under the role's baseline. Live-only extra files, `ab-*` skills that are not distributed, `.ab-pristine/<x>` that is not distributed (e.g. 1.x `ab-plan`), and non-`ab-` skills are never read or written. Outcomes are decided for every file first, then applied live first, then pristine.
+
+| `outcome` | When | Writes |
+|---|---|---|
+| `current` | Incoming equals pristine and live is present | none |
+| `adopted` | Live equals pristine, or live is missing (restore) | live ← incoming, pristine ← incoming |
+| `adopted` | No baseline and live equals incoming (record the baseline) | pristine ← incoming |
+| `adopted` | Resolution completion: retained evidence validates, its incoming equals the current one, and pristine still equals its base (absent for two-way) | pristine ← incoming |
+| `merged` | Clean three-way merge | live ← merged, pristine ← **incoming** (never the merge) |
+| `conflicted` | Overlapping edits, or no baseline and live ≠ incoming (two-way, `base` omitted) | none; evidence recorded |
+| `installed` | Neither live nor pristine exists | live ← incoming, pristine ← incoming |
+| `removed` | Upstream dropped the file and live is unedited (equals pristine) or already gone | delete live (if present) and pristine |
+| `released` | Upstream dropped the file and live is customized | delete pristine only; live becomes a repository-local file |
+| `blocked` | An operator-fixable failure; see `kind` below | none beyond what was already applied |
+
+`removed`, `released` and `blocked` are additive to the ADR table. `blocked.kind` is one of:
+
+- `unsafe_path`: a symlink or non-file in either tree;
+- `io_error`: any other I/O error;
+- `merge_failed`: the merge tool failed to spawn, was killed by a signal, exited > 127, or produced output that does not parse; or every marker size collides;
+- `live_changed`: live or pristine changed between decision and write;
+- `unresolved_evidence`: retained evidence fails validation;
+- `evidence_corrupt`: retained evidence artifacts are missing or corrupt.
+
+When a pristine write fails after its live write, the `reason` says "live already updated; rerun".
+
+**Merge mechanics.**
+- Inputs are copied into a temp directory and the merge runs there, so Git never sees live paths. The command is `git -c merge.conflictStyle=merge merge-file -p --marker-size=<N> -L live -L pristine -L incoming local base incoming`. Two-way merges use an empty base labelled `empty`.
+- Exit 0 means clean and 1–127 means that many conflicts. Anything else is `merge_failed`.
+- `N` starts at 32 and doubles up to 1024 until no input line begins with `N` copies of `<`, `=`, `>` or `|`. The output is parsed on exact whole-line markers, and the hunk count must equal the exit code.
+- There is no `--ours`/`--union`. The merge is local-biased only in that local edits survive wherever they do not collide.
+
+**Exit code.** Every applicable outcome is applied and the full report printed. The exit is 1 if any file is `conflicted` or `blocked`, or if the final evidence-record write failed. A refused run (shared-parent fault, unreadable evidence) is a CLI error. Human output lists each non-`current` file (and any file with an `evidence` value), the artifact paths for conflicts, counts, and `report: <path>`; it prints `All Autobuild skills are current.` when nothing changed. `--json` prints the report, on failure too. After installs or adoptions the `.claude/skills` links are re-synced as in `ab init`.
+
+#### Artifacts and resolution
+
+Each run writes `<main root>/.autobuild/artifacts/skills-upgrade/sku_<12 hex>/`. The directory is created fresh and never rewritten.
+
+- `report.json`: `{ ok, root, state_root, run_id, report_path, files: [{ skill, file, outcome, kind?, reason?, live_path, pristine_path, conflict?, evidence?, evidence_run?, evidence_supersedes? }], counts, warnings }`. Every path in it is absolute.
+- Per conflicted file `ab-<role>/<file>`:
+  - `.local`, `.base` (three-way only), `.incoming`;
+  - `.conflict`: the plain merge with standard 7-character markers, whose hunks are exactly the evidence hunks;
+  - `.diff3`: a context view with the base section;
+  - `.merged`: the marker-size-`N` output used as evidence.
+- Per file that writes live while carrying validated evidence: `.written` (the exact bytes this run writes) and `.incoming`.
+
+For `conflicted` and evidence-`blocked` files, `conflict` points at the artifacts of the evidence that must be resolved.
+
+**Resolution contract.**
+1. Write the resolved content to `live_path`. Change text only inside `.conflict`'s hunks and/or after an intact `## Repository Customizations` heading.
+2. Copy `.incoming` to `pristine_path`.
+3. Run `ab skills upgrade --check`.
+
+Rerunning `ab skills upgrade` after step 1 also works: it validates the resolution, does step 2 itself (resolution completion) and retires the evidence. A rerun on an untouched conflict (live still equals `.local`) reports `conflicted` again with `evidence: carried`.
+
+#### Retained merge evidence
+
+A textual merge can hide an edit made outside the conflict. `--check` therefore needs the merge to validate a resolution against. Upgrade keeps it in **one record per root**: `<main root>/.autobuild/skills-upgrade/pending/skp_<12 hex>.json`. The record is rewritten in place atomically and deleted when empty:
+
+```
+{ version: 1, record_id, root: <canonical root>, updated_run,
+  entries: [{ skill, file,
+              obligation: { kind: "merge", run_id, two_way, marker_size, local, base?, incoming, merged, conflict }
+                        | { kind: "exact", run_id, written, incoming },
+              pending_write?: { run_id, written, incoming },
+              supersedes?: <run_id> }] }
+```
+
+- There is exactly one entry per `(skill, file)` in every record ever written.
+- A `merge` obligation requires live to match `merged`'s clean-region pattern (below).
+- An `exact` obligation requires live to equal `written`. It is left behind when a live write landed but its pristine write did not.
+- `pending_write` is an *alternative*: live also satisfies the entry if it equals `pending_write.written`. It exists only between a run's prospective record and its final record, or after the run saw live change under it.
+- `supersedes` is informational.
+
+**Invariant.**
+- *Soundness:* every obligation is derived from live bytes that satisfied the obligation then in force, or from a file with no evidence. So no obligation can encode an unvalidated out-of-hunk edit.
+- *Controlled change:* only `upgrade` changes an entry. It retires an entry once the end-of-run re-probes show the validated bytes, the bytes it wrote from them, or (for removals) absence. It supersedes an entry under R1–R3. It adds a sound `pending_write`. Or it narrows the entry to the effective or `exact` obligation.
+- `--check`, blocked outcomes, faults, crashes and recomputation never remove an entry.
+
+**Loading is fail-closed** and shared by upgrade and `--check`.
+- A missing `pending/` (or ancestor) means no evidence. Names not ending in `.json` (writer temp files) are ignored.
+- Every `*.json` is parsed with unknown fields denied, because a broken one might belong to this root. Each of these is an `EvidenceFault` (`unreadable`, `malformed` or `ambiguous`):
+  - a non-directory or symlinked `pending/`, or a scan error;
+  - a non-regular or unreadable file;
+  - invalid JSON or unknown fields, or `version ≠ 1`;
+  - a file name ≠ `<record_id>.json`;
+  - `two_way` inconsistent with `base`;
+  - a `skill` that is not `ab-*`, or a `file` that is absolute or contains `..`;
+  - a duplicate `(skill, file)`;
+  - an artifact path that is not absolute, contains `..` (rejected before the prefix check), or is not under `<main root>/.autobuild/artifacts/skills-upgrade/`;
+  - two records for the same root.
+- Valid records for other roots are ignored. Upgrade prunes those whose root no longer exists.
+- An `EvidenceFault` refuses the whole upgrade, naming the file and saying "repair or remove it". `--check` reports it as a `clean_regions` violation, and so `ab verify` fails. It is never treated as "no evidence".
+
+**Artifact validation** runs before any rule reads an entry, in both upgrade and `--check`.
+- It checks every named artifact: `merged`, `incoming`, `base` (three-way), `local`, `conflict`; `written` and `incoming` for `exact`; and `pending_write.written` and `.incoming`.
+- Each must read as a regular file with no symlink anywhere under the main root, and `merged` must parse at its recorded `marker_size`.
+- Every failing path is listed. Upgrade reports `blocked evidence_corrupt` and carries the entry; `--check` reports `merge evidence missing/corrupt (<path>): <err>` per path.
+
+**Gate.** Before its outcome-table row applies, every file with an entry (in or out of the run's file set) is gated by these rules in order:
+
+| Rule | Condition | Result |
+|---|---|---|
+| B1 | Path fault probing live (or pristine for a distributed role) | `blocked unsafe_path\|io_error`; entry carried |
+| B2 | Artifact validation fails | `blocked evidence_corrupt`; carried |
+| B3 | Outside the run (role not distributed, or file in neither the distribution nor the baseline) and live present | validates → retire candidate; fails → `blocked unresolved_evidence`, carried |
+| B4 | Upstream no longer ships the file and live is absent | baseline present → `removed` (delete pristine only), retire when both are gone; otherwise no writes, retire if live stays absent. Uses the existing entry until retirement |
+| B5 | Unresolved: a `merge` entry with no pending write, live byte-equal to its `.local`, and pristine not yet equal to its `.incoming` | `conflicted` (unresolved), carried; no writes. Checked before validation, because a never-edited live can satisfy the clean-region pattern when every upstream change lies inside a hunk; a rerun must not "resolve" it as keep-local. With pristine already copied, live == `.local` is a deliberate keep-local resolution and falls through |
+| B6 | Entry validates | the outcome table applies with the effective obligation (`exact` of the pending write when that is what matched) |
+| B7 | Entry fails | `blocked unresolved_evidence` (naming the first changed clean range or "live missing"), carried. No merge is recomputed from a live that fails its entry |
+
+**No merge is ever recomputed for a file whose entry fails.** Recomputing from invalid live would absorb an out-of-hunk edit as "local". The same rule keeps a customized live from being `released` while its evidence fails.
+
+**Phases.**
+- **A.** Refusal checks and evidence load.
+- **B.** Gate and decide (read-only).
+- **C.** Write the run's artifacts.
+- **D.** Write a **prospective record**, before any tree write. A failure here aborts with no tree writes, and `report.json` marks every file `blocked io_error` ("evidence record not written").
+- **E.** Apply.
+- **F.** Re-probe live and pristine, then write the final record (or delete it when empty). A failed final write is a warning and exits 1; the prospective record stays valid on its own.
+
+**Supersession** (`Eff` is the effective obligation from B6, `W` this run's pending write):
+
+| Class | Prospective entry (D) | Final entry (F) |
+|---|---|---|
+| X: blocked or unresolved (B1, B2, B3 fail, B5, B7, or a blocked table row, including a failed live write) | old entry, byte-identical | same (`carried`) |
+| N: no writes (`current`, B3 pass, B4 without baseline) | `Eff` | live unchanged → retired; else `Eff` (`carried`) + warning |
+| P: pristine-only (resolution completion, record-baseline `adopted`, `released`, B4 `removed`) | `Eff` (B4: old entry) | live unchanged and pristine as intended → retired; else `carried` |
+| L: live write (`merged`, `adopted`) | `Eff` + `pending_write: W` | live = written and pristine = incoming → retired; live = written, pristine not → `exact(written)` (`carried_exact`); live unchanged → `Eff` (`carried`); otherwise `Eff` + `W` (`carried_pending`) + warning |
+| R: live delete (`removed` with live present) | `Eff` | both absent → retired; else `carried` (a later B4 finishes it) |
+| C: new conflict from live that passed the old entry | new entry `E2` with `supersedes`, **replacing** the old one | `E2` (`superseded`); a warning if live changed during the run |
+| New conflict, no prior entry | `E2` | `E2` (`recorded`) |
+
+`E2` may replace the old entry in the prospective record because three conditions hold before phase D:
+- **R1:** live passed the old entry.
+- **R2:** `E2.local` equals that live, and `E2` was computed from (live, pristine, incoming).
+- **R3:** `E2`'s artifacts were written and re-validated.
+
+The old entry is not kept as an alternative. Doing so would let copying `.incoming` to pristine, without resolving `E2`, retire the evidence. Class L keeps `Eff` alongside `W`, so a crash before or after the live write always leaves a live that validates.
+
+**Crash windows.** After any interruption, the remedy is to rerun `ab skills upgrade`. No window needs a manual edit:
+
+| Stop point | Restart behavior |
+|---|---|
+| Before D completes | identical to a fresh run |
+| After D, before apply | class L/N/P revalidate and converge; class C sees live = `E2.local` → `conflicted` (carried) |
+| Between a live write and its pristine write | live matches `W` → `exact` → re-merge converges (`merged`/`current`) and retires |
+| After apply, or the final write failed | live = written / unchanged, pristine = incoming → `current` → retired |
+| Between a live delete and the pristine delete | B4 → `removed` → retired |
+
+**Operator override.** Only an `EvidenceFault` or `evidence_corrupt` needs one: delete the record file by hand. That is an explicit operator action. Agents escalate rather than delete evidence. Evidence is local state, so this is no weaker than any other local-state edit.
+
+#### `ab skills upgrade --check`
+
+It is read-only and exits 1 on any violation. `--json` prints `{ ok, root, violations: [{ path, rule, problem }], notes }`. A distributed role with neither a live nor a pristine directory is skipped. Rules:
+
+1. **`conflict_marker`:** a line in any regular file under the live or pristine `ab-<role>/` starts with `<<<<<<<`, `|||||||` or `>>>>>>>` followed by a space or end of line. A bare `=======` (setext underline) is not flagged.
+2. **`frontmatter`:** live `SKILL.md` exists, opens and closes with `---`, and has `name:` equal to the incoming name.
+3. **`baseline`:** the baseline file set equals the distribution byte for byte (`missing baseline`, `differs from embedded default`, `extra file`).
+4. **`clean_regions`:** for every entry in this root's record (distributed or not):
+   - an `EvidenceFault`, or each corrupt artifact (which skips the rest for that entry);
+   - `interrupted upgrade (run <id>); rerun ab skills upgrade` for an `exact` obligation or a `pending_write`;
+   - `stale merge evidence (incoming changed since run <id>); rerun ab skills upgrade` when the distribution changed or dropped the file;
+   - `unresolved conflict (run <id>): resolve <conflict>` when the gate's unresolved condition holds (live still equals `.local` and pristine has not been advanced to `.incoming`);
+   - otherwise a failed validation: `ab-<role>/<file>: clean lines A–B of the merge were changed` (in `.conflict` line numbering) or `live missing`.
+
+   With no record for the root, the rule passes vacuously with the note `clean_regions: no pending merge evidence`. That covers clean merges (upgrade-authored, so the baseline rule is the whole check), never-upgraded trees, and other clones or CI. The rule protects resolutions made in the checkout (or its worktrees) that ran the upgrade.
+5. **`unsafe_path` / `io_error`:** any path fault in either tree. A shared-parent fault skips rules 1–3, but evidence loading still runs.
+
+**Clean-region match.** `merged` parses into `C0 H1 C1 … Hk Ck` (clean segments, conflict hunks). Live lines `R` pass iff `R = C0 ++ r1 ++ C1 ++ … ++ rk ++ Ck` for arbitrary `ri`.
+- `C0` is an exact line prefix and `Ck` an exact line suffix, and the two do not overlap.
+- Each middle `Ci` is found greedy-leftmost, which is exact for wildcard-only patterns.
+- Comparison is whole lines, byte for byte, so CRLF and final-newline changes count.
+- Because the match is by anchors, edits to lines adjacent to a hunk are attributed to that hunk (a documented property).
+
+**Customization section (R9).** If a *clean* segment contains a line equal to `## Repository Customizations` (ignoring trailing whitespace/CR), the pattern is cut after its first such line and ends in a wildcard.
+- The heading must survive unchanged (modulo that tolerance), and everything before it stays strict.
+- A heading that appears only inside a hunk gives no exemption.
+- Limitation: moving clean-merged text from upstream sections into the customization section is a removal outside the hunks, so it fails. Make such moves in a follow-up change after the evidence retires.
+
+**Lifecycle.**
+1. An upgrade build runs `ab skills upgrade`, which records evidence for conflicts.
+2. The reconciler resolves them.
+3. `ab verify` runs `--check`, which validates and leaves the record in place.
+4. An optional rerun of `ab skills upgrade` retires the evidence. The record also goes away once the worktree is removed and a later upgrade prunes it.
+
+In a resolved upgrade worktree, edits to that skill outside the hunks or the customization section fail `--check`. Other skill edits belong in a separate build.
 
 ---
 
