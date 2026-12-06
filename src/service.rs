@@ -580,6 +580,19 @@ impl Service {
         )
     }
 
+    /// `ab skills upgrade --ticket-body` (ADR 017 §4.2): the version-matched upgrade ticket body
+    /// for the tree at `cwd`. Read-only: writes no file and never opens the Board.
+    pub fn skills_ticket_body(
+        &self,
+        cwd: &Path,
+    ) -> Result<crate::skill_upgrade::procedure::UpgradeTicketBody> {
+        crate::skill_upgrade::procedure::upgrade_ticket_body(
+            &self.skills_tree_root(cwd),
+            &skills::SkillDistribution::embedded(),
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
     // --- Status / Inbox / Wait ---
 
     pub fn status(&self, include_finished: bool) -> Result<StatusResponse> {

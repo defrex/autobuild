@@ -171,6 +171,16 @@ CREATE TABLE IF NOT EXISTS forge_events_seen (
     seen_at TEXT NOT NULL
 );
 
+-- ADR 017 §4.1 (docs/design/board.md): skill-upgrade `#intake` notice deduplication, keyed on the
+-- embedded skill distribution fingerprint. Written only by the Supervisor under its ownership
+-- guard; rows are cleared only when detection positively finds the baseline current.
+CREATE TABLE IF NOT EXISTS skill_upgrade_notices (
+    fingerprint TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    posted_at TEXT NOT NULL
+);
+
 -- T-63 (docs/design/forge.md §5.1): durable finalization journal. One row per merged build,
 -- inserted in the same transaction that commits `merged`; each post-commit effect is an
 -- idempotent step whose Board side is a compare-and-set on its `*_state` column. Builds merged

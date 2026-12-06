@@ -1770,3 +1770,141 @@ fn untouched_conflict_is_never_completed_as_keep_local_until_pristine_is_copied(
     assert_eq!(coder(&r).evidence, Some(EvidenceStatus::Retired));
     assert_eq!(fx.read(LIVE).unwrap(), body(&[(2, "line 2 LOCAL")]));
 }
+
+// ---------------------------------------------------------------------------------------------
+// pending_upgrade (ab up detection, ADR 017 §4.1)
+// ---------------------------------------------------------------------------------------------
+
+fn two_role_dist() -> SkillDistribution {
+    SkillDistribution::from_files([
+        ("ab-coder", "SKILL.md", old().into_bytes()),
+        ("ab-lead", "SKILL.md", b"lead\n".to_vec()),
+        ("ab-lead", "refs/x.md", b"ref\n".to_vec()),
+    ])
+}
+
+fn drift(skill: &str, kind: DriftKind) -> RoleDrift {
+    RoleDrift {
+        skill: skill.into(),
+        kind,
+    }
+}
+
+#[test]
+fn pending_upgrade_reports_baseline_drift_per_role() {
+    let d = two_role_dist();
+    let fx = Fx::new();
+    assert!(
+        pending_upgrade(fx.root(), &d).unwrap().is_empty(),
+        "no tree"
+    );
+
+    crate::skills::install_skills(fx.root(), &d, false).unwrap();
+    assert!(pending_upgrade(fx.root(), &d).unwrap().is_empty(), "fresh");
+
+    fx.write(".agents/skills/.ab-pristine/ab-lead/SKILL.md", "old lead\n");
+    assert_eq!(
+        pending_upgrade(fx.root(), &d).unwrap(),
+        vec![drift("ab-lead", DriftKind::Differs)]
+    );
+
+    crate::skills::install_skills(fx.root(), &d, true).unwrap();
+    fx.write(".agents/skills/.ab-pristine/ab-coder/extra.md", "x\n");
+    assert_eq!(
+        pending_upgrade(fx.root(), &d).unwrap(),
+        vec![drift("ab-coder", DriftKind::Differs)]
+    );
+
+    // A partly missing baseline is `Differs`, an entirely missing one `NoBaseline`.
+    fs::remove_file(fx.p(".agents/skills/.ab-pristine/ab-coder/extra.md")).unwrap();
+    fs::remove_file(fx.p(".agents/skills/.ab-pristine/ab-lead/refs/x.md")).unwrap();
+    assert_eq!(
+        pending_upgrade(fx.root(), &d).unwrap(),
+        vec![drift("ab-lead", DriftKind::Differs)]
+    );
+    fs::remove_dir_all(fx.p(".agents/skills/.ab-pristine")).unwrap();
+    assert_eq!(
+        pending_upgrade(fx.root(), &d).unwrap(),
+        vec![
+            drift("ab-coder", DriftKind::NoBaseline),
+            drift("ab-lead", DriftKind::NoBaseline)
+        ]
+    );
+
+    // A role absent from both trees is skipped.
+    fs::remove_dir_all(fx.p(".agents/skills/ab-lead")).unwrap();
+    assert_eq!(
+        pending_upgrade(fx.root(), &d).unwrap(),
+        vec![drift("ab-coder", DriftKind::NoBaseline)]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_upgrade_fails_closed_on_path_faults() {
+    let d = two_role_dist();
+    let faulted = |setup: &dyn Fn(&Fx)| {
+        let fx = Fx::new();
+        crate::skills::install_skills(fx.root(), &d, false).unwrap();
+        setup(&fx);
+        let err = pending_upgrade(fx.root(), &d).unwrap_err();
+        format!("{err:#}")
+    };
+    let relink = |fx: &Fx, rel: &str| {
+        let target = fx.root().join(format!("moved-{}", rel.replace('/', "_")));
+        fs::rename(fx.p(rel), &target).unwrap();
+        symlink(&target, fx.p(rel)).unwrap();
+    };
+    for rel in [
+        ".agents",
+        ".agents/skills",
+        ".agents/skills/.ab-pristine",
+        ".agents/skills/.ab-pristine/ab-lead",
+        ".agents/skills/.ab-pristine/ab-lead/SKILL.md",
+        ".agents/skills/.ab-pristine/ab-lead/refs",
+        ".agents/skills/.ab-pristine/ab-lead/refs/x.md",
+        ".agents/skills/ab-coder",
+        ".agents/skills/ab-coder/SKILL.md",
+    ] {
+        let err = faulted(&|fx: &Fx| relink(fx, rel));
+        assert!(!err.is_empty(), "{rel}");
+    }
+}
+
+#[test]
+fn fingerprint_is_stable_and_sensitive() {
+    let base = || {
+        SkillDistribution::from_files([
+            ("ab-a", "SKILL.md", b"a".to_vec()),
+            ("ab-b", "SKILL.md", b"b".to_vec()),
+        ])
+    };
+    let fp = base().fingerprint();
+    assert_eq!(fp.len(), 32);
+    assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(fp, base().fingerprint());
+    // Golden value: changing the hash input layout must be deliberate (it re-notifies users).
+    assert_eq!(fp, "aaf1cc5afc523cb25bb8f3d2ab5b5039");
+    for other in [
+        SkillDistribution::from_files([
+            ("ab-a", "SKILL.md", b"a!".to_vec()),
+            ("ab-b", "SKILL.md", b"b".to_vec()),
+        ]),
+        SkillDistribution::from_files([
+            ("ab-a", "SKILL2.md", b"a".to_vec()),
+            ("ab-b", "SKILL.md", b"b".to_vec()),
+        ]),
+        SkillDistribution::from_files([
+            ("ab-c", "SKILL.md", b"a".to_vec()),
+            ("ab-b", "SKILL.md", b"b".to_vec()),
+        ]),
+        // Bytes shifted between adjacent fields.
+        SkillDistribution::from_files([
+            ("ab-a", "SKILL.md", b"ab".to_vec()),
+            ("ab-b", "SKILL.md", b"".to_vec()),
+        ]),
+    ] {
+        assert_ne!(other.fingerprint(), fp);
+    }
+    assert_ne!(SkillDistribution::embedded().fingerprint(), fp);
+}

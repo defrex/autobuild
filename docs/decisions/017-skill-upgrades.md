@@ -105,4 +105,13 @@ The untracked-artifact exemption also covers `.agents/skills/.ab-pristine/ab-<ro
   - The heading must survive byte-unchanged, apart from trailing whitespace/CR, and text before it is still strictly checked.
   - A heading that appears only inside a conflict hunk gives no exemption.
   - Limitation: moving clean-merged text out of upstream sections into the customization section is a removal outside the hunks and fails `--check`. Make such moves in a follow-up change after the evidence retires.
-- **Out of scope here:** `ab up` detection and the `#intake` notice (§4.1), Director/reconciler skill changes (§4.2, §4.4).
+- **Out of scope here:** `ab up` detection and the `#intake` notice (§4.1), Director/reconciler skill changes (§4.2, §4.4). Covered by #1554 below.
+
+**2026-12-06 (§4.1, §4.2, §4.4, §4.6; ticket #1554).** Full behavior is in [`design/runtime.md`](../design/runtime.md) §4 "Detection in `ab up`".
+
+- **Call site.** Detection runs once in `Supervisor::startup`, after the startup finalizer pass, so an upgrade build that lands in that pass is not reported as pending. There is no binary hot-reload path, so a replaced `ab` binary needs an `ab up` restart; a future reload path should call the same hook.
+- **Dedupe key.** The notice is keyed by the embedded distribution fingerprint (FNV-1a-128 over every skill, path and byte) in a `skill_upgrade_notices` Board table, written in the same transaction as the post. The title uses the plain package version; the fingerprint is in the body. A new embedded set notifies again even while an older upgrade is pending. Rows are cleared only when detection positively finds every role current.
+- **Fencing.** The post and the clear both check the supervisor holder inside `BEGIN IMMEDIATE`, so a supervisor that lost its lease cannot post or clear a successor's dedupe state. Detection faults (any path fault) leave the state untouched.
+- **Abandoned upgrades.** A ticket the Director parks, closes or aborts is not re-notified for the same embedded defaults. This is a documented limitation: the next binary with different defaults notifies again.
+- **Procedure in the binary.** The live skills are pre-upgrade by definition, so the first upgrade cannot rely on new skill sections. The notice carries the Director's whole procedure, and the read-only `ab skills upgrade --ticket-body` prints a version-matched ticket body (Lead procedure, verbatim `reconciler` handoff, code-review checks) from one embedded template. The canonical skills summarize it. Runtime skill loading is unchanged.
+- **Lead exception.** The Lead runs `ab skills upgrade` and commits its deterministic outcomes itself before spawning any write-access specialist. This is a workflow exception to delegating implementation, not feature work.

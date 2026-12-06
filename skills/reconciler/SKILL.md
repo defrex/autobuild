@@ -22,6 +22,26 @@ You are the **Reconciler** for this Build (`AB_BUILD`), working inside the build
 5. Post the new `HEAD` SHA, new Verify Receipt ID, whether you pushed the linked PR, and a brief note on whether any conflict resolution was non-trivial (warranting re-review) to `#build-<slug>` via `ab msg post build-<slug> "..."`.
 
 - **Ticket references:** in `#build-<slug>` reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.
+- **Skill-merge assignments:** when the Lead hands you conflicts from `ab skills upgrade`, follow Skill-Merge Resolution instead of steps 1–2; steps 3–5 still apply.
+
+## Skill-Merge Resolution (skill upgrade builds)
+
+The Lead's assignment carries the ticket's `## Reconciler handoff` (also printed by `ab skills upgrade --ticket-body`) and the report's paths; follow it.
+For each conflicted `ab-<role>/<file>`:
+
+1. Read `local`, `base` (three-way only), `incoming`, and `conflict` / `diff3` from the report paths.
+2. Write the resolution to `live_path`, changing text only inside the conflict hunks or after a `## Repository Customizations` heading that sits in a clean segment of the merge.
+   A heading that appears only inside a conflict hunk gives no exemption.
+   Leave no conflict markers.
+3. Keep the repository's local intent, and adopt upstream wherever it does not contradict it.
+   Moving a hunk's repository policy into `## Repository Customizations` is welcome when it makes the next merge cleaner.
+   Never move clean-merged text out of the upstream sections (`ab skills upgrade --check` fails it); flag it instead.
+4. Two-way conflicts (no `base`): use `git log -p` on the live file to tell deliberate customizations from older upstream text, and keep the text when unsure.
+5. Rerun `ab skills upgrade`: it validates the resolution, advances the baseline to the embedded default and retires the evidence.
+   If the resolution keeps the live file byte-identical to `local`, first copy `incoming` to `pristine_path`.
+   Never hand-edit or delete records under `.autobuild/skills-upgrade/`; report faults to the Lead.
+6. Run `ab skills upgrade --check`, commit, and run `ab verify`.
+   In your report, list each file's decisions (kept, adopted, moved) and any semantic risks.
 
 ## PR Comments (forge repos)
 

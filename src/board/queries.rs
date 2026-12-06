@@ -6,6 +6,7 @@ use rusqlite::{OptionalExtension, Row, Transaction, params};
 use uuid::Uuid;
 
 use crate::config::TicketsConfig;
+use crate::fnv::Fnv1a128;
 use crate::tickets::intake::{format_intake_ready_body, is_ticket_ready_eligible_fields};
 
 use super::{
@@ -4029,62 +4030,6 @@ impl Board {
             turns_digest: turns_h.finish(),
             user_cursors_digest: cursors_h.finish(),
         })
-    }
-}
-
-struct Fnv1a128(u128);
-
-impl Fnv1a128 {
-    const OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
-    const PRIME: u128 = 0x0000000001000000000000000000013b;
-
-    fn new() -> Self {
-        Self(Self::OFFSET_BASIS)
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u128::from(b);
-            self.0 = self.0.wrapping_mul(Self::PRIME);
-        }
-    }
-
-    fn hash_u8(&mut self, v: u8) {
-        self.write(&[v]);
-    }
-
-    fn hash_i64(&mut self, v: i64) {
-        self.write(&v.to_le_bytes());
-    }
-
-    fn hash_opt_i64(&mut self, v: Option<i64>) {
-        match v {
-            Some(n) => {
-                self.hash_u8(1);
-                self.hash_i64(n);
-            }
-            None => self.hash_u8(0),
-        }
-    }
-
-    fn hash_str(&mut self, s: &str) {
-        let len = s.len() as u64;
-        self.write(&len.to_le_bytes());
-        self.write(s.as_bytes());
-    }
-
-    fn hash_opt_str(&mut self, s: Option<&str>) {
-        match s {
-            Some(v) => {
-                self.hash_u8(1);
-                self.hash_str(v);
-            }
-            None => self.hash_u8(0),
-        }
-    }
-
-    fn finish(self) -> u128 {
-        self.0
     }
 }
 

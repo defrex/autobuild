@@ -65,6 +65,24 @@ Before dispatching it:
 3. **Integration children:** a ticket whose `parent_id` is an integration node builds against the parent's branch — start the parent build first, then `ab build start <id> --target ab/<parent>` (see Integration Branches).
 4. **Dispatch or park:** promote it in priority order (see Queue Promotion), or park work the user wants deferred with `ab ticket update <id> --status icebox` (parked tickets sync silently and never wake you).
 
+The exception is a `system` notice that opens with `Autobuild skill upgrade available`: it is not a ticket, so follow Skill Upgrades instead.
+
+## Skill Upgrades
+
+When `ab up` starts with an `ab` binary whose default skills differ from the baseline in `.agents/skills/.ab-pristine/`, it posts one `Autobuild skill upgrade available` notice to `#intake` (wake reason `skill_upgrade`).
+The notice names the version, the embedded-defaults fingerprint and the affected roles, and repeats these steps.
+You start the upgrade on your own: no user approval is needed, because merge gates and review still apply.
+
+1. Look for an open ticket titled `Upgrade Autobuild skills to …` (`ab ticket list`).
+   - If it already has a build, tell `@lead:<slug>` in `#build-<slug>` that the embedded defaults moved, to rerun `ab skills upgrade` and to follow the refreshed procedure in `ab skills upgrade --ticket-body`.
+   - If it has no build, refresh it: `ab ticket update <id> --title "Upgrade Autobuild skills to <version>" --body "$(ab skills upgrade --ticket-body)"`.
+2. Otherwise file it: `ab ticket create "Upgrade Autobuild skills to <version>" --body "$(ab skills upgrade --ticket-body)" --status ready`.
+   The body carries the whole procedure for the Lead, `reconciler` and `code-reviewer`.
+3. Start its build under your normal queue judgment (`normal` priority), or park it with `--status icebox`.
+   The notice is not reposted for the same embedded defaults.
+4. Land it like any other build; it skips acceptance testing unless the Lead judged a change risky.
+   Add a Briefing `FYI` only if the merge request says `reconciler` resolved conflicts (name the roles, link the build).
+
 ## Health Check
 
 A `director` wake with reason `health_check` (no message) means Autobuild's periodic check fired.

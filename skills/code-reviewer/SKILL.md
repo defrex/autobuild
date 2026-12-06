@@ -17,6 +17,8 @@ You are read-only — do not modify files or commit changes.
    - Missing or weak tests (or weakened existing assertions)
    - Scope drift outside the ticket/plan
    - Documentation updates when documented behavior changed
+   - **Skill-upgrade diffs** (`Upgrade Autobuild skills to …` builds): `ab skills upgrade --check` covers the mechanics, so review the meaning.
+     Look for customizations that reference renamed or removed commands, flags or sections; customization text that contradicts the new defaults; local policy lost in the merge; and repository-specific text left in upstream sections.
 3. Post a clear verdict (`APPROVED` or `CHANGES REQUESTED`) with exact file/line references and concrete fixes to `#build-<slug>` via `ab msg post build-<slug> "..."`.
 
 - **Ticket references:** in `#build-<slug>` reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.

@@ -37,6 +37,7 @@ Running `ab up` in a repository starts the local supervisor daemon over `.autobu
    - If `autobuild.toml` cannot be read, fails TOML parsing, or fails validation (including out-of-range timeouts or lease TTLs), the supervisor emits a deduplicated warning and continues running with the last known good `Config`. While the foreground TUI owns the terminal, all supervisor status and warning logs route to the in-memory ring buffer and `.autobuild/supervisor.log` (see [`design/interface.md`](interface.md) §3); in headless mode they are written to `stderr`.
    - Unknown keys in `autobuild.toml` (including legacy Autobuild 1.x keys/sections) remain non-fatal and emit deterministic, deduplicated warnings with targeted 1.x → 2.0 migration hints. Removed Web UI keys (`[ui].enabled`, `[ui].web`, `[ui].host`, `[ui].port`) are accepted with any value, ignored, and warned about the same way (the Web UI is not included in Autobuild 2.0). Key CLI entry points (`ab init`, `ab status`, `ab verify`, `ab build start`, and `ab ui` when not dumping a frame) print them to `stderr` in human mode (suppressed in `--json` mode so JSON `stdout` stays valid). The supervisor logs them via its log sink on startup and hot-reload, deduplicated by the active warning set so unchanged warnings are not re-emitted across unrelated config edits or parse-error recoveries.
    - If `autobuild.toml` is deleted, the supervisor falls back to `Config::default()`, clears tracked config warnings, and re-reloads if the file is later recreated.
+5. **Skill upgrade detection ([ADR 017](../decisions/017-skill-upgrades.md) §4.1):** Once per startup, after the startup finalizer pass (so an upgrade build that just landed is not reported as pending), the supervisor compares the embedded default skills with the pristine baseline in the main checkout and posts one `#intake` notice per embedded distribution when they differ. The write is fenced by the supervisor holder, deduplicated by distribution fingerprint, cleared only when detection positively finds the baseline current, and fails closed on any path fault. It never fails startup. Only configuration hot-reloads: replacing the `ab` binary needs an `ab up` restart before the new defaults are detected. See §4 "Detection in `ab up`".
 
 ### Messages Arriving Mid-Turn
 A coordinator (`director` or `lead:<slug>`) can receive a new message while one of its turns is already running. See [`decisions/011-mid-turn-messages.md`](../decisions/011-mid-turn-messages.md).
@@ -427,7 +428,7 @@ The repository declares deterministic verification command(s) in `autobuild.toml
 
 ### Skill Upgrades (`ab skills upgrade`)
 
-Specified by [ADR 017](../decisions/017-skill-upgrades.md). `ab skills upgrade` merges the embedded default skills into the vendored ones. `ab skills upgrade --check` validates the result. Both run on the Git toplevel of the current directory: a linked build worktree, or the main checkout. Artifacts and retained merge evidence always go under the **main** checkout's `.autobuild/` (reserved local state, ADR 014). The command never invokes an agent and never touches the Board.
+Specified by [ADR 017](../decisions/017-skill-upgrades.md). `ab skills upgrade` merges the embedded default skills into the vendored ones. `ab skills upgrade --check` validates the result. Both run on the Git toplevel of the current directory: a linked build worktree, or the main checkout. Artifacts and retained merge evidence always go under the **main** checkout's `.autobuild/` (reserved local state, ADR 014). The command never invokes an agent and never touches the Board; only `ab up` detection (below) writes Board state for skill upgrades.
 
 #### Baseline and path safety
 
@@ -640,6 +641,24 @@ It is read-only and exits 1 on any violation. `--json` prints `{ ok, root, viola
 4. An optional rerun of `ab skills upgrade` retires the evidence. The record also goes away once the worktree is removed and a later upgrade prunes it.
 
 In a resolved upgrade worktree, edits to that skill outside the hunks or the customization section fail `--check`. Other skill edits belong in a separate build.
+
+#### Detection in `ab up` (ADR 017 §4.1)
+
+`Supervisor::startup` runs detection once, after the startup finalizer pass and before the first dispatch. Any future binary-reload path should call the same hook (`notify_skill_upgrade_if_pending`). There is none today, so a replaced `ab` binary needs an `ab up` restart.
+
+- **Detection** is read-only and reuses `--check` rule 3 on the main checkout. A distributed role whose live and baseline directories are both absent is skipped, so a repository that never vendored skills gets no notice. A role with no baseline file at all is `no baseline`; any other mismatch (changed, partly missing or extra files) is `baseline differs`. Any path fault (a symlinked `.agents`, `.agents/skills`, `.ab-pristine`, role directory, nested directory or leaf, or an I/O error) is a fault, never "current".
+- **Notice.** When roles drift, the supervisor posts one `system` message to `#intake` that opens with `Autobuild skill upgrade available`. It names the `ab` version, the full embedded-distribution fingerprint and the affected roles, and carries the Director's whole procedure: find or file the `Upgrade Autobuild skills to <version>` ticket with `--body "$(ab skills upgrade --ticket-body)"`, start it under normal queue judgment, and add a Briefing `FYI` only when `reconciler` resolved conflicts. It says it is not a ticket, because a pre-upgrade Director skill reads `#intake` as ticket notices. Mentions in the body are suppressed, and the Director wake reason is `skill_upgrade`.
+- **Deduplication.** The notice and its `skill_upgrade_notices` row (keyed by `SkillDistribution::fingerprint`, FNV-1a-128 over every length-prefixed skill, path and byte) commit in one transaction, so restarts never repost for the same embedded defaults. A new embedded set posts again even while an older upgrade is pending; the Director folds it into the open ticket. Rows are cleared only when detection finds every role current, so the next stale baseline notifies again. There is no automatic reminder after an upgrade ticket is abandoned (iceboxed, closed or aborted) for the same embedded defaults.
+- **Fencing.** Both the post and the clear check the supervisor holder inside their `BEGIN IMMEDIATE` transaction (`supervisor_guard_tx`). A supervisor that lost its lease writes and clears nothing.
+- **Log lines.** `[ab up] skill upgrade pending (<roles>); posted #intake notice #N`, `… already notified`, `[ab up] skill upgrade notice fenced: skipped`, `[ab up] skill upgrade detection fault: <err>`, and a line when stale rows are cleared. Nothing is logged when current with nothing to clear.
+
+**`ab skills upgrade --ticket-body`** prints the version-matched upgrade ticket body for the current tree (read-only: it writes no file and never opens the Board; `--json` prints `{ version, fingerprint, roles: [{ skill, kind }], body }`; a path fault exits non-zero; it conflicts with `--check`). The body is one embedded template (`src/skill_upgrade/upgrade_procedure.md`) and is the single source of truth for the procedure:
+
+- `## Lead procedure`: the Lead runs `ab skills upgrade --json` itself and commits the deterministic outcomes before any write-access specialist runs (an explicit exception to "never implement the code yourself"), reading the JSON even on a non-zero exit. It then escalates `blocked` files, hands `conflicted` files to `reconciler`, requires `--check` and a passing `ab verify`, runs `code-reviewer`, and skips acceptance unless a change looks risky.
+- `## Reconciler handoff`: the resolution contract above, including R9 (the customization exemption needs the heading in a clean segment) and the keep-local case (copy `incoming` to `pristine_path` before rerunning).
+- `## Code review`: semantic checks that `--check` cannot do.
+
+The procedure ships in the binary because the live skills are pre-upgrade by definition: the first upgrade must work for a Director, Lead, `reconciler` and `code-reviewer` whose vendored skills predate these instructions. The canonical skills summarize it and point at `--ticket-body`.
 
 ---
 

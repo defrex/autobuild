@@ -1328,10 +1328,17 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         }
 
         Commands::Skills {
-            cmd: SkillsCmd::Upgrade { check },
+            cmd: SkillsCmd::Upgrade { check, ticket_body },
         } => {
             let cwd = std::env::current_dir()?;
-            if check {
+            if ticket_body {
+                let out = svc.skills_ticket_body(&cwd)?;
+                if cli_json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", out.body);
+                }
+            } else if check {
                 let report = svc.skills_check(&cwd)?;
                 if cli_json {
                     print_json(&report)?;
