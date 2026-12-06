@@ -18,6 +18,7 @@ commands = [
   "cargo fmt --check",
   "cargo clippy --all-targets -- -D warnings",
   "cargo test",
+  "cd packages/website && bun install --frozen-lockfile && bun test && bun run build",
 ]
 
 [roles.default]
