@@ -396,13 +396,8 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn director_skill_copies_match_and_document_briefing_repo_agnostically() {
+    fn director_skill_documents_briefing_repo_agnostically() {
         let canonical = include_str!("../skills/director/SKILL.md");
-        let vendored = include_str!("../.agents/skills/ab-director/SKILL.md");
-        assert_eq!(
-            canonical, vendored,
-            "skills/director/SKILL.md and .agents/skills/ab-director/SKILL.md must stay byte-for-byte identical"
-        );
 
         assert!(canonical.contains("NEEDS YOUR INPUT"));
         assert!(canonical.contains("FYI"));
@@ -519,13 +514,8 @@ mod tests {
     }
 
     #[test]
-    fn lead_skill_copies_match_and_document_midturn_check() {
+    fn lead_skill_documents_midturn_check() {
         let canonical = include_str!("../skills/lead/SKILL.md");
-        let vendored = include_str!("../.agents/skills/ab-lead/SKILL.md");
-        assert_eq!(
-            canonical, vendored,
-            "skills/lead/SKILL.md and .agents/skills/ab-lead/SKILL.md must stay byte-for-byte identical"
-        );
 
         assert_midturn_check_documented(canonical, "lead");
         assert!(canonical.contains("before posting your merge request to `#merges`"));
@@ -547,29 +537,13 @@ mod tests {
     }
 
     #[test]
-    fn specialist_skill_copies_match_and_document_scratch_root_guidance() {
-        let pairs = [
-            (
-                "planner",
-                include_str!("../skills/planner/SKILL.md"),
-                include_str!("../.agents/skills/ab-planner/SKILL.md"),
-            ),
-            (
-                "coder",
-                include_str!("../skills/coder/SKILL.md"),
-                include_str!("../.agents/skills/ab-coder/SKILL.md"),
-            ),
-            (
-                "tester",
-                include_str!("../skills/tester/SKILL.md"),
-                include_str!("../.agents/skills/ab-tester/SKILL.md"),
-            ),
+    fn specialist_skills_document_scratch_root_guidance() {
+        let skills = [
+            ("planner", include_str!("../skills/planner/SKILL.md")),
+            ("coder", include_str!("../skills/coder/SKILL.md")),
+            ("tester", include_str!("../skills/tester/SKILL.md")),
         ];
-        for (role, canonical, vendored) in pairs {
-            assert_eq!(
-                canonical, vendored,
-                "skills/{role}/SKILL.md and its vendored copy must stay byte-for-byte identical"
-            );
+        for (role, canonical) in skills {
             assert_eq!(Some(canonical), default_skill_content(role));
             for phrase in [
                 "AB_REPO_ROOT=\"$PWD\" ab init",
@@ -713,40 +687,27 @@ mod tests {
     #[test]
     fn specialist_forge_sops_gate_on_assignment_or_repo_state_not_prompt_section() {
         let specialists = [
-            (
-                "coder",
-                include_str!("../skills/coder/SKILL.md"),
-                include_str!("../.agents/skills/ab-coder/SKILL.md"),
-            ),
-            (
-                "reconciler",
-                include_str!("../skills/reconciler/SKILL.md"),
-                include_str!("../.agents/skills/ab-reconciler/SKILL.md"),
-            ),
+            ("coder", include_str!("../skills/coder/SKILL.md")),
+            ("reconciler", include_str!("../skills/reconciler/SKILL.md")),
         ];
-        for (role, canonical, vendored) in specialists {
-            for (copy, skill) in [("product", canonical), ("vendored", vendored)] {
-                for phrase in [
-                    "ab build show <slug>",
-                    "`pr:`",
-                    "[forge] provider",
-                    "autobuild.toml",
-                    "assignment",
-                    "`Forge:`",
-                    "keep the build local",
-                    "git push --force-with-lease origin ab/<slug>",
-                ] {
-                    assert!(
-                        skill.contains(phrase),
-                        "{copy} {role} skill missing `{phrase}`"
-                    );
-                }
-                assert!(
-                    !skill.contains("## Forge"),
-                    "{copy} {role} skill must not gate on a `## Forge` prompt section"
-                );
-                assert_forge_sop_repo_agnostic(role, skill);
+        for (role, skill) in specialists {
+            for phrase in [
+                "ab build show <slug>",
+                "`pr:`",
+                "[forge] provider",
+                "autobuild.toml",
+                "assignment",
+                "`Forge:`",
+                "keep the build local",
+                "git push --force-with-lease origin ab/<slug>",
+            ] {
+                assert!(skill.contains(phrase), "{role} skill missing `{phrase}`");
             }
+            assert!(
+                !skill.contains("## Forge"),
+                "{role} skill must not gate on a `## Forge` prompt section"
+            );
+            assert_forge_sop_repo_agnostic(role, skill);
         }
         let reconciler = include_str!("../skills/reconciler/SKILL.md");
         assert!(reconciler.contains("do not force it; report to the Lead"));
@@ -763,99 +724,28 @@ mod tests {
         // pins the prompt-side assumption this gate rests on.
     }
 
-    /// Every role's repo-vendored copy (`.agents/skills/ab-<role>`) stays byte-for-byte equal to
-    /// the shipped canonical skill (`skills/<role>`), which is what `default_skill_content` embeds.
     #[test]
-    fn all_skill_copies_match_canonical() {
-        let vendored = [
-            (
-                "director",
-                include_str!("../.agents/skills/ab-director/SKILL.md"),
-            ),
-            ("lead", include_str!("../.agents/skills/ab-lead/SKILL.md")),
-            (
-                "planner",
-                include_str!("../.agents/skills/ab-planner/SKILL.md"),
-            ),
-            (
-                "plan-reviewer",
-                include_str!("../.agents/skills/ab-plan-reviewer/SKILL.md"),
-            ),
-            ("coder", include_str!("../.agents/skills/ab-coder/SKILL.md")),
-            (
-                "code-reviewer",
-                include_str!("../.agents/skills/ab-code-reviewer/SKILL.md"),
-            ),
-            (
-                "tester",
-                include_str!("../.agents/skills/ab-tester/SKILL.md"),
-            ),
-            (
-                "reconciler",
-                include_str!("../.agents/skills/ab-reconciler/SKILL.md"),
-            ),
-        ];
-        let roles: Vec<&str> = vendored.iter().map(|(r, _)| *r).collect();
-        assert_eq!(roles, ALL_ROLES, "cover every role");
-        for (role, copy) in vendored {
-            assert_eq!(
-                Some(copy),
-                default_skill_content(role),
-                "skills/{role}/SKILL.md and .agents/skills/ab-{role}/SKILL.md must stay byte-for-byte identical"
-            );
-        }
-    }
-
-    #[test]
-    fn all_role_skills_document_ticket_links_and_stay_synced() {
+    fn all_role_skills_document_ticket_links() {
         let skills = [
-            (
-                "director",
-                include_str!("../skills/director/SKILL.md"),
-                include_str!("../.agents/skills/ab-director/SKILL.md"),
-            ),
-            (
-                "lead",
-                include_str!("../skills/lead/SKILL.md"),
-                include_str!("../.agents/skills/ab-lead/SKILL.md"),
-            ),
-            (
-                "planner",
-                include_str!("../skills/planner/SKILL.md"),
-                include_str!("../.agents/skills/ab-planner/SKILL.md"),
-            ),
+            ("director", include_str!("../skills/director/SKILL.md")),
+            ("lead", include_str!("../skills/lead/SKILL.md")),
+            ("planner", include_str!("../skills/planner/SKILL.md")),
             (
                 "plan-reviewer",
                 include_str!("../skills/plan-reviewer/SKILL.md"),
-                include_str!("../.agents/skills/ab-plan-reviewer/SKILL.md"),
             ),
-            (
-                "coder",
-                include_str!("../skills/coder/SKILL.md"),
-                include_str!("../.agents/skills/ab-coder/SKILL.md"),
-            ),
+            ("coder", include_str!("../skills/coder/SKILL.md")),
             (
                 "code-reviewer",
                 include_str!("../skills/code-reviewer/SKILL.md"),
-                include_str!("../.agents/skills/ab-code-reviewer/SKILL.md"),
             ),
-            (
-                "tester",
-                include_str!("../skills/tester/SKILL.md"),
-                include_str!("../.agents/skills/ab-tester/SKILL.md"),
-            ),
-            (
-                "reconciler",
-                include_str!("../skills/reconciler/SKILL.md"),
-                include_str!("../.agents/skills/ab-reconciler/SKILL.md"),
-            ),
+            ("tester", include_str!("../skills/tester/SKILL.md")),
+            ("reconciler", include_str!("../skills/reconciler/SKILL.md")),
         ];
         assert_eq!(skills.len(), ALL_ROLES.len());
-        for (role, canonical, vendored) in skills {
-            assert_eq!(
-                canonical, vendored,
-                "skills/{role}/SKILL.md and its vendored copy must stay byte-for-byte identical"
-            );
+        let roles: Vec<&str> = skills.iter().map(|(r, _)| *r).collect();
+        assert_eq!(roles, ALL_ROLES, "cover every role");
+        for (role, canonical) in skills {
             assert_eq!(Some(canonical), default_skill_content(role));
             assert!(
                 canonical.contains("`[<id>](ticket:<id>)`"),
@@ -863,7 +753,7 @@ mod tests {
             );
             assert_forge_sop_repo_agnostic(role, canonical);
         }
-        for (role, canonical, _) in &skills[..2] {
+        for (role, canonical) in &skills[..2] {
             for phrase in [
                 "## Ticket References",
                 "`[<id>: <short title>](ticket:<id>)`",
@@ -877,10 +767,75 @@ mod tests {
                 );
             }
         }
-        for (role, canonical, _) in &skills[2..] {
+        for (role, canonical) in &skills[2..] {
             assert!(
                 canonical.contains("in `#build-<slug>` reports"),
                 "{role} skill must scope ticket links to build reports"
+            );
+        }
+    }
+
+    /// ADR 017 §3: the one-line merge note every canonical skill carries right after its
+    /// frontmatter. Promote out of `cfg(test)` once upgrade code (`ab skills upgrade --check`)
+    /// needs it.
+    const SKILL_MERGE_NOTE: &str = "<!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in \"## Repository Customizations\" at the end of this file; change the text above it only to deliberately change a default. -->";
+
+    /// ADR 017 §3: the customization slot every canonical skill ends with, from its heading to
+    /// the end of the file. Repositories add their policy below the placeholder.
+    const SKILL_CUSTOMIZATIONS_SECTION: &str = "## Repository Customizations\n\nThis section holds this repository's policy for this role.\nWhere it conflicts with the defaults above, this section takes precedence.\n";
+
+    /// ADR 017 §3: every shipped skill keeps the merge-friendly contract (merge note right after
+    /// the frontmatter, `## Repository Customizations` placeholder as the last section) so
+    /// three-way skill upgrades rarely conflict. See `skills/README.md`.
+    #[test]
+    fn canonical_skills_are_merge_friendly() {
+        for &role in ALL_ROLES {
+            let skill = default_skill_content(role).unwrap();
+            let after_open = skill
+                .strip_prefix("---\n")
+                .unwrap_or_else(|| panic!("{role} skill must open with frontmatter"));
+            let close = after_open
+                .find("\n---\n")
+                .unwrap_or_else(|| panic!("{role} skill frontmatter must close"));
+            let frontmatter = &after_open[..close];
+            assert!(
+                frontmatter
+                    .lines()
+                    .any(|line| line == format!("name: ab-{role}")),
+                "{role} skill frontmatter must name `ab-{role}`"
+            );
+            let body = &after_open[close + "\n---\n".len()..];
+            assert!(
+                body.starts_with(&format!("{SKILL_MERGE_NOTE}\n")),
+                "{role} skill must carry the merge note on the line right after its frontmatter"
+            );
+            assert!(
+                skill.ends_with(&format!("\n\n{SKILL_CUSTOMIZATIONS_SECTION}")),
+                "{role} skill must end with the unedited `## Repository Customizations` placeholder"
+            );
+
+            let mut in_fence = false;
+            let mut headings = Vec::new();
+            for line in body.lines() {
+                if line.trim_start().starts_with("```") {
+                    in_fence = !in_fence;
+                } else if !in_fence && line.starts_with('#') {
+                    headings.push(line);
+                }
+            }
+            assert!(!in_fence, "{role} skill has an unclosed code fence");
+            assert_eq!(
+                headings.last(),
+                Some(&"## Repository Customizations"),
+                "{role} skill: `## Repository Customizations` must be the last section"
+            );
+            assert_eq!(
+                headings
+                    .iter()
+                    .filter(|h| **h == "## Repository Customizations")
+                    .count(),
+                1,
+                "{role} skill must have exactly one `## Repository Customizations` heading"
             );
         }
     }
