@@ -76,7 +76,7 @@ Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]` so unknown keys r
 - **`.claude/skills/ab-*` symlink sync & 1.x skill detection in `ab init` *(shipped)*:** `ab init` now syncs relative `.claude/skills/ab-*` symlinks whenever `.claude` exists or any configured role uses `runner = "claude"`, and emits non-fatal warnings when leftover 1.x `ab-*` skills or `.ab-pristine/` are detected.
 
 ### Larger design items (`[OPEN]`)
-- **Repo-specific skill customization vs. `ab init --overwrite-skills`:** Editing `.agents/skills/ab-director/SKILL.md` or `ab-tester/SKILL.md` directly puts repo policies at risk of being overwritten on future `ab init --overwrite-skills` upgrades. Need a clean pattern (either keeping repo policies in `AGENTS.md` / repo-local skills loaded alongside product skills, or supporting an append/override convention in `src/skills.rs`).
+- **Repo-specific skill customization vs. `ab init --overwrite-skills` *(decided, ADR 017)*:** Editing `.agents/skills/ab-director/SKILL.md` or `ab-tester/SKILL.md` directly puts repo policies at risk of being overwritten on future `ab init --overwrite-skills` upgrades. Decided in [ADR 017](../decisions/017-skill-upgrades.md): pristine baseline + three-way merge, as in 1.x.
 - **Native path-scoped & parallel `[verify]` steps:** Multi-language monorepos benefit from path filters and parallel check groups without hand-rolling wrapper scripts.
 - **Runner fallback / `alternates` *(decided, ADR 009)*:** Replaced by Director-driven `ab runner override`s plus a deterministic `[director.fallback]`; tracked in T-29.
 - **Built-in 1.x → 2.0 upgrade skill (and optional ticket importer):** Ship a dedicated skill once we have data from 2–3 real repo upgrades.

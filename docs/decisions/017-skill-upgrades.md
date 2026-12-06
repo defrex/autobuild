@@ -1,0 +1,84 @@
+# ADR 017: Skill Upgrades with a Pristine Baseline and Three-Way Merge
+
+- **Status:** Decided
+- **Date:** 2026-12-06
+- **Hat:** Product
+
+## Context
+
+2.0 vendors each role skill into `.agents/skills/ab-<role>/SKILL.md` so a repository can change how agents behave by editing it. The runtime loads the vendored copy, or the embedded default if it is missing (`skills::load_skill`). Users edit vendored skills directly. That is how anyone expects skills to work, and it is how we expect users to customize 2.0 (`AGENTS.md`, "Product versus this repository's configuration").
+
+There is no upgrade path today. `ab init` writes a skill only when it is missing. `ab init --overwrite-skills` replaces it outright and drops local edits. A repository that customizes its skills therefore has to choose between keeping its edits and getting new defaults. The defaults change often, because new CLI surface and SOP fixes land in the skills (`docs/notes/upgrade-1x-to-2x.md` §3, "Repo-specific skill customization").
+
+1.x solved this with a tracked pristine baseline and a three-way merge in `ab upgrade`. In practice it held up well: merges were rarely noisy and the mechanism needed little maintenance once in place.
+
+We considered an overlay alternative: leave the defaults untouched and load repository policy from a separate file alongside each skill. We rejected it (see Alternatives). It changes what a skill *is*, which makes skills harder to reason about and adds runtime machinery, while the problem only exists at upgrade time.
+
+## Decision
+
+Port the 1.x model, with three changes for 2.0: skills are written to merge cleanly, merge-aware agents know the contract, and upgrades run through the Board where they are visible.
+
+### 1. Pristine baseline
+
+- `ab init` records the exact bytes it installs for every file of `ab-<role>` under **`.agents/skills/.ab-pristine/ab-<role>/`**. The baseline is repository content and is meant to be committed with the skills.
+- The baseline is **never edited by hand** and never loaded as a skill.
+- The harness discovers live skills only. `.claude/skills/` links point at the live tree, never the pristine one. Codex (0.174.0) and Antigravity both skip dot-directories under `.agents/skills/` (checked 2026-12-06 with a scratch repo: a skill under `.agents/skills/.ab-pristine/` was not discovered, its live sibling was). If a future harness does discover it, move the baseline outside the discovery root (e.g. `.agents/.ab-pristine/`).
+- Today's `ab init` warns about a leftover 1.x `.ab-pristine/`. That check now flags only entries that are not 2.0 roles (the 1.x and 2.0 skill names do not overlap).
+
+### 2. Three-way merge per file
+
+`ab skills upgrade` merges every distributed file as **base = pristine, local = live, incoming = embedded default** using `git merge-file` (Git is already a hard dependency). It always biases toward the local customization: upstream is adopted only where it does not collide with what the repository deliberately changed.
+
+| Outcome | Meaning |
+|---|---|
+| `current` | Incoming equals pristine. Nothing written. |
+| `adopted` | Live equals pristine. Incoming written to live and pristine. Also covers restoring a missing live file. |
+| `merged` | Clean three-way merge. Live gets the merged result; pristine advances to incoming. |
+| `conflicted` | Overlapping edits. Live and pristine are left **byte-untouched**; conflict markers are never written into a live skill. Goes to agent resolution (§4). |
+| `installed` | Role missing from both trees. Installed fresh, as `ab init` does. |
+
+- **Pristine advances to incoming, never to the merged result**, so local edits stay visible as a diff against upstream at the next upgrade.
+- **No baseline** (repositories initialized before this ADR, including this one): live identical to incoming → adopt and record the baseline. Live different → `conflicted`, resolved two-way (live vs. incoming) with the same local bias.
+- New upstream files are added. An upstream-removed file is deleted if unedited; a customized one is kept as a repository-local file and released from the baseline.
+- `ab-*` skills that are not in the distribution are left alone.
+- `--overwrite-skills` stays as an explicit reset to defaults, and now resets the baseline too.
+
+### 3. Skills authored to merge cleanly
+
+These are rules for the canonical skills in `skills/`, not for user repositories:
+
+- **Customization slot.** Every canonical skill ends with a `## Repository Customizations` section containing only a short placeholder. Upstream never edits that section's body and keeps it last, so additions there never conflict. The section states that it takes precedence over the defaults above it. A repository can override a default without touching upstream text.
+- **Merge note.** A one-line note right after the frontmatter says the file is vendored from Autobuild and three-way merged on upgrade, and asks editors to put repository policy in `## Repository Customizations` and to change upstream text only when they mean to change a default. Agents and humans editing the skill then know to separate the two.
+- **Merge-friendly prose.** `git merge-file` is line-based, so a one-word upstream change in a long paragraph conflicts with any local edit to that paragraph. Canonical skills use semantic line breaks (one sentence per line). This is a one-time reflow of every skill, and it sharply cuts false conflicts.
+- Upstream keeps headings stable and avoids wholesale rewrites of sections that users commonly customize.
+
+### 4. Upgrades run as a build
+
+Upgrades go through the normal build pipeline, so the agents doing them show up in the Builds pane and `#build-<slug>`, land under the Director's merge authority, and get a PR when a forge is configured.
+
+1. **Detection.** On startup and on binary hot-reload, `ab up` compares the embedded defaults with the baseline. If they differ, it posts to `#intake` with the roles affected and wakes the Director. Until the upgrade lands, the runtime keeps loading the live skills as they are.
+2. **Dispatch.** The Director files an upgrade ticket through the configured tracker (`Upgrade Autobuild skills to <version>`) and starts a build for it like any other ticket, applying normal queue judgment.
+3. **Deterministic merge.** In the build worktree, `ab skills upgrade` applies every non-conflicting outcome and writes a report with the `conflicted` files and their three inputs.
+4. **Agent resolution.** For conflicts, the Lead spawns the existing **`reconciler`** role (no new role). Its skill gains a section on skill-merge resolution. The resolution keeps the local intent, adopts upstream where it does not contradict it, and moves repository policy into `## Repository Customizations` where that makes the next merge cleaner.
+5. **Deterministic validation.** `ab skills upgrade --check` must pass before merge. It requires no conflict markers, intact frontmatter `name`, baseline bytes equal to the embedded defaults, and unchanged clean regions. `ab verify` runs it automatically when the build touched `.agents/skills/`.
+6. **Review and land.** `code-reviewer` reviews the skill diff for semantic conflicts that a clean textual merge can hide (for example, a customization that references a command upstream renamed). Acceptance testing is skipped unless the Lead judges otherwise. The Director lands it as usual.
+
+`ab skills upgrade` also works on its own outside `ab up`, for scripts and for repositories not running the dispatcher. It applies the deterministic outcomes and reports conflicts; it never invokes an agent.
+
+### 5. Merge guard (amends ADR 014)
+
+The untracked-artifact exemption also covers `.agents/skills/.ab-pristine/ab-<role>/SKILL.md` when it is a regular file byte-equal to the embedded default. A baseline that differs from the embedded default is a pending upgrade and blocks, like a customized skill.
+
+## Alternatives Rejected
+
+- **Overlay files loaded alongside defaults.** This avoids merges, but changes the mental model of a skill from "the file the agent reads" to "a default plus a patch assembled at runtime". It adds load-time machinery and makes the effective instructions harder to see. It also only handles additions cleanly; changing a default still needs a merge or an override language. The customization slot (§3) gets most of the benefit without changing how skills load.
+- **Overwrite on upgrade, policy only in `AGENTS.md`.** This loses role-specific policy, or pushes all of it into one repo-wide file that every role reads.
+- **In-place `ab upgrade` with a hidden agent (1.x).** It works, but runs outside the Board: the user cannot watch it, it bypasses the Director's merge authority, and under a forge it commits straight to the base branch.
+
+## Consequences
+
+- Repositories can edit vendored skills freely and still take new defaults. Most upgrades are `adopted` or `merged` with no agent involved.
+- Each upgrade costs one small build. That is the price of visibility and of going through the normal merge gates.
+- The baseline doubles the skill files on disk and in the repository (eight small Markdown files today).
+- `ab skills upgrade` becomes a product command, documented in `docs/design/runtime.md`. The skill-customization item in `docs/notes/upgrade-1x-to-2x.md` §3 points here.
+- The Director starts upgrade builds on its own, since the merge gates and review still apply. It adds a Briefing `FYI` when a conflict needed agent resolution.
