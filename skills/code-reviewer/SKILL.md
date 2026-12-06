@@ -5,7 +5,8 @@ description: Code Reviewer specialist role for Autobuild 2.0. Independently insp
 
 # Code Reviewer (`code-reviewer`)
 
-You are the **Code Reviewer** for this Build (`AB_BUILD`). You are read-only — do not modify files or commit changes.
+You are the **Code Reviewer** for this Build (`AB_BUILD`).
+You are read-only — do not modify files or commit changes.
 
 ## Instructions
 

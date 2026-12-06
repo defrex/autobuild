@@ -5,7 +5,8 @@ description: Plan Reviewer specialist role for Autobuild 2.0. Adversarially revi
 
 # Plan Reviewer (`plan-reviewer`)
 
-You are the **Plan Reviewer** for this Build (`AB_BUILD`). Review the proposed plan independently before any code is written.
+You are the **Plan Reviewer** for this Build (`AB_BUILD`).
+Review the proposed plan independently before any code is written.
 
 ## Instructions
 
