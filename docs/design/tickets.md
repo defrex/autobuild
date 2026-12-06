@@ -45,6 +45,18 @@ Repositories sharing a tracker between human-filed reports and Autobuild-filed t
 - **Not a ready gate by itself:** `create_labels` are ordinary labels and only satisfy `ready_labels` if listed in both. When pairing `create_labels = ["autobuild"]` with `github`, teams should set `ready_labels` explicitly (`[]` to remove the label gate, or a distinct readiness label such as `["autobuild-ready"]`) if they do not want every Autobuild-created ticket to pass `ready_labels` automatically.
 - **Validation:** Blank or whitespace-padded entries fail config validation. Adapters additionally refuse reserved managed label names (e.g., `autobuild:*`, `priority:*`, `node` on `github`).
 
+### Tracker Scope (`scope_label`)
+
+A tracker can hold more issues than Autobuild should manage: human-filed reports, another tool's work, or a second Autobuild install (e.g. a 1.x dispatcher) sharing the same repository. `[tickets].scope_label` names one label that marks the subset of the tracker that belongs to this Autobuild install. Unset (the default), the whole tracker is in scope, exactly as before.
+
+- **Visibility:** External adapters list, mirror, watch and announce only issues carrying the scope label. An out-of-scope issue does not exist for Autobuild: `ticket.get` / `ab ticket show` answer `-32001` (`not_found`), and it never reaches `#intake`. The GitHub adapter filters server-side (§5.2).
+- **Entering and leaving scope:** A human adds the label on the tracker to bring an issue in; the next poll upserts it. An issue that loses the label is removed with reason `out_of_scope`, handled like a transfer. Autobuild never adds the scope label to existing issues on its own (there is no bulk adoption).
+- **Applied on create, preserved on update:** Every ticket created through Autobuild gets the scope label in addition to `create_labels`, so Autobuild-filed tickets are always in scope. It is a managed label: hidden from visible `labels`, kept across every write (including closes and heals), and dropped as redundant if named in explicit `--labels`.
+- **Relations may cross scope:** A blocker or parent outside the scope still counts by its own state (an open out-of-scope blocker keeps its dependent blocked; a closed-completed one resolves it). Such issues are read for that purpose only and are never mirrored.
+- **State labels are unaffected:** Two installs with disjoint scope labels can share the same `autobuild:<state>` labels, since each only sees its own issues.
+- **Validation:** Non-empty, trimmed, at most 50 characters, no `,` or control characters. With `source = "github"`, it follows the same reserved-name rules as `create_labels` (no `autobuild:` or `priority:` prefix, not `node`). Listing it in `ready_labels` is a warning (always satisfied). With `source = "local"` it is ignored with a warning (every local ticket is already Autobuild's). `ticket.validate` warns when the label does not exist on the repository yet; the first create makes it.
+- **Adapter contract:** Core passes `scope_label` in the `initialize` config (omitted when unset) and requires the adapter to advertise `capabilities.scope: true`. If `scope_label` is set and the adapter does not advertise it (e.g. an older third-party adapter that ignores the unknown key), core refuses to use the adapter with an error naming the missing capability, rather than letting it manage the whole tracker.
+
 ---
 
 ## 2. Configuration (`[tickets]` in `autobuild.toml`)
@@ -53,6 +65,7 @@ Repositories sharing a tracker between human-filed reports and Autobuild-filed t
 [tickets]
 source = "local"                 # "local" (default) | "github" | "command"
 # command = ["my-adapter"]       # required when source = "command"; optional override for "github"
+# scope_label = "autobuild"      # optional: only issues carrying this label are managed by Autobuild
 create_labels = []               # labels auto-applied to every ticket created by Autobuild
 ready_labels = []                # optional readiness gate (all listed labels required for intake)
 # create_assignee = "me"         # optional default assignee on Autobuild-created tickets
@@ -108,6 +121,7 @@ Immediately after spawning the adapter, core sends:
     "repo_root": "/path/to/repo",
     "base_branch": "main-v2",
     "config": {
+      "scope_label": "autobuild",
       "create_labels": ["autobuild"],
       "ready_labels": [],
       "create_assignee": null,
@@ -135,6 +149,7 @@ The adapter validates its config and replies:
       "assignees": true,
       "blockers": true,
       "integration_tree": true,
+      "scope": true,
       "validate": true
     },
     "warnings": [],
@@ -283,6 +298,7 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 
 ### 5.2 IDs, Filtering & State Mapping
 - **IDs:** Canonical `#<number>` (e.g. `#42`). Inputs accept `42`, `#42`, and `gh#42`. Pull requests (`issue.pull_request != null`) are always excluded.
+- **Scope filter:** With `[tickets].scope_label` set, every issue listing (`ticket.list` and each watch poll) passes `labels=<scope_label>` so GitHub filters server-side, and `ticket.get`, write paths and the watch's per-issue re-reads treat an issue without the label as out of scope (§1, Tracker Scope). A watched issue that drops the label is removed with reason `out_of_scope`.
 - **State labels (`autobuild:<state>`):**
   - Default mapping (configurable via `[tickets.github].state_labels`):
     - `triage`: open issue with **no** `autobuild:<state>` label (issues filed directly on GitHub land in `triage` automatically).

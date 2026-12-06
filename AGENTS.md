@@ -19,8 +19,23 @@ Read only what your task touches. Every doc uses `[OPEN]` to mark unresolved des
 
 1. **Decide and document first.** Before filing implementation tickets, design changes are settled in `docs/` (resolving `[OPEN]` sections and adding or updating ADRs) and committed to `main-v2`.
 2. **Keep docs modular and current.** Each subsystem lives in its own focused file under `docs/design/` so agents do not have to load or merge-conflict on a monolithic spec. Implementation changes that alter documented behavior update the matching doc in the same change.
-3. **Respect the product/repo boundary.** Product code and shipped skills must never hardcode repository-specific policies, trackers, or verify scripts.
+3. **Respect the product/repo boundary.** Every change wears one of two hats; see below.
 4. **Name the product consistently.** Write `Autobuild` (one word) in prose and `autobuild` in code, paths, and config.
+
+## Product versus this repository's configuration
+
+Autobuild builds Autobuild, so every ticket, spec, plan and design conversation must say which hat the work wears:
+
+- **The product**: what ships to every Autobuild user. `src/`, `crates/`, `tests/`, `npm/`, the canonical skills in `skills/`, and `docs/`. Nothing here may encode this repository's specifics: its tracker, labels, verify commands, branch habits, or merge policy.
+- **This repository's configuration**: how we run Autobuild on Autobuild. `autobuild.toml`, this `AGENTS.md` / `CLAUDE.md`, the installed skills in `.agents/skills/` (linked from `.claude/skills/`), repo-only skills such as `release`, `scripts/`, and the setup of our GitHub repository (labels, issues, branch protection).
+
+2.0 keeps the product's own opinions light and puts them in skills wherever it can, so users change behavior by editing an installed skill or asking an agent to work differently. That makes the line easy to blur:
+
+- Editing `skills/<role>/` changes the default every user gets (product). Editing `.agents/skills/ab-<role>/` changes only how agents behave here (repo).
+- A product feature that we also want to use here usually needs both: a generic, configurable product change, then a separate repo change that turns it on (an `autobuild.toml` setting, relabelled issues).
+- Prefer a skill over core code for policy a user might reasonably want to change. Put it in core only when it needs a deterministic guarantee (state, gating, plumbing).
+
+Name the hat in the ticket title or first line of the spec (`Product:` / `Repo:`). If it is unclear when work starts, ask (an escalation in a build, a question to the user in a session) rather than guessing.
 
 ## Tight loop / design sessions
 
