@@ -2225,3 +2225,140 @@ fn ab_spawn_resume_precheck_honours_board_runner_overrides() {
         }
     }
 }
+
+/// One `ab up` start/stop cycle (startup, then an immediate shutdown that releases the lease
+/// without dispatching), returning the supervisor log lines.
+#[cfg(target_os = "linux")]
+fn startup_cycle(root: &Path) -> Vec<String> {
+    use autobuild::supervisor::{SupervisorLogBuffer, SupervisorLogSink};
+    use std::sync::Arc;
+    let buffer = Arc::new(SupervisorLogBuffer::new(500));
+    let sink = SupervisorLogSink::buffered(Arc::clone(&buffer), root.join("supervisor-test.log"));
+    let mut sup = Supervisor::with_log_sink(root.to_path_buf(), Config::load(root).unwrap(), sink);
+    sup.startup().unwrap();
+    sup.shutdown_signal().trigger(CancelReason::Shutdown);
+    sup.run().unwrap();
+    buffer.snapshot().into_iter().map(|e| e.message).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn skill_upgrade_notices(root: &Path) -> (Vec<String>, usize) {
+    let b = Board::open_and_init(&board_db_path(root)).unwrap();
+    let bodies = b
+        .read_messages(Some("intake"), None, None, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.body.starts_with("Autobuild skill upgrade available"))
+        .map(|m| m.body)
+        .collect();
+    let wakes: usize = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE target = 'director' AND reason = 'skill_upgrade'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap() as usize;
+    (bodies, wakes)
+}
+
+/// ADR 017 §4.1: `ab up` startup posts one `#intake` notice per embedded distribution when the
+/// baseline is stale, dedupes across restarts, clears when current, and never fails startup.
+#[cfg(target_os = "linux")]
+#[test]
+fn startup_posts_one_skill_upgrade_notice_and_dedupes_across_restarts() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    init_repo(&root, "base_branch = \"main-v2\"\n");
+    Service::for_repo(root.clone(), "director".into(), None)
+        .unwrap()
+        .init(false)
+        .unwrap();
+
+    // Fresh `ab init`: baseline current, no notice.
+    let logs = startup_cycle(&root);
+    assert!(
+        !logs.iter().any(|l| l.contains("skill upgrade")),
+        "{logs:?}"
+    );
+    assert_eq!(skill_upgrade_notices(&root), (vec![], 0));
+
+    // Stale lead baseline: exactly one notice and one `skill_upgrade` director wake.
+    let lead_base = root.join(".agents/skills/.ab-pristine/ab-lead/SKILL.md");
+    fs::write(&lead_base, "old lead\n").unwrap();
+    let logs = startup_cycle(&root);
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with("[ab up] skill upgrade pending (lead); posted #intake notice #")),
+        "{logs:?}"
+    );
+    let (bodies, wakes) = skill_upgrade_notices(&root);
+    assert_eq!((bodies.len(), wakes), (1, 1), "{bodies:?}");
+    assert!(
+        bodies[0].contains("`lead` (baseline differs)"),
+        "{}",
+        bodies[0]
+    );
+    assert!(bodies[0].contains(env!("CARGO_PKG_VERSION")));
+    assert!(bodies[0].contains(&autobuild::skills::SkillDistribution::embedded().fingerprint()));
+
+    // Restart: deduped.
+    let logs = startup_cycle(&root);
+    assert!(
+        logs.iter().any(|l| l.contains("already notified")),
+        "{logs:?}"
+    );
+    assert_eq!(skill_upgrade_notices(&root).0.len(), 1);
+    assert_eq!(skill_upgrade_notices(&root).1, 1);
+
+    // Symlinked skills tree: startup still succeeds, the fault is logged, nothing posted.
+    let agents = root.join(".agents");
+    let moved = repo.path().join("agents-real");
+    fs::rename(&agents, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &agents).unwrap();
+    let logs = startup_cycle(&root);
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with("[ab up] skill upgrade detection fault:")),
+        "{logs:?}"
+    );
+    fs::remove_file(&agents).unwrap();
+    fs::rename(&moved, &agents).unwrap();
+    assert_eq!(skill_upgrade_notices(&root).0.len(), 1);
+
+    // Baseline restored: the dedupe row clears and nothing is posted.
+    fs::write(
+        &lead_base,
+        autobuild::skills::default_skill_content("lead").unwrap(),
+    )
+    .unwrap();
+    let logs = startup_cycle(&root);
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("cleared 1 skill upgrade notice")),
+        "{logs:?}"
+    );
+    let b = Board::open_and_init(&board_db_path(&root)).unwrap();
+    assert!(b.skill_upgrade_notice_fingerprints().unwrap().is_empty());
+    drop(b);
+
+    // Stale again: a new notice.
+    fs::write(&lead_base, "old lead\n").unwrap();
+    startup_cycle(&root);
+    assert_eq!(skill_upgrade_notices(&root).0.len(), 2);
+}
+
+/// A repository that never vendored skills gets no notice.
+#[cfg(target_os = "linux")]
+#[test]
+fn startup_without_a_skills_tree_posts_no_skill_upgrade_notice() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    init_repo(&root, "base_branch = \"main-v2\"\n");
+    let logs = startup_cycle(&root);
+    assert!(
+        !logs.iter().any(|l| l.contains("skill upgrade")),
+        "{logs:?}"
+    );
+    assert_eq!(skill_upgrade_notices(&root), (vec![], 0));
+}

@@ -10,6 +10,7 @@
 
 mod evidence;
 mod merge;
+pub mod procedure;
 #[cfg(test)]
 mod tests;
 
@@ -1304,6 +1305,132 @@ fn frontmatter_name(bytes: &[u8]) -> Result<Option<String>, &'static str> {
     Err("frontmatter is not closed with `---`")
 }
 
+/// Check rule 3: the baseline files under `base_dir` (`found`) equal the distributed `files`.
+fn baseline_violations(
+    base_dir: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+    found: &[(String, Vec<u8>)],
+) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    let found: BTreeMap<&str, &[u8]> = found
+        .iter()
+        .map(|(rel, b)| (rel.as_str(), b.as_slice()))
+        .collect();
+    for (rel, bytes) in files {
+        let path = format!("{base_dir}/{rel}");
+        match found.get(rel.as_str()) {
+            None => violations.push(Violation {
+                path,
+                rule: "baseline",
+                problem: "missing baseline".to_string(),
+            }),
+            Some(b) if *b != bytes.as_slice() => violations.push(Violation {
+                path,
+                rule: "baseline",
+                problem: "differs from embedded default".to_string(),
+            }),
+            Some(_) => {}
+        }
+    }
+    for rel in found.keys() {
+        if !files.contains_key(*rel) {
+            violations.push(Violation {
+                path: format!("{base_dir}/{rel}"),
+                rule: "baseline",
+                problem: "extra file".to_string(),
+            });
+        }
+    }
+    violations
+}
+
+/// How a role's pristine baseline differs from the distribution ([`pending_upgrade`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriftKind {
+    /// No baseline file exists for the role (e.g. skills vendored before ADR 017).
+    NoBaseline,
+    /// The baseline differs from the distribution (changed, missing or extra files).
+    Differs,
+}
+
+impl DriftKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoBaseline => "no_baseline",
+            Self::Differs => "differs",
+        }
+    }
+
+    /// Prose label for notices and ticket bodies.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoBaseline => "no baseline",
+            Self::Differs => "baseline differs",
+        }
+    }
+}
+
+/// A distributed skill whose baseline does not match the distribution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RoleDrift {
+    /// `ab-<role>`.
+    pub skill: String,
+    pub kind: DriftKind,
+}
+
+impl RoleDrift {
+    /// The role name without the `ab-` prefix.
+    pub fn role(&self) -> &str {
+        self.skill.strip_prefix("ab-").unwrap_or(&self.skill)
+    }
+}
+
+/// Read-only skill-upgrade detection (ADR 017 §4.1): the distributed skills whose pristine
+/// baseline under `root` differs from `dist` (check rule 3). An empty result means current.
+///
+/// - A role is skipped when both its live and baseline directories are absent, so a repository
+///   that never vendored skills is never flagged.
+/// - [`DriftKind::NoBaseline`] when the role has no baseline file at all; anything else
+///   (changed, partly missing, extra) is [`DriftKind::Differs`].
+/// - Fails closed: any [`PathFault`] (a symlinked `.agents`, `.agents/skills`, `.ab-pristine`,
+///   role directory, nested directory or leaf, or an I/O error) is an `Err`, never "current".
+pub fn pending_upgrade(root: &Path, dist: &SkillDistribution) -> Result<Vec<RoleDrift>> {
+    let root = canonical(root, "root")?;
+    let pristine_root = pristine_root_rel();
+    let fault = |fault: PathFault| anyhow::anyhow!("{fault}");
+    for shared in [".agents", LIVE_SKILLS_DIR, pristine_root.as_str()] {
+        skill_fs::probe_dir(&root, shared).map_err(fault)?;
+    }
+    let mut drift = Vec::new();
+    for skill in dist.skills() {
+        let files = dist.files(skill).expect("distributed skill");
+        let live_dir = format!("{LIVE_SKILLS_DIR}/{skill}");
+        let base_dir = format!("{pristine_root}/{skill}");
+        let live_state = skill_fs::probe_dir(&root, &live_dir).map_err(fault)?;
+        let base_state = skill_fs::probe_dir(&root, &base_dir).map_err(fault)?;
+        if live_state == DirNode::Absent && base_state == DirNode::Absent {
+            continue;
+        }
+        skill_fs::walk_files(&root, &live_dir).map_err(fault)?;
+        let found = skill_fs::walk_files(&root, &base_dir).map_err(fault)?;
+        let violations = baseline_violations(&base_dir, files, &found);
+        if violations.is_empty() {
+            continue;
+        }
+        let kind = if found.is_empty() {
+            DriftKind::NoBaseline
+        } else {
+            DriftKind::Differs
+        };
+        drift.push(RoleDrift {
+            skill: skill.to_string(),
+            kind,
+        });
+    }
+    Ok(drift)
+}
+
 /// Runs `ab skills upgrade --check` on `root` (read-only). `state_root` enables the
 /// clean-region rule against retained merge evidence.
 pub fn check(
@@ -1403,35 +1530,7 @@ pub fn check(
             }
             // 3. Baseline equals the distribution.
             if let Some(found) = &walks[1] {
-                let found: BTreeMap<&str, &[u8]> = found
-                    .iter()
-                    .map(|(rel, b)| (rel.as_str(), b.as_slice()))
-                    .collect();
-                for (rel, bytes) in files {
-                    let path = format!("{base_dir}/{rel}");
-                    match found.get(rel.as_str()) {
-                        None => violations.push(Violation {
-                            path,
-                            rule: "baseline",
-                            problem: "missing baseline".to_string(),
-                        }),
-                        Some(b) if *b != bytes.as_slice() => violations.push(Violation {
-                            path,
-                            rule: "baseline",
-                            problem: "differs from embedded default".to_string(),
-                        }),
-                        Some(_) => {}
-                    }
-                }
-                for rel in found.keys() {
-                    if !files.contains_key(*rel) {
-                        violations.push(Violation {
-                            path: format!("{base_dir}/{rel}"),
-                            rule: "baseline",
-                            problem: "extra file".to_string(),
-                        });
-                    }
-                }
+                violations.extend(baseline_violations(&base_dir, files, found));
             }
         }
     }

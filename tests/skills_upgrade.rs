@@ -395,3 +395,102 @@ fn init_with_options_returns_install_warnings_first() {
     assert!(!res.skills_installed.contains(&"ab-coder".to_string()));
     assert!(!outside.path().join("missing.md").exists());
 }
+
+/// Every file under `dir` (relative path → bytes), for read-only assertions.
+fn tree(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(dir: &Path, rel: &str, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for entry in rd {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let child = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if entry.file_type().unwrap().is_dir() {
+                walk(&entry.path(), &child, out);
+            } else {
+                out.insert(child, fs::read(entry.path()).unwrap_or_default());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, "", &mut out);
+    out
+}
+
+/// `ab skills upgrade --ticket-body` (ADR 017 §4): read-only, works with no Board, and prints
+/// the full procedure for the drifted roles.
+#[test]
+fn ticket_body_is_read_only_and_needs_no_board() {
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    autobuild::skills::install_default_skills(&root, false).unwrap();
+    fs::write(
+        root.join(".agents/skills/.ab-pristine/ab-lead/SKILL.md"),
+        "old lead\n",
+    )
+    .unwrap();
+    let before = tree(&root);
+    assert!(!root.join(".autobuild").exists());
+
+    let out = ab(&root, &root, &["skills", "upgrade", "--ticket-body"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let body = String::from_utf8_lossy(&out.stdout).into_owned();
+    let version = env!("CARGO_PKG_VERSION");
+    for needle in [
+        format!("`ab` {version}"),
+        "`lead` (baseline differs)".to_string(),
+        "## Lead procedure".to_string(),
+        "## Reconciler handoff".to_string(),
+        "## Code review".to_string(),
+    ] {
+        assert!(body.contains(&needle), "missing `{needle}`:\n{body}");
+    }
+
+    let out = ab(
+        &root,
+        &root,
+        &["skills", "upgrade", "--ticket-body", "--json"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json(&out);
+    assert_eq!(v["version"], version);
+    assert_eq!(
+        v["fingerprint"],
+        autobuild::skills::SkillDistribution::embedded().fingerprint()
+    );
+    assert_eq!(v["roles"][0]["skill"], "ab-lead");
+    assert_eq!(v["roles"][0]["kind"], "differs");
+    assert_eq!(v["roles"].as_array().unwrap().len(), 1);
+    assert_eq!(v["body"].as_str().unwrap(), body);
+
+    // Service path too; neither touched the tree nor created a Board.
+    let svc = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    assert_eq!(svc.skills_ticket_body(&root).unwrap().body, body);
+    assert_eq!(tree(&root), before);
+    assert!(!root.join(".autobuild").exists());
+
+    // `--check` and `--ticket-body` are exclusive.
+    let out = ab(
+        &root,
+        &root,
+        &["skills", "upgrade", "--ticket-body", "--check"],
+    );
+    assert!(!out.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn ticket_body_fails_closed_on_a_symlinked_skills_tree() {
+    use std::os::unix::fs::symlink;
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let outside = TempDir::new().unwrap();
+    autobuild::skills::install_default_skills(outside.path(), false).unwrap();
+    symlink(outside.path().join(".agents"), root.join(".agents")).unwrap();
+    let out = ab(&root, &root, &["skills", "upgrade", "--ticket-body"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+}

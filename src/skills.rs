@@ -188,6 +188,23 @@ impl SkillDistribution {
             .and_then(|files| files.get(rel))
             .map(Vec::as_slice)
     }
+
+    /// Stable identity of this distribution (32 hex characters): FNV-1a-128 over every
+    /// length-prefixed `(skill, rel path, bytes)` in distribution and path order. `ab up` keys
+    /// its skill-upgrade notice deduplication on it (ADR 017 §4.1).
+    pub fn fingerprint(&self) -> String {
+        let mut h = crate::fnv::Fnv1a128::new();
+        h.hash_bytes(&(self.skills.len() as u64).to_le_bytes());
+        for (skill, files) in &self.skills {
+            h.hash_str(skill);
+            h.hash_bytes(&(files.len() as u64).to_le_bytes());
+            for (rel, bytes) in files {
+                h.hash_str(rel);
+                h.hash_bytes(bytes);
+            }
+        }
+        format!("{:032x}", h.finish())
+    }
 }
 
 /// Outcome of [`install_skills`]: the skills whose live files were written, plus non-fatal
@@ -1089,6 +1106,92 @@ mod tests {
                 1,
                 "{role} skill must have exactly one `## Repository Customizations` heading"
             );
+        }
+    }
+
+    /// ADR 017 §4: the Director, Lead, reconciler and code-reviewer document skill-upgrade builds.
+    #[test]
+    fn skills_document_skill_upgrade_builds() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "director",
+                &[
+                    "## Skill Upgrades",
+                    "`Autobuild skill upgrade available`",
+                    "it is not a ticket, so follow Skill Upgrades instead",
+                    "wake reason `skill_upgrade`",
+                    "no user approval is needed",
+                    "ab ticket create \"Upgrade Autobuild skills to <version>\" --body \"$(ab skills upgrade --ticket-body)\" --status ready",
+                    "ab ticket update <id> --title \"Upgrade Autobuild skills to <version>\" --body \"$(ab skills upgrade --ticket-body)\"",
+                    "Add a Briefing `FYI` only if the merge request says `reconciler` resolved conflicts",
+                ],
+            ),
+            (
+                "lead",
+                &[
+                    "## Skill Upgrade Builds",
+                    "**Workflow exception:**",
+                    "## Lead procedure",
+                    "ab skills upgrade --ticket-body",
+                    "## Reconciler handoff` section pasted verbatim",
+                    "## Code review` section pasted verbatim",
+                ],
+            ),
+            (
+                "reconciler",
+                &[
+                    "## Skill-Merge Resolution (skill upgrade builds)",
+                    "follow Skill-Merge Resolution instead of steps 1–2",
+                    "only inside a conflict hunk gives no exemption",
+                ],
+            ),
+            ("code-reviewer", &["**Skill-upgrade diffs**"]),
+        ];
+        for (role, phrases) in cases {
+            let skill = default_skill_content(role).unwrap();
+            for phrase in *phrases {
+                assert!(skill.contains(phrase), "{role} skill lacks `{phrase}`");
+            }
+        }
+    }
+
+    /// The skill summaries and the binary-shipped procedure (single source of truth) name the
+    /// same key commands, so they cannot silently drift apart.
+    #[test]
+    fn skill_upgrade_sections_match_the_embedded_procedure() {
+        let procedure = crate::skill_upgrade::procedure::UPGRADE_PROCEDURE_TEMPLATE;
+        let lead = default_skill_content("lead").unwrap();
+        let reconciler = default_skill_content("reconciler").unwrap();
+        for (skill, commands) in [
+            (
+                lead,
+                &[
+                    "ab skills upgrade --json",
+                    "ab skills upgrade --check",
+                    "ab verify",
+                    "#escalations",
+                    "Upgrade Autobuild skills to",
+                    "Stage only the skill paths that exist and changed",
+                    "Commit only when the index has staged changes (`git diff --cached --quiet` exits non-zero)",
+                    "skip the commit and go straight to step 3",
+                ][..],
+            ),
+            (
+                reconciler,
+                &[
+                    "## Repository Customizations",
+                    "git log -p",
+                    "advances the baseline",
+                    "copy `incoming` to `pristine_path`",
+                    ".autobuild/skills-upgrade/",
+                    "ab skills upgrade --check",
+                ][..],
+            ),
+        ] {
+            for command in commands {
+                assert!(procedure.contains(command), "procedure lacks `{command}`");
+                assert!(skill.contains(command), "skill lacks `{command}`");
+            }
         }
     }
 

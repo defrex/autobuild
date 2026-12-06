@@ -5,6 +5,7 @@ pub mod config;
 pub mod duration_fmt;
 pub mod finalize;
 pub mod fixtures;
+pub(crate) mod fnv;
 pub mod forge;
 pub mod git;
 pub mod managed_paths;

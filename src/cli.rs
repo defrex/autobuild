@@ -253,6 +253,10 @@ pub enum SkillsCmd {
         /// equal to the embedded defaults, and unchanged clean regions of any pending merge
         #[arg(long)]
         check: bool,
+        /// Print the version-matched upgrade ticket body (the full Lead, reconciler and
+        /// code-reviewer procedure) for the current tree instead of upgrading. Read-only
+        #[arg(long, conflicts_with = "check")]
+        ticket_body: bool,
     },
 }
 
@@ -1187,18 +1191,28 @@ mod tests {
         // `ab skills upgrade [--check]`, with `--json` after the subcommand.
         match parse_cli(&["ab", "skills", "upgrade"]).unwrap().command {
             Commands::Skills {
-                cmd: SkillsCmd::Upgrade { check },
-            } => assert!(!check),
+                cmd: SkillsCmd::Upgrade { check, ticket_body },
+            } => assert!(!check && !ticket_body),
             other => panic!("unexpected command: {other:?}"),
         }
         let cli = parse_cli(&["ab", "skills", "upgrade", "--check", "--json"]).unwrap();
         assert!(cli.json);
         match cli.command {
             Commands::Skills {
-                cmd: SkillsCmd::Upgrade { check },
-            } => assert!(check),
+                cmd: SkillsCmd::Upgrade { check, ticket_body },
+            } => assert!(check && !ticket_body),
             other => panic!("unexpected command: {other:?}"),
         }
+        match parse_cli(&["ab", "skills", "upgrade", "--ticket-body"])
+            .unwrap()
+            .command
+        {
+            Commands::Skills {
+                cmd: SkillsCmd::Upgrade { check, ticket_body },
+            } => assert!(!check && ticket_body),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(parse_cli(&["ab", "skills", "upgrade", "--ticket-body", "--check"]).is_err());
         assert!(parse_cli(&["ab", "skills"]).is_err());
 
         // Validate subcommand and `ab init --validate`

@@ -46,6 +46,7 @@ pub mod health_check;
 pub mod lifecycle;
 pub mod orphan;
 pub mod reconcile;
+pub mod skill_upgrade_notice;
 
 use lifecycle::{
     Acquired, Deadline, LEASE_RENEW_INTERVAL, LeaseKeeper, SHUTDOWN_DRAIN, ShutdownSignal,
@@ -792,6 +793,18 @@ impl Supervisor {
         }
         pass_done.store(true, Ordering::SeqCst);
         let _ = watcher.join();
+        // Skill-upgrade detection (ADR 017 §4.1), after the finalizer pass so an upgrade build
+        // that just landed is not reported as pending. Never fatal.
+        let outcome = skill_upgrade_notice::notify_skill_upgrade_if_pending(
+            &mut board,
+            &encoded,
+            &self.repo_root,
+            &crate::skills::SkillDistribution::embedded(),
+            env!("CARGO_PKG_VERSION"),
+        );
+        if let Some(line) = outcome.log_line() {
+            self.log_sink.log(line);
+        }
         self.holder = Some(encoded);
         Ok(())
     }

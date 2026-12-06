@@ -49,6 +49,24 @@ When your build serves as an **Integration Branch** (child builds target your `a
   Update your build summary (`ab build update`) and pinned summary (`ab msg pin-summary`), and treat any in-flight or prior review, verification, or acceptance run as stale.
 - **Re-verify the integrated tree before final merge:** Once all non-aborted child builds have landed (or been aborted), run `ab verify` on the integrated `HEAD` (or spawn `coder` to fix any integration issues and verify), run integration `code-reviewer` and `tester` acceptance checks on the combined change, and only then request final merge from `@director` in `#merges`.
 
+## Skill Upgrade Builds
+
+For a ticket titled `Upgrade Autobuild skills to …`, follow the ticket body's `## Lead procedure` (regenerate it with `ab skills upgrade --ticket-body` if the body is missing or stale).
+In short:
+
+1. **Workflow exception:** you run the deterministic `ab skills upgrade --json` in the worktree and commit its outcomes yourself, before any write-access specialist runs.
+   It is a mechanical merge, not feature implementation, and it replaces the `planner` and `coder` steps.
+   It exits non-zero for `conflicted` or `blocked` files, so read its JSON before deciding the next step.
+2. Stage only the skill paths that exist and changed.
+   Commit only when the index has staged changes (`git diff --cached --quiet` exits non-zero), as `Upgrade Autobuild skills to <version>: <outcome counts>`; otherwise skip the commit and go straight to step 3.
+3. All `current`: tell `@director` and recommend closing the ticket.
+   Any `blocked`: escalate to `@director` in `#escalations` and never delete evidence.
+   Any `conflicted`: spawn `reconciler` with the ticket's `## Reconciler handoff` section pasted verbatim, plus the report's paths.
+4. Require `ab skills upgrade --check` and a clean, passing `ab verify` receipt for `HEAD`.
+5. Spawn `code-reviewer` with the ticket's `## Code review` section pasted verbatim.
+   Skip acceptance testing unless you judge a specific change risky.
+6. In the merge request, add the outcome counts and whether `reconciler` resolved conflicts (and for which roles).
+
 ## Pull Request Workflow (forge repos)
 
 **Applies when** your prompt has a `## Forge` section (provider ≠ `local`).

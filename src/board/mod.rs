@@ -5,6 +5,7 @@ pub mod health;
 pub mod lifecycle;
 pub mod overrides;
 pub mod queries;
+pub mod skill_upgrade;
 
 use std::collections::HashSet;
 use std::fs;
@@ -730,7 +731,8 @@ impl Board {
         }
         let has_forge_tables: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'forge_events_seen')
-                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'build_finalizations')",
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'build_finalizations')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_upgrade_notices')",
             [],
             |r| r.get(0),
         )?;
