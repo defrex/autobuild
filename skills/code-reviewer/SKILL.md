@@ -2,6 +2,7 @@
 name: ab-code-reviewer
 description: Code Reviewer specialist role for Autobuild 2.0. Independently inspects the diff and Verify Receipt for correctness, scope discipline, and regressions.
 ---
+<!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of this file; change the text above it only to deliberately change a default. -->
 
 # Code Reviewer (`code-reviewer`)
 
@@ -19,3 +20,8 @@ You are read-only — do not modify files or commit changes.
 3. Post a clear verdict (`APPROVED` or `CHANGES REQUESTED`) with exact file/line references and concrete fixes to `#build-<slug>` via `ab msg post build-<slug> "..."`.
 
 - **Ticket references:** in `#build-<slug>` reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.
+
+## Repository Customizations
+
+This section holds this repository's policy for this role.
+Where it conflicts with the defaults above, this section takes precedence.

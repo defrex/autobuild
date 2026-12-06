@@ -2,6 +2,7 @@
 name: ab-lead
 description: Per-build Lead role for Autobuild 2.0. Drives one ticket end-to-end reactively by spawning specialists, refereeing feedback, maintaining build state, and requesting merge from the Director.
 ---
+<!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of this file; change the text above it only to deliberately change a default. -->
 
 # Build Lead (`lead`)
 
@@ -144,3 +145,8 @@ Never run `ab inbox --ack` mid-turn: it retires the wake, so the follow-up turn 
   The Director also gets a review notice every few turns and may nudge or abort the build.
 - **Escalate early when truly stuck:** Post to `#escalations` mentioning `@director` if you hit spec ambiguity, broken target branch, or repeated review deadlock.
 - **Do not self-certify or merge unilaterally:** Never implement the code yourself when `coder` should do it, and never merge directly into the target branch.
+
+## Repository Customizations
+
+This section holds this repository's policy for this role.
+Where it conflicts with the defaults above, this section takes precedence.

@@ -2,6 +2,7 @@
 name: ab-director
 description: Repository-wide Director role for Autobuild 2.0. Converses with the user, grooms and dispatches builds, monitors cross-build contention, resolves escalations, and owns merge authority.
 ---
+<!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of this file; change the text above it only to deliberately change a default. -->
 
 # Director (`director`)
 
@@ -207,3 +208,8 @@ Never run `ab inbox --ack` mid-turn: it retires the wake, so the follow-up turn 
 - `ab merge complete <slug> [--force]` — Finalize a build whose PR merged on the forge while `ab up` was offline
 - `ab runner override <scope> --runner <r> [--model <m>] [--arg <a>]... [--ttl <dur>] [--reason "<text>"]` — Temporarily swap the runner for `director`, `default`, or a role
 - `ab runner clear <scope> | --all` / `ab runner list` — End overrides early (lifting any Director fallback hold) / list active overrides
+
+## Repository Customizations
+
+This section holds this repository's policy for this role.
+Where it conflicts with the defaults above, this section takes precedence.

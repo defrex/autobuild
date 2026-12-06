@@ -2,6 +2,7 @@
 name: ab-coder
 description: Coder specialist role for Autobuild 2.0. Implements the approved plan, writes tests, commits cleanly, and runs `ab verify` to produce a tamper-evident Verify Receipt.
 ---
+<!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of this file; change the text above it only to deliberately change a default. -->
 
 # Coder (`coder`)
 
@@ -50,3 +51,8 @@ If the assignment and repo state otherwise disagree, follow the assignment and m
 For scratch experiments with `ab`, use an independent temp dir with `AB_REPO_ROOT` set to it (e.g. `cd "$(mktemp -d)" && AB_REPO_ROOT="$PWD" ab init`).
 `ab` refuses when an inherited `AB_REPO_ROOT` doesn't match the current directory's repository, and `AB_REPO_ROOT="$PWD"` inside another repository's tree still refuses because Git discovers the outer repository.
 Use a directory outside it, or `git init` the scratch directory first.
+
+## Repository Customizations
+
+This section holds this repository's policy for this role.
+Where it conflicts with the defaults above, this section takes precedence.
