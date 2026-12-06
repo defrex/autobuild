@@ -1,0 +1,25 @@
+{
+  "path": "/docs/tickets/",
+  "label": "Tickets and specs",
+  "title": "Tickets and specs",
+  "group": "concepts",
+  "description": "How your operator agent writes buildable specs, chooses ticket kinds, and grooms work for the ready gate.",
+  "textHash": "d98185a4a17c74ad3e8d8fc059e97e46158cd7c1ec6934fc852fcf4bc4cffa3d",
+  "headings": [
+    "Choose a source",
+    "Groom a buildable spec",
+    "Backlog and rejected",
+    "Ready is a gate, not a guarantee",
+    "Work and node tickets"
+  ],
+  "code": [
+    "[tickets]\nsource = \"file\"\nreadyState = \"ready\"",
+    "bun ab ticket search \"close stale sandboxes\"",
+    "bun ab ticket create \"Close stale sandboxes\" --body spec.md --issues 824,820:refs",
+    "bun ab ticket update AUT-12 --priority urgent",
+    "bun ab ticket update 412 --assignees octocat",
+    "bun ab ticket move AUT-12 --role backlog",
+    "bun ab answer <slug> --revise-spec-from-ticket",
+    "bun ab reopen <slug> --revise-spec-from-ticket"
+  ]
+}

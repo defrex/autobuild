@@ -1,0 +1,31 @@
+{
+  "path": "/docs/troubleshooting/",
+  "label": "Troubleshooting",
+  "title": "Troubleshooting",
+  "group": "reference",
+  "description": "Diagnose configuration, idle dispatch, authentication, stalled builds, sandbox recovery steps, and project selection.",
+  "textHash": "6986c753f6a3f29fc4f2d75a96834c119d4e811e5eb952f05e8c2f080e38648b",
+  "headings": [
+    "Invalid configuration",
+    "tick: idle with expected work",
+    "Worktree destination not isolated",
+    "Authentication failures",
+    "Stuck or wedged builds",
+    "Infrastructure escalation names a recovery step",
+    "A ticket is carried on several invocations in a row",
+    "A build stays STARTING with repeated deferral lines",
+    "A provision is cut off at teardown on several invocations",
+    "A sandbox provisioning command fails or times out",
+    "A stage keeps stopping at the work deadline",
+    "Store traffic burst or database pressure",
+    "Remote project access"
+  ],
+  "code": [
+    "bun ab models --available\nbun ab init --validate",
+    "bun ab repository status\nbun ab builds --queued\nbun ab harvest status",
+    "bun ab build status my-build\nbun ab builds --queued",
+    "stages: continuations 2.4s 3/3/0 · settlement 3.1s 5/5/2 (limit) · woken 14.2s 2/2/0 · due 52.0s 2/2/8 (limit) · admission 4.0s 1/1/0 · intake 12.0s 1/1/0",
+    "janitor: 4 visits 131.4s — PR check 62.0s ×4 (forge 18, store 22; changed 1) · target distance 40.1s ×3 (git 9)",
+    "{\"type\":\"autobuild.store-request\",\"method\":\"GET\",\"path\":\"/repos/…/events\",\"backend\":\"store\",\"status\":200,\"ms\":41,\"caller\":{\"kind\":\"dispatcher\",\"run\":\"host-dispatch-a1\",\"stage\":\"woken\"},\"principal\":{\"kind\":\"project\",\"purpose\":\"dispatcher\",\"credential\":\"…\"}}"
+  ]
+}

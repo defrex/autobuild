@@ -1,0 +1,14 @@
+{
+  "path": "/docs/cli/",
+  "label": "CLI",
+  "title": "CLI",
+  "group": "reference",
+  "description": "Every command, grouped by your responsibilities and your operator agent’s.",
+  "textHash": "80a8258f795c5cc243c26e68c531b42073800da1277911735b01d0547d7fe892",
+  "headings": [
+    "For you",
+    "For your operator agent",
+    "Dispatcher ownership"
+  ],
+  "code": []
+}

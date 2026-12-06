@@ -1,0 +1,21 @@
+{
+  "path": "/docs/build-store/",
+  "label": "Build store",
+  "title": "Build store",
+  "group": "reference",
+  "description": "Select local SQLite or an HTTP service and understand the storage extension contract.",
+  "textHash": "c741226320ae0ad46bad2a8ccb9f6157f785c35c90a0ae33bdd2c891c3b8652b",
+  "headings": [
+    "Responsibility",
+    "Shipped adapters",
+    "Writing your own",
+    "Hosted dispatch and local viewing",
+    "Several dispatchers on one repository"
+  ],
+  "code": [
+    "[tickets]\nsource = \"file\"\nreadyState = \"ready\"",
+    "bun ab builds --store /srv/autobuild/project-store",
+    "[store]\nurl = \"https://builds.example.com\"\n\n[tickets]\nsource = \"file\"\nreadyState = \"ready\"",
+    "bun ab connect https://builds.example.com\nbun ab builds"
+  ]
+}

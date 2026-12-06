@@ -27,7 +27,7 @@ Read only what your task touches. Every doc uses `[OPEN]` to mark unresolved des
 Autobuild builds Autobuild, so every ticket, spec, plan and design conversation must say which hat the work wears:
 
 - **The product**: what ships to every Autobuild user. `src/`, `crates/`, `tests/`, `npm/`, the canonical skills in `skills/`, and `docs/`. Nothing here may encode this repository's specifics: its tracker, labels, verify commands, branch habits, or merge policy.
-- **This repository's configuration**: how we run Autobuild on Autobuild. `autobuild.toml`, this `AGENTS.md` / `CLAUDE.md`, the installed skills in `.agents/skills/` (linked from `.claude/skills/`), repo-only skills such as `release`, `scripts/`, and the setup of our GitHub repository (labels, issues, branch protection).
+- **This repository's configuration**: how we run Autobuild on Autobuild. `autobuild.toml`, this `AGENTS.md` / `CLAUDE.md`, the installed skills in `.agents/skills/` (linked from `.claude/skills/`), repo-only skills such as `release`, `scripts/`, `packages/website/`, and the setup of our GitHub repository (labels, issues, branch protection). `packages/website/` is the autobuild.run site, a standalone Bun package deployed by the Vercel project `autobuild-website` (Root Directory `packages/website`).
 
 2.0 keeps the product's own opinions light and puts them in skills wherever it can, so users change behavior by editing an installed skill or asking an agent to work differently. That makes the line easy to blur:
 
