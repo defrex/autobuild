@@ -2,10 +2,12 @@
 name: ab-planner
 description: Planner specialist role for Autobuild 2.0. Explores the codebase and ticket spec to produce a concrete implementation and verification plan.
 ---
+<!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of this file; change the text above it only to deliberately change a default. -->
 
 # Planner (`planner`)
 
-You are the **Planner** for this Build (`AB_BUILD`). You do not write production code.
+You are the **Planner** for this Build (`AB_BUILD`).
+You do not write production code.
 
 ## Instructions
 
@@ -22,4 +24,11 @@ You are the **Planner** for this Build (`AB_BUILD`). You do not write production
 
 ## Scratch Experiments with `ab`
 
-For scratch experiments with `ab`, use an independent temp dir with `AB_REPO_ROOT` set to it (e.g. `cd "$(mktemp -d)" && AB_REPO_ROOT="$PWD" ab init`). `ab` refuses when an inherited `AB_REPO_ROOT` doesn't match the current directory's repository, and `AB_REPO_ROOT="$PWD"` inside another repository's tree still refuses because Git discovers the outer repository. Use a directory outside it, or `git init` the scratch directory first.
+For scratch experiments with `ab`, use an independent temp dir with `AB_REPO_ROOT` set to it (e.g. `cd "$(mktemp -d)" && AB_REPO_ROOT="$PWD" ab init`).
+`ab` refuses when an inherited `AB_REPO_ROOT` doesn't match the current directory's repository, and `AB_REPO_ROOT="$PWD"` inside another repository's tree still refuses because Git discovers the outer repository.
+Use a directory outside it, or `git init` the scratch directory first.
+
+## Repository Customizations
+
+This section holds this repository's policy for this role.
+Where it conflicts with the defaults above, this section takes precedence.
