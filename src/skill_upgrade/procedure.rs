@@ -176,6 +176,8 @@ mod tests {
             "ab skills upgrade --json",
             "exits non-zero when any file is `conflicted` or `blocked`",
             "capture its JSON",
+            "Note `report_path`, `counts`, and each file's `outcome`",
+            "its `conflict` paths",
             "Stage only the skill paths that exist and changed",
             "Commit only when the index has staged changes (`git diff --cached --quiet` exits non-zero)",
             "skip the commit and go straight to step 3",
@@ -199,6 +201,8 @@ mod tests {
         }
         // Never a literal `git add` of a path that may not exist.
         assert!(!body.contains("git add -A .agents/skills .claude/skills"));
+        // The `--json` report has no `artifacts_dir` key; name only real fields.
+        assert!(!body.contains("artifacts_dir"));
         assert_repo_agnostic(&body);
     }
 
