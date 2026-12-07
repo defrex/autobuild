@@ -207,6 +207,7 @@ ab timer set --in 30m --note "<what to check>"
 4. When a candidate is verified, its Lead runs the metric command on its `HEAD` and on the node branch, and posts both numbers to `#build-<node-slug>` mentioning `@lead:<node-slug>`.
 5. The node's Lead accepts or rejects it against the criteria and says so in `#merges`.
    The Director runs `ab merge approve <child>` for an accepted candidate and `ab build abort <child> --reason "<rationale>"` for a rejected one.
+   Aborting resets the candidate's ticket to `ready`, so the Director also closes it with `ab ticket update <child-id> --status closed` to keep the rejected strategy from being dispatched again.
 6. Landing a candidate invalidates the node's verification, so later candidates are measured against the improved branch.
 7. When the stop condition holds, the node's Lead re-verifies and requests the final merge as usual.
 
@@ -216,6 +217,7 @@ ab ticket create "Cold start: lazy-load plugins" --body "<strategy>" --parent <i
 ab build start <id> --slug cold-start
 ab build start <id> --target ab/cold-start
 ab build abort <slug> --reason "<measured result and why it was rejected>"
+ab ticket update <id> --status closed
 ```
 
 ```markdown
