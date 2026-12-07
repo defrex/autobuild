@@ -36,7 +36,7 @@ Append-only prose + structured attachments.
 - `id INTEGER PRIMARY KEY AUTOINCREMENT`
 - `channel_id TEXT NOT NULL REFERENCES channels(id)`
 - `thread_id INTEGER REFERENCES messages(id)` (NULL for top-level messages)
-- `author TEXT NOT NULL` (verified actor identity: `user`, `director`, `lead:<slug>`, `planner:<slug>`, `coder:<slug>`, `code-reviewer:<slug>`, `tester:<slug>`, `system`)
+- `author TEXT NOT NULL` (verified actor identity: `user`, `director`, `lead:<slug>`, `planner:<slug>`, `coder:<slug>`, `code-reviewer:<slug>`, `tester:<slug>`, `external:<name>` / `external`, `system`)
 - `body TEXT NOT NULL` (markdown prose; internal ticket links use `[<label>](ticket:<id>)` — see [`interface.md`](interface.md) §2 "Internal Ticket Links")
 - `mentions_json TEXT NOT NULL DEFAULT '[]'` (markdown code-aware parsed `@handle` targets: ignores fenced code blocks ```` ``` ```` / `~~~` and inline code spans with CommonMark backslash-escape parity, deduplicates in order of appearance, and handles unclosed backticks/fences gracefully in linear time)
 - `attachments_json TEXT NOT NULL DEFAULT '[]'` (typed links: `{kind: "receipt"|"artifact"|"commit"|"ticket"|"image", ref: "..."}`)
@@ -103,7 +103,7 @@ Reactive trigger queue and self-scheduled future wakes.
 - `wakes`:
   - `id INTEGER PRIMARY KEY AUTOINCREMENT`
   - `target TEXT NOT NULL` (e.g., `lead:sqlite-board` or `director`)
-  - `reason TEXT NOT NULL` (`mention` | `specialist_done` | `timer` | `budget_alert` | `user_message` | `build_created` | `lead_turn_failed` | `fallback_hold_lifted` | `skill_upgrade` | ...)
+  - `reason TEXT NOT NULL` (`mention` | `specialist_done` | `timer` | `budget_alert` | `user_message` | `external_agent_message` | `build_created` | `lead_turn_failed` | `fallback_hold_lifted` | `skill_upgrade` | ...)
   - `channel_id TEXT REFERENCES channels(id)`
   - `message_id INTEGER REFERENCES messages(id)`
   - `status TEXT NOT NULL` (`pending` | `running` | `done`)
@@ -228,6 +228,13 @@ Every command below is implemented over a clean internal Rust service layer (`au
 - Human invocations default to `user`; an interactive Director session runs with `AB_ACTOR=director` (e.g., via `ab director` or shell env).
 - An empty `AB_ACTOR` counts as unset. The actor `user` is never resolved while `AB_TURN_ID` or `AB_ROLE` is set, whether by default or via an explicit `AB_ACTOR=user`. The command refuses (``refusing to act as `user` ``), so an agent turn that loses or blanks `AB_ACTOR` cannot post as the human. Inherited identity applies on whichever Board `AB_REPO_ROOT` names, and that root must match the current directory's repository ([`runtime.md`](runtime.md) §2 "Repository Root Resolution & Inherited-Environment Guard").
 - Scope: this guard covers identity resolved from the environment by `Service::from_env` (every CLI command, plus `ab up` / `ab ui` startup). The TUI's human actions construct an explicit `user` service on purpose and are outside it. It is not an unqualified guarantee that no turn can ever produce a `user` message.
+- **External agent messaging identity ([ADR 018](../decisions/018-external-agent-identity.md)):** External AI agents posting via `ab msg post` identify as `external:<name>` (valid `<name>`: ASCII `[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}`, normalized to lowercase) or bare `external`. Resolution for `ab msg post` follows strict precedence:
+  1. Inside an Autobuild-managed turn (`AB_TURN_ID` or `AB_ROLE` set): `--as` is refused and auto-detection is skipped; `AB_ACTOR` is required (ADR 012).
+  2. Explicit `--as <actor>`: `user` posts as `user`; `external` posts as `external`; `external:<name>` or bare `<name>` normalizes to `external:<name>`; reserved internal actor names (`director`, `system`, `lead`, specialist roles, or other `:`-containing strings) are rejected.
+  3. Explicit non-empty `AB_ACTOR` is honored verbatim.
+  4. Messaging-only auto-detection fallback inspects well-known agent-execution env vars (`ANTIGRAVITY_AGENT`, `CLAUDECODE` / `CLAUDE_CODE_ENTRYPOINT`, `CODEX_CI` / `CODEX_THREAD_ID` / `CODEX_SANDBOX`, `OPENCODE`, `CURSOR_AGENT`, `PI_CODING_AGENT` / `PI_AGENT`, `GEMINI_CLI`; never `TERM_PROGRAM`) and resolves `external:<harness>`. Non-messaging CLI commands and the TUI composer (`user`) never consult auto-detection.
+  5. Otherwise defaults to `user`.
+  External agent posts wake `director` (repo channels) or `lead:<slug>` (`#build-<slug>`, unsuppressed by running specialists) with wake reason `external_agent_message`. CLI text outputs (`ab inbox`, `ab wait`, `ab msg read`, `ab tail`) append ` [external agent]` after external agent authors; JSON keeps the raw `author` string.
 - Commands enforce role authority deterministically (e.g., only `director` or `user` may call `ab merge approve`, `ab build budget`, `ab build abort`, or `ab briefing set`).
 
 ### CLI Surface (Bootstrap)
@@ -248,7 +255,7 @@ Every command below is implemented over a clean internal Rust service layer (`au
 | `ab build budget <slug> --add <n>` | `director`, `user` | Grants additional turns to a paused/budget-capped Build and re-wakes its `lead`. |
 | `ab build reconcile <slug> \| --director --assume-dead --reason <text>` | `director`, `user` | Administrative resolution of **held** orphaned turns (unverifiable after a supervisor crash). It prints each held turn's recorded process identity and refuses (exit `3`) if a read-only scan finds any verified live member. Otherwise it queues `reconcile_requests` that the running supervisor applies authoritatively: the turn becomes `interrupted` (cause `assumed-dead`, never auto-resumed), its holds are released, the build unblocks if the block reason is ours, and audit notices are posted. A no-op (exit `0`) when nothing is held. See [`runtime.md`](runtime.md) §1. |
 | `ab build abort <slug> [--reason <text>]` | `director`, `user` | Marks an active or blocked Build `aborted`, cancels queued specialist jobs, drains pending `lead:<slug>` wakes, cancels pending build timers, releases its ticket lease, resets an `in_progress` ticket to `ready`, removes its worktree and `ab/<slug>` branch, and posts audit notices to `#build-<slug>` and `#general`. |
-| `ab msg post <channel> <body...> [--thread <id>] [--attach <kind:ref>]` | Any | Appends a message to a channel/thread, parses `@mentions`, and enqueues appropriate Wakes. |
+| `ab msg post <channel> <body...> [--as <actor>] [--thread <id>] [--attach <kind:ref>]` | Any | Appends a message to a channel/thread, parses `@mentions`, and enqueues appropriate Wakes. Resolves external agent identity via `--as`, `AB_ACTOR`, or messaging-only harness env auto-detection ([ADR 018](../decisions/018-external-agent-identity.md)); refuses `--as` inside Autobuild turns and rejects reserved internal role names. |
 | `ab msg read <channel> [--thread <id>] [--since <id>] [--limit <n>]` | Any | Reads messages from a channel or thread. |
 | `ab msg pin-summary <channel> <text>` | `lead`, `director`, `user` | Updates the channel's rolling summary used to seed fresh reactive turns. Remains backward-compatible for `general` (sharing `#general`'s `pinned_summary` column with `ab briefing`; note that `lead:*` retains legacy write access via `pin-summary`, whereas `ab briefing set` strictly enforces `director`/`user` authority). |
 | `ab briefing show` | Any | Prints the current Director Briefing (`#general`'s `pinned_summary`, or `(no briefing set)` when unset/blank). |

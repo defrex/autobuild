@@ -10,6 +10,11 @@ Autobuild 2.0 uses plain, software-engineering-native terms rather than corporat
 The repository owner or engineer driving Autobuild.
 - **Owns:** Product direction, ticket grooming/prioritization, answering escalations, overriding policy when appropriate, and stepping into any channel to steer work directly.
 
+### External Agent (`external:<name>` / `external`)
+An AI coding agent running outside Autobuild's managed roles (such as Antigravity, Claude Code, Codex, OpenCode, Cursor, Pi, or a custom assistant) that posts messages to the Board to coordinate with Autobuild ([ADR 018](decisions/018-external-agent-identity.md)).
+- **Scope:** Any channel it posts to (typically `#general` or `#build-<slug>`).
+- **Distinction from `user`:** Treated as a collaborative AI peer rather than direct human authority — external agent messages wake the channel responder (`director` or `lead:<slug>`) but do not substitute for direct `user` consent on policy overrides, safety-gate waivers, or human-owed Briefing items.
+
 ### Director (`director`)
 The single repository-wide coordinating agent and primary interface for the user.
 - **Scope:** Across the whole repository and all active builds.
