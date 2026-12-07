@@ -4,7 +4,8 @@
 //! `AB_REPO_ROOT`, `AB_BUILD`, `AB_ACTOR`, `AB_ROLE`, `AB_TURN_ID`, ... for the *real* repository.
 //! Every subprocess a test spawns must start from a sanitized baseline with **all** inherited
 //! `AB_*` variables removed and (for `ab`) be pinned explicitly to the test's temp repository, or
-//! it can resolve and write to the live board.
+//! it can resolve and write to the live board. External agent harness variables (e.g.
+//! `CLAUDECODE`) are removed too, so `ab msg post` keeps defaulting to `user` under test.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -13,7 +14,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Builds a `Command` for `program` whose environment is `parent_env` minus every `AB_*` key.
+/// True for an environment key a sanitized test subprocess must never inherit: every `AB_*` key,
+/// plus every external agent harness detector (`autobuild::service::EXTERNAL_AGENT_ENV_DETECTORS`,
+/// e.g. `CLAUDECODE`) so a test run from inside an agent harness still posts as `user` by default.
+pub fn is_sanitized_env_key(key: &OsStr) -> bool {
+    let key = key.to_string_lossy();
+    key.starts_with("AB_")
+        || autobuild::service::EXTERNAL_AGENT_ENV_DETECTORS
+            .iter()
+            .any(|(var, _)| *var == key)
+}
+
+/// Builds a `Command` for `program` whose environment is `parent_env` minus every `AB_*` key and
+/// every external agent harness detector key ([`is_sanitized_env_key`]).
 ///
 /// The environment is cleared and rebuilt explicitly so no inherited `AB_*` value can survive,
 /// whatever its name.
@@ -26,7 +39,7 @@ where
     let mut cmd = Command::new(program);
     cmd.env_clear();
     for (k, v) in parent_env {
-        if k.as_ref().to_string_lossy().starts_with("AB_") {
+        if is_sanitized_env_key(k.as_ref()) {
             continue;
         }
         cmd.env(k, v);

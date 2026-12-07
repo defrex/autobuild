@@ -557,7 +557,15 @@ fn segments_are_distinguishable() {
 
 #[test]
 fn s1_replies_at_q_bel() {
-    let mut s = Session::start();
+    // The TUI composer always posts as `user` (ADR 018 §2): launching `ab ui` from inside an agent
+    // harness must not attribute the human's message to an external agent.
+    let mut s = Session::start_with(Opts {
+        env: vec![
+            ("CLAUDECODE".into(), "1".into()),
+            ("ANTIGRAVITY_AGENT".into(), "1".into()),
+        ],
+        ..Opts::default()
+    });
     s.q();
     let r = s.write(&[BG_BEL, CY_BEL].concat());
     s.first_frame();

@@ -1481,7 +1481,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             let start = initial.len().saturating_sub(last);
             let mut last_id = 0i64;
             for m in &initial[start..] {
-                println!("{}", tail_line(&m));
+                println!("{}", tail_line(m));
                 last_id = last_id.max(m.id);
             }
             if let Some(m) = initial.last() {
