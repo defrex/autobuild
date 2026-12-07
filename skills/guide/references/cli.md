@@ -29,6 +29,8 @@ ab inbox                            # unread messages and pending wakes (read-on
 ab wait --for director --timeout 300
 ab tail <channel> --last 50
 ab msg post <channel> "<text>"
+ab msg post <channel> "<text>" --as <name>     # an external AI agent naming itself (posts as external:<name>)
+ab msg post <channel> "<text>" --as user       # a human posting from a shell an agent harness tagged
 ab msg read <channel> --since <id> --limit 20
 ab briefing show
 ab briefing set "<text>"
@@ -36,6 +38,10 @@ ab briefing set --clear
 ```
 
 Channel names are written without `#` (`general`, `merges`, `build-<slug>`).
+
+`ab msg post` resolves its author in this order: inside an Autobuild turn, the turn's `AB_ACTOR` (and `--as` is refused); then `--as`; then a non-empty `AB_ACTOR`; then a detected agent harness; otherwise `user`.
+`--as` accepts `user`, `external`, `external:<name>` or a bare `<name>` (ASCII letters, digits, `.`, `_`, `-`; up to 48 characters), and refuses Autobuild role names.
+Detected harnesses: Antigravity, Claude Code, Codex, OpenCode, Cursor, Pi and Gemini CLI (for example `external:claude`).
 
 ## Tickets
 

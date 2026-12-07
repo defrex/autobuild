@@ -483,3 +483,43 @@ fn legitimate_turn_cwds_write_to_live_board() {
         assert_eq!(found[0]["author"], format!("planner:{FIXTURE_SLUG}"));
     }
 }
+
+#[test]
+fn sanitizer_strips_external_agent_harness_detectors() {
+    // Every detector key set on the parent side must be removed, so a test suite run from inside
+    // an agent harness (e.g. `CLAUDECODE=1`) still posts as `user` by default (ADR 018).
+    let mut parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    for (var, _) in autobuild::service::EXTERNAL_AGENT_ENV_DETECTORS {
+        parent.retain(|(k, _)| k != var);
+        parent.push(((*var).into(), "1".into()));
+    }
+    parent.push(("AB_ACTOR".into(), "coder:leak".into()));
+    parent.push(("AB_ROLE".into(), "coder".into()));
+
+    let probe = support::sanitized_command_from_env("true", parent.clone());
+    let kept: Vec<String> = probe
+        .get_envs()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect();
+    for (var, _) in autobuild::service::EXTERNAL_AGENT_ENV_DETECTORS {
+        assert!(!kept.iter().any(|k| k == var), "{var} leaked: {kept:?}");
+    }
+    assert!(!kept.iter().any(|k| k.starts_with("AB_")), "{kept:?}");
+
+    let scratch = TempDir::new().unwrap();
+    let root = fs::canonicalize(scratch.path()).unwrap();
+    let bin = ab_bin();
+    let mut cmd = support::ab_command_from_env(&bin, &root, parent.clone());
+    cmd.arg("init");
+    assert_success(&run(cmd, "init"), "init");
+
+    let mut cmd = support::ab_command_from_env(&bin, &root, parent);
+    cmd.args(["msg", "post", "general", "human"]);
+    let out = run(cmd, "sanitized post under harness env");
+    assert_success(&out, "sanitized post under harness env");
+    assert!(out.stdout.contains(" as user"), "{}", out.stdout);
+    let messages = read_messages(&root, "general");
+    let human: Vec<&Value> = messages.iter().filter(|m| m["body"] == "human").collect();
+    assert_eq!(human.len(), 1);
+    assert_eq!(human[0]["author"], "user");
+}

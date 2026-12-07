@@ -2892,6 +2892,16 @@ impl Board {
             }
         }
 
+        // Human (`user`) and external agent (`external` / `external:<name>`, ADR 018) posts get
+        // their own default wake reasons so coordinators can tell them apart.
+        let default_reason = if author == "user" {
+            "user_message"
+        } else if super::is_external_agent_actor(author) {
+            "external_agent_message"
+        } else {
+            "channel_activity"
+        };
+
         // Default channel routing when not explicitly @mentioned:
         // - Human messages in #general or messages in #merges / #escalations / #intake wake director.
         // - Non-lead messages in #build-<slug> wake lead:<slug>.
@@ -2903,11 +2913,7 @@ impl Board {
             && author != "director"
             && !wake_targets.iter().any(|(t, _)| t == "director")
         {
-            let reason = options.director_wake_reason.unwrap_or(if author == "user" {
-                "user_message"
-            } else {
-                "channel_activity"
-            });
+            let reason = options.director_wake_reason.unwrap_or(default_reason);
             wake_targets.push(("director".to_string(), reason.to_string()));
         }
 
@@ -2918,17 +2924,16 @@ impl Board {
         if let Some(slug) = cid.strip_prefix("build-") {
             let lead_actor = format!("lead:{slug}");
             if author != lead_actor && !wake_targets.iter().any(|(t, _)| t == &lead_actor) {
-                let reason = if author == "user" {
-                    "user_message"
-                } else {
-                    "channel_activity"
-                };
-                wake_targets.push((lead_actor.clone(), reason.to_string()));
+                wake_targets.push((lead_actor.clone(), default_reason.to_string()));
             }
 
             let suppress_lead = if options.suppress_lead_wake {
                 true
-            } else if author == "user" || author == "director" {
+            } else if author == "user"
+                || author == "director"
+                || super::is_external_agent_actor(author)
+            {
+                // Human, Director and external agent posts always reach the Lead immediately.
                 false
             } else if let Some((role, author_slug)) = author.split_once(':')
                 && author_slug == slug
@@ -4458,6 +4463,120 @@ mod tests {
         let after_finish = board.list_pending_wakes(Some("lead:demo")).unwrap();
         assert_eq!(after_finish.len(), 1);
         assert_eq!(after_finish[0].reason, "channel_activity");
+    }
+
+    #[test]
+    fn external_agent_posts_wake_director_with_dedicated_reason() {
+        let (_dir, mut board) = temp_board();
+        for channel in ["general", "intake", "merges", "escalations"] {
+            for author in ["external:claude", "external"] {
+                board
+                    .post_message(channel, None, author, "status?", &[])
+                    .unwrap();
+                let wakes = board.list_pending_wakes(Some("director")).unwrap();
+                assert_eq!(wakes.len(), 1, "{author} in #{channel}");
+                assert_eq!(wakes[0].reason, "external_agent_message");
+                board.complete_wakes(&[wakes[0].id]).unwrap();
+            }
+        }
+
+        // Explicit mention keeps precedence: exactly one `mention` wake, no duplicate default.
+        board
+            .post_message("general", None, "external:claude", "@director hi", &[])
+            .unwrap();
+        let wakes = board.list_pending_wakes(Some("director")).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].reason, "mention");
+        board.complete_wakes(&[wakes[0].id]).unwrap();
+
+        // Existing reasons are unchanged.
+        board
+            .post_message("general", None, "user", "hello", &[])
+            .unwrap();
+        board
+            .post_message("general", None, "lead:x", "update", &[])
+            .unwrap();
+        let reasons: Vec<String> = board
+            .list_pending_wakes(Some("director"))
+            .unwrap()
+            .into_iter()
+            .map(|w| w.reason)
+            .collect();
+        assert_eq!(reasons, vec!["user_message", "channel_activity"]);
+    }
+
+    #[test]
+    fn external_agent_build_posts_wake_lead_even_while_specialist_runs() {
+        let (_dir, mut board) = temp_board();
+        let build = board
+            .create_build("demo", None, "main-v2", "ab/demo", "/tmp/demo", None, 10)
+            .unwrap();
+        let job = board
+            .enqueue_specialist_job(&build.id, "coder", None, "work", true, false)
+            .unwrap();
+        assert!(board.mark_specialist_running(&job.id).unwrap());
+
+        // `external:demo` shares the build slug, so it would reach the `role:slug` branch of the
+        // running-specialist suppression check without the explicit external-agent exemption.
+        for author in ["external:demo", "external:claude", "external"] {
+            board
+                .post_message("build-demo", None, author, "context for you", &[])
+                .unwrap();
+            let wakes = board.list_pending_wakes(Some("lead:demo")).unwrap();
+            assert_eq!(wakes.len(), 1, "{author}");
+            assert_eq!(wakes[0].reason, "external_agent_message");
+            board.complete_wakes(&[wakes[0].id]).unwrap();
+        }
+        assert!(
+            board
+                .list_pending_wakes(Some("director"))
+                .unwrap()
+                .is_empty(),
+            "build-channel external posts must not wake the director"
+        );
+
+        // Mention precedence in build channels too.
+        board
+            .post_message("build-demo", None, "external:claude", "@lead look", &[])
+            .unwrap();
+        let wakes = board.list_pending_wakes(Some("lead:demo")).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].reason, "mention");
+        board.complete_wakes(&[wakes[0].id]).unwrap();
+
+        // Finished builds never get message-triggered wakes.
+        board
+            .finish_specialist_job(&job.id, true, Some(0), None, None)
+            .unwrap();
+        board
+            .mark_build_merged(&build.id, "director", "sha_x")
+            .unwrap();
+        board
+            .post_message("build-demo", None, "external:claude", "late note", &[])
+            .unwrap();
+        assert!(
+            board
+                .list_pending_wakes(Some("lead:demo"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn external_agent_posts_advance_their_own_cursor() {
+        let (_dir, mut board) = temp_board();
+        board
+            .post_message("general", None, "external:claude", "hi all", &[])
+            .unwrap();
+        let own = board.list_channel_unreads("external:claude").unwrap();
+        assert!(
+            own.iter()
+                .all(|u| u.channel_id != "general" || u.unread_count == 0),
+            "{own:?}"
+        );
+        let user = board.list_channel_unreads("user").unwrap();
+        let general = user.iter().find(|u| u.channel_id == "general").unwrap();
+        assert_eq!(general.unread_count, 1);
     }
 
     #[test]

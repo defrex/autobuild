@@ -199,6 +199,43 @@ fn continuation_prompt_has_notice_assignment_delta_and_cross() {
 }
 
 #[test]
+fn continuation_prompt_marks_external_agent_authors() {
+    let with_author = |id: i64, author: &str| Message {
+        author: author.into(),
+        ..msg(id, "hi")
+    };
+    assert_eq!(
+        render_message(&with_author(4, "external:antigravity")),
+        "[#4] `external:antigravity` [external agent]: hi\n"
+    );
+    assert_eq!(render_message(&with_author(4, "user")), "[#4] `user`: hi\n");
+    let deltas = vec![ChannelDelta {
+        channel: "build-x".into(),
+        messages: vec![with_author(8, "external:claude"), with_author(9, "user")],
+        more_unread: 0,
+    }];
+    let cross = vec![with_author(2, "external")];
+    let p = compose_continuation_prompt(&ContinuationInput {
+        prev_turn_id: "a",
+        cause: None,
+        elapsed_ms: None,
+        ended_at: None,
+        new_turn_id: "b",
+        updated_assignment: None,
+        deltas: &deltas,
+        cross_new: &cross,
+        cross_already_delivered: &[],
+    });
+    assert!(
+        p.contains("[#8] `external:claude` [external agent]: hi"),
+        "{p}"
+    );
+    assert!(p.contains("[#9] `user`: hi"), "{p}");
+    assert!(!p.contains("`user` [external agent]"), "{p}");
+    assert!(p.contains("[#2] `external` [external agent]: hi"), "{p}");
+}
+
+#[test]
 fn continuation_prompt_bounds_delta_and_names_omitted_range() {
     let big = "x".repeat(20 * 1024);
     let deltas = vec![ChannelDelta {

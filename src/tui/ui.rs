@@ -17,7 +17,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 
-use crate::board::{Build, Message, Ticket, TurnRun};
+use crate::board::{Build, Message, Ticket, TurnRun, external_agent_name, is_external_agent_actor};
 use crate::runner_overrides::{compact_overrides_summary, format_hold_line};
 use crate::stream::TurnStreamEvent;
 
@@ -1430,18 +1430,11 @@ fn render_message_lines_inner(
         let is_reply = show_threads && m.thread_id.is_some();
         let prefix = if is_reply { "  ↳ " } else { "" };
 
-        let mut header_spans = vec![
-            Span::styled(
-                format!("{prefix}{ts} "),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled(
-                m.author.clone(),
-                Style::default()
-                    .fg(author_color(&m.author))
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ];
+        let mut header_spans = vec![Span::styled(
+            format!("{prefix}{ts} "),
+            Style::default().fg(Color::DarkGray),
+        )];
+        header_spans.extend(author_header_spans(&m.author));
         if show_threads && let Some(tid) = m.thread_id {
             header_spans.push(Span::styled(
                 format!(" re #{tid}"),
@@ -3221,8 +3214,33 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+/// Message-header spans for `author`. External agents (ADR 018 §5) render as a bold sanitized
+/// `<name>` (or `agent`) plus a non-bold ` [external]` badge; everyone else is one bold span.
+fn author_header_spans(author: &str) -> Vec<Span<'static>> {
+    let color = author_color(author);
+    if !is_external_agent_actor(author) {
+        return vec![Span::styled(
+            author.to_string(),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        )];
+    }
+    let name = external_agent_name(author)
+        .map(|n| sanitize_log_line(n).trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "agent".to_string());
+    vec![
+        Span::styled(
+            name,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" [external]", Style::default().fg(color)),
+    ]
+}
+
 fn author_color(author: &str) -> Color {
-    if author == "director" {
+    if is_external_agent_actor(author) {
+        Color::LightMagenta
+    } else if author == "director" {
         Color::Cyan
     } else if author == "user" {
         Color::Yellow
@@ -6815,6 +6833,76 @@ mod tests {
             line_text(&lines[1]),
             "      [image:img_fedcba9876543210.png]"
         );
+    }
+
+    #[test]
+    fn external_agent_author_colors_and_header_spans() {
+        assert_eq!(author_color("external:antigravity"), Color::LightMagenta);
+        assert_eq!(author_color("external"), Color::LightMagenta);
+        assert_eq!(author_color("user"), Color::Yellow);
+        assert_eq!(author_color("external:"), Color::White);
+
+        let spans = author_header_spans("external:antigravity");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].content, "antigravity");
+        assert_eq!(spans[0].style.fg, Some(Color::LightMagenta));
+        assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(spans[1].content, " [external]");
+        assert_eq!(spans[1].style.fg, Some(Color::LightMagenta));
+        assert!(!spans[1].style.add_modifier.contains(Modifier::BOLD));
+
+        assert_eq!(
+            spans_text(&author_header_spans("external")),
+            "agent [external]"
+        );
+        // A raw DB suffix that sanitizes to nothing falls back to `agent`.
+        assert_eq!(
+            spans_text(&author_header_spans("external:\x1b[31m")),
+            "agent [external]"
+        );
+        assert_eq!(
+            spans_text(&author_header_spans("external:a\x1b[31mb")),
+            "ab [external]"
+        );
+
+        let user = author_header_spans("user");
+        assert_eq!(user.len(), 1);
+        assert_eq!(user[0].content, "user");
+        assert_eq!(user[0].style.fg, Some(Color::Yellow));
+        assert!(user[0].style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn external_agent_header_renders_badge_truncates_and_wraps_chips() {
+        let mut msg = make_message("hello from outside");
+        msg.author = "external:antigravity".to_string();
+        let ts = format_hhmm(&msg.created_at);
+        let lines = render_message_lines_inner(std::slice::from_ref(&msg), 80, false).lines;
+        assert_eq!(line_text(&lines[0]), format!("{ts} antigravity [external]"));
+
+        // Narrow pane: a single truncated header line within the width.
+        let lines = render_message_lines_inner(std::slice::from_ref(&msg), 12, false).lines;
+        let header = line_text(&lines[0]);
+        assert!(header.chars().count() <= 12, "{header:?}");
+        assert!(header.ends_with('…'), "{header:?}");
+
+        // Chips wrap onto an indented continuation line; the badge stays intact.
+        let mut chipped = two_chip_message();
+        chipped.author = "external:antigravity".to_string();
+        let lines = render_message_lines_inner(&[chipped], 40, false).lines;
+        assert_eq!(line_text(&lines[0]), format!("{ts} antigravity [external]"));
+        assert!(
+            line_text(&lines[1]).starts_with("  [image:"),
+            "{:?}",
+            line_text(&lines[1])
+        );
+        for line in &lines {
+            assert!(
+                line_text(line).chars().count() <= 40,
+                "{:?}",
+                line_text(line)
+            );
+        }
     }
 
     #[test]

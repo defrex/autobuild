@@ -157,7 +157,12 @@ pub struct ContinuationInput<'a> {
 }
 
 fn render_message(m: &Message) -> String {
-    format!("[#{}] `{}`: {}\n", m.id, m.author, m.body)
+    format!(
+        "[#{}] {}: {}\n",
+        m.id,
+        crate::board::format_author_code(&m.author),
+        m.body
+    )
 }
 
 /// Renders messages up to `budget` bytes; returns the text and the omitted ID range, if any.

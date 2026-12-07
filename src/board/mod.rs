@@ -1,3 +1,4 @@
+pub mod actor;
 pub mod failover;
 pub mod finalize;
 pub mod forge;
@@ -18,6 +19,11 @@ use chrono::Utc;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+pub use actor::{
+    EXTERNAL_AGENT_ACTOR, EXTERNAL_AGENT_MARKER, external_agent_name, external_agent_suffix,
+    format_author_code, format_author_plain, is_external_agent_actor, validate_external_agent_name,
+};
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 

@@ -324,8 +324,11 @@ fn env_nonempty(name: &str) -> Option<String> {
 /// Resolves the acting identity for an environment-derived [`Service`].
 ///
 /// Empty values count as unset. Without `AB_ACTOR` the actor is `user`, but a process carrying an
-/// Autobuild turn identity (`AB_TURN_ID` or `AB_ROLE`) may never act as `user`, whether by default
-/// or via an explicit `AB_ACTOR=user`.
+/// Autobuild turn identity (`AB_TURN_ID` or `AB_ROLE`) may never act as `user` (ADR 012), whether
+/// by default or via an explicit `AB_ACTOR=user`, nor as an external agent actor (`external` /
+/// `external:<name>`, ADR 018 §2.1): agent turns may impersonate neither the human nor an agent
+/// outside Autobuild. Explicit services such as the TUI composer's
+/// `Service::for_repo(.., "user", ..)` are outside this guard.
 pub(crate) fn resolve_actor(
     ab_actor: Option<&str>,
     ab_turn_id: Option<&str>,
@@ -333,13 +336,128 @@ pub(crate) fn resolve_actor(
 ) -> Result<String> {
     let non_empty = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(str::to_string);
     let actor = non_empty(ab_actor).unwrap_or_else(|| "user".to_string());
-    if actor == "user" && (non_empty(ab_turn_id).is_some() || non_empty(ab_role).is_some()) {
+    let in_turn = non_empty(ab_turn_id).is_some() || non_empty(ab_role).is_some();
+    if in_turn && actor == "user" {
         bail!(
             "refusing to act as `user`: this process carries an Autobuild turn identity \
              (AB_TURN_ID/AB_ROLE). Agent turns may not post as the human."
         );
     }
+    if in_turn && crate::board::is_external_agent_actor(&actor) {
+        bail!(
+            "refusing to act as `{actor}`: this process carries an Autobuild turn identity \
+             (AB_TURN_ID/AB_ROLE). Agent turns may not post as an external agent."
+        );
+    }
     Ok(actor)
+}
+
+/// Agent-harness environment variables that `ab msg post` consults (in order) to attribute a post
+/// to an external AI agent when neither `--as` nor `AB_ACTOR` is set (ADR 018 §2). Each entry maps
+/// a variable (which must be non-empty) to the external agent name. Generic terminal/IDE variables
+/// such as `TERM_PROGRAM` are deliberately never inspected.
+pub const EXTERNAL_AGENT_ENV_DETECTORS: &[(&str, &str)] = &[
+    ("ANTIGRAVITY_AGENT", "antigravity"),
+    ("CLAUDECODE", "claude"),
+    ("CLAUDE_CODE_ENTRYPOINT", "claude"),
+    ("CODEX_CI", "codex"),
+    ("CODEX_THREAD_ID", "codex"),
+    ("CODEX_SANDBOX", "codex"),
+    ("OPENCODE", "opencode"),
+    ("CURSOR_AGENT", "cursor"),
+    ("PI_CODING_AGENT", "pi"),
+    ("PI_AGENT", "pi"),
+    ("GEMINI_CLI", "gemini"),
+];
+
+/// Environment lookup that treats empty values as unset.
+type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// The first detected external agent harness name, if any.
+fn detect_external_agent(env: EnvLookup<'_>) -> Option<&'static str> {
+    EXTERNAL_AGENT_ENV_DETECTORS
+        .iter()
+        .find(|(var, _)| env(var).is_some_and(|v| !v.is_empty()))
+        .map(|(_, name)| *name)
+}
+
+/// Normalizes an `ab msg post --as <value>` to a Board actor (ADR 018 §2 step 2).
+///
+/// Input is checked to be ASCII BEFORE any case folding (and folding is ASCII-only), so non-ASCII
+/// look-alikes such as U+212A KELVIN SIGN can never normalize into an accepted name. Internal
+/// Autobuild actors (every role, `system`, and any other value containing `:`) are refused.
+pub(crate) fn normalize_as_actor(raw: &str) -> Result<String> {
+    let invalid = || {
+        anyhow!(
+            "`--as {}` is not allowed: invalid external agent name (expected `user`, `external`, \
+             `external:<name>` or `<name>` with ASCII <name> [a-zA-Z0-9][a-zA-Z0-9._-]{{0,47}})",
+            raw.escape_debug()
+        )
+    };
+    if raw.is_empty() || !raw.is_ascii() {
+        return Err(invalid());
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower == "user" {
+        return Ok("user".to_string());
+    }
+    if lower == crate::board::EXTERNAL_AGENT_ACTOR {
+        return Ok(crate::board::EXTERNAL_AGENT_ACTOR.to_string());
+    }
+    if lower.starts_with("external:") {
+        let name = crate::board::validate_external_agent_name(&raw["external:".len()..])
+            .map_err(|_| invalid())?;
+        return Ok(format!("external:{name}"));
+    }
+    if lower.contains(':')
+        || lower == "system"
+        || crate::skills::ALL_ROLES.contains(&lower.as_str())
+    {
+        bail!(
+            "`--as {raw}` is not allowed: reserved Autobuild actor (use `user`, `external`, \
+             `external:<name>` or an external agent `<name>`)"
+        );
+    }
+    let name = crate::board::validate_external_agent_name(raw).map_err(|_| invalid())?;
+    Ok(format!("external:{name}"))
+}
+
+/// Resolves the author for `ab msg post` (ADR 018 §2), in precedence order:
+///
+/// 1. Inside an Autobuild-managed turn (`AB_TURN_ID` / `AB_ROLE`): `--as` is refused and the
+///    regular [`resolve_actor`] applies; harness auto-detection is never consulted.
+/// 2. `--as <value>` via [`normalize_as_actor`].
+/// 3. A non-empty `AB_ACTOR`, verbatim.
+/// 4. Harness auto-detection ([`EXTERNAL_AGENT_ENV_DETECTORS`]) → `external:<name>`.
+/// 5. `user`.
+pub(crate) fn resolve_msg_post_actor(as_flag: Option<&str>, env: EnvLookup<'_>) -> Result<String> {
+    let get = |name: &str| env(name).filter(|v| !v.is_empty());
+    let ab_actor = get("AB_ACTOR");
+    let ab_turn_id = get("AB_TURN_ID");
+    let ab_role = get("AB_ROLE");
+    if ab_turn_id.is_some() || ab_role.is_some() {
+        if as_flag.is_some() {
+            bail!(
+                "`--as` is not allowed inside an Autobuild turn (AB_TURN_ID/AB_ROLE set); \
+                 messages post as the turn's AB_ACTOR"
+            );
+        }
+        return resolve_actor(
+            ab_actor.as_deref(),
+            ab_turn_id.as_deref(),
+            ab_role.as_deref(),
+        );
+    }
+    if let Some(raw) = as_flag {
+        return normalize_as_actor(raw);
+    }
+    if let Some(actor) = ab_actor {
+        return Ok(actor);
+    }
+    if let Some(name) = detect_external_agent(&get) {
+        return Ok(format!("external:{name}"));
+    }
+    Ok("user".to_string())
 }
 
 /// PR linkage requested by `ab build update`.
@@ -354,12 +472,24 @@ pub enum PrLinkArg {
 
 impl Service {
     pub fn from_env(cwd: &Path) -> Result<Self> {
+        Self::from_env_with_actor(cwd, || {
+            resolve_actor(
+                env_nonempty("AB_ACTOR").as_deref(),
+                env_nonempty("AB_TURN_ID").as_deref(),
+                env_nonempty("AB_ROLE").as_deref(),
+            )
+        })
+    }
+
+    /// Like [`Self::from_env`], but resolves the author with `ab msg post`'s `--as` flag and
+    /// external agent harness auto-detection ([`resolve_msg_post_actor`], ADR 018 §2).
+    pub fn from_env_for_msg_post(cwd: &Path, as_flag: Option<&str>) -> Result<Self> {
+        Self::from_env_with_actor(cwd, || resolve_msg_post_actor(as_flag, &env_nonempty))
+    }
+
+    fn from_env_with_actor(cwd: &Path, resolve: impl FnOnce() -> Result<String>) -> Result<Self> {
         let repo_root = git::resolve_main_repo_root(cwd)?;
-        let actor = resolve_actor(
-            env_nonempty("AB_ACTOR").as_deref(),
-            env_nonempty("AB_TURN_ID").as_deref(),
-            env_nonempty("AB_ROLE").as_deref(),
-        )?;
+        let actor = resolve()?;
         let build_context = env_nonempty("AB_BUILD");
         let config = Config::load(&repo_root)?;
         Ok(Self {
@@ -3277,6 +3407,212 @@ mod tests {
     fn resolve_actor_refuses_explicit_user_inside_turn() {
         assert!(resolve_actor(Some("user"), None, Some("coder")).is_err());
         assert!(resolve_actor(Some("user"), Some("trn_1"), None).is_err());
+    }
+
+    #[test]
+    fn resolve_actor_refuses_external_agent_actors_inside_turn() {
+        for actor in ["external", "external:claude"] {
+            let err = resolve_actor(Some(actor), Some("trn_1"), None).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("refusing to act as `{actor}`")),
+                "{err}"
+            );
+            assert!(resolve_actor(Some(actor), None, Some("coder")).is_err());
+        }
+        assert_eq!(
+            resolve_actor(Some("external:claude"), None, None).unwrap(),
+            "external:claude"
+        );
+        assert_eq!(
+            resolve_actor(Some("externalx"), Some("trn_1"), None).unwrap(),
+            "externalx"
+        );
+    }
+
+    mod msg_post_actor {
+        use super::super::{
+            EXTERNAL_AGENT_ENV_DETECTORS, normalize_as_actor, resolve_msg_post_actor,
+        };
+        use std::collections::HashMap;
+
+        fn resolve(as_flag: Option<&str>, vars: &[(&str, &str)]) -> anyhow::Result<String> {
+            let map: HashMap<String, String> = vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let env = move |k: &str| map.get(k).cloned();
+            resolve_msg_post_actor(as_flag, &env)
+        }
+
+        #[test]
+        fn detector_table_matches_adr_018_order() {
+            assert_eq!(
+                EXTERNAL_AGENT_ENV_DETECTORS,
+                &[
+                    ("ANTIGRAVITY_AGENT", "antigravity"),
+                    ("CLAUDECODE", "claude"),
+                    ("CLAUDE_CODE_ENTRYPOINT", "claude"),
+                    ("CODEX_CI", "codex"),
+                    ("CODEX_THREAD_ID", "codex"),
+                    ("CODEX_SANDBOX", "codex"),
+                    ("OPENCODE", "opencode"),
+                    ("CURSOR_AGENT", "cursor"),
+                    ("PI_CODING_AGENT", "pi"),
+                    ("PI_AGENT", "pi"),
+                    ("GEMINI_CLI", "gemini"),
+                ]
+            );
+            assert!(
+                !EXTERNAL_AGENT_ENV_DETECTORS
+                    .iter()
+                    .any(|(var, _)| *var == "TERM_PROGRAM")
+            );
+        }
+
+        #[test]
+        fn inside_turn_refuses_as_and_ignores_detection() {
+            let turn = [("AB_TURN_ID", "trn_1"), ("AB_ACTOR", "coder:x")];
+            assert!(resolve(Some("claude"), &turn).is_err());
+            assert!(
+                resolve(
+                    Some("user"),
+                    &[("AB_ROLE", "coder"), ("AB_ACTOR", "coder:x")]
+                )
+                .is_err()
+            );
+            assert_eq!(
+                resolve(
+                    None,
+                    &[
+                        ("AB_TURN_ID", "trn_1"),
+                        ("AB_ACTOR", "coder:x"),
+                        ("CLAUDECODE", "1")
+                    ]
+                )
+                .unwrap(),
+                "coder:x"
+            );
+            // No AB_ACTOR inside a turn: the existing `user` refusal, not detection.
+            let err = resolve(None, &[("AB_ROLE", "coder"), ("CLAUDECODE", "1")]).unwrap_err();
+            assert!(
+                err.to_string().contains("refusing to act as `user`"),
+                "{err}"
+            );
+            assert!(resolve(None, &[("AB_TURN_ID", "trn_1"), ("AB_ACTOR", "external:x")]).is_err());
+            assert!(resolve(None, &[("AB_ROLE", "coder"), ("AB_ACTOR", "external")]).is_err());
+        }
+
+        #[test]
+        fn as_flag_beats_ab_actor_and_detection() {
+            assert_eq!(
+                resolve(Some("user"), &[("CLAUDECODE", "1")]).unwrap(),
+                "user"
+            );
+            assert_eq!(
+                resolve(Some("claude"), &[("AB_ACTOR", "director")]).unwrap(),
+                "external:claude"
+            );
+        }
+
+        #[test]
+        fn as_flag_normalizes_values() {
+            for (raw, want) in [
+                ("claude", "external:claude"),
+                ("external:Claude", "external:claude"),
+                ("External:Claude", "external:claude"),
+                ("external", "external"),
+                ("EXTERNAL", "external"),
+                ("User", "user"),
+                ("user", "user"),
+                ("research-bot", "external:research-bot"),
+                ("K", "external:k"),
+            ] {
+                assert_eq!(normalize_as_actor(raw).unwrap(), want, "--as {raw}");
+                assert_eq!(resolve(Some(raw), &[]).unwrap(), want, "--as {raw}");
+            }
+        }
+
+        #[test]
+        fn as_flag_rejects_reserved_and_invalid_values() {
+            let mut bad: Vec<&str> = crate::skills::ALL_ROLES.to_vec();
+            bad.extend([
+                "system",
+                "DIRECTOR",
+                "Lead",
+                "lead:x",
+                "coder:x",
+                "external:",
+                "external:a b",
+                "external:.x",
+                "a:b",
+                "",
+                " ",
+                "bad name",
+                // U+212A KELVIN SIGN folds to ASCII `k` under Unicode rules; it must be refused.
+                "\u{212A}",
+                "external:\u{212A}",
+                "external:\u{212A}laude",
+                "u\u{017F}er",
+                "é",
+            ]);
+            for raw in bad {
+                assert!(
+                    normalize_as_actor(raw).is_err(),
+                    "--as {raw:?} should be rejected"
+                );
+                assert!(
+                    resolve(Some(raw), &[]).is_err(),
+                    "--as {raw:?} should be rejected"
+                );
+            }
+        }
+
+        #[test]
+        fn ab_actor_is_verbatim_outside_turns() {
+            assert_eq!(
+                resolve(None, &[("AB_ACTOR", "director"), ("CLAUDECODE", "1")]).unwrap(),
+                "director"
+            );
+            assert_eq!(
+                resolve(None, &[("AB_ACTOR", "user"), ("CLAUDECODE", "1")]).unwrap(),
+                "user"
+            );
+            assert_eq!(
+                resolve(None, &[("AB_ACTOR", "external:My Bot")]).unwrap(),
+                "external:My Bot"
+            );
+        }
+
+        #[test]
+        fn detection_order_and_mapping() {
+            assert_eq!(
+                resolve(None, &[("ANTIGRAVITY_AGENT", "1"), ("CLAUDECODE", "1")]).unwrap(),
+                "external:antigravity"
+            );
+            assert_eq!(resolve(None, &[("CLAUDECODE", "")]).unwrap(), "user");
+            assert_eq!(
+                resolve(
+                    None,
+                    &[("CLAUDECODE", ""), ("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")]
+                )
+                .unwrap(),
+                "external:claude"
+            );
+            for (var, name) in EXTERNAL_AGENT_ENV_DETECTORS {
+                assert_eq!(
+                    resolve(None, &[(var, "1")]).unwrap(),
+                    format!("external:{name}"),
+                    "{var}"
+                );
+            }
+            assert_eq!(
+                resolve(None, &[("TERM_PROGRAM", "vscode")]).unwrap(),
+                "user"
+            );
+            assert_eq!(resolve(None, &[]).unwrap(), "user");
+            assert_eq!(resolve(None, &[("AB_ACTOR", "")]).unwrap(), "user");
+        }
     }
 
     mod forge_merge_failure {

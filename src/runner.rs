@@ -1746,7 +1746,12 @@ where
 /// One unread-channel prompt entry; attachments (with resolved image paths) go in the header.
 fn channel_entry(m: &Message, repo_root: &Path) -> String {
     let atts = crate::board::format_attachments_inline(&m.attachments, repo_root);
-    format!("[#{}] `{}`{atts}: {}", m.id, m.author, m.body)
+    format!(
+        "[#{}] {}{atts}: {}",
+        m.id,
+        crate::board::format_author_code(&m.author),
+        m.body
+    )
 }
 
 /// Formats multi-channel unread blocks within `max_bytes` using water-filling fair allocation so
@@ -1872,8 +1877,13 @@ fn format_cross_channel_section(messages: &[Message]) -> String {
                 .map(|t| format!(" (thread #{t})"))
                 .unwrap_or_default();
             format!(
-                "[#{}] #{}{} `{}` ({}):\n{}",
-                m.id, m.channel_id, thread, m.author, m.created_at, m.body
+                "[#{}] #{}{} {} ({}):\n{}",
+                m.id,
+                m.channel_id,
+                thread,
+                crate::board::format_author_code(&m.author),
+                m.created_at,
+                m.body
             )
         },
     );
@@ -1961,8 +1971,12 @@ pub fn compose_lead_prompt_with(
                     .map(|t| format!(" (thread #{t})"))
                     .unwrap_or_default();
                 format!(
-                    "[#{}]{} `{}` ({}):\n{}",
-                    m.id, thread, m.author, m.created_at, m.body
+                    "[#{}]{} {} ({}):\n{}",
+                    m.id,
+                    thread,
+                    crate::board::format_author_code(&m.author),
+                    m.created_at,
+                    m.body
                 )
             },
         )
@@ -2040,7 +2054,14 @@ pub fn compose_specialist_prompt(
             PROMPT_MESSAGES_MAX_BYTES,
             "\n\n",
             &read_hint,
-            |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
+            |m| {
+                format!(
+                    "[#{}] {}: {}",
+                    m.id,
+                    crate::board::format_author_code(&m.author),
+                    m.body
+                )
+            },
         )
     };
 
@@ -3306,6 +3327,58 @@ mod tests {
         assert!(normal.len() <= PROMPT_MESSAGES_MAX_BYTES);
         assert!(normal.contains("ab msg read ch-λ-🚀-é-01"));
         assert!(normal.contains("ab msg read ch-λ-🚀-é-30"));
+    }
+
+    #[test]
+    fn prompts_mark_external_agent_authors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ext = sample_message(7, "build-demo", None, "external:antigravity", "ctx");
+        let bare = sample_message(8, "build-demo", None, "external", "more");
+        let human = sample_message(9, "build-demo", None, "user", "go");
+        let msgs = vec![ext.clone(), bare.clone(), human.clone()];
+        let named = "[#7] `external:antigravity` [external agent]";
+        let unnamed = "[#8] `external` [external agent]";
+        let check = |label: &str, out: &str, named: &str, unnamed: &str, human: &str| {
+            assert!(out.contains(named), "{label}: {out}");
+            assert!(out.contains(unnamed), "{label}: {out}");
+            assert!(out.contains(human), "{label}: {out}");
+            assert!(
+                !out.contains(&format!("{human} [external agent]")),
+                "{label}: {out}"
+            );
+        };
+
+        // Director unread blocks.
+        let blocks = vec![("general".to_string(), msgs.clone())];
+        let out = format_bounded_channel_blocks(&blocks, PROMPT_MESSAGES_MAX_BYTES, tmp.path());
+        check("channel_entry", &out, named, unnamed, "[#9] `user`");
+
+        // Cross-channel section.
+        let out = format_cross_channel_section(&msgs);
+        check(
+            "cross-channel",
+            &out,
+            "[#7] #build-demo `external:antigravity` [external agent]",
+            "[#8] #build-demo `external` [external agent]",
+            "[#9] #build-demo `user`",
+        );
+
+        // Lead unread block and cross-channel section.
+        let build = sample_build();
+        let lead =
+            compose_lead_prompt_with(tmp.path(), &build, None, &msgs, &[], &[], None).unwrap();
+        check("lead", &lead, named, unnamed, "[#9] `user`");
+
+        // Specialist recent messages.
+        let job = sample_job("coder", None, "work");
+        let spec = compose_specialist_prompt(tmp.path(), &build, &job, None, &msgs).unwrap();
+        check(
+            "specialist",
+            &spec,
+            "[#7] `external:antigravity` [external agent]: ctx",
+            "[#8] `external` [external agent]: more",
+            "[#9] `user`: go",
+        );
     }
 
     #[test]
