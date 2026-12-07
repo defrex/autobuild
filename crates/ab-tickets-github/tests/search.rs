@@ -340,7 +340,7 @@ fn scoped_search_qualifies_and_filters_a_widened_response_before_projection() {
     for n in [2, 3, 4] {
         assert!(!touched(&m, n), "#{n} reached projection: {:#?}", m.log);
     }
-    assert_eq!(m.graphql_calls(), 0, "no reopen timeline reads");
+    assert_eq!(m.timeline_graphql_calls(), 0, "no reopen timeline reads");
     assert!(m.writes().is_empty(), "no heal writes");
 }
 

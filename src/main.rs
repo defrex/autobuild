@@ -148,6 +148,31 @@ fn emit_config_warnings(repo_root: &Path, cli_json: bool) {
     }
 }
 
+/// Resolves `--body` / `--body-file` before anything is written. `-` (on
+/// either flag) reads stdin to EOF; a path is read as a file. Content is kept
+/// byte-exact (no trimming) and must be UTF-8. `None` means no body was given.
+fn resolve_body(
+    body: Option<String>,
+    body_file: Option<std::path::PathBuf>,
+    stdin: &mut dyn std::io::Read,
+) -> Result<Option<String>> {
+    let mut read_stdin = || -> Result<String> {
+        let mut buf = String::new();
+        stdin
+            .read_to_string(&mut buf)
+            .context("failed to read ticket body from stdin")?;
+        Ok(buf)
+    };
+    match (body, body_file) {
+        (_, Some(path)) if path.as_os_str() == "-" => read_stdin().map(Some),
+        (_, Some(path)) => std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read --body-file {}", path.display()))
+            .map(Some),
+        (Some(body), None) if body == "-" => read_stdin().map(Some),
+        (body, None) => Ok(body),
+    }
+}
+
 fn parse_csv_list(raw: &str, flag: &str) -> Result<Vec<String>> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
@@ -701,6 +726,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             TicketCmd::Create {
                 title,
                 body,
+                body_file,
                 status,
                 target,
                 labels,
@@ -710,6 +736,8 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 parent,
                 blocked_by,
             } => {
+                let body = resolve_body(body, body_file, &mut std::io::stdin().lock())?
+                    .unwrap_or_default();
                 let opts = CreateTicketOptions {
                     labels,
                     priority,
@@ -779,6 +807,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 id,
                 title,
                 body,
+                body_file,
                 status,
                 target,
                 labels,
@@ -788,6 +817,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 parent,
                 clear_parent,
             } => {
+                let body = resolve_body(body, body_file, &mut std::io::stdin().lock())?;
                 let parsed_labels = match labels.as_deref() {
                     Some(raw) => Some(parse_csv_list(raw, "--labels")?),
                     None => None,
@@ -1677,6 +1707,73 @@ mod tests {
         assert_eq!(
             acked_wakes_line(&[12, 13]),
             "Acknowledged wake(s): #12, #13."
+        );
+    }
+
+    #[test]
+    fn resolve_body_reads_files_and_stdin_byte_exact() {
+        use std::io::Cursor;
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("spec.md");
+        std::fs::write(&spec, "# Spec\n\n  indented `code`\n\n").unwrap();
+        let empty = dir.path().join("empty.md");
+        std::fs::write(&empty, "").unwrap();
+        let bad = dir.path().join("bad.bin");
+        std::fs::write(&bad, [0xff, 0xfe, b'x']).unwrap();
+        let mut no_stdin = Cursor::new(b"unused".to_vec());
+
+        // A file, byte-exact.
+        assert_eq!(
+            resolve_body(None, Some(spec.clone()), &mut no_stdin).unwrap(),
+            Some("# Spec\n\n  indented `code`\n\n".to_string())
+        );
+        // An empty file is an explicit empty body (clears on update), not "omitted".
+        assert_eq!(
+            resolve_body(None, Some(empty), &mut no_stdin).unwrap(),
+            Some(String::new())
+        );
+        // Stdin via either flag.
+        for (body, file) in [(Some("-".to_string()), None), (None, Some("-".into()))] {
+            let mut stdin = Cursor::new(b"multi\nline\n".to_vec());
+            assert_eq!(
+                resolve_body(body, file, &mut stdin).unwrap(),
+                Some("multi\nline\n".to_string())
+            );
+        }
+        let mut empty_stdin = Cursor::new(Vec::new());
+        assert_eq!(
+            resolve_body(None, Some("-".into()), &mut empty_stdin).unwrap(),
+            Some(String::new())
+        );
+        // Passthrough, and omitted stays omitted.
+        assert_eq!(
+            resolve_body(Some("inline".into()), None, &mut no_stdin).unwrap(),
+            Some("inline".to_string())
+        );
+        assert_eq!(resolve_body(None, None, &mut no_stdin).unwrap(), None);
+        assert_eq!(no_stdin.position(), 0, "stdin is only read for `-`");
+
+        // Errors name their source.
+        let missing = dir.path().join("missing.md");
+        let e = resolve_body(None, Some(missing.clone()), &mut no_stdin).unwrap_err();
+        assert!(
+            format!("{e:#}").starts_with(&format!(
+                "failed to read --body-file {}: ",
+                missing.display()
+            )),
+            "{e:#}"
+        );
+        let e = resolve_body(None, Some(bad.clone()), &mut no_stdin).unwrap_err();
+        assert!(
+            format!("{e:#}")
+                .starts_with(&format!("failed to read --body-file {}: ", bad.display())),
+            "{e:#}"
+        );
+        let mut bad_stdin = Cursor::new(vec![0xff, 0xfe]);
+        let e = resolve_body(Some("-".into()), None, &mut bad_stdin).unwrap_err();
+        assert!(
+            format!("{e:#}").starts_with("failed to read ticket body from stdin: "),
+            "{e:#}"
         );
     }
 

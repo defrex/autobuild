@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::auth::AuthError;
 use crate::ratelimit::{Cooldown, RateLimitSnapshot};
-use crate::sanitize::{DocUrl, GraphQlKind, RequestId};
+use crate::sanitize::{DocUrl, GraphQlCode, GraphQlKind, RequestId};
 use crate::transport::TransportError;
 
 /// A non-2xx/304 HTTP response that was not a rate limit.
@@ -127,11 +127,13 @@ pub enum GraphQlPathSegment {
     Index(u64),
 }
 
-/// One GraphQL error with sanitized message, path and type.
+/// One GraphQL error with sanitized message, path, type and
+/// `extensions.code`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphQlError {
     pub(crate) message: String,
     pub(crate) kind: Option<GraphQlKind>,
+    pub(crate) code: Option<GraphQlCode>,
     pub(crate) path: Vec<GraphQlPathSegment>,
 }
 
@@ -143,6 +145,12 @@ impl GraphQlError {
     /// The error `type` (e.g. `NOT_FOUND`), when present and safe.
     pub fn kind(&self) -> Option<&GraphQlKind> {
         self.kind.as_ref()
+    }
+
+    /// The `extensions.code` (e.g. `undefinedField` for a static schema
+    /// validation error), when present and safe.
+    pub fn code(&self) -> Option<&GraphQlCode> {
+        self.code.as_ref()
     }
 
     pub fn path(&self) -> &[GraphQlPathSegment] {

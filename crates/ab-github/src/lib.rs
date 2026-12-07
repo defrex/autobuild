@@ -51,7 +51,7 @@ pub use repo::{
     OriginFailure, OverrideProblem, RemoteKind, RemoteRejection, RemoteSummary, RepoError,
     RepoSlug, SafeHost, parse_remote_url, resolve_repo,
 };
-pub use sanitize::{DocUrl, GraphQlKind, RequestId, SafeResource};
+pub use sanitize::{DocUrl, GraphQlCode, GraphQlKind, RequestId, SafeResource};
 pub use sys::{
     Clock, CommandOutput, CommandRunner, EnvSource, ProcessEnv, SystemClock, SystemCommandRunner,
 };

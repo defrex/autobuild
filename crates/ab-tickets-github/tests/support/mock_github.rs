@@ -9,7 +9,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -79,6 +79,9 @@ pub struct Logged {
     pub if_none_match: Option<String>,
     /// The response status.
     pub status: u16,
+    /// For `POST /graphql`, the operation: [`OP_ISSUE_LIST`] or
+    /// [`OP_TIMELINE`] (empty for REST).
+    pub op: &'static str,
     /// When the request was handled.
     pub at: Instant,
 }
@@ -96,6 +99,24 @@ pub struct Forced {
     /// The reply body (default `{"message": "forced <status>"}`).
     pub body: Option<Value>,
     hits: usize,
+}
+
+/// The adapter's issues-only listing (`query AbIssueList`).
+pub const OP_ISSUE_LIST: &str = "AbIssueList";
+/// Every other GraphQL query (the reopen timeline).
+pub const OP_TIMELINE: &str = "timeline";
+
+/// The GraphQL operation of a `/graphql` request body.
+fn graphql_op(body: Option<&Value>) -> &'static str {
+    let query = body
+        .and_then(|b| b.get("query"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if query.contains("query AbIssueList") {
+        OP_ISSUE_LIST
+    } else {
+        OP_TIMELINE
+    }
 }
 
 /// A request hook run before the mock handles a request (outside its lock).
@@ -148,6 +169,7 @@ impl HoldGate {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct MockReply {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -212,6 +234,14 @@ pub struct MockRepo {
     /// The listing ignores `labels=` (a server-side filter race), so the
     /// adapter's own scope check is exercised.
     pub ignore_label_filter: bool,
+    /// Canned replies for `AbIssueList` requests, consumed one per request
+    /// (FIFO) before the real handler.
+    pub issue_list_replies: VecDeque<MockReply>,
+    /// Every `AbIssueList` page claims another page with a fresh cursor.
+    pub issue_list_endless: bool,
+    /// Re-emits issue `.0` on the second `AbIssueList` page with labels
+    /// `.1` (a repeated node whose later copy differs).
+    pub issue_list_repeat: Option<(u64, Vec<String>)>,
     next_foreign_id: u64,
     tick: u64,
     last_forced: bool,
@@ -304,6 +334,9 @@ impl MockRepo {
             listing_frozen: BTreeMap::new(),
             hooks: Vec::new(),
             ignore_label_filter: false,
+            issue_list_replies: VecDeque::new(),
+            issue_list_endless: false,
+            issue_list_repeat: None,
             next_foreign_id: 900_001,
             tick: 0,
             last_forced: false,
@@ -342,9 +375,64 @@ impl MockRepo {
         self.log.iter().filter(|l| l.status != 304).count()
     }
 
-    /// GraphQL requests so far.
-    pub fn graphql_calls(&self) -> usize {
-        self.log.iter().filter(|l| l.path == "/graphql").count()
+    /// GraphQL reopen-timeline requests so far (not the issue listing).
+    pub fn timeline_graphql_calls(&self) -> usize {
+        self.log.iter().filter(|l| l.op == OP_TIMELINE).count()
+    }
+
+    /// GraphQL `AbIssueList` (issues-only listing) requests so far.
+    pub fn issue_list_graphql_calls(&self) -> usize {
+        self.log.iter().filter(|l| l.op == OP_ISSUE_LIST).count()
+    }
+
+    /// Logged `AbIssueList` requests' `variables`, in order.
+    pub fn issue_list_variables(&self) -> Vec<Value> {
+        self.log
+            .iter()
+            .filter(|l| l.op == OP_ISSUE_LIST)
+            .map(|l| {
+                l.body
+                    .as_ref()
+                    .and_then(|b| b.get("variables"))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            })
+            .collect()
+    }
+
+    /// Queues a canned reply for the next `AbIssueList` request.
+    pub fn queue_issue_list_reply(&mut self, status: u16, body: Value) {
+        self.issue_list_replies.push_back(reply(status, body));
+    }
+
+    /// Queues a canned reply with headers for the next `AbIssueList` request.
+    pub fn queue_issue_list_reply_with(&mut self, r: MockReply) {
+        self.issue_list_replies.push_back(r);
+    }
+
+    /// Registers every label Autobuild manages under the default
+    /// configuration (state labels, priorities, `node`), so validation
+    /// reports none missing.
+    pub fn seed_managed_labels(&mut self) {
+        let names: Vec<String> = [
+            "autobuild:icebox",
+            "autobuild:ready",
+            "autobuild:in-progress",
+            "priority:urgent",
+            "priority:high",
+            "priority:low",
+            "node",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        self.register_labels(&names);
+    }
+
+    /// Registers labels (in creation order) without applying them.
+    pub fn create_labels(&mut self, names: &[&str]) {
+        let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        self.register_labels(&names);
     }
 
     /// Registers a hook run before each in-process (`fake_transport`) request.
@@ -678,6 +766,21 @@ impl MockRepo {
         v
     }
 
+    /// `i`'s labels in the order GitHub serves them on both REST and GraphQL
+    /// (`labels(orderBy: CREATED_AT ASC)`): repository label-creation order,
+    /// whatever order they were applied in. Labels the registry does not know
+    /// (never the case for seeded issues) keep their applied order, last.
+    pub fn ordered_labels(&self, i: &MockIssue) -> Vec<String> {
+        let mut out = i.labels.clone();
+        out.sort_by_key(|l| {
+            self.labels
+                .iter()
+                .position(|r| r.eq_ignore_ascii_case(l))
+                .unwrap_or(usize::MAX)
+        });
+        out
+    }
+
     fn issue_json(&self, i: &MockIssue) -> Value {
         let key = Self::key_of(i);
         let repo = self.repo_name(&key);
@@ -691,7 +794,7 @@ impl MockRepo {
             "body": i.body,
             "state": i.state,
             "state_reason": i.state_reason,
-            "labels": i.labels.iter().map(|n| json!({"name": n, "color": "ededed"})).collect::<Vec<_>>(),
+            "labels": self.ordered_labels(i).iter().map(|n| json!({"name": n, "color": "ededed"})).collect::<Vec<_>>(),
             "assignees": i.assignees.iter().map(|l| json!({"login": l})).collect::<Vec<_>>(),
             "html_url": format!("https://github.com/{repo}/issues/{}", i.number),
             "url": self.api_url(&key),
@@ -787,6 +890,11 @@ impl MockRepo {
             if_none_match: None,
             status: 0,
             at: Instant::now(),
+            op: if path == "/graphql" {
+                graphql_op(body.as_ref())
+            } else {
+                ""
+            },
         });
         self.last_forced = false;
         for f in &mut self.forced {
@@ -812,7 +920,15 @@ impl MockRepo {
         }
 
         if path == "/graphql" && method == "POST" {
-            return self.graphql(body.unwrap_or(Value::Null));
+            let body = body.unwrap_or(Value::Null);
+            if graphql_op(Some(&body)) == OP_ISSUE_LIST {
+                if let Some(r) = self.issue_list_replies.pop_front() {
+                    self.last_forced = true;
+                    return r;
+                }
+                return self.graphql_issue_list(&body);
+            }
+            return self.graphql(body);
         }
         if path == "/user" && method == "GET" {
             return match &self.viewer {
@@ -1252,6 +1368,139 @@ impl MockRepo {
         issue.updated_at = now;
         let issue = issue.clone();
         reply(200, self.issue_json(&issue))
+    }
+
+    /// Issue `i` as an `AbIssueList` node, from the same source as
+    /// [`Self::issue_json`] (labels in creation order on both).
+    pub fn issue_graphql_node(&self, i: &MockIssue) -> Value {
+        let key = Self::key_of(i);
+        let rest = self.issue_json(i);
+        let labels = self.ordered_labels(i);
+        json!({
+            "number": i.number,
+            "databaseId": i.id,
+            "title": i.title,
+            "body": i.body.clone().unwrap_or_default(),
+            "state": i.state.to_uppercase(),
+            "stateReason": i.state_reason.as_ref().map(|r| r.to_uppercase()),
+            "createdAt": i.created_at,
+            "updatedAt": i.updated_at,
+            "url": format!("https://github.com/{}/issues/{}", self.repo_name(&key), i.number),
+            "repository": {"nameWithOwner": self.repo_name(&key)},
+            "labels": {
+                "totalCount": labels.len(),
+                "nodes": labels.iter().take(100).map(|n| json!({"name": n})).collect::<Vec<_>>(),
+            },
+            "assignees": {
+                "totalCount": i.assignees.len(),
+                "nodes": i.assignees.iter().take(20).map(|l| json!({"login": l})).collect::<Vec<_>>(),
+            },
+            "parent": i.parent.as_ref().map(|p| json!({
+                "number": p.number,
+                "repository": {"nameWithOwner": self.repo_name(p)},
+            })),
+            "subIssuesSummary": {"total": rest["sub_issues_summary"]["total"]},
+            "issueDependenciesSummary": {
+                "blockedBy": rest["issue_dependencies_summary"]["blocked_by"],
+                "totalBlockedBy": rest["issue_dependencies_summary"]["total_blocked_by"],
+            },
+        })
+    }
+
+    /// `query AbIssueList`: `repository.issues` over the mock's own issues
+    /// (never PRs), honouring `states`, `filterBy.labels` (every label,
+    /// case-insensitive, unless [`Self::ignore_label_filter`]),
+    /// `listing_frozen`/`listing_hidden`, the query's `first:` and opaque
+    /// `c:{offset}` cursors, in ascending creation (= number) order.
+    fn graphql_issue_list(&self, body: &Value) -> MockReply {
+        let vars = body.get("variables").cloned().unwrap_or(Value::Null);
+        let owner = vars.get("owner").and_then(Value::as_str);
+        let name = vars.get("name").and_then(Value::as_str);
+        if owner != Some(self.owner.as_str()) || name != Some(self.name.as_str()) {
+            return reply(
+                200,
+                json!({"data": {"repository": null}, "errors": [{"type": "NOT_FOUND", "path": ["repository"], "message": "Could not resolve to a Repository"}]}),
+            );
+        }
+        let query = body.get("query").and_then(Value::as_str).unwrap_or("");
+        let first: usize = query
+            .split_once("issues(first: ")
+            .and_then(|(_, rest)| {
+                rest.split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|d| d.parse().ok())
+            })
+            .unwrap_or(100);
+        let offset: usize = match vars.get("cursor") {
+            Some(Value::String(c)) => match c.strip_prefix("c:").and_then(|o| o.parse().ok()) {
+                Some(o) => o,
+                None => {
+                    return reply(
+                        200,
+                        json!({"errors": [{"type": "INVALID_CURSOR_ARGUMENTS", "message": "bad cursor"}]}),
+                    );
+                }
+            },
+            _ => 0,
+        };
+        let states: Option<Vec<String>> = vars.get("states").and_then(Value::as_array).map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_lowercase)
+                .collect()
+        });
+        let required: Vec<String> = match vars.get("labels").and_then(Value::as_array) {
+            Some(a) if !self.ignore_label_filter => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_lowercase)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let matched: Vec<&MockIssue> = self
+            .issues
+            .values()
+            .map(|i| self.listing_frozen.get(&i.number).unwrap_or(i))
+            .filter(|i| !i.is_pr)
+            .filter(|i| states.as_ref().is_none_or(|s| s.contains(&i.state)))
+            .filter(|i| !self.listing_hidden.contains(&i.number))
+            .filter(|i| {
+                required
+                    .iter()
+                    .all(|r| i.labels.iter().any(|l| l.to_lowercase() == *r))
+            })
+            .collect();
+        let page: Vec<&MockIssue> = matched.iter().skip(offset).take(first).copied().collect();
+        let mut nodes: Vec<Value> = page.iter().map(|i| self.issue_graphql_node(i)).collect();
+        if offset > 0
+            && offset <= first
+            && let Some((n, labels)) = &self.issue_list_repeat
+            && let Some(i) = self.issues.get(n)
+        {
+            let mut copy = i.clone();
+            copy.labels = labels.clone();
+            nodes.push(self.issue_graphql_node(&copy));
+        }
+        let end = offset + page.len();
+        let (has_next, end_cursor) = if self.issue_list_endless {
+            (true, Value::String(format!("c:{}", end.max(offset + 1))))
+        } else {
+            (
+                end < matched.len(),
+                if page.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(format!("c:{end}"))
+                },
+            )
+        };
+        reply(
+            200,
+            json!({"data": {"repository": {"issues": {
+                "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+                "nodes": nodes,
+            }}}}),
+        )
     }
 
     fn graphql(&self, body: Value) -> MockReply {

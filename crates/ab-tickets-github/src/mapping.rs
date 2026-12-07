@@ -360,6 +360,163 @@ impl TimelineNode {
     }
 }
 
+/// The API base the REST-shaped URLs of a GraphQL issue node are synthesized
+/// under. Only their `…/repos/{o}/{r}[/issues/{n}]` suffix is ever read
+/// ([`crate::refs`] matches by suffix), so the host is irrelevant on GHES too.
+const SYNTH_API_BASE: &str = "https://api.github.com";
+
+/// One `AbIssueList` GraphQL node renamed into the REST issue JSON shape, so
+/// it decodes through the same [`Issue`] serde model as every REST read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphQlIssueNode {
+    pub number: u64,
+    /// The REST-shaped issue JSON.
+    pub rest: Value,
+    /// The node returned fewer labels or assignees than it has
+    /// (`totalCount` > nodes): only a REST re-read is exact.
+    pub overflow: bool,
+}
+
+type Obj = Map<String, Value>;
+
+fn gq_obj<'a>(o: &'a Obj, key: &str) -> Result<&'a Obj, String> {
+    o.get(key)
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("`{key}` is missing or not an object"))
+}
+
+fn gq_str<'a>(o: &'a Obj, key: &str) -> Result<&'a str, String> {
+    o.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("`{key}` is missing or not a string"))
+}
+
+fn gq_u64(o: &Obj, key: &str) -> Result<u64, String> {
+    o.get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("`{key}` is missing or not a non-negative integer"))
+}
+
+/// `null` or a string.
+fn gq_opt_str<'a>(o: &'a Obj, key: &str) -> Result<Option<&'a str>, String> {
+    match o.get(key) {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        _ => Err(format!("`{key}` is missing or not a string or null")),
+    }
+}
+
+/// A `{totalCount, nodes: [{leaf: String}]}` connection: its values and
+/// whether it was truncated.
+fn gq_connection(o: &Obj, key: &str, leaf: &str) -> Result<(Vec<String>, bool), String> {
+    let c = gq_obj(o, key)?;
+    let total = gq_u64(c, "totalCount").map_err(|e| format!("`{key}`: {e}"))?;
+    let nodes = c
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("`{key}.nodes` is missing or not an array"))?;
+    let values = nodes
+        .iter()
+        .map(|n| {
+            n.as_object()
+                .and_then(|n| n.get(leaf))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("`{key}.nodes[]` has no string `{leaf}`"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let returned = values.len() as u64;
+    if total < returned {
+        return Err(format!(
+            "`{key}.totalCount` ({total}) is less than the {returned} nodes returned"
+        ));
+    }
+    Ok((values, total > returned))
+}
+
+/// `nameWithOwner` of the `repository` object under `key` (`owner/name`).
+fn gq_nwo<'a>(o: &'a Obj, key: &str) -> Result<&'a str, String> {
+    let nwo = gq_str(gq_obj(o, key)?, "nameWithOwner").map_err(|e| format!("`{key}`: {e}"))?;
+    match nwo.split_once('/') {
+        Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
+            Ok(nwo)
+        }
+        _ => Err(format!("`{key}.nameWithOwner` `{nwo}` is not `owner/name`")),
+    }
+}
+
+/// Renames one `AbIssueList` node (see the query in [`crate::github`]) into
+/// the REST issue JSON. Every field the query selects is required and type
+/// checked here, so a malformed node is an error rather than an [`Issue`]
+/// with silently defaulted labels, assignees or summaries. Enum values are
+/// lowercased (`NOT_PLANNED` → `not_planned`, the REST spelling; an unknown
+/// value round-trips the same way).
+pub fn graphql_issue_to_rest(node: &Value) -> Result<GraphQlIssueNode, String> {
+    let o = node
+        .as_object()
+        .ok_or_else(|| "issue node is not an object".to_string())?;
+    let number = o
+        .get("number")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "issue node has no valid `number`".to_string())?;
+    let at = |e: String| format!("{}: {e}", fmt_id(number));
+    let id = gq_u64(o, "databaseId").map_err(at)?;
+    let title = gq_str(o, "title").map_err(at)?;
+    let body = gq_str(o, "body").map_err(at)?;
+    let state = gq_str(o, "state").map_err(at)?.to_lowercase();
+    let state_reason = gq_opt_str(o, "stateReason")
+        .map_err(at)?
+        .map(str::to_lowercase);
+    let created_at = gq_str(o, "createdAt").map_err(at)?;
+    let updated_at = gq_str(o, "updatedAt").map_err(at)?;
+    let html_url = gq_str(o, "url").map_err(at)?;
+    let nwo = gq_nwo(o, "repository").map_err(at)?;
+    let (labels, labels_over) = gq_connection(o, "labels", "name").map_err(at)?;
+    let (assignees, assignees_over) = gq_connection(o, "assignees", "login").map_err(at)?;
+    let parent_issue_url = match o.get("parent") {
+        Some(Value::Null) => None,
+        Some(Value::Object(p)) => {
+            let pn = gq_u64(p, "number").map_err(|e| at(format!("`parent`: {e}")))?;
+            let pnwo = gq_nwo(p, "repository").map_err(|e| at(format!("`parent`: {e}")))?;
+            Some(format!("{SYNTH_API_BASE}/repos/{pnwo}/issues/{pn}"))
+        }
+        _ => return Err(at("`parent` is missing or not an object or null".into())),
+    };
+    let subs = gq_obj(o, "subIssuesSummary").map_err(at)?;
+    let sub_total = gq_u64(subs, "total").map_err(|e| at(format!("`subIssuesSummary`: {e}")))?;
+    let deps = gq_obj(o, "issueDependenciesSummary").map_err(at)?;
+    let dep = |k: &str| gq_u64(deps, k).map_err(|e| at(format!("`issueDependenciesSummary`: {e}")));
+    let (blocked_by, total_blocked_by) = (dep("blockedBy")?, dep("totalBlockedBy")?);
+    let rest = serde_json::json!({
+        "id": id,
+        "number": number,
+        "title": title,
+        "body": body,
+        "state": state,
+        "state_reason": state_reason,
+        "labels": labels.iter().map(|n| serde_json::json!({"name": n})).collect::<Vec<_>>(),
+        "assignees": assignees.iter().map(|l| serde_json::json!({"login": l})).collect::<Vec<_>>(),
+        "pull_request": null,
+        "html_url": html_url,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "repository_url": format!("{SYNTH_API_BASE}/repos/{nwo}"),
+        "url": format!("{SYNTH_API_BASE}/repos/{nwo}/issues/{number}"),
+        "parent_issue_url": parent_issue_url,
+        "sub_issues_summary": {"total": sub_total},
+        "issue_dependencies_summary": {
+            "blocked_by": blocked_by,
+            "total_blocked_by": total_blocked_by,
+        },
+    });
+    Ok(GraphQlIssueNode {
+        number,
+        rest,
+        overflow: labels_over || assignees_over,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReopenVerdict {
     /// The state label was applied after the most recent reopen.
@@ -1804,6 +1961,85 @@ mod tests {
             },
         );
         assert_eq!(labels_of(&p), vec![None]);
+    }
+
+    fn gq_node(state: &str, reason: Value) -> Value {
+        serde_json::json!({
+            "number": 7, "databaseId": 1007, "title": "T", "body": "B",
+            "state": state, "stateReason": reason,
+            "createdAt": "2026-01-01T00:00:01Z", "updatedAt": "2026-01-01T00:00:02Z",
+            "url": "https://github.com/octo/widgets/issues/7",
+            "repository": {"nameWithOwner": "octo/widgets"},
+            "labels": {"totalCount": 2, "nodes": [{"name": "zeta"}, {"name": "alpha"}]},
+            "assignees": {"totalCount": 2, "nodes": [{"login": "zed"}, {"login": "amy"}]},
+            "parent": {"number": 3, "repository": {"nameWithOwner": "other/repo"}},
+            "subIssuesSummary": {"total": 4},
+            "issueDependenciesSummary": {"blockedBy": 1, "totalBlockedBy": 2},
+        })
+    }
+
+    #[test]
+    fn graphql_node_decodes_like_the_rest_issue() {
+        for (state, gq_reason, rest_reason) in [
+            ("OPEN", Value::Null, Value::Null),
+            ("OPEN", "REOPENED".into(), "reopened".into()),
+            ("CLOSED", "COMPLETED".into(), "completed".into()),
+            ("CLOSED", "NOT_PLANNED".into(), "not_planned".into()),
+            ("CLOSED", "DUPLICATE".into(), "duplicate".into()),
+            ("CLOSED", Value::Null, Value::Null),
+            ("CLOSED", "MYSTERY".into(), "mystery".into()),
+        ] {
+            let g = graphql_issue_to_rest(&gq_node(state, gq_reason)).unwrap();
+            assert_eq!(g.number, 7);
+            assert!(!g.overflow);
+            let rest = serde_json::json!({
+                "id": 1007, "number": 7, "title": "T", "body": "B",
+                "state": state.to_lowercase(), "state_reason": rest_reason,
+                "labels": [{"name": "zeta", "color": "ededed"}, {"name": "alpha", "color": "ededed"}],
+                "assignees": [{"login": "zed"}, {"login": "amy"}],
+                "html_url": "https://github.com/octo/widgets/issues/7",
+                "url": "https://api.github.com/repos/octo/widgets/issues/7",
+                "repository_url": "https://api.github.com/repos/octo/widgets",
+                "parent_issue_url": "https://api.github.com/repos/other/repo/issues/3",
+                "sub_issues_summary": {"total": 4, "completed": 0, "percent_completed": 0},
+                "issue_dependencies_summary": {"blocked_by": 1, "total_blocked_by": 2, "blocking": 0, "total_blocking": 0},
+                "created_at": "2026-01-01T00:00:01Z", "updated_at": "2026-01-01T00:00:02Z",
+            });
+            let got: Issue = serde_json::from_value(g.rest).unwrap();
+            let want: Issue = serde_json::from_value(rest).unwrap();
+            assert_eq!(got, want, "{state} {:?}", want.state_reason);
+            assert!(!got.is_pr());
+            assert_eq!(
+                crate::refs::ref_of(&got).map(|r| (r.owner, r.repo, r.number)),
+                Some(("octo".into(), "widgets".into(), 7))
+            );
+        }
+    }
+
+    #[test]
+    fn graphql_node_overflow_and_validation() {
+        let mut v = gq_node("OPEN", Value::Null);
+        v["labels"]["totalCount"] = 101.into();
+        assert!(graphql_issue_to_rest(&v).unwrap().overflow);
+        let mut v = gq_node("OPEN", Value::Null);
+        v["assignees"]["totalCount"] = 21.into();
+        assert!(graphql_issue_to_rest(&v).unwrap().overflow);
+        let mut v = gq_node("OPEN", Value::Null);
+        v["parent"] = Value::Null;
+        let got: Issue = serde_json::from_value(graphql_issue_to_rest(&v).unwrap().rest).unwrap();
+        assert_eq!(got.parent_issue_url, None);
+
+        assert!(graphql_issue_to_rest(&Value::Null).is_err());
+        let mut v = gq_node("OPEN", Value::Null);
+        v["number"] = 0.into();
+        assert!(graphql_issue_to_rest(&v).is_err());
+        let mut v = gq_node("OPEN", Value::Null);
+        v["assignees"]["nodes"] = serde_json::json!([{"login": 5}]);
+        let e = graphql_issue_to_rest(&v).unwrap_err();
+        assert!(e.starts_with("#7: `assignees.nodes[]`"), "{e}");
+        let mut v = gq_node("OPEN", Value::Null);
+        v["repository"]["nameWithOwner"] = "a/b/c".into();
+        assert!(graphql_issue_to_rest(&v).is_err());
     }
 
     #[test]

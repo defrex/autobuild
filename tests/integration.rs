@@ -275,6 +275,41 @@ runner = "cmd:{}"
 
 /// T-42: a fresh `ab init` in a repo that tracks neither `.agents/skills` nor `.claude/skills`
 /// (and has no `.gitignore`) must not block `ab merge approve`, while real dirt still refuses.
+/// `ab init` adds no `/.autobuild/` line to `.git/info/exclude` when a committed `.gitignore`
+/// already ignores `.autobuild/`, and `.autobuild` still never shows in `git status`.
+#[test]
+fn init_skips_info_exclude_when_gitignore_covers_autobuild() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    fs::write(root.join(".gitignore"), "node_modules/\n.autobuild/\n").unwrap();
+    run_git(&root, &["add", ".gitignore"]);
+    run_git(&root, &["commit", "-m", "ignore autobuild state"]);
+    let exclude = root.join(".git/info/exclude");
+    let before = fs::read_to_string(&exclude).unwrap_or_default();
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let init = director.init(false).unwrap();
+    assert!(
+        init.git_excludes_added.is_empty(),
+        "{:?}",
+        init.git_excludes_added
+    );
+    assert_eq!(fs::read_to_string(&exclude).unwrap_or_default(), before);
+    assert!(!before.contains("/.autobuild/"), "{before}");
+    assert!(root.join(".autobuild").is_dir(), "init created local state");
+    let out = Command::new("git")
+        .current_dir(&root)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .unwrap();
+    let porcelain = String::from_utf8_lossy(&out.stdout);
+    assert!(!porcelain.contains(".autobuild"), "{porcelain}");
+
+    // Re-running init stays idempotent.
+    assert!(director.init(false).unwrap().git_excludes_added.is_empty());
+    assert_eq!(fs::read_to_string(&exclude).unwrap_or_default(), before);
+}
+
 #[cfg(unix)]
 #[test]
 fn fresh_init_without_tracked_skills_merges_and_real_dirt_still_refuses() {
@@ -6131,6 +6166,148 @@ fn build_start_refuses_unresolved_blockers_without_side_effects() {
     assert_eq!(msgs.len(), 1);
     assert!(msgs[0].body.contains("--ignore-blockers"));
     assert!(msgs[0].body.contains(&t1.id) && msgs[0].body.contains(&t3.id));
+}
+
+/// `ab ticket create/update --body-file <path|->` and `--body -` read the body from a file or
+/// stdin byte-exact; a failed read changes nothing.
+#[test]
+fn cli_ticket_body_file_and_stdin() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path();
+    assert!(
+        isolated_ab_cmd(root)
+            .args(["init"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let piped = |args: &[&str], input: &[u8]| {
+        let mut child = isolated_ab_cmd(root)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let body_of = |id: &str| -> String {
+        let out = isolated_ab_cmd(root)
+            .args(["--json", "ticket", "show", id])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["ticket"]["body"].as_str().unwrap().to_string()
+    };
+    let spec_text = "# Spec\n\n- keeps `backticks` and $(dollars)\n  trailing spaces  \n";
+    let spec = root.join("spec.md");
+    fs::write(&spec, spec_text).unwrap();
+
+    let out = isolated_ab_cmd(root)
+        .args(["--json", "ticket", "create", "From file", "--body-file"])
+        .arg(&spec)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(body_of(&id), spec_text);
+
+    let out = piped(
+        &["--json", "ticket", "create", "From stdin", "--body", "-"],
+        b"multi\nline",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id2 = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(body_of(&id2), "multi\nline");
+
+    let out = piped(
+        &["ticket", "update", &id, "--body-file", "-"],
+        b"replaced\n",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(body_of(&id), "replaced\n");
+
+    // A title-only update leaves the body alone.
+    assert!(
+        isolated_ab_cmd(root)
+            .args(["ticket", "update", &id, "--title", "Renamed"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(body_of(&id), "replaced\n");
+
+    // Conflicting flags and unreadable input fail before anything is written.
+    let out = isolated_ab_cmd(root)
+        .args(["ticket", "create", "Both", "--body", "a", "--body-file"])
+        .arg(&spec)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let bad = root.join("bad.bin");
+    fs::write(&bad, [0xff, 0xfe, 0x00]).unwrap();
+    let out = isolated_ab_cmd(root)
+        .args([
+            "ticket",
+            "update",
+            &id,
+            "--title",
+            "Not applied",
+            "--body-file",
+        ])
+        .arg(&bad)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to read --body-file"), "{stderr}");
+    let show = isolated_ab_cmd(root)
+        .args(["--json", "ticket", "show", &id])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(v["ticket"]["title"], "Renamed");
+    assert_eq!(v["ticket"]["body"], "replaced\n");
+    let out = isolated_ab_cmd(root)
+        .args(["ticket", "create", "Missing", "--body-file", "nope.md"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let list = isolated_ab_cmd(root)
+        .args(["--json", "ticket", "list", "--all"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(v["tickets"].as_array().unwrap().len(), 2, "nothing created");
 }
 
 #[test]

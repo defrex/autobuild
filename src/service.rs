@@ -651,9 +651,13 @@ impl Service {
 
         // Keep reserved local state (`.autobuild/`) out of `git add -A` and `git status`. Skill
         // artifacts are deliberately *not* excluded: ignored files are silently overwritten by
-        // merges, so the merge guard matches them by exact content instead (ADR 014).
+        // merges, so the merge guard matches them by exact content instead (ADR 014). When Git
+        // already ignores it (e.g. a committed `.gitignore`), nothing is added; if that check
+        // cannot run, the exclude is added as before.
         let mut git_excludes_added = Vec::new();
-        if git::is_inside_work_tree(&self.repo_root) {
+        if git::is_inside_work_tree(&self.repo_root)
+            && git::is_ignored(&self.repo_root, ".autobuild/") != Some(true)
+        {
             match git::ensure_info_exclude(&self.repo_root, AUTOBUILD_STATE_EXCLUDE) {
                 Ok(true) => git_excludes_added.push(AUTOBUILD_STATE_EXCLUDE.to_string()),
                 Ok(false) => {}

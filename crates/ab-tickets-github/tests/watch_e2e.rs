@@ -372,7 +372,7 @@ fn e2e_watch_intake_lifecycle_and_rate_limits() {
             m.request_log()[log_len..].to_vec()
         );
         assert_eq!(m.points(), points);
-        assert_eq!(m.graphql_calls(), 0);
+        assert_eq!(m.timeline_graphql_calls(), 0);
     }
     assert_eq!(e.intake().len(), 2, "no duplicate #intake posts");
     assert_eq!(e.wakes().len(), 2);

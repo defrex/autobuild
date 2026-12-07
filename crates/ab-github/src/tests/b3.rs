@@ -355,6 +355,50 @@ fn t4a_graphql_kind_equal_to_token() {
     assert_all_clean(&h, &err, &[token]);
 }
 
+/// `extensions.code` is captured for static schema errors (no `type`, no
+/// `data`) and discarded when it is ungrammatical or equals the token.
+#[test]
+fn graphql_extensions_code_is_captured_and_sanitized() {
+    let h = Harness::new();
+    h.transport.push(
+        Method::Post,
+        "/graphql",
+        ok_json(json!({"errors": [
+            {"path": ["query", "bogus"], "extensions": {"code": "undefinedField", "typeName": "Issue"},
+             "message": "Field 'bogus' doesn't exist on type 'Issue'"},
+            {"extensions": {"code": "not a code"}, "message": "x"},
+            {"extensions": {"code": 7}, "message": "y"},
+            {"message": "no extensions"}
+        ]})),
+    );
+    let err = h.client.graphql("q", json!({})).unwrap_err();
+    let GitHubApiError::GraphQl(failure) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(failure.data().is_none());
+    let codes: Vec<Option<&str>> = failure
+        .errors()
+        .iter()
+        .map(|e| e.code().map(|c| c.as_str()))
+        .collect();
+    assert_eq!(codes, [Some("undefinedField"), None, None, None]);
+    assert!(failure.errors()[0].kind().is_none());
+
+    let token = "ZqSecretCode9";
+    let h = Harness::with_env(&[("GITHUB_TOKEN", token)]);
+    h.transport.push(
+        Method::Post,
+        "/graphql",
+        ok_json(json!({"errors": [{"extensions": {"code": token}, "message": "m"}]})),
+    );
+    let err = h.client.graphql("q", json!({})).unwrap_err();
+    let GitHubApiError::GraphQl(failure) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(failure.errors()[0].code().is_none());
+    assert_all_clean(&h, &err, &[token]);
+}
+
 /// Test 4b: RATE_LIMITED classification uses raw values; the tainted sibling
 /// kind and resource are discarded.
 #[test]

@@ -506,6 +506,26 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                     "unknown section `[finalize]` in autobuild.toml (1.x); unused in 2.0"
                         .to_string()
                 }
+                "workspace" => {
+                    "unknown section `[workspace]` in autobuild.toml (1.x); unused in 2.0 (Autobuild runs the installed agent CLIs locally with your shell credentials; there is no sandbox provisioning)"
+                        .to_string()
+                }
+                "accounts" => {
+                    "unknown section `[accounts]` in autobuild.toml (1.x); unused in 2.0 (runners use each installed CLI's own login or environment credentials)"
+                        .to_string()
+                }
+                "store" => {
+                    "unknown section `[store]` in autobuild.toml (1.x hosted store); unused in 2.0 (state lives in the local `.autobuild/board.db`)"
+                        .to_string()
+                }
+                "generated" => {
+                    "unknown section `generated` in autobuild.toml (1.x); `[[generated]]` is unused in 2.0 (move regeneration steps into the `## Repository Customizations` of the `ab-reconciler` and `ab-coder` skills)"
+                        .to_string()
+                }
+                "pr" => {
+                    "unknown section `[pr]` in autobuild.toml (1.x); unused in 2.0 (agents open PRs with `gh pr create`; put PR conventions in your agent instructions, e.g. AGENTS.md)"
+                        .to_string()
+                }
                 other => format!("unknown key `{other}` in autobuild.toml"),
             };
             push_unique_warning(&mut warnings, &mut seen, msg);
@@ -622,6 +642,22 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                         "readyState" | "claimedState" | "doneState" => format!(
                             "unknown key `tickets.{subkey}` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`"
                         ),
+                        "teamKey" => {
+                            "unknown key `tickets.teamKey` in autobuild.toml (1.x); unused in 2.0 (ticket IDs come from the ticket source)"
+                                .to_string()
+                        }
+                        "createState" => {
+                            "unknown key `tickets.createState` in autobuild.toml (1.x); pass `ab ticket create --status <triage|icebox|ready>` (default `ready`)"
+                                .to_string()
+                        }
+                        "backlogState" => {
+                            "unknown key `tickets.backlogState` in autobuild.toml (1.x); use the canonical `icebox` status (`[tickets.github].state_labels.icebox` on GitHub)"
+                                .to_string()
+                        }
+                        "rejectedState" => {
+                            "unknown key `tickets.rejectedState` in autobuild.toml (1.x); use the canonical `closed` status (a GitHub issue closed as not planned)"
+                                .to_string()
+                        }
                         other => format!("unknown key `tickets.{other}` in autobuild.toml"),
                     };
                     push_unique_warning(&mut warnings, &mut seen, msg);
@@ -714,6 +750,9 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                                 ),
                                 "alternates" => format!(
                                     "unknown key `roles.{role}.alternates` in autobuild.toml (1.x); 2.0 has no alternates chain — use `ab runner override <scope>` for temporary swaps and `[director.fallback]` for Director failover (ADR 009)"
+                                ),
+                                "account" => format!(
+                                    "unknown key `roles.{role}.account` in autobuild.toml (1.x); unused in 2.0 (runners use the installed CLI's own login or environment credentials)"
                                 ),
                                 other => {
                                     format!("unknown key `roles.{role}.{other}` in autobuild.toml")
@@ -853,6 +892,25 @@ fn validate_github_repo(key: &str, repo: &str) -> Result<()> {
     Ok(())
 }
 
+/// Where `ab init` installs the 1.x migration guide (the `ab-guide` skill).
+const MIGRATE_1X_GUIDE: &str = ".agents/skills/ab-guide/references/migrate-1x.md";
+
+/// Self-contained guidance for 1.x's scalar `forge = "<v>"` (2.0's `[forge]` is a table).
+fn scalar_forge_hint(v: &str) -> String {
+    let lead = format!("1.x scalar `forge = \"{v}\"` is not supported in 2.0");
+    match v {
+        "github" => format!(
+            "{lead}; use a `[forge]` table:\n\n[forge]\nprovider = \"github\"\nmerge_policy = \"director\"   # or \"human\"\n"
+        ),
+        "local-git" => format!(
+            "{lead}; omit `forge` (the default local forge lands builds with `ab merge approve`)"
+        ),
+        _ => format!(
+            "{lead}; use a `[forge]` table, e.g.\n\n[forge]\nprovider = \"github\"\n\nor omit `forge` for the default local forge"
+        ),
+    }
+}
+
 impl Config {
     pub(crate) fn from_toml_bytes(bytes: &[u8], path: &Path) -> Result<Self> {
         let raw = std::str::from_utf8(bytes)
@@ -865,10 +923,7 @@ impl Config {
                 if let Ok(toml::Value::Table(t)) = raw.parse::<toml::Value>()
                     && let Some(toml::Value::String(v)) = t.get("forge")
                 {
-                    bail!(
-                        "{}: 1.x scalar `forge = \"{v}\"` → use a `[forge]` table (e.g. `[forge] provider = \"github\"`, or omit for the local default); see docs/notes/upgrade-1x-to-2x.md",
-                        path.display()
-                    );
+                    bail!("{}: {}", path.display(), scalar_forge_hint(v));
                 }
                 return Err(err).with_context(|| format!("failed to parse {}", path.display()));
             }
@@ -916,7 +971,12 @@ impl Config {
 
         if self.tickets.source == "file" {
             bail!(
-                "autobuild.toml: tickets.source = \"file\" is a 1.x setting and is no longer supported in 2.0; remove `source = \"file\"` (or set `source = \"local\"`) and see docs/notes/upgrade-1x-to-2x.md for migrating `.autobuild/tickets/` to the SQLite Board"
+                "autobuild.toml: tickets.source = \"file\" is a 1.x setting and is no longer supported in 2.0; remove `source = \"file\"` (or set `source = \"local\"`). 2.0 keeps local tickets in `.autobuild/board.db`; re-create `.autobuild/tickets/*.md` entries with `ab ticket create` (see the `ab-guide` skill's `references/migrate-1x.md`, installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
+            );
+        }
+        if self.tickets.source == "hosted" {
+            bail!(
+                "autobuild.toml: tickets.source = \"hosted\" is a 1.x setting (the hosted ticket store) and is not supported in 2.0; set `source = \"local\"` (or omit it) or `source = \"github\"`. 2.0 cannot read the hosted store: to keep its tickets, export them with your 1.x `ab ticket show <id> --json` (reinstall 1.x temporarily if needed) and re-create them with `ab ticket create`; see the `ab-guide` skill's `references/migrate-1x.md` (installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
             );
         }
         if !matches!(self.tickets.source.as_str(), "local" | "github" | "command") {
@@ -1291,9 +1351,36 @@ mod tests {
                 err.contains(&format!("1.x scalar `forge = \"{v}\"`")),
                 "{err}"
             );
-            assert!(err.contains("[forge]"), "{err}");
-            assert!(err.contains("docs/notes/upgrade-1x-to-2x.md"), "{err}");
+            assert!(err.contains("not supported in 2.0"), "{err}");
+            assert!(!err.contains("docs/notes"), "{err}");
         }
+        let hint = |v: &str| {
+            Config::from_toml_bytes(
+                format!("base_branch = \"main\"\nforge = \"{v}\"\n").as_bytes(),
+                Path::new("autobuild.toml"),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        // `github`: the exact table to paste, and it parses.
+        let err = hint("github");
+        let table =
+            "[forge]\nprovider = \"github\"\nmerge_policy = \"director\"   # or \"human\"\n";
+        assert!(err.ends_with(table), "{err}");
+        let cfg = Config::from_toml_bytes(
+            format!("base_branch = \"main\"\n{table}").as_bytes(),
+            Path::new("autobuild.toml"),
+        )
+        .unwrap();
+        assert_eq!(cfg.forge.provider, "github");
+        // `local-git`: omit `forge` entirely.
+        let err = hint("local-git");
+        assert!(err.contains("omit `forge`"), "{err}");
+        assert!(err.contains("ab merge approve"), "{err}");
+        // Anything else: generic table syntax.
+        let err = hint("gitlab");
+        assert!(err.contains("[forge]\nprovider = \"github\""), "{err}");
+        assert!(!err.contains("docs/notes"), "{err}");
         // The 2.0 table still parses; other parse errors keep their original message.
         let cfg = Config::from_toml_bytes(
             b"[forge]\nprovider = \"github\"\n",
@@ -1509,6 +1596,7 @@ lint = "npm run lint"
 runtime = "antigravity"
 model = "gemini-pro"
 alternates = [{ runtime = "claude" }]
+account = "work"
 
 [roles.plan-review]
 runtime = "claude"
@@ -1544,9 +1632,29 @@ readyAssignee = "me"
 readyState = "ready"
 claimedState = "in-progress"
 doneState = "done"
+teamKey = "ENG"
+createState = "triage"
+backlogState = "backlog"
+rejectedState = "rejected"
 
 [finalize]
 steps = []
+
+[workspace]
+image = "node:20"
+
+[accounts]
+claude = "work"
+
+[store]
+url = "https://store.example"
+
+[[generated]]
+path = "src/gen"
+command = "make gen"
+
+[pr]
+draft = true
 "#;
         // Must still load without failing.
         let cfg =
@@ -1557,28 +1665,42 @@ steps = []
         assert_eq!(
             warnings,
             vec![
+                "unknown section `[accounts]` in autobuild.toml (1.x); unused in 2.0 (runners use each installed CLI's own login or environment credentials)",
                 "unknown key `baseBranch` in autobuild.toml (1.x); use `base_branch`",
                 "unknown key `capacity` in autobuild.toml (1.x); use `[runtime].max_concurrent_turns`",
                 "unknown key `commands.lint` in autobuild.toml (only `commands.setup` is supported in 2.0; move check commands to `[verify].commands`)",
                 "unknown section `[finalize]` in autobuild.toml (1.x); unused in 2.0",
+                "unknown section `generated` in autobuild.toml (1.x); `[[generated]]` is unused in 2.0 (move regeneration steps into the `## Repository Customizations` of the `ab-reconciler` and `ab-coder` skills)",
                 "unknown section `merge` in autobuild.toml (1.x); `[[merge]]` is unused in 2.0 (merge authority belongs to the Director)",
                 "unknown section `[policy]` in autobuild.toml (1.x); unused in 2.0 (see `[runtime].default_turns_budget`)",
+                "unknown section `[pr]` in autobuild.toml (1.x); unused in 2.0 (agents open PRs with `gh pr create`; put PR conventions in your agent instructions, e.g. AGENTS.md)",
                 "unknown role `roles.code-review` in autobuild.toml (1.x); use `[roles.code-reviewer]`",
+                "unknown key `roles.default.account` in autobuild.toml (1.x); unused in 2.0 (runners use the installed CLI's own login or environment credentials)",
                 "unknown key `roles.default.alternates` in autobuild.toml (1.x); 2.0 has no alternates chain — use `ab runner override <scope>` for temporary swaps and `[director.fallback]` for Director failover (ADR 009)",
                 "unknown key `roles.default.runtime` in autobuild.toml (1.x); use `runner` (and \"agy\" instead of \"antigravity\")",
                 "unknown role `roles.plan-review` in autobuild.toml (1.x); use `[roles.plan-reviewer]`",
                 "unknown key `roles.plan-review.runtime` in autobuild.toml (1.x); use `runner` (and \"agy\" instead of \"antigravity\")",
+                "unknown section `[store]` in autobuild.toml (1.x hosted store); unused in 2.0 (state lives in the local `.autobuild/board.db`)",
+                "unknown key `tickets.backlogState` in autobuild.toml (1.x); use the canonical `icebox` status (`[tickets.github].state_labels.icebox` on GitHub)",
                 "unknown key `tickets.claimedState` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`",
                 "unknown key `tickets.createAssignee` in autobuild.toml (1.x); use `tickets.create_assignee`",
                 "unknown key `tickets.createLabels` in autobuild.toml (1.x); use `tickets.create_labels`",
+                "unknown key `tickets.createState` in autobuild.toml (1.x); pass `ab ticket create --status <triage|icebox|ready>` (default `ready`)",
                 "unknown key `tickets.doneState` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`",
                 "unknown key `tickets.readyAssignee` in autobuild.toml (1.x); use `tickets.ready_assignee`",
                 "unknown key `tickets.readyLabels` in autobuild.toml (1.x); use `tickets.ready_labels`",
                 "unknown key `tickets.readyState` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`",
+                "unknown key `tickets.rejectedState` in autobuild.toml (1.x); use the canonical `closed` status (a GitHub issue closed as not planned)",
+                "unknown key `tickets.teamKey` in autobuild.toml (1.x); unused in 2.0 (ticket IDs come from the ticket source)",
                 "unknown section `[verify.acceptance]` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)",
                 "unknown key `verify.steps` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)",
                 "unknown section `[verify.unit]` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)",
+                "unknown section `[workspace]` in autobuild.toml (1.x); unused in 2.0 (Autobuild runs the installed agent CLIs locally with your shell credentials; there is no sandbox provisioning)",
             ]
+        );
+        assert!(
+            warnings.iter().all(|w| !w.contains("docs/notes")),
+            "{warnings:?}"
         );
     }
 
@@ -1683,10 +1805,30 @@ steps = []
             file_msg.contains("\"local\""),
             "unexpected error: {file_msg}"
         );
+        assert!(!file_msg.contains("docs/notes"), "{file_msg}");
         assert!(
-            file_msg.contains("docs/notes/upgrade-1x-to-2x.md"),
+            file_msg.contains(".agents/skills/ab-guide/references/migrate-1x.md"),
             "unexpected error: {file_msg}"
         );
+        assert!(file_msg.contains("ab ticket create"), "{file_msg}");
+
+        // 1.x source = "hosted": self-contained, never a repo-internal docs path.
+        let hosted_msg = Config::from_toml_bytes(
+            b"base_branch = \"main\"\n[tickets]\nsource = \"hosted\"\n",
+            Path::new("autobuild.toml"),
+        )
+        .unwrap_err()
+        .to_string();
+        for needle in [
+            "tickets.source = \"hosted\" is a 1.x setting",
+            "`source = \"local\"`",
+            "`source = \"github\"`",
+            "ab ticket show <id> --json",
+            ".agents/skills/ab-guide/references/migrate-1x.md",
+        ] {
+            assert!(hosted_msg.contains(needle), "{needle}: {hosted_msg}");
+        }
+        assert!(!hosted_msg.contains("docs/notes"), "{hosted_msg}");
 
         // Unknown source rejected.
         assert!(

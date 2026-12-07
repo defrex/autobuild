@@ -201,7 +201,7 @@ fn w1_snapshot_then_idle_poll_is_all_304() {
         "{idle:#?}"
     );
     assert_eq!(m.points(), points_before, "idle polls cost no points");
-    assert_eq!(m.graphql_calls(), 0);
+    assert_eq!(m.timeline_graphql_calls(), 0);
 }
 
 // --- W2: one edit, one upsert ---
@@ -504,14 +504,14 @@ fn w9_fresh_reopen_is_checked_once_then_memoized() {
     let mut w = harness(m);
     let tickets = w.snapshot();
     assert_eq!(tickets[0].status, "ready");
-    assert_eq!(w.mock().graphql_calls(), 1);
+    assert_eq!(w.mock().timeline_graphql_calls(), 1);
     assert!(w.engine.reopen_memo().contains_key(&n));
     let before = w.mock().log.len();
     for _ in 0..3 {
         assert!(w.events().is_empty());
     }
     let m = w.mock();
-    assert_eq!(m.graphql_calls(), 1, "idle polls never re-check");
+    assert_eq!(m.timeline_graphql_calls(), 1, "idle polls never re-check");
     let details: Vec<_> = m.log[before..]
         .iter()
         .filter(|l| l.path == format!("{REPO}/issues/{n}"))
@@ -533,7 +533,7 @@ fn w9b_detail_etag_change_with_identical_listing_fields_rechecks() {
         m.bump_etag(&format!("{REPO}/issues/{n}"));
     }
     let ev = w.events();
-    assert_eq!(w.mock().graphql_calls(), 2);
+    assert_eq!(w.mock().timeline_graphql_calls(), 2);
     assert_eq!(upserts(&ev), s(&[("#1", "triage")]), "healed: {ev:#?}");
     assert_eq!(w.mock().writes().len(), 1, "one heal PATCH");
     assert!(!w.engine.reopen_memo().contains_key(&n));
@@ -556,7 +556,11 @@ fn w9c_undecidable_is_never_memoized_and_repair_upserts() {
     assert!(w.engine.reopen_memo().is_empty());
     for calls in 3..6 {
         assert!(w.events().is_empty());
-        assert_eq!(w.mock().graphql_calls(), calls, "re-checked every poll");
+        assert_eq!(
+            w.mock().timeline_graphql_calls(),
+            calls,
+            "re-checked every poll"
+        );
     }
     // Repaired history, issue unchanged.
     w.mock().issue_mut(n).timeline = vec![Ev::Labeled("autobuild:ready".into())];
@@ -575,7 +579,7 @@ fn w9d_detail_without_a_validator_is_never_memoized() {
     assert!(w.engine.reopen_memo().is_empty());
     for calls in 2..5 {
         assert!(w.events().is_empty());
-        assert_eq!(w.mock().graphql_calls(), calls);
+        assert_eq!(w.mock().timeline_graphql_calls(), calls);
     }
 }
 
@@ -761,7 +765,7 @@ fn w12c_reopen_timeline_auth_failure_discards_the_whole_poll() {
     assert_eq!(w.engine.last(), &last_before);
     assert_eq!(w.engine.reopen_memo(), &memo_before);
     assert!(w.engine.snapshot_sent());
-    assert_eq!(w.mock().graphql_calls(), 2);
+    assert_eq!(w.mock().timeline_graphql_calls(), 2);
 
     // The next poll re-checks (Fresh) and commits the pending change once.
     let out = w.poll();
@@ -773,7 +777,7 @@ fn w12c_reopen_timeline_auth_failure_discards_the_whole_poll() {
         out.events
     );
     assert_eq!(out.events.len(), 1, "{:#?}", out.events);
-    assert_eq!(w.mock().graphql_calls(), 3);
+    assert_eq!(w.mock().timeline_graphql_calls(), 3);
     assert_ne!(
         w.engine.reopen_memo(),
         &memo_before,
@@ -853,7 +857,7 @@ fn w14_reopen_candidate_closed_behind_the_listing_upserts_terminal_once() {
         w.mock().listing_frozen.clear();
         assert!(w.events().is_empty(), "{reason}");
         assert_eq!(
-            w.mock().graphql_calls(),
+            w.mock().timeline_graphql_calls(),
             1,
             "{reason}: closed details skip the timeline"
         );
@@ -942,13 +946,13 @@ fn w13_a_late_old_engine_write_never_reaches_the_new_engine() {
     assert_eq!(engine2.lock().unwrap().reopen_memo().get(&n), Some(&tag_b));
 
     // Engine 2's next idle poll: detail 304 against B, no GraphQL.
-    let graphql = lock(&mock).graphql_calls();
+    let graphql = lock(&mock).timeline_graphql_calls();
     assert_eq!(graphql, 2);
     let before = lock(&mock).log.len();
     let out = engine2.lock().unwrap().poll_once(&ctx, &|| false);
     assert!(out.events.is_empty(), "{:#?}", out.events);
     let m = lock(&mock);
-    assert_eq!(m.graphql_calls(), 2);
+    assert_eq!(m.timeline_graphql_calls(), 2);
     let d: Vec<_> = m.log[before..]
         .iter()
         .filter(|l| l.path == detail)

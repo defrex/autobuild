@@ -367,7 +367,11 @@ fn stale_generation_late_timeline_response_is_inert() {
     let ev = s.wait_events(1);
     assert_eq!(ev[0]["method"], "event.snapshot");
     assert_eq!(ev[0]["params"]["tickets"][0]["status"], "ready");
-    assert_eq!(lock(&s.mock).graphql_calls(), 1, "gen 2's own check");
+    assert_eq!(
+        lock(&s.mock).timeline_graphql_calls(),
+        1,
+        "gen 2's own check"
+    );
 
     let gen1 = "ab-tickets-github-watch-1";
     let gen2 = "ab-tickets-github-watch-2";
@@ -380,7 +384,7 @@ fn stale_generation_late_timeline_response_is_inert() {
     gate.release();
 
     // Gen 1's response lands (Fresh for validator A), then gen 2 polls on.
-    wait_until(BOUND, || lock(&s.mock).graphql_calls() == 2);
+    wait_until(BOUND, || lock(&s.mock).timeline_graphql_calls() == 2);
     let gen2_listings_at_release = s
         .requests_by(gen2)
         .iter()
@@ -397,7 +401,11 @@ fn stale_generation_late_timeline_response_is_inert() {
     assert_eq!(s.requests_by(gen1), gen1_before);
     {
         let m = lock(&s.mock);
-        assert_eq!(m.graphql_calls(), 2, "gen 2's idle polls never re-check");
+        assert_eq!(
+            m.timeline_graphql_calls(),
+            2,
+            "gen 2's idle polls never re-check"
+        );
         let details: Vec<_> = m.log[log_at_release..]
             .iter()
             .filter(|l| l.path == detail)
@@ -425,7 +433,7 @@ fn stale_generation_late_timeline_response_is_inert() {
     // Two more gen-2 polls (listing, dependency list, detail each).
     let sent = s.requests_by(gen2).len();
     wait_until(BOUND, || s.requests_by(gen2).len() >= sent + 6);
-    assert_eq!(lock(&s.mock).graphql_calls(), 2);
+    assert_eq!(lock(&s.mock).timeline_graphql_calls(), 2);
 
     // Both workers are done: shutdown does not wait out its bound.
     let (elapsed, r) = s.shutdown();

@@ -1086,6 +1086,7 @@ fn e2e_validate_no_credential_and_missing_ready_label() {
 
     let mut m = MockRepo::new();
     m.labels.push("groomed".into());
+    m.seed_managed_labels();
     let e = setup_with(m, |c| {
         c.tickets.ready_labels = s(&["groomed", "Needs Spec"])
     });
@@ -1094,6 +1095,31 @@ fn e2e_validate_no_credential_and_missing_ready_label() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("`Needs Spec` does not exist"));
     assert_eq!(e.mock().requests("GET", "/labels/Needs%20Spec").len(), 1);
+}
+
+#[test]
+fn e2e_validate_reports_missing_managed_labels_through_core() {
+    let e = setup(MockRepo::new());
+    let (ok, errors, warnings) = validate(&e);
+    assert!(ok, "{errors:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0]
+            .starts_with("Autobuild-managed labels missing on octo/widgets: `autobuild:icebox`"),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings[0].ends_with(
+            "gh label create 'node' --repo octo/widgets --color 0e8a16 --description 'Autobuild integration node'"
+        ),
+        "{warnings:?}"
+    );
+
+    let mut m = MockRepo::new();
+    m.seed_managed_labels();
+    let (ok, _, warnings) = validate(&setup(m));
+    assert!(ok);
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 // --- unsupported fields ---

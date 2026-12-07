@@ -19,7 +19,9 @@ use crate::etag::{CachedPage, EtagCache};
 use crate::ratelimit::{
     Cooldown, ObserveHints, RateLimitSnapshot, RateLimitTracker, RateLimitTransition, RateScope,
 };
-use crate::sanitize::{DocUrl, GraphQlKind, RequestId, Sanitizer, Secrets, sanitize_value};
+use crate::sanitize::{
+    DocUrl, GraphQlCode, GraphQlKind, RequestId, Sanitizer, Secrets, sanitize_value,
+};
 use crate::sys::{Clock, CommandRunner, EnvSource, ProcessEnv, SystemClock, SystemCommandRunner};
 use crate::transport::{
     GitHubTransport, HttpConfig, HttpTransport, Method, RawRequest, RawResponse, TransportError,
@@ -413,6 +415,10 @@ fn graphql_errors(json: Option<&Value>, s: &Sanitizer) -> Vec<GraphQlError> {
                 .get("type")
                 .and_then(Value::as_str)
                 .and_then(|k| GraphQlKind::parse(k, s)),
+            code: e
+                .pointer("/extensions/code")
+                .and_then(Value::as_str)
+                .and_then(|c| GraphQlCode::parse(c, s)),
             path: e
                 .get("path")
                 .and_then(Value::as_array)
