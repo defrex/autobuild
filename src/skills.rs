@@ -619,7 +619,7 @@ pub fn sync_claude_skills(repo_root: &Path, overwrite: bool) -> Result<ClaudeSki
                 }
                 if !overwrite {
                     result.warnings.push(format!(
-                        "preserved existing non-symlink .claude/skills/{skill_name} (re-run with --overwrite-skills to replace with symlink)"
+                        "preserved existing non-symlink .claude/skills/{skill_name} (to replace it with a symlink, save any Claude-only content you need, delete it, and re-run `ab init`; or run `ab init --overwrite-skills`, which also discards local edits to every vendored skill)"
                     ));
                     continue;
                 }
@@ -1447,6 +1447,12 @@ mod tests {
         assert_eq!(res.warnings.len(), 2);
         assert!(res.warnings.iter().any(|w| w.contains("ab-director")));
         assert!(res.warnings.iter().any(|w| w.contains("ab-tester")));
+        // #1572: the hint names a command that accepts the flag, for every caller.
+        for w in &res.warnings {
+            assert!(w.contains("re-run `ab init`"), "{w}");
+            assert!(w.contains("`ab init --overwrite-skills`"), "{w}");
+            assert!(!w.contains("re-run with --overwrite-skills"), "{w}");
+        }
         assert!(
             !fs::symlink_metadata(&custom_file)
                 .unwrap()
@@ -2582,7 +2588,7 @@ mod tests {
         let sync = sync_claude_skills(root, false).unwrap();
         assert!(!sync.synced.contains(&"ab-guide".to_string()));
         assert!(
-            sync.warnings.contains(&"preserved existing non-symlink .claude/skills/ab-guide (re-run with --overwrite-skills to replace with symlink)".to_string()),
+            sync.warnings.contains(&"preserved existing non-symlink .claude/skills/ab-guide (to replace it with a symlink, save any Claude-only content you need, delete it, and re-run `ab init`; or run `ab init --overwrite-skills`, which also discards local edits to every vendored skill)".to_string()),
             "{:?}",
             sync.warnings
         );

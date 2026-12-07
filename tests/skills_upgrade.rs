@@ -607,6 +607,61 @@ fn skills_upgrade_installs_guide_into_a_roles_only_repo() {
     );
 }
 
+/// #1572: the "preserved non-symlink" warning emitted by `ab skills upgrade` must name a
+/// command that accepts the flag it suggests (`ab init`), and following it must work.
+#[test]
+fn skills_upgrade_preserved_claude_skill_warning_names_ab_init() {
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    assert!(ab(&root, &root, &["init"]).status.success());
+    // Make upgrade install the guide (so it writes live files and syncs .claude/skills) while a
+    // real, Claude-only directory sits where the guide's symlink belongs.
+    fs::remove_dir_all(root.join(".agents/skills/ab-guide")).unwrap();
+    fs::remove_dir_all(root.join(".agents/skills/.ab-pristine/ab-guide")).unwrap();
+    let claude_guide = root.join(".claude/skills/ab-guide");
+    fs::remove_file(&claude_guide).unwrap();
+    fs::create_dir_all(&claude_guide).unwrap();
+    fs::write(claude_guide.join("SKILL.md"), "claude-only guide\n").unwrap();
+
+    let out = ab(&root, &root, &["--json", "skills", "upgrade"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = json(&out);
+    let warnings: Vec<&str> = report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    assert!(
+        warnings.contains(
+            &"preserved existing non-symlink .claude/skills/ab-guide (to replace it with a symlink, save any Claude-only content you need, delete it, and re-run `ab init`; or run `ab init --overwrite-skills`, which also discards local edits to every vendored skill)"
+        ),
+        "{warnings:?}"
+    );
+    for w in warnings.iter().filter(|w| w.contains("--overwrite-skills")) {
+        assert!(w.contains("ab init --overwrite-skills"), "{w}");
+    }
+    assert!(
+        !fs::symlink_metadata(&claude_guide)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(claude_guide.join("SKILL.md")).unwrap(),
+        "claude-only guide\n"
+    );
+
+    // Following the hint (delete, re-run `ab init`) replaces it with the expected symlink.
+    fs::remove_dir_all(&claude_guide).unwrap();
+    let out = ab(&root, &root, &["init"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_link(&claude_guide).unwrap(),
+        PathBuf::from("../../.agents/skills/ab-guide")
+    );
+}
+
 /// #1563: `guide` is a distributed skill, never an actor.
 #[test]
 fn guide_is_rejected_as_a_specialist_role() {

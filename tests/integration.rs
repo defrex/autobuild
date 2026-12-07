@@ -5227,6 +5227,11 @@ fn init_preserves_custom_non_symlink_claude_skill_until_overwrite_skills() {
     assert!(stderr.contains("warning:"));
     assert!(stderr.contains("ab-director"));
     assert!(stderr.contains("ab-coder"));
+    assert!(stderr.contains("`ab init --overwrite-skills`"), "{stderr}");
+    assert!(
+        !stderr.contains("re-run with --overwrite-skills"),
+        "{stderr}"
+    );
     assert!(
         !fs::symlink_metadata(&custom_file)
             .unwrap()
