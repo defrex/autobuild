@@ -281,7 +281,16 @@ impl WatchEngine {
         let issues = gh.list_issues("open", ctx.scope())?;
         let listed: BTreeSet<u64> = issues.iter().map(|i| i.number).collect();
         let mut memo = ReopenMemo::new(&self.reopen_memo);
-        let proj = ctx.project(&gh, issues, &|_, st| !st.is_closed(), true, Some(&mut memo))?;
+        // REST listings carry no inline blockers: hydration reads them
+        // (conditionally) per issue.
+        let proj = ctx.project(
+            &gh,
+            issues,
+            &|_, st| !st.is_closed(),
+            true,
+            Some(&mut memo),
+            &HashMap::new(),
+        )?;
         let mut draft = Draft {
             next_last: BTreeMap::new(),
             diff: Vec::new(),

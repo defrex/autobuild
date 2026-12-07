@@ -567,7 +567,9 @@ fn e2e_reopen_fresh_keeps_state() {
     );
     assert_eq!(e.get_status("#1"), "ready");
     assert_eq!(e.writes(), 0);
-    assert_eq!(e.mock().requests("POST", "/graphql").len(), 2);
+    // One reopen-timeline check per read, plus the list's issue listing.
+    assert_eq!(e.mock().timeline_graphql_calls(), 2);
+    assert_eq!(e.mock().issue_list_graphql_calls(), 1);
 }
 
 #[test]

@@ -174,7 +174,7 @@ impl Ctx {
         }
 
         let keep = |_: &Issue, st: Status| status.is_none_or(|s| st == s);
-        let mut p = self.project(&gh, issues, &keep, false, None)?;
+        let mut p = self.project(&gh, issues, &keep, false, None, &HashMap::new())?;
         // `project` sorts by number; restore GitHub's best-match order.
         // Adapter-produced ids are `#<n>`; anything unparseable sorts last.
         p.tickets.sort_by_key(|t| {

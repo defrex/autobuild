@@ -1,11 +1,14 @@
-//! `ticket.list` listings with a closed component (`include_closed`,
-//! `done`, `closed`) read the issues-only GraphQL `repository.issues`
-//! connection (`query AbIssueList`) instead of paging REST `GET /issues`,
-//! which also returns every closed pull request (tickets.md §5.2).
+//! Every one-shot `ticket.list` reads the issues-only GraphQL
+//! `repository.issues` connection (`query AbIssueList`) instead of paging
+//! REST `GET /issues`, which also returns pull requests, and takes each
+//! issue's blockers inline from `blockedBy(first: 20)` instead of one
+//! `GET …/dependencies/blocked_by` per issue (tickets.md §5.2).
 //!
-//! Covered: request counts, parity with the REST fallback and `ticket.get`,
-//! pagination, duplicate reconciliation, the narrow schema-error fallback,
-//! error propagation and fail-closed response validation.
+//! Covered: request counts, inline blocker hydration and its REST fallbacks
+//! (truncated or `null`-node connections), parity with the REST fallback and
+//! `ticket.get` (canonical blocker order included), pagination, duplicate
+//! reconciliation, the narrow schema-error fallback, error propagation
+//! (fatal relation reads included) and fail-closed response validation.
 
 mod support;
 
@@ -136,6 +139,30 @@ impl T {
     fn total_requests(&self) -> usize {
         self.mock().log.len()
     }
+
+    /// Paths of `GET …/issues/{n}/dependencies/blocked_by` requests.
+    fn dependency_reads(&self) -> Vec<String> {
+        self.mock()
+            .requests("GET", "/dependencies/blocked_by")
+            .into_iter()
+            .map(|l| l.path)
+            .collect()
+    }
+}
+
+fn deps_path(n: u64) -> String {
+    format!("{REPO}/issues/{n}/dependencies/blocked_by")
+}
+
+/// The listed ticket `id`.
+fn ticket(list: &Value, id: &str) -> Value {
+    list["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == id)
+        .unwrap_or_else(|| panic!("{id} missing: {list}"))
+        .clone()
 }
 
 fn ids(list: &Value) -> Vec<String> {
@@ -207,10 +234,26 @@ fn parity_repo() -> MockRepo {
     let logins: Vec<&str> = logins.iter().map(String::as_str).collect();
     m.assign(crowd, &logins);
     m.add_closed("weird", Some("mystery"), &["priority:low"]); // 15
+    // Blockers added out of canonical order, foreign ones included, with
+    // resolved (closed completed / no reason) and unresolved (open,
+    // not_planned, foreign) members.
+    let other = m.add_foreign("other/repo", 7, "foreign done", "closed", Some("completed"));
+    let alpha = m.add_foreign("Alpha/lib", 3, "foreign open", "open", None);
+    let multi = m.add_open("multi blocked", &["autobuild:ready", SCOPE]); // 16
+    for k in [local(12), other, local(7), alpha, local(2)] {
+        m.add_blocker_edge(multi, k);
+    }
+    let closed_multi = m.add_closed("closed multi", Some("completed"), &[SCOPE]); // 17
+    for k in [local(9), local(1)] {
+        m.add_blocker_edge(closed_multi, k);
+    }
     m
 }
 
-const LIST_VARIANTS: [(&str, &str); 4] = [
+const LIST_VARIANTS: [(&str, &str); 7] = [
+    ("default", r#"{}"#),
+    ("ready", r#"{"status": "ready"}"#),
+    ("triage", r#"{"status": "triage"}"#),
     ("include_closed", r#"{"include_closed": true}"#),
     ("done", r#"{"status": "done"}"#),
     ("closed", r#"{"status": "closed"}"#),
@@ -264,29 +307,241 @@ fn closed_listings_skip_closed_prs_with_one_graphql_request() {
             "the rejected query"
         );
 
+        let d = base.dependency_reads().len();
+        assert!(d > 0, "the REST baseline reads blockers per issue");
+
         let mut t = harness(pr_heavy_repo(), unscoped());
         let got = t.list(params.clone());
         assert_eq!(got, want, "{params}");
         assert!(t.rest_listings().is_empty(), "{:?}", t.mock().request_log());
         assert_eq!(t.mock().issue_list_graphql_calls(), 1);
-        // The baseline's hydration is identical: only its P REST listing
-        // pages are gone (its one rejected GraphQL request stands in for the
+        // Only the baseline's P REST listing pages and D dependency reads
+        // are gone (its one rejected GraphQL request stands in for the
         // successful one).
-        assert_eq!(t.total_requests(), b - p, "{params}");
+        assert!(t.dependency_reads().is_empty(), "{params}");
+        assert_eq!(t.total_requests(), b - p - d, "{params}");
+        assert_eq!(t.total_requests(), 1, "{:?}", t.mock().request_log());
     }
 }
 
 #[test]
-fn open_listings_and_open_statuses_stay_on_rest() {
+fn open_listings_use_graphql() {
     for params in [
         json!({}),
         json!({"status": "ready"}),
         json!({"status": "triage"}),
     ] {
+        let mut fallback = pr_heavy_repo();
+        force_fallback(&mut fallback);
+        let mut base = harness(fallback, unscoped());
+        let want = base.list(params.clone());
+        assert_eq!(base.rest_listings(), ["open"], "{params}");
+
         let mut t = harness(pr_heavy_repo(), unscoped());
-        t.list(params.clone());
-        assert_eq!(t.rest_listings(), ["open"], "{params}");
-        assert_eq!(t.mock().issue_list_graphql_calls(), 0, "{params}");
+        let got = t.list(params.clone());
+        assert_eq!(got, want, "{params}");
+        assert!(t.rest_listings().is_empty(), "{params}");
+        assert_eq!(t.mock().issue_list_graphql_calls(), 1, "{params}");
+        assert_eq!(
+            t.mock().issue_list_variables()[0]["states"],
+            json!(["OPEN"]),
+            "{params}"
+        );
+        assert!(t.dependency_reads().is_empty(), "{params}");
+    }
+}
+
+// --- inline blocker hydration ----------------------------------------------
+
+/// About 150 issues over two pages, most of them blocked through complete
+/// inline connections: local open, closed completed, closed not_planned and
+/// foreign blockers, several per issue, added out of number order. No
+/// parents, reopen checks or overflows, so the listing pages are the only
+/// requests.
+fn blocked_repo() -> MockRepo {
+    let mut m = MockRepo::new();
+    let other = m.add_foreign("other/repo", 7, "foreign done", "closed", Some("completed"));
+    let alpha = m.add_foreign("Alpha/lib", 3, "foreign open", "open", None);
+    for i in 1..=150u64 {
+        let title = format!("issue {i}");
+        match i % 6 {
+            0 | 3 => m.add_closed(&title, Some("completed"), &[]),
+            2 => m.add_closed(&title, Some("not_planned"), &[]),
+            5 => m.add_open(&title, &["autobuild:ready"]),
+            _ => m.add_open(&title, &[]),
+        };
+        if i > 3 && i % 9 != 0 {
+            m.add_blocker_edge(i, local(i - 1));
+            m.add_blocker_edge(i, local(i - 3));
+        }
+        if i % 4 == 0 {
+            m.add_blocker_edge(i, other.clone());
+        }
+        if i % 10 == 0 {
+            m.add_blocker_edge(i, alpha.clone());
+        }
+    }
+    m
+}
+
+#[test]
+fn list_hydrates_blockers_without_per_issue_requests() {
+    for params in [
+        json!({}),
+        json!({"include_closed": true}),
+        json!({"status": "ready"}),
+        json!({"status": "triage"}),
+        json!({"status": "done"}),
+        json!({"status": "closed"}),
+    ] {
+        let mut fallback = blocked_repo();
+        force_fallback(&mut fallback);
+        let mut base = harness(fallback, unscoped());
+        let want = base.list(params.clone());
+        assert!(!base.dependency_reads().is_empty(), "{params}");
+
+        let mut t = harness(blocked_repo(), unscoped());
+        let got = t.list(params.clone());
+        assert_eq!(got, want, "{params}");
+        assert!(!ids(&got).is_empty(), "{params}");
+        assert!(t.dependency_reads().is_empty(), "{params}");
+        assert!(t.rest_listings().is_empty(), "{params}");
+        let pages = t.mock().issue_list_graphql_calls();
+        assert_eq!(t.total_requests(), pages, "{:?}", t.mock().request_log());
+    }
+    let mut t = harness(blocked_repo(), unscoped());
+    let all = t.list(json!({"include_closed": true}));
+    assert_eq!(t.mock().issue_list_graphql_calls(), 2);
+    assert_eq!(ids(&all).len(), 150);
+    // #40: open #37, closed-completed #39, foreign blockers.
+    let tk = ticket(&all, "#40");
+    assert_eq!(
+        tk["blocked_by"],
+        json!(["#37", "#39", "Alpha/lib#3", "other/repo#7"])
+    );
+    assert_eq!(
+        tk["unresolved_blockers"],
+        json!(["#37", "Alpha/lib#3", "other/repo#7"])
+    );
+    // #9's edges were skipped.
+    assert_eq!(ticket(&all, "#9")["blocked_by"], json!([]));
+    // #15: #12 (closed done), #14 (closed not_planned stays unresolved).
+    assert_eq!(ticket(&all, "#15")["unresolved_blockers"], json!(["#14"]));
+}
+
+/// A repository whose #22 has 21 blockers (one more than `blockedBy(first:
+/// 20)` returns) and whose #23 has a blocker hidden from the token.
+fn overflow_blockers_repo() -> MockRepo {
+    let mut m = MockRepo::new();
+    for i in 0..21 {
+        m.add_open(&format!("b{i}"), &[]); // 1..=21
+    }
+    let crowded = m.add_open("21 blockers", &["autobuild:ready"]); // 22
+    for b in (1..=21).rev() {
+        m.add_blocker_edge(crowded, local(b));
+    }
+    let hidden = m.add_closed("hidden blocker", Some("completed"), &[]); // 23
+    m.add_blocker_edge(hidden, local(2));
+    m.add_blocker_edge(hidden, local(1));
+    m.null_blocker_nodes.push((hidden, local(1)));
+    m
+}
+
+#[test]
+fn truncated_or_null_blocker_connections_read_rest() {
+    let mut t = harness(overflow_blockers_repo(), unscoped());
+    let got = t.list(json!({"include_closed": true}));
+    assert_eq!(
+        t.dependency_reads(),
+        [deps_path(22), deps_path(23)],
+        "exactly the two incomplete connections, once each"
+    );
+    let want: Vec<String> = (1..=21).map(|n| format!("#{n}")).collect();
+    assert_eq!(ticket(&got, "#22")["blocked_by"], json!(want));
+    assert_eq!(ticket(&got, "#23")["blocked_by"], json!(["#1", "#2"]));
+    for id in ["#22", "#23"] {
+        assert_eq!(t.get(id), ticket(&got, id), "{id}");
+    }
+}
+
+/// Builds `AbIssueList` pages by hand: `#1` (blocked) appears on both pages.
+fn repeated_blocked_repo() -> MockRepo {
+    let mut m = MockRepo::new();
+    let target = m.add_open("target", &[]); // 1
+    let b2 = m.add_open("b2", &[]); // 2
+    let b3 = m.add_closed("b3", Some("completed"), &[]); // 3
+    m.add_blocker_edge(target, local(b2));
+    m.add_blocker_edge(target, local(b3));
+    m
+}
+
+/// `#1`'s node with its `blockedBy` replaced.
+fn with_blockers(m: &MockRepo, total: u64, blockers: &[u64]) -> Value {
+    node_with(m, 1, |v| {
+        let nodes: Vec<Value> = blockers
+            .iter()
+            .map(|b| {
+                let i = m.issue(*b);
+                json!({
+                    "number": b, "databaseId": i.id,
+                    "state": i.state.to_uppercase(),
+                    "stateReason": i.state_reason.as_ref().map(|r| r.to_uppercase()),
+                    "url": format!("https://github.com/octo/widgets/issues/{b}"),
+                    "repository": {"nameWithOwner": "octo/widgets"},
+                })
+            })
+            .collect();
+        v["blockedBy"] = json!({"totalCount": total, "nodes": nodes});
+    })
+}
+
+#[test]
+fn repeated_node_blockers_follow_the_later_read() {
+    // (page 1 copy, page 2 copy, expected blocked_by, REST read expected)
+    type Copy = (u64, &'static [u64]);
+    let cases: [(&str, Copy, Copy, &[&str], bool); 3] = [
+        ("later complete wins", (1, &[2]), (1, &[3]), &["#3"], false),
+        (
+            "later truncated defers to REST",
+            (1, &[2]),
+            (21, &[3]),
+            &["#2", "#3"],
+            true,
+        ),
+        (
+            "earlier truncated, later complete",
+            (21, &[2]),
+            (1, &[3]),
+            &["#3"],
+            false,
+        ),
+    ];
+    for (name, first, second, want, rest) in cases {
+        let mut m = repeated_blocked_repo();
+        let n2 = node_with(&m, 2, |_| {});
+        let n3 = node_with(&m, 3, |_| {});
+        let p1 = page(
+            vec![with_blockers(&m, first.0, first.1), n2, n3],
+            true,
+            json!("c:3"),
+        );
+        let p2 = page(
+            vec![with_blockers(&m, second.0, second.1)],
+            false,
+            json!("c:4"),
+        );
+        m.queue_issue_list_reply(200, p1);
+        m.queue_issue_list_reply(200, p2);
+        let mut t = harness(m, unscoped());
+        let got = t.list(json!({}));
+        assert_eq!(ids(&got), ["#1", "#2"], "{name}");
+        assert_eq!(ticket(&got, "#1")["blocked_by"], json!(want), "{name}");
+        let reads = t.dependency_reads();
+        if rest {
+            assert_eq!(reads, [deps_path(1)], "{name}");
+        } else {
+            assert!(reads.is_empty(), "{name}: {reads:?}");
+        }
     }
 }
 
@@ -342,6 +597,18 @@ fn parity_fixture_exercises_order_overflow_and_relations() {
     assert_eq!(by_id("#9")["blocked_by"], json!(["#2"]));
     assert_eq!(by_id("#13")["labels"].as_array().unwrap().len(), 102);
     assert_eq!(by_id("#14")["assignees"].as_array().unwrap().len(), 21);
+    // Canonical blocker order: local by number, then foreign by owner/repo.
+    assert_eq!(
+        by_id("#16")["blocked_by"],
+        json!(["#2", "#7", "#12", "Alpha/lib#3", "other/repo#7"])
+    );
+    assert_eq!(
+        by_id("#16")["unresolved_blockers"],
+        json!(["#2", "#7", "Alpha/lib#3", "other/repo#7"])
+    );
+    assert_eq!(by_id("#17")["blocked_by"], json!(["#1", "#9"]));
+    assert_eq!(by_id("#17")["unresolved_blockers"], json!(["#1", "#9"]));
+    assert!(t.dependency_reads().is_empty(), "every connection complete");
     assert!(
         !ids(&got).iter().any(|i| i == "#10" || i == "#11"),
         "no PRs"
@@ -520,6 +787,8 @@ fn repeated_node_keeps_the_later_read() {
 fn schema_validation_errors_fall_back_to_rest() {
     for code in ["undefinedField", "argumentNotAccepted", "undefinedType"] {
         for (params, state) in [
+            (json!({}), "open"),
+            (json!({"status": "ready"}), "open"),
             (json!({"include_closed": true}), "all"),
             (json!({"status": "closed"}), "closed"),
             (json!({"status": "done"}), "closed"),
@@ -682,6 +951,134 @@ fn other_failures_propagate_without_fallback() {
     }
 }
 
+/// A server without `Issue.blockedBy` rejects the query statically: REST
+/// listing plus today's per-issue dependency reads (every hydrated open
+/// issue, and closed ones whose summary counts blockers).
+#[test]
+fn missing_blocked_by_field_falls_back_to_rest_and_per_issue_reads() {
+    let missing = json!({"errors": [{
+        "path": ["query AbIssueList", "repository", "issues", "nodes", "blockedBy"],
+        "extensions": {"code": "undefinedField", "typeName": "Issue", "fieldName": "blockedBy"},
+        "locations": [{"line": 1, "column": 600}],
+        "message": "Field 'blockedBy' doesn't exist on type 'Issue'",
+    }]});
+    let mut want_t = harness(parity_repo(), unscoped());
+    let want = want_t.list(json!({"include_closed": true}));
+
+    let mut m = parity_repo();
+    m.queue_issue_list_reply(200, missing);
+    let expected: BTreeSet<String> = m
+        .issues
+        .values()
+        .filter(|i| !i.is_pr && (i.state == "open" || !i.blocked_by.is_empty()))
+        .map(|i| deps_path(i.number))
+        .collect();
+    let mut t = harness(m, unscoped());
+    let got = t.list(json!({"include_closed": true}));
+    assert_eq!(got, want);
+    assert_eq!(t.mock().issue_list_graphql_calls(), 1);
+    assert_eq!(t.rest_listings(), ["all"]);
+    let reads: BTreeSet<String> = t.dependency_reads().into_iter().collect();
+    assert_eq!(reads, expected);
+    assert_eq!(t.dependency_reads().len(), expected.len(), "once each");
+}
+
+// --- fatal relation reads ----------------------------------------------------
+
+/// An auth or rate-limit failure in any relation read fails the whole
+/// list (never a partial list); anything else omits only that issue.
+#[test]
+fn fatal_relation_reads_fail_the_whole_list() {
+    let reset = (NOW + 30).to_string();
+    type Headers = Vec<(String, String)>;
+    let fatal: Vec<(&str, u16, Headers, i64)> = vec![
+        ("401", 401, Vec::new(), ERR_AUTH_OR_PERMISSION),
+        (
+            "403 primary",
+            403,
+            vec![
+                ("x-ratelimit-remaining".into(), "0".into()),
+                ("x-ratelimit-reset".into(), reset.clone()),
+            ],
+            ERR_RATE_LIMITED,
+        ),
+        (
+            "403 secondary",
+            403,
+            vec![("retry-after".into(), "30".into())],
+            ERR_RATE_LIMITED,
+        ),
+        (
+            "429",
+            429,
+            vec![("retry-after".into(), "30".into())],
+            ERR_RATE_LIMITED,
+        ),
+    ];
+    // #22: truncated connection; #23: a null blocker node.
+    for target in [22u64, 23] {
+        for (name, status, headers, want) in &fatal {
+            let mut m = overflow_blockers_repo();
+            m.force_with_headers("GET", &deps_path(target), 0, *status, headers.clone());
+            m.forced.last_mut().unwrap().exact = true;
+            let mut t = harness(m, unscoped());
+            let (code, msg, data) = t.list_err(json!({"include_closed": true}));
+            assert_eq!(code, *want, "#{target} {name}: {msg}");
+            if *want == ERR_RATE_LIMITED {
+                assert_eq!(data["retry_after_seconds"], 30, "#{target} {name}: {data}");
+            }
+            // Hydration runs in number order: #22's read precedes #23's,
+            // and nothing is read after the failure.
+            let reads = t.dependency_reads();
+            assert_eq!(reads.last(), Some(&deps_path(target)), "#{target} {name}");
+            assert_eq!(
+                reads.len() as u64,
+                target - 21,
+                "#{target} {name}: {reads:?}"
+            );
+        }
+    }
+
+    // The schema-fallback path's per-issue read.
+    let mut m = parity_repo();
+    force_fallback(&mut m);
+    m.force_exact("GET", &deps_path(16), 0, 401);
+    let mut t = harness(m, unscoped());
+    let (code, msg, _) = t.list_err(json!({}));
+    assert_eq!(code, ERR_AUTH_OR_PERMISSION, "{msg}");
+    assert_eq!(t.rest_listings(), ["open"]);
+
+    // A scoped listing's out-of-scope parent lookup while the child's
+    // blockers came inline.
+    let mut m = MockRepo::new();
+    let parent = m.add_node("out-of-scope parent", &[]); // 1
+    let blocker = m.add_open("blocker", &[SCOPE]); // 2
+    let child = m.add_open("child", &[SCOPE]); // 3
+    m.set_parent(child, parent);
+    m.add_blocker_edge(child, local(blocker));
+    m.force_exact("GET", &format!("{REPO}/issues/{parent}"), 0, 401);
+    let mut t = harness(m, scoped());
+    let (code, msg, _) = t.list_err(json!({}));
+    assert_eq!(code, ERR_AUTH_OR_PERMISSION, "{msg}");
+    assert!(t.dependency_reads().is_empty(), "blockers were inline");
+    assert!(t.mock().logged("GET /issues/1"));
+
+    // Control: an ordinary failure omits only that issue.
+    let mut m = overflow_blockers_repo();
+    m.force_exact("GET", &deps_path(22), 0, 500);
+    let mut t = harness(m, unscoped());
+    let got = t.list(json!({"include_closed": true}));
+    let listed = ids(&got);
+    assert_eq!(listed.len(), 22, "{listed:?}");
+    assert!(!listed.contains(&"#22".to_string()));
+    assert!(listed.contains(&"#23".to_string()));
+    let diags = got["diagnostics"].to_string();
+    assert!(
+        diags.contains("github #22: could not read relations: ") && diags.contains("omitted"),
+        "{diags}"
+    );
+}
+
 // --- fail-closed validation --------------------------------------------------
 
 fn page(nodes: Vec<Value>, has_next: bool, cursor: Value) -> Value {
@@ -696,6 +1093,15 @@ fn node_with(m: &MockRepo, n: u64, f: impl FnOnce(&mut Value)) -> Value {
     let mut v = m.issue_graphql_node(m.issue(n));
     f(&mut v);
     v
+}
+
+/// A valid `blockedBy` node for local issue #1.
+fn blocker_node() -> Value {
+    json!({
+        "number": 1, "databaseId": 1001, "state": "CLOSED", "stateReason": "COMPLETED",
+        "url": "https://github.com/octo/widgets/issues/1",
+        "repository": {"nameWithOwner": "octo/widgets"},
+    })
 }
 
 #[test]
@@ -948,6 +1354,66 @@ fn malformed_responses_are_errors_never_partial_lists() {
                     .remove("blockedBy");
             })],
             "#2: `issueDependenciesSummary`: `blockedBy`",
+        ),
+        (
+            "blockedBy connection missing",
+            vec![bad_node(|v| {
+                v.as_object_mut().unwrap().remove("blockedBy");
+            })],
+            "#2: `blockedBy` is missing",
+        ),
+        (
+            "blockedBy connection not an object",
+            vec![bad_node(|v| v["blockedBy"] = json!([]))],
+            "#2: `blockedBy` is missing or not an object",
+        ),
+        (
+            "blockedBy totalCount missing",
+            vec![bad_node(|v| v["blockedBy"] = json!({"nodes": []}))],
+            "#2: `blockedBy`: `totalCount`",
+        ),
+        (
+            "blockedBy totalCount below nodes",
+            vec![bad_node(|v| {
+                v["blockedBy"] = json!({"totalCount": 0, "nodes": [blocker_node()]})
+            })],
+            "#2: `blockedBy.totalCount` (0)",
+        ),
+        (
+            "blocker without repository",
+            vec![bad_node(|v| {
+                let mut b = blocker_node();
+                b.as_object_mut().unwrap().remove("repository");
+                v["blockedBy"] = json!({"totalCount": 1, "nodes": [b]})
+            })],
+            "#2: `blockedBy.nodes[]`: blocker #1: `repository`",
+        ),
+        (
+            "blocker bad nameWithOwner",
+            vec![bad_node(|v| {
+                let mut b = blocker_node();
+                b["repository"]["nameWithOwner"] = json!("widgets");
+                v["blockedBy"] = json!({"totalCount": 1, "nodes": [b]})
+            })],
+            "#2: `blockedBy.nodes[]`: blocker #1: `repository.nameWithOwner`",
+        ),
+        (
+            "blocker number 0",
+            vec![bad_node(|v| {
+                let mut b = blocker_node();
+                b["number"] = json!(0);
+                v["blockedBy"] = json!({"totalCount": 1, "nodes": [b]})
+            })],
+            "#2: `blockedBy.nodes[]`: a blocker has no valid `number`",
+        ),
+        (
+            "blocker stateReason wrong type",
+            vec![bad_node(|v| {
+                let mut b = blocker_node();
+                b["stateReason"] = json!(5);
+                v["blockedBy"] = json!({"totalCount": 1, "nodes": [b]})
+            })],
+            "#2: `blockedBy.nodes[]`: blocker #1: `stateReason`",
         ),
     ];
     for (name, replies, needle) in cases {

@@ -8,6 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use ab_github::RepoSlug;
+
 use crate::error::AdapterError;
 use crate::github::GitHubRepo;
 use crate::ids::fmt_id;
@@ -41,6 +43,45 @@ pub fn current_parent(issue: &Issue) -> Option<IssueRef> {
         .parent_issue_url
         .as_deref()
         .and_then(from_issue_api_url)
+}
+
+/// `(blocked_by, unresolved_blockers)` of decoded edges: local blockers
+/// resolve iff closed as `completed`/null; foreign blockers never resolve.
+///
+/// Both vectors are in canonical order, whatever order the source served
+/// (GitHub's REST and GraphQL disagree): local `#n` by number, then foreign
+/// references by `owner/repo` (case-insensitive) and number.
+/// `unresolved_blockers` is a subsequence of `blocked_by`. Duplicates
+/// (case-insensitive canonical id) keep their first occurrence.
+pub fn blocker_relations(slug: &RepoSlug, edges: &[Edge]) -> (Vec<String>, Vec<String>) {
+    let mut seen = HashSet::new();
+    let mut rows: Vec<((bool, String, u64), String, bool)> = Vec::new();
+    for e in edges {
+        let id = e.r.canonical(slug);
+        if !seen.insert(id.to_lowercase()) {
+            continue;
+        }
+        let local = e.r.is_local(slug);
+        let resolved = local && e.issue.is_closed_completed();
+        let key = if local {
+            (false, String::new(), e.r.number)
+        } else {
+            (
+                true,
+                format!("{}/{}", e.r.owner, e.r.repo).to_lowercase(),
+                e.r.number,
+            )
+        };
+        rows.push((key, id, resolved));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let unresolved = rows
+        .iter()
+        .filter(|(_, _, resolved)| !resolved)
+        .map(|(_, id, _)| id.clone())
+        .collect();
+    let blocked_by = rows.into_iter().map(|(_, id, _)| id).collect();
+    (blocked_by, unresolved)
 }
 
 impl Ctx {
@@ -89,28 +130,13 @@ impl Ctx {
         self.decode_edges(n, raw)
     }
 
-    /// Projects decoded edges: local blockers resolve iff closed as
-    /// `completed`/null; foreign blockers never resolve.
+    /// Projects decoded edges (see [`blocker_relations`]).
     pub(crate) fn blocker_relations(
         &self,
         gh: &GitHubRepo<'_>,
         edges: &[Edge],
     ) -> (Vec<String>, Vec<String>) {
-        let mut seen = HashSet::new();
-        let mut blocked_by = Vec::new();
-        let mut unresolved = Vec::new();
-        for e in edges {
-            let id = e.r.canonical(gh.slug);
-            if !seen.insert(id.to_lowercase()) {
-                continue;
-            }
-            let resolved = e.r.is_local(gh.slug) && e.issue.is_closed_completed();
-            if !resolved {
-                unresolved.push(id.clone());
-            }
-            blocked_by.push(id);
-        }
-        (blocked_by, unresolved)
+        blocker_relations(gh.slug, edges)
     }
 
     /// `#p` iff the parent is a same-repository, non-PR node. A foreign
@@ -323,5 +349,79 @@ impl Ctx {
                 None => return Ok(()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(owner: &str, repo: &str, number: u64, state: &str, reason: Option<&str>) -> Edge {
+        Edge {
+            r: IssueRef {
+                owner: owner.into(),
+                repo: repo.into(),
+                number,
+            },
+            issue: Issue {
+                number,
+                state: state.into(),
+                state_reason: reason.map(Into::into),
+                ..Issue::default()
+            },
+        }
+    }
+
+    #[test]
+    fn blockers_are_canonically_ordered_and_deduplicated() {
+        let slug: RepoSlug = "octo/widgets".parse().unwrap();
+        let edges = vec![
+            edge("zed", "repo", 1, "open", None),
+            edge("octo", "widgets", 10, "open", None),
+            edge("Alpha", "Repo", 7, "closed", Some("completed")),
+            edge("octo", "widgets", 9, "closed", Some("completed")),
+            edge("alpha", "repo", 2, "open", None),
+            // A case-insensitive duplicate of #10: the first copy is kept.
+            edge("OCTO", "Widgets", 10, "closed", Some("completed")),
+            edge("octo", "widgets", 3, "closed", Some("not_planned")),
+            // A duplicate foreign ref spelled differently.
+            edge("ALPHA", "REPO", 7, "open", None),
+        ];
+        let (blocked_by, unresolved) = blocker_relations(&slug, &edges);
+        // Local first, numeric (not lexical: #9 before #10), then foreign by
+        // case-insensitive owner/repo, then number.
+        assert_eq!(
+            blocked_by,
+            [
+                "#3",
+                "#9",
+                "#10",
+                "alpha/repo#2",
+                "Alpha/Repo#7",
+                "zed/repo#1"
+            ]
+        );
+        // Same relative order; closed-completed local resolves, not_planned
+        // and foreign never do; the kept (first) #10 is open.
+        assert_eq!(
+            unresolved,
+            ["#3", "#10", "alpha/repo#2", "Alpha/Repo#7", "zed/repo#1"]
+        );
+        // The order is independent of the input order.
+        let mut reversed = edges.clone();
+        reversed.reverse();
+        let (rev_blocked, _) = blocker_relations(&slug, &reversed);
+        assert_eq!(rev_blocked.len(), blocked_by.len());
+        assert_eq!(
+            rev_blocked
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect::<Vec<_>>(),
+            blocked_by
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(blocker_relations(&slug, &[]), (vec![], vec![]));
     }
 }
