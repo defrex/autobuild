@@ -494,3 +494,140 @@ fn ticket_body_fails_closed_on_a_symlinked_skills_tree() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
 }
+
+/// #1563: `ab init` vendors the non-role `ab-guide` skill with its references, baseline and
+/// Claude link, and never reports it as a 1.x leftover.
+#[test]
+fn init_installs_guide_and_never_flags_it_legacy() {
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let out = ab(&root, &root, &["--json", "init"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json(&out);
+    assert!(
+        v["skills_installed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "ab-guide"),
+        "{v}"
+    );
+    assert!(
+        v["claude_skills_synced"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "ab-guide"),
+        "{v}"
+    );
+    assert_eq!(v["legacy_skills_detected"], serde_json::json!([]));
+    assert_eq!(v["warnings"], serde_json::json!([]));
+
+    let dist = autobuild::skills::SkillDistribution::embedded();
+    let guide = dist.files("ab-guide").unwrap();
+    assert!(guide.keys().any(|rel| rel.starts_with("references/")));
+    for (rel, bytes) in guide {
+        assert_eq!(
+            &fs::read(root.join(".agents/skills/ab-guide").join(rel)).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            &fs::read(root.join(".agents/skills/.ab-pristine/ab-guide").join(rel)).unwrap(),
+            bytes
+        );
+    }
+    assert_eq!(
+        fs::read_link(root.join(".claude/skills/ab-guide")).unwrap(),
+        PathBuf::from("../../.agents/skills/ab-guide")
+    );
+    let out = ab(&root, &root, &["skills", "upgrade", "--check"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// #1563: a repository that vendored only the role skills gets `ab-guide` from
+/// `ab skills upgrade` (files `installed`, Claude link re-synced), and `--check` passes before
+/// and after.
+#[test]
+fn skills_upgrade_installs_guide_into_a_roles_only_repo() {
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    assert!(ab(&root, &root, &["init"]).status.success());
+    fs::remove_dir_all(root.join(".agents/skills/ab-guide")).unwrap();
+    fs::remove_dir_all(root.join(".agents/skills/.ab-pristine/ab-guide")).unwrap();
+    fs::remove_file(root.join(".claude/skills/ab-guide")).unwrap();
+
+    let out = ab(&root, &root, &["skills", "upgrade", "--check"]);
+    assert!(
+        out.status.success(),
+        "an absent new skill is not a violation: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = ab(
+        &root,
+        &root,
+        &["--json", "skills", "upgrade", "--ticket-body"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let body = json(&out);
+    assert_eq!(
+        body["roles"],
+        serde_json::json!([{ "skill": "ab-guide", "kind": "no_baseline" }])
+    );
+    assert!(
+        body["body"]
+            .as_str()
+            .unwrap()
+            .contains("Affected skills: `guide` (no baseline)")
+    );
+
+    let out = ab(&root, &root, &["--json", "skills", "upgrade"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = json(&out);
+    let guide: Vec<&serde_json::Value> = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["skill"] == "ab-guide")
+        .collect();
+    let dist = autobuild::skills::SkillDistribution::embedded();
+    assert_eq!(guide.len(), dist.files("ab-guide").unwrap().len());
+    assert!(
+        guide.iter().all(|f| f["outcome"] == "installed"),
+        "{guide:?}"
+    );
+    assert_eq!(
+        fs::read_link(root.join(".claude/skills/ab-guide")).unwrap(),
+        PathBuf::from("../../.agents/skills/ab-guide")
+    );
+    let out = ab(&root, &root, &["skills", "upgrade", "--check"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// #1563: `guide` is a distributed skill, never an actor.
+#[test]
+fn guide_is_rejected_as_a_specialist_role() {
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    assert!(ab(&root, &root, &["init"]).status.success());
+    let out = ab(
+        &root,
+        &root,
+        &["spawn", "guide", "--prompt", "x", "--build", "none"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("invalid specialist role `guide`"),
+        "{}",
+        stderr(&out)
+    );
+    let out = ab(
+        &root,
+        &root,
+        &["runner", "override", "guide", "--runner", "claude"],
+    );
+    assert!(!out.status.success());
+}

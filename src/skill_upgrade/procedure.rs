@@ -81,7 +81,7 @@ pub fn skill_upgrade_notice_body(version: &str, fingerprint: &str, drift: &[Role
     format!(
         "{NOTICE_HEADLINE}: `ab` {version} ships default skills (fingerprint `{fingerprint}`) that differ from the baseline in `.agents/skills/.ab-pristine/`.
 This is a system notice, not a ticket; there is no ticket id to show yet.
-Affected roles: {roles}.
+Affected skills: {roles}.
 Live skills keep loading unchanged until the upgrade lands.
 
 Director, do this (no user approval needed; merge gates and review still apply):
@@ -209,6 +209,6 @@ mod tests {
     #[test]
     fn current_tree_renders_a_none_role_list() {
         let body = render_upgrade_ticket_body("2.1.0", FP, &[]);
-        assert!(body.contains("Affected roles: none"), "{body}");
+        assert!(body.contains("Affected skills: none"), "{body}");
     }
 }

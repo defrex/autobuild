@@ -10,7 +10,6 @@ use crate::skill_fs::{self, Expect, Node, PathFault};
 pub const LEGACY_1X_SKILL_NAMES: &[&str] = &[
     "ab-code-review",
     "ab-finalize",
-    "ab-guide",
     "ab-harvest",
     "ab-harvest-review",
     "ab-implement",
@@ -49,6 +48,59 @@ pub const SPECIALIST_ROLES: &[&str] = &[
     "tester",
     "reconciler",
 ];
+
+/// Distributed skills that are not roles: vendored to `.agents/skills/ab-<name>/`, baselined,
+/// upgraded and linked from `.claude/skills/` exactly like role skills, but never actors. They are
+/// absent from [`ALL_ROLES`], [`SPECIALIST_ROLES`], `[roles.*]` and runner-override scopes, so
+/// `ab spawn <name>`, `[roles.<name>]` and `ab runner override <name>` stay rejected.
+pub const NON_ROLE_SKILLS: &[&str] = &["guide"];
+
+/// Every file of a non-role skill (`/`-separated path relative to the skill dir, bytes).
+fn non_role_skill_files(name: &str) -> &'static [(&'static str, &'static str)] {
+    match name {
+        "guide" => &[
+            ("SKILL.md", include_str!("../skills/guide/SKILL.md")),
+            (
+                "references/cli.md",
+                include_str!("../skills/guide/references/cli.md"),
+            ),
+            (
+                "references/config.md",
+                include_str!("../skills/guide/references/config.md"),
+            ),
+            (
+                "references/cookbook.md",
+                include_str!("../skills/guide/references/cookbook.md"),
+            ),
+            (
+                "references/migrate-1x.md",
+                include_str!("../skills/guide/references/migrate-1x.md"),
+            ),
+            (
+                "references/system.md",
+                include_str!("../skills/guide/references/system.md"),
+            ),
+        ],
+        _ => &[],
+    }
+}
+
+/// Every distributed skill directory name (`ab-<role>` for [`ALL_ROLES`], then `ab-<name>` for
+/// [`NON_ROLE_SKILLS`]), in distribution order.
+pub fn distributed_skill_names() -> Vec<String> {
+    ALL_ROLES
+        .iter()
+        .chain(NON_ROLE_SKILLS)
+        .map(|name| format!("ab-{name}"))
+        .collect()
+}
+
+/// Whether `skill` (an `ab-<name>` directory name) is distributed by Autobuild.
+pub fn is_distributed_skill(skill: &str) -> bool {
+    skill
+        .strip_prefix("ab-")
+        .is_some_and(|name| ALL_ROLES.contains(&name) || NON_ROLE_SKILLS.contains(&name))
+}
 
 pub fn is_valid_specialist(role: &str) -> bool {
     SPECIALIST_ROLES.contains(&role)
@@ -94,7 +146,7 @@ pub fn load_skill(repo_root: &Path, role: &str) -> Result<String> {
 pub const LIVE_SKILLS_DIR: &str = ".agents/skills";
 
 /// Directory (under `.agents/skills/`) holding the pristine baseline: the exact bytes Autobuild
-/// last installed or adopted for every distributed file of `ab-<role>` (ADR 017 §1). It is
+/// last installed or adopted for every distributed file of `ab-<name>` (ADR 017 §1). It is
 /// repository content, never loaded as a skill and never linked from `.claude/skills/`.
 pub const PRISTINE_DIR: &str = ".ab-pristine";
 
@@ -103,7 +155,7 @@ pub fn pristine_root_rel() -> String {
     format!("{LIVE_SKILLS_DIR}/{PRISTINE_DIR}")
 }
 
-/// The set of skill files Autobuild distributes: `ab-<role>` → (`/`-separated path) → bytes.
+/// The set of skill files Autobuild distributes: `ab-<name>` → (`/`-separated path) → bytes.
 ///
 /// [`SkillDistribution::embedded`] is the product default. [`SkillDistribution::from_files`] is a
 /// test seam (not reachable from the CLI or environment) used to simulate an upgraded default.
@@ -113,19 +165,26 @@ pub struct SkillDistribution {
 }
 
 impl SkillDistribution {
-    /// The embedded canonical skills: one `SKILL.md` per role in [`ALL_ROLES`] order.
+    /// The embedded canonical skills: one `SKILL.md` per role in [`ALL_ROLES`] order, then every
+    /// file of each [`NON_ROLE_SKILLS`] entry.
     pub fn embedded() -> Self {
-        let skills = ALL_ROLES
-            .iter()
-            .filter_map(|role| {
-                default_skill_content(role).map(|content| {
-                    let mut files = BTreeMap::new();
-                    files.insert("SKILL.md".to_string(), content.as_bytes().to_vec());
-                    (format!("ab-{role}"), files)
-                })
+        let roles = ALL_ROLES.iter().filter_map(|role| {
+            default_skill_content(role).map(|content| {
+                let mut files = BTreeMap::new();
+                files.insert("SKILL.md".to_string(), content.as_bytes().to_vec());
+                (format!("ab-{role}"), files)
             })
-            .collect();
-        Self { skills }
+        });
+        let non_roles = NON_ROLE_SKILLS.iter().map(|name| {
+            let files = non_role_skill_files(name)
+                .iter()
+                .map(|(rel, content)| (rel.to_string(), content.as_bytes().to_vec()))
+                .collect();
+            (format!("ab-{name}"), files)
+        });
+        Self {
+            skills: roles.chain(non_roles).collect(),
+        }
     }
 
     /// Builds a distribution from `(skill, rel_path, bytes)` triples, keeping the first-seen
@@ -166,7 +225,7 @@ impl SkillDistribution {
         Self { skills }
     }
 
-    /// Distributed skill names (`ab-<role>`), in distribution order.
+    /// Distributed skill names (`ab-<name>`), in distribution order.
     pub fn skills(&self) -> impl Iterator<Item = &str> {
         self.skills.iter().map(|(s, _)| s.as_str())
     }
@@ -222,8 +281,8 @@ pub fn install_default_skills(repo_root: &Path, overwrite: bool) -> Result<Insta
     install_skills(repo_root, &SkillDistribution::embedded(), overwrite)
 }
 
-/// Vendors `dist` into `.agents/skills/ab-<role>/` and records the pristine baseline under
-/// `.agents/skills/.ab-pristine/ab-<role>/` (ADR 017 §1).
+/// Vendors `dist` into `.agents/skills/ab-<name>/` and records the pristine baseline under
+/// `.agents/skills/.ab-pristine/ab-<name>/` (ADR 017 §1).
 ///
 /// - A missing live file is written; an existing one is replaced only with `overwrite`.
 /// - Every live path is probed before any write in that role. A symlinked (or dangling-symlink)
@@ -455,8 +514,9 @@ pub fn claude_skill_link_target(skill_name: &str) -> PathBuf {
         .join(skill_name)
 }
 
-/// Ensures `.claude/skills/ab-<role>` symlinks point to `../../.agents/skills/ab-<role>`
-/// for all 8 canonical roles in `ALL_ROLES`, safely handling symlinked `.claude` / `.claude/skills`.
+/// Ensures `.claude/skills/ab-<name>` symlinks point to `../../.agents/skills/ab-<name>` for every
+/// distributed skill ([`distributed_skill_names`]: the roles in `ALL_ROLES` plus the non-role
+/// skills), safely handling symlinked `.claude` / `.claude/skills`.
 pub fn sync_claude_skills(repo_root: &Path, overwrite: bool) -> Result<ClaudeSkillSyncResult> {
     let claude_dir = repo_root.join(".claude");
     let claude_skills_dir = claude_dir.join("skills");
@@ -513,8 +573,7 @@ pub fn sync_claude_skills(repo_root: &Path, overwrite: bool) -> Result<ClaudeSki
     let canon_agents_skills = fs::canonicalize(&agents_skills_dir).ok();
 
     let mut result = ClaudeSkillSyncResult::default();
-    for &role in ALL_ROLES {
-        let skill_name = format!("ab-{role}");
+    for skill_name in distributed_skill_names() {
         let link_path = claude_skills_dir.join(&skill_name);
         let expected_target = claude_skill_link_target(&skill_name);
 
@@ -599,8 +658,8 @@ pub fn detect_legacy_1x_skills(repo_root: &Path) -> Result<Vec<String>> {
     let mut found = Vec::new();
     let agents_skills = repo_root.join(".agents").join("skills");
 
-    // `.ab-pristine/` is the 2.0 baseline (ADR 017 §1): only entries that are not 2.0 roles are
-    // 1.x leftovers. A non-directory `.ab-pristine` is flagged whole.
+    // `.ab-pristine/` is the 2.0 baseline (ADR 017 §1): only entries that are not distributed 2.0
+    // skills are 1.x leftovers. A non-directory `.ab-pristine` is flagged whole.
     let pristine_path = agents_skills.join(PRISTINE_DIR);
     match fs::symlink_metadata(&pristine_path) {
         Ok(meta) if meta.file_type().is_dir() => {
@@ -611,10 +670,7 @@ pub fn detect_legacy_1x_skills(repo_root: &Path) -> Result<Vec<String>> {
                 let entry =
                     entry.with_context(|| format!("failed to read {}", pristine_path.display()))?;
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let is_role = name
-                    .strip_prefix("ab-")
-                    .is_some_and(|role| ALL_ROLES.contains(&role));
-                if !is_role {
+                if !is_distributed_skill(&name) {
                     extras.push(format!(".agents/skills/{PRISTINE_DIR}/{name}"));
                 }
             }
@@ -1053,50 +1109,75 @@ mod tests {
     /// the end of the file. Repositories add their policy below the placeholder.
     const SKILL_CUSTOMIZATIONS_SECTION: &str = "## Repository Customizations\n\nThis section holds this repository's policy for this role.\nWhere it conflicts with the defaults above, this section takes precedence.\n";
 
+    /// ADR 017 §3: the customization slot a non-role distributed skill (`ab-guide`) ends with.
+    const NON_ROLE_CUSTOMIZATIONS_SECTION: &str = "## Repository Customizations\n\nThis section holds this repository's policy for this skill.\nWhere it conflicts with the defaults above, this section takes precedence.\n";
+
+    /// ADR 017 §3: the first line of every distributed `references/*.md` file. References have
+    /// no customization slot of their own; repository policy goes in the skill's `SKILL.md`.
+    const REFERENCE_MERGE_NOTE: &str = "<!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in \"## Repository Customizations\" at the end of ../SKILL.md; change this file only to deliberately change a default. -->";
+
+    /// Headings outside fenced code blocks; panics on an unclosed fence.
+    fn headings_outside_fences<'a>(what: &str, text: &'a str) -> Vec<&'a str> {
+        let mut in_fence = false;
+        let mut headings = Vec::new();
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+            } else if !in_fence && line.starts_with('#') {
+                headings.push(line);
+            }
+        }
+        assert!(!in_fence, "{what} has an unclosed code fence");
+        headings
+    }
+
     /// ADR 017 §3: every shipped skill keeps the merge-friendly contract (merge note right after
     /// the frontmatter, `## Repository Customizations` placeholder as the last section) so
-    /// three-way skill upgrades rarely conflict. See `skills/README.md`.
+    /// three-way skill upgrades rarely conflict. Every distributed reference file opens with the
+    /// reference merge note and has no slot of its own. See `skills/README.md`.
     #[test]
     fn canonical_skills_are_merge_friendly() {
-        for &role in ALL_ROLES {
-            let skill = default_skill_content(role).unwrap();
+        let dist = SkillDistribution::embedded();
+        let mut checked = 0;
+        for skill_name in distributed_skill_names() {
+            let name = skill_name.strip_prefix("ab-").unwrap();
+            let files = dist.files(&skill_name).expect("distributed");
+            let skill = std::str::from_utf8(&files["SKILL.md"]).unwrap();
+            if ALL_ROLES.contains(&name) {
+                assert_eq!(Some(skill), default_skill_content(name));
+            }
             let after_open = skill
                 .strip_prefix("---\n")
-                .unwrap_or_else(|| panic!("{role} skill must open with frontmatter"));
+                .unwrap_or_else(|| panic!("{name} skill must open with frontmatter"));
             let close = after_open
                 .find("\n---\n")
-                .unwrap_or_else(|| panic!("{role} skill frontmatter must close"));
+                .unwrap_or_else(|| panic!("{name} skill frontmatter must close"));
             let frontmatter = &after_open[..close];
             assert!(
                 frontmatter
                     .lines()
-                    .any(|line| line == format!("name: ab-{role}")),
-                "{role} skill frontmatter must name `ab-{role}`"
+                    .any(|line| line == format!("name: {skill_name}")),
+                "{name} skill frontmatter must name `{skill_name}`"
             );
             let body = &after_open[close + "\n---\n".len()..];
             assert!(
                 body.starts_with(&format!("{SKILL_MERGE_NOTE}\n")),
-                "{role} skill must carry the merge note on the line right after its frontmatter"
+                "{name} skill must carry the merge note on the line right after its frontmatter"
             );
+            let slot = if ALL_ROLES.contains(&name) {
+                SKILL_CUSTOMIZATIONS_SECTION
+            } else {
+                NON_ROLE_CUSTOMIZATIONS_SECTION
+            };
             assert!(
-                skill.ends_with(&format!("\n\n{SKILL_CUSTOMIZATIONS_SECTION}")),
-                "{role} skill must end with the unedited `## Repository Customizations` placeholder"
+                skill.ends_with(&format!("\n\n{slot}")),
+                "{name} skill must end with the unedited `## Repository Customizations` placeholder"
             );
-
-            let mut in_fence = false;
-            let mut headings = Vec::new();
-            for line in body.lines() {
-                if line.trim_start().starts_with("```") {
-                    in_fence = !in_fence;
-                } else if !in_fence && line.starts_with('#') {
-                    headings.push(line);
-                }
-            }
-            assert!(!in_fence, "{role} skill has an unclosed code fence");
+            let headings = headings_outside_fences(&skill_name, body);
             assert_eq!(
                 headings.last(),
                 Some(&"## Repository Customizations"),
-                "{role} skill: `## Repository Customizations` must be the last section"
+                "{name} skill: `## Repository Customizations` must be the last section"
             );
             assert_eq!(
                 headings
@@ -1104,9 +1185,29 @@ mod tests {
                     .filter(|h| **h == "## Repository Customizations")
                     .count(),
                 1,
-                "{role} skill must have exactly one `## Repository Customizations` heading"
+                "{name} skill must have exactly one `## Repository Customizations` heading"
             );
+            checked += 1;
+
+            for (rel, bytes) in files.iter().filter(|(rel, _)| *rel != "SKILL.md") {
+                let what = format!("{skill_name}/{rel}");
+                assert!(
+                    rel.starts_with("references/") && rel.ends_with(".md"),
+                    "{what}: extra distributed files live in `references/*.md`"
+                );
+                let text = std::str::from_utf8(bytes).unwrap();
+                assert_eq!(
+                    text.lines().next(),
+                    Some(REFERENCE_MERGE_NOTE),
+                    "{what} must open with the reference merge note"
+                );
+                assert!(
+                    !headings_outside_fences(&what, text).contains(&"## Repository Customizations"),
+                    "{what} must not carry its own customization slot"
+                );
+            }
         }
+        assert_eq!(checked, ALL_ROLES.len() + NON_ROLE_SKILLS.len());
     }
 
     /// ADR 017 §4: the Director, Lead, reconciler and code-reviewer document skill-upgrade builds.
@@ -1240,14 +1341,16 @@ mod tests {
 
     #[test]
     fn legacy_1x_skill_names_do_not_overlap_canonical_2x_roles() {
-        assert_eq!(LEGACY_1X_SKILL_NAMES.len(), 14);
-        let canonical_2x: Vec<String> = ALL_ROLES.iter().map(|r| format!("ab-{r}")).collect();
+        assert_eq!(LEGACY_1X_SKILL_NAMES.len(), 13);
+        let canonical_2x = distributed_skill_names();
         for &legacy in LEGACY_1X_SKILL_NAMES {
             assert!(
                 !canonical_2x.iter().any(|c| c == legacy),
-                "legacy 1.x skill `{legacy}` must not overlap canonical 2.0 roles"
+                "legacy 1.x skill `{legacy}` must not overlap distributed 2.0 skills"
             );
         }
+        // `ab-guide` exists in both versions; it is a distributed 2.0 skill, never a leftover.
+        assert!(!LEGACY_1X_SKILL_NAMES.contains(&"ab-guide"));
     }
 
     #[test]
@@ -1257,7 +1360,7 @@ mod tests {
         install_default_skills(root, false).unwrap();
 
         let first = sync_claude_skills(root, false).unwrap();
-        assert_eq!(first.synced.len(), ALL_ROLES.len());
+        assert_eq!(first.synced.len(), distributed_skill_names().len());
         assert!(first.warnings.is_empty());
 
         for &role in ALL_ROLES {
@@ -1338,7 +1441,7 @@ mod tests {
 
         // Without overwrite: both preserved, other 6 synced, 2 warnings.
         let res = sync_claude_skills(root, false).unwrap();
-        assert_eq!(res.synced.len(), ALL_ROLES.len() - 2);
+        assert_eq!(res.synced.len(), distributed_skill_names().len() - 2);
         assert!(!res.synced.contains(&"ab-director".to_string()));
         assert!(!res.synced.contains(&"ab-tester".to_string()));
         assert_eq!(res.warnings.len(), 2);
@@ -1590,7 +1693,7 @@ mod tests {
 
         let report = install_default_skills(root, false).unwrap();
         assert!(!report.installed.contains(&"ab-director".to_string()));
-        assert_eq!(report.installed.len(), ALL_ROLES.len() - 1);
+        assert_eq!(report.installed.len(), distributed_skill_names().len() - 1);
         assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
         assert!(report.warnings[0].starts_with(
             "skipped installing ab-director: .agents/skills/ab-director is a symlink"
@@ -1610,7 +1713,7 @@ mod tests {
 
         let res = sync_claude_skills(root, true).unwrap();
         assert!(!res.synced.contains(&"ab-director".to_string()));
-        assert_eq!(res.synced.len(), ALL_ROLES.len() - 1);
+        assert_eq!(res.synced.len(), distributed_skill_names().len() - 1);
         assert_eq!(res.warnings.len(), 1);
         assert!(res.warnings[0].contains("ab-director"));
 
@@ -1696,7 +1799,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let report = install_default_skills(root, false).unwrap();
-        assert_eq!(report.installed.len(), ALL_ROLES.len());
+        assert_eq!(report.installed.len(), distributed_skill_names().len());
         assert!(report.warnings.is_empty());
         for &role in ALL_ROLES {
             let baseline = root
@@ -1741,7 +1844,7 @@ mod tests {
         fs::write(base_dir.join("SKILL.md"), "tampered\n").unwrap();
         fs::write(base_dir.join("extra.md"), "extra\n").unwrap();
         let report = install_default_skills(root, true).unwrap();
-        assert_eq!(report.installed.len(), ALL_ROLES.len());
+        assert_eq!(report.installed.len(), distributed_skill_names().len());
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         let expected = default_skill_content("coder").unwrap();
         assert_eq!(fs::read_to_string(&coder).unwrap(), expected);
@@ -1863,7 +1966,7 @@ mod tests {
             fs::create_dir_all(root.join(".agents/skills")).unwrap();
             symlink(outside.path(), root.join(".agents/skills/.ab-pristine")).unwrap();
             let report = install_default_skills(root, overwrite).unwrap();
-            assert_eq!(report.installed.len(), ALL_ROLES.len());
+            assert_eq!(report.installed.len(), distributed_skill_names().len());
             assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
             assert!(
                 report.warnings[0]
@@ -1899,5 +2002,610 @@ mod tests {
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
         assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
         assert!(report.warnings[0].starts_with("baseline not reset for ab-coder"));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // `ab-guide`: a non-role distributed skill (#1563)
+    // -----------------------------------------------------------------------------------------
+
+    fn guide_files() -> BTreeMap<String, Vec<u8>> {
+        SkillDistribution::embedded()
+            .files("ab-guide")
+            .expect("ab-guide is distributed")
+            .clone()
+    }
+
+    fn guide_text(rel: &str) -> String {
+        String::from_utf8(guide_files()[rel].clone()).unwrap()
+    }
+
+    fn walk_disk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if entry.file_type().unwrap().is_dir() {
+                walk_disk(&entry.path(), &rel, out);
+            } else {
+                out.insert(rel, fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_distribution_includes_guide_with_references() {
+        let dist = SkillDistribution::embedded();
+        let names: Vec<String> = dist.skills().map(str::to_string).collect();
+        assert_eq!(names, distributed_skill_names());
+        let roles: Vec<String> = ALL_ROLES.iter().map(|r| format!("ab-{r}")).collect();
+        assert_eq!(&names[..ALL_ROLES.len()], roles.as_slice(), "roles first");
+        assert_eq!(&names[ALL_ROLES.len()..], ["ab-guide"]);
+
+        // The include_str! list is complete: the embedded file set equals the on-disk tree.
+        let skills_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+        let mut on_disk = BTreeMap::new();
+        walk_disk(&skills_root.join("guide"), "", &mut on_disk);
+        assert_eq!(&on_disk, dist.files("ab-guide").unwrap());
+        assert!(on_disk.contains_key("SKILL.md"));
+        assert!(
+            on_disk
+                .keys()
+                .filter(|k| k.starts_with("references/"))
+                .count()
+                >= 5
+        );
+
+        // Every `skills/<name>/` directory is distributed, and role skills ship only SKILL.md.
+        let mut dirs: Vec<String> = fs::read_dir(&skills_root)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().unwrap().is_dir())
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        dirs.sort();
+        let mut expected: Vec<String> = ALL_ROLES
+            .iter()
+            .chain(NON_ROLE_SKILLS)
+            .map(|n| n.to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(dirs, expected);
+        for role in ALL_ROLES {
+            let mut files = BTreeMap::new();
+            walk_disk(&skills_root.join(role), "", &mut files);
+            assert_eq!(
+                files.keys().collect::<Vec<_>>(),
+                ["SKILL.md"],
+                "role skill `{role}` may only ship SKILL.md"
+            );
+        }
+    }
+
+    #[test]
+    fn guide_is_not_an_actor() {
+        assert!(!ALL_ROLES.contains(&"guide"));
+        assert!(!SPECIALIST_ROLES.contains(&"guide"));
+        assert!(!is_valid_specialist("guide"));
+        assert!(!specialist_requires_write_access("guide"));
+        assert!(!crate::runner_overrides::valid_override_scope("guide"));
+        assert!(default_skill_content("guide").is_none());
+        // Unknown-role failure of the loader, in an empty root only: once installed, the loader
+        // reads any vendored SKILL.md (actor eligibility is enforced elsewhere).
+        let empty = TempDir::new().unwrap();
+        let err = load_skill(empty.path(), "guide").unwrap_err();
+        assert!(err.to_string().contains("unknown Autobuild role"), "{err}");
+        let warnings =
+            crate::config::config_warnings_from_bytes(b"[roles.guide]\nrunner = \"claude\"\n");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("unknown role `roles.guide`")),
+            "{warnings:?}"
+        );
+
+        assert!(is_distributed_skill("ab-guide"));
+        for not in [
+            "guide",
+            "ab-",
+            "ab-guidex",
+            "ab-guide/",
+            "ab-plan",
+            "ab-.ab-pristine",
+        ] {
+            assert!(!is_distributed_skill(not), "{not}");
+        }
+        for role in ALL_ROLES {
+            assert!(is_distributed_skill(&format!("ab-{role}")));
+        }
+    }
+
+    #[test]
+    fn guide_skill_is_repo_agnostic_and_covers_the_ticket() {
+        for (rel, bytes) in guide_files() {
+            let text = std::str::from_utf8(&bytes).unwrap();
+            for needle in [
+                "main-v2",
+                "autobuild-v2",
+                "cargo ",
+                "/home/",
+                "docs/",
+                "Wren",
+                "Flint",
+                "AGENTS.md\" (this",
+            ] {
+                assert!(
+                    !text.contains(needle),
+                    "ab-guide/{rel} must stay repo-agnostic; found `{needle}`"
+                );
+            }
+            // `ab skills upgrade --check` would read these as conflict markers.
+            for line in text.lines() {
+                for marker in ["<<<<<<<", "=======", ">>>>>>>", "|||||||"] {
+                    assert!(!line.starts_with(marker), "ab-guide/{rel}: `{line}`");
+                }
+            }
+        }
+
+        let skill = guide_text("SKILL.md");
+        for rel in guide_files().keys().filter(|r| *r != "SKILL.md") {
+            assert!(
+                skill.contains(&format!("`{rel}`")),
+                "SKILL.md must route to `{rel}`"
+            );
+        }
+        for phrase in [
+            "is never spawned",
+            "`ab spawn guide`",
+            "## Repository Customizations",
+            ".ab-pristine/",
+            "unset every inherited `AB_*` variable",
+            "Replace a 1.x `ab-guide`",
+        ] {
+            assert!(skill.contains(phrase), "SKILL.md lacks `{phrase}`");
+        }
+
+        let system = guide_text("references/system.md");
+        for phrase in [
+            "#general",
+            "#intake",
+            "#merges",
+            "#escalations",
+            "#build-<slug>",
+            ".autobuild/board.db",
+            "Verify Receipt",
+            "AB_TARGET_BRANCH",
+            "--kind node",
+            "--target ab/<parent>",
+            "`local` (default)",
+            "`github`",
+            "`command`",
+            "merge_policy",
+            "ab skills upgrade --check",
+            "--overwrite-skills",
+            "## Repository Customizations",
+            "`ab-guide` is distributed",
+            "ab build budget",
+        ] {
+            assert!(system.contains(phrase), "system.md lacks `{phrase}`");
+        }
+
+        let cookbook = guide_text("references/cookbook.md");
+        let headings = headings_outside_fences("cookbook.md", &cookbook);
+        for heading in [
+            "## Conditional Merge Consent, Protected Paths and Holds",
+            "## Generated File Regeneration",
+            "## Path-Scoped and Parallel Verification",
+            "## Out-of-Scope Observations and Follow-Up Harvesting",
+            "## Open-PR Backpressure",
+            "## PR Templates, Issue-Closing Links and Post-PR Checks",
+            "## Spec Standard Enforcement and Grooming",
+            "## Tighter Review and Stall Caps",
+            "## Mid-Build Waits and Steering",
+            "## Soft Optimization Loops",
+        ] {
+            assert!(headings.contains(&heading), "cookbook lacks `{heading}`");
+        }
+        for phrase in [
+            "**1.x feature:**",
+            "**2.0 approach:**",
+            "**Where:**",
+            "[forge].merge_policy",
+            "`ab-director`",
+            "`ab-reconciler`",
+            "AB_TARGET_BRANCH",
+            "wait \"$check_pid\"",
+            "--status triage",
+            "maxOpenPrs",
+            "gh pr create",
+            "default_turns_budget",
+            "review_turns_interval",
+            "--kind node",
+            "--parent <id>",
+            "ab build abort",
+        ] {
+            assert!(cookbook.contains(phrase), "cookbook lacks `{phrase}`");
+        }
+
+        let migrate = guide_text("references/migrate-1x.md");
+        for phrase in [
+            "Export hosted tickets before upgrading the package.",
+            ".agents/skills/ab-guide",
+            ".claude/skills/ab-guide",
+            "preserved existing non-symlink .claude/skills/ab-guide",
+            "Never wipe `.ab/` blindly",
+            "`source = \"file\"`",
+            "`\"rejected\"`",
+            "--status closed",
+            "autobuild:in-progress",
+            "ab ticket list --status <s>",
+            "`tickets` array",
+            "AB_CONTEXT_DIR",
+            "`removed`",
+            "`released`",
+            "`conflicted`",
+        ] {
+            assert!(migrate.contains(phrase), "migrate-1x.md lacks `{phrase}`");
+        }
+        // The ten checklist steps, in order.
+        let mut from = 0;
+        for step in 1..=10 {
+            let needle = format!("\n{step}. **");
+            let at = migrate[from..]
+                .find(&needle)
+                .unwrap_or_else(|| panic!("checklist step {step} missing or out of order"));
+            from += at + needle.len();
+        }
+    }
+
+    /// Fenced code blocks in `text` as `(info string, body)`.
+    fn fenced_blocks(text: &str) -> Vec<(String, String)> {
+        let mut blocks = Vec::new();
+        let mut open: Option<(String, String)> = None;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            match &mut open {
+                None => {
+                    if let Some(info) = trimmed.strip_prefix("```") {
+                        open = Some((info.trim().to_string(), String::new()));
+                    }
+                }
+                Some((_, body)) => {
+                    if trimmed.starts_with("```") {
+                        blocks.push(open.take().unwrap());
+                    } else {
+                        body.push_str(line);
+                        body.push('\n');
+                    }
+                }
+            }
+        }
+        assert!(open.is_none(), "unclosed code fence");
+        blocks
+    }
+
+    /// Every fence language the guide may use. Anything else fails, so a new example cannot
+    /// silently dodge the grounding tests below.
+    const GUIDE_FENCES: &[&str] = &["toml", "toml-1x", "sh", "sh-1x", "markdown"];
+
+    fn guide_blocks(lang: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (rel, bytes) in guide_files() {
+            for (info, body) in fenced_blocks(std::str::from_utf8(&bytes).unwrap()) {
+                assert!(
+                    GUIDE_FENCES.contains(&info.as_str()),
+                    "ab-guide/{rel}: unsupported fence language `{info}`"
+                );
+                if info == lang {
+                    out.push((rel.clone(), body));
+                }
+            }
+        }
+        out
+    }
+
+    /// Every ```toml example is a complete, valid, warning-free 2.0 `autobuild.toml` (real
+    /// deserializer, `validate()` and the unknown-key warnings); every ```toml-1x example is
+    /// rejected or warned about.
+    #[test]
+    fn guide_toml_examples_are_valid() {
+        let path = Path::new("autobuild.toml");
+        let valid = guide_blocks("toml");
+        for (rel, body) in &valid {
+            if let Err(err) = Config::from_toml_bytes(body.as_bytes(), path) {
+                panic!("ab-guide/{rel}: invalid 2.0 example: {err:#}\n{body}");
+            }
+            let warnings = crate::config::config_warnings_from_bytes(body.as_bytes());
+            assert!(
+                warnings.is_empty(),
+                "ab-guide/{rel}: example warns {warnings:?}\n{body}"
+            );
+        }
+        assert!(valid.len() >= 15, "only {} toml examples", valid.len());
+
+        let legacy = guide_blocks("toml-1x");
+        for (rel, body) in &legacy {
+            let rejected = Config::from_toml_bytes(body.as_bytes(), path).is_err();
+            let warned = !crate::config::config_warnings_from_bytes(body.as_bytes()).is_empty();
+            assert!(
+                rejected || warned,
+                "ab-guide/{rel}: a toml-1x example must be rejected or warned by 2.0\n{body}"
+            );
+        }
+        assert!(!legacy.is_empty());
+    }
+
+    /// Fills `<placeholder>`s with sample values that parse.
+    fn fill_placeholders(line: &str) -> String {
+        let mut out = String::new();
+        let mut rest = line;
+        while let Some(start) = rest.find('<') {
+            let Some(len) = rest[start + 1..].find('>') else {
+                break;
+            };
+            let name = &rest[start + 1..start + 1 + len];
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            {
+                break;
+            }
+            out.push_str(&rest[..start]);
+            out.push_str(match name {
+                "id" => "42",
+                "n" => "5",
+                "slug" | "node-slug" | "parent" => "my-build",
+                "url" => "https://example.com/acme/widgets/pull/7",
+                "channel" => "general",
+                _ => "sample",
+            });
+            rest = &rest[start + 2 + len..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Minimal POSIX-ish word splitter for one simple command: single and double quotes,
+    /// backslash escapes, and a trailing ` # comment`. Panics on unquoted shell operators, so
+    /// every example must be a single `ab` invocation.
+    fn split_words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word: Option<String> = None;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                ' ' | '\t' => {
+                    if let Some(w) = word.take() {
+                        words.push(w);
+                    }
+                }
+                '#' if word.is_none() => break,
+                '\'' => {
+                    let w = word.get_or_insert_with(String::new);
+                    for c in chars.by_ref() {
+                        if c == '\'' {
+                            break;
+                        }
+                        w.push(c);
+                    }
+                }
+                '"' => {
+                    let w = word.get_or_insert_with(String::new);
+                    while let Some(c) = chars.next() {
+                        match c {
+                            '"' => break,
+                            '\\' => w.push(chars.next().unwrap()),
+                            c => w.push(c),
+                        }
+                    }
+                }
+                '\\' => word
+                    .get_or_insert_with(String::new)
+                    .push(chars.next().unwrap()),
+                '|' | '&' | ';' | '<' | '>' | '`' | '(' | ')' => {
+                    panic!("shell operator `{c}` in example `{line}`")
+                }
+                c => word.get_or_insert_with(String::new).push(c),
+            }
+        }
+        if let Some(w) = word {
+            words.push(w);
+        }
+        words
+    }
+
+    /// `ab …` lines from ```sh (or ```sh-1x) blocks, filled and split.
+    fn guide_ab_invocations(lang: &str) -> Vec<(String, String, Vec<String>)> {
+        let mut out = Vec::new();
+        for (rel, body) in guide_blocks(lang) {
+            for line in body.lines() {
+                if !line.starts_with("ab ") {
+                    continue;
+                }
+                let words = split_words(&fill_placeholders(line));
+                out.push((rel.clone(), line.to_string(), words));
+            }
+        }
+        out
+    }
+
+    /// Every `ab …` line in a ```sh example parses with the real CLI (full subcommand path and
+    /// flags); every `ab …` line in a ```sh-1x example is a 1.x command 2.0 rejects.
+    #[test]
+    fn guide_cli_examples_parse() {
+        use clap::Parser;
+        use clap::error::ErrorKind as ClapErrorKind;
+
+        let valid = guide_ab_invocations("sh");
+        for (rel, line, words) in &valid {
+            if let Err(err) = crate::cli::Cli::try_parse_from(words) {
+                panic!("ab-guide/{rel}: `{line}` does not parse ({words:?}):\n{err}");
+            }
+        }
+        assert!(valid.len() >= 80, "only {} ab examples", valid.len());
+        for file in [
+            "SKILL.md",
+            "references/cli.md",
+            "references/cookbook.md",
+            "references/migrate-1x.md",
+        ] {
+            assert!(
+                valid.iter().any(|(rel, _, _)| rel == file),
+                "no parsed ab example in {file}"
+            );
+        }
+
+        let legacy = guide_ab_invocations("sh-1x");
+        for (rel, line, words) in &legacy {
+            let err = crate::cli::Cli::try_parse_from(words)
+                .err()
+                .unwrap_or_else(|| panic!("ab-guide/{rel}: 1.x example `{line}` parses in 2.0"));
+            assert!(
+                !matches!(
+                    err.kind(),
+                    ClapErrorKind::DisplayHelp | ClapErrorKind::DisplayVersion
+                ),
+                "ab-guide/{rel}: `{line}`"
+            );
+        }
+        assert!(legacy.len() >= 6, "only {} 1.x examples", legacy.len());
+    }
+
+    #[test]
+    fn example_helpers_split_quote_and_fill() {
+        assert_eq!(
+            split_words(&fill_placeholders(
+                r#"ab msg post build-<slug> "@lead:<slug> hi" --thread <id>  # note"#
+            )),
+            [
+                "ab",
+                "msg",
+                "post",
+                "build-my-build",
+                "@lead:my-build hi",
+                "--thread",
+                "42"
+            ]
+        );
+        assert_eq!(
+            split_words(r#"ab ticket create 'a "b"' --body "$(cat x)""#),
+            ["ab", "ticket", "create", "a \"b\"", "--body", "$(cat x)"]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "shell operator")]
+    fn example_helpers_reject_pipelines() {
+        split_words("ab --json ticket list | jq .");
+    }
+
+    #[test]
+    fn init_installs_guide_with_references_baseline_and_claude_link() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let report = install_default_skills(root, false).unwrap();
+        assert!(report.installed.contains(&"ab-guide".to_string()));
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let files = guide_files();
+        assert!(files.len() > 1);
+        for (rel, bytes) in &files {
+            assert_eq!(
+                &fs::read(root.join(".agents/skills/ab-guide").join(rel)).unwrap(),
+                bytes,
+                "{rel}"
+            );
+            assert_eq!(
+                &fs::read(root.join(".agents/skills/.ab-pristine/ab-guide").join(rel)).unwrap(),
+                bytes,
+                "baseline {rel}"
+            );
+        }
+        let sync = sync_claude_skills(root, false).unwrap();
+        assert!(sync.synced.contains(&"ab-guide".to_string()));
+        assert!(sync.warnings.is_empty(), "{:?}", sync.warnings);
+        let link = root.join(".claude/skills/ab-guide");
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            PathBuf::from("../../.agents/skills/ab-guide")
+        );
+        assert_eq!(
+            fs::read(link.join("references/cookbook.md")).unwrap(),
+            files["references/cookbook.md"]
+        );
+        assert!(detect_legacy_1x_skills(root).unwrap().is_empty());
+        assert!(
+            crate::skill_upgrade::pending_upgrade(root, &SkillDistribution::embedded())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn preexisting_guide_is_preserved_and_never_flagged_legacy() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        // A 1.x guide in both discovery roots plus a 1.x baseline with an extra reference.
+        let live = root.join(".agents/skills/ab-guide");
+        fs::create_dir_all(live.join("references")).unwrap();
+        fs::write(
+            live.join("SKILL.md"),
+            "---\nname: ab-guide\n---\n1.x guide\n",
+        )
+        .unwrap();
+        fs::write(live.join("references/accounts.md"), "1.x accounts\n").unwrap();
+        let base = root.join(".agents/skills/.ab-pristine/ab-guide");
+        fs::create_dir_all(base.join("references")).unwrap();
+        fs::write(base.join("references/accounts.md"), "1.x accounts\n").unwrap();
+        let claude = root.join(".claude/skills/ab-guide");
+        fs::create_dir_all(&claude).unwrap();
+        fs::write(claude.join("SKILL.md"), "claude-only 1.x guide\n").unwrap();
+
+        let report = install_default_skills(root, false).unwrap();
+        assert!(report.installed.contains(&"ab-guide".to_string()));
+        // The live SKILL.md is kept and gets no baseline; the new references are installed.
+        assert_eq!(
+            fs::read_to_string(live.join("SKILL.md")).unwrap(),
+            "---\nname: ab-guide\n---\n1.x guide\n"
+        );
+        assert!(!base.join("SKILL.md").exists());
+        let files = guide_files();
+        for (rel, bytes) in files.iter().filter(|(r, _)| *r != "SKILL.md") {
+            assert_eq!(&fs::read(live.join(rel)).unwrap(), bytes, "{rel}");
+            assert_eq!(&fs::read(base.join(rel)).unwrap(), bytes, "baseline {rel}");
+        }
+        assert!(live.join("references/accounts.md").exists());
+
+        let sync = sync_claude_skills(root, false).unwrap();
+        assert!(!sync.synced.contains(&"ab-guide".to_string()));
+        assert!(
+            sync.warnings.contains(&"preserved existing non-symlink .claude/skills/ab-guide (re-run with --overwrite-skills to replace with symlink)".to_string()),
+            "{:?}",
+            sync.warnings
+        );
+        assert_eq!(
+            fs::read_to_string(claude.join("SKILL.md")).unwrap(),
+            "claude-only 1.x guide\n"
+        );
+
+        // Neither root nor the baseline is reported as a 1.x leftover.
+        assert!(
+            detect_legacy_1x_skills(root).unwrap().is_empty(),
+            "{:?}",
+            detect_legacy_1x_skills(root).unwrap()
+        );
+        // The existing detection signal surfaces the stale guide instead.
+        let drift =
+            crate::skill_upgrade::pending_upgrade(root, &SkillDistribution::embedded()).unwrap();
+        assert_eq!(
+            drift,
+            vec![crate::skill_upgrade::RoleDrift {
+                skill: "ab-guide".into(),
+                kind: crate::skill_upgrade::DriftKind::Differs,
+            }]
+        );
     }
 }

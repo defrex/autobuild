@@ -1,7 +1,13 @@
 # Canonical skills
 
-Each `skills/<role>/SKILL.md` is the default skill Autobuild ships for one role.
-`ab init` vendors it into a repository as `.agents/skills/ab-<role>/SKILL.md`, where teams can customize it.
+Autobuild ships two kinds of skill, and `ab init` vendors both into a repository's `.agents/skills/` with a pristine baseline in `.agents/skills/.ab-pristine/`, where teams can customize them:
+
+- **Role skills.** Each `skills/<role>/SKILL.md` is the default skill for one role in `ALL_ROLES`, vendored as `.agents/skills/ab-<role>/SKILL.md`.
+  A role skill is a single `SKILL.md`.
+- **Non-role reference skills.** Each `skills/<name>/` listed in `NON_ROLE_SKILLS` (today only `skills/guide/`, vendored as `ab-guide`) is a `SKILL.md` plus optional `references/*.md`.
+  Every file must also be listed in `non_role_skill_files` in `src/skills.rs`; a test compares that list with this directory.
+  These skills are distributed, upgraded and linked like role skills, but they are never actors: `ab spawn`, `[roles.*]` and runner overrides reject them.
+
 This README is not a skill and is never installed.
 
 ## Authoring rules
@@ -20,4 +26,16 @@ That merge is line-based, so keep every canonical skill merge-friendly:
 - **Stay repo-agnostic.**
   Product skills must not encode any one repository's tracker, labels, verify commands, branches, or merge policy.
 
-`cargo test` (`canonical_skills_are_merge_friendly` in `src/skills.rs`) enforces the merge note and the customization slot.
+A non-role skill's `SKILL.md` follows the same rules, with "for this skill" instead of "for this role" in the `## Repository Customizations` placeholder.
+Its `references/*.md` files are loaded on demand, so keep `SKILL.md` short and route to them from a table.
+Each reference file:
+
+- **Opens with the reference merge note** on line 1, which points readers at the `SKILL.md` customization slot.
+- **Has no `## Repository Customizations` section** of its own.
+- **Uses only these fence languages**, which tests ground against the real binary:
+  - `toml`: a complete, valid, warning-free `autobuild.toml`;
+  - `sh`: every line starting with `ab ` must parse with the real CLI (one simple command per line; `<placeholders>` are filled with sample values);
+  - `toml-1x` and `sh-1x`: Autobuild 1.x examples that 2.0 must reject or warn about;
+  - `markdown`: example `## Repository Customizations` content (not checked).
+
+`cargo test` (`canonical_skills_are_merge_friendly` in `src/skills.rs`) enforces the merge notes and the customization slot; the `guide_*` tests there enforce the fence rules.

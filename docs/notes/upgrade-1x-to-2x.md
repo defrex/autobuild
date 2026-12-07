@@ -2,7 +2,7 @@
 
 Living field notes collected from real repository migrations (Wren, Flint). The goal is to accumulate concrete config mappings, edge cases, and ergonomics gaps here so we can later ship a built-in Autobuild 2.0 **upgrade skill** that reliably guides agents through converting any 1.x repository.
 
-> **Status:** `[OPEN]` Living notes — append findings from each upgraded repo before distilling into a shipped skill.
+> **Status:** `[OPEN]` Living notes — append findings from each upgraded repo. The first distillation shipped (#1563) as the product `ab-guide` skill: `skills/guide/references/migrate-1x.md` (checklist, config mapping, skills, tickets, CLI deltas) and `skills/guide/references/cookbook.md` (2.0 patterns for 1.x features). Fold new findings into those files, keeping them repo-agnostic.
 
 ---
 
@@ -81,7 +81,7 @@ Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]` so unknown keys r
 - **`ab ticket validate` / `ab init --validate` missing-label diagnostics:** Currently passes silently when default GitHub labels (`autobuild:icebox`, `autobuild:ready`, `autobuild:in-progress`, `priority:*`, `node`) do not yet exist in the repo. Reporting missing managed labels (or offering `--create-labels`) would make fresh GitHub repo setup smoother.
 - **Avoid redundant `/.autobuild/` in `.git/info/exclude`:** `ab init` appends `/.autobuild/` to `.git/info/exclude` even when `.gitignore` already ignores `.autobuild/`.
 - **Inject `AB_TARGET_BRANCH` (and `AB_BUILD_BRANCH`) in `ab verify` & agent turns:** Lets path-guarded verify scripts diff against integration branches cleanly rather than hardcoding `main`.
-- **`.claude/skills/ab-*` symlink sync & 1.x skill detection in `ab init` *(shipped)*:** `ab init` now syncs relative `.claude/skills/ab-*` symlinks whenever `.claude` exists or any configured role uses `runner = "claude"`, and emits non-fatal warnings when leftover 1.x `ab-*` skills or 1.x entries under `.ab-pristine/` are detected (the 2.0 baseline `.ab-pristine/ab-<role>/` is not flagged).
+- **`.claude/skills/ab-*` symlink sync & 1.x skill detection in `ab init` *(shipped)*:** `ab init` now syncs relative `.claude/skills/ab-*` symlinks whenever `.claude` exists or any configured role uses `runner = "claude"`, and emits non-fatal warnings when leftover 1.x `ab-*` skills or 1.x entries under `.ab-pristine/` are detected (2.0 baselines under `.ab-pristine/ab-<name>/` are not flagged). Since #1563, `ab-guide` is a distributed 2.0 skill, so a 1.x `ab-guide` is no longer flagged by name; `migrate-1x.md` covers replacing it in both `.agents/skills/` and `.claude/skills/`.
 
 ### Larger design items (`[OPEN]`)
 - **Repo-specific skill customization vs. `ab init --overwrite-skills` *(decided, ADR 017)*:** Editing `.agents/skills/ab-director/SKILL.md` or `ab-tester/SKILL.md` directly puts repo policies at risk of being overwritten on future `ab init --overwrite-skills` upgrades. Decided in [ADR 017](../decisions/017-skill-upgrades.md): pristine baseline + three-way merge, as in 1.x. `ab skills upgrade` merges new defaults into customized skills (put repository policy under `## Repository Customizations`), and `ab skills upgrade --check` validates the result; see [`design/runtime.md`](../design/runtime.md) §4 "Skill Upgrades". *(Validated end-to-end on Flint with 5 customized 1.x skills + `verify-acceptance` + `[[generated]]` + `[[merge]]`.)*
@@ -89,7 +89,7 @@ Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]` so unknown keys r
 - **GitHub `ab ticket list --all` performance on PR-heavy repos:** GitHub's REST `/repos/{owner}/{repo}/issues?state=all` paginates all historical closed PRs alongside issues before client-side filtering (~6–8s on `defrex/flint` with ~545 closed PRs and only 4 issues; label-filtered queries like `--status icebox` stay fast). Using GraphQL or the Search API (`is:issue`) would avoid paginating PRs.
 - **Native path-scoped & parallel `[verify]` steps:** Multi-language monorepos benefit from path filters and parallel check groups without hand-rolling wrapper scripts. *(Conversely, Flint showed that sequential `[verify].commands` avoids 1.x's manual grouping workaround when a step like Convex `codegen` temporarily mutates files checked by `typecheck`.)*
 - **Runner fallback / `alternates` *(decided, ADR 009)*:** Replaced by Director-driven `ab runner override`s plus a deterministic `[director.fallback]`; tracked in T-29.
-- **Built-in 1.x → 2.0 upgrade skill (and optional ticket importer):** Ship a dedicated skill once we have data from 2–3 real repo upgrades. Note CLI contract changes for scripts/skills: `--state`/`--labels` → `--status`/`--label`, and `ab --json ticket list` emits an object wrapper rather than 1.x's bare `Ticket[]` array.
+- **Built-in 1.x → 2.0 upgrade skill *(shipped in `ab-guide`, #1563)* (and optional ticket importer, still open):** The upgrade guidance ships as `references/migrate-1x.md` in the product `ab-guide` skill. Note CLI contract changes for scripts/skills: `--state`/`--labels` → `--status`/`--label`, and `ab --json ticket list` emits an object wrapper rather than 1.x's bare `Ticket[]` array.
 
 ---
 
