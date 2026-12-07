@@ -1,0 +1,230 @@
+<!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of ../SKILL.md; change this file only to deliberately change a default. -->
+
+# Cookbook: Frequent Approaches
+
+Autobuild 1.x hard-coded many policies as config tables and commands.
+Autobuild 2.0 keeps core small and puts policy in skills, so a repository changes behavior by editing an installed skill or adding a small script.
+Each recipe names the 1.x feature, the 2.0 approach, where it lives, and an example.
+
+Customization examples go in the `## Repository Customizations` section at the end of the named installed skill (`.agents/skills/ab-<role>/SKILL.md`).
+That section takes precedence over the defaults above it, and `ab skills upgrade` preserves it.
+Commit the change like any other repository policy.
+
+## Conditional Merge Consent, Protected Paths and Holds
+
+- **1.x feature:** `[[merge]]` rules (`mode = "consent"` per source), protected paths, and `ab hold`.
+- **2.0 approach:** The Director holds merge authority, so consent rules and holds are Director policy.
+  With a forge, `[forge].merge_policy = "human"` reserves every PR merge for a human.
+- **Where:** `ab-director` customizations, plus `[forge].merge_policy`.
+
+```markdown
+- **Integration branches need consent.**
+  Never `ab merge approve` a build whose ticket has `kind = node` until the user approves it in `#general`.
+  Add `NEEDS YOUR INPUT: <slug> — integration branch ready to land` to the Briefing and wait.
+- **Protected paths need consent.**
+  Before approving, run `git diff --name-only <target>...ab/<slug>`.
+  If any path is under `migrations/` or `infra/`, ask the user in the Briefing first.
+- **Holds.**
+  When the user says "hold <slug>", run `ab build update --build <slug> --blocked "held by user: <reason>"` and approve nothing for it until they lift the hold.
+  Then run `ab build update --build <slug> --unblock`.
+```
+
+To hold a ticket that has not started yet, block it on another ticket:
+
+```sh
+ab ticket block <id> --by <id>
+```
+
+## Generated File Regeneration
+
+- **1.x feature:** `[[generated]]` tables (`paths` plus a regeneration `command`).
+- **2.0 approach:** Tell the agents that touch conflicts and code how to regenerate instead of hand-merging generated files.
+- **Where:** `ab-reconciler` and `ab-coder` customizations.
+
+```markdown
+- **Generated files.**
+  Never hand-edit or hand-merge files under `src/generated/`.
+  On a conflict there, take either side, run `npm run codegen`, and commit the regenerated output.
+  Run `npm run codegen` after changing any schema file, and commit the output in the same commit.
+```
+
+## Path-Scoped and Parallel Verification
+
+- **1.x feature:** `[verify.<step>].paths` globs and parallel verify groups.
+- **2.0 approach:** `[verify].commands` is a flat, sequential list.
+  Wrap slow or path-specific checks in a script that decides for itself whether to run, and runs independent checks in parallel.
+  `ab verify` exports `AB_TARGET_BRANCH` and `AB_BUILD_BRANCH`, so the script can diff against the branch the build will land on, including an integration branch.
+- **Where:** a script in the repository, listed in `[verify].commands`.
+
+```toml
+[verify]
+commands = [
+  "npm test",
+  "./scripts/verify-if-changed.sh",
+]
+```
+
+```sh
+#!/bin/sh
+# Run the desktop checks only when the build changes desktop code; run them in parallel.
+set -eu
+base="${AB_TARGET_BRANCH:-main}"
+if git diff --quiet "$base"...HEAD -- apps/desktop/; then
+  echo "no apps/desktop changes against $base; skipping desktop checks"
+  exit 0
+fi
+cd apps/desktop
+npm run check &
+check_pid=$!
+npm test &
+test_pid=$!
+status=0
+wait "$check_pid" || status=1
+wait "$test_pid" || status=1
+exit "$status"
+```
+
+- Keep the script's exit status honest: a skipped check exits 0, any failed check exits non-zero.
+- Verification runs in the build worktree and requires a clean tree before and after, so write scratch output outside the tree (or to an ignored directory).
+
+## Out-of-Scope Observations and Follow-Up Harvesting
+
+- **1.x feature:** `ab observe` and the `ab-harvest` skill.
+- **2.0 approach:** Any agent files a follow-up directly as a `triage` ticket, which syncs silently and never wakes the Director.
+  The Director grooms `triage` in batches.
+- **Where:** `ab-coder`, `ab-code-reviewer` or `ab-tester` customizations for when to file, and `ab-director` customizations for how to groom.
+
+```sh
+ab ticket create "<title>" --body "<what was observed, where, and why it is out of scope>" --status triage
+```
+
+```markdown
+- **Grooming.**
+  When the user asks for grooming, or the ready queue is empty, review `ab ticket list --status triage`.
+  Close duplicates and noise with `ab ticket update <id> --status closed`, park ideas with `--status icebox`, and promote groomed tickets to `ready`.
+```
+
+## Open-PR Backpressure
+
+- **1.x feature:** `policy.maxOpenPrs`.
+- **2.0 approach:** The Director decides when to start builds, so backpressure is a dispatch rule.
+- **Where:** `ab-director` customizations.
+
+```markdown
+- **Open-PR cap.**
+  Before `ab build start`, run `ab status` and count builds that are `ready_to_merge` or have a linked open PR.
+  If there are 3 or more, do not start another build; note the wait in the Briefing only if the user asked for throughput.
+```
+
+## PR Templates, Issue-Closing Links and Post-PR Checks
+
+- **1.x feature:** `[finalize]` steps, `[pr]` body rendering, and `issueLinks`.
+- **2.0 approach:** Agents open PRs themselves with `gh pr create` and record them with `ab build update --pr <url>`, so PR conventions are instructions to those agents.
+- **Where:** `ab-coder` (or `ab-lead`, if the Lead opens PRs) customizations.
+
+```markdown
+- **Pull requests.**
+  Use `.github/pull_request_template.md` as the body and fill in every section.
+  Put `Closes #<issue>` on its own line for the build's ticket.
+  After `gh pr create`, run `ab build update --pr <url>`, then wait for CI with `gh pr checks <url> --watch` and fix any failure before reporting.
+```
+
+## Spec Standard Enforcement and Grooming
+
+- **1.x feature:** the `ab-spec` skill and automatic bouncing of under-specified tickets.
+- **2.0 approach:** A checklist the Director applies before dispatch and the planner applies before planning.
+  A ticket that fails goes back to `triage` with a note saying what is missing.
+- **Where:** `ab-director` and `ab-planner` customizations.
+
+```markdown
+- **Spec standard.**
+  A ticket is ready only if it names the hat (product or repository), has testable acceptance criteria, and lists what is out of scope.
+  If one is missing, do not start or plan it: post what is missing and move it back with `ab ticket update <id> --status triage`.
+```
+
+```sh
+ab ticket update <id> --status triage
+```
+
+## Tighter Review and Stall Caps
+
+- **1.x feature:** `[policy]` limits (`stallRounds`, `maxReviewRounds`, `maxVerifyAttempts`, `maxReconcileAttempts`).
+- **2.0 approach:** Core keeps one hard backstop (the per-build turn budget) and a soft Director review notice.
+  Finer caps are Lead judgment.
+- **Where:** `[runtime]` for the backstop, and `ab-lead` customizations for the caps.
+
+```toml
+[runtime]
+default_turns_budget = 60
+review_turns_interval = 20
+```
+
+```markdown
+- **Review rounds.**
+  After 3 rounds of `code-reviewer` findings on the same build, stop and escalate to `@director` in `#escalations` with the open findings.
+- **Verify attempts.**
+  If `ab verify` fails 3 times for the same cause, escalate instead of retrying.
+```
+
+The Director extends a paused build with:
+
+```sh
+ab build budget <slug> --add 25
+```
+
+## Mid-Build Waits and Steering
+
+- **1.x feature:** `ab wait-on`, `pause`, `reopen`, `priority` and `restack`.
+- **2.0 approach:** Blockers are ticket metadata, priorities are ticket fields, and steering is a message on the Board.
+- **Where:** the Board itself; add `ab-lead` or `ab-director` customizations only for repository-specific habits.
+
+```sh
+ab ticket block <id> --by <id>
+ab ticket unblock <id> --by <id>
+ab ticket update <id> --priority urgent
+ab ticket update <id> --status ready
+ab build update --blocked "<waiting on what>"
+ab build update --unblock
+ab msg post build-<slug> "@lead:<slug> <steering instruction>"
+ab timer set --in 30m --note "<what to check>"
+```
+
+- Steer a running build by posting to `#build-<slug>` with an `@lead:<slug>` mention, or ask the Director in `#general`.
+- Reopen finished work by moving its ticket back to `ready` (or filing a follow-up).
+- A Lead waiting on something external sets a timer instead of polling.
+
+## Soft Optimization Loops
+
+- **1.x feature:** optimization nodes (an objective block, automatically proposed attempts, paired measurement and a landing gate).
+- **2.0 approach:** An ordinary integration branch whose node ticket states the optimization criteria.
+  Candidate attempts are child builds.
+  The node's Lead measures each candidate against the node branch and accepts only improvements; the rest are aborted with a rationale.
+- **Where:** the node ticket body for the objective, plus `ab-lead` and `ab-director` customizations for the protocol.
+
+1. File the node with its criteria in the body: the metric command, the direction, the minimum gain that beats noise, the candidate budget and the stop condition.
+2. File each candidate as a child, describing one strategy to try.
+3. The Director starts the node build, then each candidate with `--target ab/<node-slug>`.
+4. When a candidate is verified, its Lead runs the metric command on its `HEAD` and on the node branch, and posts both numbers to `#build-<node-slug>` mentioning `@lead:<node-slug>`.
+5. The node's Lead accepts or rejects it against the criteria and says so in `#merges`.
+   The Director runs `ab merge approve <child>` for an accepted candidate and `ab build abort <child> --reason "<rationale>"` for a rejected one.
+6. Landing a candidate invalidates the node's verification, so later candidates are measured against the improved branch.
+7. When the stop condition holds, the node's Lead re-verifies and requests the final merge as usual.
+
+```sh
+ab ticket create "Optimize cold start" --body "<metric command, direction, minimum gain, budget, stop condition>" --kind node
+ab ticket create "Cold start: lazy-load plugins" --body "<strategy>" --parent <id>
+ab build start <id> --slug cold-start
+ab build start <id> --target ab/cold-start
+ab build abort <slug> --reason "<measured result and why it was rejected>"
+```
+
+```markdown
+- **Optimization nodes.**
+  For a node whose body states optimization criteria, measure every candidate child with the stated metric command on both the candidate `HEAD` and the node branch, in the same environment, at least twice each.
+  Accept a candidate only if it beats the node branch by the stated minimum gain; otherwise ask the Director to abort it with the measured numbers.
+  Stop proposing candidates when the budget is spent or the stop condition holds.
+```
+
+- Measure with a harness the candidates do not change, or the comparison is meaningless.
+- If two identical runs disagree by more than the gain you care about, fix the noise before optimizing.
+- An aborted child does not count toward the node's `(landed/total)` progress and does not block the node's final merge.
