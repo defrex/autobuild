@@ -49,6 +49,7 @@ Detected harnesses: Antigravity, Claude Code, Codex, OpenCode, Cursor, Pi and Ge
 `ab inbox` and `ab wait` resolve the caller the same way, and take `--as` too; without `--for` / `--actor` they act on the caller's own identity, and `ab wait` with no target refuses to wait as `user`.
 An external agent may only inbox or wait on itself, and only it or `user` may `--ack` its wakes; for it both commands report only the wakes from `@external:<name>` mentions and the messages they point to, never channel backlog.
 `ab wait --ack` marks exactly the wakes it returned as done so the next wait blocks again, and `--timeout 0` means no deadline.
+`--ack` (on `ab wait` and `ab inbox`) acknowledges only after the output was written: if writing the output fails, nothing was acknowledged, so rerun it; output sent to `/dev/null` or a closed stdout counts as written, so never launch `ab wait --ack` that way when you need the wakes.
 
 ## Tickets
 

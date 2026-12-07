@@ -403,3 +403,131 @@ fn mention_routing_and_status_line() {
     assert_eq!(wakes.len(), 1);
     assert_eq!(wakes[0]["reason"], "mention");
 }
+
+/// Runs `ab` with stdout connected to a pipe whose read end is already closed, so the first
+/// write fails with EPIPE deterministically (#1579).
+fn run_with_closed_stdout(repo: &Repo, env: &[(&str, &str)], args: &[&str]) -> Output {
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    repo.cmd(env)
+        .args(args)
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run ab")
+}
+
+fn assert_clean_write_failure(out: &Output, cmd: &str) {
+    let err = stderr(out);
+    assert!(!out.status.success(), "{cmd}: must exit non-zero: {err}");
+    assert_eq!(out.status.code(), Some(1), "{cmd}: {err}");
+    assert!(!err.contains("panicked"), "{cmd}: {err}");
+    assert!(
+        err.contains(&format!("could not write `{cmd}` output")),
+        "{cmd}: {err}"
+    );
+    assert!(err.contains("no wakes were acknowledged"), "{cmd}: {err}");
+}
+
+#[test]
+fn wait_ack_with_closed_stdout_keeps_wakes_pending() {
+    let repo = Repo::new();
+    let id = repo.post(&[], "general", "@external:claude ping", &[]);
+    for json in [false, true] {
+        let mut args = vec!["wait", "--ack", "--timeout", "5"];
+        if json {
+            args.insert(0, "--json");
+        }
+        let out = run_with_closed_stdout(&repo, CLAUDE, &args);
+        assert_clean_write_failure(&out, "ab wait");
+        assert!(
+            repo.pending_targets()
+                .contains(&"external:claude".to_string()),
+            "json={json}: the wake must stay pending"
+        );
+    }
+    let res = repo.json(CLAUDE, &["wait", "--ack", "--timeout", "1"]);
+    assert_eq!(res["timed_out"], false);
+    assert_eq!(res["wakes"][0]["message_id"], id, "{res}");
+    assert!(
+        !repo
+            .pending_targets()
+            .contains(&"external:claude".to_string())
+    );
+}
+
+#[test]
+fn inbox_ack_with_closed_stdout_keeps_cursor_and_wakes() {
+    let repo = Repo::new();
+    let id = repo.post(&[], "general", "hello @director", &[]);
+    let before = repo.json(DIRECTOR, &["inbox"]);
+    let wakes_before = before["pending_wakes"].as_array().unwrap().len();
+    assert!(wakes_before > 0, "{before}");
+    for json in [false, true] {
+        let mut args = vec!["inbox", "--ack"];
+        if json {
+            args.insert(0, "--json");
+        }
+        let out = run_with_closed_stdout(&repo, DIRECTOR, &args);
+        assert_clean_write_failure(&out, "ab inbox");
+    }
+    let after = repo.json(DIRECTOR, &["inbox"]);
+    assert_eq!(
+        after["pending_wakes"].as_array().unwrap().len(),
+        wakes_before
+    );
+    assert_eq!(after["unread"][0]["channel_id"], "general", "{after}");
+    assert!(
+        after["unread"][0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == id),
+        "the cursor must not move: {after}"
+    );
+}
+
+#[test]
+fn closed_stdout_without_ack_exits_cleanly() {
+    let repo = Repo::new();
+    repo.post(&[], "general", "@external:claude ping", &[]);
+    for args in [&["wait", "--timeout", "1"][..], &["inbox"][..]] {
+        let out = run_with_closed_stdout(&repo, CLAUDE, args);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+        assert!(!err.contains("acknowledged"), "{args:?}: {err}");
+    }
+}
+
+/// JSON `wakes[]` / `pending_wakes[]` report the status at read time (`pending`): output is
+/// written before the ack commits. The ack shows in `acked_wake_ids` and exit 0.
+#[test]
+fn json_ack_reports_read_time_status() {
+    let repo = Repo::new();
+    repo.post(&[], "general", "@external:claude one", &[]);
+    repo.post(DIRECTOR, "general", "@external:claude two", &[]);
+    let res = repo.json(CLAUDE, &["wait", "--ack", "--timeout", "1"]);
+    let wakes = res["wakes"].as_array().unwrap();
+    assert_eq!(wakes.len(), 2, "{res}");
+    assert!(wakes.iter().all(|w| w["status"] == "pending"), "{res}");
+    let ids: Vec<&Value> = wakes.iter().map(|w| &w["id"]).collect();
+    let acked: Vec<&Value> = res["acked_wake_ids"].as_array().unwrap().iter().collect();
+    assert_eq!(acked, ids);
+    assert!(
+        !repo
+            .pending_targets()
+            .contains(&"external:claude".to_string())
+    );
+
+    repo.post(&[], "general", "@external:claude three", &[]);
+    let inbox = repo.json(CLAUDE, &["inbox", "--ack"]);
+    let pending = inbox["pending_wakes"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "{inbox}");
+    assert_eq!(pending[0]["status"], "pending", "{inbox}");
+    assert!(
+        !repo
+            .pending_targets()
+            .contains(&"external:claude".to_string())
+    );
+}

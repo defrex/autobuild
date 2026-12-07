@@ -1,11 +1,12 @@
-use std::io::IsTerminal;
+use std::fmt::Write as _;
+use std::io::{IsTerminal, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use serde::Serialize;
 
@@ -21,7 +22,9 @@ use autobuild::config::{Config, config_warnings, supervisor_log_path};
 use autobuild::fixtures::{FixtureWorkspace, fixture_fixed_now};
 use autobuild::runner::launch_interactive_director;
 use autobuild::runner_overrides::{format_hold_line, format_override_line};
-use autobuild::service::{BuildStartOptions, Service, parse_duration_seconds};
+use autobuild::service::{
+    BuildStartOptions, InboxChannel, InboxResponse, Service, WaitResponse, parse_duration_seconds,
+};
 use autobuild::supervisor::{
     DEFAULT_LOG_BUFFER_CAPACITY, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
 };
@@ -131,12 +134,91 @@ fn print_json<T: Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
+/// Pretty JSON plus a trailing newline: the bytes [`print_json`] prints.
+fn json_text<T: Serialize>(value: &T) -> Result<String> {
+    Ok(serde_json::to_string_pretty(value)? + "\n")
+}
+
+/// Writes all of `text` to stdout with one `write_all` and flushes it. A closed reader (EPIPE)
+/// or any other I/O error is returned, never a panic (Rust ignores SIGPIPE, so `println!` would
+/// panic instead).
+fn write_stdout(text: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+/// The error for an `ab inbox` / `ab wait` whose output could not be written; with `--ack` it
+/// says nothing was acknowledged (the ack only commits after a successful write).
+fn output_error(cmd: &str, ack: bool, err: std::io::Error) -> anyhow::Error {
+    let tail = if ack {
+        "; no wakes were acknowledged and no read cursors moved (they stay pending)"
+    } else {
+        ""
+    };
+    anyhow!("could not write `{cmd}` output: {err}{tail}")
+}
+
 /// One line per wake that carries no message (e.g. a Director `health_check`), so it is visible
 /// in `ab inbox` / `ab wait` text output.
-fn print_messageless_wakes(wakes: &[autobuild::board::Wake]) {
+fn write_messageless_wakes(out: &mut String, wakes: &[autobuild::board::Wake]) {
     for w in wakes.iter().filter(|w| w.message_id.is_none()) {
-        println!("  wake #{}: {} (no message)", w.id, w.reason);
+        let _ = writeln!(out, "  wake #{}: {} (no message)", w.id, w.reason);
     }
+}
+
+/// Unread messages grouped under `#channel` headers, as in `ab inbox` / `ab wait` text output.
+fn write_unread(out: &mut String, unread: &[InboxChannel], repo_root: &Path) {
+    for ch in unread {
+        let _ = writeln!(out, "\n#{}", ch.channel_id);
+        for m in &ch.messages {
+            let atts = format_attachments_inline(&m.attachments, repo_root);
+            let _ = writeln!(out, "{}", inbox_line(m, &atts));
+        }
+    }
+}
+
+/// `ab inbox` text output.
+fn render_inbox_text(res: &InboxResponse, repo_root: &Path) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Inbox for `{}` (pending wakes: {}):",
+        res.actor,
+        res.pending_wakes.len()
+    );
+    write_messageless_wakes(&mut out, &res.pending_wakes);
+    if res.unread.is_empty() {
+        let _ = writeln!(out, "  (no unread messages)");
+    }
+    write_unread(&mut out, &res.unread, repo_root);
+    out
+}
+
+/// `ab wait` text output (`timeout` is the requested `--timeout` in seconds).
+fn render_wait_text(res: &WaitResponse, timeout: u64, repo_root: &Path) -> String {
+    let mut out = String::new();
+    if res.timed_out {
+        let _ = writeln!(
+            out,
+            "Timed out waiting for `{}` after {timeout}s.",
+            res.actor
+        );
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "Event for `{}`: {} wake(s), {} channel(s) with unread messages.",
+        res.actor,
+        res.wakes.len(),
+        res.unread.len()
+    );
+    write_messageless_wakes(&mut out, &res.wakes);
+    write_unread(&mut out, &res.unread, repo_root);
+    if !res.acked_wake_ids.is_empty() {
+        let _ = writeln!(out, "\n{}", acked_wakes_line(&res.acked_wake_ids));
+    }
+    out
 }
 
 fn emit_config_warnings(repo_root: &Path, cli_json: bool) {
@@ -666,27 +748,16 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         }
 
         Commands::Inbox { actor, ack, .. } => {
-            let res = svc.inbox(actor.as_deref(), ack)?;
-            if cli_json {
-                print_json(&res)?;
-            } else {
-                println!(
-                    "Inbox for `{}` (pending wakes: {}):",
-                    res.actor,
-                    res.pending_wakes.len()
-                );
-                print_messageless_wakes(&res.pending_wakes);
-                if res.unread.is_empty() {
-                    println!("  (no unread messages)");
-                }
-                for ch in &res.unread {
-                    println!("\n#{}", ch.channel_id);
-                    for m in &ch.messages {
-                        let atts = format_attachments_inline(&m.attachments, &svc.repo_root);
-                        println!("{}", inbox_line(m, &atts));
-                    }
-                }
-            }
+            // Output is written and flushed before the ack commits (#1579), so a closed reader
+            // fails the command without acknowledging anything.
+            svc.inbox_then_ack(actor.as_deref(), ack, &mut |res| {
+                let text = if cli_json {
+                    json_text(res)?
+                } else {
+                    render_inbox_text(res, &svc.repo_root)
+                };
+                write_stdout(&text).map_err(|e| output_error("ab inbox", ack, e))
+            })?;
         }
 
         Commands::Wait {
@@ -696,30 +767,14 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             ..
         } => {
             let deadline = (timeout > 0).then(|| Duration::from_secs(timeout));
-            let res = svc.wait_for(target.as_deref(), deadline, ack)?;
-            if cli_json {
-                print_json(&res)?;
-            } else if res.timed_out {
-                println!("Timed out waiting for `{}` after {timeout}s.", res.actor);
-            } else {
-                println!(
-                    "Event for `{}`: {} wake(s), {} channel(s) with unread messages.",
-                    res.actor,
-                    res.wakes.len(),
-                    res.unread.len()
-                );
-                print_messageless_wakes(&res.wakes);
-                for ch in &res.unread {
-                    println!("\n#{}", ch.channel_id);
-                    for m in &ch.messages {
-                        let atts = format_attachments_inline(&m.attachments, &svc.repo_root);
-                        println!("{}", inbox_line(m, &atts));
-                    }
-                }
-                if !res.acked_wake_ids.is_empty() {
-                    println!("\n{}", acked_wakes_line(&res.acked_wake_ids));
-                }
-            }
+            svc.wait_then_ack(target.as_deref(), deadline, ack, &mut |res| {
+                let text = if cli_json {
+                    json_text(res)?
+                } else {
+                    render_wait_text(res, timeout, &svc.repo_root)
+                };
+                write_stdout(&text).map_err(|e| output_error("ab wait", ack, e))
+            })?;
         }
 
         Commands::Ticket { cmd } => match cmd {
