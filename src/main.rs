@@ -10,8 +10,8 @@ use clap::Parser;
 use serde::Serialize;
 
 use autobuild::board::{
-    Attachment, CreateTicketOptions, SpecialistJob, Ticket, TurnRun, UpdateTicketOptions,
-    format_attachments_inline,
+    Attachment, CreateTicketOptions, Message, SpecialistJob, Ticket, TurnRun, UpdateTicketOptions,
+    format_attachments_inline, format_author_plain,
 };
 use autobuild::cli::{
     BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, RunnerCmd, SkillsCmd, TicketCmd,
@@ -416,7 +416,14 @@ fn main() -> Result<()> {
             return Ok(());
         }
         other => {
-            let svc = Service::from_env(&cwd)?;
+            let svc = if let Commands::Msg {
+                cmd: MsgCmd::Post { as_actor, .. },
+            } = &other
+            {
+                Service::from_env_for_msg_post(&cwd, as_actor.as_deref())?
+            } else {
+                Service::from_env(&cwd)?
+            };
             run_repo_command(other, cli.json, svc)?;
         }
     }
@@ -640,7 +647,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     println!("\n#{}", ch.channel_id);
                     for m in &ch.messages {
                         let atts = format_attachments_inline(&m.attachments, &svc.repo_root);
-                        println!("  [#{}] {}{atts}: {}", m.id, m.author, m.body);
+                        println!("{}", inbox_line(m, &atts));
                     }
                 }
             }
@@ -664,7 +671,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     println!("\n#{}", ch.channel_id);
                     for m in &ch.messages {
                         let atts = format_attachments_inline(&m.attachments, &svc.repo_root);
-                        println!("  [#{}] {}{atts}: {}", m.id, m.author, m.body);
+                        println!("{}", inbox_line(m, &atts));
                     }
                 }
             }
@@ -1099,6 +1106,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 body,
                 thread,
                 attachments,
+                as_actor: _,
             } => {
                 let atts = parse_attachments(&attachments)?;
                 let m = svc.msg_post(&channel, &body, thread, &atts)?;
@@ -1126,10 +1134,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                             .map(|id| format!(" (thread #{id})"))
                             .unwrap_or_default();
                         let atts = format_attachments_inline(&m.attachments, &svc.repo_root);
-                        println!(
-                            "[#{}]{} {} ({}){atts}:\n{}\n",
-                            m.id, t, m.author, m.created_at, m.body
-                        );
+                        println!("{}", read_entry(m, &t, &atts));
                     }
                 }
             }
@@ -1476,7 +1481,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             let start = initial.len().saturating_sub(last);
             let mut last_id = 0i64;
             for m in &initial[start..] {
-                println!("[#{}] #{} {}: {}", m.id, m.channel_id, m.author, m.body);
+                println!("{}", tail_line(&m));
                 last_id = last_id.max(m.id);
             }
             if let Some(m) = initial.last() {
@@ -1493,7 +1498,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 let b = svc.open_board()?;
                 let next = b.read_messages(channel.as_deref(), None, Some(last_id), 100)?;
                 for m in next {
-                    println!("[#{}] #{} {}: {}", m.id, m.channel_id, m.author, m.body);
+                    println!("{}", tail_line(&m));
                     last_id = last_id.max(m.id);
                 }
                 thread::sleep(Duration::from_millis(300));
@@ -1504,9 +1509,90 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
     Ok(())
 }
 
+/// One unread message in `ab inbox` / `ab wait` text output.
+fn inbox_line(m: &Message, atts: &str) -> String {
+    format!(
+        "  [#{}] {}{atts}: {}",
+        m.id,
+        format_author_plain(&m.author),
+        m.body
+    )
+}
+
+/// One message in `ab msg read` text output (`thread` is ` (thread #N)` or empty).
+fn read_entry(m: &Message, thread: &str, atts: &str) -> String {
+    format!(
+        "[#{}]{thread} {} ({}){atts}:\n{}\n",
+        m.id,
+        format_author_plain(&m.author),
+        m.created_at,
+        m.body
+    )
+}
+
+/// One message in `ab tail` output.
+fn tail_line(m: &Message) -> String {
+    format!(
+        "[#{}] #{} {}: {}",
+        m.id,
+        m.channel_id,
+        format_author_plain(&m.author),
+        m.body
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(author: &str) -> Message {
+        Message {
+            id: 7,
+            channel_id: "general".into(),
+            thread_id: None,
+            author: author.into(),
+            body: "hello".into(),
+            mentions: vec![],
+            attachments: vec![],
+            created_at: "2026-12-07T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn text_output_marks_external_agent_authors() {
+        let ext = message("external:claude");
+        assert_eq!(
+            inbox_line(&ext, ""),
+            "  [#7] external:claude [external agent]: hello"
+        );
+        assert_eq!(
+            tail_line(&ext),
+            "[#7] #general external:claude [external agent]: hello"
+        );
+        assert!(
+            read_entry(&ext, "", "")
+                .starts_with("[#7] external:claude [external agent] (2026-12-07T00:00:00Z):")
+        );
+        assert_eq!(
+            tail_line(&message("external")),
+            "[#7] #general external [external agent]: hello"
+        );
+    }
+
+    #[test]
+    fn text_output_leaves_other_authors_unmarked() {
+        let user = message("user");
+        assert_eq!(
+            inbox_line(&user, " [receipt:vfy_1]"),
+            "  [#7] user [receipt:vfy_1]: hello"
+        );
+        assert_eq!(tail_line(&user), "[#7] #general user: hello");
+        assert_eq!(
+            read_entry(&user, " (thread #3)", ""),
+            "[#7] (thread #3) user (2026-12-07T00:00:00Z):\nhello\n"
+        );
+        assert!(!tail_line(&message("director")).contains("[external agent]"));
+    }
 
     fn build(status: &str, summary: &str, pr: Option<(i64, &str)>) -> autobuild::board::Build {
         let json = serde_json::json!({

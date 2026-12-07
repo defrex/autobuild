@@ -459,6 +459,10 @@ pub enum MsgCmd {
         /// Optional attachment in `kind:ref` form (repeatable)
         #[arg(long = "attach")]
         attachments: Vec<String>,
+        /// Post as `user`, `external`, `external:<name>`, or an external agent `<name>` (refused
+        /// inside Autobuild turns)
+        #[arg(long = "as", value_name = "ACTOR")]
+        as_actor: Option<String>,
     },
     /// Read messages from a channel or thread
     Read {
