@@ -5003,7 +5003,8 @@ fn isolated_ab_cmd(root: &Path) -> Command {
 #[test]
 fn init_syncs_claude_symlinks_for_claude_runner_and_existing_claude_dir() {
     // 1. Fresh default repo (`ab init --json`): starter autobuild.toml sets director runner = "claude"
-    //    and creates all 8 valid relative `.claude/skills/ab-*` symlinks.
+    //    and creates a valid relative `.claude/skills/ab-*` symlink for every distributed skill
+    //    (the 8 roles plus `ab-guide`).
     {
         let tmp = init_temp_repo("main-v2");
         let root = tmp.path();
@@ -5024,11 +5025,11 @@ fn init_syncs_claude_symlinks_for_claude_runner_and_existing_claude_dir() {
         assert!(parsed["db_path"].is_string());
         assert_eq!(
             parsed["skills_installed"].as_array().unwrap().len(),
-            autobuild::skills::ALL_ROLES.len()
+            autobuild::skills::distributed_skill_names().len()
         );
         assert_eq!(
             parsed["claude_skills_synced"].as_array().unwrap().len(),
-            autobuild::skills::ALL_ROLES.len()
+            autobuild::skills::distributed_skill_names().len()
         );
         assert_eq!(
             parsed["legacy_skills_detected"].as_array().unwrap().len(),
@@ -5036,11 +5037,8 @@ fn init_syncs_claude_symlinks_for_claude_runner_and_existing_claude_dir() {
         );
         assert_eq!(parsed["warnings"].as_array().unwrap().len(), 0);
 
-        for &role in autobuild::skills::ALL_ROLES {
-            let link = root
-                .join(".claude")
-                .join("skills")
-                .join(format!("ab-{role}"));
+        for skill in autobuild::skills::distributed_skill_names() {
+            let link = root.join(".claude").join("skills").join(&skill);
             assert!(
                 fs::symlink_metadata(&link)
                     .unwrap()
@@ -5049,7 +5047,7 @@ fn init_syncs_claude_symlinks_for_claude_runner_and_existing_claude_dir() {
             );
             assert_eq!(
                 fs::read_link(&link).unwrap(),
-                PathBuf::from(format!("../../.agents/skills/ab-{role}"))
+                PathBuf::from(format!("../../.agents/skills/{skill}"))
             );
             assert!(link.join("SKILL.md").exists());
         }
@@ -5085,7 +5083,7 @@ runner = "agy"
         );
     }
 
-    // 3. Non-claude config WITH pre-existing `.claude/` directory creates all 8 symlinks.
+    // 3. Non-claude config WITH pre-existing `.claude/` directory creates every symlink.
     {
         let tmp = init_temp_repo("main-v2");
         let root = tmp.path();
@@ -5111,22 +5109,19 @@ runner = "agy"
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
             parsed["claude_skills_synced"].as_array().unwrap().len(),
-            autobuild::skills::ALL_ROLES.len()
+            autobuild::skills::distributed_skill_names().len()
         );
-        for &role in autobuild::skills::ALL_ROLES {
-            let link = root
-                .join(".claude")
-                .join("skills")
-                .join(format!("ab-{role}"));
+        for skill in autobuild::skills::distributed_skill_names() {
+            let link = root.join(".claude").join("skills").join(&skill);
             assert_eq!(
                 fs::read_link(&link).unwrap(),
-                PathBuf::from(format!("../../.agents/skills/ab-{role}"))
+                PathBuf::from(format!("../../.agents/skills/{skill}"))
             );
         }
     }
 
     // 4. Non-claude default + single role override (`plan-reviewer = "claude"`) without `.claude/`
-    //    creates all 8 `.claude/skills/ab-*` symlinks.
+    //    creates every `.claude/skills/ab-*` symlink.
     {
         let tmp = init_temp_repo("main-v2");
         let root = tmp.path();
@@ -5154,16 +5149,13 @@ runner = "claude"
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
             parsed["claude_skills_synced"].as_array().unwrap().len(),
-            autobuild::skills::ALL_ROLES.len()
+            autobuild::skills::distributed_skill_names().len()
         );
-        for &role in autobuild::skills::ALL_ROLES {
-            let link = root
-                .join(".claude")
-                .join("skills")
-                .join(format!("ab-{role}"));
+        for skill in autobuild::skills::distributed_skill_names() {
+            let link = root.join(".claude").join("skills").join(&skill);
             assert_eq!(
                 fs::read_link(&link).unwrap(),
-                PathBuf::from(format!("../../.agents/skills/ab-{role}"))
+                PathBuf::from(format!("../../.agents/skills/{skill}"))
             );
         }
     }

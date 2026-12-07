@@ -1344,7 +1344,8 @@ fn baseline_violations(
     violations
 }
 
-/// How a role's pristine baseline differs from the distribution ([`pending_upgrade`]).
+/// How a distributed skill's pristine baseline differs from the distribution
+/// ([`pending_upgrade`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriftKind {
@@ -1374,13 +1375,13 @@ impl DriftKind {
 /// A distributed skill whose baseline does not match the distribution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RoleDrift {
-    /// `ab-<role>`.
+    /// `ab-<name>` (a role or a non-role skill such as `ab-guide`).
     pub skill: String,
     pub kind: DriftKind,
 }
 
 impl RoleDrift {
-    /// The role name without the `ab-` prefix.
+    /// The skill name without the `ab-` prefix (e.g. `coder`, `guide`).
     pub fn role(&self) -> &str {
         self.skill.strip_prefix("ab-").unwrap_or(&self.skill)
     }
@@ -1389,12 +1390,20 @@ impl RoleDrift {
 /// Read-only skill-upgrade detection (ADR 017 §4.1): the distributed skills whose pristine
 /// baseline under `root` differs from `dist` (check rule 3). An empty result means current.
 ///
-/// - A role is skipped when both its live and baseline directories are absent, so a repository
-///   that never vendored skills is never flagged.
-/// - [`DriftKind::NoBaseline`] when the role has no baseline file at all; anything else
+/// Two passes, so the result never depends on distribution order:
+///
+/// 1. Probe the shared directories and the live and baseline directories of **every**
+///    distributed skill. Any fault is an `Err`.
+/// 2. Decide per skill. A skill present in either tree is compared as usual (fail-closed walks of
+///    both trees). A skill absent from both trees is [`DriftKind::NoBaseline`] when some other
+///    distributed skill is present (a skill newly added to the distribution, e.g. `ab-guide`
+///    in a repository that vendored only the roles), and skipped otherwise, so a repository that
+///    never vendored skills is never flagged.
+///
+/// - [`DriftKind::NoBaseline`] when the skill has no baseline file at all; anything else
 ///   (changed, partly missing, extra) is [`DriftKind::Differs`].
 /// - Fails closed: any [`PathFault`] (a symlinked `.agents`, `.agents/skills`, `.ab-pristine`,
-///   role directory, nested directory or leaf, or an I/O error) is an `Err`, never "current".
+///   skill directory, nested directory or leaf, or an I/O error) is an `Err`, never "current".
 pub fn pending_upgrade(root: &Path, dist: &SkillDistribution) -> Result<Vec<RoleDrift>> {
     let root = canonical(root, "root")?;
     let pristine_root = pristine_root_rel();
@@ -1402,16 +1411,36 @@ pub fn pending_upgrade(root: &Path, dist: &SkillDistribution) -> Result<Vec<Role
     for shared in [".agents", LIVE_SKILLS_DIR, pristine_root.as_str()] {
         skill_fs::probe_dir(&root, shared).map_err(fault)?;
     }
-    let mut drift = Vec::new();
+
+    // Pass 1: probe every distributed skill's live and baseline directories.
+    let mut present = Vec::new();
     for skill in dist.skills() {
+        let live_state =
+            skill_fs::probe_dir(&root, &format!("{LIVE_SKILLS_DIR}/{skill}")).map_err(fault)?;
+        let base_state =
+            skill_fs::probe_dir(&root, &format!("{pristine_root}/{skill}")).map_err(fault)?;
+        present.push((
+            skill,
+            live_state != DirNode::Absent || base_state != DirNode::Absent,
+        ));
+    }
+    let any_present = present.iter().any(|(_, p)| *p);
+
+    // Pass 2: decide.
+    let mut drift = Vec::new();
+    for (skill, is_present) in present {
+        if !is_present {
+            if any_present {
+                drift.push(RoleDrift {
+                    skill: skill.to_string(),
+                    kind: DriftKind::NoBaseline,
+                });
+            }
+            continue;
+        }
         let files = dist.files(skill).expect("distributed skill");
         let live_dir = format!("{LIVE_SKILLS_DIR}/{skill}");
         let base_dir = format!("{pristine_root}/{skill}");
-        let live_state = skill_fs::probe_dir(&root, &live_dir).map_err(fault)?;
-        let base_state = skill_fs::probe_dir(&root, &base_dir).map_err(fault)?;
-        if live_state == DirNode::Absent && base_state == DirNode::Absent {
-            continue;
-        }
         skill_fs::walk_files(&root, &live_dir).map_err(fault)?;
         let found = skill_fs::walk_files(&root, &base_dir).map_err(fault)?;
         let violations = baseline_violations(&base_dir, files, &found);

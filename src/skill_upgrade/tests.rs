@@ -1831,12 +1831,19 @@ fn pending_upgrade_reports_baseline_drift_per_role() {
         ]
     );
 
-    // A role absent from both trees is skipped.
+    // A skill absent from both trees while another distributed skill is vendored is a newly
+    // distributed (or deleted) skill: `NoBaseline`, so `ab skills upgrade` installs it.
     fs::remove_dir_all(fx.p(".agents/skills/ab-lead")).unwrap();
     assert_eq!(
         pending_upgrade(fx.root(), &d).unwrap(),
-        vec![drift("ab-coder", DriftKind::NoBaseline)]
+        vec![
+            drift("ab-coder", DriftKind::NoBaseline),
+            drift("ab-lead", DriftKind::NoBaseline)
+        ]
     );
+    // With nothing vendored at all, every skill is skipped.
+    fs::remove_dir_all(fx.p(".agents/skills/ab-coder")).unwrap();
+    assert!(pending_upgrade(fx.root(), &d).unwrap().is_empty());
 }
 
 #[cfg(unix)]
@@ -1868,6 +1875,273 @@ fn pending_upgrade_fails_closed_on_path_faults() {
     ] {
         let err = faulted(&|fx: &Fx| relink(fx, rel));
         assert!(!err.is_empty(), "{rel}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Non-role distributed skills (`ab-guide`, #1563)
+// ---------------------------------------------------------------------------------------------
+
+/// A distribution with one role skill and a multi-file non-role skill.
+fn guide_dist(guide: &str, reference: &str) -> SkillDistribution {
+    SkillDistribution::from_files([
+        ("ab-coder", "SKILL.md", old().into_bytes()),
+        ("ab-guide", "SKILL.md", guide.as_bytes().to_vec()),
+        ("ab-guide", "references/x.md", reference.as_bytes().to_vec()),
+    ])
+}
+
+fn roles_only(dist: &SkillDistribution) -> SkillDistribution {
+    SkillDistribution::from_files(
+        dist.skills()
+            .filter(|s| *s != "ab-guide")
+            .flat_map(|skill| {
+                dist.files(skill)
+                    .unwrap()
+                    .iter()
+                    .map(move |(rel, bytes)| (skill.to_string(), rel.clone(), bytes.clone()))
+            }),
+    )
+}
+
+fn outcome_of(r: &UpgradeReport, skill: &str, file: &str) -> Outcome {
+    r.files
+        .iter()
+        .find(|f| f.skill == skill && f.file == file)
+        .unwrap_or_else(|| panic!("no report for {skill}/{file}: {:?}", r.files))
+        .outcome
+}
+
+#[test]
+fn upgrade_installs_new_non_role_skill_into_vendored_repo() {
+    let dist = SkillDistribution::embedded();
+    let fx = Fx::new();
+    crate::skills::install_skills(fx.root(), &roles_only(&dist), false).unwrap();
+    assert!(!fx.p(".agents/skills/ab-guide").exists());
+    assert!(
+        fx.check(&dist).ok,
+        "an absent new skill is not a --check violation"
+    );
+    assert_eq!(
+        pending_upgrade(fx.root(), &dist).unwrap(),
+        vec![drift("ab-guide", DriftKind::NoBaseline)]
+    );
+
+    let r = fx.up(&dist);
+    let guide = dist.files("ab-guide").unwrap();
+    assert!(guide.len() > 1);
+    for (rel, bytes) in guide {
+        assert_eq!(outcome_of(&r, "ab-guide", rel), Outcome::Installed, "{rel}");
+        assert_eq!(
+            fs::read(fx.p(&format!(".agents/skills/ab-guide/{rel}"))).unwrap(),
+            *bytes
+        );
+        assert_eq!(
+            fs::read(fx.p(&format!(".agents/skills/.ab-pristine/ab-guide/{rel}"))).unwrap(),
+            *bytes
+        );
+    }
+    assert!(r.wrote_live());
+    assert!(fx.check(&dist).ok, "{:?}", fx.check(&dist).violations);
+    assert!(pending_upgrade(fx.root(), &dist).unwrap().is_empty());
+}
+
+#[test]
+fn upgrade_merges_customized_guide_reference() {
+    let old_dist = guide_dist(&old(), "ref line 1\nref line 2\nref line 3\nref line 4\n");
+    let new_dist = guide_dist(
+        &new(),
+        "ref line 1 NEW\nref line 2\nref line 3\nref line 4\n",
+    );
+    let fx = Fx::new();
+    crate::skills::install_skills(fx.root(), &old_dist, false).unwrap();
+    // Local edits away from the upstream changes, in both files.
+    fx.write(
+        ".agents/skills/ab-guide/references/x.md",
+        "ref line 1\nref line 2\nref line 3\nref line 4 LOCAL\n",
+    );
+    fx.write(
+        ".agents/skills/ab-guide/SKILL.md",
+        &body(&[(10, "line 10 LOCAL")]),
+    );
+
+    let r = fx.up(&new_dist);
+    assert_eq!(
+        outcome_of(&r, "ab-guide", "references/x.md"),
+        Outcome::Merged
+    );
+    assert_eq!(outcome_of(&r, "ab-guide", "SKILL.md"), Outcome::Merged);
+    assert_eq!(
+        fx.read(".agents/skills/ab-guide/references/x.md").unwrap(),
+        "ref line 1 NEW\nref line 2\nref line 3\nref line 4 LOCAL\n"
+    );
+    assert_eq!(
+        fx.read(".agents/skills/ab-guide/SKILL.md").unwrap(),
+        body(&[(2, "line 2 NEW"), (10, "line 10 LOCAL")])
+    );
+    assert_eq!(
+        fx.read(".agents/skills/.ab-pristine/ab-guide/references/x.md")
+            .unwrap(),
+        "ref line 1 NEW\nref line 2\nref line 3\nref line 4\n"
+    );
+    assert!(
+        fx.check(&new_dist).ok,
+        "{:?}",
+        fx.check(&new_dist).violations
+    );
+}
+
+#[test]
+fn upgrade_conflicts_on_preexisting_guide_without_baseline() {
+    // A 1.x guide: live SKILL.md differs and has no baseline (the 2.0 reference was installed
+    // and baselined by `ab init`).
+    let dist = guide_dist(&new(), "ref\n");
+    let fx = Fx::new();
+    fx.write(
+        ".agents/skills/ab-guide/SKILL.md",
+        "---\nname: ab-guide\n---\n1.x guide\n",
+    );
+    crate::skills::install_skills(fx.root(), &dist, false).unwrap();
+    assert!(
+        !fx.p(".agents/skills/.ab-pristine/ab-guide/SKILL.md")
+            .exists()
+    );
+    assert_eq!(
+        pending_upgrade(fx.root(), &dist).unwrap(),
+        vec![drift("ab-guide", DriftKind::Differs)]
+    );
+
+    let r = fx.up(&dist);
+    assert_eq!(outcome_of(&r, "ab-guide", "SKILL.md"), Outcome::Conflicted);
+    assert_eq!(
+        outcome_of(&r, "ab-guide", "references/x.md"),
+        Outcome::Current
+    );
+    assert_eq!(
+        fx.read(".agents/skills/ab-guide/SKILL.md").unwrap(),
+        "---\nname: ab-guide\n---\n1.x guide\n",
+        "a conflict never rewrites the live file"
+    );
+}
+
+#[test]
+fn upgrade_clears_stale_1x_guide_baseline_files() {
+    // A 1.x baseline with a reference the 2.0 guide no longer ships: `--check` reports it as a
+    // baseline violation, but the upgrade itself removes (unedited) or releases (edited) it.
+    let dist = guide_dist(&new(), "ref\n");
+    let fx = Fx::new();
+    crate::skills::install_skills(fx.root(), &dist, false).unwrap();
+    for (rel, content) in [
+        ("references/gone.md", "1.x gone\n"),
+        ("references/kept.md", "1.x kept\n"),
+    ] {
+        fx.write(&format!(".agents/skills/ab-guide/{rel}"), content);
+        fx.write(
+            &format!(".agents/skills/.ab-pristine/ab-guide/{rel}"),
+            content,
+        );
+    }
+    fx.write(
+        ".agents/skills/ab-guide/references/kept.md",
+        "1.x kept, edited\n",
+    );
+    let violations = fx.check(&dist).violations;
+    assert!(
+        violations.iter().any(|v| v.problem == "extra file"),
+        "{violations:?}"
+    );
+
+    let r = fx.up(&dist);
+    assert_eq!(
+        outcome_of(&r, "ab-guide", "references/gone.md"),
+        Outcome::Removed
+    );
+    assert_eq!(
+        outcome_of(&r, "ab-guide", "references/kept.md"),
+        Outcome::Released
+    );
+    assert!(!fx.p(".agents/skills/ab-guide/references/gone.md").exists());
+    assert_eq!(
+        fx.read(".agents/skills/ab-guide/references/kept.md")
+            .unwrap(),
+        "1.x kept, edited\n"
+    );
+    assert!(fx.check(&dist).ok, "{:?}", fx.check(&dist).violations);
+}
+
+#[test]
+fn pending_upgrade_flags_new_skill_only_when_repo_vendors_skills() {
+    let dist = guide_dist(&old(), "ref\n");
+    let fx = Fx::new();
+    assert!(
+        pending_upgrade(fx.root(), &dist).unwrap().is_empty(),
+        "empty repo"
+    );
+    crate::skills::install_skills(fx.root(), &roles_only(&dist), false).unwrap();
+    assert_eq!(
+        pending_upgrade(fx.root(), &dist).unwrap(),
+        vec![drift("ab-guide", DriftKind::NoBaseline)]
+    );
+    assert!(fx.check(&dist).ok, "check skips the absent new skill");
+    fx.up(&dist);
+    assert!(pending_upgrade(fx.root(), &dist).unwrap().is_empty());
+}
+
+#[test]
+fn pending_upgrade_is_order_independent() {
+    // The absent skill is listed first; the present one later still makes it `NoBaseline`.
+    let dist = SkillDistribution::from_files([
+        ("ab-guide", "SKILL.md", b"guide\n".to_vec()),
+        ("ab-coder", "SKILL.md", old().into_bytes()),
+    ]);
+    let fx = Fx::new();
+    fx.seed(&old());
+    assert_eq!(
+        pending_upgrade(fx.root(), &dist).unwrap(),
+        vec![drift("ab-guide", DriftKind::NoBaseline)]
+    );
+    // Only a baseline (no live dir) also counts as present.
+    fs::remove_file(fx.p(LIVE)).unwrap();
+    fs::remove_dir(fx.p(".agents/skills/ab-coder")).unwrap();
+    assert_eq!(
+        pending_upgrade(fx.root(), &dist).unwrap(),
+        vec![drift("ab-guide", DriftKind::NoBaseline)]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_upgrade_faults_with_absent_guide() {
+    // Fault on a skill ordered before and after the absent guide: always `Err`, never a
+    // partial drift list.
+    for order in [["ab-coder", "ab-guide"], ["ab-guide", "ab-coder"]] {
+        let dist = SkillDistribution::from_files(order.map(|skill| {
+            let bytes = if skill == "ab-coder" {
+                old().into_bytes()
+            } else {
+                b"guide\n".to_vec()
+            };
+            (skill, "SKILL.md", bytes)
+        }));
+        for faulted in [
+            ".agents/skills/.ab-pristine/ab-coder",
+            ".agents/skills/ab-coder",
+        ] {
+            let fx = Fx::new();
+            fx.seed(&old());
+            let moved = fx.root().join("moved");
+            fs::rename(fx.p(faulted), &moved).unwrap();
+            symlink(&moved, fx.p(faulted)).unwrap();
+            assert!(
+                pending_upgrade(fx.root(), &dist).is_err(),
+                "{order:?} {faulted}"
+            );
+        }
+        // A non-directory where the guide's baseline dir would be is a fault too.
+        let fx = Fx::new();
+        fx.seed(&old());
+        fx.write(".agents/skills/.ab-pristine/ab-guide", "not a dir");
+        assert!(pending_upgrade(fx.root(), &dist).is_err(), "{order:?}");
     }
 }
 

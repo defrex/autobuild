@@ -2000,6 +2000,49 @@ bare
         merge_branch_locally(root, "main-v2", "feat", "Merge feat").unwrap();
     }
 
+    /// #1563: the non-role `ab-guide` skill (with nested `references/`) is install output like
+    /// the role skills: untracked pristine copies never block, but edits, extras and tracked
+    /// changes do.
+    #[test]
+    fn merge_guard_handles_the_multi_file_guide_skill() {
+        let repo = repo_with_installed_artifacts();
+        let root = repo.path();
+        let dist = crate::skills::SkillDistribution::embedded();
+        let reference = dist
+            .files("ab-guide")
+            .unwrap()
+            .keys()
+            .find(|rel| rel.starts_with("references/"))
+            .unwrap()
+            .clone();
+        let live = format!(".agents/skills/ab-guide/{reference}");
+        assert!(root.join(&live).is_file());
+        assert!(root.join(".claude/skills/ab-guide").exists());
+        assert!(merge_blocking_changes(root).unwrap().is_empty());
+
+        // Untracked edit to a reference.
+        let pristine = fs::read(root.join(&live)).unwrap();
+        fs::write(root.join(&live), "custom\n").unwrap();
+        assert_dirty_refusal(root, &format!("?? {live}"));
+        fs::write(root.join(&live), &pristine).unwrap();
+
+        // Untracked extra reference.
+        fs::write(root.join(".agents/skills/ab-guide/references/x.md"), "x").unwrap();
+        assert_dirty_refusal(root, "?? .agents/skills/ab-guide/references/x.md");
+        fs::remove_file(root.join(".agents/skills/ab-guide/references/x.md")).unwrap();
+        assert!(merge_blocking_changes(root).unwrap().is_empty());
+
+        // Tracked modification of a committed reference.
+        git_ok(root, &["add", ".agents", ".claude"]);
+        git_ok(root, &["commit", "-qm", "track skills"]);
+        assert!(merge_blocking_changes(root).unwrap().is_empty());
+        fs::write(root.join(&live), "custom\n").unwrap();
+        assert_dirty_refusal(root, &format!("M {live}"));
+        git_ok(root, &["checkout", "--", &live]);
+
+        merge_branch_locally(root, "main-v2", "feat", "Merge feat").unwrap();
+    }
+
     #[test]
     fn merge_guard_sees_untracked_files_despite_show_untracked_files_no() {
         let repo = repo_with_installed_artifacts();

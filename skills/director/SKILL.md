@@ -70,7 +70,7 @@ The exception is a `system` notice that opens with `Autobuild skill upgrade avai
 ## Skill Upgrades
 
 When `ab up` starts with an `ab` binary whose default skills differ from the baseline in `.agents/skills/.ab-pristine/`, it posts one `Autobuild skill upgrade available` notice to `#intake` (wake reason `skill_upgrade`).
-The notice names the version, the embedded-defaults fingerprint and the affected roles, and repeats these steps.
+The notice names the version, the embedded-defaults fingerprint and the affected skills, and repeats these steps.
 You start the upgrade on your own: no user approval is needed, because merge gates and review still apply.
 
 1. Look for an open ticket titled `Upgrade Autobuild skills to …` (`ab ticket list`).
