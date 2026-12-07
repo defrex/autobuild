@@ -1,0 +1,204 @@
+<!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of ../SKILL.md; change this file only to deliberately change a default. -->
+
+# Migrating from Autobuild 1.x to 2.0
+
+2.0 is a redesign, not an incremental release.
+Config keys, skills, the ticket store and the CLI contract all change.
+Work through the checklist in order; the first step cannot be done after the second.
+
+Examples fenced as `toml-1x` or `sh-1x` show **1.x** syntax that 2.0 rejects or ignores.
+Never copy them into a 2.0 repository.
+
+## Checklist
+
+1. **Export hosted tickets before upgrading the package.**
+   A repository on the 1.x hosted ticket store (`source = "hosted"`) loses its ticket client as soon as the package is upgraded.
+   Export every ticket you want to keep (for example with the 1.x `ab ticket show <id> --json`) to a scratch file first.
+   Local file tickets (`source = "file"`) stay on disk under `.autobuild/tickets/` and can be imported later.
+2. **Upgrade the package** (for example `npm i -D @defrex/autobuild@<2.0-version>`) and confirm `ab --version`.
+3. **Audit coupling before editing anything.**
+   - Search the repository for code or tests that read `autobuild.toml`; they may assert the 1.x structure.
+   - Search **both** `.agents/skills/` and `.claude/skills/` (Claude-only custom skills live there too) and your scripts for 1.x commands: `ab context`, `ab verdict`, `ab artifact put`, `ab observe`, `ab escalate`, `ab ticket search --json` (2.0 prints an object, not an array), `ab wait-on`, `ab hold`, and `--state` / `--labels` on `ab ticket`.
+   - Check scripts for `AB_CONTEXT_DIR`, which 2.0 no longer sets; `AB_BUILD` still works.
+4. **Rewrite `autobuild.toml`** with the 2.0 schema (see "Config Mapping" below and `config.md`).
+   Replace the file rather than patching it key by key.
+5. **Run `ab init --validate`.**
+   It creates `.autobuild/board.db`, installs the 2.0 skills and their baseline, links `.claude/skills/ab-*` when Claude is in use, validates the ticket and forge adapters, and warns about leftover 1.x skills without deleting anything.
+6. **Migrate the skills** (see "Skills" below), including `ab-guide` in both `.agents/skills/` and `.claude/skills/`.
+7. **Migrate the tickets** (see "Tickets" below).
+8. **Set up the forge** if you land through pull requests (see "Forge" below).
+9. **Clean `.ab/` carefully.**
+   Remove only known 1.x scratch files (harvest and context JSON files).
+   Never wipe `.ab/` blindly: repositories keep their own artifacts there.
+   Keep `.ab/.gitignore`.
+10. **Verify end-to-end.**
+    Run `ab status`, `ab ticket validate`, `ab init --validate` (expect no warnings), `ab skills upgrade --check`, and every `[verify].commands` entry by hand.
+    Then start `ab up` and dispatch one small ticket through to merge.
+
+## Config Mapping
+
+| 1.x | 2.0 | Notes |
+|---|---|---|
+| `baseBranch` | `base_branch` | Keys are `snake_case`. |
+| `capacity` | `[runtime].max_concurrent_turns` | Caps specialist turns; Director and Lead turns are uncapped. |
+| `[workspace]`, `[accounts.*]`, `[store]`, `[roles.*].account` | Dropped | 2.0 runs installed CLIs locally with your own credentials. |
+| `[commands].setup` | `[commands].setup` | Unchanged; runs in each new build worktree. |
+| `[commands].<step>` plus `[verify].steps` / `[verify.<name>]` | `[verify].commands` | A flat sequential list. |
+| `[verify.<name>].paths`, parallel groups | A wrapper script in `[verify].commands` | See "Path-Scoped and Parallel Verification" in `cookbook.md`. |
+| `[verify.acceptance]` (agent verify step) | The `tester` role | Move custom acceptance instructions into `ab-tester` customizations. |
+| `[roles.*].runtime` | `[roles.*].runner` | `"antigravity"` becomes `"agy"`. |
+| `[roles.plan-review]`, `[roles.code-review]` | `[roles.plan-reviewer]`, `[roles.code-reviewer]` | |
+| `[roles.*].alternates` | `ab runner override`, `[director.fallback]` | |
+| `[policy]` | `[runtime].default_turns_budget`, `review_turns_interval`, `ab-lead` customizations | See "Tighter Review and Stall Caps" in `cookbook.md`. |
+| `[[merge]]` | `ab-director` customizations, `[forge].merge_policy` | See "Conditional Merge Consent" in `cookbook.md`. |
+| `[[generated]]` | `ab-reconciler` and `ab-coder` customizations | See "Generated File Regeneration" in `cookbook.md`. |
+| `[finalize]`, `[pr]` | Dropped | PR conventions go in `ab-coder` or `ab-lead` customizations. |
+| `forge = "github"` | `[forge] provider = "github"` | A scalar `forge` fails to parse in 2.0. |
+| `forge = "local-git"` | Omit `[forge]` | `local` is the default. |
+| `[tickets] source = "file"` / `"hosted"` | `source = "local"` (or omit) / `"github"` / `"command"` | `file` and `hosted` are rejected by validation. |
+| `createLabels`, `readyLabels`, `createAssignee`, `readyAssignee` | `create_labels`, `ready_labels`, `create_assignee`, `ready_assignee` | |
+| `readyState`, `claimedState`, `doneState`, other state keys | Canonical statuses, or `[tickets.github].state_labels` | |
+
+A 1.x file (rejected or warned by 2.0):
+
+```toml-1x
+baseBranch = "main"
+capacity = 4
+
+[tickets]
+source = "file"
+readyLabels = ["groomed"]
+
+[[merge]]
+from = "node"
+mode = "consent"
+```
+
+Its 2.0 equivalent, with the merge rule moved into `ab-director` customizations:
+
+```toml
+base_branch = "main"
+
+[runtime]
+max_concurrent_turns = 4
+
+[tickets]
+source = "local"
+ready_labels = ["groomed"]
+```
+
+## Skills
+
+2.0 installs eight role skills plus `ab-guide`, and 1.x skill names do not carry over.
+
+| 1.x skill | 2.0 home for its local policy |
+|---|---|
+| `ab-operate` | `ab-director` |
+| `ab-plan` | `ab-planner` |
+| `ab-plan-review` | `ab-plan-reviewer` |
+| `ab-implement` | `ab-coder` |
+| `ab-code-review` | `ab-code-reviewer` |
+| `ab-reconcile` | `ab-reconciler` |
+| `ab-finalize` | `ab-coder` or `ab-lead` |
+| `ab-spec`, `ab-tickets` | `ab-director` and `ab-planner` |
+| `ab-harvest`, `ab-harvest-review`, `ab-propose`, `ab-judge` | Dropped; see "Out-of-Scope Observations" in `cookbook.md` |
+| `ab-guide` | Replaced by the 2.0 `ab-guide` (see below) |
+| A custom acceptance skill | `ab-tester` |
+
+1. Compare each leftover 1.x skill that `ab init` warns about with its 1.x baseline under `.agents/skills/.ab-pristine/` to find what the repository customized.
+2. Move each customization into the `## Repository Customizations` section of the matching 2.0 skill, rewritten for 2.0 commands.
+3. Delete the leftover 1.x skill directories, their `.claude/skills/` entries and their `.agents/skills/.ab-pristine/` entries.
+   Keep every 2.0 skill and its baseline.
+4. Update custom non-Autobuild skills and scripts for the CLI changes below.
+5. Run `ab skills upgrade --check` and expect it to pass.
+
+### Replace a 1.x `ab-guide`
+
+`ab-guide` exists in both versions, so `ab init` never reports it as a leftover.
+Check **both** discovery roots, `.agents/skills/ab-guide` and `.claude/skills/ab-guide`, and treat what you find as follows.
+A guide whose `SKILL.md` matches the 2.0 one apart from your `## Repository Customizations` is current: keep it.
+
+- **`.agents/skills/ab-guide/` with a 1.x `SKILL.md` and no 2.0 baseline.**
+  `ab init` keeps the live `SKILL.md`, adds the 2.0 `references/` files, and records a baseline only for the files it wrote.
+  Detection then reports `ab-guide` drift, and `ab skills upgrade` reports `SKILL.md` as `conflicted`, because there is no common base to merge from.
+  Save any repository policy from the old file, then resolve the conflict by taking the 2.0 text with that policy in `## Repository Customizations`.
+  Alternatively, save the policy and run `ab init --overwrite-skills`, which replaces every vendored skill and resets the baseline (so save every other skill's local edits first).
+- **A 1.x baseline in `.agents/skills/.ab-pristine/ab-guide/`.**
+  It is treated as a stale baseline, and `ab skills upgrade --check` reports its differences as baseline violations (`differs from embedded default`, `extra file`).
+  Those violations describe the tree before the upgrade; `ab skills upgrade` itself resolves most of them.
+  An unmodified 1.x `SKILL.md` is replaced by the 2.0 one (`adopted`), and a customized one is three-way merged (`merged`, or `conflicted` for you to resolve).
+  A 1.x reference file that the 2.0 guide no longer ships is `removed` when the live copy still matches its baseline, or `released` when it was edited: the baseline entry is dropped and the edited live file is left for you to delete or keep.
+  Live 1.x files that never had a baseline are not touched; delete them by hand once their policy has moved.
+  Run `ab skills upgrade --check` again afterwards; only a `conflicted` file should still need you.
+- **A Claude-only `.claude/skills/ab-guide/` (a real directory, not a link).**
+  `ab init` and `ab skills upgrade` install the 2.0 guide under `.agents/skills/ab-guide/` but preserve the Claude directory, warning `preserved existing non-symlink .claude/skills/ab-guide`.
+  Move any repository policy from it into `## Repository Customizations` in `.agents/skills/ab-guide/SKILL.md`, delete `.claude/skills/ab-guide`, and run `ab init` again so the link is created.
+  `ab init --overwrite-skills` also replaces it with the link, but only after you have saved its policy.
+
+## Tickets
+
+- **Local file tickets (`source = "file"`).**
+  Remove `source = "file"` first: validation rejects it before any `ab ticket` command can run.
+  Import each `.autobuild/tickets/<state>/*.md` file with `ab ticket create`, keeping the 1.x ID in the body.
+  In the 1.x file tracker, a rejected proposal stays in `triage/` with `"rejected"` in its `labels`; import it as `--status closed`, not `triage`.
+  Keep `.autobuild/tickets/` as a backup until the team trusts 2.0.
+- **GitHub Issues (`source = "github"`).**
+  Pre-create the managed labels so they get tidy colors and descriptions: `autobuild:icebox`, `autobuild:ready`, `autobuild:in-progress`, `priority:urgent`, `priority:high`, `priority:low` and `node`.
+  Relabel 1.x state labels, or point `[tickets.github].state_labels` at them.
+  Right after a bulk import, allow GitHub a moment before trusting list counts.
+- **Hosted tickets.** Re-create the tickets you exported in step 1 with `ab ticket create`.
+
+```sh
+ab ticket create "<title>" --body "<body>" --status triage --label <label> --priority low
+ab ticket create "<title>" --body "<body>" --status closed
+```
+
+## Forge
+
+- Replace `forge = "github"` with a `[forge]` table and pick a `merge_policy`.
+- The GitHub adapters ship next to `ab` in the npm package and release archives; a build from source needs them built separately (or `[forge].command` / `[tickets].command` pointed at them).
+- Authenticate with `gh auth login` or `GITHUB_TOKEN`, then run `ab init --validate`.
+
+```toml
+[forge]
+provider = "github"
+merge_policy = "director"
+```
+
+## CLI Changes
+
+| 1.x | 2.0 |
+|---|---|
+| `ab ticket list --state <s>` | `ab ticket list --status <s>` |
+| `ab ticket create --labels a,b` | Repeat `--label a --label b` (`update` takes `--labels a,b`) |
+| `ab ticket create --body <file>` | `--body-file <file>` (`--body` is inline text; `--body -` or `--body-file -` reads stdin) |
+| `ab --json ticket list` printed an array | It prints an object with a `tickets` array |
+| `ab --json ticket search <terms>` printed an array | `ab ticket search "<terms>"` searches every status (narrow with `--status`, `--limit`); `--json` prints an object with a `tickets` array |
+| `ab context`, `$AB_CONTEXT_DIR` | `ab build show "$AB_BUILD"` and `ab msg read build-<slug>`; scratch in `.ab/` |
+| `ab verdict`, `ab artifact put` | A report posted with `ab msg post build-<slug> "<report>"` |
+| `ab observe` | `ab ticket create "<title>" --status triage` |
+| `ab escalate` | `ab msg post escalations "<problem>"` |
+| `ab hold`, `ab wait-on`, `pause` | Director policy, ticket blockers and `ab build update --blocked` |
+| `ab upgrade` | `ab skills upgrade` |
+
+Removed 1.x commands (each fails in 2.0):
+
+```sh-1x
+ab ticket list --state ready
+ab escalate "flaky test in auth"
+ab context
+ab observe "flaky test in auth"
+ab hold my-build
+ab upgrade
+```
+
+Their 2.0 replacements:
+
+```sh
+ab ticket list --status ready
+ab msg post escalations "<problem>"
+ab build show <slug>
+ab ticket create "<title>" --body "<observation>" --status triage
+ab build update --build <slug> --blocked "<reason>"
+ab skills upgrade
+```

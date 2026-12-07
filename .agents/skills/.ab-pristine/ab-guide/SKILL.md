@@ -1,0 +1,70 @@
+---
+name: ab-guide
+description: Reference guide for Autobuild 2.0 as installed in this repository. Covers roles and authority, the Board and its channels, the build lifecycle, the `autobuild.toml` configuration surface, the `ab` CLI, skills and `## Repository Customizations`, integration branches, ticket and forge adapters, a cookbook of idiomatic patterns for features that 1.x hard-coded, and the 1.x to 2.0 migration checklist. Use when configuring, operating, customizing, or migrating Autobuild, when editing `autobuild.toml` or an installed `ab-*` skill, or when a question mentions Autobuild or the `ab` CLI.
+---
+<!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of this file; change the text above it only to deliberately change a default. -->
+
+# Autobuild Guide (`ab-guide`)
+
+Reference material for an agent helping someone configure, operate, customize, or migrate Autobuild 2.0 in this repository.
+This skill describes the system.
+It drives no build stage and changes no files on its own.
+
+## When to Use
+
+- Answering how Autobuild works, or why a build did what it did.
+- Editing `autobuild.toml`, an installed `.agents/skills/ab-*` skill, or a verify script.
+- Reproducing a feature that Autobuild 1.x hard-coded (merge consent, generated files, path-scoped verify, optimization nodes, and so on).
+- Upgrading a repository from Autobuild 1.x.
+
+`ab-guide` is a reference skill, not a role.
+It is never a Board actor and is never spawned: `ab spawn guide`, `[roles.guide]` and `ab runner override guide` are all rejected.
+
+## Ground Rules
+
+1. **The repository decides its own configuration.**
+   For anything repository-specific, read `autobuild.toml`, the installed `.agents/skills/ab-*/SKILL.md` files (which the repository may have customized), and the repository's own `AGENTS.md` / `CLAUDE.md`.
+   When this guide and the repository disagree about the repository, the repository wins.
+2. **Answer what was asked.**
+   This guide is background knowledge, not a mandate to audit or change anything the user did not ask about.
+3. **Confirm flags before you use them.**
+   Run `ab <command> --help` (for example `ab ticket create --help`); the installed binary is the source of truth for its own flags.
+4. **Policy goes in skills, not core.**
+   Repository policy belongs in the `## Repository Customizations` section at the end of the relevant installed skill, where `ab skills upgrade` preserves it.
+   Autobuild deliberately keeps opinions out of core code; see `references/cookbook.md` before asking for a new config key.
+5. **Never hand-edit Autobuild's own state.**
+   Do not edit `.agents/skills/.ab-pristine/` (the pristine skill baseline), `.autobuild/board.db`, or anything under `.autobuild/skills-upgrade/`.
+6. **Scratch experiments with `ab` run in an isolated directory.**
+   Use a fresh temporary directory outside any repository (or `git init` it first), unset every inherited `AB_*` variable, then set `AB_REPO_ROOT` to the scratch directory.
+   `ab` refuses to run when an inherited `AB_REPO_ROOT` does not match the current repository.
+   See "Scratch Experiments" in `references/system.md` for a copyable recipe.
+7. **An `ab-guide` from 1.x is replaced, not kept.**
+   If an `ab-guide` in `.agents/skills/` or `.claude/skills/` predates 2.0, follow "Replace a 1.x `ab-guide`" in `references/migrate-1x.md`.
+
+## References
+
+Read only the file your task needs.
+
+| File | Read when |
+|---|---|
+| `references/system.md` | You need the 2.0 model: roles and authority, the Board and channels, the build lifecycle, turn budgets, integration branches, ticket and forge adapters, skills and upgrades. |
+| `references/config.md` | You are reading or editing `autobuild.toml`. |
+| `references/cli.md` | You need an `ab` command or flag. |
+| `references/cookbook.md` | You want a 1.x feature, or a policy that is not a config key, in 2.0. |
+| `references/migrate-1x.md` | You are upgrading a repository from Autobuild 1.x. |
+
+## Quick Start
+
+```sh
+ab init --validate
+ab up
+```
+
+- `ab init` creates `.autobuild/board.db` and a starter `autobuild.toml`, vendors the Autobuild skills into `.agents/skills/ab-*`, records their pristine baseline, and links `.claude/skills/ab-*` when Claude is in use.
+- `ab up` starts the supervisor and the terminal UI; talk to the Director in `#general`.
+- Commit `autobuild.toml`; committing `.agents/skills/` and `.claude/skills/` is recommended so the team shares the same skills.
+
+## Repository Customizations
+
+This section holds this repository's policy for this skill.
+Where it conflicts with the defaults above, this section takes precedence.

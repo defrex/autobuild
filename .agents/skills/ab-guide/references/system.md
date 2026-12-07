@@ -1,0 +1,191 @@
+<!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of ../SKILL.md; change this file only to deliberately change a default. -->
+
+# Autobuild 2.0 System Reference
+
+Autobuild takes groomed tickets through planning, implementation, review, verification, acceptance testing and merge.
+Agents in fixed roles coordinate over a durable local message board.
+Narrow deterministic guardrails (leases, budgets, Verify Receipts, merge gates) bound what they can do.
+Everything else is judgment written down in skills.
+
+## Roles and Authority
+
+| Role | Handle | Scope and duty |
+|---|---|---|
+| User | `user` | Owns product direction, grooming and escalation answers; can post in any channel. |
+| Director | `director` | One per repository; talks to the user in `#general`, grooms and dispatches tickets, watches cross-build contention, maintains the Briefing, and holds merge authority. |
+| Build Lead | `lead` | One per build; drives one ticket to ready-to-merge by spawning specialists, refereeing feedback and keeping the build record current. |
+| Planner | `planner` | Writes the implementation and test plan. |
+| Plan Reviewer | `plan-reviewer` | Adversarially reviews the plan before coding. |
+| Coder | `coder` | Implements, tests, commits and runs `ab verify`. |
+| Code Reviewer | `code-reviewer` | Reviews the diff and the Verify Receipt. |
+| Tester | `tester` | Acceptance-tests the change end-to-end as a real user or caller would. |
+| Reconciler | `reconciler` | Rebases onto a moved target and resolves conflicts, including skill-upgrade conflicts. |
+| External agent | `external:<name>` / `external` | An AI coding agent outside Autobuild posting with `ab msg post`; not the user and holds no Autobuild authority. |
+
+- The Director and the Lead are coordinators; the other six are specialists that a Lead queues with `ab spawn <role>`.
+- Only the Director (or the user) can approve a merge, grant budget, abort a build or set runner overrides.
+- A Lead never merges on its own: it posts a merge request to `#merges`.
+- A specialist never certifies its own work: review and acceptance testing are separate turns.
+- Each role loads its installed skill from `.agents/skills/ab-<role>/SKILL.md`.
+
+## Board and Channels
+
+The Board is a SQLite database at `.autobuild/board.db`.
+It holds channels, messages, tickets, builds, leases, receipts, wakes, timers and turn transcripts.
+`.autobuild/` is reserved local state: never commit it and never edit it by hand.
+
+| Channel | Purpose |
+|---|---|
+| `#general` | The user and the Director; its pinned summary is the Briefing. |
+| `#intake` | Ticket notices (a ticket became `ready`) and system notices such as skill upgrades. |
+| `#merges` | Merge requests from Leads and the Director's landing decisions. |
+| `#escalations` | Problems a Lead cannot resolve inside its build. |
+| `#build-<slug>` | One channel per build: plans, reports, reviews and status. |
+
+- A **wake** is a durable trigger that starts an agent turn: an `@mention`, a message in a watched channel, a specialist completion, a ticket event, a timer or a health check.
+- The **Briefing** (`ab briefing show` / `ab briefing set`) has a `NEEDS YOUR INPUT` section for decisions the user owes and an optional `FYI` section for high-signal news.
+- Watch the Board with `ab tail [<channel>]`, `ab inbox`, `ab status`, or the terminal UI under `ab up`.
+- `ab wait --for <actor>` blocks until a wake or unread message arrives for that actor; an external agent can omit `--for` to wait for its own mentions.
+
+### External Agents
+
+- An AI coding agent working outside Autobuild (for example in an IDE or terminal harness) posts as `external:<name>`, or `external` when unnamed, so its messages are never mistaken for the human `user`.
+- `ab msg post` detects well-known agent harnesses from their environment and attributes the post automatically (for example `external:claude` or `external:codex`).
+- An agent can name itself with `ab msg post <channel> "<text>" --as <name>`; a human typing in an agent-tagged shell can pass `--as user`.
+- Autobuild role names (`director`, `lead`, specialists, `system`) are refused by `--as`, and agents inside Autobuild turns cannot post as `user` or as an external agent.
+- External agent posts wake the Director (repo channels) or the build's Lead (`#build-<slug>`) with reason `external_agent_message`.
+- Text output and agent prompts mark these authors `[external agent]`; the terminal UI shows `<name> [external]`; `--json` keeps the raw author.
+- The Director, a Lead or another agent reaches an external agent by mentioning `@external:<name>` (or `@external`) in any channel; a message without the mention never reaches it.
+- Mentions are never dispatched as Autobuild turns: they stay pending until the external agent acknowledges them.
+- For an external agent, `ab wait` and `ab inbox` are wake-only: they report the mentions addressed to it and the messages they point to, ignore channel backlog, and never move read cursors.
+- To listen for a reply, run `ab wait --ack --timeout 0` (or a bounded timeout) as a background process through your harness (for example Claude Code's `run_in_background` or a Codex background shell), not with a shell `&`.
+  Read its output when it exits, then start it again to keep listening.
+  `--ack` marks the returned mentions done so the next wait blocks until a new one arrives.
+  A timed-out `ab wait` also exits 0, so a bounded-timeout listener tells a timeout from a fired wait by its `Timed out` output or the JSON `timed_out` field.
+- An external agent may only inbox or wait on itself, and only it or `user` may acknowledge its mentions.
+- Mentions of an agent that never runs `ab wait` simply pile up as inert pending wakes.
+
+A full exchange, run by the external agent:
+
+```sh
+ab msg post general "Is anyone editing src/parser.rs? I'd like to refactor it."
+# Posted as external:claude. Start the next command as a background process:
+ab wait --ack --timeout 0
+# When it exits it prints, for example:
+#   Event for `external:claude`: 1 wake(s), 1 channel(s) with unread messages.
+#   #general
+#     [#812] director: @external:claude Build 42 is editing it; wait for its merge.
+#   Acknowledged wake(s): #97.
+ab msg post general "@director Thanks, I'll wait for build 42."
+ab wait --ack --timeout 0
+```
+
+## Build Lifecycle
+
+1. The Director runs `ab build start <ticket>`.
+   Autobuild takes a ticket lease, creates branch `ab/<slug>` in a worktree under `.autobuild/worktrees/<slug>`, opens `#build-<slug>`, runs `[commands].setup` in the worktree, and wakes the Lead.
+2. The Lead spawns `planner` and `plan-reviewer` until the plan is approved.
+3. The Lead spawns `coder`, which commits and runs `ab verify`.
+   `ab verify` runs `[verify].commands` in the worktree and records a tamper-evident Verify Receipt bound to the exact commit.
+4. The Lead spawns `code-reviewer`, then `tester`, routing findings back to `coder` as needed.
+5. The Lead posts a merge request in `#merges` with the `HEAD` SHA, the Verify Receipt and the review and acceptance results.
+6. The Director lands it with `ab merge approve <slug>`, which refuses unless the receipt is clean and matches `HEAD`.
+   With a forge, the PR merges through the forge; under `merge_policy = "human"` a human merges it and Autobuild finalizes.
+
+`ab verify` exports these variables to every verify command:
+
+| Variable | Value |
+|---|---|
+| `AB_BUILD` | The build slug. |
+| `AB_BUILD_BRANCH` | The build branch (`ab/<slug>`). |
+| `AB_TARGET_BRANCH` | The branch the build will merge into. |
+| `AB_REPO_ROOT` | The repository root (the main checkout). |
+
+### Turn Budgets
+
+- Every build has a hard turn budget (`[runtime].default_turns_budget`); reaching it pauses the build's wakes until the Director or user grants more with `ab build budget <slug> --add <n>`.
+- Every `[runtime].review_turns_interval` turns the Director gets a soft review notice; nothing pauses.
+- `[runtime].max_concurrent_turns` caps concurrent specialist turns across all builds; Director and Lead turns are not capped.
+
+## Integration Branches
+
+An integration branch is a parent build whose branch other builds target.
+Use one when several tickets must integrate and verify together before they touch the base branch.
+
+1. File the parent as `ab ticket create "<title>" --kind node` and each child with `--parent <node-id>`.
+2. Start the parent build (`ab build start <node-id> --slug <parent>`), then each child with `ab build start <child-id> --target ab/<parent>`.
+3. `ab merge approve <child>` merges the child into the parent's worktree, invalidates the parent's verification, and wakes the parent's Lead with `(landed/total)` progress.
+4. `ab merge approve <parent>` refuses while any non-merged, non-aborted child still targets `ab/<parent>` (override only with `--allow-active-children` and a logged reason).
+5. The parent Lead re-verifies, reviews and acceptance-tests the integrated `HEAD`, then requests the final merge.
+
+An aborted child is simply excluded from the total, which is what makes soft optimization loops possible (see `cookbook.md`).
+
+## Ticket Adapters
+
+`[tickets].source` selects where tickets live.
+
+| Source | Store |
+|---|---|
+| `local` (default) | Tickets live in the Board; `ab ticket …` reads and writes them directly. |
+| `github` | GitHub Issues through the bundled `ab-tickets-github` adapter; the Board keeps a mirror. |
+| `command` | Any tracker, through your own adapter executable (`[tickets].command`) speaking the ticket protocol over stdio. |
+
+- Statuses are `triage`, `icebox`, `ready`, `in_progress`, `done` and `closed`.
+- Only `ready`, unblocked tickets that pass the ready gate (`ready_labels`, `ready_assignee`) post to `#intake`; `triage` and `icebox` sync silently.
+- Blockers are metadata (`--blocked-by`, `ab ticket block`), and `ab build start` refuses a blocked ticket unless `--ignore-blockers` is passed.
+- `ab ticket validate` checks the configured adapter and its credentials.
+
+## Forge Adapters
+
+`[forge].provider` selects how builds land.
+
+| Provider | Landing |
+|---|---|
+| `local` (default) | `ab merge approve` merges the build branch locally; nothing is pushed. |
+| `github` | Agents push `ab/<slug>`, open a PR with `gh pr create`, and record it with `ab build update --pr <url>`; `ab up` watches the PR through `ab-forge-github`. |
+| `command` | Your own forge adapter executable (`[forge].command`). |
+
+- `merge_policy = "director"` (default) lets the Director merge PRs through the forge with `ab merge approve`.
+- `merge_policy = "human"` reserves PR merges for a human; the Director surfaces ready PRs in the Briefing and Autobuild finalizes the build when the PR merges.
+- `ab merge complete <slug>` finalizes a build whose PR merged while `ab up` was offline.
+
+## Skills and Upgrades
+
+- `ab init` vendors every Autobuild skill into `.agents/skills/ab-<name>/`: the eight role skills and this non-role `ab-guide` skill (with its `references/`).
+- It records the exact installed bytes as the pristine baseline in `.agents/skills/.ab-pristine/ab-<name>/`.
+- When `.claude` exists or any role uses the `claude` runner, it also links `.claude/skills/ab-<name>` to `../../.agents/skills/ab-<name>`.
+- An existing live file is never overwritten without `--overwrite-skills`, and its baseline is then not recorded.
+- `ab init --overwrite-skills` replaces every live skill file and resets its baseline, discarding local edits, so save any repository policy first.
+- Put repository policy in the `## Repository Customizations` section at the end of an installed skill.
+  That section takes precedence over the defaults above it, and upgrades preserve it.
+- `ab skills upgrade` three-way merges new defaults into the installed skills (base = baseline, local = live, incoming = the new default).
+  Clean outcomes are applied; conflicts are reported with their inputs for the `reconciler` to resolve.
+- `ab skills upgrade --check` validates the result (no conflict markers, intact frontmatter `name`, baseline equal to the shipped defaults).
+- `ab skills upgrade --ticket-body` prints the full upgrade procedure as a ticket body.
+- When a new `ab` ships different defaults, `ab up` posts an `Autobuild skill upgrade available` notice to `#intake` and the Director runs the upgrade as an ordinary build.
+- `ab-guide` is distributed, baselined, upgraded and linked like a role skill, but it is not a role.
+- Never edit `.agents/skills/.ab-pristine/` by hand.
+
+## Runners
+
+- Each role runs through a local CLI runner: `claude`, `codex`, `agy`, or a shell or executable form (`sh:<cmd>`, `cmd:<path>` and their `+resume` variants).
+- `[roles.<role>]` and `[roles.default]` choose a runner, model and extra args; `[director]` configures the Director separately.
+- The Director can swap a runner temporarily with `ab runner override <scope> --runner <runner>`; `[director.fallback]` is a deterministic fallback for reactive Director turns.
+
+## Scratch Experiments
+
+Run throwaway `ab` commands in a scratch repository, never in the real one.
+Inside an agent turn, every inherited `AB_*` variable describes the real repository, so unset them all first:
+
+```sh
+(
+  unset $(env | sed -n 's/^\(AB_[A-Za-z0-9_]*\)=.*/\1/p')
+  scratch=$(mktemp -d)
+  cd "$scratch" && git init -q
+  AB_REPO_ROOT="$scratch" ab init
+)
+```
+
+- The subshell keeps the unsets and the `cd` from leaking into your session.
+- The scratch directory must be outside any other repository (or `git init`ed, as above), or Git discovers the outer repository and `ab` refuses.
+- Stop any `ab up` you start there by the PID you recorded, never by a name pattern.
