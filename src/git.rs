@@ -501,6 +501,19 @@ pub fn ensure_info_exclude(dir: &Path, pattern: &str) -> Result<bool> {
 }
 
 /// Returns `true` if `dir` is inside a Git working tree.
+/// Whether Git ignores `rel` (relative to `dir`) through any exclude source (`.gitignore` files,
+/// `info/exclude`, `core.excludesFile`): `git check-ignore -q -- <rel>`. `Some(true)` on exit 0,
+/// `Some(false)` on exit 1 (not ignored, including tracked paths), `None` when the check itself
+/// fails (not a repository, `git` missing, ...).
+pub fn is_ignored(dir: &Path, rel: &str) -> Option<bool> {
+    let out = run_git(dir, &["check-ignore", "-q", "--", rel]).ok()?;
+    match out.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
 pub fn is_inside_work_tree(dir: &Path) -> bool {
     run_git(dir, &["rev-parse", "--is-inside-work-tree"])
         .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
@@ -1725,6 +1738,30 @@ bare
 
     fn exclude_file(root: &Path) -> PathBuf {
         root.join(".git/info/exclude")
+    }
+
+    #[test]
+    fn is_ignored_reports_gitignore_exclude_tracked_and_non_repo() {
+        let tmp = init_repo();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".autobuild")).unwrap();
+        assert_eq!(is_ignored(root, ".autobuild/"), Some(false));
+
+        std::fs::write(root.join(".gitignore"), ".autobuild/\n").unwrap();
+        assert_eq!(is_ignored(root, ".autobuild/"), Some(true));
+
+        std::fs::write(root.join(".gitignore"), "").unwrap();
+        assert!(ensure_info_exclude(root, "/.autobuild/").unwrap());
+        assert_eq!(is_ignored(root, ".autobuild/"), Some(true));
+
+        // A tracked path is never reported as ignored.
+        std::fs::write(root.join("tracked.txt"), "x").unwrap();
+        git_ok(root, &["add", "tracked.txt"]);
+        std::fs::write(root.join(".gitignore"), "tracked.txt\n").unwrap();
+        assert_eq!(is_ignored(root, "tracked.txt"), Some(false));
+
+        let not_repo = TempDir::new().unwrap();
+        assert_eq!(is_ignored(not_repo.path(), ".autobuild/"), None);
     }
 
     #[test]

@@ -6,7 +6,7 @@ The **Board** is the durable storage and coordination bus for a repository. Ever
 
 ## 1. Storage Layout & Transport
 
-All local Autobuild state lives inside the `.autobuild/` directory at the repository root. `ab init` keeps it out of Git by appending `/.autobuild/` to the repository's local exclude file (`info/exclude`), and repositories may also list it in `.gitignore`. Untracked content here never blocks `ab merge approve` (ADR 014):
+All local Autobuild state lives inside the `.autobuild/` directory at the repository root. `ab init` keeps it out of Git by appending `/.autobuild/` to the repository's local exclude file (`info/exclude`), unless Git already ignores `.autobuild/` (e.g. via `.gitignore`, so the line is not duplicated). Repositories may list it in `.gitignore` either way. Untracked content here never blocks `ab merge approve` (ADR 014):
 
 ```text
 .autobuild/

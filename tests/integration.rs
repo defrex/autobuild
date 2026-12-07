@@ -275,6 +275,41 @@ runner = "cmd:{}"
 
 /// T-42: a fresh `ab init` in a repo that tracks neither `.agents/skills` nor `.claude/skills`
 /// (and has no `.gitignore`) must not block `ab merge approve`, while real dirt still refuses.
+/// `ab init` adds no `/.autobuild/` line to `.git/info/exclude` when a committed `.gitignore`
+/// already ignores `.autobuild/`, and `.autobuild` still never shows in `git status`.
+#[test]
+fn init_skips_info_exclude_when_gitignore_covers_autobuild() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    fs::write(root.join(".gitignore"), "node_modules/\n.autobuild/\n").unwrap();
+    run_git(&root, &["add", ".gitignore"]);
+    run_git(&root, &["commit", "-m", "ignore autobuild state"]);
+    let exclude = root.join(".git/info/exclude");
+    let before = fs::read_to_string(&exclude).unwrap_or_default();
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let init = director.init(false).unwrap();
+    assert!(
+        init.git_excludes_added.is_empty(),
+        "{:?}",
+        init.git_excludes_added
+    );
+    assert_eq!(fs::read_to_string(&exclude).unwrap_or_default(), before);
+    assert!(!before.contains("/.autobuild/"), "{before}");
+    assert!(root.join(".autobuild").is_dir(), "init created local state");
+    let out = Command::new("git")
+        .current_dir(&root)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .unwrap();
+    let porcelain = String::from_utf8_lossy(&out.stdout);
+    assert!(!porcelain.contains(".autobuild"), "{porcelain}");
+
+    // Re-running init stays idempotent.
+    assert!(director.init(false).unwrap().git_excludes_added.is_empty());
+    assert_eq!(fs::read_to_string(&exclude).unwrap_or_default(), before);
+}
+
 #[cfg(unix)]
 #[test]
 fn fresh_init_without_tracked_skills_merges_and_real_dirt_still_refuses() {
