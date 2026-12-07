@@ -1,6 +1,6 @@
 {
   "name": "@defrex/autobuild",
-  "version": "2.0.0-alpha.2",
+  "version": "2.0.0-beta.1",
   "type": "commonjs",
   "description": "Autobuild 2.0 — agent-led software development over a durable local message board",
   "license": "Apache-2.0",
@@ -27,9 +27,9 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "@defrex/autobuild-darwin-arm64": "2.0.0-alpha.2",
-    "@defrex/autobuild-darwin-x64": "2.0.0-alpha.2",
-    "@defrex/autobuild-linux-x64": "2.0.0-alpha.2",
-    "@defrex/autobuild-linux-arm64": "2.0.0-alpha.2"
+    "@defrex/autobuild-darwin-arm64": "2.0.0-beta.1",
+    "@defrex/autobuild-darwin-x64": "2.0.0-beta.1",
+    "@defrex/autobuild-linux-x64": "2.0.0-beta.1",
+    "@defrex/autobuild-linux-arm64": "2.0.0-beta.1"
   }
 }
