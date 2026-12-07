@@ -282,8 +282,12 @@ pub enum TicketCmd {
     /// Create a ticket
     Create {
         title: String,
-        #[arg(long, default_value = "")]
-        body: String,
+        /// Ticket body (`-` reads it from stdin)
+        #[arg(long)]
+        body: Option<String>,
+        /// Read the ticket body from a file (`-` reads stdin)
+        #[arg(long = "body-file", value_name = "PATH", conflicts_with = "body")]
+        body_file: Option<PathBuf>,
         /// Lifecycle status: triage, icebox, ready, in_progress, done, closed
         #[arg(long, default_value = "ready")]
         status: String,
@@ -340,8 +344,12 @@ pub enum TicketCmd {
         id: String,
         #[arg(long)]
         title: Option<String>,
+        /// Replace the body (`-` reads it from stdin)
         #[arg(long)]
         body: Option<String>,
+        /// Replace the body with a file's contents (`-` reads stdin)
+        #[arg(long = "body-file", value_name = "PATH", conflicts_with = "body")]
+        body_file: Option<PathBuf>,
         /// Lifecycle status: triage, icebox, ready, in_progress, done, closed
         #[arg(long)]
         status: Option<String>,
@@ -1181,6 +1189,7 @@ mod tests {
                     TicketCmd::Create {
                         title,
                         body,
+                        body_file,
                         status,
                         target,
                         labels,
@@ -1192,7 +1201,8 @@ mod tests {
                     },
             } => {
                 assert_eq!(title, "Ship primitives");
-                assert_eq!(body, "Details");
+                assert_eq!(body.as_deref(), Some("Details"));
+                assert_eq!(body_file, None);
                 assert_eq!(status, "icebox");
                 assert_eq!(target.as_deref(), Some("main-v2"));
                 assert_eq!(labels, vec!["backend", "core"]);
@@ -1224,6 +1234,80 @@ mod tests {
                 assert_eq!(kind, None);
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+
+        // `--body-file <PATH>` (or `-`) on create and update; `--body -` parses as a value.
+        for (args, want_body, want_file) in [
+            (
+                &["ab", "ticket", "create", "T", "--body-file", "spec.md"][..],
+                None,
+                Some("spec.md"),
+            ),
+            (
+                &["ab", "ticket", "create", "T", "--body-file", "-"][..],
+                None,
+                Some("-"),
+            ),
+            (
+                &["ab", "ticket", "create", "T", "--body", "-"][..],
+                Some("-"),
+                None,
+            ),
+            (&["ab", "ticket", "create", "T"][..], None, None),
+            (
+                &["ab", "ticket", "update", "T-1", "--body-file", "spec.md"][..],
+                None,
+                Some("spec.md"),
+            ),
+            (
+                &["ab", "ticket", "update", "T-1", "--body", "-"][..],
+                Some("-"),
+                None,
+            ),
+            (&["ab", "ticket", "update", "T-1"][..], None, None),
+        ] {
+            let (body, body_file) = match parse_cli(args).unwrap().command {
+                Commands::Ticket {
+                    cmd:
+                        TicketCmd::Create {
+                            body, body_file, ..
+                        },
+                }
+                | Commands::Ticket {
+                    cmd:
+                        TicketCmd::Update {
+                            body, body_file, ..
+                        },
+                } => (body, body_file),
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(body.as_deref(), want_body, "{args:?}");
+            assert_eq!(body_file, want_file.map(PathBuf::from), "{args:?}");
+        }
+        for bad in [
+            &[
+                "ab",
+                "ticket",
+                "create",
+                "T",
+                "--body",
+                "x",
+                "--body-file",
+                "p",
+            ][..],
+            &[
+                "ab",
+                "ticket",
+                "update",
+                "T-1",
+                "--body",
+                "x",
+                "--body-file",
+                "p",
+            ][..],
+            &["ab", "ticket", "create", "T", "--body-file"][..],
+        ] {
+            assert!(parse_cli(bad).is_err(), "{bad:?}");
         }
 
         // `ab skills upgrade [--check]`, with `--json` after the subcommand.

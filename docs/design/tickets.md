@@ -482,7 +482,7 @@ Steps 1–3 run before any per-issue request, so a widened response never trigge
 ## 6. CLI & TUI Surface
 
 - **CLI (`ab ticket`):**
-  - `ab ticket create <title> [--body <text>] [--status triage|icebox|ready|...] [--target <branch>] [--label <l>...] [--priority urgent|high|normal|low] [--assignee <u>...] [--kind work|node] [--parent <id>] [--blocked-by <id>...]` (`--priority` and `--kind` are optional and omitted on the wire unless explicitly provided, defaulting locally to `normal` / `work` so plain creation succeeds against adapters declaring `priority: false` or `integration_tree: false`)
+  - `ab ticket create <title> [--body <text> | --body-file <path>] [--status triage|icebox|ready|...] [--target <branch>] [--label <l>...] [--priority urgent|high|normal|low] [--assignee <u>...] [--kind work|node] [--parent <id>] [--blocked-by <id>...]` (`--priority` and `--kind` are optional and omitted on the wire unless explicitly provided, defaulting locally to `normal` / `work` so plain creation succeeds against adapters declaring `priority: false` or `integration_tree: false`)
   - `ab ticket list [--status <status>] [--all]` (default omits `done`/`closed`; `--status icebox` lists parked items cleanly)
   - `ab ticket search <query> [--status <status>] [--limit 1..100]` searches tickets for duplicates or related work across **every status** (including `done`/`closed`) unless `--status` is passed; `--limit` defaults to 30. Human output uses the `ab ticket list` line format, and `--json` prints the same `{"tickets": [...], "diagnostics": [...]}` envelope.
     - **Query semantics are adapter-defined** (§3.2); plain words work everywhere.
@@ -495,7 +495,8 @@ Steps 1–3 run before any per-issue request, so a widened response never trigge
     - `ab ticket show <id> --json` → `{"ticket": Ticket | null, "diagnostics": [string, ...]}`. A missing ticket prints `{"ticket": null, "diagnostics": [...]}` and still exits nonzero. Transport and other adapter errors print no JSON.
     - The local source always reports `"diagnostics": []`.
     - **Migration (T-43; previously a bare array / bare ticket):** `ab ticket list --json | jq '.tickets[]'` (was `jq '.[]'`); `ab ticket show <id> --json | jq '.ticket'` (was `jq '.'`).
-  - `ab ticket update <id> [--title ...] [--body ...] [--status ...] [--target ...] [--labels <csv>] [--priority ...] [--assignees <csv>] [--kind work|node] [--parent <id> | --clear-parent]`
+  - **Body input:** `--body-file <path>` reads the body from a file, and `-` on either `--body` or `--body-file` reads stdin to EOF. Content is kept byte-exact and must be UTF-8. The two flags conflict, and a body that cannot be read fails before anything is written. An omitted body stays `""` on create and unchanged on update; an empty file or empty stdin sets an empty body.
+  - `ab ticket update <id> [--title ...] [--body ... | --body-file <path>] [--status ...] [--target ...] [--labels <csv>] [--priority ...] [--assignees <csv>] [--kind work|node] [--parent <id> | --clear-parent]`
   - `ab ticket block <id> --by <blocker_id>` / `ab ticket unblock <id> --by <blocker_id>`
   - `ab ticket validate` (and `ab init --validate`): invokes `ticket.validate` on the configured adapter and prints actionable errors/warnings.
 - **Native TUI (`src/tui/`):**

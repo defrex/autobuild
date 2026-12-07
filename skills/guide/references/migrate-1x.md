@@ -171,7 +171,7 @@ merge_policy = "director"
 |---|---|
 | `ab ticket list --state <s>` | `ab ticket list --status <s>` |
 | `ab ticket create --labels a,b` | Repeat `--label a --label b` (`update` takes `--labels a,b`) |
-| `ab ticket create --body <file>` | `--body` is inline text: `--body "$(cat <file>)"` |
+| `ab ticket create --body <file>` | `--body-file <file>` (`--body` is inline text; `--body -` or `--body-file -` reads stdin) |
 | `ab --json ticket list` printed an array | It prints an object with a `tickets` array |
 | `ab --json ticket search <terms>` printed an array | `ab ticket search "<terms>"` searches every status (narrow with `--status`, `--limit`); `--json` prints an object with a `tickets` array |
 | `ab context`, `$AB_CONTEXT_DIR` | `ab build show "$AB_BUILD"` and `ab msg read build-<slug>`; scratch in `.ab/` |

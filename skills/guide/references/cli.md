@@ -72,7 +72,7 @@ ab ticket validate
 - Priorities: `urgent`, `high`, `normal`, `low`.
 - `create` takes repeatable `--label` and `--assignee`; `update` replaces the whole set with comma-separated `--labels` and `--assignees`.
 - `ticket search` covers every status unless `--status` is given. Query syntax depends on the ticket source: local search matches every term against id, title, body and labels, while GitHub uses its issue search (labels need `label:<name>`).
-- `--body` is the body text itself, not a file path: use `--body "$(cat spec.md)"` for a file.
+- `--body` is the body text itself, not a file path. To read a file, use `--body-file spec.md`. To read stdin, use `--body -` or `--body-file -`, e.g. `printf '%s\n' "<spec>" | ab ticket create "<title>" --body -`. A literal body of `-` therefore needs `--body-file`.
 
 ## Builds
 
