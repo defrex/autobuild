@@ -479,6 +479,8 @@ impl ReadBack for ToolReadBack {
 }
 
 type IdHook = Arc<dyn Fn(u64) + Send + Sync>;
+type ReapHook = Arc<dyn Fn(u64, &str, i32) + Send + Sync>;
+type SpawnHook = Arc<dyn Fn(u64, &str) + Send + Sync>;
 
 /// Test seams inside a copy job. Production jobs leave them all `None`.
 #[derive(Clone, Default)]
@@ -490,11 +492,11 @@ pub(crate) struct CopyHooks {
     /// Inside finish, just before it takes the registry lock.
     pub before_finish_lock: Option<IdHook>,
     /// Right after a leader was reaped: `(id, tool, pgid)`.
-    pub after_reap: Option<Arc<dyn Fn(u64, &str, i32) + Send + Sync>>,
+    pub after_reap: Option<ReapHook>,
     /// Right before `Settled` is emitted.
     pub at_settled: Option<IdHook>,
     /// Before each spawn: `(id, tool)`.
-    pub before_spawn: Option<Arc<dyn Fn(u64, &str) + Send + Sync>>,
+    pub before_spawn: Option<SpawnHook>,
     /// Replaces the group kill's result (the real kill is skipped when this returns an
     /// error).
     pub kill: Option<Arc<dyn Fn(i32) -> Option<io::Error> + Send + Sync>>,

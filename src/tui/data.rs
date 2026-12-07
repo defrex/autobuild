@@ -865,6 +865,68 @@ mod tests {
         (dir, board)
     }
 
+    /// Raw-only transcript changes (a partial line growing, raw rollover past the cap, a
+    /// truncation) reach the UI through `poll_updates` even when no event parses, with the
+    /// stream position the selection anchors on.
+    #[test]
+    fn poll_updates_propagates_raw_only_growth_rollover_and_truncation() {
+        let (dir, mut board) = setup_board();
+        let turn = board
+            .start_turn_run(None, "coder:x", None, "codex", None, None)
+            .unwrap();
+        let log = artifacts_dir(dir.path()).join(turn.transcript_path.as_deref().unwrap());
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, "plain one\npartial").unwrap();
+        drop(board);
+
+        let target = FeedLoadTarget::Agent(turn.id.clone());
+        let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let snap = loader.load_full(Some(&target)).unwrap();
+        assert_eq!(snap.loaded_agent_raw_lines, vec!["plain one", "partial"]);
+        let events0 = snap.loaded_agent_events.clone();
+        let epoch0 = snap.loaded_agent_epoch;
+        assert!(matches!(
+            loader.poll_updates(Some(&target)).unwrap(),
+            TuiPollUpdate::Unchanged
+        ));
+
+        let stream = |u: TuiPollUpdate| match u {
+            TuiPollUpdate::AgentStreamOnly {
+                events,
+                raw_lines,
+                pos,
+                ..
+            } => (events, raw_lines, pos),
+            _ => panic!("expected AgentStreamOnly"),
+        };
+
+        // The last raw line grows with no new event.
+        fs::write(&log, "plain one\npartial and more").unwrap();
+        let (events, raw, pos) = stream(loader.poll_updates(Some(&target)).unwrap());
+        assert_eq!(events, events0, "no event parsed from a partial line");
+        assert_eq!(raw, vec!["plain one", "partial and more"]);
+        assert_eq!((pos.raw_start, pos.epoch), (0, epoch0));
+
+        // Raw rollover past the cap moves `raw_start`.
+        let mut body = String::new();
+        for i in 0..(MAX_RAW_LINES + 3) {
+            body.push_str(&format!("raw {i}\n"));
+        }
+        fs::write(&log, &body).unwrap();
+        let (_, raw, pos) = stream(loader.poll_updates(Some(&target)).unwrap());
+        assert_eq!(raw.len(), MAX_RAW_LINES);
+        assert_eq!(raw[0], "raw 3");
+        assert_eq!(pos.raw_start, 3);
+        assert_eq!(pos.epoch, epoch0);
+
+        // Truncation bumps the transcript epoch even though nothing parses.
+        fs::write(&log, "raw 0\n").unwrap();
+        let (_, raw, pos) = stream(loader.poll_updates(Some(&target)).unwrap());
+        assert_eq!(raw, vec!["raw 0"]);
+        assert_eq!(pos.raw_start, 0);
+        assert_ne!(pos.epoch, epoch0);
+    }
+
     #[test]
     fn load_full_populates_build_and_receipt_only_for_build_channels() {
         let (dir, mut board) = setup_board();

@@ -711,6 +711,10 @@ pub fn render_frame_to_buffer_at(
 }
 
 #[cfg(test)]
+#[path = "selection_flow_tests.rs"]
+mod selection_flow_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::board::Board;

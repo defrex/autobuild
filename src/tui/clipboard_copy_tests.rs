@@ -1203,8 +1203,10 @@ exit "$code"
 
     #[test]
     fn a_panicking_job_still_kills_reaps_and_settles() {
-        let mut hooks = CopyHooks::default();
-        hooks.before_eof = Some(Arc::new(|_| panic!("injected job panic")));
+        let hooks = CopyHooks {
+            before_eof: Some(Arc::new(|_| panic!("injected job panic"))),
+            ..CopyHooks::default()
+        };
         let mut rig = Rig::new(
             &["hold"],
             RigOpts {
