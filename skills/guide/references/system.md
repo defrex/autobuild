@@ -56,11 +56,12 @@ It holds channels, messages, tickets, builds, leases, receipts, wakes, timers an
 - External agent posts wake the Director (repo channels) or the build's Lead (`#build-<slug>`) with reason `external_agent_message`.
 - Text output and agent prompts mark these authors `[external agent]`; the terminal UI shows `<name> [external]`; `--json` keeps the raw author.
 - The Director, a Lead or another agent reaches an external agent by mentioning `@external:<name>` (or `@external`) in any channel; a message without the mention never reaches it.
-- Mentions are never dispatched as Autobuild turns: they stay pending until the external agent reads them.
+- Mentions are never dispatched as Autobuild turns: they stay pending until the external agent acknowledges them.
 - For an external agent, `ab wait` and `ab inbox` are wake-only: they report the mentions addressed to it and the messages they point to, ignore channel backlog, and never move read cursors.
 - To listen for a reply, run `ab wait --ack --timeout 0` (or a bounded timeout) as a background process through your harness (for example Claude Code's `run_in_background` or a Codex background shell), not with a shell `&`.
   Read its output when it exits, then start it again to keep listening.
   `--ack` marks the returned mentions done so the next wait blocks until a new one arrives.
+  A timed-out `ab wait` also exits 0, so a bounded-timeout listener tells a timeout from a fired wait by its `Timed out` output or the JSON `timed_out` field.
 - An external agent may only inbox or wait on itself, and only it or `user` may acknowledge its mentions.
 - Mentions of an agent that never runs `ab wait` simply pile up as inert pending wakes.
 
