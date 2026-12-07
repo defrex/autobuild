@@ -624,7 +624,7 @@ fn autoscroll_tick_after_eviction_cancels() {
 fn toast_expires_and_sits_on_the_footer_clear_of_composers() {
     let fixture =
         FixtureWorkspace::create_at(FixtureScenario::Showcase, false, fixture_fixed_now()).unwrap();
-    for w in [40u16, 80, 160] {
+    for w in [30u16, 40, 80, 160] {
         let mut loader = data::TuiDataLoader::new(fixture.repo_root().to_path_buf());
         let mut app = App::new(Some("showcase".to_string()));
         app.apply_snapshot(loader.load_full(None).unwrap());
@@ -652,6 +652,15 @@ fn toast_expires_and_sits_on_the_footer_clear_of_composers() {
             }
             // Never in the right margin, and never over a composer input row.
             assert!(toast_cells.iter().all(|&x| x < w - 1));
+            // The margin behind a shown toast is blank: no footer hint character peeks out.
+            if !toast_cells.is_empty() {
+                assert_eq!(
+                    f.buf[(w - 1, footer)].symbol(),
+                    " ",
+                    "w={w} {kind:?}:\n{}",
+                    f.row_text(footer)
+                );
+            }
             for geom in [&f.hits.composer_geometry, &f.hits.modal_composer_geometry]
                 .into_iter()
                 .flatten()
@@ -855,4 +864,195 @@ fn headless_rendering_never_builds_a_copy_worker() {
         app.toast.as_ref().map(|t| t.kind.clone()),
         Some(ToastKind::copied("abc"))
     );
+}
+
+/// What a terminal would show for `bytes`: per cell, whether REVERSED/BOLD were active when
+/// it was printed, plus every SGR emitted before the last printed character (the end-of-draw
+/// reset trailer is excluded). Understands just what ratatui's crossterm backend writes
+/// inside a frame: cursor moves (`CSI row;col H`), SGR (`CSI … m`) and UTF-8 text.
+struct Emulated {
+    cells: std::collections::HashMap<(u16, u16), (bool, bool)>,
+    /// `(sgr params, reversed active when emitted)`.
+    in_frame_sgrs: Vec<(String, bool)>,
+}
+
+fn emulate(bytes: &[u8]) -> Emulated {
+    let text = std::str::from_utf8(bytes).expect("utf-8 terminal output");
+    let (mut x, mut y) = (0u16, 0u16);
+    let (mut rev, mut bold) = (false, false);
+    let mut cells = std::collections::HashMap::new();
+    let mut sgrs: Vec<(String, bool)> = Vec::new();
+    let mut sgrs_at_last_print = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.next_if_eq(&'[').is_none() {
+                continue;
+            }
+            let mut params = String::new();
+            let fin = loop {
+                let ch = chars.next().expect("unterminated CSI");
+                if ('\x40'..='\x7e').contains(&ch) {
+                    break ch;
+                }
+                params.push(ch);
+            };
+            match fin {
+                'H' => {
+                    let mut it = params.split(';').map(|p| p.parse::<u16>().unwrap_or(1));
+                    y = it.next().unwrap_or(1) - 1;
+                    x = it.next().unwrap_or(1) - 1;
+                }
+                'm' => {
+                    sgrs.push((params.clone(), rev));
+                    for p in params.split(';') {
+                        match p {
+                            "" | "0" => (rev, bold) = (false, false),
+                            "7" => rev = true,
+                            "27" => rev = false,
+                            "1" => bold = true,
+                            "22" => bold = false,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let w = ratatui::text::Span::raw(c.to_string()).width() as u16;
+        if w > 0 {
+            cells.insert((x, y), (rev, bold));
+            x += w;
+            sgrs_at_last_print = sgrs.len();
+        }
+    }
+    sgrs.truncate(sgrs_at_last_print);
+    Emulated {
+        cells,
+        in_frame_sgrs: sgrs,
+    }
+}
+
+/// True for an SGR that a color command produces: color parameters, or (as under
+/// `NO_COLOR`, where crossterm writes empty color parameters) a bare/empty reset.
+fn is_color_or_reset_sgr(params: &str) -> bool {
+    params.split(';').any(|p| {
+        matches!(p, "" | "0" | "38" | "48" | "39" | "49" | "58" | "59")
+            || p.parse::<u16>()
+                .is_ok_and(|n| (30..=37).contains(&n) || (40..=47).contains(&n) || n >= 90)
+    })
+}
+
+/// A `Write` sink the test keeps a handle to after handing it to the backend.
+#[derive(Clone, Default)]
+struct SharedBytes(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl std::io::Write for SharedBytes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Draws `app` through the live backend stack into bytes.
+fn live_bytes(app: &App, w: u16, h: u16, strip_colors: bool) -> Vec<u8> {
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::{TerminalOptions, Viewport};
+    use terminal::ColorSafeBackend;
+    let sink = SharedBytes::default();
+    let backend = ColorSafeBackend::new(CrosstermBackend::new(sink.clone()), strip_colors);
+    let mut term = Terminal::with_options(
+        backend,
+        TerminalOptions {
+            viewport: Viewport::Fixed(Rect::new(0, 0, w, h)),
+        },
+    )
+    .unwrap();
+    term.draw(|frame| {
+        ui::render(frame, app);
+    })
+    .unwrap();
+    drop(term);
+    sink.0.take()
+}
+
+#[test]
+fn no_color_keeps_reverse_across_styled_spans_in_the_written_bytes() {
+    // Drag across the #general row with the `t-105-observability-v2` code span and the next
+    // row, then show the copy toast (green, REVERSED|BOLD).
+    let (_fx, mut f) = showcase_flow();
+    let chat = f
+        .hits
+        .selectables
+        .iter()
+        .find(|h| h.pane == SelectPane::DashboardChat)
+        .expect("chat pane")
+        .clone();
+    let y = (chat.text_rect.y..chat.text_rect.bottom())
+        .find(|&y| f.row_text(y).contains("t-105-observability-v2"))
+        .expect("a chat row with the code span");
+    let x2 = chat.text_rect.right() - 1;
+    f.down(chat.text_rect.x, y);
+    f.drag_to(x2, y + 1);
+    let text = copied(f.up(x2, y + 1));
+    assert!(text.contains("t-105-observability-v2"), "{text}");
+    let t = f.app.fixed_instant.unwrap();
+    f.app.show_toast(ToastKind::copied(&text), t);
+    f.draw();
+    let (w, h) = (f.buf.area.width, f.buf.area.height);
+    let expected_reversed: Vec<(u16, u16)> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .filter(|&p| f.buf[p].modifier.contains(Modifier::REVERSED) && f.buf[p].symbol() != " ")
+        .collect();
+    assert!(expected_reversed.iter().any(|&(_, ry)| ry == y + 1));
+
+    // Without stripping, the selection crosses a color change: under `NO_COLOR` crossterm
+    // writes that as `ESC[;m`, which resets REVERSED mid-selection (the bug).
+    let colored = emulate(&live_bytes(&f.app, w, h, false));
+    assert!(
+        colored
+            .in_frame_sgrs
+            .iter()
+            .any(|(p, rev)| *rev && is_color_or_reset_sgr(p)),
+        "scenario must cross a color change inside the selection"
+    );
+
+    let out = live_bytes(&f.app, w, h, true);
+    let raw = String::from_utf8_lossy(&out);
+    let shown = emulate(&out);
+    assert!(!raw.contains("\x1b[;m"), "empty SGR reset in the frame");
+    let bad: Vec<_> = shown
+        .in_frame_sgrs
+        .iter()
+        .filter(|(p, _)| is_color_or_reset_sgr(p))
+        .collect();
+    assert!(bad.is_empty(), "color/reset SGRs inside the frame: {bad:?}");
+    for p in &expected_reversed {
+        assert_eq!(
+            shown.cells.get(p).map(|c| c.0),
+            Some(true),
+            "cell {p:?} ({:?}) lost REVERSED",
+            f.buf[*p].symbol()
+        );
+    }
+    // The toast keeps REVERSED|BOLD across its whole label.
+    let footer = h - 1;
+    let toast: Vec<u16> = (0..w)
+        .filter(|&x| {
+            let m = f.buf[(x, footer)].modifier;
+            m.contains(Modifier::REVERSED | Modifier::BOLD) && f.buf[(x, footer)].symbol() != " "
+        })
+        .collect();
+    assert!(!toast.is_empty());
+    for x in toast {
+        assert_eq!(
+            shown.cells.get(&(x, footer)),
+            Some(&(true, true)),
+            "toast x={x}"
+        );
+    }
 }

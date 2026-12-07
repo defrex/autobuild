@@ -9,7 +9,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
+use ratatui::buffer::Cell;
 use ratatui::crossterm::cursor::{Hide, Show};
 use ratatui::crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -18,9 +19,12 @@ use ratatui::crossterm::event::{
 #[cfg(unix)]
 use ratatui::crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use ratatui::crossterm::execute;
+use ratatui::crossterm::style::Colored;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use ratatui::layout::{Position, Size};
+use ratatui::style::Color;
 
 use crate::supervisor::SupervisorLogSink;
 
@@ -37,6 +41,114 @@ pub(crate) fn write_color_queries<W: Write>(w: &mut W) -> io::Result<()> {
     w.write_all(COLOR_QUERIES)?;
     w.flush()
 }
+
+/// A [`Backend`] wrapper that, when `strip_colors` is set, resets every drawn cell's
+/// foreground, background and underline colors before the inner backend diffs them.
+///
+/// Under `NO_COLOR`, crossterm still emits its color commands but with empty parameters, so
+/// ratatui's `SetColors` becomes `ESC[;m`: an SGR *reset* that silently drops the active
+/// REVERSED/BOLD/... modifiers mid-run (ratatui only re-sends modifiers when they change).
+/// With every color at `Reset` the inner backend never emits a color command inside a frame,
+/// so modifiers survive across differently colored spans. Color output was already disabled
+/// in that mode, so nothing visible is lost.
+pub struct ColorSafeBackend<B> {
+    inner: B,
+    strip_colors: bool,
+}
+
+impl<B> ColorSafeBackend<B> {
+    pub fn new(inner: B, strip_colors: bool) -> Self {
+        Self {
+            inner,
+            strip_colors,
+        }
+    }
+
+    /// Wraps `inner`, stripping colors exactly when crossterm has color output disabled
+    /// (`NO_COLOR` set and non-empty, or `force_color_output(false)`).
+    pub fn for_crossterm(inner: B) -> Self {
+        Self::new(inner, Colored::ansi_color_disabled_memoized())
+    }
+
+    pub fn inner(&self) -> &B {
+        &self.inner
+    }
+}
+
+/// `cell` with its colors reset (modifiers, symbol and skip flag untouched).
+fn colorless(cell: &Cell) -> Cell {
+    let mut c = cell.clone();
+    c.fg = Color::Reset;
+    c.bg = Color::Reset;
+    c.underline_color = Color::Reset;
+    c
+}
+
+impl<B: Backend> Backend for ColorSafeBackend<B> {
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        if !self.strip_colors {
+            return self.inner.draw(content);
+        }
+        let cells: Vec<(u16, u16, Cell)> = content.map(|(x, y, c)| (x, y, colorless(c))).collect();
+        self.inner.draw(cells.iter().map(|(x, y, c)| (*x, *y, c)))
+    }
+
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        self.inner.append_lines(n)
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.inner.hide_cursor()
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        self.inner.show_cursor()
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        self.inner.get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        self.inner.set_cursor_position(position)
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.inner.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        self.inner.clear_region(clear_type)
+    }
+
+    fn size(&self) -> io::Result<Size> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Backend::flush(&mut self.inner)
+    }
+}
+
+impl<B: Write> Write for ColorSafeBackend<B> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Write::flush(&mut self.inner)
+    }
+}
+
+/// The live TUI's terminal type.
+pub type LiveTerminal = Terminal<ColorSafeBackend<CrosstermBackend<Stdout>>>;
 
 static ACTIVE_TUI: Mutex<Option<ActiveTuiState>> = Mutex::new(None);
 static PANIC_HOOK_ONCE: Once = Once::new();
@@ -148,7 +260,7 @@ fn install_panic_hook_once() {
 /// panics in background supervisor/worker threads from tearing down or corrupting the
 /// alternate screen mid-draw.
 pub struct TerminalGuard {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+    terminal: LiveTerminal,
 }
 
 impl TerminalGuard {
@@ -171,7 +283,7 @@ impl TerminalGuard {
         // keyboard-flag stacks, so the user's shell screen is never touched. Never fails startup.
         push_keyboard_enhancement(&mut stdout, &KEYBOARD_ENHANCEMENT_PUSHED);
 
-        let backend = CrosstermBackend::new(stdout);
+        let backend = ColorSafeBackend::for_crossterm(CrosstermBackend::new(stdout));
         let terminal = match Terminal::new(backend) {
             Ok(t) => t,
             Err(err) => {
@@ -204,7 +316,7 @@ impl TerminalGuard {
         Instant::now()
     }
 
-    pub fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {
+    pub fn terminal_mut(&mut self) -> &mut LiveTerminal {
         &mut self.terminal
     }
 

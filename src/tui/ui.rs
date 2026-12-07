@@ -105,7 +105,7 @@ fn apply_text_selection(frame: &mut Frame, app: &App, hits: &mut HitRegions) {
     }
 }
 
-/// Draws the copy toast right-aligned on the footer row (1-cell right margin), so it never
+/// Draws the copy toast right-aligned on the footer row (1-cell blank right margin), so it never
 /// covers a composer input row. Falls back to a shorter text, then an ellipsized warning,
 /// then nothing when the row is too narrow.
 fn render_toast(frame: &mut Frame, area: Rect, app: &App) {
@@ -134,7 +134,9 @@ fn render_toast(frame: &mut Frame, area: Rect, app: &App) {
         .fg(color)
         .add_modifier(Modifier::REVERSED | Modifier::BOLD);
     let rect = Rect::new(x, area.y, w, 1);
-    frame.render_widget(ratatui::widgets::Clear, rect);
+    // Clear through the right margin too, so the footer hint never peeks out past the toast.
+    let behind = Rect::new(x, area.y, area.right().saturating_sub(x), 1);
+    frame.render_widget(ratatui::widgets::Clear, behind);
     frame.render_widget(Paragraph::new(Line::from(Span::styled(label, style))), rect);
 }
 
