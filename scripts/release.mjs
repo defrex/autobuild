@@ -23,7 +23,7 @@ function printUsage() {
       `Options:\n` +
       `  --dry-run             Preview release changes without modifying files, commits, or tags\n` +
       `  --push                Execute "git push --atomic origin <branch> v<version>" after tagging\n` +
-      `  --branch <name>       Expected release branch (default: main-v2)\n` +
+      `  --branch <name>       Expected release branch (default: main)\n` +
       `  --verify-tag <tag>    Verify <tag> matches Cargo.toml and npm/autobuild/package.json\n` +
       `  --print-version       Print [package].version from Cargo.toml\n` +
       `  --repo-dir <dir>      Repository directory (default: current working directory)\n` +
@@ -41,7 +41,7 @@ function parseArgs(argv) {
     version: null,
     dryRun: false,
     push: false,
-    branch: "main-v2",
+    branch: "main",
     verifyTag: null,
     printVersion: false,
     repoDir: process.cwd(),

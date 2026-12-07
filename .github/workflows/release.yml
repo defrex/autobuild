@@ -5,7 +5,7 @@ on:
     tags:
       - "v2.*"
     branches:
-      - "main-v2"
+      - "main"
     paths:
       - ".github/workflows/release.yml"
       - "scripts/**"
@@ -15,7 +15,7 @@ on:
       - "Cargo.lock"
   pull_request:
     branches:
-      - "main-v2"
+      - "main"
     paths:
       - ".github/workflows/release.yml"
       - "scripts/**"
@@ -95,7 +95,11 @@ jobs:
 
           if [[ "${VERSION}" == *-* ]]; then
             IS_PRERELEASE="true"
-            NPM_TAG="next"
+            if [[ "${VERSION}" == *-beta || "${VERSION}" == *-beta.* ]]; then
+              NPM_TAG="beta"
+            else
+              NPM_TAG="next"
+            fi
           else
             IS_PRERELEASE="false"
             NPM_TAG="latest"

@@ -14,13 +14,14 @@ This repository ships Autobuild 2.0 as a single self-contained Rust binary (`ab`
 ### Key Files
 - `Cargo.toml` — Single version source of truth (`[package].version`), `[profile.release]` (`lto = "thin"`, `strip = true`, `codegen-units = 1`), and `[package.metadata.binstall]` metadata.
 - `npm/autobuild/` — Wrapper package template (`@defrex/autobuild`) containing `bin/ab.js` (Node/Bun launcher resolving the matching platform binary via `require.resolve`), `package.json`, and `README.md`.
-- `scripts/release.mjs` — Cuts a release locally: validates SemVer and clean branch (`main-v2` by default), updates `Cargo.toml` + `Cargo.lock` + `npm/autobuild/package.json`, commits `release: v<version>` (skipped if manifests already match), creates annotated tag `v<version>`, and optionally runs `git push --atomic origin <branch> v<version>`.
+- `scripts/release.mjs` — Cuts a release locally: validates SemVer and clean branch (`main` by default), updates `Cargo.toml` + `Cargo.lock` + `npm/autobuild/package.json`, commits `release: v<version>` (skipped if manifests already match), creates annotated tag `v<version>`, and optionally runs `git push --atomic origin <branch> v<version>`.
 - `scripts/stage-npm-packages.mjs` — Stages publish-ready directories for the 4 platform packages + `@defrex/autobuild` wrapper with exact pinned versions and `0755` binary permissions.
-- `.github/workflows/release.yml` — Triggered on tag pushes matching `v2.*` (plus dry-run checks on `main-v2` pushes/PRs touching release files and `workflow_dispatch`).
+- `.github/workflows/release.yml` — Triggered on tag pushes matching `v2.*` (plus dry-run checks on `main` pushes/PRs touching release files and `workflow_dispatch`).
 
 ### Build & Publish Flow in CI
 1. **`prepare`**: Verifies tag `v<version>` matches `Cargo.toml` and `npm/autobuild/package.json` via `node scripts/release.mjs --verify-tag`. Determines dist-tag:
-   - Versions containing `-` (e.g. `2.0.0-alpha.2`, `2.0.0-rc.1`) → GitHub **prerelease**, npm dist-tag **`next`**.
+   - Beta pre-releases (`-beta` / `-beta.*`, e.g. `2.0.0-beta.1`) → GitHub **prerelease**, npm dist-tag **`beta`**.
+   - Other versions containing `-` (e.g. `2.0.0-alpha.2`, `2.0.0-rc.1`) → GitHub **prerelease**, npm dist-tag **`next`**.
    - Stable versions (e.g. `2.0.0`, `2.1.0`) → GitHub release, npm dist-tag **`latest`**.
 2. **`build-binary`** (4-target matrix):
    - `aarch64-apple-darwin` on `macos-15` → `@defrex/autobuild-darwin-arm64`
@@ -61,7 +62,7 @@ npm restricts bypass-2FA publishing tokens starting **January 2027**. Now that `
 ## 3. Step-by-Step Release Checklist
 
 ### 1. Pre-flight checks
-- Confirm you are on `main-v2` with a clean working tree and no active builds about to merge onto `main-v2`:
+- Confirm you are on `main` with a clean working tree and no active builds about to merge onto `main`:
   ```bash
   git status -s
   cargo run --quiet -- status
@@ -77,7 +78,7 @@ npm restricts bypass-2FA publishing tokens starting **January 2027**. Now that `
   ```
 
 ### 2. Dry-run the version bump & tag
-Pick the next SemVer version (e.g. `2.0.0-alpha.2` for `next`, or `2.0.0` for `latest`) and preview:
+Pick the next SemVer version (e.g. `2.0.0-beta.1` for `beta`, `2.0.0-alpha.2` for `next`, or `2.0.0` for `latest`) and preview:
 ```bash
 node scripts/release.mjs <version> --dry-run
 ```
@@ -86,7 +87,7 @@ node scripts/release.mjs <version> --dry-run
 ```bash
 node scripts/release.mjs <version> --push
 ```
-This updates `Cargo.toml`, `Cargo.lock`, and `npm/autobuild/package.json` (if changed), commits `release: v<version>`, creates annotated tag `v<version>`, and pushes `main-v2` + `v<version>` atomically to `origin`.
+This updates `Cargo.toml`, `Cargo.lock`, and `npm/autobuild/package.json` (if changed), commits `release: v<version>`, creates annotated tag `v<version>`, and pushes `main` + `v<version>` atomically to `origin`.
 
 ### 4. Watch the GitHub Actions Release workflow
 ```bash
@@ -131,14 +132,14 @@ node /tmp/ab-stage-test/autobuild/bin/ab.js --version
 ```
 You can also trigger a full CI dry-run (all 4 targets, no publishing) without tagging via:
 ```bash
-gh workflow run release.yml --repo defrex/autobuild --ref main-v2 -f dry_run=true
+gh workflow run release.yml --repo defrex/autobuild --ref main -f dry_run=true
 ```
 
 ---
 
 ## 5. Troubleshooting & Gotchas
 
-- **Failed CI run before anything published:** If a build job fails before `Create GitHub Release` or `Publish npm packages` runs (confirm via `gh release view` and `npm view`), fix the issue on `main-v2`, delete the unpublished tag locally and remotely (`git tag -d v<ver> && git push origin :refs/tags/v<ver>`), and re-run `node scripts/release.mjs <ver> --push`.
+- **Failed CI run before anything published:** If a build job fails before `Create GitHub Release` or `Publish npm packages` runs (confirm via `gh release view` and `npm view`), fix the issue on `main`, delete the unpublished tag locally and remotely (`git tag -d v<ver> && git push origin :refs/tags/v<ver>`), and re-run `node scripts/release.mjs <ver> --push`.
 - **Never re-tag a version already published to npm:** npm versions are immutable. If a release fails partway through npm publish, re-running the failed workflow job is safe (`publish_if_missing` skips already-published packages); if code needs a fix after publishing, bump to the next version (e.g. `alpha.2`).
 - **Retired GitHub Actions runner labels:** macOS runner images retire periodically (e.g. `macos-14` retired in favor of `macos-15`). If macOS jobs fail immediately with `The configuration '...' is not supported`, update the `os:` field for `darwin-*` in `.github/workflows/release.yml`.
 - **Transient GitHub API 502s in `gh run watch`:** `gh run watch` occasionally exits non-zero on a transient 502 while the workflow is still healthy — check `gh run view <run-id> --repo defrex/autobuild` before assuming failure.

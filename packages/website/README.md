@@ -82,8 +82,7 @@ External links and same-page anchors stay as written. Keep article text in
 Markdown, not in website TypeScript.
 
 Each page's "Edit this page" link points at its source under
-`packages/website/content/` on `main`. Until `main-v2` becomes `main`, those
-links 404, because `main` is still the 1.x tree.
+`packages/website/content/` on `main`.
 
 Build and dev requests discover pages afresh; adding a file requires no website
 registry edit.

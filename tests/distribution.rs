@@ -248,7 +248,7 @@ fn create_isolated_release_repo(initial_version: &str) -> TempDir {
 
     assert_ok(
         &isolated_git(root)
-            .args(["init", "-b", "main-v2"])
+            .args(["init", "-b", "main"])
             .output()
             .expect("git init"),
         "git init",
@@ -419,7 +419,7 @@ fn static_manifests_adr_and_workflow_contract() {
     assert!(wf.contains("cancel-in-progress: ${{ github.ref_type != 'tag' }}"));
     assert!(wf.contains("\"v2.*\""));
     assert!(wf.contains("pull_request:"));
-    assert!(wf.contains("\"main-v2\""));
+    assert!(wf.contains("\"main\""));
     for required_path in [
         ".github/workflows/release.yml",
         "scripts/**",
@@ -571,6 +571,7 @@ fn static_manifests_adr_and_workflow_contract() {
     assert!(wf.contains("npm view"));
     assert!(wf.contains("--provenance"));
     assert!(wf.contains("id-token: write"));
+    assert!(wf.contains("NPM_TAG=\"beta\""));
     assert!(wf.contains("NPM_TAG=\"next\""));
     assert!(wf.contains("NPM_TAG=\"latest\""));
 
@@ -1262,7 +1263,7 @@ fn release_script_dry_run_guards_and_full_cut() {
     assert_ok(&dry_out, "release.mjs --dry-run");
     let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
     assert!(
-        dry_stdout.contains("git push --atomic origin main-v2 v2.0.0-alpha.2"),
+        dry_stdout.contains("git push --atomic origin main v2.0.0-alpha.2"),
         "dry-run output should show exact atomic push command: {dry_stdout}"
     );
     let head_after_dry = String::from_utf8_lossy(
@@ -1328,10 +1329,10 @@ fn release_script_dry_run_guards_and_full_cut() {
     assert!(!branch_out.status.success());
     assert_ok(
         &isolated_git(repo)
-            .args(["checkout", "main-v2"])
+            .args(["checkout", "main"])
             .output()
-            .expect("checkout main-v2"),
-        "checkout main-v2",
+            .expect("checkout main"),
+        "checkout main",
     );
 
     // 5. Full non-dry-run cut (no --push)
@@ -1344,7 +1345,7 @@ fn release_script_dry_run_guards_and_full_cut() {
     assert_ok(&cut_out, "release.mjs cut 2.0.0-alpha.2");
     let cut_stdout = String::from_utf8_lossy(&cut_out.stdout);
     assert!(
-        cut_stdout.contains("git push --atomic origin main-v2 v2.0.0-alpha.2"),
+        cut_stdout.contains("git push --atomic origin main v2.0.0-alpha.2"),
         "cut output should show atomic push command: {cut_stdout}"
     );
 

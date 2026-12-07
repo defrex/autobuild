@@ -1,6 +1,6 @@
 # Autobuild 2.0 configuration
 
-base_branch = "main-v2"
+base_branch = "main"
 
 [director]
 mode = "reactive" # "interactive" | "reactive"
@@ -34,7 +34,7 @@ runner = "codex"
 model = "gpt-6.1-sol"
 
 # Tickets are this repository's GitHub issues, shared with Autobuild 1.x (the
-# `main` branch). The scope label keeps the two installs apart: 2.0 sees only
+# `main-v1` branch). The scope label keeps the two installs apart: 2.0 sees only
 # issues labeled `autobuild-v2` and labels every ticket it files. 1.x has no
 # scope filter, so 2.0 also uses its own state labels (`autobuild:v2-*`); 1.x
 # treats them as triage and never dispatches 2.0 tickets. No create_assignee:
@@ -47,7 +47,7 @@ scope_label = "autobuild-v2"
 repo = "defrex/autobuild"
 state_labels = { icebox = "v2-icebox", ready = "v2-ready", in_progress = "v2-in-progress" }
 
-# Builds land through GitHub pull requests against main-v2; the Director merges
+# Builds land through GitHub pull requests against main; the Director merges
 # verified, CI-green PRs with `ab merge approve`.
 [forge]
 provider = "github"

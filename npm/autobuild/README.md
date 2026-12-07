@@ -8,17 +8,17 @@ Binaries are distributed via platform-specific `optionalDependencies` with **zer
 
 ## Install
 
-During the 2.0 pre-release cycle, install from the `next` dist-tag:
+During the 2.0 beta cycle, install from the `beta` dist-tag:
 
 ```bash
 # Bun
-bun add -D @defrex/autobuild@next
+bun add -D @defrex/autobuild@beta
 
 # npm
-npm i -D @defrex/autobuild@next
+npm i -D @defrex/autobuild@beta
 
 # pnpm
-pnpm add -D @defrex/autobuild@next
+pnpm add -D @defrex/autobuild@beta
 ```
 
 ### Pinning an exact version
@@ -58,7 +58,8 @@ ab init --overwrite-skills
 
 Make sure optional dependencies are enabled when installing (do not pass `--no-optional` or `--omit=optional`). Standalone release tarballs and checksums are also published on [GitHub Releases](https://github.com/defrex/autobuild/releases).
 
-## Dist-tags (`next` vs `latest`)
+## Dist-tags (`beta`, `next`, `latest`)
 
-- Pre-release versions containing a `-` suffix (such as `2.0.0-alpha.1` or `2.0.0-rc.1`) are published under the **`next`** dist-tag so 1.x users on `latest` are unaffected.
+- Beta pre-releases (`-beta` / `-beta.*`, such as `2.0.0-beta.1`) are published under the **`beta`** dist-tag so 1.x users on `latest` are unaffected.
+- Other pre-release versions containing a `-` suffix (such as `2.0.0-alpha.1` or `2.0.0-rc.1`) are published under the **`next`** dist-tag.
 - Stable `2.x.y` releases are published under the **`latest`** dist-tag.

@@ -24,6 +24,6 @@ This directory is the architectural source of truth for Autobuild 2.0, kept sepa
 - **Docs-before-tickets workflow:**
   1. Work through the next milestone or subsystem design with the Director.
   2. Resolve the relevant `[OPEN]` sections in `docs/design/` and record non-obvious trade-offs in `docs/decisions/`.
-  3. Commit the updated docs to `main-v2`.
+  3. Commit the updated docs to `main`.
   4. File implementation tickets referencing the settled sections.
 - **Keep files focused:** Prefer small, subsystem-scoped files over a single monolithic spec so both humans and agents can read only what is relevant to their task.
