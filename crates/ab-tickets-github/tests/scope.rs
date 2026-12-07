@@ -210,6 +210,21 @@ fn s1_list_filters_server_side_and_hides_the_scope_label() {
         assert_eq!(list["tickets"][1]["status"], "ready");
         assert_eq!(list["diagnostics"], json!([]), "skipped silently");
 
+        // `include_closed` filters server-side on the GraphQL issue listing.
+        let vars = t.mock().issue_list_variables();
+        assert_eq!(vars.len(), 1, "{vars:?}");
+        assert_eq!(vars[0]["labels"], json!(["ab-managed"]), "{vars:?}");
+        assert!(
+            t.mock()
+                .requests("GET", &format!("{REPO}/issues"))
+                .iter()
+                .all(|l| l.path != format!("{REPO}/issues")),
+            "no REST listing"
+        );
+
+        // The open listing filters server-side on REST `labels=`.
+        let open = t.ok("ticket.list", json!({}));
+        assert_eq!(ids(&open), vec!["#1", "#3"], "{open}");
         let lists = t.mock().requests("GET", &format!("{REPO}/issues"));
         let listing = lists.iter().find(|l| l.path == format!("{REPO}/issues"));
         assert!(
@@ -274,7 +289,7 @@ fn s2_get_out_of_scope_is_not_found_without_timeline_or_heal() {
         msg.contains("#2 is outside this tracker's scope (missing label `ab-managed`)"),
         "{msg}"
     );
-    assert_eq!(t.mock().graphql_calls(), 0);
+    assert_eq!(t.mock().timeline_graphql_calls(), 0);
     assert!(t.mock().writes().is_empty());
 
     let got = t.ok("ticket.get", json!({"id": "#1"}));
@@ -426,7 +441,7 @@ fn s5_writes_on_out_of_scope_targets_are_refused_before_any_write() {
         assert!(msg.contains("outside this tracker's scope"), "{msg}");
     }
     assert!(t.mock().writes().is_empty());
-    assert_eq!(t.mock().graphql_calls(), 0, "no timeline check");
+    assert_eq!(t.mock().timeline_graphql_calls(), 0, "no timeline check");
 }
 
 // --- S6 watch --------------------------------------------------------------
@@ -645,7 +660,7 @@ fn s7_relations_may_cross_scope_without_writing_the_outside_issue() {
         );
     }
     assert_eq!(
-        m.graphql_calls(),
+        m.timeline_graphql_calls(),
         0,
         "the outside parent is never timeline-checked"
     );
@@ -921,10 +936,14 @@ fn s13_watch_detail_re_read_without_the_label_removes_without_timeline() {
     let shared = w.mock.clone();
     strip_scope_before(&shared, "GET", issue_path(1), 2, 1);
     assert_eq!(w.snapshot_ids(), vec!["#1"]);
-    let graphql = w.mock().graphql_calls();
+    let graphql = w.mock().timeline_graphql_calls();
     let events = w.poll();
     assert_eq!(removed(&events), vec![out_of_scope("#1")], "{events:?}");
-    assert_eq!(w.mock().graphql_calls(), graphql, "no timeline check");
+    assert_eq!(
+        w.mock().timeline_graphql_calls(),
+        graphql,
+        "no timeline check"
+    );
     assert!(w.mock().writes().is_empty(), "no heal");
 }
 

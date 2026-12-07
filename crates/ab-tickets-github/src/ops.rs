@@ -19,7 +19,7 @@ use serde_json::json;
 use crate::assignees::{check_login_form, unassigned_ready_diagnostics};
 use crate::config::{AdapterConfig, ConfigReport};
 use crate::error::AdapterError;
-use crate::github::GitHubRepo;
+use crate::github::{GitHubRepo, IssueListError};
 use crate::ids::{fmt_id, parse_id};
 use crate::mapping::{
     Classified, Issue, ReopenVerdict, ResolvedState, Status, classify, conflict_message,
@@ -41,6 +41,19 @@ fn poll_interval(params: &InitializeParams, env: &dyn EnvSource) -> Duration {
         return Duration::from_millis(ms).max(MIN_TEST_POLL_INTERVAL);
     }
     Duration::from_secs(params.config.poll_interval_seconds.max(1))
+}
+
+/// One issue per number, the **later-read** copy winning, in number order.
+/// A listing should never repeat an issue, but if one does (e.g. a cursor
+/// page boundary moving under a concurrent edit) the projection must see a
+/// single, deterministic version so the emitted ticket and the relations
+/// resolved from the projection's cache agree.
+pub(crate) fn dedup_latest(issues: Vec<Issue>) -> Vec<Issue> {
+    let mut by_number: BTreeMap<u64, Issue> = BTreeMap::new();
+    for issue in issues {
+        by_number.insert(issue.number, issue);
+    }
+    by_number.into_values().collect()
 }
 
 /// Per-session state built at `initialize`. Repository and client failures
@@ -591,12 +604,24 @@ impl Ctx {
             .as_deref()
             .map(Status::parse_param)
             .transpose()?;
-        let state = match status {
-            Some(s) if s.is_closed() => "closed",
-            None if params.include_closed => "all",
-            _ => "open",
+        let (state, graphql_states): (&str, &[&str]) = match status {
+            Some(s) if s.is_closed() => ("closed", &["CLOSED"]),
+            None if params.include_closed => ("all", &["OPEN", "CLOSED"]),
+            _ => ("open", &[]),
         };
-        let issues = gh.list_issues(state, self.scope())?;
+        // Listings with a closed component use the issues-only GraphQL
+        // connection: REST `state=all|closed` also pages through every closed
+        // pull request. Open listings (few PRs; the watch's path) stay REST.
+        let issues = if graphql_states.is_empty() {
+            gh.list_issues(state, self.scope())?
+        } else {
+            match gh.list_issues_graphql(graphql_states, self.scope()) {
+                Ok(issues) => issues,
+                Err(IssueListError::Unsupported) => gh.list_issues(state, self.scope())?,
+                Err(IssueListError::Fail(e)) => return Err(e),
+            }
+        };
+        let issues = dedup_latest(issues);
         // `ready_assignee` filters only ready listings; unfiltered listings
         // stay complete because they feed the mirror.
         let ready_login = match (status, &self.cfg.ready_assignee) {
@@ -834,6 +859,25 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn dedup_latest_keeps_the_later_read_in_number_order() {
+        let issue = |n: u64, title: &str| Issue {
+            number: n,
+            title: title.into(),
+            state: "closed".into(),
+            ..Issue::default()
+        };
+        let got = dedup_latest(vec![
+            issue(3, "three"),
+            issue(1, "one (first read)"),
+            issue(2, "two"),
+            issue(1, "one (second read)"),
+        ]);
+        let got: Vec<(u64, &str)> = got.iter().map(|i| (i.number, i.title.as_str())).collect();
+        assert_eq!(got, [(1, "one (second read)"), (2, "two"), (3, "three")]);
+        assert!(dedup_latest(Vec::new()).is_empty());
     }
 
     #[test]

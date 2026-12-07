@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 
 use ab_github::{
-    Clock, EtagCache, GitHubApiError, GitHubClient, Guarded, Method, RepoSlug, RestRequest,
-    encode_path_segment,
+    Clock, EtagCache, GitHubApiError, GitHubClient, Guarded, InvalidRequestReason, MAX_PAGES,
+    Method, RepoSlug, RestRequest, encode_path_segment,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::config::StateLabels;
 use crate::error::AdapterError;
 use crate::ids::fmt_id;
-use crate::mapping::{Issue, TimelineNode};
+use crate::mapping::{Issue, TimelineNode, graphql_issue_to_rest};
 
 /// Color for labels the adapter creates on demand.
 pub const STATE_LABEL_COLOR: &str = "5319e7";
@@ -24,6 +24,62 @@ const REOPEN_TIMELINE_QUERY: &str = "query($owner: String!, $name: String!, $num
 repository(owner: $owner, name: $name) { issue(number: $number) { \
 timelineItems(last: 100, itemTypes: [REOPENED_EVENT, LABELED_EVENT]) { \
 nodes { __typename ... on LabeledEvent { label { name } } } } } } }";
+
+/// The issues-only listing (`ab ticket list --all` and closed statuses).
+/// `repository.issues` never returns pull requests, unlike REST
+/// `GET /issues`. Labels are requested in `CREATED_AT` order, the order REST
+/// serves them in (verified empirically; GraphQL's documented default made
+/// explicit). Every selected field is validated by
+/// [`graphql_issue_to_rest`].
+pub const ISSUE_LIST_QUERY: &str = "query AbIssueList($owner: String!, $name: String!, \
+$cursor: String, $states: [IssueState!], $labels: [String!]) { \
+repository(owner: $owner, name: $name) { \
+issues(first: 100, after: $cursor, states: $states, filterBy: {labels: $labels}, \
+orderBy: {field: CREATED_AT, direction: ASC}) { \
+pageInfo { hasNextPage endCursor } \
+nodes { number databaseId title body state stateReason createdAt updatedAt url \
+repository { nameWithOwner } \
+labels(first: 100, orderBy: {field: CREATED_AT, direction: ASC}) { totalCount nodes { name } } \
+assignees(first: 20) { totalCount nodes { login } } \
+parent { number repository { nameWithOwner } } \
+subIssuesSummary { total } \
+issueDependenciesSummary { blockedBy totalBlockedBy } } } } }";
+
+/// GraphQL static-validation codes meaning the server's schema cannot run
+/// [`ISSUE_LIST_QUERY`] (e.g. an older GHES without sub-issues or
+/// dependencies).
+const SCHEMA_UNSUPPORTED_CODES: [&str; 3] =
+    ["undefinedField", "argumentNotAccepted", "undefinedType"];
+
+/// Why [`GitHubRepo::list_issues_graphql`] produced no listing.
+#[derive(Debug)]
+pub enum IssueListError {
+    /// The server's GraphQL schema rejects the query; the caller falls back
+    /// to the REST listing.
+    Unsupported,
+    /// Anything else (rate limit, auth, HTTP, malformed response, …):
+    /// propagated, never a fallback.
+    Fail(AdapterError),
+}
+
+/// Whether `e` is a static schema-validation failure and nothing else: a
+/// GraphQL error response with no `data` whose every error has no `type`
+/// and an `extensions.code` in [`SCHEMA_UNSUPPORTED_CODES`]. Rate limits,
+/// auth and HTTP errors, typed errors (`NOT_FOUND`, `FORBIDDEN`, …),
+/// partial data and unclassifiable errors are all `false`.
+pub fn is_schema_unsupported(e: &GitHubApiError) -> bool {
+    let GitHubApiError::GraphQl(f) = e else {
+        return false;
+    };
+    f.data().is_none()
+        && !f.errors().is_empty()
+        && f.errors().iter().all(|err| {
+            err.kind().is_none()
+                && err
+                    .code()
+                    .is_some_and(|c| SCHEMA_UNSUPPORTED_CODES.contains(&c.as_str()))
+        })
+}
 
 /// The token's role flags from `GET /repos/{o}/{r}`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -187,6 +243,94 @@ impl<'a> GitHubRepo<'a> {
             .into_iter()
             .map(|v| self.decode_issue(v))
             .collect()
+    }
+
+    /// Every issue (never a pull request) in `states` (GraphQL `IssueState`
+    /// values), via [`ISSUE_LIST_QUERY`], oldest first. With `scope`, only
+    /// issues carrying that label (filtered server-side, case-insensitive).
+    ///
+    /// Fails closed: a missing repository, a malformed page or node, a
+    /// pagination cursor that does not advance and more than
+    /// [`MAX_PAGES`] pages are all errors, never a partial listing. A node
+    /// with more labels or assignees than returned is re-read over REST
+    /// (omitted if that read finds it gone).
+    pub fn list_issues_graphql(
+        &self,
+        states: &[&str],
+        scope: Option<&str>,
+    ) -> Result<Vec<Issue>, IssueListError> {
+        let bad = |m: String| {
+            IssueListError::Fail(AdapterError::upstream(format!(
+                "unexpected GitHub GraphQL issue listing for {}: {m}",
+                self.slug
+            )))
+        };
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut sent: HashSet<String> = HashSet::new();
+        for _ in 0..MAX_PAGES {
+            let vars = json!({
+                "owner": self.slug.owner(),
+                "name": self.slug.name(),
+                "cursor": cursor,
+                "states": states,
+                "labels": scope.map(|sc| vec![sc]),
+            });
+            let data = match self.api().graphql(ISSUE_LIST_QUERY, vars) {
+                Ok(d) => d,
+                Err(e) if is_schema_unsupported(&e) => return Err(IssueListError::Unsupported),
+                Err(e) => return Err(IssueListError::Fail(self.map(&e))),
+            };
+            let issues = match data.get("repository") {
+                Some(Value::Object(repo)) => repo
+                    .get("issues")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| bad("`repository.issues` is missing or not an object".into()))?,
+                _ => return Err(bad("no repository in the response".into())),
+            };
+            let page_info = issues
+                .get("pageInfo")
+                .and_then(Value::as_object)
+                .ok_or_else(|| bad("`pageInfo` is missing or not an object".into()))?;
+            let has_next = page_info
+                .get("hasNextPage")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| bad("`pageInfo.hasNextPage` is missing or not a boolean".into()))?;
+            let nodes = issues
+                .get("nodes")
+                .and_then(Value::as_array)
+                .ok_or_else(|| bad("`nodes` is missing or not an array".into()))?;
+            for node in nodes {
+                if node.is_null() {
+                    return Err(bad("a null issue node".into()));
+                }
+                let g = graphql_issue_to_rest(node).map_err(bad)?;
+                if g.overflow {
+                    if let Some(i) = self.get_issue(g.number).map_err(IssueListError::Fail)? {
+                        out.push(i);
+                    }
+                } else {
+                    out.push(self.decode_issue(g.rest).map_err(IssueListError::Fail)?);
+                }
+            }
+            if !has_next {
+                return Ok(out);
+            }
+            let next = page_info
+                .get("endCursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .filter(|c| !sent.contains(*c))
+                .ok_or_else(|| bad("GitHub GraphQL pagination did not advance".into()))?
+                .to_string();
+            sent.insert(next.clone());
+            cursor = Some(next);
+        }
+        Err(IssueListError::Fail(self.map(
+            &GitHubApiError::InvalidRequest {
+                reason: InvalidRequestReason::TooManyPages { limit: MAX_PAGES },
+            },
+        )))
     }
 
     /// `GET /search/issues?q=…&per_page=…`: one unconditional page in

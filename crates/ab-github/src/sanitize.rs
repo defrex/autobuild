@@ -298,6 +298,32 @@ impl fmt::Display for GraphQlKind {
     }
 }
 
+/// A GraphQL error `extensions.code` (e.g. `undefinedField`), retained only
+/// if it passes the secret check and is 1-64 ASCII alphanumerics starting
+/// with a letter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphQlCode(String);
+
+impl GraphQlCode {
+    pub(crate) fn parse(raw: &str, s: &Sanitizer) -> Option<Self> {
+        let raw = s.typed(raw)?;
+        let ok = (1..=64).contains(&raw.len())
+            && raw.as_bytes()[0].is_ascii_alphabetic()
+            && raw.bytes().all(|b| b.is_ascii_alphanumeric());
+        ok.then(|| Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for GraphQlCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// A GitHub `documentation_url`: `https` on `docs.github.com` or
 /// `github.com`, no userinfo, no `%`, no control characters, at most 300
 /// chars, and passing the secret check. Discarded (never scrubbed) otherwise.
@@ -471,6 +497,21 @@ mod tests {
 
         assert!(GraphQlKind::parse("RATE_LIMITED", &s).is_some());
         assert!(GraphQlKind::parse("rate_limited", &empty).is_none());
+
+        assert_eq!(
+            GraphQlCode::parse("undefinedField", &s).map(|c| c.as_str().to_owned()),
+            Some("undefinedField".to_owned())
+        );
+        assert!(GraphQlCode::parse("argumentNotAccepted", &empty).is_some());
+        assert!(GraphQlCode::parse("", &empty).is_none());
+        assert!(GraphQlCode::parse("1field", &empty).is_none());
+        assert!(GraphQlCode::parse("undefined_field", &empty).is_none());
+        assert!(GraphQlCode::parse("undefined field", &empty).is_none());
+        assert!(GraphQlCode::parse(&"a".repeat(65), &empty).is_none());
+        assert!(GraphQlCode::parse(&"a".repeat(64), &empty).is_some());
+        // A grammatical code that is a fragment of a known secret is dropped.
+        assert!(GraphQlCode::parse("Zq9SECRETzq9", &empty).is_some());
+        assert!(GraphQlCode::parse("Zq9SECRETzq9", &s).is_none());
     }
 
     #[test]
