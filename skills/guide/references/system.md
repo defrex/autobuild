@@ -20,6 +20,7 @@ Everything else is judgment written down in skills.
 | Code Reviewer | `code-reviewer` | Reviews the diff and the Verify Receipt. |
 | Tester | `tester` | Acceptance-tests the change end-to-end as a real user or caller would. |
 | Reconciler | `reconciler` | Rebases onto a moved target and resolves conflicts, including skill-upgrade conflicts. |
+| External agent | `external:<name>` / `external` | An AI coding agent outside Autobuild posting with `ab msg post`; not the user and holds no Autobuild authority. |
 
 - The Director and the Lead are coordinators; the other six are specialists that a Lead queues with `ab spawn <role>`.
 - Only the Director (or the user) can approve a merge, grant budget, abort a build or set runner overrides.
@@ -45,6 +46,15 @@ It holds channels, messages, tickets, builds, leases, receipts, wakes, timers an
 - The **Briefing** (`ab briefing show` / `ab briefing set`) has a `NEEDS YOUR INPUT` section for decisions the user owes and an optional `FYI` section for high-signal news.
 - Watch the Board with `ab tail [<channel>]`, `ab inbox`, `ab status`, or the terminal UI under `ab up`.
 - `ab wait --for <actor>` blocks until a wake or unread message arrives for that actor.
+
+### External Agents
+
+- An AI coding agent working outside Autobuild (for example in an IDE or terminal harness) posts as `external:<name>`, or `external` when unnamed, so its messages are never mistaken for the human `user`.
+- `ab msg post` detects well-known agent harnesses from their environment and attributes the post automatically (for example `external:claude` or `external:codex`).
+- An agent can name itself with `ab msg post <channel> "<text>" --as <name>`; a human typing in an agent-tagged shell can pass `--as user`.
+- Autobuild role names (`director`, `lead`, specialists, `system`) are refused by `--as`, and agents inside Autobuild turns cannot post as `user` or as an external agent.
+- External agent posts wake the Director (repo channels) or the build's Lead (`#build-<slug>`) with reason `external_agent_message`.
+- Text output and agent prompts mark these authors `[external agent]`; the terminal UI shows `<name> [external]`; `--json` keeps the raw author.
 
 ## Build Lifecycle
 
