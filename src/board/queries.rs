@@ -3137,14 +3137,48 @@ impl Board {
     }
 
     pub fn set_cursor(&mut self, actor: &str, channel_id: &str, last_id: i64) -> Result<()> {
-        let cid = normalize_channel_id(channel_id);
         let tx = self.write_tx()?;
+        Self::set_cursor_tx(&tx, actor, channel_id, last_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Moves `actor`'s read cursor on `channel_id` forward to `last_id`; never backwards, so a
+    /// stale snapshot cannot regress a cursor that was advanced concurrently.
+    fn set_cursor_tx(
+        tx: &rusqlite::Transaction<'_>,
+        actor: &str,
+        channel_id: &str,
+        last_id: i64,
+    ) -> Result<()> {
+        let cid = normalize_channel_id(channel_id);
         tx.execute(
             "INSERT INTO actor_cursors (actor, channel_id, last_read_message_id)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(actor, channel_id) DO UPDATE SET last_read_message_id = MAX(last_read_message_id, excluded.last_read_message_id)",
             params![actor, cid, last_id],
         )?;
+        Ok(())
+    }
+
+    /// The `ab inbox --ack` / `ab wait --ack` commit: completes `wake_ids` and advances `actor`'s
+    /// read cursors (`(channel, last_read_id)`, with [`Self::set_cursor`] semantics) in one
+    /// `IMMEDIATE` transaction, so a failure leaves neither half applied.
+    pub fn ack_wakes_and_cursors(
+        &mut self,
+        actor: &str,
+        wake_ids: &[i64],
+        cursors: &[(String, i64)],
+    ) -> Result<()> {
+        if wake_ids.is_empty() && cursors.is_empty() {
+            return Ok(());
+        }
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        Self::complete_wakes_tx(&tx, wake_ids, &now)?;
+        for (channel_id, last_id) in cursors {
+            Self::set_cursor_tx(&tx, actor, channel_id, *last_id)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -7559,5 +7593,57 @@ Unquoted prose @lead:recovered\r\n";
             assert!(!out.intake_announced, "{id} must not re-announce");
         }
         assert_eq!(intake_count(&board), before);
+    }
+
+    fn wake_status(board: &Board, id: i64) -> String {
+        board
+            .conn()
+            .query_row("SELECT status FROM wakes WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn ack_wakes_and_cursors_commits_both_and_never_regresses_a_cursor() {
+        let (_dir, mut board) = temp_board();
+        let w = board
+            .enqueue_wake("director", "mention", Some("general"), None)
+            .unwrap();
+        // A concurrent reader already moved #intake past the snapshot being acked.
+        board.set_cursor("director", "intake", 10).unwrap();
+        board
+            .ack_wakes_and_cursors(
+                "director",
+                &[w.id],
+                &[("#general".into(), 7), ("intake".into(), 5)],
+            )
+            .unwrap();
+        assert_eq!(wake_status(&board, w.id), "done");
+        // Channel IDs are normalized like `set_cursor`.
+        assert_eq!(board.get_cursor("director", "general").unwrap(), 7);
+        assert_eq!(board.get_cursor("director", "intake").unwrap(), 10);
+    }
+
+    #[test]
+    fn ack_wakes_and_cursors_rolls_back_wakes_when_a_cursor_write_fails() {
+        let (_dir, mut board) = temp_board();
+        let w = board
+            .enqueue_wake("director", "mention", Some("general"), None)
+            .unwrap();
+        board
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_cursor BEFORE INSERT ON actor_cursors
+                 BEGIN SELECT RAISE(ABORT, 'cursor write failed'); END;",
+            )
+            .unwrap();
+        let err = board
+            .ack_wakes_and_cursors("director", &[w.id], &[("general".into(), 3)])
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("cursor write failed"),
+            "{err:#}"
+        );
+        assert_eq!(wake_status(&board, w.id), "pending", "no half ack");
+        assert_eq!(board.get_cursor("director", "general").unwrap(), 0);
     }
 }

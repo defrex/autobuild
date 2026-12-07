@@ -137,9 +137,18 @@ pub struct WaitResponse {
     pub timed_out: bool,
     pub wakes: Vec<Wake>,
     pub unread: Vec<InboxChannel>,
-    /// Wakes completed by `ab wait --ack` (ADR 019 §3); omitted when nothing was acknowledged.
+    /// Wakes `ab wait --ack` acknowledges (ADR 019 §3), filled from the snapshot before output is
+    /// written and committed after it; omitted when nothing is acknowledged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acked_wake_ids: Vec<i64>,
+}
+
+/// What an `ab inbox --ack` / `ab wait --ack` commits once its output is written: the wakes to
+/// complete and the `(repo channel, last_read_id)` cursor moves for the target.
+#[derive(Debug, Default)]
+struct AckPlan {
+    wake_ids: Vec<i64>,
+    cursors: Vec<(String, i64)>,
 }
 
 /// Groups messages by channel in first-appearance order.
@@ -836,23 +845,44 @@ impl Service {
     /// `ab inbox`: unread repo-channel messages plus pending wakes (and the messages they
     /// reference) for `actor` (default: the caller). External agent targets are wake-only
     /// (ADR 019 §2); `ack` completes the returned wakes and, for cursor-based targets, advances
-    /// the repo-channel read cursors.
+    /// the repo-channel read cursors. Equivalent to [`Self::inbox_then_ack`] with no output.
     pub fn inbox(&self, actor: Option<&str>, ack: bool) -> Result<InboxResponse> {
-        let target = self.resolve_board_target(actor, false, ack)?;
-        let mut board = self.open_board()?;
-        Self::inbox_for_target(&mut board, &target, ack)
+        self.inbox_then_ack(actor, ack, &mut |_| Ok(()))
     }
 
-    fn inbox_for_target(board: &mut Board, target: &str, ack: bool) -> Result<InboxResponse> {
+    /// [`Self::inbox`] that hands the read-only snapshot to `emit` (the CLI writes and flushes
+    /// its output there) and commits the `ack` only after `emit` succeeds. When `emit` fails,
+    /// its error is returned and nothing is acknowledged: wakes stay pending and cursors stay put.
+    pub fn inbox_then_ack(
+        &self,
+        actor: Option<&str>,
+        ack: bool,
+        emit: &mut dyn FnMut(&InboxResponse) -> Result<()>,
+    ) -> Result<InboxResponse> {
+        let target = self.resolve_board_target(actor, false, ack)?;
+        let mut board = self.open_board()?;
+        let (inbox, plan) = Self::inbox_for_target(&board, &target)?;
+        emit(&inbox)?;
+        if ack {
+            Self::commit_ack(&mut board, &target, &plan)?;
+        }
+        Ok(inbox)
+    }
+
+    /// Read-only inbox snapshot for `target`, plus the [`AckPlan`] an `ab inbox --ack` commits:
+    /// every returned wake, and each repo channel's cursor moved to its newest raw message
+    /// (including the target's own, which the snapshot filters out).
+    fn inbox_for_target(board: &Board, target: &str) -> Result<(InboxResponse, AckPlan)> {
         if crate::board::is_external_agent_actor(target) {
-            return Self::external_inbox(board, target, ack);
+            return Self::external_inbox(board, target);
         }
         let mut unread = Vec::new();
+        let mut cursors = Vec::new();
         for &ch in REPO_CHANNELS {
             let cursor = board.get_cursor(target, ch)?;
             let raw_msgs = board.read_messages(Some(ch), None, Some(cursor), 100)?;
-            if ack && let Some(last) = raw_msgs.last() {
-                board.set_cursor(target, ch, last.id)?;
+            if let Some(last) = raw_msgs.last() {
+                cursors.push((ch.to_string(), last.id));
             }
             let msgs: Vec<Message> = raw_msgs
                 .into_iter()
@@ -869,58 +899,84 @@ impl Service {
         let extra_wake_msgs =
             board.cross_channel_wake_messages(&pending_wakes, target, REPO_CHANNELS)?;
         unread.extend(group_by_channel(extra_wake_msgs));
-        if ack && !pending_wakes.is_empty() {
-            let ids: Vec<i64> = pending_wakes.iter().map(|w| w.id).collect();
-            board.complete_wakes(&ids)?;
-        }
-        Ok(InboxResponse {
-            actor: target.to_string(),
-            unread,
-            pending_wakes,
-        })
+        let plan = AckPlan {
+            wake_ids: pending_wakes.iter().map(|w| w.id).collect(),
+            cursors,
+        };
+        Ok((
+            InboxResponse {
+                actor: target.to_string(),
+                unread,
+                pending_wakes,
+            },
+            plan,
+        ))
     }
 
     /// Wake-only inbox for an `external` / `external:<name>` target (ADR 019 §2): its pending
     /// wakes and the messages they reference in any channel (repo channels included). Repo-channel
     /// backlog is ignored and read cursors are never read or moved.
-    fn external_inbox(board: &mut Board, target: &str, ack: bool) -> Result<InboxResponse> {
+    fn external_inbox(board: &Board, target: &str) -> Result<(InboxResponse, AckPlan)> {
         let pending_wakes = board.list_pending_wakes(Some(target))?;
         let msgs = board.cross_channel_wake_messages(&pending_wakes, target, &[])?;
-        if ack && !pending_wakes.is_empty() {
-            let ids: Vec<i64> = pending_wakes.iter().map(|w| w.id).collect();
-            board.complete_wakes(&ids)?;
-        }
-        Ok(InboxResponse {
-            actor: target.to_string(),
-            unread: group_by_channel(msgs),
-            pending_wakes,
-        })
+        let plan = AckPlan {
+            wake_ids: pending_wakes.iter().map(|w| w.id).collect(),
+            cursors: Vec::new(),
+        };
+        Ok((
+            InboxResponse {
+                actor: target.to_string(),
+                unread: group_by_channel(msgs),
+                pending_wakes,
+            },
+            plan,
+        ))
+    }
+
+    /// Commits an [`AckPlan`] in one transaction (see [`Board::ack_wakes_and_cursors`]).
+    fn commit_ack(board: &mut Board, target: &str, plan: &AckPlan) -> Result<()> {
+        board.ack_wakes_and_cursors(target, &plan.wake_ids, &plan.cursors)
     }
 
     /// `ab wait`: blocks until `target` (default: the caller, see
     /// [`Self::resolve_board_target`]) has a pending wake or, for cursor-based targets, unread
-    /// repo-channel messages. `timeout: None` waits with no deadline.
-    ///
-    /// With `ack`, exactly the returned wakes are completed by ID (wakes enqueued after the
-    /// snapshot stay pending) and cursor-based targets advance their repo-channel cursors to the
-    /// newest returned message, so the next wait blocks again. The ack commits before the caller
-    /// prints the response: a process killed in that (microsecond) window loses that one
-    /// notification, which is accepted.
+    /// repo-channel messages. `timeout: None` waits with no deadline. Equivalent to
+    /// [`Self::wait_then_ack`] with no output.
     pub fn wait_for(
         &self,
         target: Option<&str>,
         timeout: Option<Duration>,
         ack: bool,
     ) -> Result<WaitResponse> {
-        self.wait_for_inner(target, timeout, ack, &mut |_| Ok(()))
+        self.wait_then_ack(target, timeout, ack, &mut |_| Ok(()))
     }
 
-    /// [`Self::wait_for`] with a test seam that runs between the snapshot and the ack.
+    /// [`Self::wait_for`] that hands the response to `emit` exactly once (timeouts included) and
+    /// commits the `ack` only after `emit` succeeds, so a wake is never acknowledged unless its
+    /// output was written. When `emit` fails, its error is returned and nothing is acknowledged.
+    ///
+    /// With `ack`, exactly the returned wakes are completed by ID (wakes enqueued after the
+    /// snapshot stay pending) and cursor-based targets advance their repo-channel cursors to the
+    /// newest returned message, so the next wait blocks again. Wake and cursor updates commit in
+    /// one transaction. `acked_wake_ids` is filled from the snapshot before `emit`: the wakes this
+    /// call acknowledges once its output is written; `Ok` means the ack committed.
+    pub fn wait_then_ack(
+        &self,
+        target: Option<&str>,
+        timeout: Option<Duration>,
+        ack: bool,
+        emit: &mut dyn FnMut(&WaitResponse) -> Result<()>,
+    ) -> Result<WaitResponse> {
+        self.wait_for_inner(target, timeout, ack, emit, &mut |_| Ok(()))
+    }
+
+    /// [`Self::wait_then_ack`] with a test seam that runs after `emit` and before the ack.
     fn wait_for_inner(
         &self,
         target: Option<&str>,
         timeout: Option<Duration>,
         ack: bool,
+        emit: &mut dyn FnMut(&WaitResponse) -> Result<()>,
         before_ack: &mut dyn FnMut(&mut Board) -> Result<()>,
     ) -> Result<WaitResponse> {
         let target = self.resolve_board_target(target, true, ack)?;
@@ -928,46 +984,52 @@ impl Service {
         let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             let mut board = self.open_board()?;
-            let inbox = Self::inbox_for_target(&mut board, &target, false)?;
+            let (inbox, _) = Self::inbox_for_target(&board, &target)?;
             let fired = if wake_only {
                 !inbox.pending_wakes.is_empty()
             } else {
                 !inbox.pending_wakes.is_empty() || !inbox.unread.is_empty()
             };
             if fired {
-                let mut acked_wake_ids = Vec::new();
+                let mut plan = AckPlan::default();
                 if ack {
-                    before_ack(&mut board)?;
-                    acked_wake_ids = inbox.pending_wakes.iter().map(|w| w.id).collect();
-                    board.complete_wakes(&acked_wake_ids)?;
+                    plan.wake_ids = inbox.pending_wakes.iter().map(|w| w.id).collect();
                     if !wake_only {
                         for ch in &inbox.unread {
                             if !REPO_CHANNELS.contains(&ch.channel_id.as_str()) {
                                 continue;
                             }
                             if let Some(max) = ch.messages.iter().map(|m| m.id).max() {
-                                board.set_cursor(&target, &ch.channel_id, max)?;
+                                plan.cursors.push((ch.channel_id.clone(), max));
                             }
                         }
                     }
                 }
-                return Ok(WaitResponse {
-                    actor: target,
+                let res = WaitResponse {
+                    actor: target.clone(),
                     timed_out: false,
                     wakes: inbox.pending_wakes,
                     unread: inbox.unread,
-                    acked_wake_ids,
-                });
+                    acked_wake_ids: plan.wake_ids.clone(),
+                };
+                emit(&res)?;
+                if ack {
+                    before_ack(&mut board)?;
+                    Self::commit_ack(&mut board, &target, &plan)?;
+                }
+                return Ok(res);
             }
             drop(board);
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Ok(WaitResponse {
+                let res = WaitResponse {
                     actor: target,
                     timed_out: true,
                     wakes: Vec::new(),
                     unread: Vec::new(),
                     acked_wake_ids: Vec::new(),
-                });
+                };
+                emit(&res)?;
+                return Ok(res);
             }
             thread::sleep(Duration::from_millis(300));
         }
@@ -4012,15 +4074,21 @@ mod tests {
             let claude = svc(&dir, "external:claude");
             let mut late = None;
             let res = claude
-                .wait_for_inner(None, short(), true, &mut |b: &mut Board| {
-                    // A mention lands between the snapshot and the ack.
-                    b.post_message("general", None, "director", "@external:claude late", &[])?;
-                    late = b
-                        .list_pending_wakes(Some("external:claude"))?
-                        .last()
-                        .map(|w| w.id);
-                    Ok(())
-                })
+                .wait_for_inner(
+                    None,
+                    short(),
+                    true,
+                    &mut |_| Ok(()),
+                    &mut |b: &mut Board| {
+                        // A mention lands between the snapshot and the ack.
+                        b.post_message("general", None, "director", "@external:claude late", &[])?;
+                        late = b
+                            .list_pending_wakes(Some("external:claude"))?
+                            .last()
+                            .map(|w| w.id);
+                        Ok(())
+                    },
+                )
                 .unwrap();
             let returned: Vec<i64> = res.wakes.iter().map(|w| w.id).collect();
             assert_eq!(returned.len(), 2);
@@ -4036,6 +4104,155 @@ mod tests {
             assert_eq!(pending, vec![late], "the late wake must stay pending");
             let next = claude.wait_for(None, short(), true).unwrap();
             assert_eq!(next.acked_wake_ids, vec![late]);
+        }
+
+        fn broken_pipe() -> anyhow::Error {
+            std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()
+        }
+
+        fn pending_ids(dir: &TempDir, target: &str) -> Vec<i64> {
+            board(dir)
+                .list_pending_wakes(Some(target))
+                .unwrap()
+                .iter()
+                .map(|w| w.id)
+                .collect()
+        }
+
+        #[test]
+        fn wait_ack_does_not_commit_when_emit_fails() {
+            let dir = repo();
+            post(&dir, "general", "user", "@external:claude ping");
+            let claude = svc(&dir, "external:claude");
+            let wakes = pending_ids(&dir, "external:claude");
+            assert_eq!(wakes.len(), 1);
+            let before = snapshot(&dir);
+            let mut calls = 0;
+            let err = claude
+                .wait_then_ack(None, short(), true, &mut |_| {
+                    calls += 1;
+                    Err(broken_pipe())
+                })
+                .unwrap_err();
+            assert_eq!(calls, 1);
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(std::io::ErrorKind::BrokenPipe)
+            );
+            assert_eq!(snapshot(&dir), before, "nothing acknowledged");
+            let next = claude.wait_for(None, short(), true).unwrap();
+            assert_eq!(next.acked_wake_ids, wakes, "the wake is delivered again");
+        }
+
+        #[test]
+        fn cursor_wait_ack_does_not_commit_when_emit_fails() {
+            let dir = repo();
+            post(&dir, "general", "user", "one");
+            let last = post(&dir, "general", "user", "@director two");
+            let director = svc(&dir, "director");
+            let before = snapshot(&dir);
+            assert!(!pending_ids(&dir, "director").is_empty());
+            assert!(
+                director
+                    .wait_then_ack(Some("director"), short(), true, &mut |_| Err(broken_pipe()))
+                    .is_err()
+            );
+            assert_eq!(snapshot(&dir), before, "cursors and wakes untouched");
+            assert_eq!(board(&dir).get_cursor("director", "general").unwrap(), 0);
+            // Timeouts emit too, and an emit failure there is still an error.
+            let res = director.wait_for(Some("director"), short(), true).unwrap();
+            assert!(!res.timed_out);
+            assert_eq!(board(&dir).get_cursor("director", "general").unwrap(), last);
+            assert!(
+                director
+                    .wait_then_ack(Some("director"), short(), true, &mut |r| {
+                        assert!(r.timed_out);
+                        Err(broken_pipe())
+                    })
+                    .is_err()
+            );
+        }
+
+        #[test]
+        fn inbox_ack_does_not_commit_when_emit_fails() {
+            let dir = repo();
+            post(&dir, "general", "user", "hello @director");
+            post(&dir, "general", "user", "@external:claude ping");
+            for target in ["director", "external:claude"] {
+                let actor = svc(&dir, target);
+                let wakes = pending_ids(&dir, target);
+                assert!(!wakes.is_empty(), "{target}");
+                let before = snapshot(&dir);
+                let mut seen = Vec::new();
+                let err = actor
+                    .inbox_then_ack(None, true, &mut |r| {
+                        seen = r.pending_wakes.iter().map(|w| w.id).collect();
+                        Err(broken_pipe())
+                    })
+                    .unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<std::io::Error>()
+                        .map(std::io::Error::kind),
+                    Some(std::io::ErrorKind::BrokenPipe)
+                );
+                assert_eq!(seen, wakes, "{target}");
+                assert_eq!(snapshot(&dir), before, "{target}: nothing acknowledged");
+                let inbox = actor.inbox(None, false).unwrap();
+                assert_eq!(inbox.pending_wakes.len(), wakes.len(), "{target}");
+                assert!(!inbox.unread.is_empty(), "{target}");
+            }
+        }
+
+        #[test]
+        fn emit_runs_before_ack() {
+            let dir = repo();
+            post(&dir, "general", "user", "@external:claude one");
+            post(&dir, "general", "user", "hello @director");
+            let claude = svc(&dir, "external:claude");
+            let res = claude
+                .wait_then_ack(None, short(), true, &mut |r| {
+                    assert_eq!(r.acked_wake_ids.len(), 1);
+                    assert_eq!(pending_ids(&dir, "external:claude"), r.acked_wake_ids);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(pending_ids(&dir, "external:claude").is_empty());
+            assert_eq!(res.acked_wake_ids.len(), 1);
+
+            let director = svc(&dir, "director");
+            director
+                .inbox_then_ack(None, true, &mut |r| {
+                    let ids: Vec<i64> = r.pending_wakes.iter().map(|w| w.id).collect();
+                    assert_eq!(pending_ids(&dir, "director"), ids);
+                    assert_eq!(board(&dir).get_cursor("director", "general").unwrap(), 0);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(pending_ids(&dir, "director").is_empty());
+            assert!(board(&dir).get_cursor("director", "general").unwrap() > 0);
+        }
+
+        #[test]
+        fn slow_emit_never_regresses_a_concurrently_advanced_cursor() {
+            let dir = repo();
+            let first = post(&dir, "general", "user", "one");
+            let director = svc(&dir, "director");
+            let mut newer = 0;
+            director
+                .wait_then_ack(Some("director"), short(), true, &mut |r| {
+                    assert_eq!(r.unread[0].messages.last().unwrap().id, first);
+                    // Another reader acks a newer message while this output is being written.
+                    newer = post(&dir, "general", "user", "two");
+                    board(&dir).set_cursor("director", "general", newer)?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(newer > first);
+            assert_eq!(
+                board(&dir).get_cursor("director", "general").unwrap(),
+                newer
+            );
         }
 
         #[test]
