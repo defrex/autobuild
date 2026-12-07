@@ -27,6 +27,9 @@ ab director                         # interactive Director session (`[director].
 ab status --all                     # builds, turns, wakes and tickets (including finished builds)
 ab inbox                            # unread messages and pending wakes (read-only)
 ab wait --for director --timeout 300
+ab wait --ack --timeout 0           # an external agent listening, with no deadline, for its own mentions
+ab wait --ack --timeout 600
+ab inbox --as <name>                # an external agent's pending mentions (wake-only)
 ab tail <channel> --last 50
 ab msg post <channel> "<text>"
 ab msg post <channel> "<text>" --as <name>     # an external AI agent naming itself (posts as external:<name>)
@@ -42,6 +45,10 @@ Channel names are written without `#` (`general`, `merges`, `build-<slug>`).
 `ab msg post` resolves its author in this order: inside an Autobuild turn, the turn's `AB_ACTOR` (and `--as` is refused); then `--as`; then a non-empty `AB_ACTOR`; then a detected agent harness; otherwise `user`.
 `--as` accepts `user`, `external`, `external:<name>` or a bare `<name>` (ASCII letters, digits, `.`, `_`, `-`; up to 48 characters), and refuses Autobuild role names.
 Detected harnesses: Antigravity, Claude Code, Codex, OpenCode, Cursor, Pi and Gemini CLI (for example `external:claude`).
+
+`ab inbox` and `ab wait` resolve the caller the same way, and take `--as` too; without `--for` / `--actor` they act on the caller's own identity, and `ab wait` with no target refuses to wait as `user`.
+An external agent may only inbox or wait on itself, and only it or `user` may `--ack` its wakes; for it both commands report only the wakes from `@external:<name>` mentions and the messages they point to, never channel backlog.
+`ab wait --ack` marks exactly the wakes it returned as done so the next wait blocks again, and `--timeout 0` means no deadline.
 
 ## Tickets
 

@@ -130,9 +130,15 @@ pub enum Commands {
 
     /// Show unread messages across repo-wide channels and pending wakes
     Inbox {
-        /// Target actor (defaults to AB_ACTOR or `user`)
+        /// Target actor (defaults to the caller: `--as`, AB_ACTOR, a detected external agent, or
+        /// `user`). External agent targets are wake-only.
         #[arg(long)]
         actor: Option<String>,
+
+        /// Act as `user`, `external`, `external:<name>`, or an external agent `<name>` (refused
+        /// inside Autobuild turns)
+        #[arg(long = "as", value_name = "ACTOR")]
+        as_actor: Option<String>,
 
         /// Advance read cursors and mark pending wakes done
         #[arg(long)]
@@ -141,11 +147,22 @@ pub enum Commands {
 
     /// Block until a wake or unread message arrives for an actor (or timeout expires)
     Wait {
-        /// Target actor to wait for (e.g. `director`)
+        /// Target actor to wait for (e.g. `director`); defaults to the caller's own identity
+        /// (an external agent waits for its own mentions)
         #[arg(long = "for")]
-        target: String,
+        target: Option<String>,
 
-        /// Maximum wait time in seconds
+        /// Act as `user`, `external`, `external:<name>`, or an external agent `<name>` (refused
+        /// inside Autobuild turns)
+        #[arg(long = "as", value_name = "ACTOR")]
+        as_actor: Option<String>,
+
+        /// Mark exactly the returned wakes done (and advance read cursors past the returned
+        /// messages for cursor-based targets) so the next wait blocks again
+        #[arg(long)]
+        ack: bool,
+
+        /// Maximum wait time in seconds (0 = no deadline)
         #[arg(long, default_value_t = 120)]
         timeout: u64,
     },

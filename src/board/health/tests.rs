@@ -690,3 +690,29 @@ fn build_health_signals_reflect_board_rows() {
     // Posts by `user` in `#build-alpha` wake the Lead.
     assert!(s.pending_wake);
 }
+
+#[test]
+fn external_agent_wakes_are_not_health_signals() {
+    // ADR 019 §1: pending `external:*` wakes never make the Director busy.
+    let (_d, mut board, _) = temp_board();
+    let build = active_build(&mut board, "alpha", None);
+    set_general_created(&board, "2026-01-01T00:00:00Z");
+    for target in ["external:claude", "external", "external:alpha"] {
+        insert_wake(&board, target, "mention", "pending", "2026-01-01T00:00:00Z");
+    }
+    // A real mention in the build channel also enqueues one.
+    board
+        .post_message(
+            "build-alpha",
+            None,
+            "lead:alpha",
+            "@external:claude hi",
+            &[],
+        )
+        .unwrap();
+    assert!(hc(&mut board, ts("2026-12-05T10:00:00Z"), 60).is_some());
+
+    // Not a build's pending Lead wake either, even when the external name equals the slug.
+    let s = board.build_health_signals(&build).unwrap();
+    assert!(!s.pending_wake);
+}

@@ -54,6 +54,43 @@ pub fn validate_external_agent_name(raw: &str) -> Result<String> {
     Ok(raw.to_ascii_lowercase())
 }
 
+/// Wake target for a mention handle (ADR 019 §1), or `None` when the handle is not an external
+/// agent mention.
+///
+/// `external` targets the bare external actor; `external:<name>` targets `external:<name>` with
+/// `<name>` validated and lowercased by [`validate_external_agent_name`]. The `external:` prefix
+/// itself is case-sensitive, like every other Board handle (`@Director` does not route either).
+pub fn external_mention_target(handle: &str) -> Option<String> {
+    if handle == EXTERNAL_AGENT_ACTOR {
+        return Some(EXTERNAL_AGENT_ACTOR.to_string());
+    }
+    let name = handle.strip_prefix("external:")?;
+    validate_external_agent_name(name)
+        .ok()
+        .map(|name| format!("external:{name}"))
+}
+
+/// Normalizes an external-shaped actor (ADR 019 §3) for `ab inbox` / `ab wait` targets and the
+/// resolved caller (`AB_ACTOR` is taken verbatim, so it may be `external:Claude`).
+///
+/// Returns `Ok(Some(..))` for `external` or a valid `external:<name>` (prefix matched
+/// ASCII-case-insensitively, name lowercased), `Err` for an `external:` prefix with an invalid
+/// name, and `Ok(None)` for every non-external actor.
+pub fn normalize_external_actor(raw: &str) -> Result<Option<String>> {
+    if raw.eq_ignore_ascii_case(EXTERNAL_AGENT_ACTOR) {
+        return Ok(Some(EXTERNAL_AGENT_ACTOR.to_string()));
+    }
+    let prefix = "external:";
+    if raw.len() >= prefix.len()
+        && raw.is_char_boundary(prefix.len())
+        && raw[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        let name = validate_external_agent_name(&raw[prefix.len()..])?;
+        return Ok(Some(format!("external:{name}")));
+    }
+    Ok(None)
+}
+
 /// [`EXTERNAL_AGENT_MARKER`] for external agent authors, otherwise `""`.
 pub fn external_agent_suffix(author: &str) -> &'static str {
     if is_external_agent_actor(author) {
@@ -134,6 +171,87 @@ mod tests {
         assert!(validate_external_agent_name("\u{212A}laude").is_err());
         assert!(validate_external_agent_name("u\u{017F}er").is_err());
         assert!(validate_external_agent_name("é").is_err());
+    }
+
+    #[test]
+    fn maps_mention_handles_to_external_targets() {
+        assert_eq!(
+            external_mention_target("external").as_deref(),
+            Some("external")
+        );
+        assert_eq!(
+            external_mention_target("external:claude").as_deref(),
+            Some("external:claude")
+        );
+        assert_eq!(
+            external_mention_target("external:Claude").as_deref(),
+            Some("external:claude")
+        );
+        assert_eq!(
+            external_mention_target("external:my.bot").as_deref(),
+            Some("external:my.bot")
+        );
+        for none in [
+            "external:",
+            "external:_x",
+            "external:.x",
+            "external:a:b",
+            "External:claude",
+            "externalx",
+            "director",
+            "lead:external",
+            "",
+        ] {
+            assert_eq!(external_mention_target(none), None, "{none:?}");
+        }
+        assert_eq!(
+            external_mention_target(&format!("external:{}", "a".repeat(49))),
+            None
+        );
+    }
+
+    #[test]
+    fn normalizes_external_actors() {
+        assert_eq!(
+            normalize_external_actor("external").unwrap().as_deref(),
+            Some("external")
+        );
+        assert_eq!(
+            normalize_external_actor("EXTERNAL").unwrap().as_deref(),
+            Some("external")
+        );
+        assert_eq!(
+            normalize_external_actor("external:Claude")
+                .unwrap()
+                .as_deref(),
+            Some("external:claude")
+        );
+        assert_eq!(
+            normalize_external_actor("External:my.bot")
+                .unwrap()
+                .as_deref(),
+            Some("external:my.bot")
+        );
+        for bad in [
+            "external:",
+            "external:_x",
+            "external:a b",
+            "external:\u{212A}",
+        ] {
+            assert!(normalize_external_actor(bad).is_err(), "{bad:?}");
+        }
+        assert!(normalize_external_actor("external:\u{212A}laude").is_err());
+        for other in [
+            "user",
+            "director",
+            "lead:x",
+            "externalx",
+            "lead:external",
+            "",
+            "é",
+        ] {
+            assert_eq!(normalize_external_actor(other).unwrap(), None, "{other:?}");
+        }
     }
 
     #[test]

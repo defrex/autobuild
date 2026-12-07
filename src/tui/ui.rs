@@ -4210,6 +4210,20 @@ mod tests {
             .map(|s| s.content.as_ref())
             .collect();
         assert_eq!(cyan, vec!["@user", "@director"]);
+
+        // External agent handles (ADR 019): interior `.` highlights, trailing `.` stays plain,
+        // and a bare `@external:` is not a mention.
+        let spans = inline_md("ping @external:my.bot. and @external: now", base);
+        assert_eq!(
+            spans_text(&spans),
+            "ping @external:my.bot. and @external: now"
+        );
+        let cyan: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.style.fg == Some(Color::Cyan))
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(cyan, vec!["@external:my.bot"]);
     }
 
     #[test]

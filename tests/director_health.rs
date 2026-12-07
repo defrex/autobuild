@@ -665,3 +665,62 @@ fn inbox_and_wait_show_and_ack_messageless_health_wake() {
     let after = ab(&["inbox", "--actor", "director"]);
     assert!(after.contains("(pending wakes: 0)"), "{after}");
 }
+
+/// ADR 019 §1: pending `external:*` wakes are never dispatched (even with a reactive Director),
+/// stay pending until the external agent acks them, and never block the health check.
+#[test]
+fn external_agent_wakes_are_never_dispatched() {
+    let config = r#"base_branch = "main-v2"
+
+[director]
+mode = "reactive"
+health_check_interval_seconds = 60
+
+[runtime]
+poll_interval_ms = 50
+turn_timeout_seconds = 60
+
+[roles.default]
+runner = "sh:cat >/dev/null"
+"#;
+    let (_tmp, root, svc) = setup(config);
+    let ticket = svc.ticket_create("Work", "Spec", "ready", None).unwrap();
+    svc.build_start(&ticket.id, Some("work"), None).unwrap();
+    let (mut sup, buffer) = supervisor(&root);
+    wait_until_idle(&mut sup, 80);
+    let turns_before: i64 = board(&root)
+        .conn()
+        .query_row("SELECT COUNT(*) FROM turn_runs", [], |r| r.get(0))
+        .unwrap();
+
+    {
+        let mut b = board(&root);
+        for target in ["external:claude", "external", "external:work"] {
+            b.enqueue_wake(target, "mention", Some("general"), None)
+                .unwrap();
+        }
+    }
+    for _ in 0..3 {
+        assert_eq!(sup.tick_once().unwrap(), 0);
+    }
+    let turns_after: i64 = board(&root)
+        .conn()
+        .query_row("SELECT COUNT(*) FROM turn_runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(turns_after, turns_before, "{:?}", logs(&buffer));
+    let pending: Vec<String> = board(&root)
+        .list_pending_wakes(None)
+        .unwrap()
+        .into_iter()
+        .map(|w| w.target)
+        .collect();
+    assert_eq!(
+        pending,
+        vec!["external:claude", "external", "external:work"]
+    );
+
+    // The health check is still enqueued when due despite the pending external wakes.
+    make_due(&root);
+    sup.tick_once().unwrap();
+    assert_eq!(health_wakes(&root, None).len(), 1);
+}
