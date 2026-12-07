@@ -19,13 +19,17 @@ use serde_json::json;
 use crate::assignees::{check_login_form, unassigned_ready_diagnostics};
 use crate::config::{AdapterConfig, ConfigReport};
 use crate::error::AdapterError;
-use crate::github::{GitHubRepo, IssueListError};
+use crate::github::{
+    GitHubRepo, IssueListError, PLAIN_LABEL_COLOR, STATE_LABEL_COLOR, STATE_LABEL_DESCRIPTION,
+};
 use crate::ids::{fmt_id, parse_id};
 use crate::mapping::{
     Classified, Issue, ReopenVerdict, ResolvedState, Status, classify, conflict_message,
     has_label_ci, is_scope_label, labels_eq_ci, reopen_verdict, to_wire,
 };
+use crate::priority::Priority;
 use crate::relations::RelCache;
+use crate::tree::{NODE_LABEL, NODE_LABEL_COLOR, NODE_LABEL_DESCRIPTION};
 
 /// Test-only override of the watch poll interval, in milliseconds (clamped
 /// to at least [`MIN_TEST_POLL_INTERVAL`]). Core strips `AB_*` from adapter
@@ -41,6 +45,41 @@ fn poll_interval(params: &InitializeParams, env: &dyn EnvSource) -> Duration {
         return Duration::from_millis(ms).max(MIN_TEST_POLL_INTERVAL);
     }
     Duration::from_secs(params.config.poll_interval_seconds.max(1))
+}
+
+/// `s` single-quoted for a POSIX shell (`'` becomes `'\''`).
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// A ready-to-run `gh label create` matching what the adapter creates on
+/// demand (same color and description).
+fn gh_label_create(slug: &RepoSlug, name: &str, color: &str, description: &str) -> String {
+    let mut cmd = format!(
+        "gh label create {} --repo {slug} --color {color}",
+        shell_quote(name)
+    );
+    if !description.is_empty() {
+        cmd.push_str(&format!(" --description {}", shell_quote(description)));
+    }
+    cmd
+}
+
+/// A label the adapter creates on demand: name, color, description.
+type ManagedLabel = (String, &'static str, &'static str);
+
+fn missing_managed_warning(slug: &RepoSlug, missing: &[ManagedLabel], partial: bool) -> String {
+    let names: Vec<String> = missing.iter().map(|(n, _, _)| format!("`{n}`")).collect();
+    let cmds: Vec<String> = missing
+        .iter()
+        .map(|(n, c, d)| gh_label_create(slug, n, c, d))
+        .collect();
+    format!(
+        "Autobuild-managed labels missing{} on {slug}: {}. Each is created automatically on first use; create them now so they can be applied from GitHub's UI: {}",
+        if partial { " (checked so far)" } else { "" },
+        names.join(", "),
+        cmds.join("; ")
+    )
 }
 
 /// One issue per number, the **later-read** copy winning, in number order.
@@ -718,6 +757,59 @@ impl Ctx {
         })
     }
 
+    /// The labels the adapter creates on first use under this configuration,
+    /// in a fixed order: state labels, priorities, then `node` (the scope
+    /// label has its own check).
+    fn managed_labels(&self) -> Vec<ManagedLabel> {
+        let mut out: Vec<ManagedLabel> = self
+            .cfg
+            .state_labels
+            .all()
+            .iter()
+            .map(|l| (l.to_string(), STATE_LABEL_COLOR, STATE_LABEL_DESCRIPTION))
+            .collect();
+        out.extend(
+            [Priority::Urgent, Priority::High, Priority::Low]
+                .into_iter()
+                .filter_map(Priority::label)
+                .map(|l| (l.to_string(), PLAIN_LABEL_COLOR, "")),
+        );
+        out.push((
+            NODE_LABEL.to_string(),
+            NODE_LABEL_COLOR,
+            NODE_LABEL_DESCRIPTION,
+        ));
+        out
+    }
+
+    /// Warnings for managed labels missing on the repository (at most one
+    /// GET each). A lookup failure stops the check, reporting what was
+    /// found missing so far and the failure.
+    fn managed_label_warnings(&self, gh: &GitHubRepo<'_>, slug: &RepoSlug) -> Vec<String> {
+        let mut missing: Vec<ManagedLabel> = Vec::new();
+        let mut out = Vec::new();
+        for label in self.managed_labels() {
+            match gh.label_exists_raw(&label.0) {
+                Ok(true) => {}
+                Ok(false) => missing.push(label),
+                Err(e) => {
+                    if !missing.is_empty() {
+                        out.push(missing_managed_warning(slug, &missing, true));
+                    }
+                    out.push(format!(
+                        "could not check remaining Autobuild-managed labels on {slug} (stopped at `{}`): {e}",
+                        label.0
+                    ));
+                    return out;
+                }
+            }
+        }
+        if !missing.is_empty() {
+            out.push(missing_managed_warning(slug, &missing, false));
+        }
+        out
+    }
+
     /// Deep validation. Network checks are skipped once a prerequisite
     /// (repository, client, credential) fails.
     pub fn validate(&self) -> TicketValidateResult {
@@ -806,13 +898,19 @@ impl Ctx {
             }
         }
 
+        // Invalid `state_labels` make the managed names meaningless.
+        if self.report.errors.is_empty() {
+            warnings.extend(self.managed_label_warnings(&gh, slug));
+        }
+
         if let Some(scope) = self.scope()
             && self.report.errors.is_empty()
         {
             match gh.label_exists_raw(scope) {
                 Ok(true) => {}
                 Ok(false) => warnings.push(format!(
-                    "[tickets].scope_label `{scope}` does not exist on {slug}; no issue is in scope until it is created (the first `ab ticket create` creates it) or added on GitHub"
+                    "[tickets].scope_label `{scope}` does not exist on {slug}; no issue is in scope until it is created (the first `ab ticket create` creates it) or added on GitHub; create it: {}",
+                    gh_label_create(slug, scope, PLAIN_LABEL_COLOR, "")
                 )),
                 Err(e) => warnings.push(format!(
                     "could not check [tickets].scope_label `{scope}` on {slug}: {e}"
@@ -859,6 +957,22 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        assert_eq!(shell_quote("autobuild:ready"), "'autobuild:ready'");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("don't"), "'don'\\''t'");
+        let slug: RepoSlug = "octo/widgets".parse().unwrap();
+        assert_eq!(
+            gh_label_create(&slug, "priority:high", PLAIN_LABEL_COLOR, ""),
+            "gh label create 'priority:high' --repo octo/widgets --color ededed"
+        );
+        assert_eq!(
+            gh_label_create(&slug, "node", NODE_LABEL_COLOR, NODE_LABEL_DESCRIPTION),
+            "gh label create 'node' --repo octo/widgets --color 0e8a16 --description 'Autobuild integration node'"
+        );
     }
 
     #[test]

@@ -415,7 +415,6 @@ impl MockRepo {
     /// reports none missing.
     pub fn seed_managed_labels(&mut self) {
         let names: Vec<String> = [
-            "autobuild:triage",
             "autobuild:icebox",
             "autobuild:ready",
             "autobuild:in-progress",
