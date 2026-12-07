@@ -1,0 +1,132 @@
+<!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of ../SKILL.md; change this file only to deliberately change a default. -->
+
+# `ab` CLI Quick Reference
+
+Key commands and flags only.
+`ab <command> --help` is authoritative for the installed version.
+Placeholders are written `<like-this>`.
+
+- `--json` is global: `ab --json <command>` (or `ab <command> --json`) prints machine-readable output.
+- `ab --json ticket list` and `ab --json ticket search` print an object with a `tickets` array, not a bare array.
+- Inside agent turns, `AB_BUILD`, `AB_ROLE`, `AB_ACTOR` and `AB_REPO_ROOT` are set, so most build-scoped commands need no `--build`.
+
+## Setup and Supervision
+
+```sh
+ab init --validate                  # board, starter config, skills, adapter checks
+ab init --overwrite-skills          # replace vendored skills and reset their baseline (discards local edits)
+ab up                               # supervisor plus terminal UI
+ab up --no-tui                      # headless supervisor, logs on stderr
+ab ui                               # standalone terminal UI
+ab director                         # interactive Director session (`[director].mode = "interactive"`)
+```
+
+## Status and Messages
+
+```sh
+ab status --all                     # builds, turns, wakes and tickets (including finished builds)
+ab inbox                            # unread messages and pending wakes (read-only)
+ab wait --for director --timeout 300
+ab wait --ack --timeout 0           # an external agent listening, with no deadline, for its own mentions
+ab wait --ack --timeout 600
+ab inbox --as <name>                # an external agent's pending mentions (wake-only)
+ab tail <channel> --last 50
+ab msg post <channel> "<text>"
+ab msg post <channel> "<text>" --as <name>     # an external AI agent naming itself (posts as external:<name>)
+ab msg post <channel> "<text>" --as user       # a human posting from a shell an agent harness tagged
+ab msg read <channel> --since <id> --limit 20
+ab briefing show
+ab briefing set "<text>"
+ab briefing set --clear
+```
+
+Channel names are written without `#` (`general`, `merges`, `build-<slug>`).
+
+`ab msg post` resolves its author in this order: inside an Autobuild turn, the turn's `AB_ACTOR` (and `--as` is refused); then `--as`; then a non-empty `AB_ACTOR`; then a detected agent harness; otherwise `user`.
+`--as` accepts `user`, `external`, `external:<name>` or a bare `<name>` (ASCII letters, digits, `.`, `_`, `-`; up to 48 characters), and refuses Autobuild role names.
+Detected harnesses: Antigravity, Claude Code, Codex, OpenCode, Cursor, Pi and Gemini CLI (for example `external:claude`).
+
+`ab inbox` and `ab wait` resolve the caller the same way, and take `--as` too; without `--for` / `--actor` they act on the caller's own identity, and `ab wait` with no target refuses to wait as `user`.
+An external agent may only inbox or wait on itself, and only it or `user` may `--ack` its wakes; for it both commands report only the wakes from `@external:<name>` mentions and the messages they point to, never channel backlog.
+`ab wait --ack` marks exactly the wakes it returned as done so the next wait blocks again, and `--timeout 0` means no deadline.
+`--ack` (on `ab wait` and `ab inbox`) acknowledges only after the output was written: if writing the output fails, nothing was acknowledged, so rerun it; output sent to `/dev/null` or a closed stdout counts as written, so never launch `ab wait --ack` that way when you need the wakes.
+
+## Tickets
+
+```sh
+ab ticket create "<title>" --body "<spec>" --status triage
+ab ticket create "<title>" --body "<spec>" --priority high --label <label> --blocked-by <id>
+ab ticket create "<title>" --body "<criteria>" --kind node
+ab ticket create "<title>" --body "<spec>" --parent <id>
+ab ticket list --status ready
+ab ticket list --all
+ab ticket search "<terms>" --status triage --limit 10
+ab ticket show <id>
+ab ticket update <id> --status icebox
+ab ticket update <id> --priority urgent --labels "<label>,<label>"
+ab ticket block <id> --by <id>
+ab ticket unblock <id> --by <id>
+ab ticket validate
+```
+
+- Statuses: `triage`, `icebox`, `ready`, `in_progress`, `done`, `closed`.
+- Priorities: `urgent`, `high`, `normal`, `low`.
+- `create` takes repeatable `--label` and `--assignee`; `update` replaces the whole set with comma-separated `--labels` and `--assignees`.
+- `ticket search` covers every status unless `--status` is given. Query syntax depends on the ticket source: local search matches every term against id, title, body and labels, while GitHub uses its issue search (labels need `label:<name>`).
+- `--body` is the body text itself, not a file path. To read a file, use `--body-file spec.md`. To read stdin, use `--body -` or `--body-file -`, e.g. `printf '%s\n' "<spec>" | ab ticket create "<title>" --body -`. A literal body of `-` therefore needs `--body-file`.
+
+## Builds
+
+```sh
+ab build start <id>
+ab build start <id> --slug <slug> --target ab/<slug>
+ab build list --all
+ab build show <slug>
+ab build update --stage coding --summary "<text>"
+ab build update --blocked "<reason>"
+ab build update --unblock
+ab build update --pr <url>
+ab build budget <slug> --add 25
+ab build abort <slug> --reason "<text>"
+ab build reconcile <slug> --assume-dead --reason "<text>"
+```
+
+## Specialists and Timers
+
+```sh
+ab spawn planner --prompt "<assignment>"
+ab spawn coder --prompt "<assignment>" --force
+ab timer set --in 30m --note "<reminder>"
+ab timer cancel <id>
+```
+
+`ab spawn` accepts `planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester` and `reconciler`.
+
+## Runner Overrides (Director / User)
+
+```sh
+ab runner override coder --runner codex --ttl 2h --reason "<text>"
+ab runner list
+ab runner clear coder
+ab runner clear --all
+```
+
+## Verification and Merge
+
+```sh
+ab verify
+ab merge approve <slug>
+ab merge approve <slug> --waive-verify "<reason>"
+ab merge approve <slug> --allow-active-children
+ab merge approve <slug> --method squash
+ab merge approve <slug> --local
+ab merge complete <slug>
+```
+
+## Skills
+
+```sh
+ab skills upgrade                   # three-way merge new defaults into .agents/skills/ab-*
+ab skills upgrade --check           # validate markers, frontmatter and baseline
+ab skills upgrade --ticket-body     # print the full upgrade procedure
+```
