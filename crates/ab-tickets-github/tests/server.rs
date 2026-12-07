@@ -371,9 +371,10 @@ fn loop_exits_cleanly_on_eof_and_partial_last_line() {
 #[test]
 fn rate_limited_call_carries_retry_after() {
     let mut mock = MockRepo::new();
+    // The listing's first request (the GraphQL issue listing).
     mock.force_with_headers(
-        "GET",
-        "/issues",
+        "POST",
+        "/graphql",
         1,
         429,
         vec![("retry-after".into(), "30".into())],
@@ -401,10 +402,11 @@ fn rate_limit_during_reopen_check_fails_the_list() {
         &["autobuild:ready"],
         vec![Ev::Labeled("autobuild:ready".into()), Ev::Reopened],
     );
+    // GraphQL request 1 is the issue listing; 2 is the reopen timeline.
     mock.force_with_headers(
         "POST",
         "/graphql",
-        1,
+        2,
         403,
         vec![("retry-after".into(), "12".into())],
     );
@@ -413,6 +415,7 @@ fn rate_limit_during_reopen_check_fails_the_list() {
     let (code, _, data) = t.err("ticket.list", json!({}));
     assert_eq!(code, ERR_RATE_LIMITED);
     assert_eq!(data["retry_after_seconds"], 12);
+    assert_eq!(lock(&t.mock).timeline_graphql_calls(), 1);
     assert!(lock(&t.mock).writes().is_empty());
 }
 
@@ -720,11 +723,18 @@ fn list_paginates_past_one_page() {
     t.init(json!({}));
     let r = t.ok("ticket.list", json!({}));
     assert_eq!(r["tickets"].as_array().unwrap().len(), 230);
-    let gets: Vec<_> = lock(&t.mock)
-        .requests("GET", "/issues")
-        .into_iter()
-        .filter(|g| g.path == "/repos/octo/widgets/issues")
+    let m = lock(&t.mock);
+    assert_eq!(m.issue_list_graphql_calls(), 3, "100 issues per page");
+    let cursors: Vec<Value> = m
+        .issue_list_variables()
+        .iter()
+        .map(|v| v["cursor"].clone())
         .collect();
-    assert_eq!(gets.len(), 3);
-    assert!(gets.iter().all(|g| g.query.contains("per_page=100")));
+    assert_eq!(cursors, [Value::Null, json!("c:100"), json!("c:200")]);
+    assert!(
+        m.requests("GET", "/issues")
+            .iter()
+            .all(|g| g.path != "/repos/octo/widgets/issues"),
+        "no REST listing"
+    );
 }

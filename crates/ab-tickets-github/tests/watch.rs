@@ -202,6 +202,11 @@ fn w1_snapshot_then_idle_poll_is_all_304() {
     );
     assert_eq!(m.points(), points_before, "idle polls cost no points");
     assert_eq!(m.timeline_graphql_calls(), 0);
+    assert_eq!(
+        m.issue_list_graphql_calls(),
+        0,
+        "watch polls stay on the conditional REST listing"
+    );
 }
 
 // --- W2: one edit, one upsert ---
@@ -611,6 +616,54 @@ fn w10_blocker_closing_upserts_the_dependent() {
     }
 }
 
+/// A one-shot list (GraphQL, inline blockers in GitHub's GraphQL order) and
+/// a watch poll (REST, per-issue blocker reads in REST order) project the
+/// same canonical `blocked_by` / `unresolved_blockers`, so alternating them
+/// never rewrites the mirror.
+#[test]
+fn w10b_list_and_watch_agree_on_blocker_order() {
+    let mut m = MockRepo::new();
+    let b1 = m.add_open("b1", &[]); // 1
+    let b2 = m.add_closed("b2", Some("completed"), &[]); // 2
+    let b3 = m.add_closed("b3", Some("not_planned"), &[]); // 3
+    let dep = m.add_open("dependent", &["autobuild:ready"]); // 4
+    let f = m.add_foreign("Other/Repo", 5, "foreign", "open", None);
+    // Edges added out of number order, foreign in the middle.
+    for k in [local(b3), f, local(b1), local(b2)] {
+        m.add_blocker_edge(dep, k);
+    }
+    let mut w = harness(m);
+    let listed = w
+        .ctx
+        .list(TicketListParams::default())
+        .unwrap()
+        .tickets
+        .into_iter()
+        .find(|t| t.id == "#4")
+        .unwrap();
+    assert_eq!(listed.blocked_by, ["#1", "#2", "#3", "Other/Repo#5"]);
+    assert_eq!(listed.unresolved_blockers, ["#1", "#3", "Other/Repo#5"]);
+    assert_eq!(w.mock().issue_list_graphql_calls(), 1);
+    assert!(
+        w.mock()
+            .requests("GET", "/dependencies/blocked_by")
+            .is_empty(),
+        "inline blockers"
+    );
+
+    let snap = w.snapshot();
+    let watched = snap.iter().find(|t| t.id == "#4").unwrap();
+    assert_eq!(watched, &listed, "same projection from both sources");
+    assert_eq!(
+        w.mock()
+            .requests("GET", "/issues/4/dependencies/blocked_by")
+            .len(),
+        1
+    );
+    // A further poll sees nothing new.
+    assert!(w.events().is_empty());
+}
+
 // --- W11: the cache is swept; aborted polls evict nothing ---
 
 #[test]
@@ -791,7 +844,8 @@ fn reopen_timeline_auth_failure_still_omits_on_one_shot_list() {
     let mut m = MockRepo::new();
     m.add_open("a", &["autobuild:ready"]);
     fresh_reopened(&mut m);
-    m.force("POST", "/graphql", 1, 403);
+    // GraphQL request 1 is the issue listing; 2 is the reopen timeline.
+    m.force("POST", "/graphql", 2, 403);
     let w = harness(m);
     let r = w
         .ctx

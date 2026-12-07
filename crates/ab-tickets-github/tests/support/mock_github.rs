@@ -242,6 +242,9 @@ pub struct MockRepo {
     /// Re-emits issue `.0` on the second `AbIssueList` page with labels
     /// `.1` (a repeated node whose later copy differs).
     pub issue_list_repeat: Option<(u64, Vec<String>)>,
+    /// `(issue, blocker)`: the issue's `AbIssueList` `blockedBy` connection
+    /// serves that blocker as a `null` node (one the token cannot see).
+    pub null_blocker_nodes: Vec<(u64, Key)>,
     next_foreign_id: u64,
     tick: u64,
     last_forced: bool,
@@ -337,6 +340,7 @@ impl MockRepo {
             issue_list_replies: VecDeque::new(),
             issue_list_endless: false,
             issue_list_repeat: None,
+            null_blocker_nodes: Vec::new(),
             next_foreign_id: 900_001,
             tick: 0,
             last_forced: false,
@@ -1370,9 +1374,18 @@ impl MockRepo {
         reply(200, self.issue_json(&issue))
     }
 
-    /// Issue `i` as an `AbIssueList` node, from the same source as
-    /// [`Self::issue_json`] (labels in creation order on both).
+    /// Issue `i` as an `AbIssueList` node with the default
+    /// `blockedBy(first: 20)`.
     pub fn issue_graphql_node(&self, i: &MockIssue) -> Value {
+        self.issue_graphql_node_first(i, 20)
+    }
+
+    /// Issue `i` as an `AbIssueList` node, from the same source as
+    /// [`Self::issue_json`] (labels in creation order on both). Its
+    /// `blockedBy` connection lists up to `blockers_first` resolvable
+    /// blockers in *reverse* edge order (GitHub's GraphQL order differs from
+    /// REST's), honouring [`Self::null_blocker_nodes`].
+    pub fn issue_graphql_node_first(&self, i: &MockIssue, blockers_first: usize) -> Value {
         let key = Self::key_of(i);
         let rest = self.issue_json(i);
         let labels = self.ordered_labels(i);
@@ -1404,7 +1417,42 @@ impl MockRepo {
                 "blockedBy": rest["issue_dependencies_summary"]["blocked_by"],
                 "totalBlockedBy": rest["issue_dependencies_summary"]["total_blocked_by"],
             },
+            "blockedBy": self.blocked_by_connection(i, blockers_first),
         })
+    }
+
+    /// The `blockedBy {totalCount nodes {…}}` connection of `i`.
+    fn blocked_by_connection(&self, i: &MockIssue, first: usize) -> Value {
+        let resolvable: Vec<&Key> = i
+            .blocked_by
+            .iter()
+            .filter(|k| self.get(k).is_some())
+            .collect();
+        let nodes: Vec<Value> = resolvable
+            .iter()
+            .rev()
+            .take(first)
+            .map(|k| {
+                if self
+                    .null_blocker_nodes
+                    .iter()
+                    .any(|(n, b)| i.repo.is_none() && *n == i.number && b == *k)
+                {
+                    return Value::Null;
+                }
+                let b = self.get(k).unwrap();
+                let repo = self.repo_name(k);
+                json!({
+                    "number": b.number,
+                    "databaseId": b.id,
+                    "state": b.state.to_uppercase(),
+                    "stateReason": b.state_reason.as_ref().map(|r| r.to_uppercase()),
+                    "url": format!("https://github.com/{repo}/issues/{}", b.number),
+                    "repository": {"nameWithOwner": repo},
+                })
+            })
+            .collect();
+        json!({"totalCount": resolvable.len(), "nodes": nodes})
     }
 
     /// `query AbIssueList`: `repository.issues` over the mock's own issues
@@ -1431,6 +1479,14 @@ impl MockRepo {
                     .and_then(|d| d.parse().ok())
             })
             .unwrap_or(100);
+        let blockers_first: usize = query
+            .split_once("blockedBy(first: ")
+            .and_then(|(_, rest)| {
+                rest.split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|d| d.parse().ok())
+            })
+            .unwrap_or(0);
         let offset: usize = match vars.get("cursor") {
             Some(Value::String(c)) => match c.strip_prefix("c:").and_then(|o| o.parse().ok()) {
                 Some(o) => o,
@@ -1471,7 +1527,10 @@ impl MockRepo {
             })
             .collect();
         let page: Vec<&MockIssue> = matched.iter().skip(offset).take(first).copied().collect();
-        let mut nodes: Vec<Value> = page.iter().map(|i| self.issue_graphql_node(i)).collect();
+        let mut nodes: Vec<Value> = page
+            .iter()
+            .map(|i| self.issue_graphql_node_first(i, blockers_first))
+            .collect();
         if offset > 0
             && offset <= first
             && let Some((n, labels)) = &self.issue_list_repeat
@@ -1479,7 +1538,7 @@ impl MockRepo {
         {
             let mut copy = i.clone();
             copy.labels = labels.clone();
-            nodes.push(self.issue_graphql_node(&copy));
+            nodes.push(self.issue_graphql_node_first(&copy, blockers_first));
         }
         let end = offset + page.len();
         let (has_next, end_cursor) = if self.issue_list_endless {

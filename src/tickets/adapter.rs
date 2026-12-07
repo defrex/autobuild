@@ -38,7 +38,14 @@ use crate::tickets::protocol::{
 };
 use crate::tickets::{build_init_config, effective_tickets_config};
 
+/// Shared deadline of a short-lived session: spawn plus `initialize` plus the operation, or only
+/// spawn plus `initialize` for `ticket.list` (tickets.md §3.4).
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-call bound on the `ticket.list` RPC itself, separate from the handshake's
+/// [`DEFAULT_RPC_TIMEOUT`]. A hang guard, not a budget: a listing is read-only, still
+/// stop-aware, and bounded by the adapter's own page cap, but a very large repository can take
+/// longer than 30s to page through (tickets.md §3.4).
+pub const LIST_RPC_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(crate) static TICKET_HOST: HostLabel = HostLabel {
     kind: "ticket adapter",
@@ -243,6 +250,7 @@ pub struct TicketAdapterClient {
     config: Config,
     cmd: AdapterCommand,
     timeout: Duration,
+    list_timeout: Duration,
     stop: Option<Arc<AtomicBool>>,
 }
 
@@ -256,13 +264,31 @@ impl TicketAdapterClient {
             config: config.clone(),
             cmd,
             timeout: DEFAULT_RPC_TIMEOUT,
+            list_timeout: LIST_RPC_TIMEOUT,
             stop: None,
         })
     }
 
+    /// Session deadline (default [`DEFAULT_RPC_TIMEOUT`]): spawn plus `initialize` plus the
+    /// operation for every method except `ticket.list`, where it bounds only spawn plus
+    /// `initialize` (the list RPC itself is bounded by [`Self::with_list_timeout`]).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Bound on the `ticket.list` RPC alone (default [`LIST_RPC_TIMEOUT`]): one fresh deadline
+    /// taken when the call starts, covering the request write and the response wait. It
+    /// replaces the session deadline for that RPC only; `initialize` stays bounded by
+    /// [`Self::with_timeout`].
+    pub fn with_list_timeout(mut self, timeout: Duration) -> Self {
+        self.list_timeout = timeout;
+        self
+    }
+
+    /// The `ticket.list` RPC bound (see [`Self::with_list_timeout`]).
+    pub fn list_timeout(&self) -> Duration {
+        self.list_timeout
     }
 
     /// Makes every session stop-aware: once `stop` is set, the in-flight `initialize` / operation
@@ -313,8 +339,9 @@ impl TicketAdapterClient {
             status: status.map(ToString::to_string),
             include_closed,
         };
-        let (_, res) =
-            self.execute_session(|init, io| io.rpc(METHOD_TICKET_LIST, &params, &init.name))?;
+        let (_, res) = self.execute_session(|init, io| {
+            io.rpc_within(METHOD_TICKET_LIST, &params, &init.name, self.list_timeout)
+        })?;
         Ok(res)
     }
 
@@ -1358,6 +1385,71 @@ for line in sys.stdin:
             .list(None, false)
             .unwrap();
         assert_eq!(res.tickets, literal.tickets);
+    }
+
+    #[test]
+    fn list_timeout_defaults_to_list_rpc_timeout_and_is_separate_from_the_session() {
+        let mut cfg = Config::default();
+        cfg.tickets.source = "command".to_string();
+        cfg.tickets.command = Some(vec!["true".to_string()]);
+        let tmp = TempDir::new().unwrap();
+        let client = TicketAdapterClient::for_config(tmp.path(), &cfg).unwrap();
+        assert_eq!(client.list_timeout(), LIST_RPC_TIMEOUT);
+        assert_eq!(client.timeout, DEFAULT_RPC_TIMEOUT);
+        assert!(LIST_RPC_TIMEOUT > DEFAULT_RPC_TIMEOUT);
+        // `with_timeout` bounds the session (initialize) only; it leaves the list bound alone.
+        let client = client.with_timeout(Duration::from_millis(250));
+        assert_eq!(client.list_timeout(), LIST_RPC_TIMEOUT);
+        let client = client.with_list_timeout(Duration::from_secs(7));
+        assert_eq!(client.list_timeout(), Duration::from_secs(7));
+        assert_eq!(client.timeout, Duration::from_millis(250));
+    }
+
+    /// `ticket.list` runs past the session deadline under its own list deadline; `initialize`
+    /// stays bounded by the session deadline.
+    #[cfg(unix)]
+    #[test]
+    fn list_rpc_gets_its_own_deadline_after_a_session_bounded_initialize() {
+        let tmp = TempDir::new().unwrap();
+        // Answers `ticket.list` 800ms after reading it: past the 300ms session deadline.
+        let slow = sh_cfg(&format!(
+            r#"read l; {SH_INIT_OK}; read l; sleep 0.8; printf '{{"jsonrpc":"2.0","id":2,"result":{{"tickets":[],"diagnostics":[]}}}}
+'; while read l; do :; done"#
+        ));
+        let res = TicketAdapterClient::for_config(tmp.path(), &slow)
+            .unwrap()
+            .with_timeout(Duration::from_millis(300))
+            .with_list_timeout(Duration::from_secs(5))
+            .list(None, false)
+            .expect("the list deadline replaces the session deadline");
+        assert!(res.value.tickets.is_empty());
+
+        // The converse: a short list deadline still times the list out.
+        let started = Instant::now();
+        let err = TicketAdapterClient::for_config(tmp.path(), &slow)
+            .unwrap()
+            .with_timeout(Duration::from_secs(5))
+            .with_list_timeout(Duration::from_millis(200))
+            .list(None, false)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "timed out waiting for ticket adapter `sh` response to `ticket.list`"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        // A hang in `initialize` is bounded by the session deadline, not the list deadline.
+        let started = Instant::now();
+        let err = TicketAdapterClient::for_config(tmp.path(), &sh_cfg("exec sleep 30"))
+            .unwrap()
+            .with_timeout(Duration::from_millis(200))
+            .list(None, false)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "timed out waiting for ticket adapter `sh` response to `initialize`"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[cfg(unix)]

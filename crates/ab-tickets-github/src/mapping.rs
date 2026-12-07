@@ -375,6 +375,12 @@ pub struct GraphQlIssueNode {
     /// The node returned fewer labels or assignees than it has
     /// (`totalCount` > nodes): only a REST re-read is exact.
     pub overflow: bool,
+    /// The node's `blockedBy` connection as REST-shaped blocker issues, only
+    /// when it is complete (`totalCount` == nodes and no `null` node).
+    /// `None` means the inline list may be incomplete (more than the query's
+    /// `first:` blockers, or a blocker the token cannot see): the caller
+    /// reads `GET …/dependencies/blocked_by`, which stays authoritative.
+    pub blocked_by: Option<Vec<Value>>,
 }
 
 type Obj = Map<String, Value>;
@@ -445,6 +451,68 @@ fn gq_nwo<'a>(o: &'a Obj, key: &str) -> Result<&'a str, String> {
     }
 }
 
+/// One non-null `blockedBy` node renamed into the REST issue JSON the
+/// dependency endpoint serves: enough for [`crate::refs::ref_of`] and
+/// [`Issue::is_closed_completed`] (labels and title are not selected).
+fn gq_blocker(b: &Obj) -> Result<Value, String> {
+    let number = b
+        .get("number")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "a blocker has no valid `number`".to_string())?;
+    let at = |e: String| format!("blocker {}: {e}", fmt_id(number));
+    let id = gq_u64(b, "databaseId").map_err(at)?;
+    let state = gq_str(b, "state").map_err(at)?.to_lowercase();
+    let state_reason = gq_opt_str(b, "stateReason")
+        .map_err(at)?
+        .map(str::to_lowercase);
+    let html_url = gq_str(b, "url").map_err(at)?;
+    let nwo = gq_nwo(b, "repository").map_err(at)?;
+    Ok(serde_json::json!({
+        "id": id,
+        "number": number,
+        "title": "",
+        "state": state,
+        "state_reason": state_reason,
+        "labels": [],
+        "pull_request": null,
+        "html_url": html_url,
+        "repository_url": format!("{SYNTH_API_BASE}/repos/{nwo}"),
+        "url": format!("{SYNTH_API_BASE}/repos/{nwo}/issues/{number}"),
+    }))
+}
+
+/// The `blockedBy {totalCount nodes {…}}` connection: `Some` blockers when
+/// complete, `None` when truncated or holding a `null` node (every non-null
+/// node is still validated). `totalCount` below the nodes returned is
+/// malformed.
+fn gq_blocked_by(o: &Obj) -> Result<Option<Vec<Value>>, String> {
+    let c = gq_obj(o, "blockedBy")?;
+    let total = gq_u64(c, "totalCount").map_err(|e| format!("`blockedBy`: {e}"))?;
+    let nodes = c
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "`blockedBy.nodes` is missing or not an array".to_string())?;
+    let returned = nodes.len() as u64;
+    if total < returned {
+        return Err(format!(
+            "`blockedBy.totalCount` ({total}) is less than the {returned} nodes returned"
+        ));
+    }
+    let mut complete = total == returned;
+    let mut out = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        match n {
+            Value::Null => complete = false,
+            Value::Object(b) => {
+                out.push(gq_blocker(b).map_err(|e| format!("`blockedBy.nodes[]`: {e}"))?)
+            }
+            _ => return Err("`blockedBy.nodes[]` is not an object or null".into()),
+        }
+    }
+    Ok(complete.then_some(out))
+}
+
 /// Renames one `AbIssueList` node (see the query in [`crate::github`]) into
 /// the REST issue JSON. Every field the query selects is required and type
 /// checked here, so a malformed node is an error rather than an [`Issue`]
@@ -488,6 +556,7 @@ pub fn graphql_issue_to_rest(node: &Value) -> Result<GraphQlIssueNode, String> {
     let deps = gq_obj(o, "issueDependenciesSummary").map_err(at)?;
     let dep = |k: &str| gq_u64(deps, k).map_err(|e| at(format!("`issueDependenciesSummary`: {e}")));
     let (blocked_by, total_blocked_by) = (dep("blockedBy")?, dep("totalBlockedBy")?);
+    let blockers = gq_blocked_by(o).map_err(at)?;
     let rest = serde_json::json!({
         "id": id,
         "number": number,
@@ -514,6 +583,7 @@ pub fn graphql_issue_to_rest(node: &Value) -> Result<GraphQlIssueNode, String> {
         number,
         rest,
         overflow: labels_over || assignees_over,
+        blocked_by: blockers,
     })
 }
 
@@ -1975,7 +2045,135 @@ mod tests {
             "parent": {"number": 3, "repository": {"nameWithOwner": "other/repo"}},
             "subIssuesSummary": {"total": 4},
             "issueDependenciesSummary": {"blockedBy": 1, "totalBlockedBy": 2},
+            "blockedBy": {"totalCount": 2, "nodes": [
+                gq_blocker_node(9, "octo/widgets", "OPEN", Value::Null),
+                gq_blocker_node(4, "Other/Repo", "CLOSED", "NOT_PLANNED".into()),
+            ]},
         })
+    }
+
+    fn gq_blocker_node(n: u64, nwo: &str, state: &str, reason: Value) -> Value {
+        serde_json::json!({
+            "number": n, "databaseId": 5000 + n, "state": state, "stateReason": reason,
+            "url": format!("https://github.com/{nwo}/issues/{n}"),
+            "repository": {"nameWithOwner": nwo},
+        })
+    }
+
+    #[test]
+    fn graphql_blockers_complete_truncated_null_and_malformed() {
+        // Complete: REST-shaped blockers, in the order served.
+        let g = graphql_issue_to_rest(&gq_node("OPEN", Value::Null)).unwrap();
+        let got: Vec<Issue> = g
+            .blocked_by
+            .unwrap()
+            .into_iter()
+            .map(|v| serde_json::from_value(v).unwrap())
+            .collect();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].number, 9);
+        assert_eq!(got[0].id, 5009);
+        assert!(got[0].is_open());
+        assert_eq!(got[0].html_url, "https://github.com/octo/widgets/issues/9");
+        assert_eq!(
+            crate::refs::ref_of(&got[0]).map(|r| (r.owner, r.repo, r.number)),
+            Some(("octo".into(), "widgets".into(), 9))
+        );
+        assert_eq!(got[1].state, "closed");
+        assert_eq!(got[1].state_reason.as_deref(), Some("not_planned"));
+        assert!(!got[1].is_closed_completed());
+        assert_eq!(
+            crate::refs::ref_of(&got[1]).map(|r| (r.owner, r.repo, r.number)),
+            Some(("Other".into(), "Repo".into(), 4))
+        );
+        // A closed-completed blocker resolves.
+        let mut v = gq_node("OPEN", Value::Null);
+        v["blockedBy"]["nodes"][0] =
+            gq_blocker_node(9, "octo/widgets", "CLOSED", "COMPLETED".into());
+        let b: Issue = serde_json::from_value(
+            graphql_issue_to_rest(&v).unwrap().blocked_by.unwrap()[0].clone(),
+        )
+        .unwrap();
+        assert!(b.is_closed_completed());
+        // No blockers at all is complete and empty.
+        let mut v = gq_node("OPEN", Value::Null);
+        v["blockedBy"] = serde_json::json!({"totalCount": 0, "nodes": []});
+        assert_eq!(graphql_issue_to_rest(&v).unwrap().blocked_by, Some(vec![]));
+
+        // Truncated (more than `first:`) or a null node: REST decides.
+        let mut v = gq_node("OPEN", Value::Null);
+        v["blockedBy"]["totalCount"] = 21.into();
+        let g = graphql_issue_to_rest(&v).unwrap();
+        assert_eq!(g.blocked_by, None);
+        assert!(!g.overflow, "blocker truncation never re-reads the issue");
+        let mut v = gq_node("OPEN", Value::Null);
+        v["blockedBy"]["nodes"][1] = Value::Null;
+        assert_eq!(graphql_issue_to_rest(&v).unwrap().blocked_by, None);
+
+        // Malformed: an error, never a defaulted list.
+        type Edit = fn(&mut Value);
+        let cases: Vec<(&str, Edit)> = vec![
+            ("`blockedBy` is missing", |v| {
+                v.as_object_mut().unwrap().remove("blockedBy");
+            }),
+            ("`blockedBy` is missing or not an object", |v| {
+                v["blockedBy"] = serde_json::json!([])
+            }),
+            ("`blockedBy`: `totalCount`", |v| {
+                v["blockedBy"].as_object_mut().unwrap().remove("totalCount");
+            }),
+            ("`blockedBy.nodes`", |v| {
+                v["blockedBy"]["nodes"] = serde_json::json!({})
+            }),
+            ("`blockedBy.totalCount` (1)", |v| {
+                v["blockedBy"]["totalCount"] = 1.into()
+            }),
+            ("`blockedBy.nodes[]` is not an object", |v| {
+                v["blockedBy"]["nodes"][0] = 5.into()
+            }),
+            ("a blocker has no valid `number`", |v| {
+                v["blockedBy"]["nodes"][0]["number"] = 0.into()
+            }),
+            ("blocker #9: `databaseId`", |v| {
+                v["blockedBy"]["nodes"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("databaseId");
+            }),
+            ("blocker #9: `state`", |v| {
+                v["blockedBy"]["nodes"][0]["state"] = Value::Null
+            }),
+            ("blocker #9: `stateReason`", |v| {
+                v["blockedBy"]["nodes"][0]["stateReason"] = 3.into()
+            }),
+            ("blocker #9: `url`", |v| {
+                v["blockedBy"]["nodes"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("url");
+            }),
+            ("blocker #9: `repository`", |v| {
+                v["blockedBy"]["nodes"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("repository");
+            }),
+            ("blocker #9: `repository.nameWithOwner`", |v| {
+                v["blockedBy"]["nodes"][0]["repository"]["nameWithOwner"] = "widgets".into()
+            }),
+        ];
+        for (needle, f) in cases {
+            let mut v = gq_node("OPEN", Value::Null);
+            f(&mut v);
+            let e = graphql_issue_to_rest(&v).unwrap_err();
+            assert!(e.starts_with("#7: "), "{needle}: {e}");
+            assert!(e.contains(needle), "{e:?} lacks {needle:?}");
+        }
+        // A malformed node next to a null one is still malformed.
+        let mut v = gq_node("OPEN", Value::Null);
+        v["blockedBy"]["nodes"][0] = Value::Null;
+        v["blockedBy"]["nodes"][1]["url"] = Value::Null;
+        assert!(graphql_issue_to_rest(&v).is_err());
     }
 
     #[test]

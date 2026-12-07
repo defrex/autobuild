@@ -1,6 +1,6 @@
 //! A typed wrapper over `GitHubClient` for one repository.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use ab_github::{
@@ -25,12 +25,18 @@ repository(owner: $owner, name: $name) { issue(number: $number) { \
 timelineItems(last: 100, itemTypes: [REOPENED_EVENT, LABELED_EVENT]) { \
 nodes { __typename ... on LabeledEvent { label { name } } } } } } }";
 
-/// The issues-only listing (`ab ticket list --all` and closed statuses).
-/// `repository.issues` never returns pull requests, unlike REST
-/// `GET /issues`. Labels are requested in `CREATED_AT` order, the order REST
-/// serves them in (verified empirically; GraphQL's documented default made
-/// explicit). Every selected field is validated by
+/// The issues-only listing behind every one-shot `ticket.list` (watch polls
+/// stay on conditional REST). `repository.issues` never returns pull
+/// requests, unlike REST `GET /issues`. Labels are requested in `CREATED_AT`
+/// order, the order REST serves them in (verified empirically; GraphQL's
+/// documented default made explicit). Every selected field is validated by
 /// [`graphql_issue_to_rest`].
+///
+/// Blockers come inline (`blockedBy(first: 20)`) instead of one
+/// `GET …/dependencies/blocked_by` per issue: about 3 points and 1s per
+/// 100-issue page on github.com. Only a complete connection is used; an
+/// issue with more than 20 blockers, or a blocker hidden from the token
+/// (`null` node), is read over REST as before.
 pub const ISSUE_LIST_QUERY: &str = "query AbIssueList($owner: String!, $name: String!, \
 $cursor: String, $states: [IssueState!], $labels: [String!]) { \
 repository(owner: $owner, name: $name) { \
@@ -43,13 +49,27 @@ labels(first: 100, orderBy: {field: CREATED_AT, direction: ASC}) { totalCount no
 assignees(first: 20) { totalCount nodes { login } } \
 parent { number repository { nameWithOwner } } \
 subIssuesSummary { total } \
-issueDependenciesSummary { blockedBy totalBlockedBy } } } } }";
+issueDependenciesSummary { blockedBy totalBlockedBy } \
+blockedBy(first: 20) { totalCount \
+nodes { number databaseId state stateReason url repository { nameWithOwner } } } } } } }";
 
 /// GraphQL static-validation codes meaning the server's schema cannot run
 /// [`ISSUE_LIST_QUERY`] (e.g. an older GHES without sub-issues or
 /// dependencies).
 const SCHEMA_UNSUPPORTED_CODES: [&str; 3] =
     ["undefinedField", "argumentNotAccepted", "undefinedType"];
+
+/// The result of [`GitHubRepo::list_issues_graphql`].
+#[derive(Clone, Debug, Default)]
+pub struct IssueListing {
+    /// Every node read, in response order (duplicates included; the caller
+    /// keeps the later read).
+    pub issues: Vec<Issue>,
+    /// Inline blockers by issue number, present only when the *last* read
+    /// of that number carried a complete `blockedBy` connection. Absent
+    /// numbers fall back to the per-issue REST read.
+    pub blocked_by: HashMap<u64, Vec<Issue>>,
+}
 
 /// Why [`GitHubRepo::list_issues_graphql`] produced no listing.
 #[derive(Debug)]
@@ -253,19 +273,20 @@ impl<'a> GitHubRepo<'a> {
     /// pagination cursor that does not advance and more than
     /// [`MAX_PAGES`] pages are all errors, never a partial listing. A node
     /// with more labels or assignees than returned is re-read over REST
-    /// (omitted if that read finds it gone).
+    /// (omitted if that read finds it gone); its complete inline blockers
+    /// are kept.
     pub fn list_issues_graphql(
         &self,
         states: &[&str],
         scope: Option<&str>,
-    ) -> Result<Vec<Issue>, IssueListError> {
+    ) -> Result<IssueListing, IssueListError> {
         let bad = |m: String| {
             IssueListError::Fail(AdapterError::upstream(format!(
                 "unexpected GitHub GraphQL issue listing for {}: {m}",
                 self.slug
             )))
         };
-        let mut out = Vec::new();
+        let mut out = IssueListing::default();
         let mut cursor: Option<String> = None;
         let mut sent: HashSet<String> = HashSet::new();
         for _ in 0..MAX_PAGES {
@@ -305,12 +326,35 @@ impl<'a> GitHubRepo<'a> {
                     return Err(bad("a null issue node".into()));
                 }
                 let g = graphql_issue_to_rest(node).map_err(bad)?;
-                if g.overflow {
-                    if let Some(i) = self.get_issue(g.number).map_err(IssueListError::Fail)? {
-                        out.push(i);
-                    }
+                let blockers = g
+                    .blocked_by
+                    .map(|raw| {
+                        raw.into_iter()
+                            .map(|v| self.decode_issue(v))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .transpose()
+                    .map_err(IssueListError::Fail)?;
+                let issue = if g.overflow {
+                    self.get_issue(g.number).map_err(IssueListError::Fail)?
                 } else {
-                    out.push(self.decode_issue(g.rest).map_err(IssueListError::Fail)?);
+                    Some(self.decode_issue(g.rest).map_err(IssueListError::Fail)?)
+                };
+                // The map mirrors the later-read-wins rule of the caller's
+                // dedup: this read either supplies the blockers or clears a
+                // stale earlier copy's.
+                match (issue, blockers) {
+                    (Some(i), Some(b)) => {
+                        out.blocked_by.insert(g.number, b);
+                        out.issues.push(i);
+                    }
+                    (Some(i), None) => {
+                        out.blocked_by.remove(&g.number);
+                        out.issues.push(i);
+                    }
+                    (None, _) => {
+                        out.blocked_by.remove(&g.number);
+                    }
                 }
             }
             if !has_next {

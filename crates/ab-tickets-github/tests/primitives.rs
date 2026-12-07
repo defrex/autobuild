@@ -634,6 +634,13 @@ fn b3a_blocker_repository_fallbacks_fail_closed() {
     m.issue_mut(anon).omit_all_repo_urls = true;
     let b = m.add_open("blocked by anon", &[]);
     m.add_blocker_edge(b, local(anon));
+    // The REST listing path (GraphQL blockers always name their repository):
+    // a schema-unsupported `AbIssueList` falls back to REST plus per-issue
+    // dependency reads.
+    m.queue_issue_list_reply(
+        200,
+        json!({"errors": [{"extensions": {"code": "undefinedField"}, "message": "Field 'blockedBy' doesn't exist on type 'Issue'"}]}),
+    );
     let mut t = start(m);
     let tk = t.get("#2");
     assert_eq!(tk["blocked_by"], json!(["other/repo#7"]));
@@ -681,11 +688,15 @@ fn b4_dependency_pagination() {
 
 #[test]
 fn b5_b5a_hydration_failures_in_lists() {
+    // #2's blocker is hidden from the token (a `null` GraphQL node), so the
+    // listing reads its dependencies over REST.
     let build = || {
         let mut m = MockRepo::new();
         m.add_open("a", &[]);
         m.add_open("b", &[]);
         m.add_open("c", &[]);
+        m.add_blocker_edge(2, local(1));
+        m.null_blocker_nodes.push((2, local(1)));
         m
     };
     let mut m = build();

@@ -59,6 +59,9 @@ fn repo() -> MockRepo {
     m.add_pr("a pr"); // 9
     let flaky = m.add_open("flaky relations", &["autobuild:ready", "groomed"]); // 10
     m.add_blocker_edge(flaky, local(1));
+    // A blocker hidden from the token keeps the inline GraphQL connection
+    // incomplete, so the REST read (and its failure) still decides.
+    m.null_blocker_nodes.push((flaky, local(1)));
     m.force(
         "GET",
         &format!("/repos/octo/widgets/issues/{flaky}/dependencies/blocked_by"),

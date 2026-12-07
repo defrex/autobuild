@@ -23,6 +23,12 @@ use support::mock_github::{Ev, MockRepo, Shared, fake_transport, local, lock, sh
 const SCOPE: &str = "ab-managed";
 const REPO: &str = "/repos/octo/widgets";
 
+/// The `AbIssueList` reply of a server whose schema lacks a selected field:
+/// `ticket.list` falls back to the REST listing.
+fn schema_unsupported() -> Value {
+    json!({"errors": [{"extensions": {"code": "undefinedField"}, "message": "Field 'blockedBy' doesn't exist on type 'Issue'"}]})
+}
+
 fn issue_path(n: u64) -> String {
     format!("{REPO}/issues/{n}")
 }
@@ -222,7 +228,16 @@ fn s1_list_filters_server_side_and_hides_the_scope_label() {
             "no REST listing"
         );
 
-        // The open listing filters server-side on REST `labels=`.
+        // The open listing filters server-side on the same GraphQL listing.
+        let open = t.ok("ticket.list", json!({}));
+        assert_eq!(ids(&open), vec!["#1", "#3"], "{open}");
+        let vars = t.mock().issue_list_variables();
+        assert_eq!(vars.len(), 2, "{vars:?}");
+        assert_eq!(vars[1]["labels"], json!(["ab-managed"]), "{vars:?}");
+        assert_eq!(vars[1]["states"], json!(["OPEN"]), "{vars:?}");
+
+        // The REST fallback filters server-side on `labels=`.
+        t.mock().queue_issue_list_reply(200, schema_unsupported());
         let open = t.ok("ticket.list", json!({}));
         assert_eq!(ids(&open), vec!["#1", "#3"], "{open}");
         let lists = t.mock().requests("GET", &format!("{REPO}/issues"));
@@ -248,6 +263,14 @@ fn s1_scope_label_with_space_and_non_ascii_is_encoded_and_matched_case_insensiti
     let list = t.ok("ticket.list", json!({}));
     assert_eq!(ids(&list), vec!["#1"]);
     assert_eq!(list["tickets"][0]["labels"], json!(["bug"]));
+    assert_eq!(
+        t.mock().issue_list_variables()[0]["labels"],
+        json!(["Auto Build ✓"]),
+        "a GraphQL variable, sent verbatim"
+    );
+    // The REST fallback encodes it into the URL.
+    t.mock().queue_issue_list_reply(200, schema_unsupported());
+    assert_eq!(ids(&t.ok("ticket.list", json!({}))), vec!["#1"]);
     let listing = t.mock().requests("GET", &format!("{REPO}/issues"))[0].clone();
     assert!(
         listing.query.contains("labels=Auto%20Build%20%E2%9C%93"),
@@ -704,6 +727,9 @@ fn s9_unset_scope_keeps_the_listing_url_unchanged() {
     let mut mock = MockRepo::new();
     mock.add_open("a", &["bug"]);
     let mut t = harness(mock, json!({}));
+    assert_eq!(ids(&t.ok("ticket.list", json!({}))), vec!["#1"]);
+    assert_eq!(t.mock().issue_list_variables()[0]["labels"], Value::Null);
+    t.mock().queue_issue_list_reply(200, schema_unsupported());
     assert_eq!(ids(&t.ok("ticket.list", json!({}))), vec!["#1"]);
     let listing = t.mock().requests("GET", &format!("{REPO}/issues"))[0].clone();
     assert_eq!(

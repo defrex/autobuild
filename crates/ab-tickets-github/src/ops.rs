@@ -20,7 +20,8 @@ use crate::assignees::{check_login_form, unassigned_ready_diagnostics};
 use crate::config::{AdapterConfig, ConfigReport};
 use crate::error::AdapterError;
 use crate::github::{
-    GitHubRepo, IssueListError, PLAIN_LABEL_COLOR, STATE_LABEL_COLOR, STATE_LABEL_DESCRIPTION,
+    GitHubRepo, IssueListError, IssueListing, PLAIN_LABEL_COLOR, STATE_LABEL_COLOR,
+    STATE_LABEL_DESCRIPTION,
 };
 use crate::ids::{fmt_id, parse_id};
 use crate::mapping::{
@@ -555,8 +556,11 @@ impl Ctx {
 
     /// Classifies and hydrates `issues` (sorted by number here). `keep`
     /// selects tickets to hydrate and return; `ready_diags` adds the
-    /// `ready_assignee` unassigned diagnostics. A rate limit or auth failure
-    /// aborts the whole projection; anything else omits only that issue.
+    /// `ready_assignee` unassigned diagnostics. `prefetched` holds complete
+    /// blocker lists already read (the GraphQL listing's inline `blockedBy`);
+    /// any other kept issue reads its blockers per issue. A rate limit or
+    /// auth failure aborts the whole projection; anything else omits only
+    /// that issue.
     pub(crate) fn project(
         &self,
         gh: &GitHubRepo<'_>,
@@ -564,6 +568,7 @@ impl Ctx {
         keep: &dyn Fn(&Issue, Status) -> bool,
         ready_diags: bool,
         mut memo: Option<&mut ReopenMemo<'_>>,
+        prefetched: &HashMap<u64, Vec<Issue>>,
     ) -> Result<Projection, AdapterError> {
         use diag_code::*;
         issues.sort_by_key(|i| i.number);
@@ -617,7 +622,16 @@ impl Ctx {
         for (issue, st) in kept {
             let n = issue.number;
             cache.insert(n, Some(issue.clone()));
-            match self.hydrate(gh, &issue, &mut cache, None) {
+            // Inline blockers from the listing replace the per-issue read;
+            // either way an auth or rate-limit failure (e.g. the REST read
+            // of a truncated connection, or a parent lookup) fails the list.
+            let rel = match prefetched.get(&n) {
+                Some(raw) => self
+                    .decode_edges(n, raw.clone())
+                    .and_then(|edges| self.hydrate(gh, &issue, &mut cache, Some(&edges))),
+                None => self.hydrate(gh, &issue, &mut cache, None),
+            };
+            match rel {
                 Ok(rel) => out.tickets.push(to_wire(&issue, st, &rel, self.scope())),
                 Err(e) if e.is_fatal_for_reads() => return Err(e),
                 Err(e) => {
@@ -646,21 +660,21 @@ impl Ctx {
         let (state, graphql_states): (&str, &[&str]) = match status {
             Some(s) if s.is_closed() => ("closed", &["CLOSED"]),
             None if params.include_closed => ("all", &["OPEN", "CLOSED"]),
-            _ => ("open", &[]),
+            _ => ("open", &["OPEN"]),
         };
-        // Listings with a closed component use the issues-only GraphQL
-        // connection: REST `state=all|closed` also pages through every closed
-        // pull request. Open listings (few PRs; the watch's path) stay REST.
-        let issues = if graphql_states.is_empty() {
-            gh.list_issues(state, self.scope())?
-        } else {
-            match gh.list_issues_graphql(graphql_states, self.scope()) {
-                Ok(issues) => issues,
-                Err(IssueListError::Unsupported) => gh.list_issues(state, self.scope())?,
-                Err(IssueListError::Fail(e)) => return Err(e),
-            }
+        // Every one-shot listing uses the issues-only GraphQL connection:
+        // REST `GET /issues` also pages through pull requests, and the
+        // connection carries each issue's blockers inline instead of one
+        // REST read per issue. Watch polls stay on conditional REST.
+        let listing = match gh.list_issues_graphql(graphql_states, self.scope()) {
+            Ok(listing) => listing,
+            Err(IssueListError::Unsupported) => IssueListing {
+                issues: gh.list_issues(state, self.scope())?,
+                blocked_by: HashMap::new(),
+            },
+            Err(IssueListError::Fail(e)) => return Err(e),
         };
-        let issues = dedup_latest(issues);
+        let issues = dedup_latest(listing.issues);
         // `ready_assignee` filters only ready listings; unfiltered listings
         // stay complete because they feed the mirror.
         let ready_login = match (status, &self.cfg.ready_assignee) {
@@ -682,7 +696,7 @@ impl Ctx {
             keep && assigned
         };
         let ready_diags = matches!(status, None | Some(Status::Ready));
-        let p = self.project(&gh, issues, &keep, ready_diags, None)?;
+        let p = self.project(&gh, issues, &keep, ready_diags, None, &listing.blocked_by)?;
         Ok(TicketListResult {
             tickets: p.tickets,
             diagnostics: p.diags.into_iter().map(|d| d.message).collect(),
