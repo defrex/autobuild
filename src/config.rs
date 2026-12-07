@@ -499,7 +499,7 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                         .to_string()
                 }
                 "merge" => {
-                    "unknown section `merge` in autobuild.toml (1.x); `[[merge]]` is unused in 2.0 (merge authority belongs to the Director)"
+                    "unknown section `[[merge]]` in autobuild.toml (1.x); unused in 2.0 (merge authority belongs to the Director)"
                         .to_string()
                 }
                 "finalize" => {
@@ -519,7 +519,7 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                         .to_string()
                 }
                 "generated" => {
-                    "unknown section `generated` in autobuild.toml (1.x); `[[generated]]` is unused in 2.0 (move regeneration steps into the `## Repository Customizations` of the `ab-reconciler` and `ab-coder` skills)"
+                    "unknown section `[[generated]]` in autobuild.toml (1.x); unused in 2.0 (move regeneration steps into the `## Repository Customizations` of the `ab-reconciler` and `ab-coder` skills)"
                         .to_string()
                 }
                 "pr" => {
@@ -1670,8 +1670,8 @@ draft = true
                 "unknown key `capacity` in autobuild.toml (1.x); use `[runtime].max_concurrent_turns`",
                 "unknown key `commands.lint` in autobuild.toml (only `commands.setup` is supported in 2.0; move check commands to `[verify].commands`)",
                 "unknown section `[finalize]` in autobuild.toml (1.x); unused in 2.0",
-                "unknown section `generated` in autobuild.toml (1.x); `[[generated]]` is unused in 2.0 (move regeneration steps into the `## Repository Customizations` of the `ab-reconciler` and `ab-coder` skills)",
-                "unknown section `merge` in autobuild.toml (1.x); `[[merge]]` is unused in 2.0 (merge authority belongs to the Director)",
+                "unknown section `[[generated]]` in autobuild.toml (1.x); unused in 2.0 (move regeneration steps into the `## Repository Customizations` of the `ab-reconciler` and `ab-coder` skills)",
+                "unknown section `[[merge]]` in autobuild.toml (1.x); unused in 2.0 (merge authority belongs to the Director)",
                 "unknown section `[policy]` in autobuild.toml (1.x); unused in 2.0 (see `[runtime].default_turns_budget`)",
                 "unknown section `[pr]` in autobuild.toml (1.x); unused in 2.0 (agents open PRs with `gh pr create`; put PR conventions in your agent instructions, e.g. AGENTS.md)",
                 "unknown role `roles.code-review` in autobuild.toml (1.x); use `[roles.code-reviewer]`",
