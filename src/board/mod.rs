@@ -841,6 +841,12 @@ pub fn new_turn_id() -> String {
     format!("trn_{}", &Uuid::new_v4().simple().to_string()[..12])
 }
 
+/// Mints a Verify Receipt ID. `ab verify` mints it before creating the run's
+/// log so the log can be named `verify/<receipt_id>.log` (runtime.md §4).
+pub fn new_verify_receipt_id() -> String {
+    format!("vfy_{}", &Uuid::new_v4().simple().to_string()[..12])
+}
+
 pub fn turn_transcript_rel_path(turn_id: &str) -> String {
     format!("runs/{turn_id}.log")
 }

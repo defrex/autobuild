@@ -953,7 +953,7 @@ mod tests {
             )
             .unwrap();
 
-        let log_rel = "verify/t-1.log";
+        let log_rel = "verify/vfy_t1.log";
         fs::write(
             artifacts_dir(dir.path()).join(log_rel),
             "==> $ cargo test\nok 10 passed\n<== exit_code=0 duration_ms=420\n",
@@ -962,6 +962,7 @@ mod tests {
         board
             .record_verify_receipt(
                 &b_with.id,
+                "vfy_t1",
                 "11111112222222",
                 "aaaaaaa0000000",
                 true,

@@ -5,9 +5,8 @@ use std::process::Command;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use uuid::Uuid;
 
-use crate::board::{Board, Build, CommandResultRecord, VerifyReceipt};
+use crate::board::{Board, Build, CommandResultRecord, VerifyReceipt, new_verify_receipt_id};
 use crate::config::{Config, artifacts_dir};
 use crate::git;
 use crate::skill_upgrade;
@@ -53,8 +52,9 @@ pub fn run_verify(
     let commit_before = git::head_sha(worktree_dir)?;
     let tree_before = git::head_tree_sha(worktree_dir)?;
 
-    let log_id = format!("vfy_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let rel_log = format!("verify/{log_id}.log");
+    // Mint the receipt ID up front so the log is named after it (runtime.md §4).
+    let receipt_id = new_verify_receipt_id();
+    let rel_log = format!("verify/{receipt_id}.log");
     let full_log = artifacts_dir(repo_root).join(&rel_log);
     if let Some(parent) = full_log.parent() {
         fs::create_dir_all(parent)?;
@@ -63,6 +63,7 @@ pub fn run_verify(
         .with_context(|| format!("failed to create verify log {}", full_log.display()))?;
 
     writeln!(log_file, "# Autobuild Verify Run")?;
+    writeln!(log_file, "receipt_id: {receipt_id}")?;
     writeln!(log_file, "build_id: {}", build.id)?;
     writeln!(log_file, "worktree: {}", worktree_dir.display())?;
     writeln!(log_file, "commit_before: {commit_before}")?;
@@ -172,6 +173,7 @@ pub fn run_verify(
 
     board.record_verify_receipt(
         &build.id,
+        &receipt_id,
         &commit_before,
         &tree_before,
         clean,
@@ -395,12 +397,45 @@ mod tests {
                 &self.root,
             )
             .unwrap();
+            assert_log_named_after_receipt(&self.root, &self.board, &self.build, &r);
             let log = fs::read_to_string(artifacts_dir(&self.root).join(&r.log_path)).unwrap();
             (r, log)
         }
         fn skills_record(r: &VerifyReceipt) -> Option<&CommandResultRecord> {
             r.commands.iter().find(|c| c.cmd == SKILLS_CHECK_CMD)
         }
+    }
+
+    /// runtime.md §4: the run's log is `verify/<receipt_id>.log`, and that ID is
+    /// the one recorded on the build (and printed by `ab verify`).
+    fn assert_log_named_after_receipt(
+        root: &Path,
+        board: &Board,
+        build: &Build,
+        r: &VerifyReceipt,
+    ) {
+        assert_eq!(r.log_path, format!("verify/{}.log", r.id));
+        let full = artifacts_dir(root).join(&r.log_path);
+        assert!(full.is_file(), "verify log missing at {}", full.display());
+        assert_eq!(
+            full.file_stem().and_then(|s| s.to_str()),
+            Some(r.id.as_str())
+        );
+        let stored = board.get_build_by_slug(&build.slug).unwrap().unwrap();
+        assert_eq!(stored.verify_receipt_id.as_deref(), Some(r.id.as_str()));
+    }
+
+    #[test]
+    fn verify_log_file_is_named_after_receipt_id() {
+        let mut fx = skills_fx("main");
+        let (r1, log1) = fx.verify();
+        assert!(r1.id.starts_with("vfy_"), "unexpected receipt id {}", r1.id);
+        assert!(log1.contains(&format!("receipt_id: {}", r1.id)));
+        // A second run mints a fresh ID and a fresh log; the build points at the latest.
+        let (r2, _) = fx.verify();
+        assert_ne!(r1.id, r2.id);
+        assert!(artifacts_dir(&fx.root).join(&r1.log_path).is_file());
+        assert_log_named_after_receipt(&fx.root, &fx.board, &fx.build, &r2);
     }
 
     #[test]
