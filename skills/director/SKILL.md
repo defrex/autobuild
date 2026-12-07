@@ -214,6 +214,7 @@ Never run `ab inbox --ack` mid-turn: it retires the wake, so the follow-up turn 
 - `ab ticket create "<title>" --body "<spec>" --status <triage|icebox|ready> [--label <l>] [--priority <urgent|high|normal|low>] [--assignee <a>] [--kind <work|node>] [--parent <id>] [--blocked-by <id>]...`
 - `ab ticket update <id> [--status <status>] [--labels <csv>] [--priority <p>] [--assignees <csv>] [--kind <work|node>] [--parent <id> | --clear-parent]`
 - `ab ticket list [--status <status>] [--all]` — List tickets (`done`/`closed` are hidden by default unless `--all` is passed; `--status icebox` lists parked tickets)
+- `ab ticket search "<terms>" [--status <status>] [--limit <n>]` — Find related or duplicate tickets (all statuses, including `done`/`closed`, unless `--status` is passed)
 - `ab ticket show <id>` — Show full ticket metadata, blockers, and spec
 - `ab ticket block <id> --by <blocker_id>` / `ab ticket unblock <id> --by <blocker_id>` — Manage prerequisite ticket blockers
 - `ab ticket validate` — Check the configured ticket source / external adapter (credentials, repository, labels)

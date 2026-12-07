@@ -243,6 +243,12 @@ def main():
         help="Append TEXT to every `ticket.list` result's diagnostics (repeatable).",
     )
     parser.add_argument(
+        "--search-diagnostic",
+        action="append",
+        default=[],
+        help="Append TEXT to every `ticket.search` result's diagnostics (repeatable).",
+    )
+    parser.add_argument(
         "--get-diagnostic",
         action="append",
         default=[],
@@ -297,6 +303,7 @@ def main():
         "blockers": "blockers" not in disabled,
         "integration_tree": "integration_tree" not in disabled,
         "validate": "validate" not in disabled,
+        "search": "search" not in disabled,
     }
 
     writer = StdoutWriter()
@@ -481,6 +488,34 @@ def main():
                 tickets = store.with_state(do_list, write=False)
                 send_result(
                     req_id, {"tickets": tickets, "diagnostics": list(args.list_diagnostic)}
+                )
+            elif method == "ticket.search":
+                terms = [t.lower() for t in (params.get("query") or "").split()]
+                status_filter = params.get("status")
+                limit = params.get("limit") or 30
+
+                def matches(t):
+                    fields = [t["id"], t.get("title", ""), t.get("body", "")] + list(
+                        t.get("labels", [])
+                    )
+                    fields = [f.lower() for f in fields]
+                    return all(any(term in f for f in fields) for term in terms)
+
+                def id_key(t):
+                    digits = "".join(c for c in t["id"] if c.isdigit())
+                    return int(digits) if digits else 0
+
+                def do_search(data):
+                    out = [t for t in data["tickets"].values() if matches(t)]
+                    if status_filter is not None:
+                        out = [t for t in out if t["status"] == status_filter]
+                    # Deliberately not id-ascending: callers must keep adapter order.
+                    out.sort(key=id_key, reverse=True)
+                    return out[:limit]
+
+                tickets = store.with_state(do_search, write=False)
+                send_result(
+                    req_id, {"tickets": tickets, "diagnostics": list(args.search_diagnostic)}
                 )
             elif method == "ticket.get":
                 tid = normalize_id(params.get("id", ""))

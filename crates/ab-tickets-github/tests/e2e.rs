@@ -220,7 +220,7 @@ fn e2e_handshake_caps() {
     assert_eq!(init.version, env!("CARGO_PKG_VERSION"));
     let c = &init.capabilities;
     assert!(c.validate && c.watch && c.priority && c.assignees && c.blockers);
-    assert!(c.integration_tree);
+    assert!(c.integration_tree && c.scope && c.search);
     assert!(init.warnings.is_empty(), "{:?}", init.warnings);
     assert!(v.ok, "{v:?}");
 
@@ -243,6 +243,47 @@ fn e2e_handshake_caps() {
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--help"), "{stderr}");
+}
+
+#[test]
+fn e2e_search_scoped_through_core_client() {
+    let mut m = MockRepo::new();
+    m.add_open("login crash", &["ab-managed"]); // #1
+    m.add_open("login crash elsewhere", &[]); // #2: out of scope
+    m.add_closed("login old", Some("completed"), &["ab-managed"]); // #3
+    m.add_open("unrelated", &["ab-managed"]); // #4
+    m.add_pr("login pr"); // #5
+    let e = setup_with(m, |c| c.tickets.scope_label = Some("ab-managed".into()));
+    let res = e.client().search("LOGIN", None, 30).unwrap().value;
+    let got: Vec<(String, String)> = res
+        .tickets
+        .iter()
+        .map(|t| (t.id.clone(), t.status.clone()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![("#3".into(), "done".into()), ("#1".into(), "triage".into())],
+        "scoped, every status, search rank kept"
+    );
+    assert!(
+        res.tickets
+            .iter()
+            .all(|t| !t.labels.contains(&"ab-managed".into()))
+    );
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+    let (q, per_page) = e.mock().search_requests().pop().unwrap();
+    assert_eq!(q, "is:issue repo:octo/widgets label:\"ab-managed\" LOGIN");
+    assert_eq!(per_page, 30);
+
+    let res = e.client().search("login", Some("triage"), 1).unwrap().value;
+    let ids: Vec<&str> = res.tickets.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["#1"]);
+
+    let err = e
+        .client()
+        .search("login repo:evil/x", None, 30)
+        .unwrap_err();
+    assert_eq!(code(&err), ERR_INVALID_INPUT, "{err:#}");
 }
 
 #[test]

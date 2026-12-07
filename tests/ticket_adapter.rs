@@ -2378,3 +2378,268 @@ fn literal_ready_assignee_ignores_authenticated_user() {
     assert_eq!(intake_refs(&svc), ["#10"]);
     sup.stop_ticket_watch();
 }
+
+#[test]
+fn cli_ticket_search_local_and_external() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let run = |args: &[&str]| {
+        let out = ab_cmd(&ab_bin(), &root).args(args).output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let json_ids = |stdout: &str| -> Vec<String> {
+        let v: Value = serde_json::from_str(stdout).unwrap();
+        v["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // (a) Local Board.
+    write_config(
+        &root,
+        "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"local\"\n",
+    );
+    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    svc.init(false).unwrap();
+    let labelled = |labels: &[&str]| CreateTicketOptions {
+        labels: labels.iter().map(ToString::to_string).collect(),
+        ..CreateTicketOptions::default()
+    };
+    let t1 = svc
+        .ticket_create_with_options(
+            "Login crash",
+            "app dies",
+            "triage",
+            None,
+            CreateTicketOptions::default(),
+        )
+        .unwrap();
+    let t2 = svc
+        .ticket_create_with_options(
+            "Unrelated",
+            "nope",
+            "ready",
+            None,
+            labelled(&["login-flow"]),
+        )
+        .unwrap();
+    let t3 = svc
+        .ticket_create_with_options(
+            "Old login bug",
+            "fixed",
+            "done",
+            None,
+            CreateTicketOptions::default(),
+        )
+        .unwrap();
+    let _t4 = svc
+        .ticket_create_with_options(
+            "Other",
+            "nothing",
+            "triage",
+            None,
+            CreateTicketOptions::default(),
+        )
+        .unwrap();
+    // Touch the oldest match so it sorts first (updated_at DESC).
+    svc.ticket_update(&t1.id, None, Some("app dies on submit"), None, None)
+        .unwrap();
+
+    let (code, stdout, stderr) = run(&["ticket", "search", "LOGIN"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let t1 = svc.ticket_show(&t1.id).unwrap();
+    let expect_line = |t: &autobuild::board::Ticket| {
+        let mut line = format!(
+            "{} [{} | {} -> {}] {}",
+            t.id, t.status, t.priority, t.target_branch, t.title
+        );
+        if !t.labels.is_empty() {
+            line.push_str(&format!(" [labels: {}]", t.labels.join(", ")));
+        }
+        line
+    };
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        vec![expect_line(&t1), expect_line(&t3), expect_line(&t2)],
+        "done included; label match; most recently updated first"
+    );
+    let (code, stdout, stderr) = run(&["--json", "ticket", "search", "login"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["diagnostics"], json!([]));
+    assert_eq!(
+        v.as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec!["diagnostics", "tickets"]
+    );
+    assert_eq!(
+        json_ids(&stdout),
+        vec![t1.id.clone(), t3.id.clone(), t2.id.clone()]
+    );
+    let (_, stdout, _) = run(&["--json", "ticket", "search", "login", "--status", "done"]);
+    assert_eq!(json_ids(&stdout), vec![t3.id.clone()]);
+    let (_, stdout, _) = run(&["--json", "ticket", "search", "login", "--limit", "1"]);
+    assert_eq!(json_ids(&stdout), vec![t1.id.clone()]);
+    let (code, stdout, _) = run(&["ticket", "search", "zzz-no-match"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout.trim(), "(no tickets)");
+
+    // (d) Validation.
+    for bad in ["0", "101"] {
+        let (code, _, stderr) = run(&["ticket", "search", "login", "--limit", bad]);
+        assert_eq!(code, Some(2), "--limit {bad}: {stderr}");
+    }
+    let (code, _, stderr) = run(&["ticket", "search", "  "]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains("search query must not be empty"),
+        "{stderr}"
+    );
+    let (code, _, stderr) = run(&["ticket", "search", "login", "--status", "doing"]);
+    assert_eq!(code, Some(1), "{stderr}");
+
+    // (b) External adapter: seeded directly in its state (never through `ab`, so the Board
+    // has no mirror rows until the search writes them through).
+    let ext = TempDir::new().unwrap();
+    let ext_root = ext.path().join("repo");
+    fs::create_dir_all(&ext_root).unwrap();
+    for args in [
+        &["init", "-b", "main-v2"][..],
+        &["config", "user.name", "Test User"],
+        &["config", "user.email", "test@example.com"],
+        &["commit", "--allow-empty", "-m", "initial"],
+    ] {
+        run_git(&ext_root, args);
+    }
+    let state_file = ext.path().join("adapter-state.json");
+    let wire = |id: &str, title: &str, status: &str| {
+        json!({
+            "id": id, "title": title, "body": "", "status": status,
+            "target_branch": "main-v2", "labels": [], "priority": "normal",
+            "assignees": [], "blocked_by": [], "blockers_resolved": true,
+            "unresolved_blockers": [], "kind": "work", "parent_id": null,
+            "external_url": null,
+            "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+        })
+    };
+    let state = json!({
+        "next_id": 4,
+        "ts_seq": 100,
+        "tickets": {
+            "#1": wire("#1", "alpha one", "triage"),
+            "#2": wire("#2", "alpha two", "done"),
+            "#3": wire("#3", "beta", "ready"),
+        },
+    });
+    fs::write(&state_file, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+    let trace = ext.path().join("trace.log");
+    let configure = |extra: &[&str]| {
+        let mut args = vec!["--trace-file", trace.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let cmd = adapter_cmd_args(&state_file, &args);
+        write_config(
+            &ext_root,
+            &format!(
+                "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"command\"\ncommand = {}\n",
+                toml_string_array(&cmd)
+            ),
+        );
+    };
+    let run_ext = |args: &[&str]| {
+        let out = ab_cmd(&ab_bin(), &ext_root).args(args).output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    configure(&[]);
+    let ext_svc = Service::for_repo(ext_root.clone(), "director".into(), None).unwrap();
+    ext_svc.init(false).unwrap();
+    assert!(
+        ext_svc
+            .open_board()
+            .unwrap()
+            .get_ticket("#1")
+            .unwrap()
+            .is_none(),
+        "no mirror row before the search"
+    );
+
+    // The adapter's order (#2 before #1) is kept, in human and JSON output.
+    let (code, stdout, stderr) = run_ext(&["ticket", "search", "ALPHA"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let ids: Vec<&str> = stdout
+        .lines()
+        .map(|l| l.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["#2", "#1"], "{stdout}");
+    assert!(
+        stdout.contains("#2 [done | normal -> main-v2] alpha two"),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_ext(&["--json", "ticket", "search", "alpha"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(json_ids(&stdout), vec!["#2", "#1"]);
+    let (_, stdout, _) = run_ext(&["--json", "ticket", "search", "alpha", "--status", "triage"]);
+    assert_eq!(json_ids(&stdout), vec!["#1"]);
+    let (_, stdout, _) = run_ext(&["--json", "ticket", "search", "alpha", "--limit", "1"]);
+    assert_eq!(json_ids(&stdout), vec!["#2"]);
+    let sent: Vec<String> = fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(sent.iter().any(|m| m == "ticket.search"), "{sent:?}");
+    assert!(!sent.iter().any(|m| m == "ticket.list"), "{sent:?}");
+
+    // Mirror write-through, checked on the Board itself.
+    let board = ext_svc.open_board().unwrap();
+    for (id, title, status) in [("#1", "alpha one", "triage"), ("#2", "alpha two", "done")] {
+        let row = board
+            .get_ticket(id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{id} mirrored"));
+        assert_eq!((row.title.as_str(), row.status.as_str()), (title, status));
+    }
+    assert!(
+        board.get_ticket("#3").unwrap().is_none(),
+        "non-matches are not mirrored"
+    );
+    drop(board);
+
+    // Diagnostics: stderr warning in human mode, `.diagnostics` in JSON mode.
+    configure(&["--search-diagnostic", "probe-diag"]);
+    let (code, stdout, stderr) = run_ext(&["ticket", "search", "alpha"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("alpha one"), "{stdout}");
+    assert!(
+        stderr.contains("warning: ticket adapter: probe-diag"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("probe-diag"), "{stdout}");
+    let (code, stdout, stderr) = run_ext(&["--json", "ticket", "search", "alpha"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["diagnostics"], json!(["probe-diag"]));
+
+    // (c) No search capability: actionable error before any `ticket.search`.
+    fs::remove_file(&trace).unwrap();
+    configure(&["--disable-caps", "search"]);
+    let (code, stdout, stderr) = run_ext(&["ticket", "search", "alpha"]);
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(
+        stderr.contains("ticket adapter `fake` does not support capability `search`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("ab ticket list --all"), "{stderr}");
+    assert!(!stderr.contains("method_not_found"), "{stderr}");
+    let sent = fs::read_to_string(&trace).unwrap();
+    assert!(!sent.contains("ticket.search"), "{sent}");
+}

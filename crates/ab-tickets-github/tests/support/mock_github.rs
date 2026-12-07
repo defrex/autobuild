@@ -240,6 +240,32 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Splits a search query on whitespace, keeping `"quoted strings"` (also
+/// after a qualifier such as `label:"a b"`) in one token.
+fn search_tokens(q: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in q.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                cur.push(c);
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query
         .split('&')
@@ -595,6 +621,27 @@ impl MockRepo {
             .collect()
     }
 
+    /// Every logged `GET /search/issues` as `(decoded q, per_page)`.
+    pub fn search_requests(&self) -> Vec<(String, u32)> {
+        self.requests("GET", "/search/issues")
+            .iter()
+            .map(|l| {
+                let q = query_param(&l.query, "q")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let per_page = query_param(&l.query, "per_page")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                (q, per_page)
+            })
+            .collect()
+    }
+
+    /// Issue `n`'s REST representation (a forced reply item).
+    pub fn issue_value(&self, n: u64) -> Value {
+        self.issue_json(&self.issues[&n])
+    }
+
     /// Every write (POST/PATCH/DELETE) other than GraphQL queries.
     pub fn writes(&self) -> Vec<Logged> {
         self.log
@@ -773,6 +820,9 @@ impl MockRepo {
                 None => not_found(),
             };
         }
+        if path == "/search/issues" && method == "GET" {
+            return self.search(query);
+        }
         let prefix = format!("/repos/{}/{}", self.owner, self.name);
         let Some(rest) = path.strip_prefix(&prefix) else {
             return not_found();
@@ -946,6 +996,63 @@ impl MockRepo {
             .map(|i| self.issue_json(i))
             .collect();
         self.page(base, path, query, all)
+    }
+
+    /// `GET /search/issues`: a functional subset of GitHub's issue search.
+    /// Honours `is:issue`, `is:open`/`is:closed`, `repo:` (must be this
+    /// repository), `label:"x"`/`-label:"x"` (case-insensitive) and free-text
+    /// terms ANDed over title and body (case-insensitive). Items come back in
+    /// descending issue-number order (unlike the listing), so callers that
+    /// rely on rank are distinguishable from callers that sort by number.
+    fn search(&self, query: &str) -> MockReply {
+        let q = query_param(query, "q")
+            .map(percent_decode)
+            .unwrap_or_default();
+        let per_page: usize = query_param(query, "per_page")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
+        let toks = search_tokens(&q);
+        let me = format!("{}/{}", self.owner, self.name);
+        let matched: Vec<&MockIssue> = self
+            .issues
+            .values()
+            .rev()
+            .filter(|i| {
+                toks.iter().all(|t| {
+                    let (neg, t) = match t.strip_prefix('-') {
+                        Some(rest) => (true, rest),
+                        None => (false, t.as_str()),
+                    };
+                    let hit = if t == "is:issue" {
+                        !i.is_pr
+                    } else if t == "is:open" || t == "is:closed" {
+                        i.state == t[3..]
+                    } else if let Some(r) = t.strip_prefix("repo:") {
+                        r.eq_ignore_ascii_case(&me)
+                    } else if let Some(l) = t.strip_prefix("label:") {
+                        ci_contains(&i.labels, l.trim_matches('"'))
+                    } else {
+                        let t = t.trim_matches('"').to_lowercase();
+                        i.title.to_lowercase().contains(&t)
+                            || i.body.as_deref().unwrap_or("").to_lowercase().contains(&t)
+                    };
+                    hit != neg
+                })
+            })
+            .collect();
+        let items: Vec<Value> = matched
+            .iter()
+            .take(per_page)
+            .map(|i| self.issue_json(i))
+            .collect();
+        reply(
+            200,
+            json!({
+                "total_count": matched.len(),
+                "incomplete_results": false,
+                "items": items,
+            }),
+        )
     }
 
     /// One `per_page`/`page` slice of `all`, with a `rel="next"` link.

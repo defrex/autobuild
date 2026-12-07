@@ -22,8 +22,9 @@ use ab_ticket_protocol::{
     Capabilities, InitializeParams, InitializeResult, JsonRpcId, JsonRpcResponse,
     MAX_NDJSON_LINE_BYTES, METHOD_INITIALIZE, METHOD_SHUTDOWN, METHOD_TICKET_ADD_BLOCKER,
     METHOD_TICKET_CREATE, METHOD_TICKET_GET, METHOD_TICKET_LIST, METHOD_TICKET_REMOVE_BLOCKER,
-    METHOD_TICKET_UPDATE, METHOD_TICKET_VALIDATE, METHOD_WATCH_START, METHOD_WATCH_STOP,
-    PROTOCOL_VERSION, ShutdownResult, WatchStartResult, WatchStopResult, encode_ndjson_line,
+    METHOD_TICKET_SEARCH, METHOD_TICKET_UPDATE, METHOD_TICKET_VALIDATE, METHOD_WATCH_START,
+    METHOD_WATCH_STOP, PROTOCOL_VERSION, ShutdownResult, WatchStartResult, WatchStopResult,
+    encode_ndjson_line,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -455,6 +456,7 @@ impl Session {
                         blockers: true,
                         integration_tree: true,
                         scope: true,
+                        search: true,
                     },
                     warnings,
                     authenticated_user,
@@ -495,6 +497,10 @@ impl Session {
             METHOD_TICKET_UPDATE => {
                 let ctx = self.ctx()?;
                 to_value(&ctx.update(parse_params(params)?)?)
+            }
+            METHOD_TICKET_SEARCH => {
+                let ctx = self.ctx()?;
+                to_value(&ctx.search(parse_params(params)?)?)
             }
             METHOD_TICKET_VALIDATE => {
                 let ctx = self.ctx()?;

@@ -48,6 +48,7 @@ pub const METHOD_TICKET_UPDATE: &str = "ticket.update";
 pub const METHOD_TICKET_ADD_BLOCKER: &str = "ticket.add_blocker";
 pub const METHOD_TICKET_REMOVE_BLOCKER: &str = "ticket.remove_blocker";
 pub const METHOD_TICKET_VALIDATE: &str = "ticket.validate";
+pub const METHOD_TICKET_SEARCH: &str = "ticket.search";
 pub const METHOD_WATCH_START: &str = "watch.start";
 pub const METHOD_WATCH_STOP: &str = "watch.stop";
 pub const METHOD_SHUTDOWN: &str = "shutdown";
@@ -268,6 +269,10 @@ pub struct Capabilities {
     /// Scope). Core refuses an adapter without it while `scope_label` is set.
     pub scope: bool,
     pub validate: bool,
+    /// The adapter implements `ticket.search` (tickets.md §3.2). Core checks
+    /// this before calling and refuses with an actionable error when it is
+    /// unset; older adapters that omit it decode as `false`.
+    pub search: bool,
 }
 
 fn default_poll_interval_seconds() -> u64 {
@@ -388,6 +393,33 @@ pub struct TicketListParams {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TicketListResult {
+    pub tickets: Vec<WireTicket>,
+    pub diagnostics: Vec<String>,
+}
+
+/// `ticket.search` limit used when the caller omits `limit`.
+pub const DEFAULT_SEARCH_LIMIT: u32 = 30;
+/// Upper bound on `ticket.search` results; adapters clamp `limit` to it.
+pub const MAX_SEARCH_LIMIT: u32 = 100;
+
+/// `ticket.search` params (tickets.md §3.2). Adapters match `query`
+/// case-insensitively against at least the ticket id, title, body and labels.
+/// `status` absent means every status (including done/closed); `limit` absent
+/// means [`DEFAULT_SEARCH_LIMIT`], and adapters clamp it to
+/// [`MAX_SEARCH_LIMIT`]. Result order is adapter-defined (most relevant or
+/// most recently updated first).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketSearchParams {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TicketSearchResult {
     pub tickets: Vec<WireTicket>,
     pub diagnostics: Vec<String>,
 }
@@ -920,6 +952,35 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_without_search_decode_as_false() {
+        let caps: Capabilities = serde_json::from_value(json!({
+            "watch": true,
+            "scope": true,
+            "validate": true
+        }))
+        .unwrap();
+        assert!(!caps.search);
+        assert!(caps.scope);
+        let caps: Capabilities = serde_json::from_value(json!({ "search": true })).unwrap();
+        assert!(caps.search);
+    }
+
+    #[test]
+    fn search_params_omit_unset_status_and_limit_on_the_wire() {
+        let params = TicketSearchParams {
+            query: "needle".to_string(),
+            status: None,
+            limit: None,
+        };
+        let wire = serde_json::to_value(&params).unwrap();
+        assert_eq!(wire, json!({ "query": "needle" }));
+        let decoded: TicketSearchParams = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, params);
+        let empty: TicketSearchResult = serde_json::from_value(json!({})).unwrap();
+        assert!(empty.tickets.is_empty() && empty.diagnostics.is_empty());
+    }
+
+    #[test]
     fn round_trip_all_rpc_and_notification_messages() {
         let init_req = JsonRpcRequest::new(
             JsonRpcId::Number(1),
@@ -961,6 +1022,7 @@ mod tests {
                     integration_tree: true,
                     scope: true,
                     validate: true,
+                    search: true,
                 },
                 warnings: vec!["heads up".to_string()],
                 authenticated_user: Some("octocat".to_string()),
@@ -973,7 +1035,43 @@ mod tests {
                 let res: InitializeResult = serde_json::from_value(resp.result.unwrap()).unwrap();
                 assert_eq!(res.name, "github");
                 assert!(res.capabilities.watch);
+                assert!(res.capabilities.search);
                 assert_eq!(res.authenticated_user.as_deref(), Some("octocat"));
+            }
+            other => panic!("expected response, got {other:?}"),
+        }
+
+        let search_req = JsonRpcRequest::new(
+            JsonRpcId::Number(2),
+            METHOD_TICKET_SEARCH,
+            &TicketSearchParams {
+                query: "dup terms".to_string(),
+                status: Some("done".to_string()),
+                limit: Some(5),
+            },
+        )
+        .unwrap();
+        let decoded_search =
+            decode_request_line(&encode_ndjson_line(&search_req).unwrap()).unwrap();
+        assert_eq!(decoded_search, search_req);
+        let parsed_search: TicketSearchParams = decoded_search.parse_params().unwrap();
+        assert_eq!(parsed_search.query, "dup terms");
+        assert_eq!(parsed_search.status.as_deref(), Some("done"));
+        assert_eq!(parsed_search.limit, Some(5));
+
+        let search_resp = JsonRpcResponse::ok(
+            JsonRpcId::Number(2),
+            &TicketSearchResult {
+                tickets: vec![sample_ticket()],
+                diagnostics: vec!["partial".to_string()],
+            },
+        )
+        .unwrap();
+        match decode_incoming_line(&encode_ndjson_line(&search_resp).unwrap()).unwrap() {
+            IncomingMessage::Response(resp) => {
+                let res: TicketSearchResult = serde_json::from_value(resp.result.unwrap()).unwrap();
+                assert_eq!(res.tickets, vec![sample_ticket()]);
+                assert_eq!(res.diagnostics, vec!["partial"]);
             }
             other => panic!("expected response, got {other:?}"),
         }

@@ -30,9 +30,10 @@ use crate::proc_group::{GroupChild as AdapterProcess, LeaderState};
 use crate::tickets::protocol::{
     AdapterEvent, Capabilities, EmptyParams, InitializeParams, InitializeResult, JsonRpcError,
     METHOD_TICKET_ADD_BLOCKER, METHOD_TICKET_CREATE, METHOD_TICKET_GET, METHOD_TICKET_LIST,
-    METHOD_TICKET_REMOVE_BLOCKER, METHOD_TICKET_UPDATE, METHOD_TICKET_VALIDATE, PROTOCOL_VERSION,
-    TicketBlockerParams, TicketBlockerResult, TicketCreateParams, TicketCreateResult,
-    TicketGetParams, TicketGetResult, TicketListParams, TicketListResult, TicketUpdateParams,
+    METHOD_TICKET_REMOVE_BLOCKER, METHOD_TICKET_SEARCH, METHOD_TICKET_UPDATE,
+    METHOD_TICKET_VALIDATE, PROTOCOL_VERSION, TicketBlockerParams, TicketBlockerResult,
+    TicketCreateParams, TicketCreateResult, TicketGetParams, TicketGetResult, TicketListParams,
+    TicketListResult, TicketSearchParams, TicketSearchResult, TicketUpdateParams,
     TicketUpdateResult, TicketValidateParams, TicketValidateResult, error_code_name,
 };
 use crate::tickets::{build_init_config, effective_tickets_config};
@@ -175,6 +176,17 @@ fn enforce_capability(adapter_name: &str, cap_name: &str, supported: bool) -> Re
     }
 }
 
+/// JSON-RPC `method not found`.
+const RPC_METHOD_NOT_FOUND: i64 = -32601;
+
+/// The actionable error for `ab ticket search` against an adapter without
+/// `ticket.search`: `detail` says how that was detected.
+fn search_unsupported(adapter_name: &str, detail: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "ticket adapter `{adapter_name}` does not support capability `search` ({detail}); upgrade the adapter, or use `ab ticket list --all` and filter"
+    )
+}
+
 fn enforce_create_capabilities(
     adapter_name: &str,
     caps: &Capabilities,
@@ -303,6 +315,39 @@ impl TicketAdapterClient {
         };
         let (_, res) =
             self.execute_session(|init, io| io.rpc(METHOD_TICKET_LIST, &params, &init.name))?;
+        Ok(res)
+    }
+
+    /// `ticket.search`. Refused before any RPC unless the adapter advertises
+    /// `capabilities.search`; an adapter that advertises it but answers
+    /// `-32601` gets the same actionable error instead of a raw
+    /// method-not-found.
+    pub fn search(
+        &self,
+        query: &str,
+        status: Option<&str>,
+        limit: u32,
+    ) -> Result<Resolved<TicketSearchResult>> {
+        let params = TicketSearchParams {
+            query: query.to_string(),
+            status: status.map(ToString::to_string),
+            limit: Some(limit),
+        };
+        let (_, res) = self.execute_session(|init, io| {
+            if !init.capabilities.search {
+                return Err(search_unsupported(
+                    &init.name,
+                    "capabilities.search = false",
+                ));
+            }
+            io.rpc(METHOD_TICKET_SEARCH, &params, &init.name)
+                .map_err(|e| match e.downcast_ref::<AdapterRpcError>() {
+                    Some(rpc) if rpc.code == RPC_METHOD_NOT_FOUND => {
+                        search_unsupported(&init.name, "it does not implement `ticket.search`")
+                    }
+                    _ => e,
+                })
+        })?;
         Ok(res)
     }
 
@@ -1032,6 +1077,88 @@ for line in sys.stdin:
     elif m == "shutdown":
         out(i, {"ok":True}); break
 "##;
+
+    /// A search adapter: records every method in `argv[1]`; `argv[2]` is `nocap` (no
+    /// `capabilities.search`), `nomethod` (advertises it but answers `-32601`), or `ok`.
+    const PY_SEARCH_ADAPTER: &str = r##"
+import json, sys
+trace, mode = sys.argv[1], sys.argv[2]
+def send(m): sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+def out(i, r): send({"jsonrpc":"2.0","id":i,"result":r})
+T = {"id":"#7","title":"found","status":"done",
+     "created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"}
+for line in sys.stdin:
+    req = json.loads(line); m, i = req.get("method"), req.get("id")
+    with open(trace, "a") as f: f.write(m + " " + json.dumps(req.get("params")) + "\n")
+    if m == "initialize":
+        out(i, {"protocol_version":1,"name":"py","version":"0","warnings":[],
+                "capabilities":{"search": mode != "nocap"}})
+    elif m == "ticket.search" and mode == "ok": out(i, {"tickets":[T],"diagnostics":["d"]})
+    elif m == "shutdown":
+        out(i, {"ok":True}); break
+    else: send({"jsonrpc":"2.0","id":i,"error":{"code":-32601,"message":"method not found"}})
+"##;
+
+    #[test]
+    fn search_capability_gate() {
+        let tmp = TempDir::new().unwrap();
+        let trace = tmp.path().join("trace");
+        let client = |mode: &str| {
+            let mut cfg = Config::default();
+            cfg.tickets.source = "command".to_string();
+            cfg.tickets.command = Some(vec![
+                "python3".to_string(),
+                "-c".to_string(),
+                PY_SEARCH_ADAPTER.to_string(),
+                trace.display().to_string(),
+                mode.to_string(),
+            ]);
+            TicketAdapterClient::for_config(tmp.path(), &cfg)
+                .unwrap()
+                .with_timeout(Duration::from_secs(10))
+        };
+        let assert_actionable = |err: &anyhow::Error, detail: &str| {
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("ticket adapter `py` does not support capability `search`"),
+                "{msg}"
+            );
+            assert!(msg.contains(detail), "{msg}");
+            assert!(msg.contains("ab ticket list --all"), "{msg}");
+            assert!(!msg.contains("method_not_found"), "{msg}");
+        };
+
+        // No capability: refused before any `ticket.search` is sent.
+        let err = client("nocap").search("dup", None, 30).unwrap_err();
+        assert_actionable(&err, "capabilities.search = false");
+        let seen = traced(&trace);
+        assert!(
+            !seen.iter().any(|l| l.starts_with("ticket.search")),
+            "{seen:?}"
+        );
+        fs::remove_file(&trace).unwrap();
+
+        // Advertised but unimplemented: the -32601 is mapped.
+        let err = client("nomethod").search("dup", None, 30).unwrap_err();
+        assert_actionable(&err, "does not implement `ticket.search`");
+        fs::remove_file(&trace).unwrap();
+
+        // Supported: params reach the adapter and the result comes back.
+        let res = client("ok").search("dup terms", Some("done"), 5).unwrap();
+        assert_eq!(res.value.tickets.len(), 1);
+        assert_eq!(res.value.tickets[0].id, "#7");
+        assert_eq!(res.value.diagnostics, vec!["d"]);
+        let seen = traced(&trace);
+        let sent = seen
+            .iter()
+            .find_map(|l| l.strip_prefix("ticket.search "))
+            .expect("ticket.search sent");
+        let sent: serde_json::Value = serde_json::from_str(sent).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({"query": "dup terms", "status": "done", "limit": 5})
+        );
+    }
 
     fn identity_cfg(trace: &Path, user: &str, ready_assignee: Option<&str>) -> Config {
         let mut cfg = Config::default();

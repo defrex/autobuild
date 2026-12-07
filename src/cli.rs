@@ -299,6 +299,18 @@ pub enum TicketCmd {
         #[arg(long)]
         all: bool,
     },
+    /// Search tickets by id, title, body and labels (every status, including `done` and
+    /// `closed`, unless `--status` is passed)
+    Search {
+        /// Search terms; every term must match (case-insensitive)
+        query: String,
+        /// Only tickets in this status: triage, icebox, ready, in_progress, done, closed
+        #[arg(long)]
+        status: Option<String>,
+        /// Maximum results (1-100; default 30)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: Option<u32>,
+    },
     /// Show a ticket
     Show { id: String },
     /// Update a ticket
@@ -1242,6 +1254,49 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        // Search with --status / --limit, and bounded limits
+        let cli = parse_cli(&[
+            "ab",
+            "ticket",
+            "search",
+            "dup terms",
+            "--status",
+            "done",
+            "--limit",
+            "5",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Commands::Ticket {
+                cmd:
+                    TicketCmd::Search {
+                        query,
+                        status,
+                        limit,
+                    },
+            } => {
+                assert_eq!(query, "dup terms");
+                assert_eq!(status.as_deref(), Some("done"));
+                assert_eq!(limit, Some(5));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_cli(&["ab", "ticket", "search", "x"]).unwrap().command {
+            Commands::Ticket {
+                cmd: TicketCmd::Search { status, limit, .. },
+            } => assert!(status.is_none() && limit.is_none()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        for bad in ["0", "101", "-1"] {
+            assert!(
+                parse_cli(&["ab", "ticket", "search", "x", "--limit", bad]).is_err(),
+                "--limit {bad}"
+            );
+        }
+        assert!(parse_cli(&["ab", "ticket", "search"]).is_err());
 
         // List with --all and --status
         match parse_cli(&["ab", "ticket", "list", "--all"])

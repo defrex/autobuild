@@ -55,6 +55,16 @@ fn default_true() -> bool {
     true
 }
 
+/// One page of `GET /search/issues`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SearchPage {
+    /// GitHub timed out part of the search; `items` may be missing matches.
+    #[serde(default)]
+    pub incomplete_results: bool,
+    #[serde(default)]
+    pub items: Vec<Issue>,
+}
+
 /// One repository on one client. `known_labels` memoizes (lowercased) labels
 /// known to exist for the session.
 ///
@@ -177,6 +187,20 @@ impl<'a> GitHubRepo<'a> {
             .into_iter()
             .map(|v| self.decode_issue(v))
             .collect()
+    }
+
+    /// `GET /search/issues?q=…&per_page=…`: one unconditional page in
+    /// GitHub's best-match order (no `sort`). Search requests use the
+    /// separate `search` rate-limit scope (30 requests/minute).
+    pub fn search_issues(&self, q: &str, per_page: u32) -> Result<SearchPage, AdapterError> {
+        let path = format!(
+            "/search/issues?q={}&per_page={per_page}",
+            encode_path_segment(q)
+        );
+        let v: Value = self.api().get_json(&path).map_err(|e| self.map(&e))?;
+        serde_json::from_value(v).map_err(|e| {
+            AdapterError::upstream(format!("unexpected GitHub search response shape: {e}"))
+        })
     }
 
     pub fn create_issue(&self, body: Value) -> Result<Issue, AdapterError> {
