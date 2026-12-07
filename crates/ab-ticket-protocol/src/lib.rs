@@ -402,10 +402,13 @@ pub const DEFAULT_SEARCH_LIMIT: u32 = 30;
 /// Upper bound on `ticket.search` results; adapters clamp `limit` to it.
 pub const MAX_SEARCH_LIMIT: u32 = 100;
 
-/// `ticket.search` params (tickets.md §3.2). Adapters match `query`
-/// case-insensitively against at least the ticket id, title, body and labels.
-/// `status` absent means every status (including done/closed); `limit` absent
-/// means [`DEFAULT_SEARCH_LIMIT`], and adapters clamp it to
+/// `ticket.search` params (tickets.md §3.2). Query semantics are
+/// adapter-defined: each adapter passes `query` to its backend's native search
+/// (e.g. GitHub Issue Search syntax for `ab-tickets-github`), so which fields
+/// match and whether qualifiers or negation apply vary by adapter. Every
+/// adapter honours the shared contract: `status` absent means every status
+/// (including done/closed) and, when set, filters on the canonical status;
+/// `limit` absent means [`DEFAULT_SEARCH_LIMIT`], and adapters clamp it to
 /// [`MAX_SEARCH_LIMIT`]. Result order is adapter-defined (most relevant or
 /// most recently updated first).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

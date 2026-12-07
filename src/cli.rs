@@ -299,10 +299,15 @@ pub enum TicketCmd {
         #[arg(long)]
         all: bool,
     },
-    /// Search tickets by id, title, body and labels (every status, including `done` and
+    /// Search tickets for duplicates or related work (every status, including `done` and
     /// `closed`, unless `--status` is passed)
+    ///
+    /// Query semantics depend on the ticket source. Local tickets match when every term is
+    /// a case-insensitive substring of the id, title, body or a label. External adapters use
+    /// their backend's search syntax: on GitHub, plain words match title, body and comments,
+    /// and labels need a qualifier, e.g. `ab ticket search "label:needs-design"`.
     Search {
-        /// Search terms; every term must match (case-insensitive)
+        /// Search terms, interpreted by the ticket source (plain words work everywhere)
         query: String,
         /// Only tickets in this status: triage, icebox, ready, in_progress, done, closed
         #[arg(long)]
