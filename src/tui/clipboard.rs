@@ -253,9 +253,10 @@ pub fn parse_osascript_png_hex(out: &[u8]) -> Option<Vec<u8>> {
     Some(v)
 }
 
-/// Outcome of one backend step inside a clipboard request.
+/// Outcome of one backend step inside a clipboard request (also the result of a copy
+/// read-back, see [`read_text_backend`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Step {
+pub(crate) enum Step {
     Image(Vec<u8>, &'static str),
     Text(String),
     Empty,
@@ -380,6 +381,41 @@ struct RegState {
     closed: bool,
     spawning: usize,
     live: HashSet<i32>,
+    /// Lifecycle cells of clipboard **copy** jobs, keyed by request id. Every transition
+    /// happens under this lock, so a shutdown release and a job's own finish can never both
+    /// act on one holder.
+    jobs: HashMap<u64, JobEntry>,
+}
+
+/// Lifecycle of one copy job's current tool group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LifeState {
+    /// Spawned (or about to be); readiness not proven yet.
+    Starting,
+    /// Read-back proved the holder owns the clipboard.
+    Ready,
+    /// `TerminateLocal` arrived; a release is refused from here on.
+    Terminating,
+    /// The job is killing and reaping its group.
+    Finishing,
+    /// Handed off at shutdown: the holder outlives `ab ui`; finish is a no-op.
+    Released,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JobEntry {
+    pgid: Option<i32>,
+    state: LifeState,
+}
+
+/// What [`GroupRegistry::job_finish_begin`] decided for a job's group.
+#[derive(Debug)]
+pub(crate) enum FinishBegin {
+    /// The group was released at shutdown: do not kill or wait.
+    Released,
+    /// `killpg` ran (under the lock) with this result and the group was deregistered on
+    /// success.
+    Killed(std::io::Result<()>),
 }
 
 impl GroupRegistry {
@@ -404,6 +440,117 @@ impl GroupRegistry {
             .cv
             .wait_while(st, |s| s.spawning > 0)
             .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Registers copy job `id` in `Starting`.
+    pub(crate) fn job_begin(&self, id: u64) {
+        self.lock().jobs.insert(
+            id,
+            JobEntry {
+                pgid: None,
+                state: LifeState::Starting,
+            },
+        );
+    }
+
+    /// Forgets copy job `id`.
+    pub(crate) fn job_end(&self, id: u64) {
+        self.lock().jobs.remove(&id);
+    }
+
+    /// `TerminateLocal`: a no-op once released, otherwise `Terminating` (which refuses any
+    /// later release). Returns false when the job was already released.
+    pub(crate) fn job_terminate(&self, id: u64) -> bool {
+        let mut st = self.lock();
+        match st.jobs.get_mut(&id) {
+            Some(e) if e.state == LifeState::Released => false,
+            Some(e) => {
+                e.state = LifeState::Terminating;
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// `Starting → Ready`, just before the job reports `Ready`. False when the job was
+    /// terminated meanwhile.
+    pub(crate) fn job_set_ready(&self, id: u64) -> bool {
+        let mut st = self.lock();
+        match st.jobs.get_mut(&id) {
+            Some(e) if e.state == LifeState::Starting => {
+                e.state = LifeState::Ready;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The job's state (tests and diagnostics).
+    #[cfg(test)]
+    pub(crate) fn job_state(&self, id: u64) -> Option<LifeState> {
+        self.lock().jobs.get(&id).map(|e| e.state)
+    }
+
+    /// Hands a `Ready` holder off at shutdown: succeeds only while it is `Ready` and its
+    /// leader is still running. The group leaves `live`, so `close_and_kill` spares it, and
+    /// the job's later finish becomes a no-op.
+    pub(crate) fn job_release(&self, id: u64) -> bool {
+        let mut st = self.lock();
+        let Some(entry) = st.jobs.get(&id).copied() else {
+            return false;
+        };
+        let Some(pgid) = entry.pgid else {
+            return false;
+        };
+        if entry.state != LifeState::Ready {
+            return false;
+        }
+        #[cfg(unix)]
+        if !matches!(unix_impl::leader_exited(pgid), Ok(false)) {
+            return false;
+        }
+        st.live.remove(&pgid);
+        if let Some(e) = st.jobs.get_mut(&id) {
+            e.state = LifeState::Released;
+        }
+        drop(st);
+        self.0.cv.notify_all();
+        true
+    }
+
+    /// Starts finishing job `id`'s group `pgid`: unless it was released, moves it to
+    /// `Finishing`, runs `kill` (SIGKILL to the group) under the lock, and deregisters the
+    /// group when the kill is confirmed. The caller then waits for the leader **outside**
+    /// the lock.
+    pub(crate) fn job_finish_begin(
+        &self,
+        id: u64,
+        pgid: i32,
+        kill: impl FnOnce(i32) -> std::io::Result<()>,
+    ) -> FinishBegin {
+        let mut st = self.lock();
+        if let Some(e) = st.jobs.get_mut(&id) {
+            if e.state == LifeState::Released {
+                return FinishBegin::Released;
+            }
+            e.state = LifeState::Finishing;
+        }
+        let res = kill(pgid);
+        if res.is_ok() {
+            st.live.remove(&pgid);
+            if let Some(e) = st.jobs.get_mut(&id)
+                && e.pgid == Some(pgid)
+            {
+                e.pgid = None;
+            }
+        }
+        FinishBegin::Killed(res)
+    }
+
+    /// True while `pgid` is registered (not yet killed, released or deregistered).
+    #[cfg(test)]
+    pub(crate) fn is_live(&self, pgid: i32) -> bool {
+        self.lock().live.contains(&pgid)
     }
 
     #[cfg(test)]
@@ -544,7 +691,11 @@ mod unix_impl {
     }
 
     impl SpawnSlot<'_> {
-        fn settle(mut self, spawned: io::Result<UnownedChild>) -> Result<Child, CmdError> {
+        fn settle(
+            mut self,
+            spawned: io::Result<UnownedChild>,
+            job: Option<u64>,
+        ) -> Result<Child, CmdError> {
             self.armed = false;
             let reg = self.reg;
             let mut st = reg.lock();
@@ -559,6 +710,14 @@ mod unix_impl {
                         (Err(CmdError::Io(SHUTTING_DOWN.to_string())), Some(child))
                     } else {
                         st.live.insert(pgid);
+                        if let Some(id) = job
+                            && let Some(e) = st.jobs.get_mut(&id)
+                        {
+                            e.pgid = Some(pgid);
+                            if e.state == super::LifeState::Finishing {
+                                e.state = super::LifeState::Starting;
+                            }
+                        }
                         (Ok(child), None)
                     }
                 }
@@ -587,6 +746,15 @@ mod unix_impl {
         /// Spawns `cmd` (already configured with `process_group(0)`) and registers its group,
         /// or refuses with `Io(SHUTTING_DOWN)` once the registry is closed.
         fn spawn(&self, cmd: &mut Command) -> Result<Child, CmdError> {
+            self.spawn_for(cmd, None)
+        }
+
+        /// [`Self::spawn`] that also records the group as copy job `job`'s current group.
+        pub(crate) fn spawn_for(
+            &self,
+            cmd: &mut Command,
+            job: Option<u64>,
+        ) -> Result<Child, CmdError> {
             let slot = {
                 let mut st = self.lock();
                 if st.closed {
@@ -605,15 +773,20 @@ mod unix_impl {
             if let Ok(c) = &spawned {
                 self.0.hooks.post_spawn(c.pid());
             }
-            slot.settle(spawned)
+            slot.settle(spawned, job)
         }
 
         /// Kills `pgid`'s group and forgets it, under the lock (the caller still holds the
-        /// unreaped leader, so the pgid cannot have been recycled).
-        fn kill_and_deregister(&self, pgid: i32) {
+        /// unreaped leader, so the pgid cannot have been recycled). The kill is confirmed
+        /// when `killpg` returns 0 or `ESRCH`; any other errno is returned and the group stays
+        /// registered.
+        pub(crate) fn kill_and_deregister(&self, pgid: i32) -> io::Result<()> {
             let mut st = self.lock();
-            kill_group(pgid);
-            st.live.remove(&pgid);
+            let res = kill_group_checked(pgid);
+            if res.is_ok() {
+                st.live.remove(&pgid);
+            }
+            res
         }
     }
 
@@ -637,7 +810,9 @@ mod unix_impl {
             }
             self.finished = true;
             match &self.registry {
-                Some(reg) => reg.kill_and_deregister(self.pgid),
+                Some(reg) => {
+                    let _ = reg.kill_and_deregister(self.pgid);
+                }
                 None => kill_group(self.pgid),
             }
             self.status = self.child.take().and_then(reap);
@@ -652,17 +827,31 @@ mod unix_impl {
     }
 
     pub(super) fn kill_group(pgid: i32) {
-        if pgid > 0 {
-            // ESRCH (group already gone) is expected and ignored.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
+        // ESRCH (group already gone) is expected and ignored.
+        let _ = kill_group_checked(pgid);
+    }
+
+    /// SIGKILLs `pgid`'s whole group. `Ok` when the signal was delivered or the group is
+    /// already gone (`ESRCH`); any other errno means termination is not confirmed.
+    pub(crate) fn kill_group_checked(pgid: i32) -> io::Result<()> {
+        if pgid <= 0 {
+            return Ok(());
+        }
+        let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(e)
         }
     }
 
     /// True once the leader `pid` has exited, without reaping it (`WNOWAIT`), so its pgid stays
     /// reserved until the [`GroupGuard`] deregisters and reaps.
-    pub(super) fn leader_exited(pid: i32) -> io::Result<bool> {
+    pub(crate) fn leader_exited(pid: i32) -> io::Result<bool> {
         // SAFETY: siginfo_t is plain data; zeroed is a valid "no child reported" value.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let rc = unsafe {
@@ -721,7 +910,7 @@ mod unix_impl {
         None
     }
 
-    fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
+    pub(crate) fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
         unsafe {
             let flags = libc::fcntl(fd, libc::F_GETFL);
             if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
@@ -1029,6 +1218,45 @@ mod unix_impl {
         }
     }
 
+    /// Text-only read of `backend` for copy read-back: [`read_backend`]'s text branch
+    /// without the image probe, on the same process-group, deadline and registry machinery
+    /// and the same "clipboard is empty" stderr mapping.
+    pub(super) fn read_text_backend(
+        backend: &Backend,
+        deadline: Instant,
+        groups: Option<&GroupRegistry>,
+    ) -> Step {
+        match backend {
+            Backend::WlPaste(bin) => {
+                let mut cmd = Command::new(bin);
+                cmd.args(["--no-newline", "--type", "text"]);
+                read_text(cmd, "wl-paste", Tool::WlPaste, deadline, groups)
+            }
+            Backend::Xclip(bin) => {
+                let mut cmd = Command::new(bin);
+                cmd.args(["-selection", "clipboard", "-o"]);
+                read_text(cmd, "xclip", Tool::Xclip, deadline, groups)
+            }
+            Backend::Xsel(bin) => {
+                let mut cmd = Command::new(bin);
+                cmd.arg("-ob");
+                read_text(cmd, "xsel", Tool::Other, deadline, groups)
+            }
+            Backend::Pbpaste(bin) => {
+                read_text(Command::new(bin), "pbpaste", Tool::Other, deadline, groups)
+            }
+            Backend::Pngpaste(_) | Backend::Osascript(_) => {
+                Step::Failed("no text read-back for this tool".to_string())
+            }
+            #[cfg(test)]
+            Backend::Raw(argv) | Backend::RawUncapped(argv) => {
+                let mut cmd = Command::new(&argv[0]);
+                cmd.args(&argv[1..]);
+                read_text(cmd, "raw", Tool::Other, deadline, groups)
+            }
+        }
+    }
+
     pub(super) fn read_backend(
         backend: &Backend,
         deadline: Instant,
@@ -1127,6 +1355,26 @@ mod unix_impl {
             }
         }
     }
+}
+
+/// Text-only clipboard read used to prove a copy holder owns the clipboard (see
+/// `clipboard_copy`). Never probes for images.
+#[cfg(unix)]
+pub(super) fn read_text_backend(
+    backend: &Backend,
+    deadline: Instant,
+    groups: Option<&GroupRegistry>,
+) -> Step {
+    unix_impl::read_text_backend(backend, deadline, groups)
+}
+
+#[cfg(unix)]
+pub(crate) use unix_impl::{kill_group_checked, leader_exited, set_nonblocking};
+
+/// The refusal message of a spawn after [`GroupRegistry::close_and_kill`].
+#[cfg(unix)]
+pub(crate) fn shutting_down() -> &'static str {
+    SHUTTING_DOWN
 }
 
 /// Detached reapers currently waiting on an unkillable child (see module docs).

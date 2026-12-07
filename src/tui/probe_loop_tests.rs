@@ -651,6 +651,7 @@ struct Harness {
     app: App,
     loader: TuiDataLoader,
     ingest: IngestWorker,
+    copy: RecordingCopy,
     hits: HitRegions,
     filter: ProbeReplyFilter,
     probed: ProbedColors,
@@ -681,6 +682,7 @@ impl Harness {
             loader,
             // Never touches the real OS clipboard: Ctrl+V finds no backends.
             ingest: IngestWorker::for_tests(Vec::new()),
+            copy: RecordingCopy::default(),
             hits,
             filter: ProbeReplyFilter::armed(),
             probed: ProbedColors::default(),
@@ -704,6 +706,7 @@ impl Harness {
                 app,
                 loader,
                 ingest,
+                copy,
                 hits,
                 filter,
                 probed,
@@ -711,7 +714,7 @@ impl Harness {
                 ..
             } = self;
             let _ = pump_input(src, filter, Duration::from_millis(50), |o| {
-                handle_output(o, app, loader, ingest, hits, &mut flags, probed)
+                handle_output(o, app, loader, ingest, copy, hits, &mut flags, probed)
             })
             .unwrap();
             assert_eq!(filter.next_deadline(), None, "L5");
@@ -1025,12 +1028,13 @@ fn l8_outputs_after_quit_are_dropped() {
         app,
         loader,
         ingest,
+        copy,
         hits,
         probed,
         ..
     } = &mut h;
     let flow = drain_outputs(&mut out, &mut |o| {
-        handle_output(o, app, loader, ingest, hits, &mut flags, probed)
+        handle_output(o, app, loader, ingest, copy, hits, &mut flags, probed)
     });
     assert!(flow.is_break());
     assert!(flags.quit_now);

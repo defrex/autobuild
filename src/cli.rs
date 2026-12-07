@@ -112,8 +112,10 @@ pub enum Commands {
         #[arg(long = "dump-frame", value_name = "WxH")]
         dump_frame: Option<String>,
 
-        /// Comma-separated key sequence to feed before dumping the frame (requires `--dump-frame`),
-        /// e.g. `i,a,Shift+Enter,b,Enter`
+        /// Comma-separated input script to feed before dumping the frame (requires
+        /// `--dump-frame`): key tokens (e.g. `i,a,Shift+Enter,b,Enter`) plus mouse tokens
+        /// `click:X:Y` (press + release) and `drag:X1:Y1:X2:Y2` (press, drag, release), in
+        /// 0-based terminal cells
         #[arg(long, value_name = "SEQ", requires = "dump_frame")]
         keys: Option<String>,
     },
