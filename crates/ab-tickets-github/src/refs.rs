@@ -129,7 +129,7 @@ pub fn from_issue_api_url(url: &str) -> Option<IssueRef> {
 }
 
 /// `…/repos/{o}/{r}` → `(o, r)`.
-fn from_repository_url(url: &str) -> Option<(String, String)> {
+pub(crate) fn from_repository_url(url: &str) -> Option<(String, String)> {
     let segs = segments(url);
     let [.., repos, owner, repo] = segs.as_slice() else {
         return None;

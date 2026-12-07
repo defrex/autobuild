@@ -718,6 +718,23 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     }
                 }
             }
+            TicketCmd::Search {
+                query,
+                status,
+                limit,
+            } => {
+                let report = svc.ticket_search_report(&query, status.as_deref(), limit)?;
+                warn_ticket_adapter_diagnostics(&report.diagnostics);
+                if cli_json {
+                    print_json(&report)?;
+                } else if report.tickets.is_empty() {
+                    println!("(no tickets)");
+                } else {
+                    for t in &report.tickets {
+                        println!("{}", format_ticket_list_line(t));
+                    }
+                }
+            }
             TicketCmd::Show { id } => {
                 let report = svc.ticket_show_report(&id)?;
                 warn_ticket_adapter_diagnostics(&report.diagnostics);

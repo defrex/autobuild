@@ -146,7 +146,7 @@ fn handshake_and_capabilities() {
     assert_eq!(r["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         r["capabilities"],
-        json!({"watch": true, "priority": true, "assignees": true, "blockers": true, "integration_tree": true, "scope": true, "validate": true})
+        json!({"watch": true, "priority": true, "assignees": true, "blockers": true, "integration_tree": true, "scope": true, "validate": true, "search": true})
     );
     assert_eq!(r["warnings"], json!([]));
     assert_eq!(t.requests(), 0, "initialize performs no HTTP");
@@ -251,7 +251,12 @@ fn ready_list_after_initialize_uses_memoized_identity() {
 fn method_level_errors() {
     let mut t = harness(MockRepo::new());
     t.init(json!({}));
-    assert_eq!(t.err("ticket.search", json!({})).0, -32601);
+    assert_eq!(t.err("ticket.frobnicate", json!({})).0, -32601);
+    assert_eq!(
+        t.err("ticket.search", json!({})).0,
+        -32602,
+        "dispatched; `query` is required"
+    );
     // A bare session (no output stream) cannot watch; stopping is a no-op.
     let (code, msg, _) = t.err("watch.start", json!({}));
     assert_eq!(code, -32600);

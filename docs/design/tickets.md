@@ -151,7 +151,8 @@ The adapter validates its config and replies:
       "blockers": true,
       "integration_tree": true,
       "scope": true,
-      "validate": true
+      "validate": true,
+      "search": true
     },
     "warnings": [],
     "authenticated_user": "octocat"
@@ -162,6 +163,7 @@ The adapter validates its config and replies:
 `authenticated_user` is present only when `config.ready_assignee` is `"me"` (see *Handshake identity resolution* below).
 
 - **Capability enforcement:** If a caller requests a mutating operation requiring an unsupported capability (e.g., setting `--assignees` or `--parent` on an adapter that declares `assignees: false` or `integration_tree: false`), Autobuild core rejects the request cleanly with an error naming the adapter before mutating anything.
+- **Search capability (`search`):** `ab ticket search` requires `capabilities.search`. Core checks it right after `initialize`, before any `ticket.search` RPC, and refuses with an actionable error naming the adapter (`ticket adapter `<name>` does not support capability `search` …; upgrade the adapter, or use `ab ticket list --all` and filter`). An adapter that advertises `search` but answers `-32601` gets the same error instead of a raw method-not-found. Older adapters that omit the field decode as `search: false`.
 - **Graceful validation degradation (`validate: false`):** If an adapter declares `capabilities.validate = false`, `ab ticket validate` and `ab init --validate` skip the `ticket.validate` RPC after a successful `initialize` handshake and return `ok: true` alongside an actionable warning noting that deep validation is unsupported.
 - **Handshake identity resolution (external adapters):** `InitializeResult` carries an optional, additive `authenticated_user: Option<String>` (absent decodes as `None` under lenient additive decoding, so older adapters stay compatible). An adapter fills it only when `ready_assignee` is `"me"`, with the login it resolved for its credential (the GitHub adapter uses its memoized `GET /user`). Core substitutes it for `"me"` in the effective `TicketsConfig` (§2). If `ready_assignee = "me"` and the adapter returns no `authenticated_user`, `initialize` fails with an actionable error asking for a literal login. Core never compares the unresolved `"me"` sentinel against assignees: the effective config records that it was resolved, so an authenticated login that is itself `me` is matched like any other login. The check runs right after `initialize`, before any operation RPC (so an unresolved `me` never reaches a write) and before `watch.start` (the watch logs the failure and retries with backoff). With `source = "local"` there is no adapter identity; `ready_assignee` (including `me`) is matched literally.
 
@@ -171,6 +173,7 @@ The adapter validates its config and replies:
 |---|---|---|
 | `initialize` | `{ protocol_version, repo_root, base_branch, config }` | `{ protocol_version, name, version, capabilities, warnings, authenticated_user? }` |
 | `ticket.list` | `{ status?: string, include_closed?: bool }` | `{ tickets: Ticket[], diagnostics: string[] }` |
+| `ticket.search` | `{ query: string, status?: string, limit?: u32 }` | `{ tickets: Ticket[], diagnostics: string[] }` |
 | `ticket.get` | `{ id: string }` | `{ ticket: Ticket \| null, diagnostics: string[], resolved_id?: string }` |
 | `ticket.create` | `{ title, body, status, target_branch?, labels?, priority?, assignees?, blocked_by?, kind?, parent_id? }` | `{ ticket: Ticket, diagnostics: string[] }` |
 | `ticket.update` | `{ id, title?, body?, status?, target_branch?, labels?, priority?, assignees?, kind?, parent_id? }` (explicit `null` clears nullable fields such as `parent_id`) | `{ ticket: Ticket, diagnostics: string[] }` |
@@ -188,6 +191,8 @@ The adapter validates its config and replies:
 - `-32004`: `auth_or_permission` (missing credential, insufficient repo role, silently dropped labels/assignees)
 - `-32005`: `rate_limited` (includes `data.retry_after_seconds` when known)
 - `-32006`: `upstream_error` (transient network / 5xx error)
+
+**`ticket.search` semantics:** query semantics are adapter-defined. Each adapter passes `query` to its backend's native search, so which fields match, how terms combine, and whether qualifiers or negation are supported vary by adapter. For example, the GitHub adapter uses GitHub Issue Search syntax (§5.7). The id/title/body/labels AND-substring contract belongs only to the local source, which core searches directly in the Board without this RPC (§6). Callers that need portable results should use plain words. The rest of the contract is shared by every adapter. An absent `status` means every status, including `done` and `closed` (finding closed duplicates is the point). An absent `limit` means 30; adapters clamp `limit` to 1–100. Result order is adapter-defined: most relevant or most recently updated first. Core sends `ticket.search` only to adapters that advertise `capabilities.search` (§3.1). There are no pagination cursors.
 
 **`ticket.get` `resolved_id`:** optional and adapter-owned: the canonical ID the adapter parsed the requested `id` to (for example `5` → `#5`). It may be present when `ticket` is `null` (missing issue, pull request) so core can name the canonical ID in not-found messages. Core treats it as opaque display text and never normalizes IDs itself; when it is absent, or the adapter answers `-32001`, core shows the ID as typed.
 
@@ -242,7 +247,7 @@ The `tickets` table is migrated online (in a `BEGIN IMMEDIATE` transaction prese
 For `source = "local"`, `Board` computes `blockers_resolved` / `unresolved_blockers` directly from referenced `tickets` rows and validates cycles/node rules inside SQLite transactions. For external adapters, `Board::upsert_mirrored_ticket` stores the adapter's authoritative projection verbatim (always using `ON CONFLICT(id) DO UPDATE`, never `INSERT OR REPLACE`, so foreign-key cascades never clear `ticket_intake_announcements`).
 
 - **Intake deduplication table (`ticket_intake_announcements`):** Stores `(ticket_id TEXT PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE, announced_at TEXT NOT NULL)` to track whether an `#intake` notice has been posted for a ticket's current `ready` cycle across restarts and repeated snapshots. On first migration adding the table, existing unblocked, unleased `status = 'ready'` tickets are backfilled so pre-upgrade tickets are never re-announced on edits or initial snapshots.
-- **Stale-event protection & adapter timestamp isolation:** Watch events (`event.snapshot`, `event.ticket_upserted`) and read write-throughs (`ticket_list`, `ticket_show`) parse RFC 3339 `updated_at` timestamps as UTC instants and skip incoming projections strictly older (`<`) than the stored mirrored row (`skipped_stale`), while still counting stale IDs as present during snapshot reconciliation so they are never pruned. Build lifecycle mutations (`create_build`, `mark_build_merged_with_unblocked`, `abort_build`) and FK-pinned `closed` transitions never overwrite `updated_at` on `source != 'local'` rows with local wall-clock time so clock skew cannot poison stale-event comparisons. Additionally, an incoming `in_progress` event whose timestamp equals (`==`) a mirrored `ready` row on a ticket with an aborted build and no active build/lease is skipped as stale so an in-flight poll racing `abort_build` cannot overwrite `ready` or clear abort suppression (without switching the general `<` rule to `<=`).
+- **Stale-event protection & adapter timestamp isolation:** Watch events (`event.snapshot`, `event.ticket_upserted`) and read write-throughs (`ticket_list`, `ticket_show`, `ticket_search`) parse RFC 3339 `updated_at` timestamps as UTC instants and skip incoming projections strictly older (`<`) than the stored mirrored row (`skipped_stale`), while still counting stale IDs as present during snapshot reconciliation so they are never pruned. Build lifecycle mutations (`create_build`, `mark_build_merged_with_unblocked`, `abort_build`) and FK-pinned `closed` transitions never overwrite `updated_at` on `source != 'local'` rows with local wall-clock time so clock skew cannot poison stale-event comparisons. Additionally, an incoming `in_progress` event whose timestamp equals (`==`) a mirrored `ready` row on a ticket with an aborted build and no active build/lease is skipped as stale so an in-flight poll racing `abort_build` cannot overwrite `ready` or clear abort suppression (without switching the general `<` rule to `<=`).
 
 ### 4.2 Build Lifecycle Synchronization
 
@@ -262,7 +267,7 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 - **Deduplication & ready-cycle rules:** Core atomically reconciles `ticket_intake_announcements` inside the same `BEGIN IMMEDIATE` transaction as the `#intake` post so restarts, snapshots, and edits to already-eligible `ready` tickets never spam `#intake`:
   - Becoming ineligible (leaving `ready`, losing required labels/assignee, becoming blocked, or acquiring a `ticket:<id>` lease) deletes the announcement row so the next eligible `ready` cycle announces once.
   - Transitioning from an ineligible field state to an eligible field state always clears any stale backfill or abort-suppression row before `INSERT OR IGNORE`, ensuring tickets that later gain required `ready_labels`/`ready_assignee` still announce once.
-  - **Read write-throughs (`ab ticket list` / `ab ticket show`) never post** to `#intake` (the `ab up` watch owns announcements), but they apply the same ready-cycle state transitions atomically: an observed ineligible projection, an active lease, or an ineligible → eligible transition clears the announcement row, while an eligible → eligible observation leaves it untouched (preserving abort/backfill suppression). A CLI read that overtakes watch delivery therefore cannot swallow the next cycle's announcement — the subsequent watch/snapshot application of the eligible projection announces exactly once.
+  - **Read write-throughs (`ab ticket list` / `ab ticket show` / `ab ticket search`) never post** to `#intake` (the `ab up` watch owns announcements), but they apply the same ready-cycle state transitions atomically: an observed ineligible projection, an active lease, or an ineligible → eligible transition clears the announcement row, while an eligible → eligible observation leaves it untouched (preserving abort/backfill suppression). A CLI read that overtakes watch delivery therefore cannot swallow the next cycle's announcement — the subsequent watch/snapshot application of the eligible projection announces exactly once.
   - **`abort -> ready` policy (consistent across local and external sources):** `ab build abort` resets an `in_progress` ticket to `ready` and records a suppression row in `ticket_intake_announcements` so aborting a build does **not** auto-re-announce to `#intake` (preventing unwanted reactive Director re-dispatch). Moving the ticket out of `ready` and back into `ready` starts a new cycle and announces once.
 - **Routing:** Core posts a concise intake notice to `#intake` (authored by `system` for adapter-pushed events and unblocked merge dependents, or the calling actor for CLI writes) with a `ticket:<id>` attachment.
   - When `[tickets].intake_wake = true` (default), the `#intake` post enqueues a `ticket_ready` Wake for `director` (respecting `[director].mode`).
@@ -427,6 +432,42 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 - `cargo install --git` and `cargo binstall` currently install only `ab`; GitHub ticket users installing that way must also build or download `ab-tickets-github` (see [ADR 007](../decisions/007-distribution.md)).
 - `ab-tickets-github --version` (or `-V`) prints `ab-tickets-github <version>` and `--help` (or `-h`) prints usage to stdout, both exiting `0`; any other argument (or more than one) prints usage to stderr and exits `2`. With no arguments it serves the protocol on stdio; the binary is otherwise only meant to be spawned by `ab`.
 
+### 5.7 Search (`ticket.search`)
+
+The adapter advertises `capabilities.search = true` and searches with GitHub's Issue Search API (`GET /search/issues`). It makes one unconditional request per search, with no `sort`, so results come back in best-match order.
+
+**Query semantics.** The user's terms use [GitHub Issue Search syntax](https://docs.github.com/en/search-github/searching-on-github/searching-issues-and-pull-requests), not the local Board's literal-substring contract (§6). Plain words match the issue title, body and comments by default (GitHub's ranking and word matching, not substrings); they do **not** match labels, so use `label:needs-design` to find a labelled issue. Narrowing qualifiers (`label:`, `in:title`, `author:`, …) and negation (`-label:bug`) pass through, subject to the refusals below.
+
+**Query construction.** `is:issue repo:<owner>/<name>`, then `label:"<scope_label>"` when `scope_label` is set, then a status prefilter, then the user's terms verbatim. The status prefilter is only a coarse candidate superset:
+
+| `status` | Prefilter | Over-fetch |
+|---|---|---|
+| none | (none: open and closed) | no |
+| `triage` | `is:open` | yes |
+| `icebox` / `ready` / `in_progress` | `is:open label:"<state label>"` | no |
+| `done` / `closed` | `is:closed` | yes |
+
+`triage` deliberately uses no negative state-label filters. A reopened issue that still carries a stale state label heals to triage (§5.2), so `-label:` filters would drop a ticket that `ticket.list --status triage` returns.
+
+**Filtering order.** Correctness never depends on GitHub parsing the query:
+1. Drop items whose `repository_url` names another repository (case-insensitive owner/name).
+2. Drop pull requests.
+3. When scoped, drop items without the scope label.
+4. Project the survivors exactly like `ticket.list`: classify, quarantine conflicts, check reopen history, heal stale labels, re-check scope after reads, and hydrate relations.
+5. Keep tickets whose canonical (post-heal) status matches `status`.
+6. Restore GitHub's rank order, since the projection sorts by number.
+7. Truncate to `limit`.
+
+Steps 1–3 run before any per-issue request, so a widened response never triggers timeline reads, heal writes or relation hydration on foreign, pull-request or out-of-scope issues.
+
+**Bounded over-fetch.** When the prefilter is coarser than the canonical status (`triage`, `done`, `closed`), the adapter fetches the top 100 best-match hits and filters them. If more than 100 hits in other states rank above the matches, the result can hold fewer than `limit` tickets even though more matches exist; narrow the terms. Other statuses request exactly `limit` hits.
+
+**Side effects.** Like `ticket.list`, a search heals a stale reopened label on a matching issue (§5.2). The work is bounded by the page size, so a search makes at most 100 reopen-timeline reads.
+
+**Refused input (`-32002`, before any HTTP).** The adapter refuses an empty query, and terms with a token starting (case-insensitively, optionally after `-`) with `repo:`, `org:` or `user:`. It also refuses a scope or state label containing `"`, which cannot be quoted. The qualifier check is input policy, a courtesy token-prefix check and not a GitHub query parser; the post-filters above are the scope guarantee. Narrowing qualifiers such as `label:bug` or `in:title` pass through.
+
+**Rate limits and incomplete results.** Search requests use GitHub's separate `search` rate-limit scope (30 requests/minute), so a search cooldown never blocks core API calls or the watch. A search rate limit keeps `-32005` and `data.retry_after_seconds`, and its message is prefixed with `GitHub issue search is rate limited (30 requests/minute): `. Other errors keep their own code and message. When GitHub reports `incomplete_results`, the result carries the diagnostic `GitHub search results are incomplete (search timed out); retry or narrow the query`.
+
 ---
 
 ## 6. CLI & TUI Surface
@@ -434,10 +475,14 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 - **CLI (`ab ticket`):**
   - `ab ticket create <title> [--body <text>] [--status triage|icebox|ready|...] [--target <branch>] [--label <l>...] [--priority urgent|high|normal|low] [--assignee <u>...] [--kind work|node] [--parent <id>] [--blocked-by <id>...]` (`--priority` and `--kind` are optional and omitted on the wire unless explicitly provided, defaulting locally to `normal` / `work` so plain creation succeeds against adapters declaring `priority: false` or `integration_tree: false`)
   - `ab ticket list [--status <status>] [--all]` (default omits `done`/`closed`; `--status icebox` lists parked items cleanly)
+  - `ab ticket search <query> [--status <status>] [--limit 1..100]` searches tickets for duplicates or related work across **every status** (including `done`/`closed`) unless `--status` is passed; `--limit` defaults to 30. Human output uses the `ab ticket list` line format, and `--json` prints the same `{"tickets": [...], "diagnostics": [...]}` envelope.
+    - **Query semantics are adapter-defined** (§3.2); plain words work everywhere.
+    - **Local source:** every whitespace-separated term must match the ticket's id, title, body or one of its labels (terms ANDed, fields ORed) as a case-insensitive substring. SQLite folds ASCII case only, and `%` / `_` / `\` match literally. Results are most recently updated first.
+    - **External sources:** `ticket.search` (§3.2), in the adapter's order. Results are mirrored like `ab ticket list` (a read write-through that never posts to `#intake`). An adapter without `capabilities.search` gets the actionable error in §3.1. The GitHub adapter takes GitHub Issue Search syntax, where plain words match title, body and comments and labels need `label:<name>` (§5.7).
   - `ab ticket show <id>` (displays status, priority, labels, assignees, blockers, kind/parent, external URL, and body). A missing ticket exits nonzero with `ticket not found: <id>`, naming the adapter's `resolved_id` when it supplies one (e.g. `#999` for `ab ticket show 999`).
-  - **Adapter diagnostics:** `ticket.list` / `ticket.get` `diagnostics` are always printed to stderr, one `warning: ticket adapter: <text>` line each, before any stdout, in both human and `--json` modes. Control characters are stripped for the terminal; text is not truncated. (Diagnostics from create/update/block/unblock and `ab build start` are not yet surfaced.)
-  - **`--json` shapes:** both commands print an envelope that carries the raw diagnostics:
-    - `ab ticket list --json` → `{"tickets": [Ticket, ...], "diagnostics": [string, ...]}`
+  - **Adapter diagnostics:** `ticket.list` / `ticket.search` / `ticket.get` `diagnostics` are always printed to stderr, one `warning: ticket adapter: <text>` line each, before any stdout, in both human and `--json` modes. Control characters are stripped for the terminal; text is not truncated. (Diagnostics from create/update/block/unblock and `ab build start` are not yet surfaced.)
+  - **`--json` shapes:** these commands print an envelope that carries the raw diagnostics:
+    - `ab ticket list --json` / `ab ticket search <query> --json` → `{"tickets": [Ticket, ...], "diagnostics": [string, ...]}`
     - `ab ticket show <id> --json` → `{"ticket": Ticket | null, "diagnostics": [string, ...]}`. A missing ticket prints `{"ticket": null, "diagnostics": [...]}` and still exits nonzero. Transport and other adapter errors print no JSON.
     - The local source always reports `"diagnostics": []`.
     - **Migration (T-43; previously a bare array / bare ticket):** `ab ticket list --json | jq '.tickets[]'` (was `jq '.[]'`); `ab ticket show <id> --json | jq '.ticket'` (was `jq '.'`).

@@ -35,7 +35,7 @@ Autobuild core defines a rich, tracker-neutral domain model for tickets (`docs/d
 External ticket sources attach to `ab` as **out-of-process child processes** speaking **line-delimited JSON-RPC 2.0 (NDJSON)** over `stdin`/`stdout` (with `stderr` reserved for diagnostics/logs), specified in [`docs/design/tickets.md`](../design/tickets.md) §3:
 
 - **Handshake & capability negotiation (`initialize`):** Core passes repo root, protocol version, and `[tickets]` configuration; the adapter declares its supported capabilities (`watch`, `priority`, `assignees`, `blockers`, `integration_tree`). Core enforces declared capabilities before issuing writes or surfaces clear adapter-named errors when a feature is unsupported.
-- **Request/response RPCs:** `ticket.list`, `ticket.get`, `ticket.create`, `ticket.update`, `ticket.add_blocker`, `ticket.remove_blocker`, `ticket.validate`, `watch.start`, `watch.stop`, `shutdown`.
+- **Request/response RPCs:** `ticket.list`, `ticket.get`, `ticket.create`, `ticket.update`, `ticket.add_blocker`, `ticket.remove_blocker`, `ticket.validate`, `ticket.search` (optional; gated on `capabilities.search`), `watch.start`, `watch.stop`, `shutdown`.
 - **Adapter-owned ingestion with push notifications:** The adapter process owns how it learns about upstream changes and pushes `event.snapshot`, `event.ticket_upserted`, `event.ticket_removed`, and `event.diagnostic` notifications over `stdout`.
   - The initial GitHub Issues adapter runs its own conditional ETag polling loop inside the adapter process and pushes deltas over stdio.
   - A future server-backed or webhook-driven adapter speaks the exact same push protocol with zero changes to Autobuild core.
@@ -64,5 +64,5 @@ External ticket sources attach to `ab` as **out-of-process child processes** spe
 ## Deferred (`[OPEN]`)
 
 - **Out-of-process forge adapters (GitHub PR creation/merge):** Decided separately in [ADR 015](015-forge-adapters.md) and [`docs/design/forge.md`](../design/forge.md) (decoupled `[forge]` / `ab-forge-github` binary sharing an internal `crates/ab-github` library with `ab-tickets-github`).
-- **Ticket search (`ticket.search` RPC / `ab ticket search`):** Can be added as an optional negotiated capability on the stdio protocol once core CRUD + watch are proven.
+- **Ticket search (`ticket.search` RPC / `ab ticket search`) *(shipped)*:** An optional negotiated `capabilities.search`. Core refuses actionably when it is unset. The local Board searches with SQLite `LIKE`, and `ab-tickets-github` uses the Issue Search API behind the same canonical projection as `ticket.list` ([`tickets.md`](../design/tickets.md) §3.2, §5.7, §6).
 - **Adapter daemon socket multiplexing:** Initially, CLI commands spawn a short-lived adapter invocation while `ab up` keeps a long-lived watching process; if startup latency becomes noticeable for high-frequency CLI use, `ab` can optionally route CLI RPCs through the supervisor's running adapter without changing the stdio protocol.

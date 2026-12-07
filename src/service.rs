@@ -28,7 +28,9 @@ use crate::runner_overrides::{DirectorFallbackHold, validate_override_scope};
 use crate::skills;
 use crate::tickets::adapter::{AdapterRpcError, Resolved, TicketAdapterClient};
 use crate::tickets::intake::is_ticket_ready_eligible_fields;
-use crate::tickets::protocol::{ERR_NOT_FOUND, TicketCreateParams, TicketUpdateParams};
+use crate::tickets::protocol::{
+    DEFAULT_SEARCH_LIMIT, ERR_NOT_FOUND, MAX_SEARCH_LIMIT, TicketCreateParams, TicketUpdateParams,
+};
 use crate::tickets::wire_ticket_to_board;
 use crate::verify;
 
@@ -970,6 +972,67 @@ impl Service {
         } else if !include_closed {
             tickets.retain(|t| !matches!(t.status.as_str(), "done" | "closed"));
         }
+        Ok(TicketListReport {
+            tickets,
+            diagnostics: res.diagnostics,
+        })
+    }
+
+    /// `ab ticket search` (tickets.md §6): tickets matching `query` across every status unless
+    /// `status` is set, capped at `limit` (default [`DEFAULT_SEARCH_LIMIT`], at most
+    /// [`MAX_SEARCH_LIMIT`]). The local source searches the Board; an external source calls
+    /// `ticket.search` (refused with an actionable error when the adapter lacks the capability)
+    /// and mirrors the results like `ticket list`. Order is the source's: most recently updated
+    /// first locally, the adapter's relevance order otherwise.
+    pub fn ticket_search_report(
+        &self,
+        query: &str,
+        status: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<TicketListReport> {
+        let query = query.trim();
+        if query.is_empty() {
+            bail!("search query must not be empty");
+        }
+        if let Some(s) = status {
+            validate_ticket_status(s)?;
+        }
+        let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
+        if !(1..=MAX_SEARCH_LIMIT).contains(&limit) {
+            bail!("--limit must be between 1 and {MAX_SEARCH_LIMIT} (got {limit})");
+        }
+        let mut board = self.open_board()?;
+        if !self.uses_external_ticket_source() {
+            return Ok(TicketListReport::local(board.search_tickets(
+                query,
+                status,
+                limit as usize,
+            )?));
+        }
+
+        let client = self.ticket_adapter_client()?;
+        let Resolved {
+            value: res,
+            tickets: effective,
+        } = client.search(query, status, limit)?;
+        let mut tickets = Vec::with_capacity(res.tickets.len());
+        for wire in res.tickets {
+            let t =
+                wire_ticket_to_board(wire, &self.config.tickets.source, &self.config.base_branch)?;
+            // A read write-through like `ticket list`: never posts to `#intake`.
+            if let Err(err) = board.upsert_mirrored_ticket_if_fresh(&t, &effective) {
+                eprintln!(
+                    "warning: skipped mirroring external ticket `{}` during ticket search: {err:#}",
+                    t.id
+                );
+            }
+            tickets.push(t);
+        }
+        // Defense-in-depth in case an adapter ignores `status` / `limit`.
+        if let Some(s) = status {
+            tickets.retain(|t| t.status == s);
+        }
+        tickets.truncate(limit as usize);
         Ok(TicketListReport {
             tickets,
             diagnostics: res.diagnostics,

@@ -18,7 +18,7 @@ Never copy them into a 2.0 repository.
 2. **Upgrade the package** (for example `npm i -D @defrex/autobuild@<2.0-version>`) and confirm `ab --version`.
 3. **Audit coupling before editing anything.**
    - Search the repository for code or tests that read `autobuild.toml`; they may assert the 1.x structure.
-   - Search **both** `.agents/skills/` and `.claude/skills/` (Claude-only custom skills live there too) and your scripts for 1.x commands: `ab context`, `ab verdict`, `ab artifact put`, `ab observe`, `ab escalate`, `ab ticket search`, `ab wait-on`, `ab hold`, and `--state` / `--labels` on `ab ticket`.
+   - Search **both** `.agents/skills/` and `.claude/skills/` (Claude-only custom skills live there too) and your scripts for 1.x commands: `ab context`, `ab verdict`, `ab artifact put`, `ab observe`, `ab escalate`, `ab ticket search --json` (2.0 prints an object, not an array), `ab wait-on`, `ab hold`, and `--state` / `--labels` on `ab ticket`.
    - Check scripts for `AB_CONTEXT_DIR`, which 2.0 no longer sets; `AB_BUILD` still works.
 4. **Rewrite `autobuild.toml`** with the 2.0 schema (see "Config Mapping" below and `config.md`).
    Replace the file rather than patching it key by key.
@@ -173,7 +173,7 @@ merge_policy = "director"
 | `ab ticket create --labels a,b` | Repeat `--label a --label b` (`update` takes `--labels a,b`) |
 | `ab ticket create --body <file>` | `--body` is inline text: `--body "$(cat <file>)"` |
 | `ab --json ticket list` printed an array | It prints an object with a `tickets` array |
-| `ab ticket search <terms>` | `ab ticket list --all` and filter, or the tracker's own search |
+| `ab --json ticket search <terms>` printed an array | `ab ticket search "<terms>"` searches every status (narrow with `--status`, `--limit`); `--json` prints an object with a `tickets` array |
 | `ab context`, `$AB_CONTEXT_DIR` | `ab build show "$AB_BUILD"` and `ab msg read build-<slug>`; scratch in `.ab/` |
 | `ab verdict`, `ab artifact put` | A report posted with `ab msg post build-<slug> "<report>"` |
 | `ab observe` | `ab ticket create "<title>" --status triage` |
@@ -185,7 +185,7 @@ Removed 1.x commands (each fails in 2.0):
 
 ```sh-1x
 ab ticket list --state ready
-ab ticket search "login timeout"
+ab escalate "flaky test in auth"
 ab context
 ab observe "flaky test in auth"
 ab hold my-build
@@ -196,7 +196,7 @@ Their 2.0 replacements:
 
 ```sh
 ab ticket list --status ready
-ab ticket list --all
+ab msg post escalations "<problem>"
 ab build show <slug>
 ab ticket create "<title>" --body "<observation>" --status triage
 ab build update --build <slug> --blocked "<reason>"

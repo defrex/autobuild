@@ -578,6 +578,18 @@ fn row_to_channel(row: &Row<'_>) -> rusqlite::Result<Channel> {
     })
 }
 
+/// Escapes `\`, `%` and `_` for a `LIKE … ESCAPE '\'` pattern.
+fn escape_like(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    for c in term.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub(crate) fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<Ticket> {
     let labels_json: String = row.get("labels_json")?;
     let assignees_json: String = row.get("assignees_json")?;
@@ -1082,6 +1094,50 @@ impl Board {
             }
         }
         Ok(out)
+    }
+
+    /// Searches tickets for `query` (tickets.md §6, `ab ticket search`).
+    ///
+    /// `query` is split on whitespace; every term must match at least one of
+    /// the ticket's id, title, body or labels (terms are ANDed, fields ORed).
+    /// Matching is a substring `LIKE` with `%`, `_` and `\` taken literally;
+    /// SQLite folds case for ASCII only. `status` (when set) filters exactly.
+    /// Results are ordered most recently updated first and capped at `limit`.
+    pub fn search_tickets(
+        &self,
+        query: &str,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Ticket>> {
+        let terms: Vec<&str> = query.split_whitespace().collect();
+        if terms.is_empty() {
+            bail!("search query must not be empty");
+        }
+        let mut sql = String::from("SELECT * FROM tickets WHERE 1 = 1");
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        for term in &terms {
+            args.push(format!("%{}%", escape_like(term)).into());
+            let n = args.len();
+            sql.push_str(&format!(
+                " AND (id LIKE ?{n} ESCAPE '\\' OR title LIKE ?{n} ESCAPE '\\' \
+                 OR body LIKE ?{n} ESCAPE '\\' \
+                 OR EXISTS (SELECT 1 FROM json_each(tickets.labels_json) je \
+                            WHERE je.value LIKE ?{n} ESCAPE '\\'))"
+            ));
+        }
+        if let Some(status) = status {
+            args.push(status.to_string().into());
+            sql.push_str(&format!(" AND status = ?{}", args.len()));
+        }
+        args.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+        sql.push_str(&format!(
+            " ORDER BY updated_at DESC, id ASC LIMIT ?{}",
+            args.len()
+        ));
+        let mut stmt = self.conn().prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), row_to_ticket)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
     }
 
     pub fn update_ticket(
@@ -4047,6 +4103,105 @@ mod tests {
         let db = dir.path().join("board.db");
         let board = Board::open_and_init(&db).expect("open_and_init");
         (dir, board)
+    }
+
+    fn search_ids(board: &Board, query: &str, status: Option<&str>, limit: usize) -> Vec<String> {
+        board
+            .search_tickets(query, status, limit)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect()
+    }
+
+    #[test]
+    fn search_tickets_matches_fields_terms_status_limit_and_order() {
+        let (_dir, mut board) = temp_board();
+        let labelled = |labels: &[&str]| CreateTicketOptions {
+            labels: labels.iter().map(ToString::to_string).collect(),
+            ..CreateTicketOptions::default()
+        };
+        let t1 = board
+            .create_ticket("Login Crash", "app dies on submit", "triage", "main")
+            .unwrap();
+        let t2 = board
+            .create_ticket_with_options(
+                "Unrelated",
+                "nothing here",
+                "ready",
+                "main",
+                &labelled(&["Needs-Design", "a,b"]),
+            )
+            .unwrap();
+        let t3 = board
+            .create_ticket("Fix 100% CPU", "busy_loop in login handler", "done", "main")
+            .unwrap();
+        let t4 = board
+            .create_ticket("Plain", "100 percent; busyXloop", "triage", "main")
+            .unwrap();
+        // Deterministic recency: t1 oldest … t4 newest, then touch t1.
+        for (id, at) in [
+            (&t1.id, "2026-01-04T00:00:00Z"),
+            (&t2.id, "2026-01-02T00:00:00Z"),
+            (&t3.id, "2026-01-03T00:00:00Z"),
+            (&t4.id, "2026-01-01T00:00:00Z"),
+        ] {
+            board
+                .conn()
+                .execute(
+                    "UPDATE tickets SET updated_at = ?2 WHERE id = ?1",
+                    params![id, at],
+                )
+                .unwrap();
+        }
+
+        // Each field, case-insensitively.
+        assert_eq!(
+            search_ids(&board, "login crash", None, 30),
+            vec![t1.id.clone()]
+        );
+        assert_eq!(search_ids(&board, "SUBMIT", None, 30), vec![t1.id.clone()]);
+        assert_eq!(
+            search_ids(&board, "needs-design", None, 30),
+            vec![t2.id.clone()]
+        );
+        assert_eq!(search_ids(&board, &t3.id, None, 30), vec![t3.id.clone()]);
+        // Done tickets are included; most recently updated first.
+        assert_eq!(
+            search_ids(&board, "login", None, 30),
+            vec![t1.id.clone(), t3.id.clone()]
+        );
+        // Terms are ANDed across fields.
+        assert_eq!(
+            search_ids(&board, "cpu handler", None, 30),
+            vec![t3.id.clone()]
+        );
+        assert!(search_ids(&board, "cpu design", None, 30).is_empty());
+        // `%`, `_` and `\` are literal.
+        assert_eq!(search_ids(&board, "100%", None, 30), vec![t3.id.clone()]);
+        assert_eq!(
+            search_ids(&board, "busy_loop", None, 30),
+            vec![t3.id.clone()]
+        );
+        assert!(search_ids(&board, "\\", None, 30).is_empty());
+        // Labels match per label, never JSON punctuation.
+        assert!(search_ids(&board, "\",\"", None, 30).is_empty());
+        assert_eq!(search_ids(&board, "a,b", None, 30), vec![t2.id.clone()]);
+        // Status filter and limit.
+        assert_eq!(
+            search_ids(&board, "login", Some("done"), 30),
+            vec![t3.id.clone()]
+        );
+        assert!(search_ids(&board, "login", Some("ready"), 30).is_empty());
+        assert_eq!(
+            search_ids(&board, "e", None, 2),
+            vec![t1.id.clone(), t3.id.clone()]
+        );
+        // Empty queries are refused.
+        for q in ["", "   "] {
+            let err = board.search_tickets(q, None, 30).unwrap_err();
+            assert!(err.to_string().contains("must not be empty"), "{err}");
+        }
     }
 
     #[test]

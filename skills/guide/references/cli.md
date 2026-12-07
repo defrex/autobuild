@@ -7,7 +7,7 @@ Key commands and flags only.
 Placeholders are written `<like-this>`.
 
 - `--json` is global: `ab --json <command>` (or `ab <command> --json`) prints machine-readable output.
-- `ab --json ticket list` prints an object with a `tickets` array, not a bare array.
+- `ab --json ticket list` and `ab --json ticket search` print an object with a `tickets` array, not a bare array.
 - Inside agent turns, `AB_BUILD`, `AB_ROLE`, `AB_ACTOR` and `AB_REPO_ROOT` are set, so most build-scoped commands need no `--build`.
 
 ## Setup and Supervision
@@ -46,6 +46,7 @@ ab ticket create "<title>" --body "<criteria>" --kind node
 ab ticket create "<title>" --body "<spec>" --parent <id>
 ab ticket list --status ready
 ab ticket list --all
+ab ticket search "<terms>" --status triage --limit 10
 ab ticket show <id>
 ab ticket update <id> --status icebox
 ab ticket update <id> --priority urgent --labels "<label>,<label>"
@@ -57,6 +58,7 @@ ab ticket validate
 - Statuses: `triage`, `icebox`, `ready`, `in_progress`, `done`, `closed`.
 - Priorities: `urgent`, `high`, `normal`, `low`.
 - `create` takes repeatable `--label` and `--assignee`; `update` replaces the whole set with comma-separated `--labels` and `--assignees`.
+- `ticket search` covers every status unless `--status` is given. Query syntax depends on the ticket source: local search matches every term against id, title, body and labels, while GitHub uses its issue search (labels need `label:<name>`).
 - `--body` is the body text itself, not a file path: use `--body "$(cat spec.md)"` for a file.
 
 ## Builds
