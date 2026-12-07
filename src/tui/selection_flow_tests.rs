@@ -461,6 +461,145 @@ fn dragging_past_an_edge_autoscrolls_and_copies_the_scrolled_rows() {
     );
 }
 
+/// The text of a drag from column 0 of `from` through column 0 of `head` (inclusive).
+fn rows_through_head(from: usize, head: usize) -> String {
+    (from..head)
+        .map(|i| raw_line(i as u64))
+        .chain(["l".to_string()])
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn drag_started_at_max_scroll_stays_pinned_while_content_is_appended() {
+    let mut f = Flow::new(raw_app(raw_lines(0..100)), 100, 30);
+    assert!(f.app.feed_follow_bottom);
+    let hit = f.feed_hit();
+    let max = hit.max_scroll as usize;
+    assert_eq!(f.app.pane_top(&hit.pane, hit.max_scroll), max);
+    let h = hit.text_rect.height as usize;
+    let (x, below) = (hit.text_rect.x, hit.text_rect.bottom() + 2);
+    let press_y = hit.text_rect.bottom() - 4;
+    let pressed_line = max + (press_y - hit.text_rect.y) as usize - PRELUDE as usize;
+    let edge_line = max + h - 1 - PRELUDE as usize;
+    f.down(x, press_y);
+    // Past the bottom edge at max: the edge steps must not resume following.
+    f.drag_to(x, below);
+    f.drag_to(x, below);
+    assert!(
+        !f.app.feed_follow_bottom,
+        "a drag at the bottom pins the pane"
+    );
+    assert_eq!(f.app.pane_top(&hit.pane, hit.max_scroll), max);
+
+    // Content arrives while the pointer is held past the edge.
+    f.set_raw(raw_lines(0..110), pos(0, 0));
+    f.draw();
+    let hit = f.feed_hit();
+    assert!(hit.max_scroll as usize > max);
+    assert_eq!(
+        f.app.pane_top(&hit.pane, hit.max_scroll),
+        max,
+        "appended content never moves a pinned pane"
+    );
+    assert!(!f.app.feed_follow_bottom);
+    // A further drag event at the edge steps one row (the gesture, not the append).
+    f.drag_to(x, below);
+    assert_eq!(f.app.pane_top(&hit.pane, hit.max_scroll), max + 1);
+    let text = copied(f.up(x, below));
+    assert_eq!(text, rows_through_head(pressed_line, edge_line + 1));
+
+    // After release the pane stays pinned and the selection stays put.
+    f.set_raw(raw_lines(0..120), pos(0, 0));
+    f.draw();
+    let hit = f.feed_hit();
+    assert_eq!(f.app.pane_top(&hit.pane, hit.max_scroll), max + 1);
+    assert!(!f.app.feed_follow_bottom);
+    assert!(is_done(&f.app));
+    assert_eq!(f.app.autoscroll, None);
+    assert_eq!(f.reversed_text().len(), edge_line + 1 - pressed_line + 1);
+}
+
+#[test]
+fn drag_reaching_max_by_autoscroll_stays_pinned_while_content_is_appended() {
+    let mut f = Flow::new(raw_app(raw_lines(0..100)), 100, 30);
+    let max = f.feed_hit().max_scroll as usize;
+    f.app.feed_follow_bottom = false;
+    f.app.feed_scroll = (max - 2) as u16;
+    f.draw();
+    let hit = f.feed_hit();
+    let h = hit.text_rect.height as usize;
+    let (x, below) = (hit.text_rect.x, hit.text_rect.bottom() + 2);
+    let press_y = hit.text_rect.bottom() - 4;
+    let pressed_line = max - 2 + (press_y - hit.text_rect.y) as usize - PRELUDE as usize;
+    f.down(x, press_y);
+    // Two edge steps reach max; the timer then holds at max without re-following.
+    f.drag_to(x, below);
+    f.drag_to(x, below);
+    assert_eq!(f.app.pane_top(&hit.pane, hit.max_scroll), max);
+    let t = f.app.fixed_instant.unwrap();
+    f.app
+        .tick_autoscroll(&f.hits, t + Duration::from_millis(60));
+    assert_eq!(f.app.pane_top(&hit.pane, hit.max_scroll), max);
+    assert!(
+        !f.app.feed_follow_bottom,
+        "reaching max by drag never re-follows"
+    );
+
+    // Content arrives while held: the viewport stays until the next timer step, which
+    // advances exactly one row.
+    f.set_raw(raw_lines(0..110), pos(0, 0));
+    f.draw();
+    let hit = f.feed_hit();
+    assert_eq!(f.app.pane_top(&hit.pane, hit.max_scroll), max);
+    f.app
+        .tick_autoscroll(&f.hits, t + Duration::from_millis(120));
+    assert_eq!(f.app.pane_top(&hit.pane, hit.max_scroll), max + 1);
+    assert!(!f.app.feed_follow_bottom);
+    let edge_line = max + 1 + h - 1 - PRELUDE as usize;
+    let text = copied(f.up(x, below));
+    assert_eq!(text, rows_through_head(pressed_line, edge_line));
+
+    // After release, appends never move the pane or the selection.
+    f.set_raw(raw_lines(0..130), pos(0, 0));
+    f.draw();
+    let hit = f.feed_hit();
+    assert_eq!(f.app.pane_top(&hit.pane, hit.max_scroll), max + 1);
+    assert!(!f.app.feed_follow_bottom);
+    assert!(is_done(&f.app));
+    assert_eq!(f.reversed_text().len(), edge_line - pressed_line + 1);
+}
+
+#[test]
+fn wheel_to_the_bottom_still_resumes_following_after_a_drag_pinned_it() {
+    let mut f = Flow::new(raw_app(raw_lines(0..100)), 100, 30);
+    let hit = f.feed_hit();
+    let (x, below) = (hit.text_rect.x, hit.text_rect.bottom() + 2);
+    f.down(x, hit.text_rect.bottom() - 4);
+    f.drag_to(x, below);
+    f.up(x, below);
+    assert!(!f.app.feed_follow_bottom);
+    // Wheel up off the bottom, then back down: reaching the bottom re-follows.
+    let (wx, wy) = (hit.text_rect.x + 1, hit.text_rect.y + 3);
+    f.mouse(MouseEventKind::ScrollUp, wx, wy);
+    assert!(!f.app.feed_follow_bottom);
+    f.draw();
+    let hit = f.feed_hit();
+    assert!(f.app.pane_top(&hit.pane, hit.max_scroll) < hit.max_scroll as usize);
+    f.mouse(MouseEventKind::ScrollDown, wx, wy);
+    assert!(
+        f.app.feed_follow_bottom,
+        "wheel to the bottom resumes following"
+    );
+    f.set_raw(raw_lines(0..110), pos(0, 0));
+    f.draw();
+    let hit = f.feed_hit();
+    assert_eq!(
+        f.app.pane_top(&hit.pane, hit.max_scroll),
+        hit.max_scroll as usize
+    );
+}
+
 #[test]
 fn autoscroll_tick_after_eviction_cancels() {
     let mut f = Flow::new(raw_app(raw_lines(0..300)), 100, 30);

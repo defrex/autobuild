@@ -3009,10 +3009,16 @@ impl App {
         }
     }
 
-    /// Scrolls a pane by `delta` rows within `[0, max]`. Scrolling up stops following new
-    /// content; scrolling down to the bottom of a following pane resumes it. Shared by the
-    /// wheel and drag auto-scroll.
+    /// Scrolls a pane by `delta` rows within `[0, max]` (the wheel). Scrolling up stops
+    /// following new content; scrolling down to the bottom of a following pane resumes it.
     pub fn scroll_pane(&mut self, pane: &SelectPane, delta: i32, max: u16) {
+        self.scroll_pane_with(pane, delta, max, true);
+    }
+
+    /// [`Self::scroll_pane`], where `refollow` decides whether reaching the bottom resumes
+    /// following. Drag auto-scroll passes `false`: a drag pins the pane (Decision 7), so
+    /// content appended while the pointer is held (or after release) never moves it.
+    fn scroll_pane_with(&mut self, pane: &SelectPane, delta: i32, max: u16, refollow: bool) {
         let (scroll, follow) = self.pane_scroll(pane);
         let n = delta.unsigned_abs().min(u16::MAX as u32) as u16;
         match follow {
@@ -3023,7 +3029,7 @@ impl App {
                 } else if delta > 0 && !following {
                     let next = scroll.saturating_add(n);
                     if next >= max {
-                        self.set_pane_scroll(pane, max, Some(true));
+                        self.set_pane_scroll(pane, max, Some(refollow));
                     } else {
                         self.set_pane_scroll(pane, next, None);
                     }
@@ -3210,7 +3216,7 @@ impl App {
 
     fn edge_step(&mut self, hit: &SelectableHit, dir: EdgeDir) {
         let delta = if dir == EdgeDir::Up { -1 } else { 1 };
-        self.scroll_pane(&hit.pane, delta, hit.max_scroll);
+        self.scroll_pane_with(&hit.pane, delta, hit.max_scroll, false);
     }
 
     fn edge_row(&self, hit: &SelectableHit, dir: EdgeDir) -> usize {
