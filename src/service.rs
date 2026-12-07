@@ -137,6 +137,25 @@ pub struct WaitResponse {
     pub timed_out: bool,
     pub wakes: Vec<Wake>,
     pub unread: Vec<InboxChannel>,
+    /// Wakes completed by `ab wait --ack` (ADR 019 §3); omitted when nothing was acknowledged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acked_wake_ids: Vec<i64>,
+}
+
+/// Groups messages by channel in first-appearance order.
+fn group_by_channel(msgs: Vec<Message>) -> Vec<InboxChannel> {
+    let mut out: Vec<InboxChannel> = Vec::new();
+    for msg in msgs {
+        if let Some(group) = out.iter_mut().find(|c| c.channel_id == msg.channel_id) {
+            group.messages.push(msg);
+        } else {
+            out.push(InboxChannel {
+                channel_id: msg.channel_id.clone(),
+                messages: vec![msg],
+            });
+        }
+    }
+    out
 }
 
 /// Options for [`Service::build_start_with_options`].
@@ -764,9 +783,66 @@ impl Service {
         })
     }
 
+    /// Resolves and authorizes the target actor of `ab inbox` / `ab wait` (ADR 019 §3).
+    ///
+    /// The target is `explicit` (external-shaped values validated and normalized, others
+    /// verbatim) or else the caller itself ([`Self::actor`], resolved like `ab msg post`). A
+    /// targetless `ab wait` that resolves to `user` is refused so it never silently waits as the
+    /// human. A caller that is an external agent may only target itself, and acknowledging an
+    /// external agent's wakes requires that same identity or `user`.
+    fn resolve_board_target(
+        &self,
+        explicit: Option<&str>,
+        for_wait: bool,
+        ack: bool,
+    ) -> Result<String> {
+        let normalize = |raw: &str| -> Result<String> {
+            Ok(crate::board::normalize_external_actor(raw)?.unwrap_or_else(|| raw.to_string()))
+        };
+        let caller = normalize(&self.actor)?;
+        let target = match explicit {
+            Some(raw) => normalize(raw)?,
+            None => caller.clone(),
+        };
+        if for_wait && explicit.is_none() && target == "user" {
+            bail!(
+                "`ab wait` needs `--for <actor>`; no agent identity was resolved (you are \
+                 `user`). External agents: pass `--as <name>`."
+            );
+        }
+        if crate::board::is_external_agent_actor(&caller) && target != caller {
+            bail!(
+                "permission denied: `{caller}` may only inbox or wait on `{caller}` (requested \
+                 `{target}`)"
+            );
+        }
+        if ack
+            && crate::board::is_external_agent_actor(&target)
+            && caller != target
+            && caller != "user"
+        {
+            bail!(
+                "permission denied: only `{target}` or `user` may acknowledge `{target}`'s wakes \
+                 (you are `{caller}`)"
+            );
+        }
+        Ok(target)
+    }
+
+    /// `ab inbox`: unread repo-channel messages plus pending wakes (and the messages they
+    /// reference) for `actor` (default: the caller). External agent targets are wake-only
+    /// (ADR 019 §2); `ack` completes the returned wakes and, for cursor-based targets, advances
+    /// the repo-channel read cursors.
     pub fn inbox(&self, actor: Option<&str>, ack: bool) -> Result<InboxResponse> {
-        let target = actor.unwrap_or(&self.actor);
+        let target = self.resolve_board_target(actor, false, ack)?;
         let mut board = self.open_board()?;
+        Self::inbox_for_target(&mut board, &target, ack)
+    }
+
+    fn inbox_for_target(board: &mut Board, target: &str, ack: bool) -> Result<InboxResponse> {
+        if crate::board::is_external_agent_actor(target) {
+            return Self::external_inbox(board, target, ack);
+        }
         let mut unread = Vec::new();
         for &ch in REPO_CHANNELS {
             let cursor = board.get_cursor(target, ch)?;
@@ -788,21 +864,7 @@ impl Service {
         let pending_wakes = board.list_pending_wakes(Some(target))?;
         let extra_wake_msgs =
             board.cross_channel_wake_messages(&pending_wakes, target, REPO_CHANNELS)?;
-        let mut extra_channels: Vec<InboxChannel> = Vec::new();
-        for msg in extra_wake_msgs {
-            if let Some(group) = extra_channels
-                .iter_mut()
-                .find(|c| c.channel_id == msg.channel_id)
-            {
-                group.messages.push(msg);
-            } else {
-                extra_channels.push(InboxChannel {
-                    channel_id: msg.channel_id.clone(),
-                    messages: vec![msg],
-                });
-            }
-        }
-        unread.extend(extra_channels);
+        unread.extend(group_by_channel(extra_wake_msgs));
         if ack && !pending_wakes.is_empty() {
             let ids: Vec<i64> = pending_wakes.iter().map(|w| w.id).collect();
             board.complete_wakes(&ids)?;
@@ -814,24 +876,93 @@ impl Service {
         })
     }
 
-    pub fn wait_for(&self, target: &str, timeout_secs: u64) -> Result<WaitResponse> {
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    /// Wake-only inbox for an `external` / `external:<name>` target (ADR 019 §2): its pending
+    /// wakes and the messages they reference in any channel (repo channels included). Repo-channel
+    /// backlog is ignored and read cursors are never read or moved.
+    fn external_inbox(board: &mut Board, target: &str, ack: bool) -> Result<InboxResponse> {
+        let pending_wakes = board.list_pending_wakes(Some(target))?;
+        let msgs = board.cross_channel_wake_messages(&pending_wakes, target, &[])?;
+        if ack && !pending_wakes.is_empty() {
+            let ids: Vec<i64> = pending_wakes.iter().map(|w| w.id).collect();
+            board.complete_wakes(&ids)?;
+        }
+        Ok(InboxResponse {
+            actor: target.to_string(),
+            unread: group_by_channel(msgs),
+            pending_wakes,
+        })
+    }
+
+    /// `ab wait`: blocks until `target` (default: the caller, see
+    /// [`Self::resolve_board_target`]) has a pending wake or, for cursor-based targets, unread
+    /// repo-channel messages. `timeout: None` waits with no deadline.
+    ///
+    /// With `ack`, exactly the returned wakes are completed by ID (wakes enqueued after the
+    /// snapshot stay pending) and cursor-based targets advance their repo-channel cursors to the
+    /// newest returned message, so the next wait blocks again. The ack commits before the caller
+    /// prints the response: a process killed in that (microsecond) window loses that one
+    /// notification, which is accepted.
+    pub fn wait_for(
+        &self,
+        target: Option<&str>,
+        timeout: Option<Duration>,
+        ack: bool,
+    ) -> Result<WaitResponse> {
+        self.wait_for_inner(target, timeout, ack, &mut |_| Ok(()))
+    }
+
+    /// [`Self::wait_for`] with a test seam that runs between the snapshot and the ack.
+    fn wait_for_inner(
+        &self,
+        target: Option<&str>,
+        timeout: Option<Duration>,
+        ack: bool,
+        before_ack: &mut dyn FnMut(&mut Board) -> Result<()>,
+    ) -> Result<WaitResponse> {
+        let target = self.resolve_board_target(target, true, ack)?;
+        let wake_only = crate::board::is_external_agent_actor(&target);
+        let deadline = timeout.map(|t| Instant::now() + t);
         loop {
-            let inbox = self.inbox(Some(target), false)?;
-            if !inbox.pending_wakes.is_empty() || !inbox.unread.is_empty() {
+            let mut board = self.open_board()?;
+            let inbox = Self::inbox_for_target(&mut board, &target, false)?;
+            let fired = if wake_only {
+                !inbox.pending_wakes.is_empty()
+            } else {
+                !inbox.pending_wakes.is_empty() || !inbox.unread.is_empty()
+            };
+            if fired {
+                let mut acked_wake_ids = Vec::new();
+                if ack {
+                    before_ack(&mut board)?;
+                    acked_wake_ids = inbox.pending_wakes.iter().map(|w| w.id).collect();
+                    board.complete_wakes(&acked_wake_ids)?;
+                    if !wake_only {
+                        for ch in &inbox.unread {
+                            if !REPO_CHANNELS.contains(&ch.channel_id.as_str()) {
+                                continue;
+                            }
+                            if let Some(max) = ch.messages.iter().map(|m| m.id).max() {
+                                board.set_cursor(&target, &ch.channel_id, max)?;
+                            }
+                        }
+                    }
+                }
                 return Ok(WaitResponse {
-                    actor: target.to_string(),
+                    actor: target,
                     timed_out: false,
                     wakes: inbox.pending_wakes,
                     unread: inbox.unread,
+                    acked_wake_ids,
                 });
             }
-            if Instant::now() >= deadline {
+            drop(board);
+            if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(WaitResponse {
-                    actor: target.to_string(),
+                    actor: target,
                     timed_out: true,
                     wakes: Vec::new(),
                     unread: Vec::new(),
+                    acked_wake_ids: Vec::new(),
                 });
             }
             thread::sleep(Duration::from_millis(300));
@@ -3716,6 +3847,321 @@ mod tests {
                 "{text}"
             );
             assert!(!text.contains("forge outage"), "{text}");
+        }
+    }
+
+    /// ADR 019: wake-only inbox/wait for external agents, `--ack` exactness and permissions.
+    mod external_wait {
+        use super::super::{Service, WaitResponse};
+        use crate::board::Board;
+        use std::time::{Duration, Instant};
+        use tempfile::TempDir;
+
+        fn repo() -> TempDir {
+            let dir = TempDir::new().unwrap();
+            Service::for_repo(dir.path().to_path_buf(), "user".into(), None)
+                .unwrap()
+                .open_board()
+                .unwrap();
+            dir
+        }
+
+        fn svc(dir: &TempDir, actor: &str) -> Service {
+            Service::for_repo(dir.path().to_path_buf(), actor.into(), None).unwrap()
+        }
+
+        fn board(dir: &TempDir) -> Board {
+            svc(dir, "user").open_board().unwrap()
+        }
+
+        fn post(dir: &TempDir, channel: &str, author: &str, body: &str) -> i64 {
+            board(dir)
+                .post_message(channel, None, author, body, &[])
+                .unwrap()
+                .id
+        }
+
+        /// Every `actor_cursors` row and every wake status, for read-only assertions:
+        /// `(actor, channel, last_read_id)` cursor rows and `(wake id, status)` pairs.
+        type BoardSnapshot = (Vec<(String, String, i64)>, Vec<(i64, String)>);
+
+        fn snapshot(dir: &TempDir) -> BoardSnapshot {
+            let b = board(dir);
+            let mut stmt = b
+                .conn()
+                .prepare(
+                    "SELECT actor, channel_id, last_read_message_id FROM actor_cursors
+                     ORDER BY actor, channel_id",
+                )
+                .unwrap();
+            let cursors = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let mut stmt = b
+                .conn()
+                .prepare("SELECT id, status FROM wakes ORDER BY id")
+                .unwrap();
+            let wakes = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            (cursors, wakes)
+        }
+
+        fn cursor_rows(dir: &TempDir, actor: &str) -> i64 {
+            board(dir)
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM actor_cursors WHERE actor = ?1",
+                    [actor],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        }
+
+        fn short() -> Option<Duration> {
+            Some(Duration::from_millis(400))
+        }
+
+        fn message_ids(res: &WaitResponse) -> Vec<(String, i64)> {
+            res.unread
+                .iter()
+                .flat_map(|c| c.messages.iter().map(|m| (c.channel_id.clone(), m.id)))
+                .collect()
+        }
+
+        #[test]
+        fn wake_only_inbox_spans_channels_and_never_touches_cursors() {
+            let dir = repo();
+            board(&dir)
+                .create_build("x", None, "main-v2", "ab/x", "/tmp/x", None, 10)
+                .unwrap();
+            post(&dir, "general", "user", "backlog one");
+            post(&dir, "general", "director", "backlog two");
+            let g = post(&dir, "general", "director", "@external:claude in general");
+            let b = post(&dir, "build-x", "lead:x", "@external:claude in build");
+            let claude = svc(&dir, "external:claude");
+            let before = cursor_rows(&dir, "external:claude");
+
+            let inbox = claude.inbox(None, false).unwrap();
+            assert_eq!(inbox.actor, "external:claude");
+            assert_eq!(inbox.pending_wakes.len(), 2);
+            let got: Vec<(String, Vec<i64>)> = inbox
+                .unread
+                .iter()
+                .map(|c| {
+                    (
+                        c.channel_id.clone(),
+                        c.messages.iter().map(|m| m.id).collect(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    ("general".to_string(), vec![g]),
+                    ("build-x".to_string(), vec![b])
+                ]
+            );
+
+            let res = claude.wait_for(None, short(), true).unwrap();
+            assert!(!res.timed_out);
+            assert_eq!(res.acked_wake_ids.len(), 2);
+            assert!(claude.inbox(None, false).unwrap().pending_wakes.is_empty());
+            // Backlog never fires a wake-only wait.
+            assert!(claude.wait_for(None, short(), true).unwrap().timed_out);
+            post(&dir, "general", "director", "@external:claude again");
+            claude.inbox(None, true).unwrap();
+            assert_eq!(cursor_rows(&dir, "external:claude"), before);
+        }
+
+        #[test]
+        fn wait_without_deadline_returns_pending_wake_immediately() {
+            let dir = repo();
+            post(&dir, "general", "user", "@external:claude ping");
+            let start = Instant::now();
+            let res = svc(&dir, "external:claude")
+                .wait_for(None, None, false)
+                .unwrap();
+            assert!(!res.timed_out);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert_eq!(res.wakes.len(), 1);
+            assert!(res.acked_wake_ids.is_empty());
+            // Read-only wait: the wake stays pending.
+            assert_eq!(
+                board(&dir)
+                    .list_pending_wakes(Some("external:claude"))
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        #[test]
+        fn ack_completes_exactly_the_returned_wakes() {
+            let dir = repo();
+            post(&dir, "general", "user", "@external:claude one");
+            post(&dir, "general", "director", "@external:claude two");
+            let claude = svc(&dir, "external:claude");
+            let mut late = None;
+            let res = claude
+                .wait_for_inner(None, short(), true, &mut |b: &mut Board| {
+                    // A mention lands between the snapshot and the ack.
+                    b.post_message("general", None, "director", "@external:claude late", &[])?;
+                    late = b
+                        .list_pending_wakes(Some("external:claude"))?
+                        .last()
+                        .map(|w| w.id);
+                    Ok(())
+                })
+                .unwrap();
+            let returned: Vec<i64> = res.wakes.iter().map(|w| w.id).collect();
+            assert_eq!(returned.len(), 2);
+            assert_eq!(res.acked_wake_ids, returned);
+            let late = late.unwrap();
+            assert!(!returned.contains(&late));
+            let pending: Vec<i64> = board(&dir)
+                .list_pending_wakes(Some("external:claude"))
+                .unwrap()
+                .iter()
+                .map(|w| w.id)
+                .collect();
+            assert_eq!(pending, vec![late], "the late wake must stay pending");
+            let next = claude.wait_for(None, short(), true).unwrap();
+            assert_eq!(next.acked_wake_ids, vec![late]);
+        }
+
+        #[test]
+        fn bare_external_actor_end_to_end() {
+            let dir = repo();
+            let ext = svc(&dir, "external");
+            post(&dir, "general", "user", "backlog");
+            // Self-mention does not wake it.
+            post(&dir, "general", "external", "@external note to self");
+            let cursors_before = cursor_rows(&dir, "external");
+            assert!(ext.wait_for(None, short(), false).unwrap().timed_out);
+            let id = post(&dir, "general", "director", "@external are you there?");
+            let res = ext.wait_for(None, short(), true).unwrap();
+            assert_eq!(res.actor, "external");
+            assert_eq!(message_ids(&res), vec![("general".to_string(), id)]);
+            assert_eq!(res.acked_wake_ids.len(), 1);
+            assert!(ext.wait_for(None, short(), true).unwrap().timed_out);
+            assert!(ext.inbox(Some("external:claude"), false).is_err());
+            assert!(ext.inbox(Some("EXTERNAL"), true).is_ok());
+            assert_eq!(cursor_rows(&dir, "external"), cursors_before);
+        }
+
+        #[test]
+        fn permissions_for_external_targets() {
+            let dir = repo();
+            post(&dir, "general", "user", "@external:claude ping");
+            let codex = svc(&dir, "external:codex");
+            let err = codex
+                .wait_for(Some("external:claude"), short(), false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("permission denied"), "{err}");
+            assert!(codex.inbox(Some("external:claude"), false).is_err());
+            assert!(codex.inbox(Some("director"), false).is_err());
+            assert!(codex.inbox(Some("external:codex"), true).is_ok());
+
+            let director = svc(&dir, "director");
+            assert!(director.inbox(Some("external:claude"), true).is_err());
+            let read = director.inbox(Some("external:Claude"), false).unwrap();
+            assert_eq!(read.actor, "external:claude");
+            assert_eq!(read.pending_wakes.len(), 1);
+            assert!(
+                svc(&dir, "lead:x")
+                    .wait_for(Some("external:claude"), short(), true)
+                    .is_err()
+            );
+            assert!(director.inbox(Some("external:_bad"), false).is_err());
+
+            // `AB_ACTOR` is verbatim, so the caller is normalized before comparing.
+            let verbatim = svc(&dir, "external:Claude");
+            assert_eq!(
+                verbatim.inbox(None, false).unwrap().actor,
+                "external:claude"
+            );
+
+            let user = svc(&dir, "user");
+            let err = user.wait_for(None, short(), false).unwrap_err().to_string();
+            assert!(err.contains("--for"), "{err}");
+            assert_eq!(user.inbox(None, false).unwrap().actor, "user");
+            assert_eq!(
+                user.inbox(Some("external:claude"), true)
+                    .unwrap()
+                    .pending_wakes
+                    .len(),
+                1
+            );
+            assert!(
+                board(&dir)
+                    .list_pending_wakes(Some("external:claude"))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        #[test]
+        fn read_only_inbox_and_wait_leave_coordinator_state_unchanged() {
+            let dir = repo();
+            board(&dir)
+                .create_build("x", None, "main-v2", "ab/x", "/tmp/x", None, 10)
+                .unwrap();
+            post(&dir, "general", "user", "hello director");
+            post(&dir, "intake", "lead:x", "@director look");
+            post(&dir, "build-x", "user", "hello lead");
+            post(&dir, "general", "director", "@external:claude hi");
+            for target in ["director", "lead:x", "user"] {
+                let before = snapshot(&dir);
+                let actor = svc(&dir, target);
+                actor.inbox(Some(target), false).unwrap();
+                actor.wait_for(Some(target), short(), false).unwrap();
+                assert_eq!(snapshot(&dir), before, "{target}");
+            }
+            // Director inbox never includes external wakes.
+            let director = svc(&dir, "director");
+            let inbox = director.inbox(Some("director"), false).unwrap();
+            assert!(inbox.pending_wakes.iter().all(|w| w.target == "director"));
+        }
+
+        #[test]
+        fn cursor_wait_ack_advances_cursors_and_completes_wakes() {
+            let dir = repo();
+            post(&dir, "general", "user", "one");
+            let last = post(&dir, "general", "user", "two");
+            let director = svc(&dir, "director");
+            let res = director.wait_for(Some("director"), short(), true).unwrap();
+            assert!(!res.timed_out);
+            assert_eq!(res.acked_wake_ids.len(), 2);
+            assert_eq!(board(&dir).get_cursor("director", "general").unwrap(), last);
+            assert!(
+                director
+                    .wait_for(Some("director"), short(), true)
+                    .unwrap()
+                    .timed_out
+            );
+        }
+
+        #[test]
+        fn acked_wake_ids_json_is_additive() {
+            let dir = repo();
+            post(&dir, "general", "user", "@external:claude ping");
+            let claude = svc(&dir, "external:claude");
+            let read =
+                serde_json::to_value(claude.wait_for(None, short(), false).unwrap()).unwrap();
+            assert!(read.get("acked_wake_ids").is_none(), "{read}");
+            let acked =
+                serde_json::to_value(claude.wait_for(None, short(), true).unwrap()).unwrap();
+            assert_eq!(acked["acked_wake_ids"].as_array().unwrap().len(), 1);
+            let timed_out =
+                serde_json::to_value(claude.wait_for(None, short(), true).unwrap()).unwrap();
+            assert_eq!(timed_out["timed_out"], true);
+            assert!(timed_out.get("acked_wake_ids").is_none());
         }
     }
 }

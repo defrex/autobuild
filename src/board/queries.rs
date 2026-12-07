@@ -511,6 +511,17 @@ pub(crate) fn extract_mention_token(token: &str) -> Option<(std::ops::Range<usiz
     }
     let trimmed = &token[start..end];
     let handle = trimmed.strip_prefix('@')?;
+    // External agent handles (ADR 019): `external:<name>` follows ADR 018's name grammar, which
+    // allows interior `.` (`@external:my.bot`). Every other handle keeps the stricter path below.
+    if let Some(name) = handle.strip_prefix("external:") {
+        return super::validate_external_agent_name(name)
+            .is_ok()
+            .then_some((start..end, handle));
+    }
+    // `@external:` with no name trims to `@external`; it is not a mention of the bare actor.
+    if handle == super::EXTERNAL_AGENT_ACTOR && token[end..].starts_with(':') {
+        return None;
+    }
     if handle.is_empty()
         || !handle
             .chars()
@@ -2889,6 +2900,14 @@ impl Board {
                 }
             } else if m.starts_with("lead:") && m != author {
                 wake_targets.push((m.clone(), "mention".to_string()));
+            } else if let Some(target) = super::external_mention_target(m) {
+                // ADR 019 §1: wake the mentioned external agent (never dispatched; it acks via
+                // `ab wait --ack`). Case-insensitive self check: an `AB_ACTOR` author is verbatim.
+                if !target.eq_ignore_ascii_case(author)
+                    && !wake_targets.iter().any(|(t, _)| *t == target)
+                {
+                    wake_targets.push((target, "mention".to_string()));
+                }
             }
         }
 
@@ -4562,6 +4581,229 @@ mod tests {
         );
     }
 
+    fn pending_targets(board: &Board) -> Vec<(String, String, Option<String>, Option<i64>)> {
+        board
+            .list_pending_wakes(None)
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.target, w.reason, w.channel_id, w.message_id))
+            .collect()
+    }
+
+    fn external_wake_targets(board: &Board) -> Vec<String> {
+        board
+            .list_pending_wakes(None)
+            .unwrap()
+            .into_iter()
+            .filter(|w| crate::board::is_external_agent_actor(&w.target))
+            .map(|w| w.target)
+            .collect()
+    }
+
+    fn clear_wakes(board: &mut Board) {
+        let ids: Vec<i64> = board
+            .list_pending_wakes(None)
+            .unwrap()
+            .iter()
+            .map(|w| w.id)
+            .collect();
+        board.complete_wakes(&ids).unwrap();
+    }
+
+    #[test]
+    fn external_mentions_wake_external_agents() {
+        let (_dir, mut board) = temp_board();
+        let id = board
+            .post_message("general", None, "user", "@external:claude ping", &[])
+            .unwrap()
+            .id;
+        assert_eq!(
+            pending_targets(&board),
+            vec![
+                (
+                    "external:claude".to_string(),
+                    "mention".to_string(),
+                    Some("general".to_string()),
+                    Some(id)
+                ),
+                (
+                    "director".to_string(),
+                    "user_message".to_string(),
+                    Some("general".to_string()),
+                    Some(id)
+                ),
+            ]
+        );
+        clear_wakes(&mut board);
+
+        // Names are lowercased; interior `.` routes; trailing punctuation is trimmed.
+        for (body, expected) in [
+            ("@external:Claude hi", "external:claude"),
+            ("ping @external:my.bot.", "external:my.bot"),
+            ("(@external), hello", "external"),
+            ("@external. hello", "external"),
+        ] {
+            board
+                .post_message("general", None, "director", body, &[])
+                .unwrap();
+            assert_eq!(external_wake_targets(&board), vec![expected], "{body}");
+            clear_wakes(&mut board);
+        }
+
+        // Invalid or empty external handles never route.
+        for body in [
+            "@external: hi",
+            "@external:. hi",
+            "(@external:)",
+            "@external:_x",
+            "@external:.x",
+            "@external:a:b",
+            "@External:claude",
+            "`@external:claude`",
+        ] {
+            board
+                .post_message("general", None, "director", body, &[])
+                .unwrap();
+            assert!(external_wake_targets(&board).is_empty(), "{body}");
+        }
+        let long = format!("@external:{}", "a".repeat(49));
+        board
+            .post_message("general", None, "director", &long, &[])
+            .unwrap();
+        assert!(external_wake_targets(&board).is_empty());
+        clear_wakes(&mut board);
+
+        // Duplicate mentions (any case) produce exactly one wake.
+        board
+            .post_message(
+                "general",
+                None,
+                "director",
+                "@external:Claude @external:claude @external:CLAUDE",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(external_wake_targets(&board), vec!["external:claude"]);
+        clear_wakes(&mut board);
+
+        // `suppress_mentions` posts carry no mentions, so no external wake.
+        board
+            .post_message_with_options(
+                "general",
+                None,
+                "director",
+                "@external:claude quiet",
+                &[],
+                PostOptions {
+                    suppress_mentions: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(external_wake_targets(&board).is_empty());
+    }
+
+    #[test]
+    fn external_mentions_in_build_channels_keep_lead_default_wake() {
+        let (_dir, mut board) = temp_board();
+        board
+            .create_build("x", None, "main-v2", "ab/x", "/tmp/x", None, 10)
+            .unwrap();
+        for author in ["director", "user"] {
+            let id = board
+                .post_message("build-x", None, author, "@external:claude look", &[])
+                .unwrap()
+                .id;
+            let mut targets: Vec<(String, Option<i64>)> = board
+                .list_pending_wakes(None)
+                .unwrap()
+                .into_iter()
+                .map(|w| (w.target, w.message_id))
+                .collect();
+            targets.sort();
+            assert_eq!(
+                targets,
+                vec![
+                    ("external:claude".to_string(), Some(id)),
+                    ("lead:x".to_string(), Some(id)),
+                ],
+                "{author}"
+            );
+            clear_wakes(&mut board);
+        }
+    }
+
+    #[test]
+    fn external_agents_never_wake_themselves_but_can_address_each_other() {
+        let (_dir, mut board) = temp_board();
+        for (author, body) in [
+            ("external:claude", "@external:claude note to self"),
+            ("external:claude", "@external:Claude note to self"),
+            ("external:Claude", "@external:claude verbatim AB_ACTOR"),
+            ("external", "@external note to self"),
+        ] {
+            board
+                .post_message("general", None, author, body, &[])
+                .unwrap();
+            assert!(external_wake_targets(&board).is_empty(), "{author}: {body}");
+            let director = board.list_pending_wakes(Some("director")).unwrap();
+            assert_eq!(director.len(), 1, "{author}");
+            assert_eq!(director[0].reason, "external_agent_message");
+            clear_wakes(&mut board);
+        }
+
+        // An external agent's own posts wake no external actor unless it mentions one.
+        board
+            .post_message("general", None, "external:codex", "plain post", &[])
+            .unwrap();
+        assert!(external_wake_targets(&board).is_empty());
+        board
+            .post_message(
+                "general",
+                None,
+                "external:claude",
+                "@external:codex hi",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(external_wake_targets(&board), vec!["external:codex"]);
+        clear_wakes(&mut board);
+        board
+            .post_message("general", None, "external:claude", "@external hi", &[])
+            .unwrap();
+        assert_eq!(external_wake_targets(&board), vec!["external"]);
+    }
+
+    #[test]
+    fn external_mention_wakes_reach_finished_build_channels() {
+        let (_dir, mut board) = temp_board();
+        let build = board
+            .create_build("done", None, "main-v2", "ab/done", "/tmp/done", None, 10)
+            .unwrap();
+        board
+            .mark_build_merged(&build.id, "director", "sha_x")
+            .unwrap();
+        clear_wakes(&mut board);
+        board
+            .post_message(
+                "build-done",
+                None,
+                "director",
+                "@external:claude merged",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            board
+                .list_pending_wakes(None)
+                .unwrap()
+                .into_iter()
+                .map(|w| w.target)
+                .collect::<Vec<_>>(),
+            vec!["external:claude"]
+        );
+    }
+
     #[test]
     fn external_agent_posts_advance_their_own_cursor() {
         let (_dir, mut board) = temp_board();
@@ -5939,6 +6181,66 @@ Unquoted prose @lead:recovered\r\n";
             extract_mention_token("@lead:t-103-webhook:"),
             Some((0..19, "lead:t-103-webhook"))
         );
+        // External handles (ADR 019): interior `.` allowed, trailing punctuation trimmed.
+        assert_eq!(
+            extract_mention_token("@external:my.bot"),
+            Some((0..16, "external:my.bot"))
+        );
+        assert_eq!(
+            extract_mention_token("@external:my.bot."),
+            Some((0..16, "external:my.bot"))
+        );
+        assert_eq!(
+            extract_mention_token("(@external:my.bot),"),
+            Some((1..17, "external:my.bot"))
+        );
+        assert_eq!(
+            extract_mention_token("@external:Claude"),
+            Some((0..16, "external:Claude"))
+        );
+        assert_eq!(extract_mention_token("@external"), Some((0..9, "external")));
+        assert_eq!(
+            extract_mention_token("@external."),
+            Some((0..9, "external"))
+        );
+        // Every other handle parses exactly as before.
+        assert_eq!(extract_mention_token("@director"), Some((0..9, "director")));
+        assert_eq!(
+            extract_mention_token("@director."),
+            Some((0..9, "director"))
+        );
+        assert_eq!(extract_mention_token("@lead"), Some((0..5, "lead")));
+        let long_name = format!("@external:{}", "a".repeat(49));
+        for invalid in [
+            "@director.foo",
+            "@lead:x.y",
+            "@external:",
+            "@external:.",
+            "(@external:)",
+            "@external:_x",
+            "@external:.x",
+            "@external:a:b",
+            "@external:a/b",
+            "@external:é",
+            long_name.as_str(),
+        ] {
+            assert_eq!(
+                extract_mention_token(invalid),
+                None,
+                "expected None for `{invalid}`"
+            );
+            assert!(
+                parse_mentions(invalid).is_empty(),
+                "expected parse_mentions empty for `{invalid}`"
+            );
+        }
+        assert!(parse_mentions("see `@external:x` here").is_empty());
+        assert_eq!(
+            parse_mentions("@external:my.bot. and @external:Claude, @external"),
+            vec!["external:my.bot", "external:Claude", "external"]
+        );
+        let max_name = format!("@external:{}", "a".repeat(48));
+        assert_eq!(parse_mentions(&max_name).len(), 1);
         for invalid in [
             "@bad/slug",
             "@lead's",

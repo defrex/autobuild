@@ -236,7 +236,8 @@ impl TuiDataLoader {
             .map(|b| (b.slug.as_str(), b.id.as_str()))
             .collect();
         for wake in &pending_wakes {
-            if let Some((_, slug)) = wake.target.split_once(':')
+            // Only Lead wakes queue a build; `external:<name>` (ADR 019) and others never do.
+            if let Some(slug) = wake.target.strip_prefix("lead:")
                 && let Some(&bid) = slug_to_id.get(slug)
             {
                 queued_build_ids.insert(bid.to_string());
@@ -899,6 +900,33 @@ mod tests {
         assert!(loaded.log_error.is_none());
         assert_eq!(loaded.log_lines.len(), 3);
         assert_eq!(loaded.log_lines[0], "==> $ cargo test");
+    }
+
+    #[test]
+    fn load_full_queues_builds_only_for_lead_wakes() {
+        let (dir, mut board) = setup_board();
+        let ext = board
+            .create_build("claude", None, "main-v2", "ab/claude", "/tmp/c", None, 25)
+            .unwrap();
+        let lead = board
+            .create_build("demo", None, "main-v2", "ab/demo", "/tmp/d", None, 25)
+            .unwrap();
+        board
+            .enqueue_wake("external:claude", "mention", None, None)
+            .unwrap();
+        board
+            .enqueue_wake("lead:demo", "mention", None, None)
+            .unwrap();
+        drop(board);
+
+        let snap = TuiDataLoader::new(dir.path().to_path_buf())
+            .load_full(None)
+            .unwrap();
+        assert!(snap.queued_build_ids.contains(&lead.id));
+        assert!(
+            !snap.queued_build_ids.contains(&ext.id),
+            "an `external:<slug>` wake must not mark build `<slug>` queued"
+        );
     }
 
     #[test]

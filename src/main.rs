@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use autobuild::board::{
     Attachment, CreateTicketOptions, Message, SpecialistJob, Ticket, TurnRun, UpdateTicketOptions,
-    format_attachments_inline, format_author_plain,
+    Wake, format_attachments_inline, format_author_plain,
 };
 use autobuild::cli::{
     BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, RunnerCmd, SkillsCmd, TicketCmd,
@@ -416,13 +416,17 @@ fn main() -> Result<()> {
             return Ok(());
         }
         other => {
-            let svc = if let Commands::Msg {
-                cmd: MsgCmd::Post { as_actor, .. },
-            } = &other
-            {
-                Service::from_env_for_msg_post(&cwd, as_actor.as_deref())?
-            } else {
-                Service::from_env(&cwd)?
+            // `ab msg post`, `ab inbox` and `ab wait` resolve the caller the same way (ADR 018 §2,
+            // ADR 019 §3): `--as`, `AB_ACTOR`, then external agent harness auto-detection.
+            let svc = match &other {
+                Commands::Msg {
+                    cmd: MsgCmd::Post { as_actor, .. },
+                }
+                | Commands::Inbox { as_actor, .. }
+                | Commands::Wait { as_actor, .. } => {
+                    Service::from_env_for_msg_post(&cwd, as_actor.as_deref())?
+                }
+                _ => Service::from_env(&cwd)?,
             };
             run_repo_command(other, cli.json, svc)?;
         }
@@ -593,12 +597,19 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 for b in &res.builds {
                     println!("  - {}", format_status_build_line(b));
                 }
+                let (external_wakes, coordinator_wakes): (Vec<&Wake>, Vec<&Wake>) = res
+                    .pending_wakes
+                    .iter()
+                    .partition(|w| autobuild::board::is_external_agent_actor(&w.target));
                 println!(
                     "\nRunning turns: {} | Pending wakes: {} | Open tickets: {}",
                     res.running_turns.len(),
-                    res.pending_wakes.len(),
+                    coordinator_wakes.len(),
                     res.open_tickets.len()
                 );
+                if let Some(line) = external_wakes_line(&external_wakes) {
+                    println!("{line}");
+                }
                 for t in res
                     .running_turns
                     .iter()
@@ -629,7 +640,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             }
         }
 
-        Commands::Inbox { actor, ack } => {
+        Commands::Inbox { actor, ack, .. } => {
             let res = svc.inbox(actor.as_deref(), ack)?;
             if cli_json {
                 print_json(&res)?;
@@ -653,8 +664,14 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             }
         }
 
-        Commands::Wait { target, timeout } => {
-            let res = svc.wait_for(&target, timeout)?;
+        Commands::Wait {
+            target,
+            ack,
+            timeout,
+            ..
+        } => {
+            let deadline = (timeout > 0).then(|| Duration::from_secs(timeout));
+            let res = svc.wait_for(target.as_deref(), deadline, ack)?;
             if cli_json {
                 print_json(&res)?;
             } else if res.timed_out {
@@ -673,6 +690,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         let atts = format_attachments_inline(&m.attachments, &svc.repo_root);
                         println!("{}", inbox_line(m, &atts));
                     }
+                }
+                if !res.acked_wake_ids.is_empty() {
+                    println!("\n{}", acked_wakes_line(&res.acked_wake_ids));
                 }
             }
         }
@@ -1509,14 +1529,45 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
     Ok(())
 }
 
-/// One unread message in `ab inbox` / `ab wait` text output.
+/// One unread message in `ab inbox` / `ab wait` text output. A thread reply carries
+/// ` (thread #N)` so the reader can answer with `ab msg post --thread N`.
 fn inbox_line(m: &Message, atts: &str) -> String {
+    let thread = m
+        .thread_id
+        .map(|t| format!(" (thread #{t})"))
+        .unwrap_or_default();
     format!(
-        "  [#{}] {}{atts}: {}",
+        "  [#{}]{thread} {}{atts}: {}",
         m.id,
         format_author_plain(&m.author),
         m.body
     )
+}
+
+/// `ab status` line for pending `external:*` wakes (ADR 019), grouped per external actor in
+/// first-seen order; `None` when there are none. They are never dispatched as coordinator work.
+fn external_wakes_line(wakes: &[&Wake]) -> Option<String> {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for w in wakes {
+        match counts.iter_mut().find(|(t, _)| *t == w.target) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((&w.target, 1)),
+        }
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = counts.iter().map(|(t, n)| format!("{t} ({n})")).collect();
+    Some(format!(
+        "External agent wakes (not dispatched): {}",
+        parts.join(", ")
+    ))
+}
+
+/// The `ab wait --ack` footer listing the wakes it completed.
+fn acked_wakes_line(ids: &[i64]) -> String {
+    let ids: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+    format!("Acknowledged wake(s): {}.", ids.join(", "))
 }
 
 /// One message in `ab msg read` text output (`thread` is ` (thread #N)` or empty).
@@ -1592,6 +1643,41 @@ mod tests {
             "[#7] (thread #3) user (2026-12-07T00:00:00Z):\nhello\n"
         );
         assert!(!tail_line(&message("director")).contains("[external agent]"));
+    }
+
+    #[test]
+    fn status_groups_external_agent_wakes_per_actor() {
+        let wake = |id: i64, target: &str| -> Wake {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "target": target, "reason": "mention", "channel_id": "general",
+                "message_id": null, "status": "pending", "created_at": "2026-12-07T00:00:00Z",
+                "processed_at": null
+            }))
+            .unwrap()
+        };
+        let wakes = [
+            wake(1, "external:claude"),
+            wake(2, "external:my.bot"),
+            wake(3, "external:claude"),
+        ];
+        let refs: Vec<&Wake> = wakes.iter().collect();
+        assert_eq!(
+            external_wakes_line(&refs).as_deref(),
+            Some("External agent wakes (not dispatched): external:claude (2), external:my.bot (1)")
+        );
+        assert_eq!(external_wakes_line(&[]), None);
+    }
+
+    #[test]
+    fn inbox_line_shows_thread_and_ack_footer() {
+        let mut reply = message("director");
+        reply.thread_id = Some(3);
+        assert_eq!(inbox_line(&reply, ""), "  [#7] (thread #3) director: hello");
+        assert_eq!(acked_wakes_line(&[12]), "Acknowledged wake(s): #12.");
+        assert_eq!(
+            acked_wakes_line(&[12, 13]),
+            "Acknowledged wake(s): #12, #13."
+        );
     }
 
     fn build(status: &str, summary: &str, pr: Option<(i64, &str)>) -> autobuild::board::Build {

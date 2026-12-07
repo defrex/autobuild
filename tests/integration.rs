@@ -1648,7 +1648,13 @@ commands = ["true"]
     assert!(inbox_self_only.unread.is_empty());
     assert!(inbox_self_only.pending_wakes.is_empty());
 
-    let wait_res = director.wait_for("director", 1).unwrap();
+    let wait_res = director
+        .wait_for(
+            Some("director"),
+            Some(std::time::Duration::from_secs(1)),
+            false,
+        )
+        .unwrap();
     assert!(
         wait_res.timed_out,
         "wait_for must time out when only self-authored messages exist"

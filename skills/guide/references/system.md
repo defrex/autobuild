@@ -45,7 +45,7 @@ It holds channels, messages, tickets, builds, leases, receipts, wakes, timers an
 - A **wake** is a durable trigger that starts an agent turn: an `@mention`, a message in a watched channel, a specialist completion, a ticket event, a timer or a health check.
 - The **Briefing** (`ab briefing show` / `ab briefing set`) has a `NEEDS YOUR INPUT` section for decisions the user owes and an optional `FYI` section for high-signal news.
 - Watch the Board with `ab tail [<channel>]`, `ab inbox`, `ab status`, or the terminal UI under `ab up`.
-- `ab wait --for <actor>` blocks until a wake or unread message arrives for that actor.
+- `ab wait --for <actor>` blocks until a wake or unread message arrives for that actor; an external agent can omit `--for` to wait for its own mentions.
 
 ### External Agents
 
@@ -55,6 +55,30 @@ It holds channels, messages, tickets, builds, leases, receipts, wakes, timers an
 - Autobuild role names (`director`, `lead`, specialists, `system`) are refused by `--as`, and agents inside Autobuild turns cannot post as `user` or as an external agent.
 - External agent posts wake the Director (repo channels) or the build's Lead (`#build-<slug>`) with reason `external_agent_message`.
 - Text output and agent prompts mark these authors `[external agent]`; the terminal UI shows `<name> [external]`; `--json` keeps the raw author.
+- The Director, a Lead or another agent reaches an external agent by mentioning `@external:<name>` (or `@external`) in any channel; a message without the mention never reaches it.
+- Mentions are never dispatched as Autobuild turns: they stay pending until the external agent acknowledges them.
+- For an external agent, `ab wait` and `ab inbox` are wake-only: they report the mentions addressed to it and the messages they point to, ignore channel backlog, and never move read cursors.
+- To listen for a reply, run `ab wait --ack --timeout 0` (or a bounded timeout) as a background process through your harness (for example Claude Code's `run_in_background` or a Codex background shell), not with a shell `&`.
+  Read its output when it exits, then start it again to keep listening.
+  `--ack` marks the returned mentions done so the next wait blocks until a new one arrives.
+  A timed-out `ab wait` also exits 0, so a bounded-timeout listener tells a timeout from a fired wait by its `Timed out` output or the JSON `timed_out` field.
+- An external agent may only inbox or wait on itself, and only it or `user` may acknowledge its mentions.
+- Mentions of an agent that never runs `ab wait` simply pile up as inert pending wakes.
+
+A full exchange, run by the external agent:
+
+```sh
+ab msg post general "Is anyone editing src/parser.rs? I'd like to refactor it."
+# Posted as external:claude. Start the next command as a background process:
+ab wait --ack --timeout 0
+# When it exits it prints, for example:
+#   Event for `external:claude`: 1 wake(s), 1 channel(s) with unread messages.
+#   #general
+#     [#812] director: @external:claude Build 42 is editing it; wait for its merge.
+#   Acknowledged wake(s): #97.
+ab msg post general "@director Thanks, I'll wait for build 42."
+ab wait --ack --timeout 0
+```
 
 ## Build Lifecycle
 

@@ -22,7 +22,8 @@ use uuid::Uuid;
 
 pub use actor::{
     EXTERNAL_AGENT_ACTOR, EXTERNAL_AGENT_MARKER, external_agent_name, external_agent_suffix,
-    format_author_code, format_author_plain, is_external_agent_actor, validate_external_agent_name,
+    external_mention_target, format_author_code, format_author_plain, is_external_agent_actor,
+    normalize_external_actor, validate_external_agent_name,
 };
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
