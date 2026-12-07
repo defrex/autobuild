@@ -1593,6 +1593,7 @@ mod tests {
         board
             .record_verify_receipt(
                 &build.id,
+                "vfy_missing",
                 "999988887777666655554444",
                 "111122223333444455556666",
                 false,
@@ -1747,6 +1748,7 @@ mod tests {
         board
             .record_verify_receipt(
                 &build.id,
+                "vfy_sticky",
                 "1111222233334444",
                 "5555666677778888",
                 true,

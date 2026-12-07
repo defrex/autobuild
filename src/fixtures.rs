@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use crate::board::{
     Attachment, Board, CommandResultRecord, CreateTicketOptions, PostOptions, Ticket, TurnRun,
-    TurnUsage, build_channel_id, turn_transcript_rel_path,
+    TurnUsage, build_channel_id, new_verify_receipt_id, turn_transcript_rel_path,
 };
 use crate::config::{CONFIG_FILE, artifacts_dir, board_db_path, worktrees_dir};
 use crate::service::Service;
@@ -497,7 +497,8 @@ fn populate_showcase(
         }),
     )?;
 
-    let merged_vfy_rel = format!("verify/{slug_merged}.log");
+    let merged_receipt_id = new_verify_receipt_id();
+    let merged_vfy_rel = format!("verify/{merged_receipt_id}.log");
     let merged_commands = [
         CommandResultRecord {
             cmd: "cargo fmt --check".to_string(),
@@ -523,6 +524,7 @@ fn populate_showcase(
     )?;
     let merged_receipt = board.record_verify_receipt(
         &b_merged.id,
+        &merged_receipt_id,
         "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
         "1111222233334444555566667777888899990000",
         true,
@@ -1035,7 +1037,8 @@ fn populate_showcase(
         Some("Code review APPROVED with zero regressions."),
     )?;
 
-    let ready_vfy_rel = format!("verify/{slug_ready}.log");
+    let ready_receipt_id = new_verify_receipt_id();
+    let ready_vfy_rel = format!("verify/{ready_receipt_id}.log");
     let ready_commands = [
         CommandResultRecord {
             cmd: "cargo fmt --check".to_string(),
@@ -1061,6 +1064,7 @@ fn populate_showcase(
     )?;
     let ready_receipt = board.record_verify_receipt(
         &b_ready.id,
+        &ready_receipt_id,
         ready_sha,
         "2222333344445555666677778888999900001111",
         true,
@@ -2449,6 +2453,8 @@ mod tests {
         assert!(receipt.clean && receipt.passed);
         let receipt_log = artifacts_dir(fixture.repo_root()).join(&receipt.log_path);
         assert!(receipt_log.is_file());
+        // Fixture logs follow the runtime.md contract: verify/<receipt_id>.log.
+        assert_eq!(receipt.log_path, format!("verify/{receipt_id}.log"));
 
         // Active in-flight turn runs exist (8/8 build slots + 1 active director) with valid v2 transcripts.
         let active_runs = board.list_active_turn_runs().unwrap();

@@ -3255,6 +3255,7 @@ impl Board {
     pub fn record_verify_receipt(
         &mut self,
         build_id: &str,
+        receipt_id: &str,
         commit_sha: &str,
         tree_sha: &str,
         clean: bool,
@@ -3262,7 +3263,6 @@ impl Board {
         commands: &[CommandResultRecord],
         log_path: &str,
     ) -> Result<VerifyReceipt> {
-        let id = format!("vfy_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let commands_json = serde_json::to_string(commands)?;
         let now = now_rfc3339();
         let verify_status = if !clean {
@@ -3278,7 +3278,7 @@ impl Board {
             "INSERT INTO verify_receipts (id, build_id, commit_sha, tree_sha, clean, passed, commands_json, log_path, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
-                id,
+                receipt_id,
                 build_id,
                 commit_sha,
                 tree_sha,
@@ -3293,10 +3293,10 @@ impl Board {
             "UPDATE builds
              SET head_sha = ?2, verify_receipt_id = ?3, verify_sha = ?2, verify_status = ?4, updated_at = ?5
              WHERE id = ?1",
-            params![build_id, commit_sha, id, verify_status, now],
+            params![build_id, commit_sha, receipt_id, verify_status, now],
         )?;
         tx.commit()?;
-        self.get_receipt(&id)?
+        self.get_receipt(receipt_id)?
             .context("verify receipt missing after insert")
     }
 
@@ -5811,11 +5811,42 @@ Unquoted prose @lead:recovered\r\n";
 
         // Verify receipt queries.
         let r1 = board
-            .record_verify_receipt(&b1.id, "sha1", "tree1", true, false, &[], "verify/r1.log")
+            .record_verify_receipt(
+                &b1.id,
+                "vfy_r1",
+                "sha1",
+                "tree1",
+                true,
+                false,
+                &[],
+                "verify/vfy_r1.log",
+            )
             .unwrap();
         let r2 = board
-            .record_verify_receipt(&b1.id, "sha2", "tree2", true, true, &[], "verify/r2.log")
+            .record_verify_receipt(
+                &b1.id,
+                "vfy_r2",
+                "sha2",
+                "tree2",
+                true,
+                true,
+                &[],
+                "verify/vfy_r2.log",
+            )
             .unwrap();
+        // The caller-supplied ID is the one stored and pinned on the build.
+        assert_eq!(r1.id, "vfy_r1");
+        assert_eq!(r2.id, "vfy_r2");
+        assert_eq!(r2.log_path, "verify/vfy_r2.log");
+        assert_eq!(
+            board
+                .get_build_by_slug(&b1.slug)
+                .unwrap()
+                .unwrap()
+                .verify_receipt_id
+                .as_deref(),
+            Some("vfy_r2")
+        );
         assert_eq!(board.get_verify_receipt(&r1.id).unwrap().unwrap().id, r1.id);
         assert_eq!(board.get_receipt(&r2.id).unwrap().unwrap().id, r2.id);
         let listed = board.list_verify_receipts(&b1.id, 10).unwrap();
@@ -6095,7 +6126,16 @@ Unquoted prose @lead:recovered\r\n";
 
         // Give parent a clean passing receipt on sha_p0 and mark ready_to_merge.
         board
-            .record_verify_receipt(&parent.id, "sha_p0", "tree_p0", true, true, &[], "v.log")
+            .record_verify_receipt(
+                &parent.id,
+                "vfy_p0",
+                "sha_p0",
+                "tree_p0",
+                true,
+                true,
+                &[],
+                "v.log",
+            )
             .unwrap();
         board
             .update_build_fields(
@@ -6137,7 +6177,16 @@ Unquoted prose @lead:recovered\r\n";
 
         // Stale `failed` or `dirty` verify status is ALSO invalidated on new SHA.
         board
-            .record_verify_receipt(&parent.id, "sha_p1", "tree_p1", true, false, &[], "v2.log")
+            .record_verify_receipt(
+                &parent.id,
+                "vfy_p1",
+                "sha_p1",
+                "tree_p1",
+                true,
+                false,
+                &[],
+                "v2.log",
+            )
             .unwrap();
         board
             .mark_build_merged(&c1.id, "director", "sha_p2")
