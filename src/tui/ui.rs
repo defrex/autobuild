@@ -15,7 +15,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 
 use crate::board::{Build, Message, Ticket, TurnRun, external_agent_name, is_external_agent_actor};
 use crate::runner_overrides::{compact_overrides_summary, format_hold_line};
@@ -33,6 +33,9 @@ use super::data::{
 };
 use super::markdown::{self, LinkSeg, LinkedLines, MarkdownOptions, TICKET_LINK_HOVER_STYLE};
 use super::palette::PulsePalette;
+use super::selection::{
+    self, BlockKey, FeedViewKind, RowMeta, SelectPane, SelectableHit, number_blocks,
+};
 
 /// Minimum terminal width to render `#general` feed and Pinned side-by-side on Dashboard;
 /// narrower terminals stack them vertically automatically.
@@ -63,9 +66,76 @@ pub fn render(frame: &mut Frame, app: &App) -> HitRegions {
         ScreenTab::Issues => render_issues_screen(frame, vertical[1], app, &mut hits),
     }
     apply_ticket_link_hover(frame, app, &hits);
+    apply_text_selection(frame, app, &mut hits);
     render_footer(frame, vertical[2], app);
+    render_toast(frame, vertical[2], app);
 
     hits
+}
+
+/// Reverses the selected, visible, non-gutter cells of the current text selection (works on
+/// 16-color and `NO_COLOR` terminals). A selection that no longer validates against this
+/// frame is flagged so [`App::sync_layout_metrics`] cancels it.
+fn apply_text_selection(frame: &mut Frame, app: &App, hits: &mut HitRegions) {
+    let Some(sel) = &app.text_selection else {
+        return;
+    };
+    let cells = match selection::validate(sel, &hits.selectables, app.view_epoch) {
+        Some((hit, a, b)) => {
+            let tr = hit.text_rect;
+            let top = hit.scroll_top;
+            selection::highlight_ranges(&hit.rows, &hit.meta, a, b, top..top + tr.height as usize)
+                .into_iter()
+                .filter_map(|(row, lo, hi)| {
+                    let y = tr.y + (row - top) as u16;
+                    let x = tr.x.saturating_add(lo);
+                    let w = (hi - lo + 1).min(tr.right().saturating_sub(x));
+                    (w > 0).then(|| Rect::new(x, y, w, 1))
+                })
+                .collect::<Vec<_>>()
+        }
+        None => {
+            hits.selection_invalid = true;
+            return;
+        }
+    };
+    let buf = frame.buffer_mut();
+    for rect in cells {
+        buf.set_style(rect, Style::default().add_modifier(Modifier::REVERSED));
+    }
+}
+
+/// Draws the copy toast right-aligned on the footer row (1-cell right margin), so it never
+/// covers a composer input row. Falls back to a shorter text, then an ellipsized warning,
+/// then nothing when the row is too narrow.
+fn render_toast(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(toast) = &app.toast else {
+        return;
+    };
+    let avail = (area.width as usize).saturating_sub(1);
+    let fits = |t: &str| display_width(t) + 2 <= avail;
+    let mut text = toast.kind.texts().into_iter().find(|t| fits(t));
+    if text.is_none() && toast.kind.is_warn() && avail >= 8 {
+        let full = toast.kind.texts().remove(0);
+        text = Some(truncate_display_width(&full, avail - 2));
+    }
+    let Some(text) = text else {
+        return;
+    };
+    let label = format!(" {text} ");
+    let w = display_width(&label) as u16;
+    let x = area.right().saturating_sub(1).saturating_sub(w);
+    let color = if toast.kind.is_warn() {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
+    let style = Style::default()
+        .fg(color)
+        .add_modifier(Modifier::REVERSED | Modifier::BOLD);
+    let rect = Rect::new(x, area.y, w, 1);
+    frame.render_widget(ratatui::widgets::Clear, rect);
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(label, style))), rect);
 }
 
 /// Patches the hover style over every rect of the ticket link under the hovered position,
@@ -1203,7 +1273,8 @@ fn render_general_pinned_content(
         return;
     }
 
-    let lines = build_general_pinned_lines(app, show_inner_header, inner.width as usize);
+    let mut lines = build_general_pinned_lines(app, show_inner_header, inner.width as usize);
+    lines.set_block(BlockKey::Whole.id());
     hits.briefing_max_scroll = render_scrollable_linked(
         frame,
         inner,
@@ -1211,6 +1282,7 @@ fn render_general_pinned_content(
         app.briefing_scroll,
         false,
         Some(&LinkOwner::Dashboard),
+        Some((SelectPane::DashboardPinned, area)),
         hits,
     );
 }
@@ -1388,10 +1460,7 @@ fn render_general_messages_content(
 
     let mut lines = render_message_lines_inner(&app.director_messages, inner.width as usize, false);
     if let Some(reply_line) = channel_reply_indicator(app.general_reply_state, "director", app) {
-        if !app.director_messages.is_empty() {
-            lines.push_line(Line::from(""));
-        }
-        lines.push_line(reply_line);
+        push_reply_indicator(&mut lines, reply_line, !app.director_messages.is_empty());
     }
     hits.director_chat_max_scroll = render_scrollable_linked(
         frame,
@@ -1400,7 +1469,30 @@ fn render_general_messages_content(
         app.director_chat_scroll,
         app.director_chat_follow_bottom,
         Some(&LinkOwner::Dashboard),
+        Some((SelectPane::DashboardChat, area)),
         hits,
+    );
+}
+
+/// Appends the animated reply indicator as never-copied decor rows, so its pulse never
+/// invalidates a selection.
+fn push_reply_indicator(lines: &mut LinkedLines, reply_line: Line<'static>, gap: bool) {
+    let block = BlockKey::Static("reply").id();
+    if gap {
+        lines.push_line_meta(
+            Line::from(""),
+            RowMeta {
+                block,
+                ..RowMeta::decor()
+            },
+        );
+    }
+    lines.push_line_meta(
+        reply_line,
+        RowMeta {
+            block,
+            ..RowMeta::decor()
+        },
     );
 }
 
@@ -1415,17 +1507,26 @@ fn render_message_lines_inner(
     show_threads: bool,
 ) -> LinkedLines {
     if messages.is_empty() {
-        return LinkedLines::from_lines(vec![Line::from(Span::styled(
+        let mut out = LinkedLines::from_lines(vec![Line::from(Span::styled(
             "(no messages)",
             Style::default().fg(Color::DarkGray),
         ))]);
+        out.set_block(BlockKey::Static("empty").id());
+        return out;
     }
 
     let mut lines = LinkedLines::default();
     for (idx, m) in messages.iter().enumerate() {
         if idx > 0 {
-            lines.push_line(Line::from(""));
+            lines.push_line_meta(
+                Line::from(""),
+                RowMeta {
+                    block: BlockKey::Gap(m.id).id(),
+                    ..RowMeta::default()
+                },
+            );
         }
+        let block = BlockKey::Msg(m.id).id();
         let ts = format_hhmm(&m.created_at);
         let is_reply = show_threads && m.thread_id.is_some();
         let prefix = if is_reply { "  ↳ " } else { "" };
@@ -1466,21 +1567,22 @@ fn render_message_lines_inner(
             .collect();
 
         let body_indent = if is_reply { "      " } else { "  " };
-        lines.append(layout_header_lines(
-            header_spans,
-            &chips,
-            width,
-            body_indent.len(),
-        ));
-        lines.append(markdown::render_markdown_linked(
-            &m.body,
-            body_indent,
-            width,
-            MarkdownOptions {
-                base_style: Style::default(),
-                allowed_mentions: Some(&m.mentions),
-            },
-        ));
+        lines.append_block(
+            layout_header_lines(header_spans, &chips, width, body_indent.len()),
+            block,
+        );
+        lines.append_block(
+            markdown::render_markdown_linked(
+                &m.body,
+                body_indent,
+                width,
+                MarkdownOptions {
+                    base_style: Style::default(),
+                    allowed_mentions: Some(&m.mentions),
+                },
+            ),
+            block,
+        );
     }
     lines
 }
@@ -1509,6 +1611,8 @@ fn layout_header_lines(
         return out;
     }
     let indent = indent.min(width.saturating_sub(1));
+    // The first row starts the header; chip continuation rows rejoin it through one space.
+    let mut cur_meta = RowMeta::default();
     let mut cur = truncate_spans(lead, width);
     let mut cur_w: usize = cur.iter().map(|s| s.width()).sum();
     for chip in chips {
@@ -1525,7 +1629,8 @@ fn layout_header_lines(
             cur.push(Span::raw(" "));
             (cur_w + 1, text, text_w)
         } else {
-            out.push_line(Line::from(std::mem::take(&mut cur)));
+            out.push_line_meta(Line::from(std::mem::take(&mut cur)), cur_meta);
+            cur_meta = RowMeta::soft(indent as u16, " ");
             let text = fit_chip(&chip.kind, &chip.label, width.saturating_sub(indent));
             let text_w = display_width(&text);
             cur.push(Span::raw(" ".repeat(indent)));
@@ -1543,7 +1648,7 @@ fn layout_header_lines(
             out.targets.push(target.clone());
         }
     }
-    out.push_line(Line::from(cur));
+    out.push_line_meta(Line::from(cur), cur_meta);
     out
 }
 
@@ -1933,7 +2038,19 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             split[0].width.saturating_sub(2),
             split[0].height,
         );
-        frame.render_widget(Paragraph::new(meta_lines), meta_padded);
+        frame.render_widget(Paragraph::new(meta_lines.clone()), meta_padded);
+        let mut meta_rows = LinkedLines::from_lines(meta_lines);
+        meta_rows.set_block(BlockKey::Whole.id());
+        number_blocks(&mut meta_rows.meta);
+        hits.selectables.push(SelectableHit {
+            pane: SelectPane::IssueMeta(ticket.id.clone()),
+            pane_rect: split[0],
+            text_rect: meta_padded,
+            scroll_top: 0,
+            max_scroll: 0,
+            rows: meta_rows.lines,
+            meta: meta_rows.meta,
+        });
         for (row, links) in meta_links.into_iter().enumerate() {
             let y = meta_padded.y.saturating_add(row as u16);
             for (col, width, target) in links {
@@ -1978,7 +2095,7 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     }
 
     let body_text = ticket.body.trim();
-    let lines = if body_text.is_empty() {
+    let mut lines = if body_text.is_empty() {
         LinkedLines::from_lines(vec![Line::from(Span::styled(
             "(no description)",
             Style::default().fg(Color::DarkGray),
@@ -1995,6 +2112,7 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         )
     };
 
+    lines.set_block(BlockKey::Whole.id());
     hits.issues_detail_max_scroll = render_scrollable_linked(
         frame,
         body_padded,
@@ -2002,6 +2120,7 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         app.issue_detail_scroll,
         false,
         Some(&owner),
+        Some((SelectPane::IssueBody(ticket.id.clone()), body_area)),
         hits,
     );
 }
@@ -2396,13 +2515,19 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     content_area.width.saturating_sub(2),
                     content_area.height,
                 );
-                let lines = render_receipt_lines(loaded);
+                let mut lines = LinkedLines::from_lines(render_receipt_lines(loaded));
+                lines.set_block(BlockKey::Whole.id());
                 hits.modal_view_max_scroll = render_scrollable_lines(
                     frame,
                     padded,
                     lines,
                     app.feed_scroll,
                     app.feed_follow_bottom,
+                    Some((
+                        SelectPane::FeedView(FeedViewKind::Receipt(cid.clone())),
+                        content_area,
+                    )),
+                    hits,
                 );
             } else {
                 let is_general = cid == "general";
@@ -2575,79 +2700,194 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 return;
             }
 
-            let mut lines: Vec<Line> = vec![
+            let prelude = BlockKey::Static("prelude").id();
+            let mut lines = LinkedLines::default();
+            lines.push_line_meta(
                 Line::from(Span::styled(
                     meta_line,
                     Style::default().fg(Color::DarkGray),
                 )),
+                RowMeta {
+                    block: prelude,
+                    ..RowMeta::default()
+                },
+            );
+            lines.push_line_meta(
                 Line::from(Span::styled(
                     "─".repeat(inner.width as usize),
                     Style::default().fg(Color::DarkGray),
                 )),
-            ];
+                RowMeta {
+                    block: prelude,
+                    ..RowMeta::decor()
+                },
+            );
+            let placeholder = |text: &'static str| -> (Line<'static>, RowMeta) {
+                (
+                    Line::from(Span::styled(text, Style::default().fg(Color::DarkGray))),
+                    RowMeta {
+                        block: BlockKey::Static("empty").id(),
+                        ..RowMeta::default()
+                    },
+                )
+            };
+            let epoch = app.loaded_agent_epoch;
 
             if app.agent_raw_mode {
                 if app.loaded_agent_raw_lines.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        "(no raw transcript output yet)",
-                        Style::default().fg(Color::DarkGray),
-                    )));
+                    let (line, meta) = placeholder("(no raw transcript output yet)");
+                    lines.push_line_meta(line, meta);
                 } else {
-                    for raw in &app.loaded_agent_raw_lines {
-                        lines.push(Line::from(Span::styled(
-                            raw.clone(),
-                            Style::default().fg(Color::Gray),
-                        )));
+                    for (i, raw) in app.loaded_agent_raw_lines.iter().enumerate() {
+                        lines.push_line_meta(
+                            Line::from(Span::styled(raw.clone(), Style::default().fg(Color::Gray))),
+                            RowMeta {
+                                block: BlockKey::Raw(epoch, app.loaded_agent_raw_start + i as u64)
+                                    .id(),
+                                ..RowMeta::default()
+                            },
+                        );
                     }
                 }
             } else if app.loaded_agent_events.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "(waiting for live stream events...)",
-                    Style::default().fg(Color::DarkGray),
-                )));
+                let (line, meta) = placeholder("(waiting for live stream events...)");
+                lines.push_line_meta(line, meta);
             } else {
-                for ev in &app.loaded_agent_events {
-                    lines.push(format_stream_event_line(ev));
+                for (i, ev) in app.loaded_agent_events.iter().enumerate() {
+                    lines.push_line_meta(
+                        format_stream_event_line(ev),
+                        RowMeta {
+                            block: BlockKey::Event(epoch, app.loaded_agent_events_base + i as u64)
+                                .id(),
+                            ..RowMeta::default()
+                        },
+                    );
                 }
             }
 
+            let pane_rect = Rect::new(
+                area.x.saturating_add(1),
+                area.y.saturating_add(1),
+                area.width.saturating_sub(2),
+                area.height.saturating_sub(2),
+            );
             hits.modal_view_max_scroll = render_scrollable_lines(
                 frame,
                 inner,
                 lines,
                 app.feed_scroll,
                 app.feed_follow_bottom,
+                Some((
+                    SelectPane::FeedView(FeedViewKind::Agent {
+                        turn: turn_id.clone(),
+                        raw: app.agent_raw_mode,
+                    }),
+                    pane_rect,
+                )),
+                hits,
             );
         }
     }
 }
 
+/// Pre-wraps every line of `linked` to `width` so one `Line` is one visual row. Lines that
+/// already fit keep their producer metadata; over-wide lines are wrapped with their leading
+/// indentation preserved and their ticket links split per row.
+fn prewrap_rows(linked: LinkedLines, width: usize) -> LinkedLines {
+    let LinkedLines {
+        lines,
+        links,
+        targets,
+        meta,
+    } = linked;
+    debug_assert_eq!(lines.len(), meta.len());
+    let width = width.max(1);
+    let mut segs_by_line: Vec<Vec<LinkSeg>> = vec![Vec::new(); lines.len()];
+    for seg in links {
+        if let Some(v) = segs_by_line.get_mut(seg.line) {
+            v.push(seg);
+        }
+    }
+    let mut out = LinkedLines {
+        targets,
+        ..LinkedLines::default()
+    };
+    for ((line, m), segs) in lines.into_iter().zip(meta).zip(segs_by_line) {
+        let base = out.lines.len();
+        if line.width() <= width {
+            out.links
+                .extend(segs.into_iter().map(|seg| LinkSeg { line: base, ..seg }));
+            out.push_line_meta(line, m);
+            continue;
+        }
+        // Tag each grapheme with the link covering its column, then wrap.
+        let mut tagged: Vec<markdown::TaggedSpan> = Vec::new();
+        let mut col = 0usize;
+        for span in &line.spans {
+            for g in span.styled_graphemes(Style::default()) {
+                let link = segs
+                    .iter()
+                    .find(|seg| col >= seg.col && col < seg.col + seg.width)
+                    .map(|seg| seg.link);
+                markdown::push_merged_tagged(&mut tagged, g.symbol, g.style, link);
+                col += Span::raw(g.symbol).width();
+            }
+        }
+        let wrapped = markdown::wrap_tagged_impl(
+            tagged,
+            Vec::new(),
+            Vec::new(),
+            width,
+            true,
+            m.gutter as usize,
+        );
+        out.links
+            .extend(wrapped.segs.into_iter().map(|seg| LinkSeg {
+                line: seg.line + base,
+                ..seg
+            }));
+        for (idx, (row, mut row_meta)) in wrapped.lines.into_iter().zip(wrapped.meta).enumerate() {
+            if idx == 0 {
+                row_meta.join = m.join;
+                row_meta.sep = m.sep.clone();
+                row_meta.lead = format!("{}{}", m.lead, row_meta.lead).into();
+            }
+            row_meta.decor = m.decor;
+            row_meta.block = m.block;
+            out.push_line_meta(row, row_meta);
+        }
+    }
+    number_blocks(&mut out.meta);
+    out
+}
+
+/// [`render_scrollable_linked`] for plain lines without links.
 fn render_scrollable_lines(
     frame: &mut Frame,
     area: Rect,
-    lines: Vec<Line<'static>>,
+    lines: LinkedLines,
     manual_scroll: u16,
     follow_bottom: bool,
+    select: Option<(SelectPane, Rect)>,
+    hits: &mut HitRegions,
 ) -> u16 {
-    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let total_visual_lines = para.line_count(area.width);
-    let max_scroll = total_visual_lines
-        .saturating_sub(area.height as usize)
-        .min(u16::MAX as usize) as u16;
-    let scroll_y = if follow_bottom {
-        max_scroll
-    } else {
-        manual_scroll.min(max_scroll)
-    };
-
-    frame.render_widget(para.scroll((scroll_y, 0)), area);
-    max_scroll
+    render_scrollable_linked(
+        frame,
+        area,
+        lines,
+        manual_scroll,
+        follow_bottom,
+        None,
+        select,
+        hits,
+    )
 }
 
-/// [`render_scrollable_lines`] that also records the visible ticket link rects of `linked`
-/// for `owner` (none when `owner` is `None`). Each logical line's visual row comes from the
-/// same wrapping the Paragraph uses, so a line that is not pre-wrapped cannot shift the
-/// links after it.
+/// Renders a scrollable pane from pre-wrapped rows (one row per visual line, only the visible
+/// slice is drawn), records the visible ticket link rects of `linked` for `owner` (none when
+/// `owner` is `None`), and, with `select = Some((pane, pane_rect))`, publishes all rows as a
+/// [`SelectableHit`] for mouse selection. Returns the max scroll offset.
+#[allow(clippy::too_many_arguments)]
 fn render_scrollable_linked(
     frame: &mut Frame,
     area: Rect,
@@ -2655,54 +2895,65 @@ fn render_scrollable_linked(
     manual_scroll: u16,
     follow_bottom: bool,
     owner: Option<&LinkOwner>,
+    select: Option<(SelectPane, Rect)>,
     hits: &mut HitRegions,
 ) -> u16 {
     let LinkedLines {
         lines,
         links,
         targets,
-    } = linked;
-    let mut row_of_line = Vec::new();
-    if owner.is_some() && !links.is_empty() {
-        let mut row = 0usize;
-        for line in &lines {
-            row_of_line.push(row);
-            row += Paragraph::new(line.clone())
-                .wrap(Wrap { trim: false })
-                .line_count(area.width);
-        }
-    }
-    let max_scroll = render_scrollable_lines(frame, area, lines, manual_scroll, follow_bottom);
-    let Some(owner) = owner else {
-        return max_scroll;
-    };
+        meta,
+    } = prewrap_rows(linked, area.width as usize);
+    let max_scroll = lines
+        .len()
+        .saturating_sub(area.height as usize)
+        .min(u16::MAX as usize) as u16;
     let scroll_y = if follow_bottom {
         max_scroll
     } else {
         manual_scroll.min(max_scroll)
     } as usize;
-    let base_group = hits.next_link_group;
-    hits.next_link_group += targets.len();
-    for seg in links {
-        let Some(&row) = row_of_line.get(seg.line) else {
-            continue;
-        };
-        if row < scroll_y || row >= scroll_y + area.height as usize {
-            continue;
+    let visible_end = (scroll_y + area.height as usize).min(lines.len());
+    let visible: Vec<Line<'static>> = lines
+        .get(scroll_y..visible_end)
+        .map(<[Line<'static>]>::to_vec)
+        .unwrap_or_default();
+    frame.render_widget(Paragraph::new(visible), area);
+
+    if let Some(owner) = owner {
+        let base_group = hits.next_link_group;
+        hits.next_link_group += targets.len();
+        for seg in links {
+            let row = seg.line;
+            if row < scroll_y || row >= scroll_y + area.height as usize {
+                continue;
+            }
+            let Ok(col) = u16::try_from(seg.col) else {
+                continue;
+            };
+            let x = area.x.saturating_add(col);
+            let width =
+                (seg.width.min(u16::MAX as usize) as u16).min(area.right().saturating_sub(x));
+            if width == 0 {
+                continue;
+            }
+            hits.ticket_links.push(TicketLinkHit {
+                rect: Rect::new(x, area.y + (row - scroll_y) as u16, width, 1),
+                ticket_id: targets[seg.link].clone(),
+                owner: owner.clone(),
+                group: base_group + seg.link,
+            });
         }
-        let Ok(col) = u16::try_from(seg.col) else {
-            continue;
-        };
-        let x = area.x.saturating_add(col);
-        let width = (seg.width.min(u16::MAX as usize) as u16).min(area.right().saturating_sub(x));
-        if width == 0 {
-            continue;
-        }
-        hits.ticket_links.push(TicketLinkHit {
-            rect: Rect::new(x, area.y + (row - scroll_y) as u16, width, 1),
-            ticket_id: targets[seg.link].clone(),
-            owner: owner.clone(),
-            group: base_group + seg.link,
+    }
+    if let Some((pane, pane_rect)) = select {
+        hits.selectables.push(SelectableHit {
+            pane,
+            pane_rect,
+            text_rect: area,
+            scroll_top: scroll_y,
+            max_scroll,
+            rows: lines,
+            meta,
         });
     }
     max_scroll
@@ -2790,11 +3041,19 @@ fn render_feed_channel_column(
             FeedLoadTarget::Agent(_) => None,
         };
         if let Some(reply_line) = reply_line {
-            if !app.loaded_channel_messages.is_empty() {
-                lines.push_line(Line::from(""));
-            }
-            lines.push_line(reply_line);
+            push_reply_indicator(
+                &mut lines,
+                reply_line,
+                !app.loaded_channel_messages.is_empty(),
+            );
         }
+        let select = match &app.selected_feed {
+            FeedLoadTarget::Channel(cid) => Some((
+                SelectPane::FeedView(FeedViewKind::Channel(cid.clone())),
+                msg_area,
+            )),
+            FeedLoadTarget::Agent(_) => None,
+        };
         hits.modal_view_max_scroll = render_scrollable_linked(
             frame,
             padded,
@@ -2802,6 +3061,7 @@ fn render_feed_channel_column(
             app.feed_scroll,
             app.feed_follow_bottom,
             owner.as_ref(),
+            select,
             hits,
         );
     }
@@ -2841,7 +3101,7 @@ fn render_feed_channel_pinned(
         return;
     }
 
-    let lines = if is_general {
+    let mut lines = if is_general {
         build_general_pinned_lines(app, true, inner.width as usize)
     } else {
         let mut out = LinkedLines::from_lines(vec![
@@ -2871,6 +3131,11 @@ fn render_feed_channel_pinned(
         FeedLoadTarget::Agent(_) => None,
     };
 
+    lines.set_block(BlockKey::Whole.id());
+    let select = match &app.selected_feed {
+        FeedLoadTarget::Channel(cid) => Some((SelectPane::FeedPinned(cid.clone()), area)),
+        FeedLoadTarget::Agent(_) => None,
+    };
     hits.modal_pinned_max_scroll = render_scrollable_linked(
         frame,
         inner,
@@ -2878,6 +3143,7 @@ fn render_feed_channel_pinned(
         app.feed_pinned_scroll,
         false,
         owner.as_ref(),
+        select,
         hits,
     );
 }
@@ -4547,7 +4813,16 @@ mod tests {
         terminal
             .draw(|frame| {
                 let area = frame.area();
-                let _ = render_scrollable_lines(frame, area, lines.clone(), 0, true);
+                let mut hits = HitRegions::default();
+                let _ = render_scrollable_lines(
+                    frame,
+                    area,
+                    LinkedLines::from_lines(lines.clone()),
+                    0,
+                    true,
+                    None,
+                    &mut hits,
+                );
             })
             .unwrap();
 
@@ -7706,9 +7981,17 @@ mod tests {
             mouse(&mut app, MouseEventKind::Moved, Position::new(0, 0), &hits);
             assert!(app.hovered_ticket_link.is_none());
 
+            // Links in selectable panes open on release (Decision 1).
             mouse(
                 &mut app,
                 MouseEventKind::Down(MouseButton::Left),
+                t42[0].rect.as_position(),
+                &hits,
+            );
+            assert_ne!(app.active_tab(), ScreenTab::Issues, "{owner:?}");
+            mouse(
+                &mut app,
+                MouseEventKind::Up(MouseButton::Left),
                 t42[0].rect.as_position(),
                 &hits,
             );

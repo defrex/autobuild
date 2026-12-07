@@ -6,6 +6,7 @@
 pub mod app;
 pub mod attachments;
 pub mod clipboard;
+pub mod clipboard_copy;
 pub mod composer;
 pub mod data;
 pub mod markdown;
@@ -13,6 +14,7 @@ pub mod palette;
 pub(crate) mod probe;
 #[cfg(test)]
 mod probe_loop_tests;
+pub mod selection;
 pub mod terminal;
 pub mod ui;
 
@@ -34,9 +36,11 @@ use crate::supervisor::{SupervisorLogBuffer, SupervisorLogSink};
 use crate::board::Message;
 pub use app::{
     App, AppAction, BuildStatusInfo, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane,
-    GanttWindow, HitRegions, StatusTone, parse_frame_size, parse_key_sequence,
+    GanttWindow, HitRegions, ScriptEvent, StatusTone, parse_frame_size, parse_input_script,
+    parse_key_sequence,
 };
 use clipboard::{IngestJob, IngestWorker};
+use clipboard_copy::{CopyCmd, CopySequencer, CopyWorker};
 use composer::DirectorDraft;
 use data::{TuiDataLoader, TuiPollUpdate};
 use palette::{ProbedColors, derive_pulse_palette};
@@ -88,6 +92,81 @@ impl TuiOptions {
     }
 }
 
+/// Where [`AppAction::CopySelection`] goes: the live clipboard pipeline, or a recorder in
+/// tests. Headless rendering never uses a sink (it simulates the copy).
+pub(crate) trait CopySink {
+    fn copy(&mut self, app: &mut App, text: String, now: Instant);
+}
+
+/// Test sink: records copy requests without touching any clipboard.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct RecordingCopy {
+    pub requests: Vec<String>,
+}
+
+#[cfg(test)]
+impl CopySink for RecordingCopy {
+    fn copy(&mut self, _app: &mut App, text: String, _now: Instant) {
+        self.requests.push(text);
+    }
+}
+
+/// The live copy pipeline: the pure sequencer orders requests, the worker runs the local
+/// tool jobs, and OSC 52 goes to the terminal.
+struct LiveCopy {
+    seq: CopySequencer,
+    worker: CopyWorker,
+    cmds: Vec<CopyCmd>,
+}
+
+impl CopySink for LiveCopy {
+    fn copy(&mut self, _app: &mut App, text: String, now: Instant) {
+        let cmds = self.seq.request(text, now);
+        self.cmds.extend(cmds);
+    }
+}
+
+impl LiveCopy {
+    fn new() -> Self {
+        Self {
+            seq: CopySequencer::new(),
+            worker: CopyWorker::new(),
+            cmds: Vec::new(),
+        }
+    }
+
+    /// Drains job events into the sequencer, runs its watchdogs, and executes every pending
+    /// command (OSC 52 writes, job starts/terminations, toasts).
+    fn service(&mut self, app: &mut App, guard: &mut TerminalGuard, now: Instant) {
+        for (id, ev) in self.worker.drain() {
+            let cmds = self.seq.local_event(id, ev, now);
+            self.cmds.extend(cmds);
+        }
+        let cmds = self.seq.tick(now);
+        self.cmds.extend(cmds);
+        for cmd in std::mem::take(&mut self.cmds) {
+            match cmd {
+                CopyCmd::WriteOsc52(text) => {
+                    let _ = guard.write_osc52(&text);
+                }
+                CopyCmd::StartLocal { id, text } => self.worker.start(id, text),
+                CopyCmd::TerminateLocal { id } => self.worker.terminate(id),
+                CopyCmd::Toast(kind) => app.show_toast(kind, now),
+            }
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.seq.is_active() || !self.cmds.is_empty()
+    }
+
+    /// Releases a proven holder (so the clipboard outlives `ab ui`) and kills the rest.
+    fn shutdown(&mut self) {
+        self.worker.shutdown(self.seq.release_candidate());
+    }
+}
+
 /// Per-iteration control flags produced by [`dispatch_event`].
 #[derive(Debug, Default)]
 struct LoopFlags {
@@ -101,6 +180,7 @@ fn dispatch_event(
     app: &mut App,
     loader: &mut TuiDataLoader,
     ingest: &mut IngestWorker,
+    copy: &mut dyn CopySink,
     last_hits: &HitRegions,
     flags: &mut LoopFlags,
 ) {
@@ -110,9 +190,18 @@ fn dispatch_event(
         }
         Event::Mouse(mouse) => app.handle_mouse(mouse, last_hits),
         Event::Paste(text) => app.handle_paste(&text),
+        Event::Resize(..) => {
+            // A reflow: selections anchored to the old wrapping never survive.
+            app.bump_view_epoch();
+            AppAction::None
+        }
         _ => AppAction::None,
     };
     match action {
+        AppAction::CopySelection { text } => {
+            let now = app.instant_now();
+            copy.copy(app, text, now);
+        }
         AppAction::Quit => flags.quit_now = true,
         AppAction::SelectionChanged => flags.force_refresh = true,
         AppAction::SendDirectorMessage(draft) => {
@@ -267,18 +356,20 @@ fn apply_probe_reply(
 }
 
 /// The live loop's handler for one filter output.
+#[allow(clippy::too_many_arguments)]
 fn handle_output(
     o: FilterOutput,
     app: &mut App,
     loader: &mut TuiDataLoader,
     ingest: &mut IngestWorker,
+    copy: &mut dyn CopySink,
     last_hits: &HitRegions,
     flags: &mut LoopFlags,
     probed: &mut ProbedColors,
 ) -> ControlFlow<()> {
     match o {
         FilterOutput::Deliver(ev) => {
-            dispatch_event(ev, app, loader, ingest, last_hits, flags);
+            dispatch_event(ev, app, loader, ingest, copy, last_hits, flags);
             if flags.quit_now {
                 return ControlFlow::Break(());
             }
@@ -346,6 +437,8 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
     // Declared after `guard`, so on `?` error exits and panic unwinds its `Drop` (which kills
     // in-flight clipboard tool groups) runs before the terminal is restored.
     let mut ingest = IngestWorker::new();
+    // Copy-on-select clipboard writes; like `ingest`, live mode only.
+    let mut copy = LiveCopy::new();
 
     loop {
         if let Some(shutdown) = &opts.external_shutdown
@@ -366,6 +459,7 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
             app.apply_ingest_result(id, outcome);
         }
 
+        app.expire_toast(Instant::now());
         app.anim_elapsed = anim_start.elapsed();
         let mut last_hits = HitRegions::default();
         guard.terminal_mut().draw(|frame| {
@@ -375,9 +469,16 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
 
         let mut flags = LoopFlags::default();
         let mut base = event_poll_timeout(app.visible_channel_replying());
-        if ingest.busy() {
-            // Surface ingest results promptly without raising idle redraw cost.
+        if ingest.busy() || copy.active() {
+            // Surface ingest and copy results promptly without raising idle redraw cost.
             base = base.min(INGEST_POLL_TIMEOUT);
+        }
+        let now = Instant::now();
+        if let Some(due) = app.autoscroll_due(now) {
+            base = base.min(due.max(Duration::from_millis(1)));
+        }
+        if let Some(rem) = app.toast_remaining(now) {
+            base = base.min(rem.max(Duration::from_millis(1)));
         }
         // A `Break` (Quit) is mirrored in `flags.quit_now`, checked below.
         let _ = pump_input(&mut src, &mut filter, base, |o| {
@@ -386,6 +487,7 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
                 &mut app,
                 &mut loader,
                 &mut ingest,
+                &mut copy,
                 &last_hits,
                 &mut flags,
                 &mut probed,
@@ -395,6 +497,10 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
         if flags.quit_now || app.should_quit {
             break;
         }
+
+        let now = Instant::now();
+        app.tick_autoscroll(&last_hits, now);
+        copy.service(&mut app, &mut guard, now);
 
         if flags.force_refresh || last_poll.elapsed() >= opts.poll_interval {
             last_poll = Instant::now();
@@ -408,8 +514,9 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
                     agent_turn,
                     events,
                     raw_lines,
+                    pos,
                 }) => {
-                    app.apply_agent_stream(agent_turn.map(|b| *b), events, raw_lines);
+                    app.apply_agent_stream(agent_turn.map(|b| *b), events, raw_lines, pos);
                     app.last_error = None;
                 }
                 Ok(TuiPollUpdate::Unchanged) => {
@@ -422,7 +529,9 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
         }
     }
 
-    // Kill in-flight clipboard tools before the exit drain so quit never waits on them.
+    // Kill in-flight clipboard tools before the exit drain so quit never waits on them. A
+    // proven copy holder is released instead, so the copied text outlives `ab ui`.
+    copy.shutdown();
     ingest.shutdown();
 
     // Normal exits only: error exits (`?` on draw/poll/read above) skip this drain, so a
@@ -492,43 +601,20 @@ pub fn render_frame_to_string_at(
     fixture_label: Option<&str>,
     now: Option<DateTime<Utc>>,
 ) -> Result<String> {
-    let mut loader = TuiDataLoader::new(repo_root.to_path_buf());
-    let mut app = App::new(fixture_label.map(str::to_string));
-    // Set before the initial load and key replay: some keys (zoom/scroll) read the clock.
-    app.set_fixed_now(now);
+    let events: Vec<ScriptEvent> = keys.iter().copied().map(ScriptEvent::Key).collect();
+    render_script_to_string_at(repo_root, width, height, &events, fixture_label, now)
+}
 
-    let initial = loader.load_full(app.active_feed_load_target())?;
-    app.apply_snapshot(initial);
-
-    for &key in keys {
-        match app.handle_key(key) {
-            AppAction::Quit => break,
-            AppAction::SelectionChanged => {
-                let target = app.active_feed_load_target().cloned();
-                let snap = loader.load_full(target.as_ref())?;
-                app.apply_snapshot(snap);
-            }
-            AppAction::SendDirectorMessage(draft) => {
-                // Headless frame dumps remain strictly read-only: simulate a successful send
-                // without posting.
-                app.finish_director_send(Ok(draft.attachments.len()));
-            }
-            AppAction::SendChannelMessage { channel_id, draft } => {
-                app.finish_channel_send(&channel_id, Ok(draft.attachments.len()));
-            }
-            AppAction::ReadClipboard { .. } | AppAction::IngestPath { .. } | AppAction::None => {
-                // Never probe the OS clipboard or filesystem in headless mode.
-            }
-        }
-    }
-
-    let backend = TestBackend::new(width, height);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.draw(|frame| {
-        let _ = ui::render(frame, &app);
-    })?;
-
-    let buffer = terminal.backend().buffer();
+/// [`render_frame_to_string_at`] for a `--keys` script that may include mouse tokens.
+pub fn render_script_to_string_at(
+    repo_root: &Path,
+    width: u16,
+    height: u16,
+    events: &[ScriptEvent],
+    fixture_label: Option<&str>,
+    now: Option<DateTime<Utc>>,
+) -> Result<String> {
+    let buffer = render_frame_to_buffer_at(repo_root, width, height, events, fixture_label, now)?;
     let mut lines = Vec::with_capacity(height as usize);
     for y in 0..height {
         let mut row = String::with_capacity(width as usize);
@@ -540,6 +626,88 @@ pub fn render_frame_to_string_at(
         lines.push(row.trim_end().to_string());
     }
     Ok(lines.join("\n"))
+}
+
+/// Applies one headless action. Strictly read-only: sends are simulated, the OS clipboard
+/// and filesystem are never touched, and a copy only shows the simulated success toast.
+/// Returns true on quit.
+fn apply_headless_action(
+    app: &mut App,
+    loader: &mut TuiDataLoader,
+    action: AppAction,
+) -> Result<bool> {
+    match action {
+        AppAction::Quit => return Ok(true),
+        AppAction::SelectionChanged => {
+            let target = app.active_feed_load_target().cloned();
+            let snap = loader.load_full(target.as_ref())?;
+            app.apply_snapshot(snap);
+        }
+        AppAction::SendDirectorMessage(draft) => {
+            app.finish_director_send(Ok(draft.attachments.len()));
+        }
+        AppAction::SendChannelMessage { channel_id, draft } => {
+            app.finish_channel_send(&channel_id, Ok(draft.attachments.len()));
+        }
+        AppAction::CopySelection { text } => app.note_copy_simulated(&text),
+        AppAction::ReadClipboard { .. } | AppAction::IngestPath { .. } | AppAction::None => {
+            // Never probe the OS clipboard or filesystem in headless mode.
+        }
+    }
+    Ok(false)
+}
+
+/// Replays `events` headlessly and returns the final [`TestBackend`] buffer. A frame is
+/// rendered before each mouse event so it hit-tests against fresh regions, exactly like the
+/// live loop (draw, then input).
+pub fn render_frame_to_buffer_at(
+    repo_root: &Path,
+    width: u16,
+    height: u16,
+    events: &[ScriptEvent],
+    fixture_label: Option<&str>,
+    now: Option<DateTime<Utc>>,
+) -> Result<ratatui::buffer::Buffer> {
+    let mut loader = TuiDataLoader::new(repo_root.to_path_buf());
+    let mut app = App::new(fixture_label.map(str::to_string));
+    // Set before the initial load and key replay: some keys (zoom/scroll) read the clock.
+    app.set_fixed_now(now);
+    // One fixed instant: scripted clicks always fall inside the double-click window.
+    app.fixed_instant = Some(Instant::now());
+
+    let initial = loader.load_full(app.active_feed_load_target())?;
+    app.apply_snapshot(initial);
+
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend)?;
+    for ev in events {
+        let action = match *ev {
+            ScriptEvent::Key(key) => app.handle_key(key),
+            ScriptEvent::Mouse(mouse) => {
+                let mut hits = HitRegions::default();
+                terminal.draw(|frame| {
+                    hits = ui::render(frame, &app);
+                })?;
+                app.sync_layout_metrics(&hits);
+                app.handle_mouse(mouse, &hits)
+            }
+        };
+        if apply_headless_action(&mut app, &mut loader, action)? {
+            break;
+        }
+    }
+
+    let mut hits = HitRegions::default();
+    terminal.draw(|frame| {
+        hits = ui::render(frame, &app);
+    })?;
+    if hits.selection_invalid {
+        app.sync_layout_metrics(&hits);
+        terminal.draw(|frame| {
+            let _ = ui::render(frame, &app);
+        })?;
+    }
+    Ok(terminal.backend().buffer().clone())
 }
 
 #[cfg(test)]
@@ -1042,16 +1210,22 @@ mod tests {
             .clone();
         assert!(hits.ticket_links.len() >= 5, "{:?}", hits.ticket_links);
 
-        let action = app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: hit.rect.x,
-                row: hit.rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
-        assert_eq!(action, AppAction::None);
+        // Links in selectable panes open on release: Down arms, Up on the same link opens.
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            let action = app.handle_mouse(
+                MouseEvent {
+                    kind,
+                    column: hit.rect.x,
+                    row: hit.rect.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &hits,
+            );
+            assert_eq!(action, AppAction::None);
+        }
         // A snapshot refresh keeps the pinned non-sidebar ticket.
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);

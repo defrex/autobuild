@@ -91,6 +91,20 @@ pub struct TuiDataSnapshot {
     pub loaded_agent_turn: Option<TurnRun>,
     pub loaded_agent_events: Vec<TurnStreamEvent>,
     pub loaded_agent_raw_lines: Vec<String>,
+    /// Absolute index (within the tailed transcript) of `loaded_agent_events[0]`.
+    pub loaded_agent_events_base: u64,
+    /// Bumped whenever the tailed transcript's events and raw lines are reset.
+    pub loaded_agent_epoch: u32,
+    /// Absolute line number of `loaded_agent_raw_lines[0]` in the transcript file.
+    pub loaded_agent_raw_start: u64,
+}
+
+/// Window position of a tailed agent transcript, used to anchor selections to content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AgentStreamPos {
+    pub events_base: u64,
+    pub epoch: u32,
+    pub raw_start: u64,
 }
 
 pub enum TuiPollUpdate {
@@ -100,6 +114,7 @@ pub enum TuiPollUpdate {
         agent_turn: Option<Box<TurnRun>>,
         events: Vec<TurnStreamEvent>,
         raw_lines: Vec<String>,
+        pos: AgentStreamPos,
     },
 }
 
@@ -116,6 +131,12 @@ pub struct TuiDataLoader {
     transcript_offset: u64,
     live_events: VecDeque<TurnStreamEvent>,
     raw_lines: Vec<String>,
+    /// Events popped from the front of `live_events` since the last reset.
+    events_base: u64,
+    /// Bumped whenever `live_events` / `raw_lines` are cleared.
+    transcript_epoch: u32,
+    /// Absolute line number of `raw_lines[0]`.
+    raw_lines_start: u64,
 }
 
 impl TuiDataLoader {
@@ -130,7 +151,28 @@ impl TuiDataLoader {
             transcript_offset: 0,
             live_events: VecDeque::new(),
             raw_lines: Vec::new(),
+            events_base: 0,
+            transcript_epoch: 0,
+            raw_lines_start: 0,
         }
+    }
+
+    fn stream_pos(&self) -> AgentStreamPos {
+        AgentStreamPos {
+            events_base: self.events_base,
+            epoch: self.transcript_epoch,
+            raw_start: self.raw_lines_start,
+        }
+    }
+
+    /// Drops the tailed transcript window and starts a new epoch.
+    fn reset_transcript(&mut self) {
+        self.transcript_offset = 0;
+        self.live_events.clear();
+        self.raw_lines.clear();
+        self.events_base = 0;
+        self.raw_lines_start = 0;
+        self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
     }
 
     /// Posts a message as `user` to `#general` (automatically waking `director`), first
@@ -402,6 +444,9 @@ impl TuiDataLoader {
             loaded_agent_turn: self.tailed_turn.clone().or(target_agent_turn),
             loaded_agent_events: self.live_events.iter().cloned().collect(),
             loaded_agent_raw_lines: self.raw_lines.clone(),
+            loaded_agent_events_base: self.events_base,
+            loaded_agent_epoch: self.transcript_epoch,
+            loaded_agent_raw_start: self.raw_lines_start,
         })
     }
 
@@ -425,6 +470,7 @@ impl TuiDataLoader {
                 agent_turn: self.tailed_turn.clone().map(Box::new),
                 events: self.live_events.iter().cloned().collect(),
                 raw_lines: self.raw_lines.clone(),
+                pos: self.stream_pos(),
             });
         }
 
@@ -439,9 +485,7 @@ impl TuiDataLoader {
         };
         if !same {
             self.tailed_turn = next_turn;
-            self.transcript_offset = 0;
-            self.live_events.clear();
-            self.raw_lines.clear();
+            self.reset_transcript();
         } else if let Some(next) = next_turn {
             self.tailed_turn = Some(next);
         }
@@ -461,41 +505,48 @@ impl TuiDataLoader {
             return false;
         };
         let file_len = meta.len();
+        let runner = turn.runner.clone();
+        // A truncated transcript is a reset the UI must see even if nothing new parses.
+        let mut changed = false;
         if file_len < self.transcript_offset {
-            self.transcript_offset = 0;
-            self.live_events.clear();
-            self.raw_lines.clear();
+            self.reset_transcript();
+            changed = true;
         }
         if file_len == self.transcript_offset {
-            return false;
+            return changed;
         }
         let Ok((events, next_offset)) =
-            read_transcript_events_from_offset(&full_path, &turn.runner, self.transcript_offset)
+            read_transcript_events_from_offset(&full_path, &runner, self.transcript_offset)
         else {
-            return false;
+            return changed;
         };
         self.transcript_offset = next_offset;
 
-        // Refresh bounded raw log tail for raw-view toggle (`r`).
+        // Refresh bounded raw log tail for raw-view toggle (`r`). Raw-only changes (a partial
+        // line growing, a line with no parsed event) propagate too.
         if let Ok(content) = fs::read_to_string(&full_path) {
             let all_lines: Vec<&str> = content.lines().collect();
             let start = all_lines.len().saturating_sub(MAX_RAW_LINES);
-            self.raw_lines = all_lines[start..]
+            let next: Vec<String> = all_lines[start..]
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect();
+            if next != self.raw_lines || start as u64 != self.raw_lines_start {
+                self.raw_lines = next;
+                self.raw_lines_start = start as u64;
+                changed = true;
+            }
         }
 
-        if events.is_empty() {
-            return false;
-        }
         for ev in events {
             while self.live_events.len() >= MAX_LIVE_EVENTS {
                 self.live_events.pop_front();
+                self.events_base += 1;
             }
             self.live_events.push_back(ev);
+            changed = true;
         }
-        true
+        changed
     }
 }
 

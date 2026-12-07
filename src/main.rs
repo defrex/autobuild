@@ -29,8 +29,8 @@ use autobuild::supervisor::{
     DEFAULT_LOG_BUFFER_CAPACITY, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
 };
 use autobuild::tui::{
-    DEFAULT_POLL_INTERVAL, TuiOptions, parse_frame_size, parse_key_sequence,
-    render_frame_to_string_at, run_live,
+    DEFAULT_POLL_INTERVAL, TuiOptions, parse_frame_size, parse_input_script,
+    render_script_to_string_at, run_live,
 };
 
 struct FinishFlag(Arc<AtomicBool>);
@@ -494,15 +494,15 @@ fn main() -> Result<()> {
 
             let res = if let Some(size_spec) = dump_frame {
                 let (width, height) = parse_frame_size(&size_spec)?;
-                let key_events = match keys.as_deref() {
-                    Some(seq) => parse_key_sequence(seq)?,
+                let script = match keys.as_deref() {
+                    Some(seq) => parse_input_script(seq)?,
                     None => Vec::new(),
                 };
-                let frame = render_frame_to_string_at(
+                let frame = render_script_to_string_at(
                     &repo_root,
                     width,
                     height,
-                    &key_events,
+                    &script,
                     fixture_label.as_deref(),
                     fixed_now,
                 )?;

@@ -207,6 +207,22 @@ impl TerminalGuard {
     pub fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {
         &mut self.terminal
     }
+
+    /// Writes `ESC ] 52 ; c ; <base64> BEL` for `text` and flushes. Returns false (writing
+    /// nothing) when `text` is over the OSC 52 cap.
+    pub fn write_osc52(&mut self, text: &str) -> io::Result<bool> {
+        write_osc52_to(self.terminal.backend_mut(), text)
+    }
+}
+
+/// Writes the OSC 52 clipboard sequence for `text` to `w` as one buffer and flushes it.
+pub(crate) fn write_osc52_to<W: Write>(w: &mut W, text: &str) -> io::Result<bool> {
+    let Some(seq) = super::clipboard_copy::osc52_sequence(text) else {
+        return Ok(false);
+    };
+    w.write_all(&seq)?;
+    w.flush()?;
+    Ok(true)
 }
 
 impl Drop for TerminalGuard {

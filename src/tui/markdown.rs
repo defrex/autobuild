@@ -13,6 +13,7 @@ use ratatui::text::{Line, Span};
 use crate::board::queries::extract_mention_token;
 
 use super::data::sanitize_log_line;
+use super::selection::{BlockId, RowJoin, RowMeta, set_block};
 
 /// Options controlling Markdown rendering style and mention highlighting.
 #[derive(Debug, Clone, Copy, Default)]
@@ -58,7 +59,8 @@ pub(crate) struct LinkSeg {
     pub link: usize,
 }
 
-/// Rendered lines plus the exact cell geometry of every internal ticket link in them.
+/// Rendered lines plus the exact cell geometry of every internal ticket link in them, and
+/// one [`RowMeta`] per line describing how the line copies back to source text.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LinkedLines {
     pub lines: Vec<Line<'static>>,
@@ -66,22 +68,33 @@ pub(crate) struct LinkedLines {
     /// Ticket ids, indexed by [`LinkSeg::link`]. One entry per rendered link, so two links to
     /// the same ticket stay distinct (hover highlights only the hovered one).
     pub targets: Vec<String>,
+    /// Copy metadata, parallel to `lines`.
+    pub meta: Vec<RowMeta>,
 }
 
 impl LinkedLines {
+    /// Lines that each start a logical line with no gutter.
     pub(crate) fn from_lines(lines: Vec<Line<'static>>) -> Self {
+        let meta = vec![RowMeta::default(); lines.len()];
         Self {
             lines,
+            meta,
             ..Self::default()
         }
     }
 
     pub(crate) fn push_line(&mut self, line: Line<'static>) {
+        self.push_line_meta(line, RowMeta::default());
+    }
+
+    pub(crate) fn push_line_meta(&mut self, line: Line<'static>, meta: RowMeta) {
         self.lines.push(line);
+        self.meta.push(meta);
     }
 
     /// Appends `other` below these lines, offsetting its line and link indices.
     pub(crate) fn append(&mut self, other: LinkedLines) {
+        debug_assert_eq!(other.lines.len(), other.meta.len());
         let line_off = self.lines.len();
         let link_off = self.targets.len();
         self.links
@@ -91,7 +104,95 @@ impl LinkedLines {
                 ..seg
             }));
         self.lines.extend(other.lines);
+        self.meta.extend(other.meta);
         self.targets.extend(other.targets);
+        debug_assert_eq!(self.lines.len(), self.meta.len());
+    }
+
+    /// Tags every row with `block` (row numbers are assigned when the pane is rendered).
+    pub(crate) fn set_block(&mut self, block: BlockId) {
+        set_block(&mut self.meta, block);
+    }
+
+    /// [`Self::append`] with every appended row tagged `block`.
+    pub(crate) fn append_block(&mut self, mut other: LinkedLines, block: BlockId) {
+        other.set_block(block);
+        self.append(other);
+    }
+}
+
+/// Wrapped rows from [`wrap_tagged_impl`]: lines, copy metadata and link segments (relative
+/// to the returned lines).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WrappedRows {
+    pub lines: Vec<Line<'static>>,
+    pub meta: Vec<RowMeta>,
+    pub segs: Vec<LinkSeg>,
+}
+
+/// Rows plus their metadata and link segments; the only way [`BlockRenderer`] adds rows, so
+/// the three can never drift apart.
+#[derive(Debug, Clone, Default)]
+struct RowBuf {
+    lines: Vec<Line<'static>>,
+    meta: Vec<RowMeta>,
+    links: Vec<LinkSeg>,
+}
+
+impl RowBuf {
+    fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    fn push(&mut self, line: Line<'static>, meta: RowMeta) {
+        self.lines.push(line);
+        self.meta.push(meta);
+    }
+
+    /// Pushes a row that starts a logical line, never copying its first `gutter` cells.
+    fn push_hard(&mut self, line: Line<'static>, gutter: usize) {
+        let gutter = gutter.min(line.width()).min(u16::MAX as usize) as u16;
+        self.push(line, RowMeta::hard(gutter));
+    }
+
+    /// Appends wrapped rows, shifting their link segments to absolute line indices.
+    fn extend_wrapped(&mut self, wrapped: WrappedRows) {
+        let offset = self.lines.len();
+        self.links
+            .extend(wrapped.segs.into_iter().map(|seg| LinkSeg {
+                line: seg.line + offset,
+                ..seg
+            }));
+        self.lines.extend(wrapped.lines);
+        self.meta.extend(wrapped.meta);
+    }
+
+    /// Drops the first `n` rows (and their link segments), shifting the rest up.
+    fn drain_front(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.lines.drain(..n);
+        self.meta.drain(..n);
+        self.links.retain(|seg| seg.line >= n);
+        for seg in &mut self.links {
+            seg.line -= n;
+        }
+    }
+
+    fn pop_back(&mut self) {
+        self.lines.pop();
+        self.meta.pop();
+        let len = self.lines.len();
+        self.links.retain(|seg| seg.line < len);
+    }
+
+    fn last(&self) -> Option<&Line<'static>> {
+        self.lines.last()
     }
 }
 
@@ -489,11 +590,12 @@ fn render_briefing_section(
                 allowed_mentions: None,
             },
         );
-        let (heading_lines, links) = wrap_tagged_spans(spans, Vec::new(), Vec::new(), width);
+        let wrapped = wrap_tagged_spans(spans, Vec::new(), Vec::new(), width, 0);
         out.append(LinkedLines {
-            lines: heading_lines,
-            links,
+            lines: wrapped.lines,
+            links: wrapped.segs,
             targets,
+            meta: wrapped.meta,
         });
     }
 
@@ -585,7 +687,12 @@ pub(crate) fn push_merged_span(out: &mut Vec<Span<'static>>, text: &str, style: 
     out.push(Span::styled(text.to_string(), style));
 }
 
-fn push_merged_tagged(out: &mut Vec<TaggedSpan>, text: &str, style: Style, link: Option<usize>) {
+pub(crate) fn push_merged_tagged(
+    out: &mut Vec<TaggedSpan>,
+    text: &str,
+    style: Style,
+    link: Option<usize>,
+) {
     if text.is_empty() {
         return;
     }
@@ -1382,8 +1489,7 @@ struct BlockRenderer<'a> {
     available_width: usize,
     base_style: Style,
     block_style: BlockStyle,
-    lines: Vec<Line<'static>>,
-    links: Vec<LinkSeg>,
+    rows: RowBuf,
     inline: InlineState<'a>,
     containers: Vec<ContainerFrame>,
     list_stack: Vec<ListState>,
@@ -1412,8 +1518,7 @@ impl<'a> BlockRenderer<'a> {
             available_width,
             base_style: opts.base_style,
             block_style,
-            lines: Vec::new(),
-            links: Vec::new(),
+            rows: RowBuf::default(),
             inline: InlineState::new(source, opts),
             containers: Vec::new(),
             list_stack: Vec::new(),
@@ -1427,6 +1532,13 @@ impl<'a> BlockRenderer<'a> {
             html_buf: String::new(),
             table: None,
         }
+    }
+
+    /// Width of the message base indent: the part of every row's prefix that is never
+    /// copied. Container prefixes on a logical line's first row (list markers, quote bars)
+    /// sit after it and are copied as rendered.
+    fn base_gutter(&self) -> usize {
+        Span::raw(self.base_indent.as_str()).width()
     }
 
     fn blockquote_depth(&self) -> usize {
@@ -1470,7 +1582,7 @@ impl<'a> BlockRenderer<'a> {
     }
 
     fn emit_blank_separator_line(&mut self) {
-        if self.lines.is_empty() {
+        if self.rows.is_empty() {
             return;
         }
         let last_bq_idx = self
@@ -1478,7 +1590,7 @@ impl<'a> BlockRenderer<'a> {
             .iter()
             .rposition(|c| matches!(c, ContainerFrame::BlockQuote { .. }));
         let Some(bq_idx) = last_bq_idx else {
-            self.lines.push(Line::from(""));
+            self.rows.push_hard(Line::from(""), 0);
             return;
         };
 
@@ -1503,7 +1615,8 @@ impl<'a> BlockRenderer<'a> {
             }
         }
         let clamped = clamp_prefix_spans(spans, self.available_width);
-        self.lines.push(Line::from(clamped));
+        let gutter = self.base_gutter();
+        self.rows.push_hard(Line::from(clamped), gutter);
     }
 
     fn mark_block_finished(&mut self, start: usize, end: usize, was_heading: bool) {
@@ -1561,14 +1674,9 @@ impl<'a> BlockRenderer<'a> {
         (first, cont)
     }
 
-    /// Appends wrapped lines, shifting their link segments to absolute line indices.
-    fn extend_wrapped(&mut self, (lines, segs): (Vec<Line<'static>>, Vec<LinkSeg>)) {
-        let offset = self.lines.len();
-        self.links.extend(segs.into_iter().map(|seg| LinkSeg {
-            line: seg.line + offset,
-            ..seg
-        }));
-        self.lines.extend(lines);
+    /// Appends wrapped rows, shifting their link segments to absolute line indices.
+    fn extend_wrapped(&mut self, wrapped: WrappedRows) {
+        self.rows.extend_wrapped(wrapped);
     }
 
     fn flush_inline_line(&mut self, force_if_empty: bool) {
@@ -1587,6 +1695,7 @@ impl<'a> BlockRenderer<'a> {
             cont_prefix,
             self.available_width,
             false,
+            self.base_gutter(),
         );
         self.extend_wrapped(wrapped);
 
@@ -1809,7 +1918,8 @@ impl<'a> BlockRenderer<'a> {
                 if unemitted {
                     let (first_prefix, _) = self.build_prefixes(None);
                     let clamped = clamp_prefix_spans(first_prefix, self.available_width);
-                    self.lines.push(Line::from(clamped));
+                    let gutter = self.base_gutter();
+                    self.rows.push_hard(Line::from(clamped), gutter);
                 }
                 self.flow_stack.pop();
                 if let Some(pos) = self
@@ -1895,20 +2005,23 @@ impl<'a> BlockRenderer<'a> {
         let raw = std::mem::take(&mut self.code_buf);
         let bar = Span::styled("│ ", Style::default().fg(Color::DarkGray));
 
+        // Code rows never copy their prefix (indent, container padding and the `│ ` bar).
         if !lang.is_empty() {
             let (first_prefix, cont_prefix) = self.build_prefixes(Some(bar.clone()));
+            let gutter = spans_width(&first_prefix);
             let lang_span = Span::styled(
                 lang,
                 Style::default()
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::ITALIC),
             );
-            self.lines.extend(wrap_styled_spans(
+            self.extend_wrapped(wrap_styled_spans(
                 vec![lang_span],
                 first_prefix,
                 cont_prefix,
                 self.available_width,
                 false,
+                gutter,
             ));
         }
 
@@ -1916,7 +2029,7 @@ impl<'a> BlockRenderer<'a> {
         let body = body.strip_suffix('\r').unwrap_or(body);
 
         if body.is_empty() {
-            if self.lines.is_empty()
+            if self.rows.is_empty()
                 || matches!(
                     self.containers.last(),
                     Some(ContainerFrame::ListItem {
@@ -1926,10 +2039,11 @@ impl<'a> BlockRenderer<'a> {
                 )
             {
                 let (first_prefix, _) = self.build_prefixes(Some(bar));
-                self.lines.push(Line::from(clamp_prefix_spans(
-                    first_prefix,
-                    self.available_width,
-                )));
+                let gutter = spans_width(&first_prefix);
+                self.rows.push_hard(
+                    Line::from(clamp_prefix_spans(first_prefix, self.available_width)),
+                    gutter,
+                );
             }
         } else {
             let code_style = Style::default().fg(Color::Yellow);
@@ -1937,6 +2051,7 @@ impl<'a> BlockRenderer<'a> {
                 let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
                 let clean = sanitize_log_line(raw_line);
                 let (first_prefix, cont_prefix) = self.build_prefixes(Some(bar.clone()));
+                let gutter = spans_width(&first_prefix);
                 if clean.trim().is_empty() {
                     // Empty code line: emit bar without trailing spaces.
                     let mut p = first_prefix;
@@ -1945,15 +2060,18 @@ impl<'a> BlockRenderer<'a> {
                     {
                         last.content = "│".into();
                     }
-                    self.lines
-                        .push(Line::from(clamp_prefix_spans(p, self.available_width)));
+                    self.rows.push_hard(
+                        Line::from(clamp_prefix_spans(p, self.available_width)),
+                        gutter,
+                    );
                 } else {
-                    self.lines.extend(wrap_styled_spans(
+                    self.extend_wrapped(wrap_styled_spans(
                         vec![Span::styled(clean, code_style)],
                         first_prefix,
                         cont_prefix,
                         self.available_width,
                         true,
+                        gutter,
                     ));
                 }
             }
@@ -1980,12 +2098,14 @@ impl<'a> BlockRenderer<'a> {
                 self.emit_blank_separator_line();
             } else {
                 let (first_prefix, cont_prefix) = self.build_prefixes(None);
-                self.lines.extend(wrap_styled_spans(
+                let gutter = self.base_gutter();
+                self.extend_wrapped(wrap_styled_spans(
                     vec![Span::styled(clean, style)],
                     first_prefix,
                     cont_prefix,
                     self.available_width,
                     false,
+                    gutter,
                 ));
             }
         }
@@ -2002,7 +2122,8 @@ impl<'a> BlockRenderer<'a> {
             "─".repeat(rule_w),
             Style::default().fg(Color::DarkGray),
         ));
-        self.lines.push(Line::from(spans));
+        let gutter = self.base_gutter();
+        self.rows.push_hard(Line::from(spans), gutter);
     }
 
     fn emit_table(&mut self, mut table: TableBuffer) {
@@ -2073,8 +2194,8 @@ impl<'a> BlockRenderer<'a> {
         }
 
         let mut is_first_table_line = true;
-        let emit_row = |out_lines: &mut Vec<Line<'static>>,
-                        out_links: &mut Vec<LinkSeg>,
+        let gutter = self.base_gutter();
+        let emit_row = |out: &mut RowBuf,
                         is_first_line: &mut bool,
                         cells: &[Vec<TaggedSpan>],
                         is_header: bool| {
@@ -2096,6 +2217,9 @@ impl<'a> BlockRenderer<'a> {
                         cell.clone()
                     };
                     wrap_styled_spans_inner(styled_cell, col_widths[c], col_widths[c], false)
+                        .into_iter()
+                        .map(|row| row.spans)
+                        .collect()
                 })
                 .collect();
 
@@ -2132,17 +2256,18 @@ impl<'a> BlockRenderer<'a> {
                         line_spans.push(TaggedSpan::plain(Span::raw(" ".repeat(right_pad))));
                     }
                 }
-                push_row_link_segs(&line_spans, 0, out_lines.len(), out_links);
-                out_lines.push(Line::from(
-                    line_spans.into_iter().map(|t| t.span).collect::<Vec<_>>(),
-                ));
+                let line_idx = out.len();
+                push_row_link_segs(&line_spans, 0, line_idx, &mut out.links);
+                out.push_hard(
+                    Line::from(line_spans.into_iter().map(|t| t.span).collect::<Vec<_>>()),
+                    gutter,
+                );
             }
         };
 
         // Header row
         emit_row(
-            &mut self.lines,
-            &mut self.links,
+            &mut self.rows,
             &mut is_first_table_line,
             &table.header,
             true,
@@ -2163,17 +2288,11 @@ impl<'a> BlockRenderer<'a> {
             rule.push_str(&"─".repeat(w));
         }
         rule_spans.push(Span::styled(rule, Style::default().fg(Color::DarkGray)));
-        self.lines.push(Line::from(rule_spans));
+        self.rows.push_hard(Line::from(rule_spans), gutter);
 
         // Body rows
         for row in &table.rows {
-            emit_row(
-                &mut self.lines,
-                &mut self.links,
-                &mut is_first_table_line,
-                row,
-                false,
-            );
+            emit_row(&mut self.rows, &mut is_first_table_line, row, false);
         }
     }
 
@@ -2217,6 +2336,7 @@ impl<'a> BlockRenderer<'a> {
                 cont_prefix.clone(),
                 self.available_width,
                 false,
+                self.base_gutter(),
             );
             self.extend_wrapped(wrapped);
         }
@@ -2226,23 +2346,25 @@ impl<'a> BlockRenderer<'a> {
         self.flush_inline_line(false);
         // Trim any stray leading or trailing blank lines (shifting link segments with them).
         let is_blank = |l: &Line<'_>| l.spans.iter().all(|s| s.content.trim().is_empty());
-        let leading = self.lines.iter().take_while(|l| is_blank(l)).count();
-        if leading > 0 {
-            self.lines.drain(..leading);
-            self.links.retain(|seg| seg.line >= leading);
-            for seg in &mut self.links {
-                seg.line -= leading;
-            }
+        let leading = self.rows.lines.iter().take_while(|l| is_blank(l)).count();
+        self.rows.drain_front(leading);
+        while self.rows.last().is_some_and(is_blank) {
+            self.rows.pop_back();
         }
-        while self.lines.last().is_some_and(is_blank) {
-            self.lines.pop();
+        // A trimmed leading row may have been the first row of a wrapped logical line.
+        if let Some(first) = self.rows.meta.first_mut()
+            && first.join == RowJoin::Soft
+        {
+            first.join = RowJoin::Hard;
+            first.sep = "".into();
         }
-        let len = self.lines.len();
-        self.links.retain(|seg| seg.line < len);
+        let RowBuf { lines, meta, links } = self.rows;
+        debug_assert_eq!(lines.len(), meta.len());
         LinkedLines {
-            lines: self.lines,
-            links: self.links,
+            lines,
+            links,
             targets: std::mem::take(&mut self.inline.targets),
+            meta,
         }
     }
 }
@@ -2366,41 +2488,56 @@ fn clamp_prefix_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Span<'
 /// using grapheme-aware display widths (`Span::styled_graphemes` + `Span::width`),
 /// prepending `first_prefix` on the first visual line and `cont_prefix` on
 /// wrapped continuation lines, and dropping wrap-point whitespace cleanly.
+/// The first `hard_gutter` cells of the first row are never copied.
 fn wrap_styled_spans(
     spans: Vec<Span<'static>>,
     first_prefix: Vec<Span<'static>>,
     cont_prefix: Vec<Span<'static>>,
     available_width: usize,
     preserve_leading_indent: bool,
-) -> Vec<Line<'static>> {
+    hard_gutter: usize,
+) -> WrappedRows {
     wrap_tagged_impl(
         spans.into_iter().map(TaggedSpan::plain).collect(),
         first_prefix,
         cont_prefix,
         available_width,
         preserve_leading_indent,
+        hard_gutter,
     )
-    .0
 }
 
-/// [`wrap_styled_spans`] for ticket-link-tagged spans: returns the wrapped lines plus one
+/// [`wrap_styled_spans`] for ticket-link-tagged spans: returns the wrapped rows plus one
 /// [`LinkSeg`] (relative to the returned lines) per same-link run on each visual line.
 pub(crate) fn wrap_tagged_spans(
     spans: Vec<TaggedSpan>,
     first_prefix: Vec<Span<'static>>,
     cont_prefix: Vec<Span<'static>>,
     available_width: usize,
-) -> (Vec<Line<'static>>, Vec<LinkSeg>) {
-    wrap_tagged_impl(spans, first_prefix, cont_prefix, available_width, false)
+    hard_gutter: usize,
+) -> WrappedRows {
+    wrap_tagged_impl(
+        spans,
+        first_prefix,
+        cont_prefix,
+        available_width,
+        false,
+        hard_gutter,
+    )
 }
 
-fn wrap_tagged_impl(
+/// Wraps tagged spans and records copy metadata: row 0 is `Hard` with
+/// `gutter = min(hard_gutter, first prefix width)` and the wrapper's dropped leading
+/// whitespace as `lead`; rows 1.. are `Soft` with `gutter = cont prefix width` and the exact
+/// whitespace dropped at each break as `sep`.
+pub(crate) fn wrap_tagged_impl(
     spans: Vec<TaggedSpan>,
     first_prefix: Vec<Span<'static>>,
     cont_prefix: Vec<Span<'static>>,
     available_width: usize,
     preserve_leading_indent: bool,
-) -> (Vec<Line<'static>>, Vec<LinkSeg>) {
+    hard_gutter: usize,
+) -> WrappedRows {
     let width = available_width.max(1);
     let max_prefix = if width >= 5 {
         width - 4
@@ -2415,40 +2552,61 @@ fn wrap_tagged_impl(
     let wrapped_rows =
         wrap_styled_spans_inner(spans, first_budget, cont_budget, preserve_leading_indent);
 
-    if wrapped_rows.is_empty() {
-        return (vec![Line::from(eff_first)], Vec::new());
-    }
-
     let first_w = spans_width(&eff_first);
     let cont_w = spans_width(&eff_cont);
-    let mut segs = Vec::new();
-    let lines = wrapped_rows
-        .into_iter()
-        .enumerate()
-        .map(|(idx, row_spans)| {
-            let (mut line_spans, prefix_w) = if idx == 0 {
-                (eff_first.clone(), first_w)
-            } else {
-                (eff_cont.clone(), cont_w)
-            };
-            push_row_link_segs(&row_spans, prefix_w, idx, &mut segs);
-            for t in row_spans {
-                push_merged_span(&mut line_spans, t.span.content.as_ref(), t.span.style);
-            }
-            Line::from(line_spans)
-        })
-        .collect();
-    (lines, segs)
+    let to_u16 = |w: usize| w.min(u16::MAX as usize) as u16;
+    let hard_meta = |lead: &str| RowMeta {
+        lead: lead.into(),
+        ..RowMeta::hard(to_u16(hard_gutter.min(first_w)))
+    };
+
+    if wrapped_rows.is_empty() {
+        return WrappedRows {
+            lines: vec![Line::from(eff_first)],
+            meta: vec![hard_meta("")],
+            segs: Vec::new(),
+        };
+    }
+
+    let mut out = WrappedRows::default();
+    for (idx, row) in wrapped_rows.into_iter().enumerate() {
+        let (mut line_spans, prefix_w) = if idx == 0 {
+            (eff_first.clone(), first_w)
+        } else {
+            (eff_cont.clone(), cont_w)
+        };
+        push_row_link_segs(&row.spans, prefix_w, idx, &mut out.segs);
+        for t in row.spans {
+            push_merged_span(&mut line_spans, t.span.content.as_ref(), t.span.style);
+        }
+        out.lines.push(Line::from(line_spans));
+        out.meta.push(if idx == 0 {
+            hard_meta(&row.lead)
+        } else {
+            RowMeta::soft(to_u16(cont_w), &row.sep)
+        });
+    }
+    out
+}
+
+/// One wrapped row: its spans plus the exact source graphemes the wrapper did not render
+/// in front of it (`lead` on row 0, `sep` at a break).
+#[derive(Debug, Clone, Default)]
+struct WrappedRow {
+    spans: Vec<TaggedSpan>,
+    lead: String,
+    sep: String,
 }
 
 /// Core grapheme-aware word wrapper producing rows of styled spans bounded by
-/// `first_budget` (row 0) and `cont_budget` (rows 1..).
+/// `first_budget` (row 0) and `cont_budget` (rows 1..), recording every whitespace grapheme
+/// it drops so copying can restore the source byte-exact.
 fn wrap_styled_spans_inner(
     spans: Vec<TaggedSpan>,
     first_budget: usize,
     cont_budget: usize,
     preserve_leading_indent: bool,
-) -> Vec<Vec<TaggedSpan>> {
+) -> Vec<WrappedRow> {
     struct OwnedGrapheme {
         symbol: String,
         style: Style,
@@ -2476,8 +2634,10 @@ fn wrap_styled_spans_inner(
         return Vec::new();
     }
 
-    let mut rows: Vec<Vec<TaggedSpan>> = Vec::new();
+    let mut rows: Vec<WrappedRow> = Vec::new();
     let mut cur_spans: Vec<TaggedSpan> = Vec::new();
+    // `lead` of row 0 or `sep` of a continuation row, for the row being built.
+    let mut cur_extra = String::new();
     let mut cur_w = 0usize;
     let mut pending_ws: Vec<(String, Style, Option<usize>, usize)> = Vec::new();
     let mut pending_ws_w = 0usize;
@@ -2491,6 +2651,22 @@ fn wrap_styled_spans_inner(
             cont_budget.max(1)
         }
     };
+    let flush = |rows: &mut Vec<WrappedRow>,
+                 spans: &mut Vec<TaggedSpan>,
+                 extra: &mut String,
+                 first: bool| {
+        let extra = std::mem::take(extra);
+        let (lead, sep) = if first {
+            (extra, String::new())
+        } else {
+            (String::new(), extra)
+        };
+        rows.push(WrappedRow {
+            spans: std::mem::take(spans),
+            lead,
+            sep,
+        });
+    };
 
     let mut i = 0usize;
     while i < graphemes.len() {
@@ -2500,15 +2676,22 @@ fn wrap_styled_spans_inner(
                 i += 1;
             }
             if !seen_non_ws && preserve_leading_indent && is_first {
-                // Preserve code-block leading indentation on line 0 (clamping if wider than budget).
+                // Preserve code-block leading indentation on line 0. When it is wider than the
+                // budget, render its last `limit` cells and keep the excess as `lead`.
                 let limit = budget_for(true);
-                for g in &graphemes[start..i] {
-                    if cur_w + g.width <= limit {
-                        push_merged_tagged(&mut cur_spans, &g.symbol, g.style, g.link);
-                        cur_w += g.width;
-                    } else {
-                        break;
-                    }
+                let mut keep_from = i;
+                let mut kept_w = 0usize;
+                while keep_from > start && cur_w + kept_w + graphemes[keep_from - 1].width <= limit
+                {
+                    keep_from -= 1;
+                    kept_w += graphemes[keep_from].width;
+                }
+                for g in &graphemes[start..keep_from] {
+                    cur_extra.push_str(&g.symbol);
+                }
+                for g in &graphemes[keep_from..i] {
+                    push_merged_tagged(&mut cur_spans, &g.symbol, g.style, g.link);
+                    cur_w += g.width;
                 }
             } else if cur_w > 0 {
                 // Defer whitespace until we know the next word fits on the same line.
@@ -2516,8 +2699,13 @@ fn wrap_styled_spans_inner(
                     pending_ws.push((g.symbol.clone(), g.style, g.link, g.width));
                     pending_ws_w += g.width;
                 }
+            } else {
+                // At the start of a line (cur_w == 0): leading wrap whitespace is dropped and
+                // recorded.
+                for g in &graphemes[start..i] {
+                    cur_extra.push_str(&g.symbol);
+                }
             }
-            // Otherwise we are at the start of a line (cur_w == 0): drop leading wrap whitespace.
         } else {
             seen_non_ws = true;
             let start = i;
@@ -2542,7 +2730,9 @@ fn wrap_styled_spans_inner(
             }
 
             if cur_w == 0 && word_w <= limit {
-                pending_ws.clear();
+                for (sym, ..) in pending_ws.drain(..) {
+                    cur_extra.push_str(&sym);
+                }
                 pending_ws_w = 0;
                 for g in &graphemes[start..i] {
                     push_merged_tagged(&mut cur_spans, &g.symbol, g.style, g.link);
@@ -2553,10 +2743,13 @@ fn wrap_styled_spans_inner(
 
             // Word does not fit on the current line.
             if cur_w > 0 {
-                // Flush current line and drop `pending_ws` (no trailing/leading space at break).
-                rows.push(std::mem::take(&mut cur_spans));
+                // Flush current line; `pending_ws` (dropped at the break) becomes the next
+                // row's `sep`.
+                flush(&mut rows, &mut cur_spans, &mut cur_extra, is_first);
                 cur_w = 0;
-                pending_ws.clear();
+                for (sym, ..) in pending_ws.drain(..) {
+                    cur_extra.push_str(&sym);
+                }
                 pending_ws_w = 0;
                 is_first = false;
 
@@ -2570,13 +2763,16 @@ fn wrap_styled_spans_inner(
                 }
             }
 
-            // Single word wider than an entire line: split cleanly on grapheme boundaries.
-            pending_ws.clear();
+            // Single word wider than an entire line: split cleanly on grapheme boundaries
+            // (a mid-word split drops nothing, so its `sep` is empty).
+            for (sym, ..) in pending_ws.drain(..) {
+                cur_extra.push_str(&sym);
+            }
             pending_ws_w = 0;
             for g in &graphemes[start..i] {
                 let lim = budget_for(is_first);
                 if cur_w > 0 && cur_w + g.width > lim {
-                    rows.push(std::mem::take(&mut cur_spans));
+                    flush(&mut rows, &mut cur_spans, &mut cur_extra, is_first);
                     cur_w = 0;
                     is_first = false;
                 }
@@ -2586,8 +2782,9 @@ fn wrap_styled_spans_inner(
         }
     }
 
+    // Trailing whitespace at the end of the input is dropped (copy trims it anyway).
     if !cur_spans.is_empty() {
-        rows.push(cur_spans);
+        flush(&mut rows, &mut cur_spans, &mut cur_extra, is_first);
     }
 
     rows
@@ -3456,8 +3653,10 @@ mod tests {
         );
         assert_eq!(spans.last().unwrap().link, Some(0));
 
-        let (lines, segs) =
-            wrap_tagged_spans(spans, vec![Span::raw("> ")], vec![Span::raw("  ")], 14);
+        let WrappedRows {
+            lines, segs, meta, ..
+        } = wrap_tagged_spans(spans, vec![Span::raw("> ")], vec![Span::raw("  ")], 14, 0);
+        assert_eq!(meta[1], RowMeta::soft(2, " "));
         assert_eq!(lines_text(&lines), vec!["> NEEDS YOUR", "  INPUT T-42"]);
         assert_eq!(
             segs,
@@ -3834,6 +4033,225 @@ mod tests {
                 ]
             );
             assert!(out.links.is_empty());
+        }
+    }
+
+    // --- Copy metadata (selection) -------------------------------------------------------
+
+    use crate::tui::selection::{SelPoint, assemble, finish_text, selection_text};
+
+    fn wrap_raw(src: &str, width: usize, preserve: bool) -> WrappedRows {
+        wrap_tagged_impl(
+            vec![TaggedSpan::plain(Span::raw(src.to_string()))],
+            Vec::new(),
+            Vec::new(),
+            width,
+            preserve,
+            0,
+        )
+    }
+
+    fn sp(row: usize, col: u16) -> SelPoint {
+        SelPoint { row, col }
+    }
+
+    fn copy(w: &WrappedRows, a: SelPoint, b: SelPoint) -> String {
+        selection_text(&w.lines, &w.meta, a, b)
+    }
+
+    fn end_of(w: &WrappedRows) -> SelPoint {
+        sp(w.lines.len() - 1, u16::MAX)
+    }
+
+    /// Full-range forward and reverse copies both equal the source (trailing ws trimmed).
+    fn assert_roundtrip(src: &str, width: usize, preserve: bool) {
+        let w = wrap_raw(src, width, preserve);
+        assert_eq!(w.lines.len(), w.meta.len());
+        let expected = finish_text(src);
+        let fwd = copy(&w, sp(0, 0), end_of(&w));
+        let rev = copy(&w, end_of(&w), sp(0, 0));
+        assert_eq!(
+            fwd,
+            expected,
+            "forward {src:?} @ {width} preserve={preserve}: {:?}",
+            lines_text(&w.lines)
+        );
+        assert_eq!(
+            rev, expected,
+            "reverse {src:?} @ {width} preserve={preserve}"
+        );
+    }
+
+    #[test]
+    fn wrapped_rows_round_trip_byte_exact() {
+        // A whitespace run broken inside the run.
+        assert_roundtrip("a    b", 3, false);
+        // A pending run at the break plus continuation-leading whitespace.
+        assert_roundtrip("aaaa   bbbb    cc", 5, false);
+        // NBSP and ideographic space at a break.
+        assert_roundtrip("a\u{a0}b", 2, false);
+        assert_roundtrip("ab\u{3000}cd", 3, false);
+        // A CJK wide char at the boundary.
+        assert_roundtrip("ab漢字", 3, false);
+        // Combining marks and a ZWJ emoji.
+        assert_roundtrip("cafe\u{301} 👩\u{200d}💻 ok", 4, false);
+        // A mid-word split drops nothing.
+        let w = wrap_raw("abcdefgh", 3, false);
+        assert!(
+            w.meta[1..]
+                .iter()
+                .all(|m| m.sep.is_empty() && m.join == RowJoin::Soft)
+        );
+        assert_roundtrip("abcdefgh", 3, false);
+    }
+
+    #[test]
+    fn preserved_indent_wider_than_the_row_keeps_its_excess_as_lead() {
+        // A gutter-free raw line with a 12-space indent at width 8: 8 cells render, 4 are lead.
+        let src = format!("{}foo", " ".repeat(12));
+        let w = wrap_raw(&src, 8, true);
+        assert_eq!(&*w.meta[0].lead, "    ");
+        assert_eq!(copy(&w, sp(0, 0), end_of(&w)), src);
+        assert_eq!(copy(&w, end_of(&w), sp(0, 0)), src);
+        // A start inside the indent copies the rendered indent from there on, and no lead.
+        assert_eq!(
+            copy(&w, sp(0, 3), end_of(&w)),
+            format!("{}foo", " ".repeat(5))
+        );
+        // A single whitespace cell at col 0: lead + " " internally, nothing copied.
+        assert_eq!(assemble(&w.lines, &w.meta, sp(0, 0), sp(0, 0)), "     ");
+        assert_eq!(copy(&w, sp(0, 0), sp(0, 0)), "");
+    }
+
+    #[test]
+    fn dropped_leading_whitespace_is_lead_on_a_gutter_free_first_row() {
+        let src = "    foo bar";
+        let w = wrap_raw(src, 8, false);
+        assert_eq!(&*w.meta[0].lead, "    ");
+        assert_eq!(copy(&w, sp(0, 0), end_of(&w)), src);
+        assert_eq!(copy(&w, end_of(&w), sp(0, 0)), src);
+        assert_eq!(copy(&w, sp(0, 1), end_of(&w)), "oo bar");
+        assert_eq!(assemble(&w.lines, &w.meta, sp(0, 0), sp(0, 0)), "    f");
+    }
+
+    #[test]
+    fn gutter_rows_clamp_starts_and_only_the_first_content_cell_copies_lead() {
+        let w = wrap_tagged_impl(
+            vec![TaggedSpan::plain(Span::raw(" hi"))],
+            vec![Span::raw("  ")],
+            vec![Span::raw("  ")],
+            20,
+            false,
+            2,
+        );
+        assert_eq!(lines_text(&w.lines), vec!["  hi"]);
+        assert_eq!(w.meta[0].gutter, 2);
+        assert_eq!(copy(&w, sp(0, 0), sp(0, 9)), " hi");
+        assert_eq!(copy(&w, sp(0, 3), sp(0, 9)), "i");
+    }
+
+    #[test]
+    fn sep_is_copied_only_when_a_selection_crosses_the_break() {
+        let w = wrap_tagged_impl(
+            vec![TaggedSpan::plain(Span::raw("a    b"))],
+            vec![Span::raw("  ")],
+            vec![Span::raw("  ")],
+            4,
+            false,
+            2,
+        );
+        assert_eq!(lines_text(&w.lines), vec!["  a", "  b"]);
+        assert_eq!(copy(&w, sp(0, 2), sp(1, 2)), "a    b");
+        assert_eq!(copy(&w, sp(1, 2), sp(1, 2)), "b");
+        assert_eq!(copy(&w, sp(0, 2), sp(1, 1)), "a");
+    }
+
+    fn copy_all(out: &LinkedLines) -> String {
+        selection_text(
+            &out.lines,
+            &out.meta,
+            sp(0, 0),
+            sp(out.lines.len() - 1, u16::MAX),
+        )
+    }
+
+    #[test]
+    fn code_blocks_copy_code_without_bars_or_padding() {
+        let out = linked(
+            "```rust\nfn main() {\n\n    let long_line = 1;\n}\n```",
+            "  ",
+            14,
+        );
+        assert!(
+            lines_text(&out.lines)
+                .iter()
+                .any(|l| l.contains("│ long_line")),
+            "{:?}",
+            lines_text(&out.lines)
+        );
+        assert_eq!(
+            copy_all(&out),
+            "rust\nfn main() {\n\n    let long_line = 1;\n}"
+        );
+    }
+
+    #[test]
+    fn html_blocks_copy_losslessly() {
+        let src = "<div>\n  <p>hi</p>\n</div>";
+        let out = linked(src, "", 40);
+        assert_eq!(copy_all(&out), src);
+    }
+
+    #[test]
+    fn quotes_and_lists_keep_first_row_markers_and_drop_hanging_prefixes() {
+        let out = linked("- item one wraps here\n  - nested item", "  ", 14);
+        assert_eq!(copy_all(&out), "• item one wraps here\n  • nested item");
+        let out = linked("> quoted text that wraps", "", 12);
+        assert!(out.lines.len() > 1);
+        assert_eq!(copy_all(&out), "▎ quoted text that wraps");
+    }
+
+    #[test]
+    fn finish_trims_blank_edges_keeping_meta_and_links_aligned() {
+        let out = linked("\n\n> \n\n[T-1](ticket:T-1) text\n\n", "  ", 30);
+        assert_eq!(out.lines.len(), out.meta.len());
+        assert!(out.links.iter().all(|seg| seg.line < out.lines.len()));
+        assert_eq!(out.meta[0].join, RowJoin::Hard);
+
+        let mut a = LinkedLines::from_lines(vec![Line::from("x")]);
+        a.append(linked("one two three four", "", 6));
+        a.push_line(Line::from("y"));
+        assert_eq!(a.lines.len(), a.meta.len());
+    }
+
+    #[test]
+    fn copy_round_trip_fuzz() {
+        // Deterministic LCG over whitespace-heavy, wide, combining and ZWJ text.
+        const PIECES: [&str; 10] = [
+            "a",
+            "bc",
+            " ",
+            "  ",
+            "\u{a0}",
+            "漢",
+            "e\u{301}",
+            "👩\u{200d}💻",
+            "\u{3000}",
+            "word",
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize
+        };
+        for _ in 0..2000 {
+            let len = next() % 12;
+            let src: String = (0..len).map(|_| PIECES[next() % PIECES.len()]).collect();
+            let width = 1 + next() % 40;
+            let preserve = next() % 2 == 0;
+            assert_roundtrip(&src, width, preserve);
         }
     }
 }

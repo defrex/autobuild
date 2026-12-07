@@ -24,9 +24,13 @@ use super::composer::{
     Composer, ComposerEvent, ComposerGeometry, DirectorDraft, PendingAttachment,
 };
 use super::data::{
-    ChannelReplyState, FeedLoadTarget, LoadedVerifyReceipt, TuiChannelSummary, TuiDataSnapshot,
+    AgentStreamPos, ChannelReplyState, FeedLoadTarget, LoadedVerifyReceipt, TuiChannelSummary,
+    TuiDataSnapshot,
 };
 use super::palette::PulsePalette;
+use super::selection::{
+    self, Anchor, BlockId, FeedViewKind, SelPhase, SelectPane, SelectableHit, TextSelection,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenTab {
@@ -239,9 +243,113 @@ pub struct HitRegions {
     pub ticket_links: Vec<TicketLinkHit>,
     /// Next unused [`TicketLinkHit::group`] id in this frame.
     pub next_link_group: usize,
+    /// Every selectable text pane drawn in this frame, with all of its rows.
+    pub selectables: Vec<SelectableHit>,
+    /// Set by the renderer when the current text selection no longer validates against this
+    /// frame; [`App::sync_layout_metrics`] then cancels it.
+    pub selection_invalid: bool,
 }
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
+/// How long the copy toast stays on screen.
+pub const TOAST_LIFETIME: Duration = Duration::from_millis(1800);
+/// Minimum interval between auto-scroll steps while a drag is held past a pane edge.
+pub const AUTOSCROLL_STEP: Duration = Duration::from_millis(50);
+
+/// Which edge of a pane a held drag is auto-scrolling past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeDir {
+    Up,
+    Down,
+}
+
+/// A ticket link pressed in a selectable pane; it opens on release (Decision 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLink {
+    pub owner: LinkOwner,
+    pub ticket_id: String,
+}
+
+/// The left button press of the gesture in progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Press {
+    pub pos: Position,
+    /// The selectable pane pressed, if any.
+    pub pane: Option<SelectPane>,
+    pub epoch: u64,
+    pub anchor: Option<Anchor>,
+    pub pending_link: Option<PendingLink>,
+    /// The pointer moved at least one cell: this gesture is a drag selection.
+    pub selecting: bool,
+}
+
+/// The last plain click in a selectable pane, for double/triple-click detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClickHistory {
+    pub pane: SelectPane,
+    pub epoch: u64,
+    pub block: BlockId,
+    pub block_hash: u64,
+    pub row_in_block: u32,
+    pub at: Instant,
+    pub count: u8,
+}
+
+/// A drag held past a pane edge, scrolling one row per [`AUTOSCROLL_STEP`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Autoscroll {
+    pub pane: SelectPane,
+    pub dir: EdgeDir,
+    pub x: u16,
+    pub last: Instant,
+}
+
+/// What the bottom-right toast says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToastKind {
+    /// A successful copy of `chars` characters spanning `lines` lines.
+    Copied { chars: usize, lines: usize },
+    /// A warning (copy failed, copy delayed, selection lost).
+    Warn(String),
+}
+
+impl ToastKind {
+    pub fn copied(text: &str) -> Self {
+        Self::Copied {
+            chars: text.chars().count(),
+            lines: text.split('\n').count(),
+        }
+    }
+
+    /// The full toast text, then shorter fallbacks.
+    pub fn texts(&self) -> Vec<String> {
+        match self {
+            Self::Copied { chars, lines } => {
+                let full = if *lines > 1 {
+                    format!("✓ Copied {lines} lines")
+                } else if *chars == 1 {
+                    "✓ Copied 1 char".to_string()
+                } else {
+                    format!("✓ Copied {chars} chars")
+                };
+                vec![full, "✓ Copied".to_string()]
+            }
+            Self::Warn(msg) => vec![msg.clone()],
+        }
+    }
+
+    pub fn is_warn(&self) -> bool {
+        matches!(self, Self::Warn(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub kind: ToastKind,
+    pub expires_at: Instant,
+}
+
+pub const SELECTION_LOST: &str = "Selection lost: content changed";
 
 /// Shared empty draft returned for channels (or agent selections) with no stored draft.
 static EMPTY_COMPOSER: LazyLock<Composer> = LazyLock::new(Composer::new);
@@ -267,6 +375,11 @@ pub enum AppAction {
         path: PathBuf,
         raw: String,
         channel_id: String,
+    },
+    /// Copy a finished text selection to the clipboard (OSC 52 + local tool in live mode;
+    /// simulated headlessly).
+    CopySelection {
+        text: String,
     },
     Quit,
 }
@@ -299,6 +412,12 @@ pub struct App {
     pub loaded_agent_turn: Option<TurnRun>,
     pub loaded_agent_events: Vec<TurnStreamEvent>,
     pub loaded_agent_raw_lines: Vec<String>,
+    /// Absolute index of `loaded_agent_events[0]` in the tailed transcript.
+    pub loaded_agent_events_base: u64,
+    /// Transcript reset counter; a change invalidates every transcript anchor.
+    pub loaded_agent_epoch: u32,
+    /// Absolute line number of `loaded_agent_raw_lines[0]`.
+    pub loaded_agent_raw_start: u64,
 
     // Main screen navigation & layout state
     pub tabs_focused: bool,
@@ -386,6 +505,19 @@ pub struct App {
     /// Fixed wall-clock instant for deterministic headless renders (`--fixture
     /// --dump-frame`). `None` (the default, and always for live sessions) reads the real clock.
     pub fixed_now: Option<DateTime<Utc>>,
+    /// Fixed monotonic instant for tests (double-click windows, toast and auto-scroll
+    /// timing). `None` reads the real clock.
+    pub fixed_instant: Option<Instant>,
+
+    // Mouse text selection & copy toast
+    pub text_selection: Option<TextSelection>,
+    pub mouse_press: Option<Press>,
+    pub click_history: Option<ClickHistory>,
+    pub autoscroll: Option<Autoscroll>,
+    pub toast: Option<Toast>,
+    /// Bumped whenever the visible content is replaced (tab, channel, ticket, view toggle,
+    /// resize, transcript reset). Selections and presses from an older epoch never act.
+    pub view_epoch: u64,
 }
 
 /// Returns true when a `COLORTERM` value advertises 24-bit color (`truecolor` / `24bit`).
@@ -421,6 +553,9 @@ impl App {
             loaded_agent_turn: None,
             loaded_agent_events: Vec::new(),
             loaded_agent_raw_lines: Vec::new(),
+            loaded_agent_events_base: 0,
+            loaded_agent_epoch: 0,
+            loaded_agent_raw_start: 0,
             tabs_focused: false,
             focus: FocusPane::Builds,
             gantt_window: GanttWindow::Auto,
@@ -472,6 +607,13 @@ impl App {
             anim_elapsed: Duration::ZERO,
             pulse_palette: PulsePalette::default(),
             fixed_now: None,
+            fixed_instant: None,
+            text_selection: None,
+            mouse_press: None,
+            click_history: None,
+            autoscroll: None,
+            toast: None,
+            view_epoch: 0,
         }
     }
 
@@ -506,9 +648,19 @@ impl App {
         self.loaded_channel_build = snap.loaded_channel_build;
         self.loaded_channel_receipt = snap.loaded_channel_receipt;
         self.loaded_channel_reply_state = snap.loaded_channel_reply_state;
+        let prev_turn = self.loaded_agent_turn.as_ref().map(|t| t.id.clone());
+        let prev_epoch = self.loaded_agent_epoch;
         self.loaded_agent_turn = snap.loaded_agent_turn.clone();
         self.loaded_agent_events = snap.loaded_agent_events;
         self.loaded_agent_raw_lines = snap.loaded_agent_raw_lines;
+        self.loaded_agent_events_base = snap.loaded_agent_events_base;
+        self.loaded_agent_epoch = snap.loaded_agent_epoch;
+        self.loaded_agent_raw_start = snap.loaded_agent_raw_start;
+        if prev_turn != self.loaded_agent_turn.as_ref().map(|t| t.id.clone())
+            || prev_epoch != self.loaded_agent_epoch
+        {
+            self.bump_view_epoch();
+        }
 
         // Sticky focused agent handling: if the currently selected `@agent` stopped running
         // while Feed mode is open, keep it pinned until the user switches feeds or closes
@@ -672,6 +824,9 @@ impl App {
     /// Syncs layout-dependent bounds computed during the latest frame render so keyboard
     /// scrolling and composer cursor movement match the exact rendered viewport.
     pub fn sync_layout_metrics(&mut self, hits: &HitRegions) {
+        if hits.selection_invalid {
+            self.selection_lost();
+        }
         if let Some(geom) = &hits.composer_geometry {
             self.last_composer_width = geom.text_width;
         }
@@ -809,10 +964,20 @@ impl App {
         agent_turn: Option<TurnRun>,
         events: Vec<TurnStreamEvent>,
         raw_lines: Vec<String>,
+        pos: AgentStreamPos,
     ) {
+        let turn_changed =
+            self.loaded_agent_turn.as_ref().map(|t| &t.id) != agent_turn.as_ref().map(|t| &t.id);
+        let epoch_changed = self.loaded_agent_epoch != pos.epoch;
         self.loaded_agent_turn = agent_turn;
         self.loaded_agent_events = events;
         self.loaded_agent_raw_lines = raw_lines;
+        self.loaded_agent_events_base = pos.events_base;
+        self.loaded_agent_epoch = pos.epoch;
+        self.loaded_agent_raw_start = pos.raw_start;
+        if turn_changed || epoch_changed {
+            self.bump_view_epoch();
+        }
     }
 
     /// Returns the feed target to load/tail when the Feeds modal is open, or `None` when closed.
@@ -1164,6 +1329,7 @@ impl App {
             let next_target = FeedLoadTarget::Channel(fallback_id);
 
             if self.selected_feed != next_target {
+                self.bump_view_epoch();
                 self.selected_feed = next_target;
                 self.pinned_agent_turn = None;
                 self.loaded_channel_id = None;
@@ -1336,6 +1502,7 @@ impl App {
             return AppAction::None;
         };
         let action = self.switch_tab(ScreenTab::Issues);
+        self.bump_view_epoch();
         self.pinned_issue_id =
             (!self.ordered_issue_ids().contains(&canonical)).then(|| canonical.clone());
         self.selected_issue_id = Some(canonical);
@@ -1351,6 +1518,7 @@ impl App {
         if self.selected_issue_id.as_deref() != Some(id.as_str()) {
             self.selected_issue_id = Some(id);
             self.issue_detail_scroll = 0;
+            self.bump_view_epoch();
         }
     }
 
@@ -1365,6 +1533,9 @@ impl App {
     }
 
     fn switch_tab(&mut self, tab: ScreenTab) -> AppAction {
+        if tab != self.active_tab() {
+            self.bump_view_epoch();
+        }
         match tab {
             ScreenTab::Dashboard => {
                 let was_feeds = self.feeds_open;
@@ -1414,6 +1585,7 @@ impl App {
     }
 
     fn open_feeds_list(&mut self) {
+        self.bump_view_epoch();
         self.reconcile_selected_feed();
         self.feeds_open = true;
         self.feed_receipt_view = false;
@@ -1424,6 +1596,7 @@ impl App {
     fn open_build_feed(&mut self, slug: &str) -> bool {
         let ch_id = build_channel_id(slug);
         if self.channels.iter().any(|c| c.id == ch_id) {
+            self.bump_view_epoch();
             self.select_channel(ch_id);
             self.feeds_open = true;
             self.feed_modal_focus = FeedModalFocus::List;
@@ -1438,6 +1611,7 @@ impl App {
         // Reconcile while `feeds_open` is still true so a build that finished during Feed
         // inspection cannot become sticky on return to Build mode.
         self.reconcile_selected_build();
+        self.bump_view_epoch();
         self.feeds_open = false;
         self.feed_receipt_view = false;
         self.hovered_feed_item = None;
@@ -1481,6 +1655,9 @@ impl App {
     }
 
     pub fn select_channel(&mut self, channel_id: String) {
+        if !matches!(&self.selected_feed, FeedLoadTarget::Channel(c) if *c == channel_id) {
+            self.bump_view_epoch();
+        }
         if self.loaded_channel_id.as_deref() != Some(channel_id.as_str()) {
             self.loaded_channel_build = None;
             self.loaded_channel_receipt = None;
@@ -1494,6 +1671,12 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> AppAction {
+        // A key ends any mouse gesture, so a pressed link can never fire after it. A finished
+        // selection survives keys except Esc (which keeps its usual behaviour too).
+        self.cancel_gesture();
+        if key.code == KeyCode::Esc {
+            self.clear_selection();
+        }
         // Ctrl-C always quits cleanly, even while typing or inside modals.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
@@ -1628,6 +1811,7 @@ impl App {
             return false;
         }
         self.feed_receipt_view = !self.feed_receipt_view;
+        self.bump_view_epoch();
         self.feed_scroll = 0;
         self.feed_follow_bottom = !self.feed_receipt_view;
         true
@@ -1680,6 +1864,7 @@ impl App {
                 KeyCode::Char('r') => {
                     if matches!(self.selected_feed, FeedLoadTarget::Agent(_)) {
                         self.agent_raw_mode = !self.agent_raw_mode;
+                        self.bump_view_epoch();
                         self.feed_follow_bottom = true;
                     }
                     return AppAction::None;
@@ -2329,6 +2514,7 @@ impl App {
             FeedItem::Agent { turn_id, .. } => FeedLoadTarget::Agent(turn_id.clone()),
         };
         if self.selected_feed != next_target {
+            self.bump_view_epoch();
             self.selected_feed = next_target;
             if !matches!(&self.selected_feed, FeedLoadTarget::Agent(tid)
                 if self.pinned_agent_turn.as_ref().is_some_and(|p| p.id == *tid))
@@ -2352,6 +2538,10 @@ impl App {
     /// Handles mouse hover, click-to-focus/select, double-click build open, and scroll wheel.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, hits: &HitRegions) -> AppAction {
         let pos = Position::new(mouse.column, mouse.row);
+
+        if let Some(action) = self.selection_mouse(mouse, pos, hits) {
+            return action;
+        }
 
         // Top-level header tabs are clickable from any screen, including while typing.
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
@@ -2473,18 +2663,13 @@ impl App {
             }
             MouseEventKind::ScrollUp => {
                 if hits.briefing_pane.is_some_and(|r| r.contains(pos)) {
-                    self.briefing_scroll = self
-                        .briefing_scroll
-                        .min(hits.briefing_max_scroll)
-                        .saturating_sub(3);
+                    self.scroll_pane(&SelectPane::DashboardPinned, -3, hits.briefing_max_scroll);
                 } else if hits.director_chat_pane.is_some_and(|r| r.contains(pos)) {
-                    let base = if self.director_chat_follow_bottom {
-                        hits.director_chat_max_scroll
-                    } else {
-                        self.director_chat_scroll.min(hits.director_chat_max_scroll)
-                    };
-                    self.director_chat_follow_bottom = false;
-                    self.director_chat_scroll = base.saturating_sub(3);
+                    self.scroll_pane(
+                        &SelectPane::DashboardChat,
+                        -3,
+                        hits.director_chat_max_scroll,
+                    );
                 } else if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
                     let prev_focus = self.focus;
                     self.focus = FocusPane::Builds;
@@ -2495,20 +2680,9 @@ impl App {
             }
             MouseEventKind::ScrollDown => {
                 if hits.briefing_pane.is_some_and(|r| r.contains(pos)) {
-                    self.briefing_scroll = self
-                        .briefing_scroll
-                        .saturating_add(3)
-                        .min(hits.briefing_max_scroll);
+                    self.scroll_pane(&SelectPane::DashboardPinned, 3, hits.briefing_max_scroll);
                 } else if hits.director_chat_pane.is_some_and(|r| r.contains(pos)) {
-                    if !self.director_chat_follow_bottom {
-                        let next = self.director_chat_scroll.saturating_add(3);
-                        if next >= hits.director_chat_max_scroll {
-                            self.director_chat_scroll = hits.director_chat_max_scroll;
-                            self.director_chat_follow_bottom = true;
-                        } else {
-                            self.director_chat_scroll = next;
-                        }
-                    }
+                    self.scroll_pane(&SelectPane::DashboardChat, 3, hits.director_chat_max_scroll);
                 } else if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
                     let prev_focus = self.focus;
                     self.focus = FocusPane::Builds;
@@ -2562,10 +2736,7 @@ impl App {
                         self.select_issue(id);
                     }
                 } else if hits.issues_detail.is_some_and(|r| r.contains(pos)) {
-                    self.issue_detail_scroll = self
-                        .issue_detail_scroll
-                        .min(hits.issues_detail_max_scroll)
-                        .saturating_sub(3);
+                    self.scroll_issue_detail(-3, hits.issues_detail_max_scroll);
                 }
                 AppAction::None
             }
@@ -2575,10 +2746,7 @@ impl App {
                         self.select_issue(id);
                     }
                 } else if hits.issues_detail.is_some_and(|r| r.contains(pos)) {
-                    self.issue_detail_scroll = self
-                        .issue_detail_scroll
-                        .saturating_add(3)
-                        .min(hits.issues_detail_max_scroll);
+                    self.scroll_issue_detail(3, hits.issues_detail_max_scroll);
                 }
                 AppAction::None
             }
@@ -2669,18 +2837,17 @@ impl App {
                         return self.select_feed_item(&items[prev]);
                     }
                 } else if hits.modal_pinned_pane.is_some_and(|r| r.contains(pos)) {
-                    self.feed_pinned_scroll = self
-                        .feed_pinned_scroll
-                        .min(hits.modal_pinned_max_scroll)
-                        .saturating_sub(3);
+                    self.scroll_pane(
+                        &SelectPane::FeedPinned(String::new()),
+                        -3,
+                        hits.modal_pinned_max_scroll,
+                    );
                 } else if hits.modal_view.is_some_and(|r| r.contains(pos)) {
-                    let base = if self.feed_follow_bottom {
-                        hits.modal_view_max_scroll
-                    } else {
-                        self.feed_scroll.min(hits.modal_view_max_scroll)
-                    };
-                    self.feed_follow_bottom = false;
-                    self.feed_scroll = base.saturating_sub(3);
+                    self.scroll_pane(
+                        &SelectPane::FeedView(FeedViewKind::Channel(String::new())),
+                        -3,
+                        hits.modal_view_max_scroll,
+                    );
                 }
                 AppAction::None
             }
@@ -2693,25 +2860,512 @@ impl App {
                         return self.select_feed_item(&items[next]);
                     }
                 } else if hits.modal_pinned_pane.is_some_and(|r| r.contains(pos)) {
-                    self.feed_pinned_scroll = self
-                        .feed_pinned_scroll
-                        .saturating_add(3)
-                        .min(hits.modal_pinned_max_scroll);
-                } else if hits.modal_view.is_some_and(|r| r.contains(pos))
-                    && !self.feed_follow_bottom
-                {
-                    let next = self.feed_scroll.saturating_add(3);
-                    if next >= hits.modal_view_max_scroll {
-                        self.feed_scroll = hits.modal_view_max_scroll;
-                        self.feed_follow_bottom = true;
-                    } else {
-                        self.feed_scroll = next;
-                    }
+                    self.scroll_pane(
+                        &SelectPane::FeedPinned(String::new()),
+                        3,
+                        hits.modal_pinned_max_scroll,
+                    );
+                } else if hits.modal_view.is_some_and(|r| r.contains(pos)) {
+                    self.scroll_pane(
+                        &SelectPane::FeedView(FeedViewKind::Channel(String::new())),
+                        3,
+                        hits.modal_view_max_scroll,
+                    );
                 }
                 AppAction::None
             }
             _ => AppAction::None,
         }
+    }
+}
+
+/// Mouse text selection, copy toast, and per-pane scroll helpers shared by the wheel and
+/// drag auto-scroll.
+impl App {
+    /// The monotonic clock used for click windows, toasts and auto-scroll:
+    /// [`App::fixed_instant`] when set, otherwise the real clock.
+    pub fn instant_now(&self) -> Instant {
+        self.fixed_instant.unwrap_or_else(Instant::now)
+    }
+
+    /// Marks the visible content as replaced: selections and presses from before never act
+    /// again (a drag in progress is lost with a warning).
+    pub fn bump_view_epoch(&mut self) {
+        self.view_epoch = self.view_epoch.wrapping_add(1);
+        if self.text_selection.is_some() || self.mouse_press.is_some() {
+            self.selection_lost();
+        }
+    }
+
+    /// Ends the gesture in progress: the press, a dragging selection, and auto-scroll.
+    pub fn cancel_gesture(&mut self) {
+        self.mouse_press = None;
+        self.autoscroll = None;
+        if self
+            .text_selection
+            .as_ref()
+            .is_some_and(|s| s.phase == SelPhase::Dragging)
+        {
+            self.text_selection = None;
+        }
+    }
+
+    /// Clears a finished (copied) selection.
+    pub fn clear_selection(&mut self) {
+        if self
+            .text_selection
+            .as_ref()
+            .is_some_and(|s| matches!(s.phase, SelPhase::Done { .. }))
+        {
+            self.text_selection = None;
+        }
+    }
+
+    /// The selection no longer matches the content: cancel it, warning if a drag was live.
+    fn selection_lost(&mut self) {
+        let was_dragging = self
+            .text_selection
+            .as_ref()
+            .is_some_and(|s| s.phase == SelPhase::Dragging);
+        self.cancel_gesture();
+        self.clear_selection();
+        if was_dragging {
+            let now = self.instant_now();
+            self.show_toast(ToastKind::Warn(SELECTION_LOST.to_string()), now);
+        }
+    }
+
+    pub fn show_toast(&mut self, kind: ToastKind, now: Instant) {
+        self.toast = Some(Toast {
+            kind,
+            expires_at: now + TOAST_LIFETIME,
+        });
+    }
+
+    /// Drops the toast once its lifetime has passed.
+    pub fn expire_toast(&mut self, now: Instant) {
+        if self.toast.as_ref().is_some_and(|t| now >= t.expires_at) {
+            self.toast = None;
+        }
+    }
+
+    /// Time until the toast expires (caps the input poll so it disappears on time).
+    pub fn toast_remaining(&self, now: Instant) -> Option<Duration> {
+        self.toast
+            .as_ref()
+            .map(|t| t.expires_at.saturating_duration_since(now))
+    }
+
+    /// Headless copy: no clipboard is touched, only the success toast is shown.
+    pub fn note_copy_simulated(&mut self, text: &str) {
+        let now = self.instant_now();
+        self.show_toast(ToastKind::copied(text), now);
+    }
+
+    /// `(scroll, follow_bottom)` fields of a pane (`None` follow for panes that never follow).
+    fn pane_scroll(&self, pane: &SelectPane) -> (u16, Option<bool>) {
+        match pane {
+            SelectPane::DashboardPinned => (self.briefing_scroll, None),
+            SelectPane::DashboardChat => (
+                self.director_chat_scroll,
+                Some(self.director_chat_follow_bottom),
+            ),
+            SelectPane::IssueMeta(_) => (0, None),
+            SelectPane::IssueBody(_) => (self.issue_detail_scroll, None),
+            SelectPane::FeedView(_) => (self.feed_scroll, Some(self.feed_follow_bottom)),
+            SelectPane::FeedPinned(_) => (self.feed_pinned_scroll, None),
+        }
+    }
+
+    fn set_pane_scroll(&mut self, pane: &SelectPane, scroll: u16, follow: Option<bool>) {
+        match pane {
+            SelectPane::DashboardPinned => self.briefing_scroll = scroll,
+            SelectPane::DashboardChat => {
+                self.director_chat_scroll = scroll;
+                if let Some(f) = follow {
+                    self.director_chat_follow_bottom = f;
+                }
+            }
+            SelectPane::IssueMeta(_) => {}
+            SelectPane::IssueBody(_) => self.issue_detail_scroll = scroll,
+            SelectPane::FeedView(_) => {
+                self.feed_scroll = scroll;
+                if let Some(f) = follow {
+                    self.feed_follow_bottom = f;
+                }
+            }
+            SelectPane::FeedPinned(_) => self.feed_pinned_scroll = scroll,
+        }
+    }
+
+    /// The pane's **current** effective top row (reflecting scrolls made since the last
+    /// frame), given its `max` scroll.
+    pub fn pane_top(&self, pane: &SelectPane, max: u16) -> usize {
+        let (scroll, follow) = self.pane_scroll(pane);
+        if follow == Some(true) {
+            max as usize
+        } else {
+            scroll.min(max) as usize
+        }
+    }
+
+    /// Scrolls a pane by `delta` rows within `[0, max]`. Scrolling up stops following new
+    /// content; scrolling down to the bottom of a following pane resumes it. Shared by the
+    /// wheel and drag auto-scroll.
+    pub fn scroll_pane(&mut self, pane: &SelectPane, delta: i32, max: u16) {
+        let (scroll, follow) = self.pane_scroll(pane);
+        let n = delta.unsigned_abs().min(u16::MAX as u32) as u16;
+        match follow {
+            Some(following) => {
+                if delta < 0 {
+                    let base = if following { max } else { scroll.min(max) };
+                    self.set_pane_scroll(pane, base.saturating_sub(n), Some(false));
+                } else if delta > 0 && !following {
+                    let next = scroll.saturating_add(n);
+                    if next >= max {
+                        self.set_pane_scroll(pane, max, Some(true));
+                    } else {
+                        self.set_pane_scroll(pane, next, None);
+                    }
+                }
+            }
+            None => {
+                let base = scroll.min(max);
+                let next = if delta < 0 {
+                    base.saturating_sub(n)
+                } else {
+                    base.saturating_add(n).min(max)
+                };
+                self.set_pane_scroll(pane, next, None);
+            }
+        }
+    }
+
+    /// Wheel scrolling of the Issues detail pane.
+    fn scroll_issue_detail(&mut self, delta: i32, max: u16) {
+        self.scroll_pane(&SelectPane::IssueBody(String::new()), delta, max);
+    }
+
+    /// Stops a pane from following new content, keeping its current top (Decision 7).
+    fn pin_pane(&mut self, pane: &SelectPane, max: u16) {
+        if let (_, Some(true)) = self.pane_scroll(pane) {
+            self.set_pane_scroll(pane, max, Some(false));
+        }
+    }
+
+    /// Absolute row under screen row `y` (clamped into the pane's text rect).
+    fn point_to_row(&self, hit: &SelectableHit, y: u16) -> usize {
+        let tr = hit.text_rect;
+        let y = y.clamp(tr.y, tr.bottom().saturating_sub(1).max(tr.y));
+        self.pane_top(&hit.pane, hit.max_scroll) + (y - tr.y) as usize
+    }
+
+    fn col_at(hit: &SelectableHit, x: u16) -> u16 {
+        let tr = hit.text_rect;
+        x.clamp(tr.x, tr.right().saturating_sub(1).max(tr.x)) - tr.x
+    }
+
+    /// Validates the selection against `hits`, cancelling it when it no longer matches.
+    fn selection_still_valid(&mut self, hits: &HitRegions) -> bool {
+        let Some(sel) = &self.text_selection else {
+            return false;
+        };
+        if selection::validate(sel, &hits.selectables, self.view_epoch).is_some() {
+            return true;
+        }
+        self.selection_lost();
+        false
+    }
+
+    /// Selection handling that runs before every other mouse behaviour. `Some(action)` means
+    /// the event was consumed.
+    fn selection_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        pos: Position,
+        hits: &HitRegions,
+    ) -> Option<AppAction> {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                // The clearing rule: the next press clears any selection.
+                self.cancel_gesture();
+                self.clear_selection();
+                let Some(hit) = hits.selectables.iter().find(|h| h.pane_rect.contains(pos)) else {
+                    self.click_history = None;
+                    return None;
+                };
+                let row = self.point_to_row(hit, pos.y);
+                let anchor = hit.anchor_at(row, Self::col_at(hit, pos.x));
+                let mut press = Press {
+                    pos,
+                    pane: Some(hit.pane.clone()),
+                    epoch: self.view_epoch,
+                    anchor,
+                    pending_link: None,
+                    selecting: false,
+                };
+                if let Some(link) = hits.ticket_links.iter().find(|h| h.rect.contains(pos)) {
+                    self.tabs_focused = false;
+                    // A link from a stale frame (another screen, channel, or issue) is
+                    // consumed and ignored.
+                    if Some(&link.owner) != self.link_owner().as_ref() {
+                        return Some(AppAction::None);
+                    }
+                    press.pending_link = Some(PendingLink {
+                        owner: link.owner.clone(),
+                        ticket_id: link.ticket_id.clone(),
+                    });
+                    self.mouse_press = Some(press);
+                    return Some(AppAction::None);
+                }
+                self.mouse_press = Some(press);
+                None
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.handle_drag(pos, hits);
+                Some(AppAction::None)
+            }
+            MouseEventKind::Up(MouseButton::Left) => Some(self.handle_release(pos, hits)),
+            _ => None,
+        }
+    }
+
+    fn handle_drag(&mut self, pos: Position, hits: &HitRegions) {
+        let Some(press) = self.mouse_press.as_ref() else {
+            return;
+        };
+        let Some(pane) = press.pane.clone() else {
+            return;
+        };
+        if press.epoch != self.view_epoch {
+            self.cancel_gesture();
+            return;
+        }
+        let Some(hit) = hits.selectables.iter().find(|h| h.pane == pane) else {
+            self.cancel_gesture();
+            return;
+        };
+        if !press.selecting {
+            if pos == press.pos {
+                return;
+            }
+            let Some(anchor) = press.anchor.filter(|a| hit.resolve(a).is_some()) else {
+                self.cancel_gesture();
+                return;
+            };
+            if let Some(press) = self.mouse_press.as_mut() {
+                press.selecting = true;
+                press.pending_link = None;
+            }
+            self.click_history = None;
+            self.pin_pane(&pane, hit.max_scroll);
+            self.text_selection = Some(TextSelection {
+                pane,
+                epoch: self.view_epoch,
+                text_width: hit.text_rect.width,
+                anchor,
+                head: anchor,
+                phase: SelPhase::Dragging,
+            });
+        } else if !self.selection_still_valid(hits) {
+            return;
+        }
+        self.drag_head_to(hit, pos.x, pos.y);
+    }
+
+    /// Moves the dragging selection's head to screen `(x, y)`. Past the top or bottom edge
+    /// the pane scrolls one row, the head lands on the new edge row, and auto-scroll arms.
+    fn drag_head_to(&mut self, hit: &SelectableHit, x: u16, y: u16) {
+        let tr = hit.text_rect;
+        let dir = if y < tr.y {
+            Some(EdgeDir::Up)
+        } else if y >= tr.bottom() {
+            Some(EdgeDir::Down)
+        } else {
+            None
+        };
+        let row = match dir {
+            Some(dir) => {
+                self.edge_step(hit, dir);
+                let now = self.instant_now();
+                self.autoscroll = Some(Autoscroll {
+                    pane: hit.pane.clone(),
+                    dir,
+                    x,
+                    last: now,
+                });
+                self.edge_row(hit, dir)
+            }
+            None => {
+                self.autoscroll = None;
+                self.point_to_row(hit, y)
+            }
+        };
+        if let Some(head) = hit.anchor_at(row, Self::col_at(hit, x))
+            && let Some(sel) = self.text_selection.as_mut()
+        {
+            sel.head = head;
+        }
+    }
+
+    fn edge_step(&mut self, hit: &SelectableHit, dir: EdgeDir) {
+        let delta = if dir == EdgeDir::Up { -1 } else { 1 };
+        self.scroll_pane(&hit.pane, delta, hit.max_scroll);
+    }
+
+    fn edge_row(&self, hit: &SelectableHit, dir: EdgeDir) -> usize {
+        let top = self.pane_top(&hit.pane, hit.max_scroll);
+        match dir {
+            EdgeDir::Up => top,
+            EdgeDir::Down => top + (hit.text_rect.height as usize).saturating_sub(1),
+        }
+    }
+
+    /// One auto-scroll step while a drag is held past a pane edge (at most one per
+    /// [`AUTOSCROLL_STEP`]).
+    pub fn tick_autoscroll(&mut self, hits: &HitRegions, now: Instant) {
+        let Some(auto) = self.autoscroll.clone() else {
+            return;
+        };
+        if now.saturating_duration_since(auto.last) < AUTOSCROLL_STEP {
+            return;
+        }
+        if !self.selection_still_valid(hits) {
+            return;
+        }
+        let Some(hit) = hits.selectables.iter().find(|h| h.pane == auto.pane) else {
+            self.cancel_gesture();
+            return;
+        };
+        self.edge_step(hit, auto.dir);
+        let row = self.edge_row(hit, auto.dir);
+        if let Some(head) = hit.anchor_at(row, Self::col_at(hit, auto.x))
+            && let Some(sel) = self.text_selection.as_mut()
+        {
+            sel.head = head;
+        }
+        if let Some(a) = self.autoscroll.as_mut() {
+            a.last = now;
+        }
+    }
+
+    /// Time until the next auto-scroll step is due, while armed.
+    pub fn autoscroll_due(&self, now: Instant) -> Option<Duration> {
+        self.autoscroll
+            .as_ref()
+            .map(|a| (a.last + AUTOSCROLL_STEP).saturating_duration_since(now))
+    }
+
+    fn handle_release(&mut self, pos: Position, hits: &HitRegions) -> AppAction {
+        self.autoscroll = None;
+        let Some(press) = self.mouse_press.take() else {
+            return AppAction::None;
+        };
+        if press.selecting {
+            if !self.selection_still_valid(hits) {
+                return AppAction::None;
+            }
+            let text = self
+                .text_selection
+                .as_ref()
+                .and_then(|sel| {
+                    let hit = hits.selectables.iter().find(|h| h.pane == sel.pane)?;
+                    hit.text_between(&sel.anchor, &sel.head)
+                })
+                .unwrap_or_default();
+            return self.finish_selection(text);
+        }
+        if let Some(link) = press.pending_link {
+            self.click_history = None;
+            let still_there = hits.ticket_links.iter().any(|h| {
+                h.rect.contains(pos) && h.owner == link.owner && h.ticket_id == link.ticket_id
+            });
+            if press.epoch == self.view_epoch
+                && self.link_owner().as_ref() == Some(&link.owner)
+                && still_there
+            {
+                return self.open_ticket_link(&link.ticket_id);
+            }
+            return AppAction::None;
+        }
+        let (Some(pane), Some(anchor)) = (press.pane, press.anchor) else {
+            return AppAction::None;
+        };
+        if press.epoch != self.view_epoch {
+            self.click_history = None;
+            return AppAction::None;
+        }
+        let now = self.instant_now();
+        let count = match &self.click_history {
+            Some(h)
+                if h.pane == pane
+                    && h.epoch == press.epoch
+                    && h.block == anchor.block
+                    && h.block_hash == anchor.block_hash
+                    && h.row_in_block == anchor.row_in_block
+                    && now.saturating_duration_since(h.at) <= DOUBLE_CLICK_WINDOW =>
+            {
+                h.count % 3 + 1
+            }
+            _ => 1,
+        };
+        self.click_history = Some(ClickHistory {
+            pane: pane.clone(),
+            epoch: press.epoch,
+            block: anchor.block,
+            block_hash: anchor.block_hash,
+            row_in_block: anchor.row_in_block,
+            at: now,
+            count,
+        });
+        if count < 2 {
+            return AppAction::None;
+        }
+        let Some(hit) = hits.selectables.iter().find(|h| h.pane == pane) else {
+            return AppAction::None;
+        };
+        let Some(p) = hit.resolve(&anchor) else {
+            return AppAction::None;
+        };
+        let range = if count == 2 {
+            hit.word_at(p.row, p.col)
+        } else {
+            hit.line_at(p.row)
+        };
+        let Some((start, end)) = range else {
+            return AppAction::None;
+        };
+        let (Some(a), Some(b)) = (
+            hit.anchor_at(start.row, start.col),
+            hit.anchor_at(end.row, end.col),
+        ) else {
+            return AppAction::None;
+        };
+        let text = selection::selection_text(&hit.rows, &hit.meta, start, end);
+        self.text_selection = Some(TextSelection {
+            pane,
+            epoch: self.view_epoch,
+            text_width: hit.text_rect.width,
+            anchor: a,
+            head: b,
+            phase: SelPhase::Dragging,
+        });
+        self.finish_selection(text)
+    }
+
+    /// Ends a selection gesture: a non-empty selection stays highlighted and is copied, an
+    /// empty one is cleared.
+    fn finish_selection(&mut self, text: String) -> AppAction {
+        if text.is_empty() {
+            self.text_selection = None;
+            return AppAction::None;
+        }
+        if let Some(sel) = self.text_selection.as_mut() {
+            sel.phase = SelPhase::Done {
+                fingerprint: selection::fingerprint(&text),
+            };
+        }
+        AppAction::CopySelection { text }
     }
 }
 
@@ -2733,6 +3387,87 @@ pub fn parse_frame_size(spec: &str) -> Result<(u16, u16)> {
         bail!("frame size `{spec}` must have non-zero width and height");
     }
     Ok((width, height))
+}
+
+/// One scripted input event for headless `--keys` replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptEvent {
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+}
+
+fn left_mouse(kind: MouseEventKind, x: u16, y: u16) -> ScriptEvent {
+    ScriptEvent::Mouse(MouseEvent {
+        kind,
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+/// Parses a comma-separated `--keys` script: key tokens (see [`parse_key_sequence`]) plus
+/// mouse tokens `click:X:Y` (left press + release) and `drag:X1:Y1:X2:Y2` (press at
+/// `X1,Y1`, drag to and release at `X2,Y2`), in 0-based terminal cells.
+pub fn parse_input_script(spec: &str) -> Result<Vec<ScriptEvent>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut events = Vec::new();
+    for raw_token in trimmed.split(',') {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            bail!("empty key token in `--keys` sequence `{spec}`");
+        }
+        let lower = token.to_ascii_lowercase();
+        let coords = |rest: &str, n: usize| -> Result<Vec<u16>> {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() != n {
+                bail!("invalid mouse token `{token}`");
+            }
+            parts
+                .iter()
+                .map(|p| {
+                    p.trim()
+                        .parse::<u16>()
+                        .map_err(|_| anyhow::anyhow!("invalid coordinate in `{token}`"))
+                })
+                .collect()
+        };
+        if let Some(rest) = lower.strip_prefix("click:") {
+            let c = coords(rest, 2)?;
+            events.push(left_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                c[0],
+                c[1],
+            ));
+            events.push(left_mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                c[0],
+                c[1],
+            ));
+        } else if let Some(rest) = lower.strip_prefix("drag:") {
+            let c = coords(rest, 4)?;
+            events.push(left_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                c[0],
+                c[1],
+            ));
+            events.push(left_mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                c[2],
+                c[3],
+            ));
+            events.push(left_mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                c[2],
+                c[3],
+            ));
+        } else {
+            events.push(ScriptEvent::Key(parse_single_key(token)?));
+        }
+    }
+    Ok(events)
 }
 
 /// Parses a comma-separated sequence of key tokens (e.g. `"j,Enter,Tab,Ctrl+c"`) into [`KeyEvent`]s.
@@ -3157,6 +3892,9 @@ mod tests {
             loaded_agent_turn: None,
             loaded_agent_events: Vec::new(),
             loaded_agent_raw_lines: Vec::new(),
+            loaded_agent_events_base: 0,
+            loaded_agent_epoch: 0,
+            loaded_agent_raw_start: 0,
         }
     }
 
