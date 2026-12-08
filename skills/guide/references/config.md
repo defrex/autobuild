@@ -227,17 +227,18 @@ A full envelope:
 
 | Event | `title` | `data` |
 |---|---|---|
-| `message.*` | ``lead:login-fix posted in #build-login-fix`` | ``{"message_id":7,"channel":"build-login-fix","thread_id":null,"author":"lead:login-fix","mentions":["director"],"created_at":"2026-12-08T10:00:00.000Z","body":"…","body_truncated":false}`` |
+| `message.*` | ``lead:login-fix posted in #build-login-fix`` | ``{"message_id":7,"channel":"build-login-fix","thread_id":null,"author":"lead:login-fix","mentions":["director"],"created_at":"2026-12-08T10:00:00.792867787+00:00","body":"…","body_truncated":false}`` |
 | `briefing.*` | `Briefing needs your input` / `Briefing updated` / `Briefing cleared` | ``{"text":"NEEDS YOUR INPUT\n1. Approve login-fix","had_text":true}`` |
 | `build.started` | ``Build `login-fix` started`` | ``{"status":"active","stage":"planning","summary":"","blocked_reason":null}`` |
 | `build.stage_changed` | ``Build `login-fix` stage planning → coding`` | ``{"from":"planning","to":"coding","status":"active","prev_status":"active","summary":"…"}`` |
 | `build.<status>` | ``Build `login-fix` merged`` (also `aborted`, `blocked`), ``Build `login-fix` is waiting`` (also `is active`, `is ready to merge`) | ``{"from":"active","to":"waiting","stage":"coding","prev_stage":"coding","summary":"…","blocked_reason":null}`` |
-| `build.orphaned` | ``Build `login-fix` looks orphaned`` | ``{"status":"active","stage":"coding","last_post_at":"2026-12-08T09:12:00.000Z","last_post_author":"lead:login-fix"}`` |
+| `build.orphaned` | ``Build `login-fix` looks orphaned`` | ``{"status":"active","stage":"coding","last_post_at":"2026-12-08T09:12:00.413052911+00:00","last_post_author":"lead:login-fix"}`` |
 | `director.failover` | `Director failing over to its fallback runner` | ``{"turn_id":"trn_1","status":"exit 3","runner":{"runner":"claude","model":null,"args":[]},"fallback":{"runner":"codex","model":"gpt-6.1-sol","args":[]},"cooldown_seconds":1800}`` |
-| `director.gave_up` | `Director gave up after failing` | ``{"turn_id":"trn_1","status":"exit 3","runner":{"runner":"codex","model":null,"args":[]},"fallback_attempt":true,"cooldown_seconds":1800,"retry_at":"2026-12-08T10:30:00Z"}`` |
+| `director.gave_up` | `Director gave up after failing` | ``{"turn_id":"trn_1","status":"exit 3","runner":{"runner":"codex","model":null,"args":[]},"fallback_attempt":true,"cooldown_seconds":1800,"retry_at":"2026-12-08T10:30:00.792867787+00:00"}`` |
 
 - `body` keeps the first 65 536 characters; `body_truncated` says whether more existed.
 - `mentions` is an array; `thread_id` is `null` for a top-level post.
+- Only the envelope `at` is normalized to milliseconds with `Z`; timestamps inside `data` (`created_at`, `last_post_at`, `retry_at`) are copied verbatim from the Board, so parse them as general RFC 3339.
 
 ### Execution
 
