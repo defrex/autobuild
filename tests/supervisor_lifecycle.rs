@@ -2362,3 +2362,205 @@ fn startup_without_a_skills_tree_posts_no_skill_upgrade_notice() {
     );
     assert_eq!(skill_upgrade_notices(&root), (vec![], 0));
 }
+
+/// #1592: a resumed coordinator's continuation prompt carries a fresh `## Pending Timers`
+/// snapshot: listed while a timer is pending, gone after it is cancelled. Three supervisor
+/// cycles: fresh turn (interrupted) → resumed turn #1 sees the timer (interrupted again) →
+/// resumed turn #2, after the cancel, does not.
+#[cfg(target_os = "linux")]
+fn resumed_prompt_lists_then_drops_pending_timers(lead: bool) {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    let d = side.path().display().to_string();
+    let script = side.path().join("fake-resume.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 143' TERM\n\
+             if [ -n \"$AB_RESUME_SESSION_ID\" ]; then\n\
+               n=$(( $(cat {d}/count 2>/dev/null || echo 0) + 1 ))\n\
+               echo $n > {d}/count.tmp && mv {d}/count.tmp {d}/count\n\
+               cat > {d}/resumed-$n.prompt\n\
+               echo \"$AB_RESUME_SESSION_ID $AB_RESUME_FROM_TURN_ID $AB_TURN_ID\" > {d}/resumed.tmp && mv {d}/resumed.tmp {d}/resumed-$n.env\n\
+               if [ -f {d}/hang ]; then\n\
+                 echo 'ab-session-id: S1'\n\
+                 sleep 1000 &\n\
+                 wait\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             cat >/dev/null\n\
+             echo 'ab-session-id: S1'\n\
+             echo \"$$\" > {d}/fresh.tmp && mv {d}/fresh.tmp {d}/fresh.ready\n\
+             sleep 1000 &\nwait\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let runner = format!("cmd+resume:{}", script.display());
+    let config = if lead {
+        format!(
+            "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"{runner}\"\n"
+        )
+    } else {
+        format!(
+            "base_branch = \"main-v2\"\n\n[director]\nrunner = \"{runner}\"\nhealth_check_interval_seconds = 0\n\n[runtime]\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"sh:cat >/dev/null\"\n"
+        )
+    };
+    init_repo(&root, &config);
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let (actor, channel, note) = if lead {
+        let ticket = director
+            .ticket_create("Timers", "resume timers", "ready", None)
+            .unwrap();
+        director
+            .build_start(&ticket.id, Some("tres"), None)
+            .unwrap();
+        ("lead:tres", "build-tres", "check CI")
+    } else {
+        user.msg_post("general", "hello director", None, &[])
+            .unwrap();
+        ("director", "escalations", "proceed unless vetoed")
+    };
+    let wake_channel = if lead { "build-tres" } else { "general" };
+    let db = board_db_path(&root);
+
+    let run_supervisor = |root: std::path::PathBuf| {
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+            tx.send(sup.shutdown_signal()).unwrap();
+            sup.run()
+        });
+        (rx.recv().unwrap(), handle)
+    };
+    let wait_session = |turn_id: Option<&str>| -> String {
+        let t0 = Instant::now();
+        loop {
+            let b = Board::open_and_init(&db).unwrap();
+            let row: Option<(String, Option<String>)> = match turn_id {
+                None => b
+                    .conn()
+                    .query_row(
+                        "SELECT id, runner_session_id FROM turn_runs WHERE actor = ?1 ORDER BY rowid LIMIT 1",
+                        [actor],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok(),
+                Some(id) => b
+                    .conn()
+                    .query_row(
+                        "SELECT id, runner_session_id FROM turn_runs WHERE id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok(),
+            };
+            if let Some((id, Some(s))) = row {
+                assert_eq!(s, "S1");
+                return id;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "session never captured for {turn_id:?}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let read_env = |n: u32| -> Vec<String> {
+        wait_for(
+            &side.path().join(format!("resumed-{n}.env")),
+            Duration::from_secs(30),
+        )
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+    };
+
+    // Cycle 1: fresh turn captures S1; shutdown interrupts it.
+    let (signal, handle) = run_supervisor(root.clone());
+    wait_for(&side.path().join("fresh.ready"), Duration::from_secs(30));
+    let first_turn = wait_session(None);
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+
+    // Offline: arm a timer; the next resumed turn hangs so it can be interrupted again.
+    fs::write(side.path().join("hang"), "").unwrap();
+    let me = Service::for_repo(root.clone(), actor.into(), None).unwrap();
+    let timer = me.timer_set(3600, note, Some(channel), None).unwrap();
+    assert_eq!(timer.target, actor);
+
+    // Cycle 2: the continuation lists the pending timer.
+    let (signal, handle) = run_supervisor(root.clone());
+    let env = read_env(1);
+    assert_eq!(env[0], "S1");
+    assert_eq!(
+        env[1], first_turn,
+        "AB_RESUME_FROM_TURN_ID = interrupted turn"
+    );
+    let second_turn = env[2].clone();
+    let prompt = fs::read_to_string(side.path().join("resumed-1.prompt")).unwrap();
+    assert!(prompt.contains("session resumed"), "{prompt}");
+    assert!(prompt.contains("## Pending Timers"), "{prompt}");
+    assert!(prompt.contains(&format!("`{}`", timer.id)), "{prompt}");
+    assert!(prompt.contains(&timer.fire_at), "{prompt}");
+    assert!(prompt.contains(&format!("`#{channel}`")), "{prompt}");
+    assert!(prompt.contains(note), "{prompt}");
+    wait_session(Some(&second_turn));
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+
+    // Offline: cancel the timer and stop hanging; post a fresh wake for good measure.
+    fs::remove_file(side.path().join("hang")).unwrap();
+    assert!(me.timer_cancel(&timer.id).unwrap());
+    user.msg_post(wake_channel, "any update?", None, &[])
+        .unwrap();
+
+    // Cycle 3: the next continuation carries no Pending Timers section.
+    let (signal, handle) = run_supervisor(root.clone());
+    let env = read_env(2);
+    assert_eq!(env[0], "S1");
+    assert_eq!(env[1], second_turn, "AB_RESUME_FROM_TURN_ID = second turn");
+    let prompt = fs::read_to_string(side.path().join("resumed-2.prompt")).unwrap();
+    assert!(prompt.contains("session resumed"), "{prompt}");
+    assert!(!prompt.contains("## Pending Timers"), "{prompt}");
+    assert!(!prompt.contains(&timer.id), "{prompt}");
+    let t0 = Instant::now();
+    loop {
+        let b = Board::open_and_init(&db).unwrap();
+        let row: (Option<String>, Option<String>) = b
+            .conn()
+            .query_row(
+                "SELECT resumed_from_turn_id, outcome FROM turn_runs WHERE id = ?1",
+                [&env[2]],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        if row.1.is_some() {
+            assert_eq!(row.0.as_deref(), Some(second_turn.as_str()));
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "third turn never completed"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resumed_lead_prompt_lists_then_drops_pending_timers() {
+    resumed_prompt_lists_then_drops_pending_timers(true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resumed_director_prompt_lists_then_drops_pending_timers() {
+    resumed_prompt_lists_then_drops_pending_timers(false);
+}
