@@ -32,7 +32,7 @@ Repo-wide overrides route every build at once. Neither the Director nor a Build 
 
 1. **Per-spawn overrides.** `ab spawn <role> [--runner <spec>] [--model <model>] [--arg <arg>]...` routes one specialist job. The request is persisted on `specialist_jobs.spawn_override` and folded at every launch of that job and its successors.
 2. **Per-build overrides.** `ab runner override --build <slug> <scope> [--runner] [--model] [--arg]... [--ttl] [--reason]` routes one build without touching its siblings. The scope is `default` or a non-Director role (`lead` included). `director` is repo-wide only. Rows live in `build_runner_overrides`.
-3. **Precedence.** Highest first: per-spawn → per-build role → per-build default → repo-wide role → repo-wide default → `autobuild.toml`. It is implemented as a fold, lowest layer first:
+3. **Precedence.** Highest first: per-spawn → per-build role → per-build default → repo-wide role → repo-wide default → config (`.autobuild/local.toml` merged over `autobuild.toml`, runtime.md §6). It is implemented as a fold, lowest layer first:
    1. The repo-wide first match (`<role>` then `default`) applies **wholesale**, unchanged from the original decision.
    2. The per-build `default` row, then the per-build `<role>` row, then the per-spawn request each apply **partially** (rule 4).
 
