@@ -31,6 +31,8 @@ pub struct Config {
     pub commands: CommandsConfig,
     pub verify: VerifyConfig,
     pub roles: BTreeMap<String, RoleConfig>,
+    /// `[hooks.<name>]` command hooks (runtime.md §1 "Command hooks").
+    pub hooks: BTreeMap<String, HookConfig>,
 }
 
 impl Default for Config {
@@ -70,9 +72,53 @@ impl Default for Config {
             commands: CommandsConfig::default(),
             verify: VerifyConfig::default(),
             roles,
+            hooks: BTreeMap::new(),
         }
     }
 }
+
+/// Maximum number of `[hooks.<name>]` tables.
+pub const MAX_HOOKS: usize = 32;
+/// Default `[hooks.<name>].timeout_seconds`.
+pub const DEFAULT_HOOK_TIMEOUT_SECONDS: u64 = 30;
+/// Maximum `[hooks.<name>].timeout_seconds`.
+pub const MAX_HOOK_TIMEOUT_SECONDS: u64 = 3600;
+
+/// One `[hooks.<name>]` table: an observe-only command run once per matching Board event, with
+/// the event's JSON envelope on stdin (runtime.md §1 "Command hooks").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HookConfig {
+    /// Run as `sh -lc <command>` in the main checkout; required when enabled.
+    pub command: Option<String>,
+    /// Event globs; `None` selects the default attention filter.
+    pub events: Option<Vec<String>>,
+    pub timeout_seconds: u64,
+    pub enabled: bool,
+}
+
+impl Default for HookConfig {
+    fn default() -> Self {
+        Self {
+            command: None,
+            events: None,
+            timeout_seconds: DEFAULT_HOOK_TIMEOUT_SECONDS,
+            enabled: true,
+        }
+    }
+}
+
+/// Whether `name` is a valid hook name (`^[A-Za-z0-9_-]{1,64}$`).
+pub fn is_valid_hook_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Error for a `url` / `secret_env` hook key (either file).
+const URL_HOOKS_UNSUPPORTED: &str = "url hooks are not supported yet";
+const URL_HOOKS_HINT: &str = "wrap delivery in a `command` (e.g. `curl …`) or remove the hook";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -390,7 +436,9 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "commands",
     "verify",
     "roles",
+    "hooks",
 ];
+const KNOWN_HOOK_KEYS: &[&str] = &["command", "events", "timeout_seconds", "enabled"];
 const KNOWN_DIRECTOR_KEYS: &[&str] = &[
     "mode",
     "runner",
@@ -487,8 +535,7 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
 }
 
 /// [`config_warnings_from_bytes`] attributed to `file`. With [`LOCAL_CONFIG_LABEL`] the bytes are
-/// read as a `.autobuild/local.toml` layer: `[hooks]` gets the reserved-namespace notice, and
-/// committed-only checks (such as `[tickets].scope_label` advisories) are skipped because those
+/// read as a `.autobuild/local.toml` layer: committed-only checks (such as `[tickets].scope_label` advisories) are skipped because those
 /// keys are hard errors there.
 fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
     let local = file == LOCAL_CONFIG_LABEL;
@@ -506,16 +553,6 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
     let mut seen = HashSet::new();
 
     for (key, value) in sorted_table_entries(root) {
-        if local && LOCAL_RESERVED_NAMESPACES.iter().any(|ns| ns[0] == key) {
-            push_unique_warning(
-                &mut warnings,
-                &mut seen,
-                format!(
-                    "`[{key}]` in {file} is reserved for {key} settings that are not supported yet; ignored"
-                ),
-            );
-            continue;
-        }
         if !KNOWN_TOP_LEVEL_KEYS.contains(&key) {
             let msg = match key {
                 "baseBranch" => {
@@ -774,6 +811,30 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                     push_unique_warning(&mut warnings, &mut seen, msg);
                 }
             }
+            "hooks" => {
+                for (name, hook_val) in sorted_table_entries(section) {
+                    let Some(hook_table) = hook_val.as_table() else {
+                        continue;
+                    };
+                    for (field, _) in sorted_table_entries(hook_table) {
+                        if KNOWN_HOOK_KEYS.contains(&field) {
+                            continue;
+                        }
+                        // `url` / `secret_env` are hard errors (see `Config::from_toml_bytes`).
+                        let msg = match field {
+                            "url" | "secret_env" => continue,
+                            "timeoutSeconds" => format!(
+                                "unknown key `hooks.{name}.timeoutSeconds` in {file} (1.x); use `timeout_seconds`"
+                            ),
+                            "secretEnv" => format!(
+                                "unknown key `hooks.{name}.secretEnv` in {file} (1.x); {URL_HOOKS_UNSUPPORTED}, {URL_HOOKS_HINT}"
+                            ),
+                            other => format!("unknown key `hooks.{name}.{other}` in {file}"),
+                        };
+                        push_unique_warning(&mut warnings, &mut seen, msg);
+                    }
+                }
+            }
             "roles" => {
                 for (role, role_val) in sorted_table_entries(section) {
                     if !KNOWN_ROLE_KEYS.contains(&role) {
@@ -1003,12 +1064,11 @@ const CONFIG_KEY_RULES: &[KeyRule] = &[
     key_rule!(Local, "roles", *, "runner"),
     key_rule!(Local, "roles", *, "model"),
     key_rule!(Local, "roles", *, "args"),
+    key_rule!(Local, "hooks", *, "command"),
+    key_rule!(Local, "hooks", *, "events"),
+    key_rule!(Local, "hooks", *, "timeout_seconds"),
+    key_rule!(Local, "hooks", *, "enabled"),
 ];
-
-/// Namespaces reserved for future local settings: accepted in `.autobuild/local.toml`, warned and
-/// dropped before the merge. `hooks` waits on #1569, which must replace this reservation with
-/// explicit `CONFIG_KEY_RULES` entries.
-const LOCAL_RESERVED_NAMESPACES: &[&[&str]] = &[&["hooks"]];
 
 /// 1.x migration hints for rejected local keys, matched by segment prefix (descendants inherit
 /// them): `(path, prefix, hint)` renders as ` (<prefix>; <hint>)`.
@@ -1053,6 +1113,26 @@ const LOCAL_1X_HINTS: &[(&[Seg], &str, &str)] = &[
         "1.x",
         ROLE_ACCOUNT_1X_HINT,
     ),
+    (
+        &[Seg::Key("hooks"), Seg::AnyKey, Seg::Key("url")],
+        URL_HOOKS_UNSUPPORTED,
+        URL_HOOKS_HINT,
+    ),
+    (
+        &[Seg::Key("hooks"), Seg::AnyKey, Seg::Key("secret_env")],
+        URL_HOOKS_UNSUPPORTED,
+        URL_HOOKS_HINT,
+    ),
+    (
+        &[Seg::Key("hooks"), Seg::AnyKey, Seg::Key("timeoutSeconds")],
+        "1.x",
+        "use `timeout_seconds`",
+    ),
+    (
+        &[Seg::Key("hooks"), Seg::AnyKey, Seg::Key("secretEnv")],
+        "1.x",
+        "url hooks are not supported yet; wrap delivery in a `command` (e.g. `curl …`) or remove the hook",
+    ),
 ];
 
 fn rule_matches(rule: &[Seg], path: &[String]) -> bool {
@@ -1062,12 +1142,6 @@ fn rule_matches(rule: &[Seg], path: &[String]) -> bool {
 /// `path` is a strict segment-prefix of `rule` (an interior table leading to classified leaves).
 fn rule_has_strict_prefix(rule: &[Seg], path: &[String]) -> bool {
     path.len() < rule.len() && rule.iter().zip(path).all(|(seg, key)| seg.matches(key))
-}
-
-fn is_reserved_local_path(path: &[String]) -> bool {
-    LOCAL_RESERVED_NAMESPACES
-        .iter()
-        .any(|ns| path.len() >= ns.len() && ns.iter().zip(path).all(|(a, b)| *a == b.as_str()))
 }
 
 /// Renders a key path, TOML-quoting any segment that is not a bare key (so a quoted
@@ -1143,8 +1217,8 @@ fn local_1x_hint(path: &[String]) -> String {
 }
 
 /// Validates a parsed `.autobuild/local.toml` against `rules` (default-deny) and returns the
-/// overlay to merge: only `Local` leaves and the interior tables leading to them. Reserved
-/// namespaces and `Inert` keys are dropped; anything else is a violation, and all violations are
+/// overlay to merge: only `Local` leaves and the interior tables leading to them. `Inert` keys
+/// are dropped; anything else is a violation, and all violations are
 /// reported together, sorted by path.
 fn check_local_table(local: &toml::Table, rules: &[KeyRule]) -> Result<toml::Table> {
     let mut violations: Vec<(String, String)> = Vec::new();
@@ -1168,9 +1242,7 @@ fn walk_local_table(
     let mut overlay = toml::Table::new();
     for (key, value) in sorted_table_entries(table) {
         path.push(key.to_string());
-        if is_reserved_local_path(path) {
-            // Warned by the warnings pass; never merged.
-        } else if let Some(rule) = rules.iter().find(|r| rule_matches(r.path, path)) {
+        if let Some(rule) = rules.iter().find(|r| rule_matches(r.path, path)) {
             match rule.layer {
                 KeyLayer::Local => {
                     overlay.insert(key.to_string(), value.clone());
@@ -1455,6 +1527,25 @@ fn scalar_forge_hint(v: &str) -> String {
     }
 }
 
+/// `url` / `secret_env` under `[hooks.<name>]` are hard errors: a notification hook must never go
+/// missing silently.
+fn reject_unsupported_hook_keys(root: &toml::Table, file: &str) -> Result<()> {
+    let Some(hooks) = root.get("hooks").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for (name, hook) in sorted_table_entries(hooks) {
+        let Some(hook) = hook.as_table() else {
+            continue;
+        };
+        for key in ["url", "secret_env"] {
+            if hook.contains_key(key) {
+                bail!("{file}: `hooks.{name}.{key}`: {URL_HOOKS_UNSUPPORTED}; {URL_HOOKS_HINT}");
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     pub(crate) fn from_toml_bytes(bytes: &[u8], path: &Path) -> Result<Self> {
         let raw = std::str::from_utf8(bytes)
@@ -1472,6 +1563,9 @@ impl Config {
                 return Err(err).with_context(|| format!("failed to parse {}", path.display()));
             }
         };
+        if let Ok(toml::Value::Table(t)) = raw.parse::<toml::Value>() {
+            reject_unsupported_hook_keys(&t, &path.display().to_string())?;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1649,7 +1743,57 @@ impl Config {
             );
         }
         self.validate_forge(file)?;
+        self.validate_hooks(file)?;
 
+        Ok(())
+    }
+
+    fn validate_hooks(&self, file: &str) -> Result<()> {
+        if self.hooks.len() > MAX_HOOKS {
+            bail!(
+                "{file}: at most {MAX_HOOKS} [hooks.<name>] tables are supported (got {})",
+                self.hooks.len()
+            );
+        }
+        for (name, hook) in &self.hooks {
+            if !is_valid_hook_name(name) {
+                bail!(
+                    "{file}: invalid hook name `{name}` (use 1-64 ASCII letters, digits, `_` or `-`)"
+                );
+            }
+            if let Some(cmd) = &hook.command
+                && cmd.trim().is_empty()
+            {
+                bail!("{file}: hooks.{name}.command must not be blank");
+            }
+            if hook.enabled && hook.command.is_none() {
+                bail!("{file}: hooks.{name}.command is required (or set `enabled = false`)");
+            }
+            if hook.timeout_seconds == 0 || hook.timeout_seconds > MAX_HOOK_TIMEOUT_SECONDS {
+                bail!(
+                    "{file}: hooks.{name}.timeout_seconds must be in 1..={MAX_HOOK_TIMEOUT_SECONDS} (got {})",
+                    hook.timeout_seconds
+                );
+            }
+            if let Some(events) = &hook.events {
+                if events.is_empty() {
+                    bail!(
+                        "{file}: hooks.{name}.events must not be empty (omit it for the default filter, or set enabled = false)"
+                    );
+                }
+                for glob in events {
+                    if glob.trim().is_empty() {
+                        bail!("{file}: hooks.{name}.events entries must not be blank");
+                    }
+                    if !crate::hooks::events::glob_matches_catalog(glob) {
+                        bail!(
+                            "{file}: hooks.{name}.events entry `{glob}` matches no event (known events: {})",
+                            crate::hooks::events::HOOK_EVENT_CATALOG.join(", ")
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2156,6 +2300,15 @@ mod tests {
                 commands: vec!["cargo fmt --check".to_string(), "cargo test".to_string()],
             },
             roles,
+            hooks: BTreeMap::from([(
+                "notify".to_string(),
+                HookConfig {
+                    command: Some("./notify.sh".to_string()),
+                    events: Some(vec!["build.merged".to_string()]),
+                    timeout_seconds: 10,
+                    enabled: true,
+                },
+            )]),
         };
         let serialized = toml::to_string(&full).expect("serialize full Config");
         assert_eq!(
@@ -3105,11 +3258,24 @@ health_check_interval_seconds = 60
                     args: Some(vec!["--role".to_string()]),
                 },
             )]),
+            hooks: BTreeMap::from([(
+                "notify".to_string(),
+                HookConfig {
+                    command: Some("./notify.sh".to_string()),
+                    events: Some(vec!["build.*".to_string()]),
+                    timeout_seconds: 9,
+                    enabled: false,
+                },
+            )]),
         }
     }
 
     /// Map-key slots normalized to `*` when comparing schema paths with rule paths.
-    const MAP_KEY_SLOTS: &[&[&str]] = &[&["roles"], &["tickets", "github", "state_labels"]];
+    const MAP_KEY_SLOTS: &[&[&str]] = &[
+        &["roles"],
+        &["tickets", "github", "state_labels"],
+        &["hooks"],
+    ];
 
     /// Leaf paths (real segments) and values of a serialized table; arrays are leaf values.
     fn schema_leaves(
@@ -3559,7 +3725,7 @@ runner = "codex"
     }
 
     #[test]
-    fn local_inert_and_reserved_warn_with_attribution() {
+    fn local_inert_warn_with_attribution() {
         let base = "[roles.default]\nrunner = \"claude\"\n[ui]\nweb = true\n";
         let local = r#"
 [roles.foo]
@@ -3571,13 +3737,10 @@ runner = "codex"
 [ui]
 web = true
 enabled = true
-
-[hooks.pre_merge]
-run = "x"
 "#;
         let src = layers(Some(base), Some(local));
         let cfg = Config::from_sources(&src).unwrap();
-        // Inert `[ui]` keys and the reserved `[hooks]` never reach the effective config...
+        // Inert `[ui]` keys never reach the effective config...
         assert_eq!(cfg.ui, UiConfig::default());
         assert_eq!(cfg, {
             let mut expected = parse_cfg(base).unwrap();
@@ -3601,7 +3764,7 @@ run = "x"
         assert_eq!(base_warnings, vec![removed_web_ui_key_notice("web")]);
         assert_eq!(&warnings[..base_warnings.len()], &base_warnings[..]);
         let local_warnings = &warnings[base_warnings.len()..];
-        assert_eq!(local_warnings.len(), 5, "{local_warnings:#?}");
+        assert_eq!(local_warnings.len(), 4, "{local_warnings:#?}");
         for warning in local_warnings {
             assert!(warning.contains(".autobuild/local.toml"), "{warning}");
             assert!(!warning.contains("in autobuild.toml"), "{warning}");
@@ -3609,7 +3772,6 @@ run = "x"
         for must in [
             "unknown role `roles.foo` in .autobuild/local.toml",
             "unknown role `roles.plan-review` in .autobuild/local.toml (1.x); use `[roles.plan-reviewer]`",
-            "`[hooks]` in .autobuild/local.toml is reserved",
             "remove it from .autobuild/local.toml",
             "(in .autobuild/local.toml)",
         ] {
@@ -3704,12 +3866,6 @@ run = "x"
                 "Inert rule is a live setting: {path:?}"
             );
         }
-        for path in &schema {
-            assert!(
-                !is_reserved_local_path(path),
-                "{path:?} lies under a reserved namespace; replace the reservation with explicit rules"
-            );
-        }
         // Rules are unique.
         let mut all: Vec<Vec<String>> = CONFIG_KEY_RULES
             .iter()
@@ -3739,6 +3895,7 @@ run = "x"
             (&["verify"], KNOWN_VERIFY_KEYS),
             (&["roles"], KNOWN_ROLE_KEYS),
             (&["roles", "coder"], KNOWN_ROLE_FIELD_KEYS),
+            (&["hooks", "notify"], KNOWN_HOOK_KEYS),
         ];
         for (parent, keys) in lists {
             for key in *keys {
@@ -3784,10 +3941,9 @@ run = "x"
         assert_eq!(check_local_table(&local, &local_rules).unwrap(), local);
 
         // The overlay never carries a non-Local leaf, so serde never sees one.
-        let mixed: toml::Table = toml::from_str(
-            "[runtime]\nmax_concurrent_turns = 2\nold = 1\n[hooks.x]\ny = 1\n[ui]\nweb = true\n",
-        )
-        .unwrap();
+        let mixed: toml::Table =
+            toml::from_str("[runtime]\nmax_concurrent_turns = 2\nold = 1\n[ui]\nweb = true\n")
+                .unwrap();
         let rules = [
             key_rule!(Local, "runtime", "max_concurrent_turns"),
             key_rule!(Inert, "runtime", "old"),
@@ -3797,5 +3953,170 @@ run = "x"
         let expected: toml::Table =
             toml::from_str("[runtime]\nmax_concurrent_turns = 2\n").unwrap();
         assert_eq!(overlay, expected);
+    }
+
+    // ---- Command hooks (`[hooks.<name>]`) -------------------------------------------------
+
+    #[test]
+    fn hook_defaults() {
+        let cfg = parse_cfg("[hooks.notify]\ncommand = \"./n.sh\"\n").unwrap();
+        let hook = &cfg.hooks["notify"];
+        assert_eq!(hook.command.as_deref(), Some("./n.sh"));
+        assert_eq!(hook.events, None);
+        assert_eq!(hook.timeout_seconds, DEFAULT_HOOK_TIMEOUT_SECONDS);
+        assert!(hook.enabled);
+        assert!(parse_cfg("").unwrap().hooks.is_empty());
+        // A disabled hook needs no command.
+        let cfg = parse_cfg("[hooks.off]\nenabled = false\n").unwrap();
+        assert!(!cfg.hooks["off"].enabled);
+        assert!(config_warnings_from_bytes(b"[hooks.n]\ncommand = \"x\"\nevents = [\"*\"]\ntimeout_seconds = 5\nenabled = true\n").is_empty());
+    }
+
+    #[test]
+    fn hook_validation_errors() {
+        let many: String = (0..=MAX_HOOKS)
+            .map(|i| format!("[hooks.h{i}]\ncommand = \"x\"\n"))
+            .collect();
+        for (raw, needle) in [
+            (
+                "[hooks.n]\ncommand = \"  \"\n",
+                "hooks.n.command must not be blank",
+            ),
+            (
+                "[hooks.n]\nevents = [\"*\"]\n",
+                "hooks.n.command is required",
+            ),
+            (
+                "[hooks.n]\ncommand = \"x\"\ntimeout_seconds = 0\n",
+                "hooks.n.timeout_seconds must be in 1..=3600",
+            ),
+            (
+                "[hooks.n]\ncommand = \"x\"\ntimeout_seconds = 3601\n",
+                "hooks.n.timeout_seconds must be in 1..=3600",
+            ),
+            (
+                "[hooks.\"bad name\"]\ncommand = \"x\"\n",
+                "invalid hook name `bad name`",
+            ),
+            (
+                &format!("[hooks.{}]\ncommand = \"x\"\n", "a".repeat(65)),
+                "invalid hook name",
+            ),
+            (many.as_str(), "at most 32 [hooks.<name>] tables"),
+            (
+                "[hooks.n]\ncommand = \"x\"\nevents = []\n",
+                "omit it for the default filter, or set enabled = false",
+            ),
+            (
+                "[hooks.n]\ncommand = \"x\"\nevents = [\" \"]\n",
+                "hooks.n.events entries must not be blank",
+            ),
+            (
+                "[hooks.n]\ncommand = \"x\"\nevents = [\"build.merge\"]\n",
+                "entry `build.merge` matches no event",
+            ),
+            (
+                "[hooks.n]\ncommand = \"x\"\nurl = \"https://x\"\n",
+                "`hooks.n.url`: url hooks are not supported yet; wrap delivery in a `command`",
+            ),
+            (
+                "[hooks.n]\ncommand = \"x\"\nsecret_env = \"S\"\n",
+                "`hooks.n.secret_env`: url hooks are not supported yet",
+            ),
+        ] {
+            let err = format!("{:#}", parse_cfg(raw).unwrap_err());
+            assert!(err.contains(needle), "{raw}: {err}");
+            assert!(err.starts_with("autobuild.toml"), "{raw}: {err}");
+        }
+        assert!(parse_cfg("[hooks.ok-name_1]\ncommand = \"x\"\nevents = [\"build.*\", \"message.escalations\"]\ntimeout_seconds = 3600\n").is_ok());
+    }
+
+    #[test]
+    fn hook_1x_keys_warn_committed_and_error_local() {
+        let raw = "[hooks.n]\ncommand = \"x\"\ntimeoutSeconds = 5\nsecretEnv = \"S\"\nother = 1\n";
+        assert!(parse_cfg(raw).is_ok());
+        let warnings = config_warnings_from_bytes(raw.as_bytes());
+        assert_eq!(
+            warnings,
+            vec![
+                "unknown key `hooks.n.other` in autobuild.toml".to_string(),
+                "unknown key `hooks.n.secretEnv` in autobuild.toml (1.x); url hooks are not supported yet, wrap delivery in a `command` (e.g. `curl …`) or remove the hook".to_string(),
+                "unknown key `hooks.n.timeoutSeconds` in autobuild.toml (1.x); use `timeout_seconds`".to_string(),
+            ]
+        );
+        let err = local_err(None, raw);
+        for needle in [
+            ".autobuild/local.toml: `hooks.n.timeoutSeconds` is not a setting .autobuild/local.toml accepts (1.x; use `timeout_seconds`)",
+            ".autobuild/local.toml: `hooks.n.secretEnv` is not a setting .autobuild/local.toml accepts (1.x; url hooks are not supported yet",
+            ".autobuild/local.toml: `hooks.n.other` is not a setting .autobuild/local.toml accepts",
+        ] {
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+    }
+
+    #[test]
+    fn hook_layering() {
+        let base =
+            "[hooks.notify]\ncommand = \"./notify.sh\"\nevents = [\"build.*\", \"message.*\"]\n";
+        // A local add.
+        let cfg = load_layers(Some(base), Some("[hooks.mine]\ncommand = \"./mine.sh\"\n")).unwrap();
+        assert_eq!(cfg.hooks.len(), 2);
+        assert_eq!(cfg.hooks["mine"].command.as_deref(), Some("./mine.sh"));
+        // A local-only add with no autobuild.toml.
+        let cfg = load_layers(None, Some("[hooks.mine]\ncommand = \"./mine.sh\"\n")).unwrap();
+        assert_eq!(cfg.hooks["mine"].command.as_deref(), Some("./mine.sh"));
+        // A local override of command and events: keys merge, `events` replaces the array.
+        let cfg = load_layers(
+            Some(base),
+            Some("[hooks.notify]\ncommand = \"./other.sh\"\nevents = [\"build.merged\"]\n"),
+        )
+        .unwrap();
+        let hook = &cfg.hooks["notify"];
+        assert_eq!(hook.command.as_deref(), Some("./other.sh"));
+        assert_eq!(hook.events, Some(vec!["build.merged".to_string()]));
+        // Local `enabled = false` keeps the committed command.
+        let cfg = load_layers(Some(base), Some("[hooks.notify]\nenabled = false\n")).unwrap();
+        assert!(!cfg.hooks["notify"].enabled);
+        assert_eq!(cfg.hooks["notify"].command.as_deref(), Some("./notify.sh"));
+        // Local `url` is rejected, naming the local file.
+        let err = local_err(Some(base), "[hooks.notify]\nurl = \"https://x\"\n");
+        assert!(
+            err.contains(".autobuild/local.toml: `hooks.notify.url` is not a setting .autobuild/local.toml accepts (url hooks are not supported yet; wrap delivery in a `command`"),
+            "{err}"
+        );
+        assert!(!err.contains("autobuild.toml:"), "{err}");
+        // Unknown hook keys warn in autobuild.toml and error in local.
+        assert!(load_layers(Some("[hooks.n]\ncommand = \"x\"\ny = 1\n"), None).is_ok());
+        let err = local_err(None, "[hooks.x]\ny = 1\n");
+        assert!(
+            err.contains("`hooks.x.y` is not a setting .autobuild/local.toml accepts"),
+            "{err}"
+        );
+        // Merged cross-file errors are attributed to the local layer.
+        let err = local_err(Some(base), "[hooks.notify]\ntimeout_seconds = 0\n");
+        assert!(
+            err.starts_with(".autobuild/local.toml: hooks.notify.timeout_seconds must be in"),
+            "{err}"
+        );
+        let err = local_err(None, "[hooks.n]\nenabled = true\n");
+        assert!(
+            err.starts_with(".autobuild/local.toml: hooks.n.command is required"),
+            "{err}"
+        );
+        let err = local_err(None, "[hooks.n]\ncommand = \"x\"\nevents = [\"nope\"]\n");
+        assert!(
+            err.starts_with(".autobuild/local.toml: hooks.n.events"),
+            "{err}"
+        );
+        // A base error stays attributed to the base.
+        let err = format!(
+            "{:#}",
+            load_layers(
+                Some("[hooks.n]\ncommand = \"\"\n"),
+                Some("[ui]\ntui = false\n")
+            )
+            .unwrap_err()
+        );
+        assert!(err.starts_with("autobuild.toml: hooks.n.command"), "{err}");
     }
 }

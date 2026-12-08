@@ -769,6 +769,15 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 if let Some(h) = &res.director_fallback_hold {
                     println!("\n{}", format_hold_line(h, now));
                 }
+                if !res.hooks.is_empty() {
+                    println!("\nHooks ({}):", res.hooks.len());
+                    for h in &res.hooks {
+                        println!(
+                            "  - {}",
+                            autobuild::hooks::status::format_hook_status_line(h, now)
+                        );
+                    }
+                }
             }
         }
 

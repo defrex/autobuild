@@ -348,17 +348,13 @@ enum BriefingSection {
     Fyi,
 }
 
-/// The section a briefing line starts when it is a marker line (`NEEDS YOUR INPUT…`,
-/// `NEEDS INPUT…`, `FYI`, `FYI:…`, `FYI …`; ASCII case-insensitive, surrounding whitespace
-/// ignored).
+/// The section a briefing line starts when it is a marker line (see
+/// [`crate::board::briefing::briefing_marker`]).
 fn briefing_marker(line: &str) -> Option<BriefingSection> {
-    let upper = line.trim().to_ascii_uppercase();
-    if upper.starts_with("NEEDS YOUR INPUT") || upper.starts_with("NEEDS INPUT") {
-        Some(BriefingSection::Needs)
-    } else if upper == "FYI" || upper.starts_with("FYI:") || upper.starts_with("FYI ") {
-        Some(BriefingSection::Fyi)
-    } else {
-        None
+    use crate::board::briefing::{BriefingMarker, briefing_marker as marker};
+    match marker(line)? {
+        BriefingMarker::NeedsInput => Some(BriefingSection::Needs),
+        BriefingMarker::Fyi => Some(BriefingSection::Fyi),
     }
 }
 

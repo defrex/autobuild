@@ -33,7 +33,7 @@ impl BuildHealth {
     /// Orphaned: no running turn, no pending/running Lead wake and no armed timer. A queued
     /// specialist job does not count (nothing would wake the Lead when it finishes launching).
     pub fn is_orphaned(&self) -> bool {
-        !self.signals.running_turn && !self.signals.pending_wake && !self.signals.armed_timer
+        self.signals.is_orphaned()
     }
 }
 
