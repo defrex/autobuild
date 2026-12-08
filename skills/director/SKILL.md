@@ -124,7 +124,8 @@ A build with no running turn, no pending wake, and no armed timer is flagged **O
 2. **Nudge** ORPHANED or long-silent builds with `@lead:<slug>` in `#build-<slug>`, saying what you expect next.
    A `ready_to_merge` build flagged ORPHANED usually means a merge request is waiting on you, so check `#merges` first.
 3. **Check `#merges`** for merge requests that are still unanswered.
-4. **If nothing needs action, exit**: no post, and no `ab briefing set`.
+4. **Prune expired `FYI`s** from the Briefing (transient items whose build or condition cleared, and resolved items older than 24 hours; see Briefing Format).
+5. **If nothing needs action, exit**: no post, and no `ab briefing set`.
 
 If the section says other wakes were coalesced into this turn, handle those normally as well.
 
@@ -181,7 +182,7 @@ NEEDS YOUR INPUT
 1. <slug-or-topic> — <concise decision/question with options or recommendation>
 
 FYI
-- <non-obvious autonomous decision, risk/regression, scope discovery, or completion caveat>
+- [MM-DD HH:MMZ] <non-obvious autonomous decision, risk/regression, scope discovery, or completion caveat>
 ```
 
 - Omit the `NEEDS YOUR INPUT` section entirely when nothing needs user input.
@@ -193,7 +194,12 @@ FYI
   - Non-obvious risks, regressions, external breakages, or scope discoveries worth knowing even though no human decision is needed yet.
   - Surprising caveats or follow-up notes from a completed build.
 - **Default to empty / omit `FYI` entirely** when builds are progressing normally.
-  Less noise is strongly preferred so that whenever something appears in `FYI`, the user knows it is worth reading; drop stale entries once no longer relevant.
+  Less noise is strongly preferred so that whenever something appears in `FYI`, the user knows it is worth reading.
+- **Expire `FYI` entries actively** so the list stays short and scannable:
+  - Prefix each `FYI` with a short UTC timestamp (e.g. `[12-08 14:15Z]`) so future fresh turns can judge its age.
+  - **Drop on state end:** remove any transient `FYI` tied to an active build or temporary condition (merge holds, budget top-ups, over-capacity dispatches, runner overrides, build nudges) as soon as the condition clears or the build merges or aborts.
+  - **24-hour expiry:** on `health_check` wakes and any Briefing update, drop resolved or completed `FYI` items (autonomous decisions, completion caveats, past conflict resolutions) older than 24 hours, keeping only items describing an ongoing risk, breakage, or active workaround.
+  - **Keep a soft cap (~5 items):** if `FYI` grows past ~5 entries, drop the oldest resolved entries first; if something needs to survive longer than a day, file a `triage` ticket rather than parking it in the Briefing.
 - Clear the Briefing with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items.
 - Only run `ab briefing set` when the Briefing text actually changes; skip it on turns with no Briefing delta.
 
