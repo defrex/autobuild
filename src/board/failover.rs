@@ -10,6 +10,7 @@ use chrono::Utc;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
+use super::hooks::ExplicitEventSource;
 use super::overrides::{
     is_system_director_override, override_notice_options, rfc3339_plus_seconds,
     runner_override_rev_counter,
@@ -145,6 +146,12 @@ pub enum LeadFailureOutcome {
     /// The build was `merged`/`aborted` by finish time: turn finished, wakes completed, no post.
     BuildFinished,
     AlreadyHandled,
+}
+
+/// A runner as structured hook-event data (`{runner, model, args}`); notices use
+/// [`describe_runner`]'s markdown instead.
+fn runner_json(runner: &str, model: Option<&str>, args: &[String]) -> serde_json::Value {
+    serde_json::json!({ "runner": runner, "model": model, "args": args })
 }
 
 /// Inputs for [`Board::director_turn_failed`].
@@ -431,6 +438,18 @@ impl Board {
                 body.push_str(&format!("\n\n{}", fenced_block(f.snippet)));
             }
             Self::post_override_notice_tx(tx, &body)?;
+            Self::record_event_tx(
+                tx,
+                ExplicitEventSource::DirectorFailover,
+                None,
+                &serde_json::json!({
+                    "turn_id": turn_id,
+                    "status": f.status,
+                    "runner": runner_json(&f.launch.runner.runner, f.launch.runner.model.as_deref(), &f.launch.runner.args),
+                    "fallback": runner_json(&fb.runner, fb.model.as_deref(), &fb.args),
+                    "cooldown_seconds": ttl,
+                }),
+            )?;
             return Ok(DirectorFailureOutcome::FailedOver {
                 replaced: replaced.map(Box::new),
             });
@@ -518,6 +537,19 @@ impl Board {
             &body,
             &[],
             override_notice_options(),
+        )?;
+        Self::record_event_tx(
+            tx,
+            ExplicitEventSource::DirectorGaveUp,
+            None,
+            &serde_json::json!({
+                "turn_id": turn_id,
+                "status": f.status,
+                "runner": runner_json(&f.launch.runner.runner, f.launch.runner.model.as_deref(), &f.launch.runner.args),
+                "fallback_attempt": is_fallback_attempt,
+                "cooldown_seconds": ttl,
+                "retry_at": retry_at,
+            }),
         )?;
         Ok(DirectorFailureOutcome::GaveUp { retry_at, timer_id })
     }
@@ -957,6 +989,29 @@ mod tests {
         let tr = board.get_turn_run("trn_primary").unwrap().unwrap();
         assert_eq!(tr.exit_code, Some(3));
         assert!(tr.ended_at.is_some());
+        // Command hooks: one explicit `director_failover` journal row.
+        let events: Vec<_> = board
+            .list_events_after(0, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.source.starts_with("director_"))
+            .collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].source, "director_failover");
+        assert_eq!(events[0].build_id, None);
+        let p = &events[0].payload;
+        assert_eq!(p["turn_id"], "trn_primary");
+        assert_eq!(p["cooldown_seconds"], 900);
+        assert!(
+            p["fallback"]["runner"]
+                .as_str()
+                .unwrap()
+                .contains("sh:fallback"),
+            "{p}"
+        );
+        assert!(p["fallback"]["args"].is_array(), "{p}");
+        assert!(p["runner"]["runner"].is_string(), "{p}");
+        assert!(p["status"].is_string());
     }
 
     #[test]
@@ -1003,6 +1058,17 @@ mod tests {
             0,
             "notices never wake director"
         );
+        let events: Vec<_> = board
+            .list_events_after(0, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.source == "director_gave_up")
+            .collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let p = &events[0].payload;
+        assert_eq!(p["retry_at"], retry_at.as_str());
+        assert_eq!(p["fallback_attempt"], true);
+        assert_eq!(p["cooldown_seconds"], 60);
     }
 
     #[test]

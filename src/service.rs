@@ -125,6 +125,8 @@ pub struct StatusResponse {
     pub spawn_runner_overrides: Vec<JobRunnerOverride>,
     /// Active Director fallback hold after a give-up, if any.
     pub director_fallback_hold: Option<DirectorFallbackHold>,
+    /// Every configured `[hooks.<name>]`, enabled or disabled (runtime.md §1 "Command hooks").
+    pub hooks: Vec<crate::hooks::status::HookStatus>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -817,6 +819,12 @@ impl Service {
             .director_fallback_hold()?
             .as_ref()
             .map(DirectorFallbackHold::from_lease);
+        let hooks = crate::hooks::status::hook_statuses(
+            &self.config,
+            &board.list_hook_cursors()?,
+            board.latest_event_id()?,
+            &self.repo_root,
+        );
 
         Ok(StatusResponse {
             repo_root: self.repo_root.display().to_string(),
@@ -831,6 +839,7 @@ impl Service {
             build_runner_overrides,
             spawn_runner_overrides,
             director_fallback_hold,
+            hooks,
         })
     }
 

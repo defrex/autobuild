@@ -376,6 +376,8 @@ pub struct Supervisor {
     lock_refusals_logged: BoundedDedupSet,
     /// Cross-tick gate for admission stale-lock escalations (T-76).
     lock_strikes: LockRefusalStrikes,
+    /// `[hooks.<name>]` command hook workers (runtime.md §1 "Command hooks").
+    hooks: crate::hooks::manager::HookManager,
 }
 
 impl Supervisor {
@@ -384,13 +386,23 @@ impl Supervisor {
     }
 
     pub fn with_log_sink(repo_root: PathBuf, config: Config, log_sink: SupervisorLogSink) -> Self {
+        let fenced = Arc::new(AtomicBool::new(false));
+        let hooks = {
+            let sink = log_sink.clone();
+            crate::hooks::manager::HookManager::new(
+                repo_root.clone(),
+                board_db_path(&repo_root),
+                Arc::clone(&fenced),
+                Arc::new(move |line| sink.log(line)),
+            )
+        };
         Self {
             repo_root,
             config,
             workers: WorkerRegistry::new(),
             shutdown: ShutdownSignal::new(),
             holder: None,
-            fenced: Arc::new(AtomicBool::new(false)),
+            fenced,
             keeper: None,
             ready: false,
             last_config_state: None,
@@ -407,7 +419,26 @@ impl Supervisor {
             process_registry: TurnProcessRegistry::new(),
             lock_refusals_logged: BoundedDedupSet::new(256),
             lock_strikes: LockRefusalStrikes::default(),
+            hooks,
         }
+    }
+
+    /// Replaces the hook manager (tests: fast timings, mock clocks, gates).
+    #[doc(hidden)]
+    pub fn set_hook_manager_for_tests(&mut self, hooks: crate::hooks::manager::HookManager) {
+        self.hooks = hooks;
+    }
+
+    /// The hook manager (tests).
+    #[doc(hidden)]
+    pub fn hook_manager_for_tests(&self) -> &crate::hooks::manager::HookManager {
+        &self.hooks
+    }
+
+    /// The shared lease-loss flag (tests building a hook manager).
+    #[doc(hidden)]
+    pub fn fenced_flag_for_tests(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.fenced)
     }
 
     /// Overrides watch crash-restart backoff timings for deterministic tests.
@@ -1022,6 +1053,7 @@ impl Supervisor {
         }
         // Only now join the (already stopping, bounded) background threads.
         self.join_background_workers();
+        self.hooks.join_all(deadline.at);
         let drained = self.workers.wait_empty(deadline);
         if let Some(keeper) = self.keeper.take() {
             keeper.stop(deadline);
@@ -1052,6 +1084,8 @@ impl Supervisor {
         if let Some(f) = &self.finalizer {
             f.request_stop();
         }
+        self.hooks
+            .request_stop_all(Some(Instant::now() + SHUTDOWN_DRAIN));
     }
 
     /// Stops (if not already requested) and joins every background thread.
@@ -1109,6 +1143,9 @@ impl Supervisor {
         }
         self.sync_ticket_watch();
         self.sync_forge_watch();
+        // Command hooks: in-memory transitions only (no DB I/O, no blocking joins).
+        self.hooks
+            .sync(&self.config, self.holder.as_deref(), self.is_fenced());
 
         let db_path = board_db_path(&self.repo_root);
         let mut board = Board::open_and_init(&db_path)?;

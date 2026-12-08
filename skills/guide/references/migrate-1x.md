@@ -54,6 +54,7 @@ Never copy them into a 2.0 repository.
 | `[[merge]]` | `ab-director` customizations, `[forge].merge_policy` | See "Conditional Merge Consent" in `cookbook.md`. |
 | `[[generated]]` | `ab-reconciler` and `ab-coder` customizations | See "Generated File Regeneration" in `cookbook.md`. |
 | `[finalize]`, `[pr]` | Dropped | PR conventions go in `ab-coder` or `ab-lead` customizations. |
+| `[hooks.<name>]` (`url`, `secretEnv`, `timeoutSeconds`) | `[hooks.<name>]` with `command`, `events`, `timeout_seconds` | `timeoutSeconds` becomes `timeout_seconds`. `url` / `secret_env` are not supported yet (an error): wrap delivery in a `command`, e.g. `curl`; see "Notify Slack" in `cookbook.md`. Event names differ: the 2.0 default filter is `message.escalations`, `briefing.needs_input`, `build.merged`, `build.aborted`, `director.failover`, `director.gave_up`, `build.orphaned`. |
 | `forge = "github"` | `[forge] provider = "github"` | A scalar `forge` fails to parse in 2.0. |
 | `forge = "local-git"` | Omit `[forge]` | `local` is the default. |
 | `[tickets] source = "file"` / `"hosted"` | `source = "local"` (or omit) / `"github"` / `"command"` | `file` and `hosted` are rejected by validation. |

@@ -1,8 +1,10 @@
 pub mod actor;
+pub mod briefing;
 pub mod failover;
 pub mod finalize;
 pub mod forge;
 pub mod health;
+pub mod hooks;
 pub mod lifecycle;
 pub mod overrides;
 pub mod queries;
@@ -16,6 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -371,15 +374,37 @@ pub struct Board {
 
 impl Board {
     pub fn open(db_path: &Path) -> Result<Self> {
+        Self::open_with(db_path, &OpenOptions::default())
+    }
+
+    /// [`Board::open`] with an explicit busy policy and WAL retry budget (runtime.md §1 "Command
+    /// hooks", bounded hook connections). The busy policy is installed immediately after
+    /// `Connection::open`, which takes no lock, and before the first PRAGMA, so no step of the open
+    /// can wait on another connection outside the policy. [`OpenOptions::default`] reproduces
+    /// [`Board::open`] exactly (5 s busy timeout, 40 x 25 ms WAL retries).
+    pub fn open_with(db_path: &Path, opts: &OpenOptions<'_>) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open board db at {}", db_path.display()))?;
-        conn.busy_timeout(Duration::from_millis(5000))?;
-        enable_wal_with_retry(&conn)?;
+        opts.observe(OpenStep::Opened);
+        if opts.no_checkpoint_on_close {
+            // Set before anything can fail, so dropping the connection on a failed
+            // initialization never runs a checkpoint either.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        }
+        match opts.busy {
+            BusyPolicy::Timeout(d) => conn.busy_timeout(d)?,
+            BusyPolicy::Handler(f) => conn.busy_handler(Some(f))?,
+        }
+        opts.observe(OpenStep::BusyPolicyInstalled);
+        opts.observe(OpenStep::Pragma("journal_mode"));
+        enable_wal_with_retry(&conn, &opts.wal_retry)?;
+        opts.observe(OpenStep::Pragma("foreign_keys"));
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        opts.observe(OpenStep::Pragma("synchronous"));
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         Ok(Self {
             path: db_path.to_path_buf(),
@@ -425,6 +450,10 @@ impl Board {
     fn migrate_inner(&mut self) -> Result<()> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        // Event triggers reference `builds`, `tickets` and `channels`: drop them first and
+        // recreate them last, so every rebuild below runs with no trigger referencing the rebuilt
+        // table. One immediate transaction, so no other connection's write lands in between.
+        hooks::drop_event_triggers_tx(&tx)?;
         // Detect whether `ticket_intake_announcements` is being added for the first time
         // BEFORE `SCHEMA_SQL` creates it so pre-upgrade ready tickets can be backfilled once.
         let announcements_table_missing: bool = !tx.query_row(
@@ -503,6 +532,8 @@ impl Board {
             tx.execute(sql, [])
                 .with_context(|| format!("failed to create index `{name}`"))?;
         }
+        // Last: the event journal (tables, index, triggers).
+        hooks::create_event_log_tx(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -808,6 +839,9 @@ impl Board {
         if Self::specialist_jobs_needs_rebuild(conn)? {
             return Ok(false);
         }
+        if !hooks::event_log_is_current(conn)? {
+            return Ok(false);
+        }
         Ok(!Self::tickets_needs_migration(conn)?)
     }
 
@@ -833,35 +867,132 @@ pub fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
 
-fn enable_wal_with_retry(conn: &Connection) -> Result<()> {
-    for attempt in 0..40 {
+/// How a Board connection waits on another connection's lock.
+#[derive(Debug, Clone, Copy)]
+pub enum BusyPolicy {
+    /// `sqlite3_busy_timeout` (the default: 5 s).
+    Timeout(Duration),
+    /// A custom `sqlite3_busy_handler` (replaces any timeout). Returning `false` makes SQLite
+    /// report `SQLITE_BUSY` at once.
+    Handler(fn(i32) -> bool),
+}
+
+/// Retry budget of the `journal_mode = WAL` setup in [`Board::open_with`].
+pub struct RetryBudget<'a> {
+    pub max_attempts: u32,
+    pub backoff: Duration,
+    /// Checked between attempts; `false` stops the open with [`OpenStopped`].
+    pub should_continue: &'a dyn Fn() -> bool,
+    /// Sleeps between attempts; returns `false` when woken by a stop (the open then stops).
+    pub sleep: &'a dyn Fn(Duration) -> bool,
+}
+
+fn always_continue() -> bool {
+    true
+}
+
+fn thread_sleep(d: Duration) -> bool {
+    thread::sleep(d);
+    true
+}
+
+impl Default for RetryBudget<'_> {
+    fn default() -> Self {
+        Self {
+            max_attempts: 40,
+            backoff: Duration::from_millis(25),
+            should_continue: &always_continue,
+            sleep: &thread_sleep,
+        }
+    }
+}
+
+/// A step of [`Board::open_with`], reported to [`OpenOptions::observer`] (tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenStep {
+    Opened,
+    BusyPolicyInstalled,
+    Pragma(&'static str),
+}
+
+/// Options of [`Board::open_with`]; the default reproduces [`Board::open`].
+pub struct OpenOptions<'a> {
+    pub busy: BusyPolicy,
+    pub wal_retry: RetryBudget<'a>,
+    /// Sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, so closing never runs a checkpoint.
+    pub no_checkpoint_on_close: bool,
+    /// Test observer of the open sequence.
+    pub observer: Option<&'a dyn Fn(OpenStep)>,
+}
+
+impl Default for OpenOptions<'_> {
+    fn default() -> Self {
+        Self {
+            busy: BusyPolicy::Timeout(Duration::from_millis(5000)),
+            wal_retry: RetryBudget::default(),
+            no_checkpoint_on_close: false,
+            observer: None,
+        }
+    }
+}
+
+impl OpenOptions<'_> {
+    fn observe(&self, step: OpenStep) {
+        if let Some(f) = self.observer {
+            f(step);
+        }
+    }
+}
+
+/// [`Board::open_with`] gave up because its [`RetryBudget`] said to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenStopped;
+
+impl std::fmt::Display for OpenStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("board open stopped")
+    }
+}
+
+impl std::error::Error for OpenStopped {}
+
+fn is_busy_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(e.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Switches `conn` to WAL within `budget`: each attempt queries `journal_mode` and, when it is not
+/// WAL yet, sets it. A busy attempt is retried after `budget.backoff` while attempts remain; the
+/// last attempt is a final `journal_mode = WAL` whose error is returned as-is.
+pub fn enable_wal_with_retry(conn: &Connection, budget: &RetryBudget<'_>) -> Result<()> {
+    let attempts = budget.max_attempts.max(1);
+    let pause = || -> Result<()> {
+        if !(budget.should_continue)() || !(budget.sleep)(budget.backoff) {
+            return Err(OpenStopped.into());
+        }
+        if !(budget.should_continue)() {
+            return Err(OpenStopped.into());
+        }
+        Ok(())
+    };
+    for _ in 0..attempts - 1 {
         let mode: std::result::Result<String, rusqlite::Error> =
             conn.pragma_query_value(None, "journal_mode", |r| r.get(0));
         match mode {
             Ok(m) if m.eq_ignore_ascii_case("wal") => return Ok(()),
             Ok(_) => {}
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if matches!(
-                    err.code,
-                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
-                ) && attempt < 39 =>
-            {
-                thread::sleep(Duration::from_millis(25));
+            Err(e) if is_busy_error(&e) => {
+                pause()?;
                 continue;
             }
             Err(e) => return Err(e.into()),
         }
-
         match conn.pragma_update(None, "journal_mode", "WAL") {
             Ok(()) => return Ok(()),
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if matches!(
-                    err.code,
-                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
-                ) && attempt < 39 =>
-            {
-                thread::sleep(Duration::from_millis(25));
-            }
+            Err(e) if is_busy_error(&e) => pause()?,
             Err(e) => return Err(e.into()),
         }
     }

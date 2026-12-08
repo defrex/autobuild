@@ -6,9 +6,10 @@ use std::cmp::Ordering;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use rusqlite::{OptionalExtension, Transaction, named_params, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 
-use super::queries::{row_to_ticket, row_to_wake};
+use super::hooks::ExplicitEventSource;
+use super::queries::{row_to_build, row_to_ticket, row_to_wake};
 use super::{Board, Build, Ticket, Wake, build_channel_id};
 
 /// Wake reason of the periodic Director health check.
@@ -69,6 +70,14 @@ pub struct BuildHealthSignals {
     pub armed_timer: bool,
     /// A `queued` specialist job (informational; never suppresses the orphaned flag).
     pub queued_job: bool,
+}
+
+impl BuildHealthSignals {
+    /// Orphaned: no running turn, no pending/running Lead wake and no armed timer. A queued
+    /// specialist job does not count (nothing would wake the Lead when it finishes launching).
+    pub fn is_orphaned(&self) -> bool {
+        !self.running_turn && !self.pending_wake && !self.armed_timer
+    }
 }
 
 /// Promotion rank of a ticket priority: `urgent` first, unknown values last.
@@ -223,6 +232,7 @@ impl Board {
             params![id],
             row_to_wake,
         )?;
+        Self::record_orphaned_build_events_tx(&tx)?;
         tx.commit()?;
         Ok(Some(wake))
     }
@@ -245,41 +255,103 @@ impl Board {
 
     /// Liveness signals of `build` for the health-check prompt.
     pub fn build_health_signals(&self, build: &Build) -> Result<BuildHealthSignals> {
-        let channel = build_channel_id(&build.slug);
-        let lead = format!("lead:{}", build.slug);
-        let conn = self.conn();
-        let last_post = conn
-            .query_row(
-                "SELECT created_at, author FROM messages
-                 WHERE channel_id = ?1 ORDER BY id DESC LIMIT 1",
-                params![channel],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        let exists = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<bool> {
-            Ok(conn.query_row(&format!("SELECT EXISTS ({sql})"), p, |r| r.get(0))?)
-        };
-        Ok(BuildHealthSignals {
-            last_post,
-            running_turn: exists(
-                "SELECT 1 FROM turn_runs WHERE build_id = ?1 AND ended_at IS NULL",
-                &[&build.id],
-            )?,
-            pending_wake: exists(
-                "SELECT 1 FROM wakes WHERE target = ?1 AND status IN ('pending', 'running')",
-                &[&lead],
-            )?,
-            armed_timer: exists(
-                "SELECT 1 FROM timers
-                 WHERE status = 'pending' AND (target = ?1 OR channel_id = ?2)",
-                &[&lead, &channel],
-            )?,
-            queued_job: exists(
-                "SELECT 1 FROM specialist_jobs WHERE build_id = ?1 AND status = 'queued'",
-                &[&build.id],
-            )?,
-        })
+        build_health_signals_conn(self.conn(), build)
     }
+
+    /// One `build_orphaned` journal row per non-terminal build the shared signal rules call
+    /// orphaned, inside the health-check enqueue transaction (command hooks).
+    fn record_orphaned_build_events_tx(tx: &Transaction<'_>) -> Result<()> {
+        let builds = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT * FROM builds WHERE {NON_TERMINAL_BUILD_WHERE} ORDER BY slug"
+            ))?;
+            stmt.query_map([], row_to_build)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for b in &builds {
+            let signals = build_health_signals_conn(tx, b)?;
+            if !signals.is_orphaned() {
+                continue;
+            }
+            let ticket = match &b.ticket_id {
+                Some(id) => {
+                    let title: Option<String> = tx
+                        .query_row(
+                            "SELECT title FROM tickets WHERE id = ?1",
+                            params![id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    serde_json::json!({ "id": id, "title": title })
+                }
+                None => serde_json::Value::Null,
+            };
+            let (last_post_at, last_post_author) = match &signals.last_post {
+                Some((at, author)) => (Some(at.as_str()), Some(author.as_str())),
+                None => (None, None),
+            };
+            Self::record_event_tx(
+                tx,
+                ExplicitEventSource::BuildOrphaned,
+                Some(&b.id),
+                &serde_json::json!({
+                    "build": {
+                        "id": b.id,
+                        "slug": b.slug,
+                        "ticket_id": b.ticket_id,
+                        "branch": b.branch,
+                        "target_branch": b.target_branch,
+                    },
+                    "ticket": ticket,
+                    "status": b.status,
+                    "stage": b.stage,
+                    "last_post_at": last_post_at,
+                    "last_post_author": last_post_author,
+                }),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// [`Board::build_health_signals`] on any connection or transaction.
+pub(crate) fn build_health_signals_conn(
+    conn: &Connection,
+    build: &Build,
+) -> Result<BuildHealthSignals> {
+    let channel = build_channel_id(&build.slug);
+    let lead = format!("lead:{}", build.slug);
+    let last_post = conn
+        .query_row(
+            "SELECT created_at, author FROM messages
+                 WHERE channel_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![channel],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let exists = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<bool> {
+        Ok(conn.query_row(&format!("SELECT EXISTS ({sql})"), p, |r| r.get(0))?)
+    };
+    Ok(BuildHealthSignals {
+        last_post,
+        running_turn: exists(
+            "SELECT 1 FROM turn_runs WHERE build_id = ?1 AND ended_at IS NULL",
+            &[&build.id],
+        )?,
+        pending_wake: exists(
+            "SELECT 1 FROM wakes WHERE target = ?1 AND status IN ('pending', 'running')",
+            &[&lead],
+        )?,
+        armed_timer: exists(
+            "SELECT 1 FROM timers
+                 WHERE status = 'pending' AND (target = ?1 OR channel_id = ?2)",
+            &[&lead, &channel],
+        )?,
+        queued_job: exists(
+            "SELECT 1 FROM specialist_jobs WHERE build_id = ?1 AND status = 'queued'",
+            &[&build.id],
+        )?,
+    })
 }
 
 #[cfg(test)]
