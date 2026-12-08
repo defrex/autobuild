@@ -883,3 +883,65 @@ fn respawn_inherits_or_replaces_the_previous_spawn_override() {
         "{notice}"
     );
 }
+
+#[test]
+fn per_build_and_per_spawn_overrides_sit_above_the_local_toml_layer() {
+    let env = setup();
+    let root = &env.root;
+    // `.autobuild/local.toml` (runtime.md §6) moves `coder` off the committed default.
+    fs::write(
+        root.join(".autobuild/local.toml"),
+        format!(
+            "[roles.coder]\nrunner = \"{}\"\nmodel = \"m-local\"\nargs = [\"--local\"]\n",
+            env.echo2
+        ),
+    )
+    .unwrap();
+    for slug in ["a", "b", "c"] {
+        start_build(&env, slug);
+    }
+    for slug in ["b", "c"] {
+        ab_ok(
+            root,
+            "director",
+            &[
+                "runner", "override", "--build", slug, "coder", "--model", "m-build",
+            ],
+        );
+    }
+    let mut sup = supervisor(&env);
+    wait_until_idle(&mut sup);
+    let d = director(&env);
+    d.spawn_specialist("coder", "p", None, Some("a"), false)
+        .unwrap();
+    d.spawn_specialist("coder", "p", None, Some("b"), false)
+        .unwrap();
+    ab_ok(
+        root,
+        "lead:c",
+        &["spawn", "coder", "--prompt", "p", "--model", "m-spawn"],
+    );
+    wait_until_idle(&mut sup);
+
+    let board = open_board(root);
+    // local.toml > autobuild.toml.
+    let a = turn_for(&board, "coder:a");
+    assert_eq!(a.runner, env.echo2);
+    assert_eq!(a.model.as_deref(), Some("m-local"));
+    assert_eq!(a.runner_args, strs(&["--local"]));
+    assert_eq!(a.override_layers, None);
+    // per-build > local.toml: the model is replaced, the local runner and args are kept.
+    let b = turn_for(&board, "coder:b");
+    assert_eq!(b.runner, env.echo2);
+    assert_eq!(b.model.as_deref(), Some("m-build"));
+    assert_eq!(b.runner_args, strs(&["--local"]));
+    assert!(transcript(&env, &b).contains("ARGV2:--local"));
+    // per-spawn > per-build > local.toml.
+    let c = turn_for(&board, "coder:c");
+    assert_eq!(c.runner, env.echo2);
+    assert_eq!(c.model.as_deref(), Some("m-spawn"));
+    assert_eq!(c.runner_args, strs(&["--local"]));
+    let layers = c.override_layers.unwrap();
+    assert_eq!(layers.build, strs(&["coder"]));
+    assert_eq!(layers.spawn.unwrap().model.as_deref(), Some("m-spawn"));
+}
