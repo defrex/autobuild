@@ -18,7 +18,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 
 use crate::board::{Build, Message, Ticket, TurnRun, external_agent_name, is_external_agent_actor};
-use crate::runner_overrides::{compact_overrides_summary, format_hold_line};
+use crate::runner_overrides::{
+    compact_build_override_items, compact_overrides_summary, format_hold_line,
+};
 use crate::stream::TurnStreamEvent;
 
 use super::app::{
@@ -1322,14 +1324,66 @@ fn build_general_pinned_lines(app: &App, show_inner_header: bool, width: usize) 
     linked
 }
 
+/// Compact per-build / per-spawn override summary for one build (`None` when it has none), shown
+/// atop that build channel's Pinned pane.
+fn build_overrides_summary(app: &App, slug: &str) -> Option<String> {
+    let builds: Vec<_> = app
+        .build_runner_overrides
+        .iter()
+        .filter(|o| o.build == slug)
+        .cloned()
+        .collect();
+    let jobs: Vec<_> = app
+        .spawn_runner_overrides
+        .iter()
+        .filter(|j| j.build == slug)
+        .cloned()
+        .collect();
+    // Already scoped to this build's channel, so drop the build prefix (`coder→codex`).
+    let prefix = format!("{slug}/");
+    let items: Vec<String> = compact_build_override_items(&builds, &jobs, app.now())
+        .into_iter()
+        .map(|i| i.strip_prefix(&prefix).map(str::to_string).unwrap_or(i))
+        .collect();
+    (!items.is_empty()).then(|| items.join(" · "))
+}
+
 /// Compact runner-override / fallback-hold lines shown atop the Briefing (hidden when empty).
 fn runner_override_lines(app: &App) -> Vec<Line<'static>> {
     let now = app.now();
     let mut lines = Vec::new();
-    if let Some(summary) = compact_overrides_summary(&app.runner_overrides, now) {
+    let mut items: Vec<String> = compact_overrides_summary(&app.runner_overrides, now)
+        .into_iter()
+        .collect();
+    // Builds are labelled by ticket ID (as in the BUILD column), falling back to the slug.
+    let label = |slug: &str| {
+        app.builds
+            .iter()
+            .find(|b| b.slug == slug)
+            .and_then(|b| b.ticket_id.clone())
+            .unwrap_or_else(|| slug.to_string())
+    };
+    let builds: Vec<_> = app
+        .build_runner_overrides
+        .iter()
+        .map(|o| crate::board::BuildRunnerOverride {
+            build: label(&o.build),
+            ..o.clone()
+        })
+        .collect();
+    let jobs: Vec<_> = app
+        .spawn_runner_overrides
+        .iter()
+        .map(|j| crate::runner_overrides::SpawnOverrideItem {
+            build: label(&j.build),
+            ..j.clone()
+        })
+        .collect();
+    items.extend(compact_build_override_items(&builds, &jobs, now));
+    if !items.is_empty() {
         lines.push(Line::from(vec![
             Span::styled("overrides: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(summary, Style::default().fg(Color::Yellow)),
+            Span::styled(items.join(" · "), Style::default().fg(Color::Yellow)),
         ]));
     }
     if let Some(hold) = &app.director_fallback_hold {
@@ -2541,9 +2595,19 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 } else {
                     None
                 };
+                let build_overrides = (!is_general)
+                    .then(|| {
+                        app.loaded_channel_build
+                            .as_ref()
+                            .and_then(|b| build_overrides_summary(app, &b.slug))
+                    })
+                    .flatten();
                 let has_pinned = pinned_text.is_some()
+                    || build_overrides.is_some()
                     || (is_general
                         && (!app.runner_overrides.is_empty()
+                            || !app.build_runner_overrides.is_empty()
+                            || !app.spawn_runner_overrides.is_empty()
                             || app.director_fallback_hold.is_some()));
 
                 if has_pinned && area.width >= FEED_SIDE_BY_SIDE_MIN_WIDTH {
@@ -2666,12 +2730,16 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     .map(|t| format!(" · tokens: {t}"))
                     .unwrap_or_default();
                 let ovr = turn
-                    .override_scope
-                    .as_deref()
+                    .override_label()
                     .map(|s| format!(" · override: {s}"))
                     .unwrap_or_default();
+                let args = if turn.runner_args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · args: {}", turn.runner_args.join(" "))
+                };
                 let meta = format!(
-                    "runner: {} · model: {}{tok}{ovr}",
+                    "runner: {} · model: {}{args}{tok}{ovr}",
                     turn.runner,
                     turn.model.as_deref().unwrap_or("default"),
                 );
@@ -3115,6 +3183,19 @@ fn render_feed_channel_pinned(
             )),
             Line::from(""),
         ]);
+        if let Some(summary) = app
+            .loaded_channel_build
+            .as_ref()
+            .and_then(|b| build_overrides_summary(app, &b.slug))
+        {
+            out.append(LinkedLines::from_lines(vec![
+                Line::from(vec![
+                    Span::styled("overrides: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(summary, Style::default().fg(Color::Yellow)),
+                ]),
+                Line::from(""),
+            ]));
+        }
         if let Some(text) = pinned_text {
             out.append(markdown::render_markdown_linked(
                 text,

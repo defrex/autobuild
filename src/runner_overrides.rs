@@ -545,11 +545,20 @@ pub fn format_job_override_line(j: &JobRunnerOverride) -> String {
     line
 }
 
+/// Minimal view of an active per-spawn job for compact (TUI) summaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnOverrideItem {
+    pub build: String,
+    pub role: String,
+    pub job_id: String,
+    pub requested: PartialRunnerOverride,
+}
+
 /// Compact TUI items for per-build rows and per-spawn jobs, e.g. `foo/coder→codex 42m` and
-/// `foo/coder job→m2`.
+/// `foo/coder job→m2` (the runner when set, else the model, else `args`).
 pub fn compact_build_override_items(
     builds: &[BuildRunnerOverride],
-    jobs: &[JobRunnerOverride],
+    jobs: &[SpawnOverrideItem],
     now: DateTime<Utc>,
 ) -> Vec<String> {
     let target = |o: &PartialRunnerOverride| {

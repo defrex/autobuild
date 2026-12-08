@@ -4135,6 +4135,25 @@ impl Board {
                 overrides_h.hash_opt_str(row.get::<_, Option<String>>(9)?.as_deref());
                 overrides_h.hash_opt_i64(row.get(10)?);
             }
+            // ADR 009 amendment: per-build rows also drive the TUI overrides line.
+            let mut stmt = self.conn().prepare(
+                "SELECT build_id, scope, runner, model, args_json, expires_at, set_by, reason,
+                        created_at
+                 FROM build_runner_overrides
+                 ORDER BY build_id ASC, scope ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                overrides_h.hash_str(&row.get::<_, String>(0)?);
+                overrides_h.hash_str(&row.get::<_, String>(1)?);
+                overrides_h.hash_opt_str(row.get::<_, Option<String>>(2)?.as_deref());
+                overrides_h.hash_opt_str(row.get::<_, Option<String>>(3)?.as_deref());
+                overrides_h.hash_opt_str(row.get::<_, Option<String>>(4)?.as_deref());
+                overrides_h.hash_opt_str(row.get::<_, Option<String>>(5)?.as_deref());
+                overrides_h.hash_str(&row.get::<_, String>(6)?);
+                overrides_h.hash_str(&row.get::<_, String>(7)?);
+                overrides_h.hash_str(&row.get::<_, String>(8)?);
+            }
             let hold: Option<(String, String)> = self
                 .conn()
                 .query_row(

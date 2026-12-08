@@ -795,6 +795,28 @@ fn populate_showcase(
         Some("gemini-2.5-pro"),
         Some(&active_rel),
     )?;
+    // ADR 009 amendment: the coder job was spawned with `--model gemini-2.5-pro`, and the
+    // Director routed this build's reviewer with `ab runner override --build ... code-reviewer
+    // --runner codex --model gpt-5.5`. Raw rows keep the fixture's message log unchanged.
+    board.conn().execute(
+        "UPDATE specialist_jobs SET spawn_override = ?2 WHERE id = ?1",
+        rusqlite::params![coder_job.id, r#"{"model":"gemini-2.5-pro"}"#],
+    )?;
+    board.conn().execute(
+        "UPDATE turn_runs SET runner_args = ?2, override_layers = ?3 WHERE id = ?1",
+        rusqlite::params![
+            active_turn_id,
+            r#"["--yolo"]"#,
+            r#"{"v":1,"build":[],"spawn":{"model":"gemini-2.5-pro"}}"#
+        ],
+    )?;
+    board.conn().execute(
+        "INSERT INTO build_runner_overrides
+             (build_id, scope, runner, model, args_json, expires_at, set_by, reason, created_at)
+         VALUES (?1, 'code-reviewer', 'codex', 'gpt-5.5', NULL, NULL, 'director',
+                 'second opinion from another vendor', ?2)",
+        rusqlite::params![b_code.id, crate::board::now_rfc3339()],
+    )?;
 
     let code_m1 = board.post_message(
         &ch_code,
