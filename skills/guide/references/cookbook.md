@@ -218,6 +218,41 @@ ab timer set --in 30m --note "<what to check>"
 - A Lead waiting on something external sets a timer instead of polling.
 - Coordinators see their pending timers under `## Pending Timers` and cancel a check-in (`ab timer cancel <id>`) once its reason resolves.
 
+## Notify Slack (or a Desktop) on Escalations and Merges
+
+- **1.x feature:** `[hooks]` webhook notifications (`url`, `secretEnv`).
+- **2.0 approach:** A `[hooks.<name>]` command reads the event envelope from stdin and delivers it however you like.
+  There is no built-in `url` delivery yet, so wrap the webhook in a script.
+- **Where:** `[hooks.<name>]` in `autobuild.toml` (or `.autobuild/local.toml` for a personal hook), plus a script in the repository.
+
+```toml
+[hooks.notify]
+command = "./scripts/notify.sh"
+events = ["message.escalations", "briefing.needs_input", "build.merged", "build.aborted"]
+```
+
+```sh
+#!/bin/sh
+# Post one Autobuild event (envelope JSON on stdin) to a chat webhook that accepts {"text": ...}.
+set -eu
+: "${NOTIFY_WEBHOOK_URL:?NOTIFY_WEBHOOK_URL is not set}"
+jq -c '{text: ("*" + .title + "*" + (if .data.body then "\n" + .data.body[0:1500] else "" end))}' |
+  curl -fsS --max-time 20 -H 'Content-Type: application/json' --data-binary @- "$NOTIFY_WEBHOOK_URL"
+```
+
+A desktop notification needs no script:
+
+```toml-local
+[hooks.desktop]
+command = 'notify-send "Autobuild" "$(jq -r .title)"'
+events = ["message.escalations", "briefing.needs_input"]
+```
+
+- Keep the webhook URL in the environment `ab up` runs in, never in committed config; hooks inherit that environment.
+- Exit non-zero when delivery fails (`curl -f`): Autobuild retries the same event with backoff, and posts to `#escalations` if the hook keeps failing.
+- Delivery is at least once, so a chat may occasionally see a duplicate; deduplicate on `seq` if that matters.
+- Omit `events` for the default attention filter (see `config.md`), and check health and the log path with `ab status`.
+
 ## Soft Optimization Loops
 
 - **1.x feature:** optimization nodes (an objective block, automatically proposed attempts, paired measurement and a landing gate).

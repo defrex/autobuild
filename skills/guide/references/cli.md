@@ -42,6 +42,19 @@ ab briefing set --clear
 
 Channel names are written without `#` (`general`, `merges`, `build-<slug>`).
 
+When any `[hooks.<name>]` is configured (enabled or not), `ab status` ends with a `Hooks (N):` section, one line per hook:
+
+| State | Line |
+|---|---|
+| ok | ``<name>: ok · delivered 12 · last 2m ago · backlog ≈ 5`` (`nothing delivered yet` before the first delivery) |
+| failing | ``<name>: failing since <utc> · attempt 7 · next retry in 40s · backlog ≈ 5 · <error tail>`` (`retrying now` once due) |
+| not started | ``<name>: not started (starts with `ab up`)`` |
+| disabled | ``<name>: disabled`` |
+
+- `backlog ≈ N` is a sequence distance (latest event `seq` minus the hook's cursor), not an exact count: it includes events the hook filters out.
+- `ab --json status` always has a `hooks` array of `{name, enabled, state, delivered, last_success_at, failing_since, attempts, next_attempt_at, last_error, backlog_estimate, log_path}`.
+  `state` is `ok`, `failing`, `pending` (not started) or `disabled`; timestamps are UTC RFC 3339; `backlog_estimate` is `null` until the hook first starts; `log_path` is the hook's `.autobuild/hooks/<name>.log`.
+
 `ab msg post` resolves its author in this order: inside an Autobuild turn, the turn's `AB_ACTOR` (and `--as` is refused); then `--as`; then a non-empty `AB_ACTOR`; then a detected agent harness; otherwise `user`.
 `--as` accepts `user`, `external`, `external:<name>` or a bare `<name>` (ASCII letters, digits, `.`, `_`, `-`; up to 48 characters), and refuses Autobuild role names.
 Detected harnesses: Antigravity, Claude Code, Codex, OpenCode, Cursor, Pi and Gemini CLI (for example `external:claude`).
