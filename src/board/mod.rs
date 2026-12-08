@@ -1263,6 +1263,72 @@ pub struct Timer {
     pub created_at: String,
 }
 
+/// What a timer is for, as reported by `ab timer list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerKind {
+    /// An ordinary self-wake timer set with `ab timer set`.
+    Scheduled,
+    /// The Director fallback-hold cooldown timer set when the Director gives up. Owned by the
+    /// hold; lift it with `ab runner clear director`, not `ab timer cancel`.
+    FallbackHold,
+}
+
+/// A [`Timer`] plus its [`TimerKind`]; serializes as the flat timer fields plus `kind`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimerEntry {
+    #[serde(flatten)]
+    pub timer: Timer,
+    pub kind: TimerKind,
+}
+
+/// Outcome of a user-facing timer cancel ([`Board::cancel_timer_checked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerCancel {
+    Cancelled,
+    /// Unknown id, or the timer already fired or was cancelled.
+    NotPending,
+    /// The timer backs the active Director fallback hold; nothing changed.
+    FallbackHold,
+}
+
+/// Collapses whitespace runs (including newlines) in `s` to single spaces.
+pub fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// One `ab timer list` text line: `{id}  {status}  {target}  #{channel}  fires {fire_at}  {note}`,
+/// with a hint suffix on fallback-hold timers.
+pub fn format_timer_list_line(entry: &TimerEntry) -> String {
+    let t = &entry.timer;
+    let mut line = format!(
+        "{}  {}  {}  #{}  fires {}  {}",
+        t.id,
+        t.status,
+        t.target,
+        t.channel_id,
+        t.fire_at,
+        collapse_whitespace(&t.note)
+    );
+    if entry.kind == TimerKind::FallbackHold {
+        line.push_str("  [fallback-hold cooldown — lift with `ab runner clear director`]");
+    }
+    line
+}
+
+/// Classifies `timer`. `hold_timer_id` is the timer id named by the active fallback-hold lease's
+/// `timer:<id>` holder, if any. The cooldown note also marks expired or historical hold timers.
+pub fn timer_kind(timer: &Timer, hold_timer_id: Option<&str>) -> TimerKind {
+    if hold_timer_id == Some(timer.id.as_str())
+        || (timer.target == crate::runner_overrides::DIRECTOR_SCOPE
+            && timer.note == failover::DIRECTOR_COOLDOWN_TIMER_NOTE)
+    {
+        TimerKind::FallbackHold
+    } else {
+        TimerKind::Scheduled
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpecialistJob {
     pub id: String,
@@ -1509,6 +1575,9 @@ pub struct BoardChangeSnapshot {
     /// Digest of `runner_overrides` rows plus the Director fallback hold lease.
     pub overrides_digest: u128,
 }
+
+#[cfg(test)]
+mod timer_tests;
 
 #[cfg(test)]
 mod attachment_tests {

@@ -1384,6 +1384,21 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     );
                 }
             }
+            TimerCmd::List { status, target } => {
+                let entries = svc.timer_list(status.as_filter(), target.as_deref())?;
+                if cli_json {
+                    print_json(&entries)?;
+                } else if entries.is_empty() {
+                    let scope =
+                        autobuild::service::timer_list_target(&svc.actor, target.as_deref())
+                            .unwrap_or_else(|| "all targets".to_string());
+                    println!("No {} timers for {scope}.", status.as_str());
+                } else {
+                    for e in &entries {
+                        println!("{}", autobuild::board::format_timer_list_line(e));
+                    }
+                }
+            }
             TimerCmd::Cancel { id } => {
                 let cancelled = svc.timer_cancel(&id)?;
                 if cli_json {

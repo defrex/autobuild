@@ -13,10 +13,11 @@ use super::{
     AbortBuildStats, Attachment, Board, BoardChangeSnapshot, Build, BuildTelemetry, Channel,
     ChannelUnread, CommandResultRecord, CreateTicketOptions, DrainedWork, IntegrationLandingUpdate,
     Lease, MergeBuildOutcome, Message, MirroredRemoveOutcome, MirroredUpsertOutcome, PostOptions,
-    SnapshotReconcileStats, SpecialistJob, Ticket, TicketMutationOutcome, Timer, TurnRun,
-    TurnUsage, UpdateTicketOptions, VerifyReceipt, Wake, build_channel_id, dedup_case_insensitive,
-    new_turn_id, normalize_channel_id, now_rfc3339, turn_transcript_rel_path, validate_ticket_kind,
-    validate_ticket_priority, validate_ticket_status,
+    SnapshotReconcileStats, SpecialistJob, Ticket, TicketMutationOutcome, Timer, TimerCancel,
+    TimerEntry, TurnRun, TurnUsage, UpdateTicketOptions, VerifyReceipt, Wake, build_channel_id,
+    dedup_case_insensitive, new_turn_id, normalize_channel_id, now_rfc3339, timer_kind,
+    turn_transcript_rel_path, validate_ticket_kind, validate_ticket_priority,
+    validate_ticket_status,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3544,6 +3545,52 @@ impl Board {
             }
         }
         Ok(out)
+    }
+
+    /// Lists timers with their [`TimerKind`]. `status` / `target` `None` mean no filter. Ordered
+    /// by `fire_at`, then `created_at`, then `id`.
+    pub fn list_timer_entries(
+        &self,
+        status: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<Vec<TimerEntry>> {
+        let now = now_rfc3339();
+        let holder = Self::active_fallback_hold_holder(self.conn(), &now)?;
+        let hold_timer_id = holder.as_deref().and_then(|h| h.strip_prefix("timer:"));
+        let mut stmt = self.conn().prepare(
+            "SELECT * FROM timers WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR target = ?2)
+             ORDER BY fire_at ASC, created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![status, target], row_to_timer)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let timer = r?;
+            let kind = timer_kind(&timer, hold_timer_id);
+            out.push(TimerEntry { timer, kind });
+        }
+        Ok(out)
+    }
+
+    /// User-facing cancel (`ab timer cancel`). In one IMMEDIATE transaction: refuses the timer
+    /// that backs the active Director fallback hold (nothing changes), otherwise cancels the timer
+    /// if it is still pending.
+    pub fn cancel_timer_checked(&mut self, id: &str) -> Result<TimerCancel> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let holder = Self::active_fallback_hold_holder(&tx, &now)?;
+        if holder.as_deref().and_then(|h| h.strip_prefix("timer:")) == Some(id) {
+            return Ok(TimerCancel::FallbackHold);
+        }
+        let changed = tx.execute(
+            "UPDATE timers SET status = 'cancelled' WHERE id = ?1 AND status = 'pending'",
+            params![id],
+        )?;
+        tx.commit()?;
+        Ok(if changed > 0 {
+            TimerCancel::Cancelled
+        } else {
+            TimerCancel::NotPending
+        })
     }
 
     pub fn fire_due_timers(&mut self) -> Result<Vec<Timer>> {

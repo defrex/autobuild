@@ -233,7 +233,7 @@ pub enum Commands {
         args: Vec<String>,
     },
 
-    /// Schedule or cancel self-wake timers
+    /// Schedule, list, or cancel self-wake timers
     Timer {
         #[command(subcommand)]
         cmd: TimerCmd,
@@ -560,8 +560,41 @@ pub enum TimerCmd {
         #[arg(long)]
         target: Option<String>,
     },
+    /// List timers (default: pending timers for your own actor; every target for `user`)
+    List {
+        /// Timer status to show
+        #[arg(long, value_enum, default_value_t = TimerStatusArg::Pending)]
+        status: TimerStatusArg,
+        /// Target actor (`director`, `lead:<slug>`, ...) or `all`
+        #[arg(long)]
+        target: Option<String>,
+    },
     /// Cancel a pending timer
     Cancel { id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TimerStatusArg {
+    Pending,
+    Fired,
+    Cancelled,
+    All,
+}
+
+impl TimerStatusArg {
+    /// Board status filter (`None` = every status).
+    pub fn as_filter(self) -> Option<&'static str> {
+        match self {
+            Self::Pending => Some("pending"),
+            Self::Fired => Some("fired"),
+            Self::Cancelled => Some("cancelled"),
+            Self::All => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.as_filter().unwrap_or("all")
+    }
 }
 
 #[derive(Debug, Subcommand)]

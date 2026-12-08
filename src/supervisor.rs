@@ -19,7 +19,7 @@ use crate::board::lifecycle::{
 };
 use crate::board::{
     Board, Build, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, RunnerOverride, SpecialistJob,
-    build_channel_id, new_turn_id, now_rfc3339, turn_transcript_rel_path,
+    Timer, TimerKind, build_channel_id, new_turn_id, now_rfc3339, turn_transcript_rel_path,
 };
 use crate::config::{
     CONFIG_FILE, Config, ConfigSources, DirectorMode, LOCAL_CONFIG_LABEL, ResolvedRoleRunner,
@@ -28,8 +28,9 @@ use crate::config::{
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
     CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, compose_lead_prompt_with,
-    compose_reactive_director_prompt_with, compose_specialist_prompt, fresh_launch_mode,
-    is_shutdown_interruption, run_headless_turn_with,
+    compose_reactive_director_prompt_with, compose_specialist_prompt,
+    format_pending_timers_section, fresh_launch_mode, is_shutdown_interruption,
+    run_headless_turn_with,
 };
 use crate::runner_overrides::{EffectiveRunner, RunnerTarget};
 use crate::stream::{FAILURE_TAIL_MAX_BYTES, failure_snippet, str_head, transcript_failure_tail};
@@ -1729,6 +1730,21 @@ impl Supervisor {
         }
         let wake_ids: Vec<i64> = claimed.iter().map(|w| w.id).collect();
 
+        // One `## Pending Timers` snapshot feeds both prompt variants. A read error is handled
+        // like a compose error: the wakes and the lease go back.
+        let pending_timers = match pending_prompt_timers(board, &target) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = board.release_unlaunched_lead_wakes(
+                    &wake_ids,
+                    &build.id,
+                    &lease_key,
+                    &lease_holder,
+                );
+                return Err(err.context("failed to read pending timers for the Lead prompt"));
+            }
+        };
+
         let ch = build_channel_id(slug);
         let cursor = board.get_cursor(&target, &ch)?;
         let cross_channel_msgs = board.cross_channel_wake_messages(&claimed, &target, &[&ch])?;
@@ -1759,6 +1775,7 @@ impl Supervisor {
             &cross_channel_msgs,
             &jobs,
             forge_ctx.as_ref(),
+            &pending_timers,
         )
         .map(|mut p| {
             p.push_str(&more_unread_notice(&ch, last_seen, fresh_more));
@@ -1780,7 +1797,7 @@ impl Supervisor {
                     .partition(|m| plan.prev_delivery.cross.contains(&m.id));
                 delivery.add_cross(new_cross.iter().map(|m| m.id));
                 let already_ids: Vec<i64> = already.iter().map(|m| m.id).collect();
-                let prompt =
+                let mut prompt =
                     crate::resume::compose_continuation_prompt(&crate::resume::ContinuationInput {
                         prev_turn_id: &plan.candidate.id,
                         cause: plan.candidate.outcome_cause.as_deref(),
@@ -1792,6 +1809,7 @@ impl Supervisor {
                         cross_new: &new_cross,
                         cross_already_delivered: &already_ids,
                     });
+                push_prompt_section(&mut prompt, &format_pending_timers_section(&pending_timers));
                 Some((prompt, delivery, plan))
             }
             Err(_) => None,
@@ -1979,6 +1997,16 @@ impl Supervisor {
             None
         };
 
+        // One `## Pending Timers` snapshot feeds both prompt variants.
+        let pending_timers = match pending_prompt_timers(board, &target) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = board.requeue_unstamped_wakes(&wake_ids);
+                let _ = board.release_lease(&lease_key, Some(&lease_holder));
+                return Err(err.context("failed to read pending timers for the Director prompt"));
+            }
+        };
+
         let config_runner = self.config.resolve_role("director");
         let runner_cfg = board
             .preview_effective_runner(&RunnerTarget::director(), &config_runner)?
@@ -2038,10 +2066,9 @@ impl Supervisor {
                         cross_already_delivered: &already_ids,
                     });
                 if let Some(section) = &health_section {
-                    prompt.push('\n');
-                    prompt.push_str(section.trim());
-                    prompt.push('\n');
+                    push_prompt_section(&mut prompt, section);
                 }
+                push_prompt_section(&mut prompt, &format_pending_timers_section(&pending_timers));
                 Some((prompt, delivery, plan))
             }
             _ => None,
@@ -2078,6 +2105,7 @@ impl Supervisor {
                 &cross_channel_msgs,
                 health_section.as_deref(),
                 forge_ctx.as_ref(),
+                &pending_timers,
             )?;
             prompt.push_str(&fresh_notices);
             Ok::<_, anyhow::Error>(prompt)
@@ -2833,11 +2861,101 @@ pub(crate) fn primary_failure_tail(
         .unwrap_or_default()
 }
 
+/// Pending, Scheduled timers targeting `target`, for the `## Pending Timers` prompt section.
+/// Fallback-hold cooldown timers are left out: the hold is reported by `ab status`, and
+/// `ab runner clear director` (not `ab timer cancel`) lifts it.
+pub(crate) fn pending_prompt_timers(board: &Board, target: &str) -> Result<Vec<Timer>> {
+    Ok(board
+        .list_timer_entries(Some("pending"), Some(target))?
+        .into_iter()
+        .filter(|e| e.kind == TimerKind::Scheduled)
+        .map(|e| e.timer)
+        .collect())
+}
+
+/// Appends a prompt `section` (no-op when empty) to a continuation prompt on its own lines.
+fn push_prompt_section(prompt: &mut String, section: &str) {
+    let section = section.trim();
+    if section.is_empty() {
+        return;
+    }
+    prompt.push('\n');
+    prompt.push_str(section);
+    prompt.push('\n');
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn pending_prompt_timers_keeps_own_scheduled_pending_and_drops_fallback_hold() {
+        let dir = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        // A pending GaveUp-shaped hold: cooldown timer + active `timer:<id>` lease.
+        let hold = board
+            .set_timer(
+                "director",
+                "general",
+                crate::board::failover::DIRECTOR_COOLDOWN_TIMER_NOTE,
+                3600,
+            )
+            .unwrap();
+        board
+            .conn()
+            .execute(
+                "INSERT INTO leases (resource, holder, expires_at, acquired_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    crate::runner_overrides::DIRECTOR_FALLBACK_HOLD_LEASE,
+                    format!("timer:{}", hold.id),
+                    hold.fire_at,
+                    hold.created_at
+                ],
+            )
+            .unwrap();
+        assert!(board.director_fallback_hold().unwrap().is_some());
+        let later = board
+            .set_timer("director", "escalations", "later", 1200)
+            .unwrap();
+        let sooner = board
+            .set_timer("director", "escalations", "sooner", 600)
+            .unwrap();
+        let cancelled = board.set_timer("director", "general", "gone", 600).unwrap();
+        board.cancel_timer(&cancelled.id).unwrap();
+        let lead = board.set_timer("lead:x", "general", "lead's", 600).unwrap();
+
+        let ids = |ts: Vec<Timer>| ts.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(pending_prompt_timers(&board, "director").unwrap()),
+            [sooner.id.clone(), later.id.clone()]
+        );
+        assert_eq!(
+            ids(pending_prompt_timers(&board, "lead:x").unwrap()),
+            [lead.id]
+        );
+        assert!(pending_prompt_timers(&board, "lead:y").unwrap().is_empty());
+
+        // The Director prompt built from the helper's output omits the hold timer.
+        let section =
+            format_pending_timers_section(&pending_prompt_timers(&board, "director").unwrap());
+        assert!(
+            section.contains(&sooner.id) && section.contains(&later.id),
+            "{section}"
+        );
+        assert!(!section.contains(&hold.id), "{section}");
+    }
+
+    #[test]
+    fn push_prompt_section_appends_trimmed_or_nothing() {
+        let mut p = "base".to_string();
+        push_prompt_section(&mut p, "");
+        assert_eq!(p, "base");
+        push_prompt_section(&mut p, "\n\n## X\nbody");
+        assert_eq!(p, "base\n## X\nbody\n");
+    }
 
     #[test]
     fn admission_lock_grace_is_zero() {
