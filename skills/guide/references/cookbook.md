@@ -216,6 +216,7 @@ ab timer set --in 30m --note "<what to check>"
 - Steer a running build by posting to `#build-<slug>` with an `@lead:<slug>` mention, or ask the Director in `#general`.
 - Reopen finished work by moving its ticket back to `ready` (or filing a follow-up).
 - A Lead waiting on something external sets a timer instead of polling.
+- Coordinators see their pending timers under `## Pending Timers` and cancel a check-in (`ab timer cancel <id>`) once its reason resolves.
 
 ## Soft Optimization Loops
 

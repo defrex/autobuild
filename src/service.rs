@@ -15,9 +15,10 @@ use crate::board::overrides::{
 };
 use crate::board::{
     Attachment, Board, Build, BuildRunnerOverride, Channel, CreateTicketOptions, Message,
-    PostOptions, REPO_CHANNELS, RunnerOverride, SpecialistJob, Ticket, Timer, TurnRun,
-    UpdateTicketOptions, VerifyReceipt, Wake, build_channel_id, merge_labels_case_insensitive,
-    normalize_channel_id, validate_ticket_kind, validate_ticket_priority, validate_ticket_status,
+    PostOptions, REPO_CHANNELS, RunnerOverride, SpecialistJob, Ticket, Timer, TimerCancel,
+    TimerEntry, TurnRun, UpdateTicketOptions, VerifyReceipt, Wake, build_channel_id,
+    merge_labels_case_insensitive, normalize_channel_id, validate_ticket_kind,
+    validate_ticket_priority, validate_ticket_status,
 };
 use crate::config::{
     CONFIG_FILE, Config, artifacts_dir, board_db_path, config_warnings, validate_runner_spec,
@@ -2711,9 +2712,31 @@ impl Service {
         board.set_timer(&target_actor, &ch, note, delay_seconds)
     }
 
+    /// Lists timers (`ab timer list`). `target`: `all` = every target; `X` (a leading `@` is
+    /// stripped) = that actor; `None` = every target for `user`, otherwise the caller's own actor.
+    pub fn timer_list(
+        &self,
+        status: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<Vec<TimerEntry>> {
+        let target_filter = timer_list_target(&self.actor, target);
+        let board = self.open_board()?;
+        board.list_timer_entries(status, target_filter.as_deref())
+    }
+
+    /// Cancels a pending timer (`ab timer cancel`). Returns `false` for an unknown, fired, or
+    /// already-cancelled timer; refuses the timer backing the active Director fallback hold.
     pub fn timer_cancel(&self, id: &str) -> Result<bool> {
         let mut board = self.open_board()?;
-        board.cancel_timer(id)
+        match board.cancel_timer_checked(id)? {
+            TimerCancel::Cancelled => Ok(true),
+            TimerCancel::NotPending => Ok(false),
+            TimerCancel::FallbackHold => bail!(
+                "timer {id} is the Director fallback-hold cooldown; cancelling it would drop the \
+                 scheduled recovery wake at retry_at (the hold lease still expires on its own). \
+                 Lift the hold with `ab runner clear director` instead."
+            ),
+        }
     }
 
     // --- Runner overrides (ADR 009) ---
@@ -3824,6 +3847,16 @@ pub fn parse_duration_seconds(input: &str) -> Result<i64> {
     }
     s.parse::<i64>()
         .with_context(|| format!("invalid duration `{input}` (use e.g. `30s`, `5m`, `1h`)"))
+}
+
+/// Resolves `ab timer list --target` into a Board filter (`None` = every target).
+pub fn timer_list_target(actor: &str, target: Option<&str>) -> Option<String> {
+    match target.map(str::trim) {
+        Some("all") => None,
+        Some(t) => Some(t.strip_prefix('@').unwrap_or(t).to_string()),
+        None if actor == "user" => None,
+        None => Some(actor.to_string()),
+    }
 }
 
 #[cfg(test)]

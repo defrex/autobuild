@@ -602,6 +602,22 @@ impl Board {
         .map_err(Into::into)
     }
 
+    /// Raw holder of the active (unexpired at `now`) Director fallback hold lease, if any. A hold
+    /// placed by a GaveUp transition is held by `timer:<cooldown-timer-id>`; other holders are
+    /// returned unchanged so callers can tell "no active hold" apart from "active, not a timer".
+    pub(crate) fn active_fallback_hold_holder(
+        conn: &Connection,
+        now: &str,
+    ) -> Result<Option<String>> {
+        conn.query_row(
+            "SELECT holder FROM leases WHERE resource = ?1 AND expires_at > ?2",
+            params![DIRECTOR_FALLBACK_HOLD_LEASE, now],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Lifts an active Director fallback hold inside `tx`: deletes the hold lease and cancels the
     /// cooldown timer named by its `timer:<id>` holder. Returns `None` when no hold is active,
     /// otherwise `Some(cancelled_timer_id)`. The caller enqueues the re-wake.
@@ -609,14 +625,7 @@ impl Board {
         tx: &Transaction<'_>,
         now: &str,
     ) -> Result<Option<Option<String>>> {
-        let holder: Option<String> = tx
-            .query_row(
-                "SELECT holder FROM leases WHERE resource = ?1 AND expires_at > ?2",
-                params![DIRECTOR_FALLBACK_HOLD_LEASE, now],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(holder) = holder else {
+        let Some(holder) = Self::active_fallback_hold_holder(tx, now)? else {
             return Ok(None);
         };
         Self::release_lease_tx(tx, DIRECTOR_FALLBACK_HOLD_LEASE, None)?;

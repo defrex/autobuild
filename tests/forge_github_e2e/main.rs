@@ -737,6 +737,7 @@ fn external_merge_auto_finalizes_without_director_turn() {
         &[],
         &[],
         ctx.as_ref(),
+        &[],
     )
     .unwrap();
     assert!(prompt.contains("merge_policy: `human`"), "{prompt}");

@@ -100,6 +100,8 @@ ab spawn coder --prompt "<assignment>" --model <model>
 ab spawn code-reviewer --prompt "<assignment>" --runner codex --model <model>
 ab timer set --in 30m --note "<reminder>"
 ab timer set --in 10m --channel escalations --note "<reminder>"
+ab timer list
+ab --json timer list --status all --target all
 ab timer cancel <id>
 ```
 
@@ -107,6 +109,8 @@ ab timer cancel <id>
 `--runner`, `--model` and `--arg` route one job; a Lead may use them only on its own build.
 `--model` alone keeps the resolved runner and args; a different `--runner` drops the inherited model and args; `--arg` replaces inherited args.
 On a re-spawn of an interrupted job, any of these flags replaces the previous job's override.
+`ab timer list` shows your own pending timers by default (every target for `user`); `--status` and `--target <actor>|all` widen it, and `--json` adds each timer's `kind` (`scheduled` or `fallback_hold`).
+`ab timer cancel` refuses the Director fallback-hold cooldown timer; lift the hold with `ab runner clear director`.
 
 ## Runner Overrides (Director / User)
 

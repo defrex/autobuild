@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::board::lifecycle::{Classified, ProcessIdentity, TurnOutcome};
 use crate::board::{
-    Board, Build, Message, SpecialistJob, Ticket, TurnUsage, build_channel_id, now_rfc3339,
+    Board, Build, Message, SpecialistJob, Ticket, Timer, TurnUsage, build_channel_id, now_rfc3339,
     turn_transcript_rel_path,
 };
 use crate::config::{Config, ResolvedRoleRunner, RunnerSpec, artifacts_dir};
@@ -1906,10 +1906,13 @@ pub fn compose_lead_prompt(
         cross_channel_messages,
         jobs,
         None,
+        &[],
     )
 }
 
-/// [`compose_lead_prompt`] with the optional `## Forge` section (A11, forge.md §2).
+/// [`compose_lead_prompt`] with the optional `## Forge` section (A11, forge.md §2) and the
+/// `## Pending Timers` snapshot (`pending_timers`: already filtered and sorted by the caller).
+#[allow(clippy::too_many_arguments)]
 pub fn compose_lead_prompt_with(
     repo_root: &Path,
     build: &Build,
@@ -1918,6 +1921,7 @@ pub fn compose_lead_prompt_with(
     cross_channel_messages: &[Message],
     jobs: &[SpecialistJob],
     forge: Option<&crate::forge::PromptForgeContext>,
+    pending_timers: &[Timer],
 ) -> Result<String> {
     let skill = skills::load_skill(repo_root, "lead")?;
     let forge_section = forge
@@ -1983,6 +1987,7 @@ pub fn compose_lead_prompt_with(
     };
 
     let cross_channel_section = format_cross_channel_section(cross_channel_messages);
+    let timers_section = format_pending_timers_section(pending_timers);
 
     Ok(format!(
         r#"{skill}
@@ -2004,14 +2009,14 @@ pub fn compose_lead_prompt_with(
 {pinned_block}
 
 ## Recent Specialist Jobs
-{jobs_block}
+{jobs_block}{timers_section}
 
 ## New / Unread Messages in `#{ch}`
 {msgs_block}{cross_channel_section}
 
 ---
 
-Take the appropriate next action(s) using `ab` CLI commands (`ab build update`, `ab spawn`, `ab msg post`, `ab msg pin-summary`, `ab timer set`), then exit cleanly. {TICKET_LINK_REMINDER}
+Take the appropriate next action(s) using `ab` CLI commands (`ab build update`, `ab spawn`, `ab msg post`, `ab msg pin-summary`, `ab timer set`, `ab timer cancel`), then exit cleanly. {TICKET_LINK_REMINDER}
 "#,
         slug = build.slug,
         id = build.id,
@@ -2171,10 +2176,12 @@ pub fn compose_reactive_director_prompt(
         cross_channel_messages,
         health_check,
         None,
+        &[],
     )
 }
 
-/// [`compose_reactive_director_prompt`] with the optional `## Forge` section (A11).
+/// [`compose_reactive_director_prompt`] with the optional `## Forge` section (A11) and the
+/// `## Pending Timers` snapshot (`pending_timers`: already filtered and sorted by the caller).
 #[allow(clippy::too_many_arguments)]
 pub fn compose_reactive_director_prompt_with(
     repo_root: &Path,
@@ -2185,6 +2192,7 @@ pub fn compose_reactive_director_prompt_with(
     cross_channel_messages: &[Message],
     health_check: Option<&str>,
     forge: Option<&crate::forge::PromptForgeContext>,
+    pending_timers: &[Timer],
 ) -> Result<String> {
     let skill = skills::load_skill(repo_root, "director")?;
     let forge_section = forge
@@ -2213,10 +2221,48 @@ pub fn compose_reactive_director_prompt_with(
         msgs
     };
     let cross_channel_section = format_cross_channel_section(cross_channel_messages);
+    let timers_section = format_pending_timers_section(pending_timers);
 
     Ok(format!(
-        "{skill}\n\n---\n\n## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged. {TICKET_LINK_REMINDER}\n"
+        "{skill}\n\n---\n\n## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}{timers_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`, `ab timer cancel`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged. {TICKET_LINK_REMINDER}\n"
     ))
+}
+
+const PENDING_TIMERS_PROMPT_MAX_ITEMS: usize = 20;
+const PENDING_TIMER_NOTE_MAX_CHARS: usize = 200;
+
+/// `## Pending Timers` prompt section (empty when there are none). `timers` arrive already
+/// filtered (pending, Scheduled, this actor's target) and sorted by `fire_at`.
+pub fn format_pending_timers_section(timers: &[Timer]) -> String {
+    if timers.is_empty() {
+        return String::new();
+    }
+    let mut lines: Vec<String> = timers
+        .iter()
+        .take(PENDING_TIMERS_PROMPT_MAX_ITEMS)
+        .map(|t| {
+            let note = crate::board::collapse_whitespace(&t.note);
+            let note = if note.chars().count() > PENDING_TIMER_NOTE_MAX_CHARS {
+                let mut cut: String = note.chars().take(PENDING_TIMER_NOTE_MAX_CHARS).collect();
+                cut.push('…');
+                cut
+            } else {
+                note
+            };
+            format!(
+                "- `{}` fires `{}` in `#{}` — {note}",
+                t.id, t.fire_at, t.channel_id
+            )
+        })
+        .collect();
+    if timers.len() > PENDING_TIMERS_PROMPT_MAX_ITEMS {
+        let omitted = timers.len() - PENDING_TIMERS_PROMPT_MAX_ITEMS;
+        lines.push(format!("- (... {omitted} more; run `ab timer list`)"));
+    }
+    format!(
+        "\n\n## Pending Timers\n{}\n\nCancel any timer your turn supersedes (e.g. the user already replied) with `ab timer cancel <id>`.",
+        lines.join("\n")
+    )
 }
 
 /// Prompt-footer reminder for coordinators to emit clickable internal ticket links.
@@ -3366,7 +3412,7 @@ mod tests {
         // Lead unread block and cross-channel section.
         let build = sample_build();
         let lead =
-            compose_lead_prompt_with(tmp.path(), &build, None, &msgs, &[], &[], None).unwrap();
+            compose_lead_prompt_with(tmp.path(), &build, None, &msgs, &[], &[], None, &[]).unwrap();
         check("lead", &lead, named, unnamed, "[#9] `user`");
 
         // Specialist recent messages.
@@ -4321,7 +4367,8 @@ echo "OK:${{#p_arg}}"
         };
         const LEAD_CTX: &str = "\n\n---\n\n## Current Build State";
         const DIRECTOR_CTX: &str = "\n\n---\n\n## Active Builds";
-        let lead = compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], None).unwrap();
+        let lead =
+            compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], None, &[]).unwrap();
         assert!(!generated(&lead, LEAD_CTX).contains("## Forge"));
 
         for provider in ["github", "command"] {
@@ -4329,7 +4376,7 @@ echo "OK:${{#p_arg}}"
             cfg.forge.github.repo = Some("org/name".to_string());
             let ctx = crate::forge::prompt_context(&cfg).unwrap();
             let lead =
-                compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], Some(&ctx))
+                compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], Some(&ctx), &[])
                     .unwrap();
             assert!(
                 lead.contains(&format!("## Forge\n- Provider: `{provider}` (repo `org/name`) | merge_policy: `director`")),
@@ -4344,6 +4391,7 @@ echo "OK:${{#p_arg}}"
                 &[],
                 None,
                 Some(&ctx),
+                &[],
             )
             .unwrap();
             assert!(director.contains("## Forge\n- Provider:"), "{director}");
@@ -4375,7 +4423,8 @@ echo "OK:${{#p_arg}}"
         cfg.forge.merge_policy = "human".into();
         let ctx = crate::forge::prompt_context(&cfg).unwrap();
         let lead =
-            compose_lead_prompt_with(tmp.path(), &linked, None, &[], &[], &[], Some(&ctx)).unwrap();
+            compose_lead_prompt_with(tmp.path(), &linked, None, &[], &[], &[], Some(&ctx), &[])
+                .unwrap();
         assert!(lead.contains("merge_policy: `human`"), "{lead}");
         assert!(
             lead.contains("\n- Linked PR: #42 [open] `https://github.com/org/name/pull/42` (forge head `abc1234`)\n\n## Pinned Rolling Summary"),
@@ -4393,7 +4442,7 @@ echo "OK:${{#p_arg}}"
         cfg.forge.provider = "local".into();
         assert_eq!(crate::forge::prompt_context(&cfg), None);
         let lead =
-            compose_lead_prompt_with(tmp.path(), &linked, None, &[], &[], &[], None).unwrap();
+            compose_lead_prompt_with(tmp.path(), &linked, None, &[], &[], &[], None, &[]).unwrap();
         let ctx_part = generated(&lead, LEAD_CTX);
         assert!(!ctx_part.contains("## Forge"), "{ctx_part}");
         assert!(!ctx_part.contains("Linked PR"), "{ctx_part}");
@@ -5145,6 +5194,115 @@ echo "OK:${{#p_arg}}"
         assert!(
             raw[footer_at..].lines().count() == 3 && raw.ends_with('\n'),
             "no bytes after footer: {raw}"
+        );
+    }
+
+    fn timer(id: &str, note: &str) -> Timer {
+        Timer {
+            id: id.into(),
+            target: "director".into(),
+            channel_id: "escalations".into(),
+            note: note.into(),
+            fire_at: "2099-01-01T00:10:00+00:00".into(),
+            status: "pending".into(),
+            created_at: "2099-01-01T00:00:00+00:00".into(),
+        }
+    }
+
+    #[test]
+    fn pending_timers_section_formats_caps_and_truncates() {
+        assert_eq!(format_pending_timers_section(&[]), "");
+
+        let s = format_pending_timers_section(&[timer("tmr_a", "proceed\n unless   vetoed")]);
+        assert!(s.starts_with("\n\n## Pending Timers\n"), "{s:?}");
+        assert!(
+            s.contains(
+                "- `tmr_a` fires `2099-01-01T00:10:00+00:00` in `#escalations` — proceed unless vetoed"
+            ),
+            "{s}"
+        );
+        assert!(s.ends_with(
+            "Cancel any timer your turn supersedes (e.g. the user already replied) with `ab timer cancel <id>`."
+        ));
+
+        let long = "é".repeat(PENDING_TIMER_NOTE_MAX_CHARS + 5);
+        let s = format_pending_timers_section(&[timer("tmr_l", &long)]);
+        let want = format!("— {}…\n", "é".repeat(PENDING_TIMER_NOTE_MAX_CHARS));
+        assert!(s.contains(&want), "{s}");
+        let exact = "x".repeat(PENDING_TIMER_NOTE_MAX_CHARS);
+        let s = format_pending_timers_section(&[timer("tmr_e", &exact)]);
+        assert!(s.contains(&format!("— {exact}\n")), "{s}");
+
+        let many: Vec<Timer> = (0..PENDING_TIMERS_PROMPT_MAX_ITEMS + 3)
+            .map(|i| timer(&format!("tmr_{i:02}"), "n"))
+            .collect();
+        let s = format_pending_timers_section(&many);
+        assert_eq!(
+            s.matches("\n- `tmr_").count(),
+            PENDING_TIMERS_PROMPT_MAX_ITEMS
+        );
+        assert!(s.contains("`tmr_19`") && !s.contains("`tmr_20`"), "{s}");
+        assert!(s.contains("- (... 3 more; run `ab timer list`)"), "{s}");
+    }
+
+    #[test]
+    fn lead_and_director_prompts_place_pending_timers_section() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let build = sample_build();
+        const LEAD_CTX: &str = "\n\n---\n\n## Current Build State";
+        const DIRECTOR_CTX: &str = "\n\n---\n\n## Active Builds";
+        let generated = |p: &str, ctx: &str| p.split_once(ctx).unwrap().1.to_string();
+
+        let lead =
+            compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], None, &[]).unwrap();
+        assert!(!generated(&lead, LEAD_CTX).contains("## Pending Timers"));
+        assert!(lead.contains("`ab timer set`, `ab timer cancel`"));
+        let director = compose_reactive_director_prompt_with(
+            tmp.path(),
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(!generated(&director, DIRECTOR_CTX).contains("## Pending Timers"));
+        assert!(director.contains("`ab timer set`, `ab timer cancel`"));
+
+        let timers = [timer("tmr_a", "check CI")];
+        let lead = compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], None, &timers)
+            .unwrap();
+        let ctx = generated(&lead, LEAD_CTX);
+        let jobs = ctx.find("## Recent Specialist Jobs").unwrap();
+        let section = ctx.find("## Pending Timers").unwrap();
+        let unread = ctx.find("## New / Unread Messages").unwrap();
+        assert!(jobs < section && section < unread, "{ctx}");
+        assert!(ctx.contains("`tmr_a`") && ctx.contains("check CI"), "{ctx}");
+        assert!(lead.trim_end().ends_with(TICKET_LINK_REMINDER), "{lead}");
+
+        let director = compose_reactive_director_prompt_with(
+            tmp.path(),
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            Some("## Health Check\nall good"),
+            None,
+            &timers,
+        )
+        .unwrap();
+        let ctx = generated(&director, DIRECTOR_CTX);
+        let health = ctx.find("## Health Check").unwrap();
+        let section = ctx.find("## Pending Timers").unwrap();
+        let briefing = ctx.find("## Current Briefing").unwrap();
+        assert!(health < section && section < briefing, "{ctx}");
+        assert!(
+            director.trim_end().ends_with(TICKET_LINK_REMINDER),
+            "{director}"
         );
     }
 }
