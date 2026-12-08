@@ -184,11 +184,11 @@ runner = "codex"
 ready_assignee = "me"
 ```
 
-- Every other key is an error, never a warning: committed policy (`base_branch`, `[tickets]` source and labels, `[tickets.github]`, `[forge]` provider, command and `merge_policy`, `[forge.github]`, `[commands]`, `[verify]`), typos, and 1.x keys.
+- Every other key is an error, never a warning (except the warned keys below): committed policy (`base_branch`, `[tickets]` source and labels, `[tickets.github]`, `[forge]` provider, command and `merge_policy`, `[forge.github]`, `[commands]`, `[verify]`), typos, and 1.x keys.
 - Tables merge key by key; a scalar or array replaces the whole value (`args = []` clears inherited args).
 - A local `[roles.<name>]` with no `[roles]` in `autobuild.toml` replaces the default role map, as if written there.
 - Errors and warnings from the local file name `.autobuild/local.toml`; while `ab up` runs, a bad local file keeps the last good config.
-- `[hooks]` is reserved: accepted, warned and ignored until hook settings exist.
+- Warned, not errors: deprecated `[ui]` keys (`enabled`, `web`, `host`, `port`) are ignored, and unknown role names are kept, as in `autobuild.toml`. `[hooks]` is reserved: accepted, warned and ignored until hook settings exist.
 
 ## Runners
 
