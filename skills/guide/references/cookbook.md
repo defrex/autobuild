@@ -172,6 +172,30 @@ The Director extends a paused build with:
 ab build budget <slug> --add 25
 ```
 
+## Per-Ticket Model Routing
+
+- **1.x feature:** declarative `[profiles.<name>]` tables in `autobuild.toml` that picked runners and models per ticket.
+- **2.0 approach:** `autobuild.toml` is the default policy.
+  Agents apply routing rules with per-spawn flags (`ab spawn <role> --model ...`) or per-build overrides (`ab runner override --build <slug> ...`).
+  The rules themselves live in skills.
+- **Where:** `ab-lead` customizations for per-job routing, `ab-director` customizations for whole-build routing.
+
+```markdown
+- **Model routing.**
+  For tickets labelled `docs`, spawn `coder` with `--model <cheap-model>`.
+  For changes touching `src/board/`, spawn `code-reviewer` with `--runner codex --model <model>` for a second vendor's opinion.
+  Restate `--runner` when re-spawning an interrupted job you routed, because new flags replace the old override.
+```
+
+```sh
+ab spawn coder --prompt "<assignment>" --model <model>
+ab runner override --build <slug> default --model <model> --reason "<why>"
+```
+
+- `--model` alone keeps the runner and args that would otherwise resolve.
+- A different `--runner` drops inherited model and args, so pass any `--model` or `--arg` it needs.
+- `ab runner list --build <slug>` shows what routes a build, including running jobs' launched runner.
+
 ## Mid-Build Waits and Steering
 
 - **1.x feature:** `ab wait-on`, `pause`, `reopen`, `priority` and `restack`.

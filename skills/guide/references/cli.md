@@ -96,11 +96,16 @@ ab build reconcile <slug> --assume-dead --reason "<text>"
 ```sh
 ab spawn planner --prompt "<assignment>"
 ab spawn coder --prompt "<assignment>" --force
+ab spawn coder --prompt "<assignment>" --model <model>
+ab spawn code-reviewer --prompt "<assignment>" --runner codex --model <model>
 ab timer set --in 30m --note "<reminder>"
 ab timer cancel <id>
 ```
 
 `ab spawn` accepts `planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester` and `reconciler`.
+`--runner`, `--model` and `--arg` route one job; a Lead may use them only on its own build.
+`--model` alone keeps the resolved runner and args; a different `--runner` drops the inherited model and args; `--arg` replaces inherited args.
+On a re-spawn of an interrupted job, any of these flags replaces the previous job's override.
 
 ## Runner Overrides (Director / User)
 
@@ -109,7 +114,17 @@ ab runner override coder --runner codex --ttl 2h --reason "<text>"
 ab runner list
 ab runner clear coder
 ab runner clear --all
+ab runner override --build <slug> lead --model <model>
+ab runner override --build <slug> default --runner codex --model <model> --ttl 4h
+ab runner list --build <slug>
+ab runner clear --build <slug> lead
+ab runner clear --build <slug> --all
 ```
+
+Repo-wide overrides replace runner, model and args wholesale and need `--runner`.
+`--build <slug>` overrides are partial, apply only to that build, and never accept `director`.
+Precedence is per-spawn, then per-build role, per-build `default`, repo-wide role, repo-wide `default`, and `autobuild.toml`.
+Bare `ab runner clear --all` also clears every per-build override.
 
 ## Verification and Merge
 
