@@ -6508,3 +6508,73 @@ fn cli_ticket_primitives_end_to_end_human_and_json() {
     assert_eq!(blk_val["blockers_resolved"], false);
     assert_eq!(blk_val["unresolved_blockers"], serde_json::json!(["T-3"]));
 }
+
+fn git_porcelain(dir: &Path) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// `.autobuild/local.toml` lives in the main checkout's state dir, so commands run from a build
+/// worktree layer it like `board.db`, attribute its diagnostics to it, and never dirty Git.
+#[test]
+fn worktree_commands_read_main_checkout_local_toml() {
+    let ab_bin = Path::new(env!("CARGO_BIN_EXE_ab"));
+    let tmp = init_temp_repo("main");
+    let root = fs::canonicalize(tmp.path()).unwrap();
+
+    let init = support::ab_command(ab_bin, &root)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "ab init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "-m", "ab init"]);
+    assert_eq!(git_porcelain(&root), "", "baseline must be clean");
+
+    let worktree = root.join(".autobuild/worktrees/x");
+    run_git(
+        &root,
+        &["worktree", "add", "-b", "ab/x", worktree.to_str().unwrap()],
+    );
+    let status_in_worktree = || {
+        support::sanitized_command(ab_bin)
+            .current_dir(&worktree)
+            .args(["status"])
+            .output()
+            .unwrap()
+    };
+    let assert_clean = || {
+        assert_eq!(git_porcelain(&root), "");
+        assert_eq!(git_porcelain(&worktree), "");
+    };
+
+    let local_path = root.join(".autobuild/local.toml");
+    fs::write(&local_path, "[roles.foo]\nrunner = \"claude\"\n").unwrap();
+    let out = status_in_worktree();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "ab status failed: {stderr}");
+    assert!(
+        stderr.contains("unknown role `roles.foo` in .autobuild/local.toml"),
+        "{stderr}"
+    );
+    assert_clean();
+
+    fs::write(&local_path, "[forge]\nmerge_policy = \"human\"\n").unwrap();
+    let out = status_in_worktree();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "disallowed key must fail: {stderr}");
+    assert!(
+        stderr.contains("`forge.merge_policy`") && stderr.contains(".autobuild/local.toml"),
+        "{stderr}"
+    );
+    assert_clean();
+}

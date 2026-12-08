@@ -2295,7 +2295,7 @@ mod tests {
 
     /// Every fence language the guide may use. Anything else fails, so a new example cannot
     /// silently dodge the grounding tests below.
-    const GUIDE_FENCES: &[&str] = &["toml", "toml-1x", "sh", "sh-1x", "markdown"];
+    const GUIDE_FENCES: &[&str] = &["toml", "toml-local", "toml-1x", "sh", "sh-1x", "markdown"];
 
     fn guide_blocks(lang: &str) -> Vec<(String, String)> {
         let mut out = Vec::new();
@@ -2342,6 +2342,27 @@ mod tests {
             );
         }
         assert!(!legacy.is_empty());
+    }
+
+    /// Every ```toml-local example is a valid, warning-free `.autobuild/local.toml` on its own.
+    #[test]
+    fn guide_toml_local_examples_are_valid() {
+        let local = guide_blocks("toml-local");
+        for (rel, body) in &local {
+            let sources = crate::config::ConfigSources {
+                base: None,
+                local: Some(body.as_bytes().to_vec()),
+            };
+            if let Err(err) = Config::from_sources(&sources) {
+                panic!("ab-guide/{rel}: invalid local.toml example: {err:#}\n{body}");
+            }
+            let warnings = crate::config::config_warnings_from_sources(&sources);
+            assert!(
+                warnings.is_empty(),
+                "ab-guide/{rel}: local.toml example warns {warnings:?}\n{body}"
+            );
+        }
+        assert!(!local.is_empty());
     }
 
     /// Fills `<placeholder>`s with sample values that parse.

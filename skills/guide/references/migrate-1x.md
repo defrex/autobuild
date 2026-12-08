@@ -58,6 +58,7 @@ Never copy them into a 2.0 repository.
 | `[tickets] source = "file"` / `"hosted"` | `source = "local"` (or omit) / `"github"` / `"command"` | `file` and `hosted` are rejected by validation. |
 | `createLabels`, `readyLabels`, `createAssignee`, `readyAssignee` | `create_labels`, `ready_labels`, `create_assignee`, `ready_assignee` | |
 | `readyState`, `claimedState`, `doneState`, other state keys | Canonical statuses, or `[tickets.github].state_labels` | |
+| `.autobuild/local.toml` | `.autobuild/local.toml` with 2.0 keys only | Only the personal keys in `config.md` "Local Overrides" are allowed; `capacity`, `ticketScanIntervalSeconds`, `[accounts]`, `[operator]` and `[upgrade]` are rejected with hints. |
 
 A 1.x file (rejected or warned by 2.0):
 

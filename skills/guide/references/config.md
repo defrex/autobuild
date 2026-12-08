@@ -5,8 +5,8 @@
 `autobuild.toml` lives at the repository root and is repository policy: commit it.
 `ab init` writes a starter file when none exists.
 Every key is optional and has a default.
-An unknown key is a warning, never an error, and many 1.x keys get a targeted migration hint.
-`ab up` reloads the file while running; a few settings (such as adapters) apply on the next start.
+In `autobuild.toml`, an unknown key is a warning, never an error, and many 1.x keys get a targeted migration hint.
+`ab up` reloads `autobuild.toml` and `.autobuild/local.toml` while running; a few settings (such as adapters) apply on the next start.
 
 Every example below is a valid 2.0 file on its own.
 
@@ -155,6 +155,41 @@ args = ["--example-flag"]
 - A role falls back to `[roles.default]` field by field.
 - The Director's runner comes from `[director]`, not from `[roles.default]`.
 
+## Local Overrides (`.autobuild/local.toml`)
+
+`.autobuild/local.toml` holds personal settings for one checkout, layered over `autobuild.toml`.
+It is never committed (`ab init` excludes `.autobuild/`), and build worktrees read the main checkout's file.
+
+| Allowed | Keys |
+|---|---|
+| `[director]` | `mode`, `runner`, `model`, `args`, `fallback_after_seconds`, `fallback_cooldown_seconds`, `health_check_interval_seconds` |
+| `[director.fallback]` | `runner`, `model`, `args` |
+| `[runtime]` | `max_concurrent_turns`, `default_turns_budget`, `review_turns_interval`, `turn_timeout_seconds`, `poll_interval_ms`, `lease_ttl_seconds`, `resume_interrupted`, `max_resume_chain` |
+| `[ui]` | `tui` |
+| `[roles.<name>]` | `runner`, `model`, `args` |
+| `[tickets]` | `ready_assignee`, `create_assignee`, `intake_wake`, `poll_interval_seconds` |
+| `[forge]` | `poll_interval_seconds` |
+
+```toml-local
+[runtime]
+max_concurrent_turns = 2
+
+[ui]
+tui = false
+
+[roles.coder]
+runner = "codex"
+
+[tickets]
+ready_assignee = "me"
+```
+
+- Every other key is an error, never a warning (except the warned keys below): committed policy (`base_branch`, `[tickets]` source and labels, `[tickets.github]`, `[forge]` provider, command and `merge_policy`, `[forge.github]`, `[commands]`, `[verify]`), typos, and 1.x keys.
+- Tables merge key by key; a scalar or array replaces the whole value (`args = []` clears inherited args).
+- A local `[roles.<name>]` with no `[roles]` in `autobuild.toml` replaces the default role map, as if written there.
+- Errors and warnings from the local file name `.autobuild/local.toml`; while `ab up` runs, a bad local file keeps the last good config.
+- Warned, not errors: deprecated `[ui]` keys (`enabled`, `web`, `host`, `port`) are ignored, and unknown role names are kept, as in `autobuild.toml`. `[hooks]` is reserved: accepted, warned and ignored until hook settings exist.
+
 ## Runners
 
 | Runner | Meaning |
@@ -168,4 +203,5 @@ args = ["--example-flag"]
 
 - `ab init --validate` and `ab ticket validate` check the configured adapters.
 - Most commands print config warnings in human mode; `ab up` logs them at startup and on reload.
+- A disallowed key in `.autobuild/local.toml` fails every command that loads config, naming the key and the file.
 - `tickets.source = "file"` and other non-2.0 sources are errors; see `migrate-1x.md`.
