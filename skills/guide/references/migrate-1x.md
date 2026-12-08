@@ -49,6 +49,7 @@ Never copy them into a 2.0 repository.
 | `[roles.*].runtime` | `[roles.*].runner` | `"antigravity"` becomes `"agy"`. |
 | `[roles.plan-review]`, `[roles.code-review]` | `[roles.plan-reviewer]`, `[roles.code-reviewer]` | |
 | `[roles.*].alternates` | `ab runner override`, `[director.fallback]` | |
+| `[profiles.<name>]` (per-ticket model routing) | `ab spawn --runner/--model/--arg`, `ab runner override --build <slug>` | Routing policy goes in `ab-lead` / `ab-director` customizations. See "Per-Ticket Model Routing" in `cookbook.md`. |
 | `[policy]` | `[runtime].default_turns_budget`, `review_turns_interval`, `ab-lead` customizations | See "Tighter Review and Stall Caps" in `cookbook.md`. |
 | `[[merge]]` | `ab-director` customizations, `[forge].merge_policy` | See "Conditional Merge Consent" in `cookbook.md`. |
 | `[[generated]]` | `ab-reconciler` and `ab-coder` customizations | See "Generated File Regeneration" in `cookbook.md`. |

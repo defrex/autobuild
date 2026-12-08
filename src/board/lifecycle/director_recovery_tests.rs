@@ -73,7 +73,7 @@ fn launch_director(
     let cfg = primary_cfg();
     let expected = e
         .board
-        .preview_effective_runner("director", &cfg)
+        .preview_effective_runner(&crate::runner_overrides::RunnerTarget::director(), &cfg)
         .unwrap()
         .runner;
     let spec = LaunchSpec {
@@ -93,7 +93,7 @@ fn launch_director(
         specialist: None,
         resume: None,
         capture: Some(RunnerCapture {
-            role: "director",
+            target: crate::runner_overrides::RunnerTarget::director(),
             config_runner: &cfg,
             expected: &expected,
             director_fallback: snapshot,
@@ -234,7 +234,10 @@ fn director_launch_persists_capture_and_fallback_snapshot() {
     assert_eq!(
         facts.scope_rev,
         e.board
-            .preview_effective_runner("director", &primary_cfg())
+            .preview_effective_runner(
+                &crate::runner_overrides::RunnerTarget::director(),
+                &primary_cfg(),
+            )
             .unwrap()
             .scope_rev
     );

@@ -14,8 +14,10 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 
-use crate::board::{Build, Message, RunnerOverride, Ticket, TurnRun, build_channel_id};
-use crate::runner_overrides::DirectorFallbackHold;
+use crate::board::{
+    Build, BuildRunnerOverride, Message, RunnerOverride, Ticket, TurnRun, build_channel_id,
+};
+use crate::runner_overrides::{DirectorFallbackHold, SpawnOverrideItem};
 use crate::stream::TurnStreamEvent;
 use crate::supervisor::SupervisorLogEntry;
 
@@ -400,6 +402,8 @@ pub struct App {
     pub general_reply_state: ChannelReplyState,
     pub director_last_seen_at: Option<String>,
     pub runner_overrides: Vec<RunnerOverride>,
+    pub build_runner_overrides: Vec<BuildRunnerOverride>,
+    pub spawn_runner_overrides: Vec<SpawnOverrideItem>,
     pub director_fallback_hold: Option<DirectorFallbackHold>,
 
     // Loaded modal feed content (when `feeds_open` is true)
@@ -543,6 +547,8 @@ impl App {
             general_reply_state: ChannelReplyState::Idle,
             director_last_seen_at: None,
             runner_overrides: Vec::new(),
+            build_runner_overrides: Vec::new(),
+            spawn_runner_overrides: Vec::new(),
             director_fallback_hold: None,
             loaded_channel_id: None,
             loaded_channel_pinned_summary: None,
@@ -641,6 +647,8 @@ impl App {
         self.general_reply_state = snap.general_reply_state;
         self.director_last_seen_at = snap.director_last_seen_at;
         self.runner_overrides = snap.runner_overrides;
+        self.build_runner_overrides = snap.build_runner_overrides;
+        self.spawn_runner_overrides = snap.spawn_runner_overrides;
         self.director_fallback_hold = snap.director_fallback_hold;
         self.loaded_channel_id = snap.loaded_channel_id;
         self.loaded_channel_pinned_summary = snap.loaded_channel_pinned_summary;
@@ -3888,6 +3896,8 @@ mod tests {
             general_reply_state: ChannelReplyState::Idle,
             director_last_seen_at: None,
             runner_overrides: Vec::new(),
+            build_runner_overrides: Vec::new(),
+            spawn_runner_overrides: Vec::new(),
             director_fallback_hold: None,
             loaded_channel_id: None,
             loaded_channel_pinned_summary: None,

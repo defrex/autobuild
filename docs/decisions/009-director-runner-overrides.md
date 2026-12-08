@@ -21,3 +21,43 @@ Full semantics: [`design/runtime.md`](../design/runtime.md) §2 "Runner Selectio
 - 1.x `roles.*.alternates` remains unsupported; `config_warnings` should point to `ab runner override` / `[director.fallback]` instead.
 - Recovery from worker-provider outages depends on Director being alive, which is exactly what the Director fallback guarantees; operators should configure `[director.fallback]` on a different provider than `[director]`.
 - Misclassified-but-harmless failures (e.g., a bad prompt causing a non-zero exit) may trigger a Director failover; this is accepted in exchange for simplicity and is bounded by the cooldown.
+
+## Amendment (2026-12-08): per-spawn and per-build overrides
+
+### Context
+
+Repo-wide overrides route every build at once. Neither the Director nor a Build Lead could send one ticket or one specialist job to a different runner or model without affecting concurrent builds. Autobuild 1.x solved per-ticket routing with declarative `[profiles.<name>]` tables in `autobuild.toml`. 2.0 keeps `autobuild.toml` as the default policy and keeps routing policy (by label, path, complexity or task) in skills (`## Repository Customizations`). Agents apply that policy with CLI flags.
+
+### Decision
+
+1. **Per-spawn overrides.** `ab spawn <role> [--runner <spec>] [--model <model>] [--arg <arg>]...` routes one specialist job. The request is persisted on `specialist_jobs.spawn_override` and folded at every launch of that job and its successors.
+2. **Per-build overrides.** `ab runner override --build <slug> <scope> [--runner] [--model] [--arg]... [--ttl] [--reason]` routes one build without touching its siblings. The scope is `default` or a non-Director role (`lead` included). `director` is repo-wide only. Rows live in `build_runner_overrides`.
+3. **Precedence.** Highest first: per-spawn → per-build role → per-build default → repo-wide role → repo-wide default → config (`.autobuild/local.toml` merged over `autobuild.toml`, runtime.md §6). It is implemented as a fold, lowest layer first:
+   1. The repo-wide first match (`<role>` then `default`) applies **wholesale**, unchanged from the original decision.
+   2. The per-build `default` row, then the per-build `<role>` row, then the per-spawn request each apply **partially** (rule 4).
+
+   The Director consults only the repo-wide `director` scope.
+4. **Partial-vs-wholesale rule** (per partial layer, against whatever resolved below it):
+
+   | Layer sets | Runner | Model | Args |
+   |---|---|---|---|
+   | `--model` only | kept | replaced | kept |
+   | `--arg` only | kept | kept | **replaced** |
+   | `--runner` equal to the resolved runner | kept | kept, or `--model` | kept, or `--arg` |
+   | `--runner` different from the resolved runner | replaced | `--model` or none | `--arg` or none |
+
+   - A runner change drops **everything** inherited: model and args never cross runners. This extends the original "an incompatible model is never carried across a runner change".
+   - `--arg` values **replace** inherited args whether or not the runner changes. Inherited args survive only when no `--arg` is passed.
+   - **Known limitation:** clearing inherited args while keeping the runner is not supported.
+   - Repo-wide overrides stay wholesale with `--runner` required.
+5. **Continuations.** A successor job (automatic resume, fresh retry, or `ab spawn <role>` continuing an interrupted job) inherits its predecessor's request. `ab spawn <role>` inherits it **only when no override flag is passed**. Any of `--runner/--model/--arg` replaces the previous request wholesale; it is never merged. For example, `--model m3` after `--runner codex --model m2` requests `{model: m3}` over the current lower layers, so the runner falls back to whatever they resolve. Restate `--runner codex` to keep it. Resume eligibility compares the folded runner and model.
+6. **Authority.** Director and User may use every scope. A Lead may pass override flags only to `ab spawn` on its own build (`lead:<slug>` on build `<slug>`). The check runs before any spawn-related write. `ab runner *` stays Director/User-only.
+7. **Provenance.** `turn_runs.override_scope` keeps naming the repo-wide row. `turn_runs.runner_args` records the effective args. `turn_runs.override_layers` (versioned JSON) records the contributing per-build scopes and the per-spawn request. The launch transaction always takes them from its own capture. Preview and capture share one resolution target, and the full runner/model/args comparison refuses a launch whose inputs changed in between (`RunnerChanged`).
+8. **No declarative profiles.** `[profiles.*]` and 1.x `alternates` stay out of scope. Routing policy is a skill, not config.
+
+### Consequences
+
+- `ab runner clear --all` clears repo-wide and per-build rows in one transaction. `ab runner clear --build <slug> <scope>|--all` clears one build's rows only. It never bumps a revision, lifts the Director fallback hold or wakes anyone.
+- Per-build rows of merged or aborted builds are pruned silently. Expired per-build rows get an expiry notice. Per-build rows have no revision counter, because only the Director has a failover CAS.
+- `ab runner list --json` is an array of objects discriminated by `kind` (`repo` | `build` | `job`). Repo objects keep every earlier field, so consumers must select on `kind` before `scope`.
+- **Version skew:** a dispatcher running an older binary tolerates the new table and columns but does **not** honour per-build or per-spawn overrides. It launches the repo-wide or config runner. Restart `ab up` after upgrading.

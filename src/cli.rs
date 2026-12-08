@@ -218,6 +218,19 @@ pub enum Commands {
         /// Continue an interrupted job in a fresh session instead of resuming its native session
         #[arg(long)]
         fresh: bool,
+
+        /// Route this job to a different runner. A runner that differs from the one that would
+        /// otherwise resolve drops the inherited model and args (only --model/--arg apply)
+        #[arg(long, help = format!("Runner for this job only (drops inherited model and args when it changes the runner): {RUNNER_SPEC_FORMS}"))]
+        runner: Option<String>,
+
+        /// Model for this job only; keeps the runner and args that would otherwise resolve
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Runner argument for this job only (repeatable; replaces inherited args)
+        #[arg(long = "arg", allow_hyphen_values = true, value_name = "ARG")]
+        args: Vec<String>,
     },
 
     /// Schedule or cancel self-wake timers
@@ -557,13 +570,19 @@ pub enum RunnerCmd {
     Override {
         /// Override scope: `director`, `default`, or a build-scoped role (`lead`, `coder`, ...)
         scope: String,
+        /// Scope the override to one build (partial: any of --runner/--model/--arg; `director`
+        /// is repo-wide only)
+        #[arg(long)]
+        build: Option<String>,
         /// Runner spec (help text is generated from `RUNNER_SPEC_FORMS` so it matches validation)
-        #[arg(long, help = format!("Runner: {RUNNER_SPEC_FORMS}"))]
-        runner: String,
-        /// Optional model (never inherited from config when omitted)
+        #[arg(long, help = format!("Runner (required without --build): {RUNNER_SPEC_FORMS}"))]
+        runner: Option<String>,
+        /// Optional model (repo-wide: never inherited from config when omitted; --build: keeps
+        /// the resolved runner and args when --runner is omitted)
         #[arg(long)]
         model: Option<String>,
-        /// Extra runner argument (repeatable; never inherited from config when omitted)
+        /// Extra runner argument (repeatable; repo-wide: never inherited from config when
+        /// omitted; --build: replaces inherited args)
         #[arg(long = "arg", allow_hyphen_values = true, value_name = "ARG")]
         args: Vec<String>,
         /// Optional time-to-live (e.g. `30m`, `2h`); omit for no expiry
@@ -583,12 +602,21 @@ pub enum RunnerCmd {
     Clear {
         /// Override scope to clear
         scope: Option<String>,
-        /// Clear every override (also lifts a Director fallback hold)
+        /// Clear every override: repo-wide and per-build (also lifts a Director fallback hold).
+        /// With --build, only that build's overrides (never lifts the hold)
         #[arg(long)]
         all: bool,
+        /// Clear per-build overrides of this build instead of repo-wide ones
+        #[arg(long)]
+        build: Option<String>,
     },
-    /// List active runner overrides (including pending Director fallback rows)
-    List,
+    /// List active runner overrides: repo-wide (including pending Director fallback rows),
+    /// per-build, and per-spawn jobs
+    List {
+        /// Only per-build and per-spawn entries of this build (repo-wide rows are always shown)
+        #[arg(long)]
+        build: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

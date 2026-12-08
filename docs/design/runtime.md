@@ -264,7 +264,7 @@ Turns that Autobuild **interrupts** resume their native CLI session instead, so 
   1. its outcome is `timed_out` or `interrupted` (and its cause is not `assumed-dead`),
   2. a `runner_session_id` was captured,
   3. the runner adapter declares resume support (args are not compared, but session-selecting/persistence-disabling args make an adapter unsupported, see D3 above),
-  4. the effective runner **and** model resolved for the next turn (after `runner_overrides`) equal the interrupted turn's,
+  4. the effective runner **and** model resolved for the next turn (after repo-wide, per-build and per-spawn overrides) equal the interrupted turn's,
   5. the working directory (build worktree or repo root) still exists,
   6. the resume chain (count of consecutive `resumed_from_turn_id` links, computed with a bounded recursive query that never truncates below the cap; a broken link means ineligible) is `< runtime.max_resume_chain`, and
   7. `runtime.resume_interrupted` is `true`.
@@ -326,6 +326,7 @@ Turns that Autobuild **interrupts** resume their native CLI session instead, so 
     - `ab spawn <role>` considers only the **latest** job of `(build, role)`. It resumes that job only if the job is `interrupted` and passes the pre-check, which repeats eligibility points 1–7 against the job's linked turn. A later job of that role (a resume, `--fresh`, a new assignment, or a `--force` parallel) supersedes it.
     - Without `--prompt`, the new job reuses the interrupted job's assignment. With `--prompt`, that text becomes the assignment and renders as `## Updated Assignment`. Without `--thread`, the interrupted job's thread is reused.
     - `--fresh`, or a latest interrupted job that is not resumable, starts a `fresh_continuation` that reuses the assignment and thread. In every other case `--prompt` is required.
+    - The continuation inherits the interrupted job's per-spawn request unless `--runner/--model/--arg` replace it (§2 "Per-build and per-spawn overrides").
     - Eligibility is re-checked at dispatch. If it now fails, the job runs fresh with its full prompt plus a note that the previous attempt was interrupted.
   - Timed-out `lead` turns keep the §2 failure escalation to Director, and the next `lead:<slug>` turn resumes if eligible. Timed-out reactive `director` turns follow the Director fallback below. A fallback onto a different runner or model is never resume-eligible, so it runs fresh.
 - **Resume failure.** If a resumed invocation **fails** (outcome `failed`), the supervisor re-dispatches the same wakes or job once as a **fresh** turn, with no error classification, before any ADR 009 escalation or Director failover. A fresh turn that follows a failed resume never resumes.
@@ -340,18 +341,53 @@ Autobuild 2.0 does **not** rebuild 1.x's per-role `alternates` failover chain or
 - `scope` is `director`, `default`, or a role name (`lead`, `coder`, `code-reviewer`, ...). At most one override per scope; setting a scope replaces its prior override.
 - CLI (caller must be `director` or `user`):
   - `ab runner override <scope> --runner <runner> [--model <model>] [--arg <a>]... [--ttl <duration>] [--reason "<text>"]`
-  - `ab runner clear <scope> | --all`
-  - `ab runner list` (also surfaced in `ab status` and Mission Control)
+  - `ab runner override --build <slug> <scope> [--runner <runner>] [--model <model>] [--arg <a>]... [--ttl <duration>] [--reason "<text>"]` (per-build, partial; see "Per-build and per-spawn overrides" below)
+  - `ab runner clear [--build <slug>] <scope> | --all`
+  - `ab runner list [--build <slug>]` (also surfaced in `ab status`, `ab build show` and Mission Control)
   - `--runner` accepts `claude`, `codex`, `agy`, `sh:<cmd>`, `cmd:<path>`, `sh+resume:<cmd>`, or `cmd+resume:<path>` (one shared parser also validates `[director.fallback].runner`); shell/exec payloads are kept verbatim and must be non-empty.
 - **Resolution at turn launch** (re-read for every launch; in-flight turns keep what they launched with):
   - `director` turns: `director` override → `[director]` config. The `default` override never applies to Director.
-  - Build-scoped roles (`lead` + specialists): `<role>` override → `default` override → `[roles.<role>]` / `[roles.default]` config.
-  - An override replaces `runner`, `model`, and `args` **wholesale**; omitted `model`/`args` mean "runner default / none" and are never inherited from config, so an incompatible model is never carried across a runner change.
+  - Build-scoped roles (`lead` + specialists): per-spawn request → per-build `<role>` → per-build `default` → repo-wide `<role>` override → repo-wide `default` override → `[roles.<role>]` / `[roles.default]` config.
+  - "Config" is always the effective, layered config: `.autobuild/local.toml` merged over `autobuild.toml` (§6 "Local Overrides"). Every Board override layer therefore sits above a local `[roles.<name>]` or `[director]` setting.
+  - A repo-wide override replaces `runner`, `model`, and `args` **wholesale**; omitted `model`/`args` mean "runner default / none" and are never inherited from config, so an incompatible model is never carried across a runner change. Per-build and per-spawn layers are **partial** (below).
 - Human countdowns (`expires in …` in `ab runner list`/`ab runner override`/`ab status`, the fallback hold's `retry in …`, and the TUI overrides line) round **up** to the displayed unit with carry (`29m59.5s` → `30m`, `59m01s` → `1h00m`), so an active countdown never under-reports or shows `0s`; a reached expiry renders `expired`. `--json` output carries the exact RFC 3339 `expires_at`/`until` timestamps and `pending_ttl_seconds`.
 - Expired overrides (`expires_at <= now`) are ignored at resolution and pruned by the supervisor tick. Set, clear, and expiry each post a wake-suppressed, mention-suppressed `system` notice to `#general` naming scope, runner/model, actor, reason, and TTL.
 - Set and clear each run in one `BEGIN IMMEDIATE` Board transaction that also bumps the per-scope revision counter `runner_override_rev:<scope>` exactly once. An explicit clear bumps every named scope even when it has no row (nothing set, or already pruned), and `clear --all` always bumps `director` along with every cleared row's scope. A clear is a selection change, so a primary Director turn that fails after `ab runner clear director` is Superseded and does not fail over. Expiry pruning and Director-fallback activation never bump it, so a failing turn's transition can tell a real human/Director selection change from a TTL lapse.
 - **Launch capture:** every dispatch resolves the effective runner, activates a pending Director failover row (below), and inserts the `turn_runs` row in **one** `IMMEDIATE` transaction, capturing the full selected override and the scope revision. A reactive Director launch also persists its launch facts (that capture plus the fallback/cooldown snapshot) as `turn_runs.director_launch` in the same transaction, so recovery can run the Director fallback transition (§2). For headless dispatch this is the §2 atomic launch transaction (`Board::launch_turn_captured`): dispatch first previews the effective runner and composes the prompt, launch mode and resume eligibility for it (so a changed runner or model is never resumed), and the transaction re-captures and refuses the launch (`RunnerChanged`, retried next tick) if the selection changed in between. `Board::begin_turn_launch` remains the capture-only primitive. In-flight turns keep that provenance even if the override is pruned mid-turn. If launch capture fails, the claimed work is released: Lead/Director wakes are requeued and the turn lease released; a specialist job is finalized as failed and its write lease released; the interactive Director lease is released.
-- Every `turn_runs` row (`override_scope`) and transcript header (`override: <scope>`) records the effective `runner`/`model` and the override scope it came from (if any).
+- Every `turn_runs` row (`override_scope`) and transcript header (`override: <scope>`) records the effective `runner`/`model` and the repo-wide override scope it came from (if any). `turn_runs.runner_args` records the effective args and `turn_runs.override_layers` the per-build / per-spawn layers that contributed (below).
+
+**Per-build and per-spawn overrides** ([ADR 009 amendment](../decisions/009-director-runner-overrides.md#amendment-2026-12-08-per-spawn-and-per-build-overrides)).
+- **Per-spawn:** `ab spawn <role> [--runner <spec>] [--model <model>] [--arg <a>]...` routes one specialist job. `--runner` is validated with the same `RunnerSpec` rules as `ab runner override`, and a blank `--model` is refused. The request is stored as JSON on `specialist_jobs.spawn_override`.
+- **Per-build:** `ab runner override --build <slug> <scope> ...` routes one build, Lead included, without touching sibling builds. The scope is `default` or a non-Director role, and the row needs at least one of `--runner/--model/--arg`. `director` is refused: the Director is repo-wide. The build must exist and be active; this is re-checked inside the upsert transaction, so a concurrent finish cannot interleave. Rows live in `build_runner_overrides`. There is no revision counter, and the Director fallback hold is never touched.
+- **Fold:** resolution starts from the repo-wide result (first match, wholesale). It then applies the per-build `default` row, the per-build `<role>` row and the per-spawn request, in that order, each with the partial rule. Only active (unexpired) rows apply. The Director ignores both layers.
+- **Partial rule** (each layer, against what resolved below it):
+
+  | Layer sets | Runner | Model | Args |
+  |---|---|---|---|
+  | nothing (no flags) | kept | kept | kept |
+  | `--model` only | kept | replaced | kept |
+  | `--arg` only | kept | kept | replaced |
+  | `--runner` = resolved runner | kept | kept, or `--model` | kept, or `--arg` |
+  | `--runner` ≠ resolved runner | replaced | `--model` or none | `--arg` or none |
+
+  - A runner change drops every inherited model and arg.
+  - `--arg` replaces inherited args and never appends. Inherited args survive only when no `--arg` is passed.
+  - **Known limitation:** clearing inherited args while keeping the runner is not supported.
+- **Continuations:**
+
+  > **Override flags on a re-spawn replace the previous job's override.** An automatic resume or fresh retry, and `ab spawn <role>` with **no** override flag over an interrupted job, inherit the predecessor's request. Any of `--runner/--model/--arg` replaces the whole previous request (never merged). It folds over the lower layers **as they are now**. So `ab spawn coder --model m3` after a job spawned with `--runner codex --model m2` requests `{model: m3}`, and the runner reverts to whatever build/repo/config resolve. To keep codex, pass `--runner codex --model m3`. The queued notice says `replacing previous override …`.
+
+  - A brand-new (non-continuation) job never inherits.
+  - Resume eligibility (point 4 above) compares the **folded** runner and model, so a changed request makes the continuation `fresh_continuation`.
+- **Authority:** Director and User may use every scope. A Lead may pass override flags only to `ab spawn` on its own build. `lead:a` with `--build b` is refused before any job row or notice is written. `ab runner *` stays Director/User-only.
+- **Launch:** the target (role, build, spawn request) is built once per dispatch decision and shared by the preview and the in-transaction capture. The capture compares the full runner, model and args, so a per-build or per-spawn change between preview and capture refuses with `RunnerChanged` (an args-only change included). The persisted `runner_args` / `override_layers` always come from the transaction's own capture, even when the values match the preview. A per-build `lead` row applies to the Lead's next turn; in-flight turns keep their runner.
+- **Clear:** `ab runner clear --build <slug> <scope>` or `--build <slug> --all` deletes only that build's rows, with no revision bump, hold lift or wake. Bare `--all` deletes every repo-wide **and** per-build row in the same `IMMEDIATE` transaction as the repo-wide revision bumps, hold lift and notices.
+- **Pruning:** expired per-build rows are pruned with a `#general` expiry notice. Rows of `merged`/`aborted` builds are deleted silently; turn history keeps the provenance.
+- **Observability:** `ab runner list` prints three sections, `Runner overrides`, `Build overrides` and `Spawn overrides`. The last two appear only when non-empty.
+  - A running job shows its launch-captured runner, model, args and layers.
+  - A queued job shows a labelled preview (`would resolve now`).
+  - `ab status`, `ab build show` (job lines `override: …`, turn lines `runner … (spawn ← build coder ← repo default)`) and the TUI show the same data.
+- **Version skew:** a dispatcher running an older binary tolerates the new table and columns but does **not** honour per-build or per-spawn overrides. It launches the repo-wide or config runner. Restart `ab up` after upgrading.
 
 **2. Failed `lead` turns escalate to Director.**
 - When a `lead:<slug>` turn ends unsuccessfully for **any** reason (non-zero exit, launch/spawn error, or timeout), except a resume failure (a resumed turn with outcome `failed`, which first gets one fresh retry per §2), the supervisor posts a `system` message to `#escalations` mentioning `@director` with the build slug, turn ID, exit status, and a bounded tail (≤ 4 KiB) of the transcript's stderr/stdout. There is no error classification — Director reads the snippet (e.g., `"Resets in 33m"`) and decides whether to apply an override, set a timer, and nudge `@lead:<slug>`.
@@ -745,6 +781,7 @@ An untracked, per-checkout layer for personal settings, merged over `autobuild.t
 - **Inert and reserved:** deprecated `[ui]` keys (`enabled`, `web`, `host`, `port`) and unknown role names warn, as they do in `autobuild.toml`. `[hooks.*]` is reserved for #1569: accepted, warned and ignored until hook settings exist, and then those settings are listed here explicitly.
 - **Merge:** tables merge recursively; scalars and arrays replace the whole value. The result is as if the keys were written into `autobuild.toml` (so a local `[roles.coder]` with no `[roles]` in `autobuild.toml` replaces the default role map). A local file can add or change keys but cannot remove them.
 - **Validation and diagnostics:** `autobuild.toml` is validated alone, then the merged result. Errors the local layer introduces, and warnings from it, name `.autobuild/local.toml`. A disallowed key is a hard error wherever config loads; during hot-reload it keeps the last good config.
+- **Runner overrides:** Board runner overrides (`ab runner override`, `ab spawn --runner/--model/--arg`; §2 "Runner Selection, Director-Driven Overrides & Director Fallback") sit above the merged config, so precedence for a build-scoped role is per-spawn → per-build → repo-wide → `.autobuild/local.toml` → `autobuild.toml`.
 - **1.x:** 1.x local keys (`capacity`, `ticketScanIntervalSeconds`, `[accounts]`, `[operator]`, `[upgrade]`, including their sub-keys, and `roles.<name>.{runtime,alternates,account}`) are rejected with migration hints.
 
 ---

@@ -27,6 +27,7 @@ use crate::board::{Board, TurnRun};
 use crate::config::{Config, artifacts_dir};
 use crate::duration_fmt::wall_clock_ms;
 use crate::runner::adapter_supports_resume;
+use crate::runner_overrides::RunnerTarget;
 use crate::stream::{
     FAILURE_TAIL_MAX_BYTES, TurnFooter, read_authoritative_footer, read_transcript_sessions,
     transcript_failure_tail,
@@ -115,8 +116,16 @@ impl Reconciler<'_> {
     /// dispatch-time recheck does; config alone would misjudge a turn launched on an override.
     fn resume_ctx(&self, board: &Board, turn: &TurnRun) -> Result<Option<ResumeContext>> {
         let role = turn.actor.split(':').next().unwrap_or(&turn.actor);
+        // The successor inherits its predecessor's per-spawn request, and resolves the same
+        // per-build layers, so the pre-check folds exactly what its dispatch will.
+        let spawn = board.job_for_turn(&turn.id)?.and_then(|j| j.spawn_override);
+        let target = RunnerTarget {
+            role,
+            build_id: turn.build_id.as_deref(),
+            spawn: spawn.as_ref(),
+        };
         let runner = board
-            .preview_effective_runner(role, &self.config.resolve_role(role))?
+            .preview_effective_runner(&target, &self.config.resolve_role(role))?
             .runner;
         let workdir = match turn.build_id.as_deref() {
             Some(bid) => match board.get_build_by_slug(bid)? {

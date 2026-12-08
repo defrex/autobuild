@@ -31,7 +31,7 @@ use crate::runner::{
     compose_reactive_director_prompt_with, compose_specialist_prompt, fresh_launch_mode,
     is_shutdown_interruption, run_headless_turn_with,
 };
-use crate::runner_overrides::EffectiveRunner;
+use crate::runner_overrides::{EffectiveRunner, RunnerTarget};
 use crate::stream::{FAILURE_TAIL_MAX_BYTES, failure_snippet, str_head, transcript_failure_tail};
 use crate::tickets::adapter::{
     DEFAULT_RPC_TIMEOUT, SessionStopped, TicketAdapterWatchHandle, WatchStreamItem,
@@ -1218,8 +1218,11 @@ impl Supervisor {
             // ADR 009: compose for the *effective* runner (overrides included); the launch tx
             // re-captures it and refuses if the selection changed in between.
             let config_runner = self.config.resolve_role(&job.role);
+            // One target per dispatch decision, shared by the preview and the launch capture.
+            let runner_target =
+                RunnerTarget::build(&job.role, &build.id, job.spawn_override.as_ref());
             let runner_cfg = board
-                .preview_effective_runner(&job.role, &config_runner)?
+                .preview_effective_runner(&runner_target, &config_runner)?
                 .runner;
             let turn_id = new_turn_id();
             let transcript_rel = turn_transcript_rel_path(&turn_id);
@@ -1341,7 +1344,7 @@ impl Supervisor {
                 }),
                 resume: resume_choice,
                 capture: Some(RunnerCapture {
-                    role: &job.role,
+                    target: runner_target,
                     config_runner: &config_runner,
                     expected: &runner_cfg,
                     director_fallback: None,
@@ -1730,8 +1733,9 @@ impl Supervisor {
         let cursor = board.get_cursor(&target, &ch)?;
         let cross_channel_msgs = board.cross_channel_wake_messages(&claimed, &target, &[&ch])?;
         let config_runner = self.config.resolve_role("lead");
+        let runner_target = RunnerTarget::build("lead", &build.id, None);
         let runner_cfg = board
-            .preview_effective_runner("lead", &config_runner)?
+            .preview_effective_runner(&runner_target, &config_runner)?
             .runner;
         let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
         let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?;
@@ -1827,7 +1831,7 @@ impl Supervisor {
             specialist: None,
             resume: resume_choice,
             capture: Some(RunnerCapture {
-                role: "lead",
+                target: runner_target,
                 config_runner: &config_runner,
                 expected: &runner_cfg,
                 director_fallback: None,
@@ -1977,7 +1981,7 @@ impl Supervisor {
 
         let config_runner = self.config.resolve_role("director");
         let runner_cfg = board
-            .preview_effective_runner("director", &config_runner)?
+            .preview_effective_runner(&RunnerTarget::director(), &config_runner)?
             .runner;
         let resume_ctx = self.resume_context(&runner_cfg, &self.repo_root);
         let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?.ok();
@@ -2114,7 +2118,7 @@ impl Supervisor {
             specialist: None,
             resume: resume_choice,
             capture: Some(RunnerCapture {
-                role: "director",
+                target: RunnerTarget::director(),
                 config_runner: &config_runner,
                 expected: &runner_cfg,
                 director_fallback: Some(DirectorFallbackSnapshot {

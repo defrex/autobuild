@@ -167,6 +167,12 @@ fn migration_is_idempotent_and_keeps_self_linked_rows() {
             [&j1.id],
         )
         .unwrap();
+    // A populated per-spawn request (runner + model + args) must survive every rebuild (R8).
+    let request = crate::runner_overrides::PartialRunnerOverride {
+        runner: Some("cmd:/bin/true".to_string()),
+        model: Some("m2".to_string()),
+        args: Some(vec!["--x".to_string(), "--y z".to_string()]),
+    };
     let j2 = board
         .enqueue_specialist_job_with_lineage(
             &b.id,
@@ -177,8 +183,10 @@ fn migration_is_idempotent_and_keeps_self_linked_rows() {
             false,
             Some((&j1.id, RetryMode::Resume)),
             false,
+            Some(&request),
         )
         .unwrap();
+    assert_eq!(j2.spawn_override.as_ref(), Some(&request));
     let path = dir.path().join("board.db");
     drop(board);
     for _ in 0..2 {
@@ -187,6 +195,7 @@ fn migration_is_idempotent_and_keeps_self_linked_rows() {
         assert_eq!(again.retry_of_job_id.as_deref(), Some(j1.id.as_str()));
         assert_eq!(again.resume_of_job_id.as_deref(), Some(j1.id.as_str()));
         assert_eq!(again.retry_mode.as_deref(), Some("resume"));
+        assert_eq!(again.spawn_override.as_ref(), Some(&request));
     }
     // Forcing a rebuild on an already-upgraded DB keeps the self-linked rows.
     let mut b2 = Board::open(&path).unwrap();
@@ -200,6 +209,18 @@ fn migration_is_idempotent_and_keeps_self_linked_rows() {
     }
     b2.conn().pragma_update(None, "foreign_keys", "ON").unwrap();
     let again = b2.get_specialist_job(&j2.id).unwrap().unwrap();
+    assert_eq!(again.retry_of_job_id.as_deref(), Some(j1.id.as_str()));
+    assert_eq!(again.resume_of_job_id.as_deref(), Some(j1.id.as_str()));
+    assert_eq!(again.retry_mode.as_deref(), Some("resume"));
+    assert_eq!(again.spawn_override.as_ref(), Some(&request));
+    // The un-requested parent stays NULL rather than picking up a stray value.
+    let parent = b2.get_specialist_job(&j1.id).unwrap().unwrap();
+    assert_eq!(parent.spawn_override, None);
+    drop(b2);
+    // And after a reopen through the migrating path.
+    let reopened = Board::open_and_init(&path).unwrap();
+    let again = reopened.get_specialist_job(&j2.id).unwrap().unwrap();
+    assert_eq!(again.spawn_override.as_ref(), Some(&request));
     assert_eq!(again.retry_of_job_id.as_deref(), Some(j1.id.as_str()));
 }
 
@@ -1915,6 +1936,7 @@ fn prompt_survives_into_fresh_retry_and_restart_between_failure_and_retry_keeps_
             false,
             Some((&job.id, RetryMode::Resume)),
             true,
+            None,
         )
         .unwrap();
     launch_job_resuming(&mut f, &resume, "t2", "t1");
@@ -2244,4 +2266,250 @@ fn review_notice_wakes_director_not_lead() {
         "exactly one Director wake for the notice"
     );
     assert_eq!(wake_states(&f.board).len(), lead_wakes_before);
+}
+
+// --- ADR 009 amendment: per-spawn requests across successors and launch capture ------------
+
+fn spawn_req() -> crate::runner_overrides::PartialRunnerOverride {
+    crate::runner_overrides::PartialRunnerOverride {
+        runner: Some("codex".into()),
+        model: Some("m2".into()),
+        args: None,
+    }
+}
+
+fn complete_with_ctx(
+    f: &mut Fixture,
+    turn_id: &str,
+    outcome: TurnOutcome,
+    cause: Option<OutcomeCause>,
+    resume_ctx: ResumeContext,
+) -> CompletionResult {
+    f.board
+        .complete_turn(&CompletionInput {
+            coordinator_failure: None,
+            turn_id: turn_id.into(),
+            classified: Classified::new(outcome, cause, Some(0)),
+            duration_ms: 1000,
+            transcript_path: None,
+            usage: None,
+            tail_excerpt: String::new(),
+            primary_tail_excerpt: String::new(),
+            error: None,
+            supervisor_holder: GUARD.map(str::to_string),
+            resume_ctx: Some(resume_ctx),
+            note: None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn spawn_override_carries_into_resume_fresh_retry_and_fresh_continuation_successors() {
+    let mut f = fixture();
+    let req = spawn_req();
+    let job = f
+        .board
+        .enqueue_specialist_job_with_lineage(
+            &f.build_id,
+            "coder",
+            None,
+            "assignment",
+            true,
+            false,
+            None,
+            false,
+            Some(&req),
+        )
+        .unwrap();
+    assert_eq!(job.spawn_override.as_ref(), Some(&req));
+
+    // Interrupted + resumable -> `resume` successor keeps the request.
+    launch_job(&mut f, &job, "t1", None);
+    let CompletionResult::Completed(s1) = complete(
+        &mut f,
+        "t1",
+        TurnOutcome::Interrupted,
+        Some(OutcomeCause::Shutdown),
+    ) else {
+        panic!()
+    };
+    assert_eq!(s1.successor_mode, Some("resume"));
+    let resume = f
+        .board
+        .get_specialist_job(s1.successor_job_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(resume.spawn_override.as_ref(), Some(&req));
+
+    // Failed resume -> `fresh_retry` successor keeps it.
+    launch_job_resuming(&mut f, &resume, "t2", "t1");
+    let CompletionResult::Completed(s2) = complete(&mut f, "t2", TurnOutcome::Failed, None) else {
+        panic!()
+    };
+    assert_eq!(s2.successor_mode, Some("fresh_retry"));
+    let retry = f
+        .board
+        .get_specialist_job(s2.successor_job_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.spawn_override.as_ref(), Some(&req));
+
+    // Interrupted but not resumable -> `fresh_continuation` successor keeps it.
+    launch_job(&mut f, &retry, "t3", None);
+    let CompletionResult::Completed(s3) = complete_with_ctx(
+        &mut f,
+        "t3",
+        TurnOutcome::Interrupted,
+        Some(OutcomeCause::Shutdown),
+        ctx("agy", None),
+    ) else {
+        panic!()
+    };
+    assert_eq!(s3.successor_mode, Some("fresh_continuation"));
+    let cont = f
+        .board
+        .get_specialist_job(s3.successor_job_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(cont.spawn_override.as_ref(), Some(&req));
+
+    // A job without a request stays without one.
+    let plain = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "tester", None, "p", false, false)
+        .unwrap();
+    assert_eq!(plain.spawn_override, None);
+}
+
+fn captured_spec<'a>(
+    build_id: &'a str,
+    job_id: &'a str,
+    turn_id: &'a str,
+    target: crate::runner_overrides::RunnerTarget<'a>,
+    cfg: &'a ResolvedRoleRunner,
+    expected: &'a ResolvedRoleRunner,
+) -> LaunchSpec<'a> {
+    LaunchSpec {
+        capture: Some(RunnerCapture {
+            target,
+            config_runner: cfg,
+            expected,
+            director_fallback: None,
+        }),
+        review_turns_interval: 0,
+        turn_id,
+        actor: "coder:alpha",
+        build_id: Some(build_id),
+        runner: &expected.runner,
+        model: expected.model.as_deref(),
+        transcript_path: "runs/x.log",
+        supervisor_holder: GUARD,
+        lease_holder: None,
+        resumed_from_turn_id: None,
+        runner_session_id: None,
+        session_source: None,
+        prompt_delivery: None,
+        claimed_wake_ids: &[],
+        specialist: Some(SpecialistLaunch {
+            job_id,
+            write_lease: None,
+        }),
+        resume: None,
+    }
+}
+
+fn set_build_row(
+    f: &mut Fixture,
+    scope: &str,
+    runner: Option<&str>,
+    model: Option<&str>,
+    args: Option<&[&str]>,
+) {
+    f.board
+        .set_build_runner_override(
+            &crate::board::overrides::NewBuildRunnerOverride {
+                build_id: f.build_id.clone(),
+                scope: scope.into(),
+                partial: crate::runner_overrides::PartialRunnerOverride {
+                    runner: runner.map(str::to_string),
+                    model: model.map(str::to_string),
+                    args: args.map(|a| a.iter().map(|s| s.to_string()).collect()),
+                },
+                ttl_seconds: None,
+                reason: String::new(),
+            },
+            "director",
+        )
+        .unwrap();
+}
+
+/// R5: preview and capture share one target. A per-build row added between them that changes
+/// the runner, or only the args, refuses with `RunnerChanged` and writes no turn row; a
+/// value-identical row launches normally and its provenance comes from the in-tx capture.
+#[test]
+fn launch_capture_refuses_build_layer_races_and_records_provenance_from_the_capture() {
+    let cfg = ResolvedRoleRunner {
+        runner: "claude".into(),
+        model: Some("m1".into()),
+        args: vec!["--cfg".into()],
+    };
+    let req = crate::runner_overrides::PartialRunnerOverride {
+        runner: None,
+        model: Some("m1".into()),
+        args: None,
+    };
+    for (case, runner, model, args, expect_changed) in [
+        ("runner change", Some("codex"), None, None, true),
+        ("args-only change", None, None, Some(&["--other"][..]), true),
+        ("value-identical row", None, Some("m1"), None, false),
+    ] {
+        let mut f = fixture();
+        let job = f
+            .board
+            .enqueue_specialist_job_with_lineage(
+                &f.build_id,
+                "coder",
+                None,
+                "p",
+                true,
+                false,
+                None,
+                false,
+                Some(&req),
+            )
+            .unwrap();
+        let build_id = f.build_id.clone();
+        let target = crate::runner_overrides::RunnerTarget::build("coder", &build_id, Some(&req));
+        let expected = f
+            .board
+            .preview_effective_runner(&target, &cfg)
+            .unwrap()
+            .runner;
+        assert_eq!(expected, cfg, "{case}: the spawn request matches config");
+        // The Director adds a per-build `coder` row between preview and capture.
+        set_build_row(&mut f, "coder", runner, model, args);
+        let spec = captured_spec(&build_id, &job.id, "t1", target, &cfg, &expected);
+        let res = f.board.launch_turn_captured(&spec).unwrap();
+        if expect_changed {
+            assert!(
+                matches!(res, Err(LaunchRefusal::RunnerChanged)),
+                "{case}: {res:?}"
+            );
+            assert!(f.board.get_turn_run("t1").unwrap().is_none(), "{case}");
+            assert_eq!(
+                f.board.get_specialist_job(&job.id).unwrap().unwrap().status,
+                "queued",
+                "{case}"
+            );
+        } else {
+            let launched = res.unwrap_or_else(|r| panic!("{case}: {r:?}"));
+            assert_eq!(launched.turn.runner, "claude");
+            assert_eq!(launched.turn.model.as_deref(), Some("m1"));
+            assert_eq!(launched.turn.runner_args, vec!["--cfg".to_string()]);
+            let layers = launched.turn.override_layers.clone().unwrap();
+            assert_eq!(layers.build, vec!["coder".to_string()], "{case}");
+            assert_eq!(layers.spawn, Some(req.clone()));
+            assert_eq!(launched.effective.unwrap().layers(), Some(layers));
+        }
+    }
 }

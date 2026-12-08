@@ -181,6 +181,10 @@ const TURN_RUN_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
     ("reconcile_note", "TEXT"),
     // T-58: versioned JSON launch facts of a reactive Director turn (`DirectorLaunchFacts`).
     ("director_launch", "TEXT"),
+    // ADR 009 amendment: effective launch args (JSON array, NULL when empty) and the per-build /
+    // per-spawn layers that contributed (`OverrideLayers` JSON, NULL when none).
+    ("runner_args", "TEXT"),
+    ("override_layers", "TEXT"),
 ];
 
 /// Nullable additive `builds` columns (T-63 forge PR linkage, `docs/design/forge.md` §3.1).
@@ -225,6 +229,7 @@ const SPECIALIST_JOBS_TABLE_COLUMNS_SQL: &str = "    id TEXT PRIMARY KEY,
     retry_mode TEXT CHECK (retry_mode IS NULL OR retry_mode IN ('resume', 'fresh_retry', 'fresh_continuation')),
     resume_of_job_id TEXT REFERENCES specialist_jobs(id),
     assignment_updated INTEGER NOT NULL DEFAULT 0,
+    spawn_override TEXT,
     CHECK ((retry_mode IS NULL) IS (retry_of_job_id IS NULL)),
     CHECK (CASE WHEN retry_mode IS 'resume'
                 THEN retry_of_job_id IS NOT NULL
@@ -253,6 +258,15 @@ const SPECIALIST_JOBS_COLUMNS: &[(&str, &str)] = &[
     ("retry_mode", "NULL"),
     ("resume_of_job_id", "NULL"),
     ("assignment_updated", "0"),
+    ("spawn_override", "NULL"),
+];
+
+/// Nullable additive `specialist_jobs` columns, added with `ALTER TABLE ... ADD COLUMN` after the
+/// legacy rebuild step (never part of [`SPECIALIST_JOBS_REQUIRED_COLUMNS`], so they never force a
+/// rebuild).
+const SPECIALIST_JOB_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
+    // ADR 009 amendment: JSON `PartialRunnerOverride` requested by `ab spawn`.
+    ("spawn_override", "TEXT"),
 ];
 
 const SPECIALIST_JOBS_REQUIRED_COLUMNS: &[&str] = &[
@@ -475,6 +489,15 @@ impl Board {
         }
         if Self::specialist_jobs_needs_rebuild(&tx)? {
             Self::rebuild_specialist_jobs_table_tx(&tx)?;
+        }
+        for (col, decl) in
+            Self::missing_additive_columns(&tx, "specialist_jobs", SPECIALIST_JOB_ADDITIVE_COLUMNS)?
+        {
+            tx.execute(
+                &format!("ALTER TABLE specialist_jobs ADD COLUMN {col} {decl}"),
+                [],
+            )
+            .with_context(|| format!("failed to add column `{col}` to specialist_jobs"))?;
         }
         for (name, sql) in POST_MIGRATION_INDEXES {
             tx.execute(sql, [])
@@ -734,6 +757,23 @@ impl Board {
             return Ok(false);
         }
         if !Self::missing_additive_columns(conn, "builds", BUILD_ADDITIVE_COLUMNS)?.is_empty() {
+            return Ok(false);
+        }
+        if !Self::missing_additive_columns(
+            conn,
+            "specialist_jobs",
+            SPECIALIST_JOB_ADDITIVE_COLUMNS,
+        )?
+        .is_empty()
+        {
+            return Ok(false);
+        }
+        let has_build_overrides: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'build_runner_overrides')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_build_overrides {
             return Ok(false);
         }
         let has_forge_tables: bool = conn.query_row(
@@ -1253,6 +1293,10 @@ pub struct SpecialistJob {
     /// Whether `ab spawn --prompt` replaced the predecessor's assignment.
     #[serde(default)]
     pub assignment_updated: bool,
+    /// Per-spawn runner request (`ab spawn --runner/--model/--arg`, ADR 009 amendment), copied to
+    /// every successor. Folded over the lower layers at each launch.
+    #[serde(default)]
+    pub spawn_override: Option<crate::runner_overrides::PartialRunnerOverride>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1334,9 +1378,17 @@ pub struct TurnRun {
     /// JSON audit of a manual `--assume-dead` resolution.
     #[serde(default)]
     pub reconcile_note: Option<String>,
-    /// Runner override scope this turn launched with (`None` when it used `autobuild.toml`).
+    /// Repo-wide runner override scope this turn launched with (`None` when no repo-wide row
+    /// applied; per-build / per-spawn layers are in `override_layers`).
     #[serde(default)]
     pub override_scope: Option<String>,
+    /// Effective runner args the turn launched with (`turn_runs.runner_args`; empty for none or
+    /// for rows that predate the column).
+    #[serde(default)]
+    pub runner_args: Vec<String>,
+    /// Per-build / per-spawn layers that contributed to the launch (`None` when none did).
+    #[serde(default)]
+    pub override_layers: Option<crate::runner_overrides::OverrideLayers>,
     /// Reactive Director only: versioned JSON [`failover::DirectorLaunchFacts`] persisted at
     /// launch (T-58). Kept out of service/UI snapshots.
     #[serde(default, skip_serializing)]
@@ -1369,7 +1421,43 @@ impl RunnerOverride {
     }
 }
 
+/// A per-build **partial** runner override (ADR 009 amendment, `build_runner_overrides`). Scope
+/// is `default` or a non-Director role; any of `runner` / `model` / `args` may be unset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildRunnerOverride {
+    /// Build slug (joined from `builds`).
+    pub build: String,
+    pub build_id: String,
+    pub scope: String,
+    pub runner: Option<String>,
+    pub model: Option<String>,
+    /// `None` = inherit args when the runner is unchanged; `Some` replaces them.
+    pub args: Option<Vec<String>>,
+    pub expires_at: Option<String>,
+    pub set_by: String,
+    pub reason: String,
+    pub created_at: String,
+}
+
+impl BuildRunnerOverride {
+    pub fn partial(&self) -> crate::runner_overrides::PartialRunnerOverride {
+        crate::runner_overrides::PartialRunnerOverride {
+            runner: self.runner.clone(),
+            model: self.model.clone(),
+            args: self.args.clone(),
+        }
+    }
+}
+
 impl TurnRun {
+    /// Launch provenance, e.g. `spawn ← build coder ← repo default`; `None` for a config launch.
+    pub fn override_label(&self) -> Option<String> {
+        crate::runner_overrides::override_label(
+            self.override_scope.as_deref(),
+            self.override_layers.as_ref(),
+        )
+    }
+
     /// `↻ resumed from <turn>` when this turn resumed an interrupted turn's native session.
     pub fn resume_marker(&self) -> Option<String> {
         self.resumed_from_turn_id

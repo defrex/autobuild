@@ -8,11 +8,11 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::board::{
-    Board, BoardChangeSnapshot, Build, Channel, Message, REPO_CHANNELS, RunnerOverride, Ticket,
-    TurnRun, VerifyReceipt, Wake, build_channel_id,
+    Board, BoardChangeSnapshot, Build, BuildRunnerOverride, Channel, Message, REPO_CHANNELS,
+    RunnerOverride, Ticket, TurnRun, VerifyReceipt, Wake, build_channel_id,
 };
 use crate::config::board_db_path;
-use crate::runner_overrides::DirectorFallbackHold;
+use crate::runner_overrides::{DirectorFallbackHold, SpawnOverrideItem};
 use crate::service::Service;
 use crate::stream::{TurnStreamEvent, read_transcript_events_from_offset};
 
@@ -78,6 +78,9 @@ pub struct TuiDataSnapshot {
     pub director_last_seen_at: Option<String>,
     /// Active runner overrides (ADR 009) and the Director fallback hold, shown in the Briefing.
     pub runner_overrides: Vec<RunnerOverride>,
+    /// Active per-build overrides and per-spawn jobs (ADR 009 amendment).
+    pub build_runner_overrides: Vec<BuildRunnerOverride>,
+    pub spawn_runner_overrides: Vec<SpawnOverrideItem>,
     pub director_fallback_hold: Option<DirectorFallbackHold>,
 
     // Loaded Feed-mode content (either channel messages OR agent stream)
@@ -264,6 +267,19 @@ impl TuiDataLoader {
         let active_turn_runs = board.list_active_turn_runs()?;
         let pending_wakes = board.list_pending_wakes(None)?;
         let runner_overrides = board.list_runner_overrides(false)?;
+        let build_runner_overrides = board.list_build_runner_overrides(None, false)?;
+        let spawn_runner_overrides = board
+            .list_active_spawn_overrides(None)?
+            .into_iter()
+            .filter_map(|a| {
+                Some(SpawnOverrideItem {
+                    build: a.build.slug,
+                    role: a.job.role,
+                    job_id: a.job.id,
+                    requested: a.job.spawn_override?,
+                })
+            })
+            .collect();
         let director_fallback_hold = board
             .director_fallback_hold()?
             .as_ref()
@@ -434,6 +450,8 @@ impl TuiDataLoader {
             general_reply_state,
             director_last_seen_at,
             runner_overrides,
+            build_runner_overrides,
+            spawn_runner_overrides,
             director_fallback_hold,
             loaded_channel_id,
             loaded_channel_pinned_summary,

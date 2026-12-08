@@ -1369,13 +1369,24 @@ impl Env {
         let config_runner = self.config.resolve_role(role);
         let expected = self
             .board
-            .preview_effective_runner(role, &config_runner)
+            .preview_effective_runner(
+                &crate::runner_overrides::RunnerTarget {
+                    role,
+                    build_id: build_id.as_deref(),
+                    spawn: None,
+                },
+                &config_runner,
+            )
             .unwrap()
             .runner;
         let runner = expected.runner.clone();
         let spec = LaunchSpec {
             capture: director_fallback.map(|snap| RunnerCapture {
-                role,
+                target: crate::runner_overrides::RunnerTarget {
+                    role,
+                    build_id: build_id.as_deref(),
+                    spawn: None,
+                },
                 config_runner: &config_runner,
                 expected: &expected,
                 director_fallback: Some(snap),

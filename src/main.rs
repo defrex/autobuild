@@ -21,7 +21,10 @@ use autobuild::cli::{
 use autobuild::config::{Config, config_warnings, supervisor_log_path};
 use autobuild::fixtures::{FixtureWorkspace, fixture_fixed_now};
 use autobuild::runner::launch_interactive_director;
-use autobuild::runner_overrides::{format_hold_line, format_override_line};
+use autobuild::runner_overrides::{
+    PartialRunnerOverride, RunnerListEntry, describe_runner, format_build_override_line,
+    format_hold_line, format_job_override_line, format_override_line,
+};
 use autobuild::service::{
     BuildStartOptions, InboxChannel, InboxResponse, Service, WaitResponse, parse_duration_seconds,
 };
@@ -330,13 +333,24 @@ fn landing_line(b: &autobuild::board::Build, source: Option<&str>) -> String {
     }
 }
 
-/// `<id> <actor> <outcome>[ ↻ resumed from X]` for `ab status` / `ab build show`.
+/// `<id> <actor> <outcome>[ ↻ resumed from X][ runner … (provenance)]` for `ab status` /
+/// `ab build show`. The runner suffix appears only when an override (repo-wide, per-build or
+/// per-spawn) applied.
 fn format_turn_line(t: &TurnRun) -> String {
     let marker = t
         .resume_marker()
         .map(|m| format!(" {m}"))
         .unwrap_or_default();
-    format!("{} {} {}{marker}", t.id, t.actor, t.outcome_label())
+    let runner = t
+        .override_label()
+        .map(|label| {
+            format!(
+                " runner {} ({label})",
+                describe_runner(&t.runner, t.model.as_deref(), &t.runner_args)
+            )
+        })
+        .unwrap_or_default();
+    format!("{} {} {}{marker}{runner}", t.id, t.actor, t.outcome_label())
 }
 
 /// A held turn with its hold reason; a held `director` turn is a repo-wide Director hold.
@@ -360,8 +374,13 @@ fn format_job_line(j: &SpecialistJob) -> String {
         .lineage_marker()
         .map(|m| format!(" {m}"))
         .unwrap_or_default();
+    let ovr = j
+        .spawn_override
+        .as_ref()
+        .map(|o| format!(" override: {}", o.describe()))
+        .unwrap_or_default();
     format!(
-        "{} {} [{}] exit={:?}{lineage}",
+        "{} {} [{}] exit={:?}{lineage}{ovr}",
         j.id, j.role, j.status, j.exit_code
     )
 }
@@ -741,6 +760,12 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 for o in &res.runner_overrides {
                     println!("  - {}", format_override_line(o, now));
                 }
+                for o in &res.build_runner_overrides {
+                    println!("  - build {}", format_build_override_line(o, now));
+                }
+                for j in &res.spawn_runner_overrides {
+                    println!("  - spawn {}", format_job_override_line(j));
+                }
                 if let Some(h) = &res.director_fallback_hold {
                     println!("\n{}", format_hold_line(h, now));
                 }
@@ -1036,6 +1061,17 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     for t in &detail.held_turns {
                         println!("  HELD: {}", format_held_turn_line(t));
                     }
+                    let ro = &detail.runner_overrides;
+                    if !ro.build.is_empty() || !ro.jobs.is_empty() {
+                        let now = chrono::Utc::now();
+                        println!("  runner overrides:");
+                        for o in &ro.build {
+                            println!("    - build {}", format_build_override_line(o, now));
+                        }
+                        for j in &ro.jobs {
+                            println!("    - spawn {}", format_job_override_line(j));
+                        }
+                    }
                     if !detail.specialist_jobs.is_empty() {
                         println!("  specialists:");
                         for j in &detail.specialist_jobs {
@@ -1298,14 +1334,24 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             build,
             force,
             fresh,
+            runner,
+            model,
+            args,
         } => {
-            let job = svc.spawn_specialist_with(
+            let job = svc.spawn_specialist_opts(
                 &role,
-                prompt.as_deref(),
-                thread,
-                build.as_deref(),
-                force,
-                fresh,
+                &autobuild::service::SpawnOptions {
+                    prompt: prompt.as_deref(),
+                    thread_id: thread,
+                    build: build.as_deref(),
+                    force,
+                    fresh,
+                    runner_override: PartialRunnerOverride::from_flags(
+                        runner.as_deref(),
+                        model.as_deref(),
+                        &args,
+                    ),
+                },
             )?;
             if cli_json {
                 print_json(&job)?;
@@ -1314,6 +1360,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     "Queued specialist `{}` ({}) for build {}",
                     job.role, job.id, job.build_id
                 );
+                if let Some(o) = &job.spawn_override {
+                    println!("  runner override: {}", o.describe());
+                }
             }
         }
 
@@ -1350,12 +1399,53 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         Commands::Runner { cmd } => match cmd {
             RunnerCmd::Override {
                 scope,
+                build: Some(build),
                 runner,
                 model,
                 args,
                 ttl,
                 reason,
             } => {
+                let out = svc.runner_build_override(
+                    &build,
+                    &scope,
+                    runner.as_deref(),
+                    model.as_deref(),
+                    &args,
+                    ttl.as_deref(),
+                    reason.as_deref(),
+                )?;
+                if cli_json {
+                    print_json(&out)?;
+                } else {
+                    let now = chrono::Utc::now();
+                    println!(
+                        "Set build runner override: {}",
+                        format_build_override_line(&out.override_row, now)
+                    );
+                    if let Some(prev) = &out.previous {
+                        println!(
+                            "Replaced {} set by `{}`.",
+                            prev.partial().describe(),
+                            prev.set_by
+                        );
+                    }
+                }
+            }
+            RunnerCmd::Override {
+                scope,
+                build: None,
+                runner,
+                model,
+                args,
+                ttl,
+                reason,
+            } => {
+                let Some(runner) = runner else {
+                    anyhow::bail!(
+                        "`--runner` is required for repo-wide overrides (per-build overrides with `--build <slug>` may set only --model or --arg)"
+                    );
+                };
                 let out = svc.runner_override(
                     &scope,
                     &runner,
@@ -1386,13 +1476,22 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     }
                 }
             }
-            RunnerCmd::Clear { scope, all } => {
-                let out = svc.runner_clear(scope.as_deref(), all)?;
+            RunnerCmd::Clear { scope, all, build } => {
+                let out = svc.runner_clear(scope.as_deref(), all, build.as_deref())?;
                 if cli_json {
                     print_json(&out)?;
                 } else {
-                    if out.cleared.is_empty() {
+                    if out.cleared.is_empty() && out.cleared_build.is_empty() {
                         println!("No runner overrides to clear.");
+                    }
+                    for o in &out.cleared_build {
+                        println!(
+                            "Cleared build override {}/{} (was {}, set by `{}`).",
+                            o.build,
+                            o.scope,
+                            o.partial().describe(),
+                            o.set_by
+                        );
                     }
                     for o in &out.cleared {
                         let pending = if o.is_pending() {
@@ -1410,18 +1509,40 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     }
                 }
             }
-            RunnerCmd::List => {
-                let rows = svc.runner_list()?;
+            RunnerCmd::List { build } => {
+                let entries = svc.runner_list(build.as_deref())?;
                 if cli_json {
-                    print_json(&rows)?;
+                    print_json(&entries)?;
                 } else {
-                    println!("Runner overrides ({}):", rows.len());
-                    if rows.is_empty() {
+                    let mut repo = Vec::new();
+                    let mut builds = Vec::new();
+                    let mut jobs = Vec::new();
+                    for e in &entries {
+                        match e {
+                            RunnerListEntry::Repo(o) => repo.push(o),
+                            RunnerListEntry::Build(o) => builds.push(o),
+                            RunnerListEntry::Job(j) => jobs.push(j),
+                        }
+                    }
+                    println!("Runner overrides ({}):", repo.len());
+                    if repo.is_empty() {
                         println!("  (none)");
                     }
                     let now = chrono::Utc::now();
-                    for o in &rows {
+                    for o in &repo {
                         println!("  - {}", format_override_line(o, now));
+                    }
+                    if !builds.is_empty() {
+                        println!("Build overrides ({}):", builds.len());
+                        for o in &builds {
+                            println!("  - {}", format_build_override_line(o, now));
+                        }
+                    }
+                    if !jobs.is_empty() {
+                        println!("Spawn overrides ({}):", jobs.len());
+                        for j in &jobs {
+                            println!("  - {}", format_job_override_line(j));
+                        }
                     }
                 }
             }

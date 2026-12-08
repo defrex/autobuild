@@ -238,7 +238,7 @@ fn role_and_default_overrides_select_runners_wholesale_and_record_provenance() {
     assert!(transcript.contains("out| OVR"), "{transcript}");
 
     // Without overrides the config (with its model) applies again.
-    director.runner_clear(None, true).unwrap();
+    director.runner_clear(None, true, None).unwrap();
     director
         .spawn_specialist("coder", "again", None, Some(&b.slug), true)
         .unwrap();
@@ -1506,11 +1506,11 @@ fn human_override_set_or_clear_during_failing_turn_supersedes_failover() {
                     .unwrap();
             }
             ClearAllNoRow => {
-                user.runner_clear(None, true).unwrap();
+                user.runner_clear(None, true, None).unwrap();
                 fs::write(&ok, "").unwrap();
             }
             ClearRow | ClearNoRow | ClearAfterPrune => {
-                user.runner_clear(Some("director"), false).unwrap();
+                user.runner_clear(Some("director"), false, None).unwrap();
                 fs::write(&ok, "").unwrap();
             }
         }
@@ -1668,7 +1668,7 @@ fn human_set_or_clear_before_fallback_dispatch_wins_over_pending_row() {
         );
         let human = format!("sh:cat > {}", h.display());
         if clear {
-            let out = user.runner_clear(Some("director"), false).unwrap();
+            let out = user.runner_clear(Some("director"), false, None).unwrap();
             assert_eq!(out.cleared.len(), 1);
             fs::write(&ok, "").unwrap();
         } else {
@@ -2313,7 +2313,7 @@ fn human_clear_during_fallback_turn_supersedes_give_up_and_primary_runs_next() {
         sup.tick_once().unwrap();
         thread::sleep(Duration::from_millis(50));
     }
-    let cleared = user.runner_clear(Some("director"), false).unwrap();
+    let cleared = user.runner_clear(Some("director"), false, None).unwrap();
     assert!(!cleared.hold_lifted);
     fs::write(&ok, "").unwrap();
     fs::write(&gate, "").unwrap();

@@ -144,6 +144,24 @@ CREATE TABLE IF NOT EXISTS counters (
 -- (`RUNNER_OVERRIDES_TABLE_COLUMNS_SQL`) so fresh creation and the transactional rebuild of
 -- intermediate development tables share a single definition. Scope revisions are stored in
 -- `counters` as `runner_override_rev:<scope>`.
+
+-- Per-build partial runner overrides (ADR 009 amendment). Scope is `default` or a non-Director
+-- role; any of runner/model/args may be NULL (the partial-vs-wholesale rule folds them over the
+-- repo-wide result). Rows of finished builds are pruned silently by the supervisor tick.
+CREATE TABLE IF NOT EXISTS build_runner_overrides (
+    build_id TEXT NOT NULL REFERENCES builds(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL,
+    runner TEXT,
+    model TEXT,
+    args_json TEXT,
+    expires_at TEXT,
+    set_by TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (build_id, scope),
+    CHECK (runner IS NOT NULL OR model IS NOT NULL OR args_json IS NOT NULL)
+);
+
 -- Administrative `ab build reconcile ... --assume-dead` requests (written by the CLI, applied only by
 -- the supervisor under its own lease; see docs/design/runtime.md section 1).
 CREATE TABLE IF NOT EXISTS reconcile_requests (

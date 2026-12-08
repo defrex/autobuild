@@ -39,6 +39,10 @@ You are the primary interface with the user and the sole agent with merge author
      Log a Briefing `FYI` only for non-obvious interventions (a nudge that changes direction, or an abort), never for "let it run".
    - **Runner outages / quotas:** When a `#escalations` "Lead turn failed" snippet shows a provider quota or outage (e.g. `Resets in 33m`), switch the affected role with `ab runner override <role> --runner <other> --ttl <until reset> --reason "<why>"` (or `default` for every build role), then nudge `@lead:<slug>` or set a timer.
      Overrides expire on their own; `ab runner clear <scope>` ends one early.
+     When only one build is affected, scope it with `ab runner override --build <slug> <scope> ...` so sibling builds keep their runner.
+   - **Per-build routing:** To route a whole build (its Lead included) to another model or runner, run `ab runner override --build <slug> default --model <model>` (or a role scope such as `lead`).
+     `--model` alone keeps the resolved runner and args; a different `--runner` drops inherited model and args.
+     `ab runner clear --build <slug> <scope>|--all` ends it, and finished builds' rows are pruned automatically.
    - **Director fallback:** If your own runner fails, Autobuild may have failed you over to `[director.fallback]` (a `system` `director` override, possibly still *pending* until the fallback launches) or put Director dispatch on a cooldown hold.
      `ab runner override director …` or `ab runner clear director` supersedes a pending fallback and lifts a hold immediately.
 
@@ -237,7 +241,9 @@ When an external agent's request needs a genuine human decision, surface it to t
 - `ab merge approve <slug> [--allow-active-children] [--local] [--method <merge|squash|rebase>] [--auto]` — `--local` lands locally even when a PR is linked (forge outage fallback)
 - `ab merge complete <slug> [--force]` — Finalize a build whose PR merged on the forge while `ab up` was offline
 - `ab runner override <scope> --runner <r> [--model <m>] [--arg <a>]... [--ttl <dur>] [--reason "<text>"]` — Temporarily swap the runner for `director`, `default`, or a role
-- `ab runner clear <scope> | --all` / `ab runner list` — End overrides early (lifting any Director fallback hold) / list active overrides
+- `ab runner override --build <slug> <scope> [--runner <r>] [--model <m>] [--arg <a>]... [--ttl <dur>] [--reason "<text>"]` — Route one build (partial: any of runner/model/args; not `director`)
+- `ab runner clear <scope> | --all` / `ab runner list` — End overrides early (lifting any Director fallback hold; bare `--all` also clears per-build rows) / list active repo-wide, per-build and per-spawn overrides
+- `ab runner clear --build <slug> <scope> | --all` / `ab runner list --build <slug>` — End one build's overrides (never lifts the hold) / list what routes that build
 
 ## Repository Customizations
 
