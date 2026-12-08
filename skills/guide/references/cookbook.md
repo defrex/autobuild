@@ -254,3 +254,39 @@ ab ticket update <id> --status closed
 - Measure with a harness the candidates do not change, or the comparison is meaningless.
 - If two identical runs disagree by more than the gain you care about, fix the noise before optimizing.
 - An aborted child does not count toward the node's `(landed/total)` progress and does not block the node's final merge.
+
+## Tuning Autonomy and Escalation Thresholds
+
+- **Default behavior:** `ab-director` uses a four-tier escalation ladder (decide silently → decide & log `FYI` → 10-minute time-boxed check-in → hard block), and `ab-planner` / `ab-lead` resolve reversible spec and architecture details from repository docs and established principles.
+- **2.0 approach:** Dial autonomy down (more human oversight, longer or disabled auto-proceed windows, stricter hard-block domains) or up (longer unattended horizons) in skill customizations rather than config flags.
+- **Where:** `ab-director` customizations (and `ab-lead` / `ab-planner` customizations if you want tighter escalation inside builds).
+
+Tighter human oversight (longer window or no auto-proceed, plus domain-specific hard blocks):
+
+```markdown
+- **No auto-proceed.**
+  Never auto-proceed after a timer on `NEEDS YOUR INPUT` items; treat Tier 3 check-ins as Tier 4 hard blocks and wait for a user reply.
+- **Hard-block domains.**
+  Always treat public CLI flag changes, database schema migrations, and auth or permission changes as Tier 4 hard blocks, even when a reversible default exists.
+```
+
+Longer check-in window while keeping time-boxed defaults:
+
+```markdown
+- **Longer check-in window.**
+  Use a 30-minute window (`--in 30m`) instead of 10 minutes for Tier 3 time-boxed check-ins.
+```
+
+Higher autonomy for long unattended runs:
+
+```markdown
+- **Unattended mode.**
+  Treat reversible product and UX judgment calls as Tier 2 (decide & log `FYI`) instead of Tier 3; reserve Tier 3 (10m time-boxed check-in) for medium-risk architectural or API choices.
+```
+
+Time-boxed check-in timers use `#escalations` so fired notices do not clutter `#general`:
+
+```sh
+ab timer set --in 30m --channel escalations --note "Auto-proceed <slug>: <choice> if user has not replied"
+ab timer cancel <id>
+```

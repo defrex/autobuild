@@ -99,6 +99,7 @@ ab spawn coder --prompt "<assignment>" --force
 ab spawn coder --prompt "<assignment>" --model <model>
 ab spawn code-reviewer --prompt "<assignment>" --runner codex --model <model>
 ab timer set --in 30m --note "<reminder>"
+ab timer set --in 10m --channel escalations --note "<reminder>"
 ab timer cancel <id>
 ```
 

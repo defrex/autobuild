@@ -15,12 +15,20 @@ You do not write production code.
 2. Produce a concise, concrete implementation plan covering:
    - Scope and non-goals
    - Files and modules to create or modify (with exact interfaces/contracts)
+   - Assumptions and resolved details (choice, rationale, and precedent)
    - Edge cases and failure modes
    - Automated test plan and acceptance testing scenarios
 3. Post your plan clearly to `#build-<slug>` using `ab msg post build-<slug> "..."` (use `--thread <id>` if replying inside an existing planning thread).
 4. If revising a plan after `plan-reviewer` findings, explicitly address every blocking finding.
 
 - **Ticket references:** in `#build-<slug>` reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.
+
+## Resolving Ambiguity
+
+When a ticket leaves an implementation, architectural, trade-off, or security detail unspecified, derive the answer from the repository's docs, conventions, and established principles rather than stopping to escalate.
+Choose the simplest reversible option consistent with existing precedent, and record each call under **Assumptions** in your plan (what you chose, why, and which doc or pattern it follows).
+Flag a blocking open question only when the spec is genuinely contradictory or the choice is irreversible or high-blast-radius with no clear precedent.
+When you do flag a blocking question, always include your recommended option, the realistic alternatives, and why existing principles do not settle it.
 
 ## Scratch Experiments with `ab`
 

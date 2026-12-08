@@ -87,10 +87,16 @@ For multi-ticket initiatives that should integrate and verify together before to
 
 ## 6. Handling Adaptations & Exceptions
 
-When something unexpected happens (e.g., a broken external dependency on `main`, a flaky unrelated test blocking every build, or a ticket that turns out to be two tickets):
-- Specialists escalate to their **Build Lead** in `#build-<slug>`.
-- The **Build Lead** can adjust tactics locally (retry with different instructions, spawn a diagnostic helper, re-scope an implementation plan) or escalate to **`director`** in `#escalations`.
-- The **Director** can coordinate across builds (e.g., pause new dispatches while a fix build lands for a broken target branch, or grant a temporary budget increase via `ab build budget`) and escalates to **`user`** whenever product intent, scope, or a safety-gate waiver is required.
+When something unexpected happens (e.g., an unspecified detail in a ticket, an unstated architectural trade-off, a broken external dependency on `main`, or a flaky unrelated test):
+
+- **Resolve locally from principles first.** `planner`, `coder`, and the **Build Lead** resolve reversible spec gaps, architectural details, and trade-offs from repository docs, conventions, and established principles — documenting assumptions in the plan/PR rather than stalling to ask. `plan-reviewer` and `code-reviewer` treat reasonable, reversible assumptions aligned with repository precedent as non-blocking.
+- **Structured escalations.** When a **Build Lead** cannot settle an issue locally (cross-build impact, broken target branch, deadlocks, budget limits, or a high-stakes/irreversible fork), it posts to `#escalations` mentioning `@director` with a recommended option, realistic alternatives, and a reversibility assessment.
+- **Director's four-tier autonomy ladder.** The **Director** acts as the user's autonomous engineering proxy rather than a message relay, routing every decision into one of four tiers:
+  1. **Decide silently:** Routine engineering, workflow, or internal architectural calls settled by repository principles — answer `@lead:<slug>` directly with no Briefing item.
+  2. **Decide & log `FYI`:** Non-obvious but reversible judgment calls with a clear recommendation — decide immediately so the build keeps moving, and log a concise one-line Briefing `FYI` noting what was chosen and that it can be flipped.
+  3. **Time-boxed check-in ("Proceed unless vetoed", default 10m):** Medium-stakes calls with a solid recommendation where user input is helpful if present, but not worth stalling an unattended run. The Director posts a `NEEDS YOUR INPUT` Briefing item with the recommendation and deadline, and arms a self-wake timer on `#escalations` (`ab timer set --in 10m --channel escalations --note "..."`). If the user replies in time, their answer wins; if the timer fires with no reply (verified via the newer-messages check), the Director proceeds with the recommendation, clears `NEEDS YOUR INPUT`, and logs a brief `FYI`.
+  4. **Hard block (`NEEDS YOUR INPUT`, wait indefinitely):** Last resort for irreversible or high-blast-radius changes (data loss risk, breaking public API/schema contracts, novel security/auth boundary changes not covered by existing policy), explicit safety/policy gates (`--waive-verify`, `--allow-active-children`, `merge_policy = "human"`, protected paths), true 50/50 product forks, or unrecoverable external blockers.
+- **Tuning via skills.** Repositories dial autonomy down (longer or disabled time-box windows, additional hard-block domains) or up in `## Repository Customizations` of `ab-director` / `ab-lead` (see `cookbook.md`), with no core config flags.
 - Any temporary policy waiver is recorded explicitly as a message/record on the Board so the audit trail shows *who* waived *what* and *why*.
 
 ---
