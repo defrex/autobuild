@@ -177,6 +177,7 @@ fn migration_is_idempotent_and_keeps_self_linked_rows() {
             false,
             Some((&j1.id, RetryMode::Resume)),
             false,
+            None,
         )
         .unwrap();
     let path = dir.path().join("board.db");
@@ -1915,6 +1916,7 @@ fn prompt_survives_into_fresh_retry_and_restart_between_failure_and_retry_keeps_
             false,
             Some((&job.id, RetryMode::Resume)),
             true,
+            None,
         )
         .unwrap();
     launch_job_resuming(&mut f, &resume, "t2", "t1");

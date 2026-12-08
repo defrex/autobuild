@@ -29,7 +29,7 @@ use super::{
     Board, Lease, PostOptions, SpecialistJob, TurnRun, TurnUsage, build_channel_id, now_rfc3339,
 };
 use crate::config::{DirectorFallbackConfig, ResolvedRoleRunner};
-use crate::runner_overrides::EffectiveRunner;
+use crate::runner_overrides::{EffectiveRunner, PartialRunnerOverride, RunnerTarget};
 
 #[cfg(test)]
 mod director_recovery_tests;
@@ -687,8 +687,10 @@ impl Board {
         force: bool,
         lineage: Option<(&str, RetryMode)>,
         assignment_updated: bool,
+        spawn_override: Option<&PartialRunnerOverride>,
     ) -> Result<SpecialistJob> {
         let id = new_job_id();
+        let spawn_override = spawn_override_json(spawn_override);
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         if !force {
@@ -718,8 +720,8 @@ impl Board {
         tx.execute(
             "INSERT INTO specialist_jobs
                  (id, build_id, role, thread_id, prompt, write_access, status, created_at,
-                  retry_of_job_id, retry_mode, resume_of_job_id, assignment_updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?11)",
+                  retry_of_job_id, retry_mode, resume_of_job_id, assignment_updated, spawn_override)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id,
                 build_id,
@@ -731,7 +733,8 @@ impl Board {
                 retry_of,
                 mode.map(RetryMode::as_str),
                 resume_of,
-                assignment_updated as i64
+                assignment_updated as i64,
+                spawn_override
             ],
         )
         .map_err(|e| {
@@ -748,6 +751,12 @@ impl Board {
         self.get_specialist_job(&id)?
             .context("specialist job missing after insert")
     }
+}
+
+/// `specialist_jobs.spawn_override` value (JSON, `None` for no or an empty request).
+fn spawn_override_json(o: Option<&PartialRunnerOverride>) -> Option<String> {
+    o.filter(|o| !o.is_empty())
+        .map(|o| serde_json::to_string(o).expect("spawn override serializes"))
 }
 
 pub(crate) fn new_job_id() -> String {
@@ -1117,7 +1126,9 @@ pub fn review_notice_body(slug: &str, used: i64, budget: i64) -> String {
 /// previewed (and composed the prompt, launch mode and resume eligibility for).
 #[derive(Debug, Clone)]
 pub struct RunnerCapture<'a> {
-    pub role: &'a str,
+    /// The same target the caller previewed with (role plus build / spawn layers), so the
+    /// capture cannot resolve different layers than the preview did.
+    pub target: RunnerTarget<'a>,
     pub config_runner: &'a ResolvedRoleRunner,
     /// The effective runner from [`Board::preview_effective_runner`].
     pub expected: &'a ResolvedRoleRunner,
@@ -1326,8 +1337,32 @@ impl Board {
         }
         let effective = match &spec.capture {
             Some(c) => {
+                if cfg!(debug_assertions) {
+                    debug_assert!(
+                        c.target.role == "director" || c.target.build_id == spec.build_id,
+                        "runner capture target build must match the launch build"
+                    );
+                    if let Some(sp) = &spec.specialist {
+                        let stored: Option<Option<String>> = tx
+                            .query_row(
+                                "SELECT spawn_override FROM specialist_jobs WHERE id = ?1",
+                                params![sp.job_id],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        let stored = stored
+                            .flatten()
+                            .and_then(|j| serde_json::from_str::<PartialRunnerOverride>(&j).ok());
+                        debug_assert_eq!(
+                            stored.as_ref(),
+                            c.target.spawn,
+                            "a job's spawn_override is immutable once enqueued"
+                        );
+                    }
+                }
                 let (effective, _activated) =
-                    Board::capture_effective_runner_tx(&tx, c.role, c.config_runner, launch)?;
+                    Board::capture_effective_runner_tx(&tx, &c.target, c.config_runner, launch)?;
+                // Full equality (runner, model and args): any changed launch input refuses.
                 if effective.runner != *c.expected {
                     return Ok(Err(LaunchRefusal::RunnerChanged));
                 }
@@ -1340,6 +1375,14 @@ impl Board {
             None => (spec.runner, spec.model),
         };
         let override_scope = effective.as_ref().and_then(EffectiveRunner::override_scope);
+        // Provenance always comes from the in-tx capture (never the preview).
+        let runner_args = effective
+            .as_ref()
+            .and_then(|e| crate::board::overrides::runner_args_json(&e.runner.args));
+        let override_layers = effective
+            .as_ref()
+            .and_then(EffectiveRunner::layers)
+            .map(|l| l.to_json());
         // T-58: the Director launch facts commit with the capture, so a row never exists without
         // the facts its recovery needs.
         let director_launch = match (&effective, spec.capture.as_ref()) {
@@ -1374,8 +1417,8 @@ impl Board {
             "INSERT INTO turn_runs (id, actor, build_id, runner, model, started_at, transcript_path,
                                    runner_session_id, session_source, resumed_from_turn_id,
                                    prompt_delivery, supervisor_holder, lease_holder, override_scope,
-                                   director_launch)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                   director_launch, runner_args, override_layers)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 spec.turn_id,
                 spec.actor,
@@ -1391,7 +1434,9 @@ impl Board {
                 spec.supervisor_holder,
                 spec.lease_holder,
                 override_scope,
-                director_launch
+                director_launch,
+                runner_args,
+                override_layers
             ],
         )?;
         if let Some(bid) = spec.build_id {
@@ -2211,11 +2256,13 @@ fn insert_successor_tx(
 ) -> Result<String> {
     let id = new_job_id();
     let resume_of = (mode == RetryMode::Resume).then_some(job.id.as_str());
+    // The per-spawn request carries to every successor (resume, fresh retry, continuation).
+    let spawn_override = spawn_override_json(job.spawn_override.as_ref());
     tx.execute(
         "INSERT INTO specialist_jobs
              (id, build_id, role, thread_id, prompt, write_access, status, created_at,
-              retry_of_job_id, retry_mode, resume_of_job_id, assignment_updated)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?11)",
+              retry_of_job_id, retry_mode, resume_of_job_id, assignment_updated, spawn_override)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             id,
             job.build_id,
@@ -2227,7 +2274,8 @@ fn insert_successor_tx(
             job.id,
             mode.as_str(),
             resume_of,
-            job.assignment_updated as i64
+            job.assignment_updated as i64,
+            spawn_override
         ],
     )?;
     Ok(id)

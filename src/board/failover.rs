@@ -109,6 +109,8 @@ impl DirectorLaunchFacts {
             source,
             selected_override: self.selected_override.clone(),
             scope_rev: self.scope_rev,
+            build_overrides: Vec::new(),
+            spawn_override: None,
         }
     }
 }
@@ -579,7 +581,7 @@ mod tests {
                 turn_id,
                 actor: "director",
                 build_id: None,
-                role: "director",
+                target: crate::runner_overrides::RunnerTarget::director(),
                 transcript_rel: "runs/x.log",
                 config_runner: &cfg,
             })

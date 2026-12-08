@@ -746,6 +746,10 @@ pub(crate) fn row_to_specialist_job(row: &Row<'_>) -> rusqlite::Result<Specialis
         retry_mode: row.get("retry_mode")?,
         resume_of_job_id: row.get("resume_of_job_id")?,
         assignment_updated: row.get::<_, i64>("assignment_updated")? != 0,
+        spawn_override: row
+            .get::<_, Option<String>>("spawn_override")?
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok()),
     })
 }
 
@@ -766,6 +770,15 @@ pub(crate) fn row_to_turn_run(row: &Row<'_>) -> rusqlite::Result<TurnRun> {
         cached_tokens: row.get("cached_tokens")?,
         total_tokens: row.get("total_tokens")?,
         override_scope: row.get("override_scope")?,
+        runner_args: row
+            .get::<_, Option<String>>("runner_args")?
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default(),
+        override_layers: row
+            .get::<_, Option<String>>("override_layers")?
+            .as_deref()
+            .and_then(crate::runner_overrides::OverrideLayers::parse),
         director_launch: row.get("director_launch")?,
         outcome: row.get("outcome")?,
         outcome_cause: row.get("outcome_cause")?,
@@ -3588,6 +3601,7 @@ impl Board {
             force,
             None,
             false,
+            None,
         )
     }
 
@@ -3713,7 +3727,9 @@ impl Board {
             .unwrap_or_else(|| turn_transcript_rel_path(&id));
         let now = now_rfc3339();
         let tx = self.write_tx()?;
-        Self::insert_turn_run_tx(&tx, &id, actor, build_id, runner, model, &now, &tpath, None)?;
+        Self::insert_turn_run_tx(
+            &tx, &id, actor, build_id, runner, model, &now, &tpath, None, None, None,
+        )?;
         tx.commit()?;
         self.get_turn_run(&id)?
             .context("turn_run missing immediately after insert")

@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::forge::PrLinkUpdate;
 use crate::board::overrides::{
-    ClearOverrideOutcome, ClearOverrides, NewRunnerOverride, SetOverrideOutcome,
+    ClearOverrideOutcome, ClearOverrides, NewBuildRunnerOverride, NewRunnerOverride,
+    SetBuildOverrideOutcome, SetOverrideOutcome,
 };
 use crate::board::{
-    Attachment, Board, Build, Channel, CreateTicketOptions, Message, PostOptions, REPO_CHANNELS,
-    RunnerOverride, SpecialistJob, Ticket, Timer, TurnRun, UpdateTicketOptions, VerifyReceipt,
-    Wake, build_channel_id, merge_labels_case_insensitive, normalize_channel_id,
-    validate_ticket_kind, validate_ticket_priority, validate_ticket_status,
+    Attachment, Board, Build, BuildRunnerOverride, Channel, CreateTicketOptions, Message,
+    PostOptions, REPO_CHANNELS, RunnerOverride, SpecialistJob, Ticket, Timer, TurnRun,
+    UpdateTicketOptions, VerifyReceipt, Wake, build_channel_id, merge_labels_case_insensitive,
+    normalize_channel_id, validate_ticket_kind, validate_ticket_priority, validate_ticket_status,
 };
 use crate::config::{
     CONFIG_FILE, Config, artifacts_dir, board_db_path, config_warnings, validate_runner_spec,
@@ -24,7 +25,10 @@ use crate::config::{
 };
 use crate::forge::parse_pr_number;
 use crate::git;
-use crate::runner_overrides::{DirectorFallbackHold, validate_override_scope};
+use crate::runner_overrides::{
+    DirectorFallbackHold, EffectiveFacts, JobRunnerOverride, PartialRunnerOverride,
+    RunnerListEntry, RunnerTarget, validate_build_override_scope, validate_override_scope,
+};
 use crate::skills;
 use crate::tickets::adapter::{AdapterRpcError, Resolved, TicketAdapterClient};
 use crate::tickets::intake::is_ticket_ready_eligible_fields;
@@ -114,6 +118,10 @@ pub struct StatusResponse {
     pub open_tickets: Vec<Ticket>,
     /// Active runner overrides (ADR 009), including a pending Director failover row.
     pub runner_overrides: Vec<RunnerOverride>,
+    /// Active per-build runner overrides (ADR 009 amendment) across active builds.
+    pub build_runner_overrides: Vec<BuildRunnerOverride>,
+    /// Active (queued / running) specialist jobs with a per-spawn request.
+    pub spawn_runner_overrides: Vec<JobRunnerOverride>,
     /// Active Director fallback hold after a give-up, if any.
     pub director_fallback_hold: Option<DirectorFallbackHold>,
 }
@@ -187,6 +195,27 @@ pub struct BuildDetailResponse {
     /// Finalization journal `source` (`local_merge`, `forge_merge`, …) for a merged build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing_source: Option<String>,
+    /// This build's active per-build rows and per-spawn jobs (ADR 009 amendment).
+    pub runner_overrides: BuildRunnerOverridesView,
+}
+
+/// Active per-build and per-spawn overrides of one build (`ab build show`).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BuildRunnerOverridesView {
+    pub build: Vec<BuildRunnerOverride>,
+    pub jobs: Vec<JobRunnerOverride>,
+}
+
+/// Options for [`Service::spawn_specialist_opts`] (`ab spawn`).
+#[derive(Debug, Clone, Default)]
+pub struct SpawnOptions<'a> {
+    pub prompt: Option<&'a str>,
+    pub thread_id: Option<i64>,
+    pub build: Option<&'a str>,
+    pub force: bool,
+    pub fresh: bool,
+    /// `--runner/--model/--arg` (ADR 009 amendment); `None` when no flag was passed.
+    pub runner_override: Option<PartialRunnerOverride>,
 }
 
 /// One held turn as printed by the `ab build reconcile` preflight.
@@ -777,6 +806,12 @@ impl Service {
         .to_string();
 
         let runner_overrides = board.list_runner_overrides(false)?;
+        let build_runner_overrides = board
+            .list_build_runner_overrides(None, false)?
+            .into_iter()
+            .filter(|o| builds.iter().any(|b| b.id == o.build_id))
+            .collect();
+        let spawn_runner_overrides = self.job_runner_overrides(&board, None)?;
         let director_fallback_hold = board
             .director_fallback_hold()?
             .as_ref()
@@ -792,6 +827,8 @@ impl Service {
             pending_wakes,
             open_tickets,
             runner_overrides,
+            build_runner_overrides,
+            spawn_runner_overrides,
             director_fallback_hold,
         })
     }
@@ -1929,6 +1966,10 @@ impl Service {
         let recent_turns = board.list_turn_runs(Some(&build.id), BUILD_SHOW_RECENT_TURNS)?;
         let held_turns = board.held_turns(HoldScope::Build(&build.id))?;
         let landing_source = board.get_build_finalization(&build.id)?.map(|j| j.source);
+        let runner_overrides = BuildRunnerOverridesView {
+            build: board.list_build_runner_overrides(Some(&build.id), false)?,
+            jobs: self.job_runner_overrides(&board, Some(&build.id))?,
+        };
         Ok(BuildDetailResponse {
             build,
             channel,
@@ -1937,6 +1978,7 @@ impl Service {
             recent_turns,
             held_turns,
             landing_source,
+            runner_overrides,
         })
     }
 
@@ -2411,6 +2453,30 @@ impl Service {
         force: bool,
         fresh: bool,
     ) -> Result<SpecialistJob> {
+        self.spawn_specialist_opts(
+            role,
+            &SpawnOptions {
+                prompt,
+                thread_id,
+                build: slug,
+                force,
+                fresh,
+                runner_override: None,
+            },
+        )
+    }
+
+    /// [`Self::spawn_specialist_with`] plus a per-spawn runner request (ADR 009 amendment).
+    ///
+    /// The request is validated first (same `RunnerSpec` rules as `ab runner override`), then the
+    /// build is resolved, then the override authority gate runs (Director / User, or `lead:<slug>`
+    /// on its own build only) before any spawn-related write. A continuation inherits the
+    /// interrupted job's request only when no override flag is passed; any flag replaces it.
+    pub fn spawn_specialist_opts(
+        &self,
+        role: &str,
+        opts: &SpawnOptions<'_>,
+    ) -> Result<SpecialistJob> {
         self.require_lead_or_director_or_user("spawn a specialist")?;
         if !skills::is_valid_specialist(role) {
             bail!(
@@ -2418,21 +2484,46 @@ impl Service {
                 skills::SPECIALIST_ROLES.join(", ")
             );
         }
-        let resolved = self.resolve_build_slug(slug)?;
+        if let Some(o) = &opts.runner_override {
+            o.validate()?;
+        }
+        let (prompt, thread_id, force, fresh) =
+            (opts.prompt, opts.thread_id, opts.force, opts.fresh);
+        let resolved = self.resolve_build_slug(opts.build)?;
         let mut board = self.open_board()?;
         let build = board
             .get_build_by_slug(&resolved)?
             .with_context(|| format!("build not found: {resolved}"))?;
+        if opts.runner_override.is_some() {
+            self.require_spawn_override_authority(&build)?;
+        }
         let write_access = skills::specialist_requires_write_access(role);
         let latest = board.latest_job_for_role(&build.id, role)?;
+        let mut override_note = String::new();
         let (job, note) = match latest.filter(|l| l.status == "interrupted") {
             Some(prev) => {
                 let assignment = prompt.unwrap_or(prev.prompt.as_str()).to_string();
                 let thread = thread_id.or(prev.thread_id);
+                // Any override flag replaces the predecessor's whole request (never merges).
+                let request = match &opts.runner_override {
+                    Some(o) => Some(o.clone()),
+                    None => prev.spawn_override.clone(),
+                };
+                if let Some(prev_o) = &prev.spawn_override
+                    && request.as_ref() != Some(prev_o)
+                {
+                    override_note = format!(", replacing previous override {}", prev_o.describe());
+                }
                 let (mode, note) = if fresh {
                     (RetryMode::FreshContinuation, String::new())
                 } else {
-                    match self.specialist_resume_precheck(&board, &build, role, &prev)? {
+                    match self.specialist_resume_precheck(
+                        &board,
+                        &build,
+                        role,
+                        &prev,
+                        request.as_ref(),
+                    )? {
                         Ok(()) => (RetryMode::Resume, String::new()),
                         Err(reason) => (
                             RetryMode::FreshContinuation,
@@ -2449,6 +2540,7 @@ impl Service {
                     force,
                     Some((&prev.id, mode)),
                     prompt.is_some(),
+                    request.as_ref(),
                 )?;
                 let verb = match mode {
                     RetryMode::Resume => "resumes",
@@ -2462,23 +2554,32 @@ impl Service {
                         "--prompt is required: the latest `{role}` job is not interrupted, so there is nothing to continue"
                     );
                 };
-                let job = board.enqueue_specialist_job(
+                let job = board.enqueue_specialist_job_with_lineage(
                     &build.id,
                     role,
                     thread_id,
                     prompt,
                     write_access,
                     force,
+                    None,
+                    false,
+                    opts.runner_override.as_ref(),
                 )?;
                 (job, String::new())
             }
         };
+        if let Some(o) = &job.spawn_override {
+            override_note = format!(" with override {}{override_note}", o.describe());
+        }
         let ch = build_channel_id(&build.slug);
         let _ = board.post_message_with_options(
             &ch,
             job.thread_id,
             &self.actor,
-            &format!("Queued specialist `{role}` ({}){note}.", job.id),
+            &format!(
+                "Queued specialist `{role}` ({}){note}{override_note}.",
+                job.id
+            ),
             &[],
             PostOptions {
                 suppress_lead_wake: true,
@@ -2488,14 +2589,74 @@ impl Service {
         Ok(job)
     }
 
+    /// Per-spawn override authority (ADR 009 amendment): Director / User anywhere; a Lead only on
+    /// its own build. Runs after build resolution and before any spawn-related write.
+    fn require_spawn_override_authority(&self, build: &Build) -> Result<()> {
+        if self.actor == "director" || self.actor == "user" {
+            return Ok(());
+        }
+        if let Some(slug) = self.actor.strip_prefix("lead:") {
+            if slug == build.slug {
+                return Ok(());
+            }
+            bail!(
+                "permission denied: `{}` may only override specialists on its own build (requested build `{}`)",
+                self.actor,
+                build.slug
+            );
+        }
+        bail!(
+            "permission denied: `{}` is not authorized to override a specialist's runner",
+            self.actor
+        );
+    }
+
+    /// Active per-spawn jobs as `ab runner list` / status entries. A running job reports its
+    /// launch-captured facts; a queued job (or a running one whose turn row is not visible yet)
+    /// reports a side-effect-free preview of what it would resolve to now.
+    fn job_runner_overrides(
+        &self,
+        board: &Board,
+        build_id: Option<&str>,
+    ) -> Result<Vec<JobRunnerOverride>> {
+        let mut out = Vec::new();
+        for a in board.list_active_spawn_overrides(build_id)? {
+            let Some(requested) = a.job.spawn_override.clone() else {
+                continue;
+            };
+            let effective = match a.turn.as_ref().filter(|_| a.job.status == "running") {
+                Some(turn) => EffectiveFacts::from_turn(turn),
+                None => {
+                    let target = RunnerTarget::build(&a.job.role, &a.build.id, Some(&requested));
+                    EffectiveFacts::from_preview(&board.preview_effective_runner(
+                        &target,
+                        &self.config.resolve_role(&a.job.role),
+                    )?)
+                }
+            };
+            out.push(JobRunnerOverride {
+                build: a.build.slug.clone(),
+                build_id: a.build.id.clone(),
+                role: a.job.role.clone(),
+                job_id: a.job.id.clone(),
+                status: a.job.status.clone(),
+                requested,
+                effective,
+            });
+        }
+        Ok(out)
+    }
+
     /// Resume pre-check for continuing `prev` (linked turn, eligibility against the current
-    /// effective runner/model, worktree, chain depth and config).
+    /// effective runner/model with the successor's per-spawn request folded in, worktree, chain
+    /// depth and config).
     fn specialist_resume_precheck(
         &self,
         board: &crate::board::Board,
         build: &crate::board::Build,
         role: &str,
         prev: &SpecialistJob,
+        spawn: Option<&PartialRunnerOverride>,
     ) -> Result<std::result::Result<(), String>> {
         let Some(turn_id) = prev.turn_id.as_deref() else {
             return Ok(Err("no linked turn".into()));
@@ -2505,7 +2666,10 @@ impl Service {
         };
         // ADR 009: the effective runner/model (Board overrides included), as dispatch rechecks.
         let runner = board
-            .preview_effective_runner(role, &self.config.resolve_role(role))?
+            .preview_effective_runner(
+                &RunnerTarget::build(role, &build.id, spawn),
+                &self.config.resolve_role(role),
+            )?
             .runner;
         let ctx = crate::board::lifecycle::ResumeContext {
             runner: runner.runner.clone(),
@@ -2572,16 +2736,7 @@ impl Service {
         {
             bail!("--model must not be empty");
         }
-        let ttl_seconds = match ttl {
-            Some(raw) => {
-                let secs = parse_duration_seconds(raw)?;
-                if secs <= 0 {
-                    bail!("--ttl must be greater than zero (got `{raw}`)");
-                }
-                Some(secs)
-            }
-            None => None,
-        };
+        let ttl_seconds = parse_override_ttl(ttl)?;
         let mut board = self.open_board()?;
         board.set_runner_override(
             &NewRunnerOverride {
@@ -2596,24 +2751,118 @@ impl Service {
         )
     }
 
-    pub fn runner_clear(&self, scope: Option<&str>, all: bool) -> Result<ClearOverrideOutcome> {
+    /// `ab runner override --build <slug> <scope> [--runner] [--model] [--arg]...` (ADR 009
+    /// amendment): a partial override for one build. `director` is not a build scope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn runner_build_override(
+        &self,
+        build: &str,
+        scope: &str,
+        runner: Option<&str>,
+        model: Option<&str>,
+        args: &[String],
+        ttl: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<SetBuildOverrideOutcome> {
+        self.require_director_or_user("set runner overrides")?;
+        validate_build_override_scope(scope)?;
+        let partial = PartialRunnerOverride::from_flags(runner, model, args)
+            .context("a per-build override needs at least one of --runner, --model or --arg")?;
+        partial.validate()?;
+        let ttl_seconds = parse_override_ttl(ttl)?;
+        let mut board = self.open_board()?;
+        let b = board
+            .get_build_by_slug(build)?
+            .with_context(|| format!("build not found: {build}"))?;
+        if matches!(b.status.as_str(), "merged" | "aborted") {
+            bail!(
+                "build `{}` is {}; per-build runner overrides need an active build",
+                b.slug,
+                b.status
+            );
+        }
+        board.set_build_runner_override(
+            &NewBuildRunnerOverride {
+                build_id: b.id,
+                scope: scope.to_string(),
+                partial,
+                ttl_seconds,
+                reason: reason.unwrap_or("").trim().to_string(),
+            },
+            &self.actor,
+        )
+    }
+
+    /// `ab runner clear [--build <slug>] <scope>|--all`. Bare `--all` clears every repo-wide and
+    /// per-build row in one transaction; `--build <slug> --all` clears only that build's rows and
+    /// never lifts the Director fallback hold.
+    pub fn runner_clear(
+        &self,
+        scope: Option<&str>,
+        all: bool,
+        build: Option<&str>,
+    ) -> Result<ClearOverrideOutcome> {
         self.require_director_or_user("clear runner overrides")?;
-        let target = match (scope, all) {
-            (_, true) => ClearOverrides::All,
-            (Some(sc), false) => {
+        let build_id = match build {
+            Some(slug) => Some(
+                self.open_board()?
+                    .get_build_by_slug(slug)?
+                    .with_context(|| format!("build not found: {slug}"))?
+                    .id,
+            ),
+            None => None,
+        };
+        let target = match (build_id, scope, all) {
+            (Some(build_id), _, true) => ClearOverrides::BuildAll { build_id },
+            (Some(build_id), Some(sc), false) => {
+                validate_build_override_scope(sc)?;
+                ClearOverrides::BuildScopes {
+                    build_id,
+                    scopes: vec![sc.to_string()],
+                }
+            }
+            (None, _, true) => ClearOverrides::All,
+            (None, Some(sc), false) => {
                 validate_override_scope(sc)?;
                 ClearOverrides::Scopes(vec![sc.to_string()])
             }
-            (None, false) => bail!("pass a scope or --all"),
+            (_, None, false) => bail!("pass a scope or --all"),
         };
         let mut board = self.open_board()?;
         board.clear_runner_overrides(&target, &self.actor)
     }
 
-    pub fn runner_list(&self) -> Result<Vec<RunnerOverride>> {
+    /// `ab runner list [--build <slug>]`: repo-wide rows (always: they apply to every build), then
+    /// per-build rows, then active per-spawn jobs (both limited to `--build` when given).
+    pub fn runner_list(&self, build: Option<&str>) -> Result<Vec<RunnerListEntry>> {
         self.require_director_or_user("list runner overrides")?;
         let board = self.open_board()?;
-        board.list_runner_overrides(false)
+        let build_id = match build {
+            Some(slug) => Some(
+                board
+                    .get_build_by_slug(slug)?
+                    .with_context(|| format!("build not found: {slug}"))?
+                    .id,
+            ),
+            None => None,
+        };
+        let mut out: Vec<RunnerListEntry> = board
+            .list_runner_overrides(false)?
+            .into_iter()
+            .map(RunnerListEntry::Repo)
+            .collect();
+        out.extend(
+            board
+                .list_build_runner_overrides(build_id.as_deref(), false)?
+                .into_iter()
+                .map(RunnerListEntry::Build),
+        );
+        out.extend(
+            self.job_runner_overrides(&board, build_id.as_deref())?
+                .into_iter()
+                .map(RunnerListEntry::Job),
+        );
+        Ok(out)
     }
 
     // --- Verify ---
@@ -3546,6 +3795,20 @@ fn resolve_unique_implicit_slug(board: &Board, base_slug: &str) -> Result<String
         }
     }
     bail!("could not allocate a unique build slug derived from `{base_slug}`");
+}
+
+/// `--ttl` for `ab runner override` (repo-wide and per-build): `None` = no expiry.
+fn parse_override_ttl(ttl: Option<&str>) -> Result<Option<i64>> {
+    match ttl {
+        Some(raw) => {
+            let secs = parse_duration_seconds(raw)?;
+            if secs <= 0 {
+                bail!("--ttl must be greater than zero (got `{raw}`)");
+            }
+            Ok(Some(secs))
+        }
+        None => Ok(None),
+    }
 }
 
 pub fn parse_duration_seconds(input: &str) -> Result<i64> {
