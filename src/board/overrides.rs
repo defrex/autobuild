@@ -1308,6 +1308,7 @@ mod tests {
 
     use super::*;
     use crate::board::Board;
+    use crate::runner_overrides::RunnerTarget;
 
     fn temp_board() -> (TempDir, Board) {
         let dir = TempDir::new().expect("tempdir");
@@ -2105,6 +2106,902 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .is_pending()
+        );
+    }
+
+    // --- ADR 009 amendment: per-build and per-spawn overrides --------------------------------
+
+    fn mk_build(board: &mut Board, slug: &str) -> String {
+        board
+            .create_build(
+                slug,
+                None,
+                "main",
+                &format!("ab/{slug}"),
+                "/tmp/x",
+                None,
+                10,
+            )
+            .unwrap()
+            .id
+    }
+
+    fn partial(
+        runner: Option<&str>,
+        model: Option<&str>,
+        args: Option<&[&str]>,
+    ) -> PartialRunnerOverride {
+        PartialRunnerOverride {
+            runner: runner.map(str::to_string),
+            model: model.map(str::to_string),
+            args: args.map(|a| a.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    fn set_build(board: &mut Board, build_id: &str, scope: &str, p: PartialRunnerOverride) {
+        board
+            .set_build_runner_override(
+                &NewBuildRunnerOverride {
+                    build_id: build_id.into(),
+                    scope: scope.into(),
+                    partial: p,
+                    ttl_seconds: None,
+                    reason: String::new(),
+                },
+                "director",
+            )
+            .unwrap();
+    }
+
+    fn resolve(
+        board: &Board,
+        role: &str,
+        build_id: Option<&str>,
+        spawn: Option<&PartialRunnerOverride>,
+    ) -> EffectiveRunner {
+        board
+            .preview_effective_runner(
+                &RunnerTarget {
+                    role,
+                    build_id,
+                    spawn,
+                },
+                &cfg_runner("claude", Some("m1")),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn folded_precedence_spawn_then_build_role_then_build_default_then_repo_then_config() {
+        let (_d, mut board) = temp_board();
+        let a = mk_build(&mut board, "a");
+        let b = mk_build(&mut board, "b");
+
+        // Config only.
+        let e = resolve(&board, "coder", Some(&a), None);
+        assert_eq!(e.runner, cfg_runner("claude", Some("m1")));
+        assert!(e.layers().is_none() && e.label().is_none());
+
+        // Repo default (wholesale) < repo role (wholesale).
+        board
+            .set_runner_override(&new_override("default", "agy", None), "user")
+            .unwrap();
+        assert_eq!(
+            resolve(&board, "coder", Some(&a), None).runner.runner,
+            "agy"
+        );
+        board
+            .set_runner_override(
+                &NewRunnerOverride {
+                    model: Some("repo-m".into()),
+                    args: vec!["--repo".into()],
+                    ..new_override("coder", "codex", None)
+                },
+                "user",
+            )
+            .unwrap();
+        let e = resolve(&board, "coder", Some(&a), None);
+        assert_eq!(e.runner.runner, "codex");
+        assert_eq!(e.override_scope(), Some("coder"));
+
+        // Per-build default: model-only keeps the repo-role runner and args.
+        set_build(&mut board, &a, "default", partial(None, Some("bd-m"), None));
+        let e = resolve(&board, "coder", Some(&a), None);
+        assert_eq!(e.runner.runner, "codex");
+        assert_eq!(e.runner.model.as_deref(), Some("bd-m"));
+        assert_eq!(e.runner.args, vec!["--repo".to_string()]);
+
+        // Per-build role: a different runner drops everything inherited.
+        set_build(
+            &mut board,
+            &a,
+            "coder",
+            partial(Some("sh:echo BR"), None, Some(&["-x"])),
+        );
+        let e = resolve(&board, "coder", Some(&a), None);
+        assert_eq!(e.runner.runner, "sh:echo BR");
+        assert_eq!(e.runner.model, None);
+        assert_eq!(e.runner.args, vec!["-x".to_string()]);
+        assert_eq!(
+            e.layers().unwrap().build,
+            vec!["default".to_string(), "coder".to_string()]
+        );
+
+        // Per-spawn: model-only keeps the per-build runner and args.
+        let spawn = partial(None, Some("sp-m"), None);
+        let e = resolve(&board, "coder", Some(&a), Some(&spawn));
+        assert_eq!(e.runner.runner, "sh:echo BR");
+        assert_eq!(e.runner.model.as_deref(), Some("sp-m"));
+        assert_eq!(e.runner.args, vec!["-x".to_string()]);
+        assert_eq!(
+            e.label().as_deref(),
+            Some("spawn ← build coder ← build default ← repo coder")
+        );
+
+        // Sibling isolation: build `b` sees only repo-wide layers.
+        let e = resolve(&board, "coder", Some(&b), None);
+        assert_eq!(e.runner.runner, "codex");
+        assert_eq!(e.runner.model.as_deref(), Some("repo-m"));
+        assert!(e.build_overrides.is_empty());
+
+        // Other roles on `a` get only the per-build `default` layer.
+        let e = resolve(&board, "lead", Some(&a), None);
+        assert_eq!(e.runner.runner, "agy");
+        assert_eq!(e.runner.model.as_deref(), Some("bd-m"));
+        assert_eq!(e.layers().unwrap().build, vec!["default".to_string()]);
+
+        // Expired per-build rows are ignored.
+        board
+            .conn()
+            .execute(
+                "UPDATE build_runner_overrides SET expires_at = '2020-01-01T00:00:00+00:00'
+                 WHERE scope = 'coder'",
+                [],
+            )
+            .unwrap();
+        let e = resolve(&board, "coder", Some(&a), None);
+        assert_eq!(e.runner.runner, "codex");
+        assert_eq!(e.runner.model.as_deref(), Some("bd-m"));
+
+        // The Director ignores per-build rows and spawn requests entirely.
+        let e = resolve(&board, "director", Some(&a), Some(&spawn));
+        assert_eq!(e.runner, cfg_runner("claude", Some("m1")));
+        assert!(e.layers().is_none());
+    }
+
+    #[test]
+    fn build_role_model_only_folds_over_build_default_runner() {
+        let (_d, mut board) = temp_board();
+        let a = mk_build(&mut board, "a");
+        set_build(
+            &mut board,
+            &a,
+            "default",
+            partial(Some("codex"), None, None),
+        );
+        set_build(&mut board, &a, "lead", partial(None, Some("m-lead"), None));
+        let e = resolve(&board, "lead", Some(&a), None);
+        assert_eq!(e.runner.runner, "codex");
+        assert_eq!(e.runner.model.as_deref(), Some("m-lead"));
+        assert!(
+            e.runner.args.is_empty(),
+            "the default row's runner change dropped config args"
+        );
+    }
+
+    #[test]
+    fn begin_turn_launch_records_args_and_layers_from_the_capture() {
+        let (_d, mut board) = temp_board();
+        let a = mk_build(&mut board, "a");
+        set_build(&mut board, &a, "coder", partial(None, Some("m2"), None));
+        let spawn = partial(None, None, Some(&["--sp"]));
+        let cfg = cfg_runner("claude", Some("m1"));
+        let cap = board
+            .begin_turn_launch(&LaunchRequest {
+                turn_id: "t1",
+                actor: "coder:a",
+                build_id: Some(&a),
+                target: RunnerTarget::build("coder", &a, Some(&spawn)),
+                transcript_rel: "runs/t1.log",
+                config_runner: &cfg,
+            })
+            .unwrap();
+        assert_eq!(cap.turn_run.model.as_deref(), Some("m2"));
+        assert_eq!(cap.turn_run.runner_args, vec!["--sp".to_string()]);
+        assert_eq!(cap.turn_run.override_scope, None);
+        let layers = cap.turn_run.override_layers.clone().unwrap();
+        assert_eq!(layers.build, vec!["coder".to_string()]);
+        assert_eq!(layers.spawn, Some(spawn));
+        assert_eq!(
+            cap.turn_run.override_label().as_deref(),
+            Some("spawn ← build coder")
+        );
+        // A config launch records the config args and no layers.
+        let cap = launch(&mut board, "t2", "coder", &cfg).unwrap();
+        assert_eq!(cap.turn_run.runner_args, vec!["--cfg".to_string()]);
+        assert_eq!(cap.turn_run.override_layers, None);
+    }
+
+    #[test]
+    fn interactive_director_capture_ignores_build_rows() {
+        let (_d, mut board) = temp_board();
+        let a = mk_build(&mut board, "a");
+        set_build(
+            &mut board,
+            &a,
+            "default",
+            partial(Some("codex"), Some("x"), None),
+        );
+        let cfg = cfg_runner("claude", None);
+        let (eff, _, ()) = board
+            .capture_interactive_director_launch_with(&cfg, |_| Ok(()))
+            .unwrap();
+        assert_eq!(eff.runner, cfg);
+        assert!(eff.build_overrides.is_empty() && eff.spawn_override.is_none());
+    }
+
+    #[test]
+    fn build_override_set_list_notice_validation_and_digest() {
+        let (_d, mut board) = temp_board();
+        let a = mk_build(&mut board, "a");
+        let d0 = board.change_snapshot("user").unwrap().overrides_digest;
+        let out = board
+            .set_build_runner_override(
+                &NewBuildRunnerOverride {
+                    build_id: a.clone(),
+                    scope: "coder".into(),
+                    partial: partial(None, Some("m2"), None),
+                    ttl_seconds: Some(7200),
+                    reason: "@director cheaper".into(),
+                },
+                "director",
+            )
+            .unwrap();
+        assert!(out.previous.is_none());
+        assert_eq!(out.override_row.build, "a");
+        assert_eq!(out.override_row.runner, None);
+        assert_eq!(out.override_row.model.as_deref(), Some("m2"));
+        assert!(out.override_row.expires_at.is_some());
+        let d1 = board.change_snapshot("user").unwrap().overrides_digest;
+        assert_ne!(d0, d1, "per-build rows drive the overrides digest");
+
+        let notices = general_system_messages(&board);
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].starts_with(
+                "Runner override set by `director` for build `a`: `coder` → model `m2`; expires "
+            ),
+            "{}",
+            notices[0]
+        );
+        assert!(
+            wakes_for(&board, "director").is_empty(),
+            "notices never wake"
+        );
+        assert!(
+            board
+                .read_messages(Some("general"), None, None, 10)
+                .unwrap()
+                .iter()
+                .all(|m| m.mentions.is_empty())
+        );
+
+        // Replacing reports the previous row; the list is active rows only.
+        let out = board
+            .set_build_runner_override(
+                &NewBuildRunnerOverride {
+                    build_id: a.clone(),
+                    scope: "coder".into(),
+                    partial: partial(Some("codex"), None, Some(&["-q"])),
+                    ttl_seconds: None,
+                    reason: String::new(),
+                },
+                "user",
+            )
+            .unwrap();
+        assert_eq!(out.previous.unwrap().model.as_deref(), Some("m2"));
+        let rows = board.list_build_runner_overrides(Some(&a), false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].args, Some(vec!["-q".to_string()]));
+        assert_eq!(rows[0].set_by, "user");
+        assert!(
+            board
+                .list_build_runner_overrides(Some("bld_other"), false)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Validation: director scope, empty request, bad runner spec, blank model.
+        for (scope, p) in [
+            ("director", partial(None, Some("m"), None)),
+            ("coder", PartialRunnerOverride::default()),
+            ("coder", partial(Some("sh:"), None, None)),
+            ("coder", partial(None, Some("  "), None)),
+            ("bogus", partial(None, Some("m"), None)),
+        ] {
+            let res = board.set_build_runner_override(
+                &NewBuildRunnerOverride {
+                    build_id: a.clone(),
+                    scope: scope.into(),
+                    partial: p,
+                    ttl_seconds: None,
+                    reason: String::new(),
+                },
+                "user",
+            );
+            assert!(res.is_err(), "{scope}");
+        }
+
+        // The table CHECK rejects an all-NULL row.
+        let bad = board.conn().execute(
+            "INSERT INTO build_runner_overrides (build_id, scope, set_by, created_at)
+             VALUES (?1, 'tester', 'user', '2026-01-01T00:00:00+00:00')",
+            params![a],
+        );
+        assert!(bad.is_err());
+    }
+
+    /// R9: the upsert re-reads the build inside its own transaction, so a build that finished
+    /// after the service-level check is still refused.
+    #[test]
+    fn build_override_set_refuses_a_build_finished_before_the_transaction() {
+        let (_d, mut board) = temp_board();
+        let a = mk_build(&mut board, "a");
+        for status in ["merged", "aborted"] {
+            board
+                .conn()
+                .execute(
+                    "UPDATE builds SET status = ?2 WHERE id = ?1",
+                    params![a, status],
+                )
+                .unwrap();
+            let err = board
+                .set_build_runner_override(
+                    &NewBuildRunnerOverride {
+                        build_id: a.clone(),
+                        scope: "coder".into(),
+                        partial: partial(None, Some("m"), None),
+                        ttl_seconds: None,
+                        reason: String::new(),
+                    },
+                    "user",
+                )
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(status), "{err:#}");
+        }
+        assert!(
+            board
+                .list_build_runner_overrides(None, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(general_system_messages(&board).is_empty());
+        assert!(
+            board
+                .set_build_runner_override(
+                    &NewBuildRunnerOverride {
+                        build_id: "bld_missing".into(),
+                        scope: "coder".into(),
+                        partial: partial(None, Some("m"), None),
+                        ttl_seconds: None,
+                        reason: String::new(),
+                    },
+                    "user",
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn clear_all_removes_both_tables_lifts_the_hold_once_in_one_transaction() {
+        let (_d, mut board) = temp_board();
+        let a = mk_build(&mut board, "a");
+        let b = mk_build(&mut board, "b");
+        board
+            .set_runner_override(&new_override("coder", "codex", None), "user")
+            .unwrap();
+        set_build(&mut board, &a, "lead", partial(None, Some("m"), None));
+        set_build(&mut board, &b, "default", partial(Some("agy"), None, None));
+        let timer = install_hold(&mut board);
+        let rev = board.runner_override_rev("director").unwrap();
+        let before = general_system_messages(&board).len();
+
+        let out = board
+            .clear_runner_overrides(&ClearOverrides::All, "user")
+            .unwrap();
+        assert_eq!(out.cleared.len(), 1);
+        assert_eq!(out.cleared_build.len(), 2);
+        assert!(board.list_runner_overrides(true).unwrap().is_empty());
+        assert!(
+            board
+                .list_build_runner_overrides(None, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(board.runner_override_rev("director").unwrap(), rev + 1);
+        assert!(out.hold_lifted);
+        assert!(board.director_fallback_hold().unwrap().is_none());
+        let t = board
+            .list_timers(None)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == timer)
+            .unwrap();
+        assert_eq!(t.status, "cancelled");
+        assert_eq!(
+            wakes_for(&board, "director"),
+            vec![(
+                FALLBACK_HOLD_LIFTED_WAKE_REASON.to_string(),
+                "pending".to_string()
+            )],
+            "exactly one hold-lift wake"
+        );
+        let notices = general_system_messages(&board);
+        let new: Vec<_> = notices[before..].to_vec();
+        // The repo row, the hold lift, then one per build row.
+        assert_eq!(new.len(), 4, "{new:?}");
+        assert!(new[1].starts_with("Director fallback hold cleared"));
+        assert!(new[2].contains("for build `a`: `lead`"));
+        assert!(new[3].contains("for build `b`: `default`"));
+        assert_eq!(out.notice_ids.len(), 4);
+    }
+
+    #[test]
+    fn clear_all_rolls_back_repo_rows_when_the_build_row_delete_fails() {
+        let (_d, mut board) = temp_board();
+        let a = mk_build(&mut board, "a");
+        board
+            .set_runner_override(&new_override("coder", "codex", None), "user")
+            .unwrap();
+        set_build(&mut board, &a, "lead", partial(None, Some("m"), None));
+        install_hold(&mut board);
+        let rev = board.runner_override_rev("coder").unwrap();
+        let notices = general_system_messages(&board).len();
+        board
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_build_override_delete BEFORE DELETE ON build_runner_overrides
+                 BEGIN SELECT RAISE(ABORT, 'injected build override fault'); END;",
+            )
+            .unwrap();
+        let err = board
+            .clear_runner_overrides(&ClearOverrides::All, "user")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("injected"), "{err:#}");
+        assert_eq!(
+            board.list_runner_overrides(true).unwrap().len(),
+            1,
+            "repo row kept"
+        );
+        assert_eq!(
+            board.list_build_runner_overrides(None, true).unwrap().len(),
+            1
+        );
+        assert_eq!(board.runner_override_rev("coder").unwrap(), rev);
+        assert!(
+            board.director_fallback_hold().unwrap().is_some(),
+            "hold kept"
+        );
+        assert!(wakes_for(&board, "director").is_empty());
+        assert_eq!(general_system_messages(&board).len(), notices);
+    }
+
+    #[test]
+    fn build_scoped_clears_never_touch_repo_rows_revisions_or_the_hold() {
+        let (_d, mut board) = temp_board();
+        let a = mk_build(&mut board, "a");
+        let b = mk_build(&mut board, "b");
+        board
+            .set_runner_override(&new_override("lead", "codex", None), "user")
+            .unwrap();
+        set_build(&mut board, &a, "lead", partial(None, Some("m"), None));
+        set_build(&mut board, &a, "coder", partial(None, Some("m"), None));
+        set_build(&mut board, &b, "lead", partial(None, Some("m"), None));
+        let timer = install_hold(&mut board);
+        let revs = |board: &Board| {
+            (
+                board.runner_override_rev("director").unwrap(),
+                board.runner_override_rev("lead").unwrap(),
+                board.runner_override_rev("coder").unwrap(),
+            )
+        };
+        let before = revs(&board);
+
+        let out = board
+            .clear_runner_overrides(
+                &ClearOverrides::BuildScopes {
+                    build_id: a.clone(),
+                    scopes: vec!["lead".into(), "tester".into()],
+                },
+                "user",
+            )
+            .unwrap();
+        assert_eq!(out.cleared_build.len(), 1);
+        assert!(out.cleared.is_empty() && !out.hold_lifted);
+        assert_eq!(
+            board
+                .list_build_runner_overrides(Some(&a), true)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let out = board
+            .clear_runner_overrides(
+                &ClearOverrides::BuildAll {
+                    build_id: a.clone(),
+                },
+                "user",
+            )
+            .unwrap();
+        assert_eq!(out.cleared_build.len(), 1);
+        assert!(!out.hold_lifted);
+        // Even with no rows left, a build-scoped clear bumps nothing and lifts nothing.
+        let out = board
+            .clear_runner_overrides(
+                &ClearOverrides::BuildAll {
+                    build_id: a.clone(),
+                },
+                "user",
+            )
+            .unwrap();
+        assert!(out.cleared_build.is_empty() && out.notice_ids.is_empty());
+
+        assert_eq!(revs(&board), before);
+        assert_eq!(board.list_runner_overrides(true).unwrap().len(), 1);
+        assert_eq!(
+            board
+                .list_build_runner_overrides(Some(&b), true)
+                .unwrap()
+                .len(),
+            1
+        );
+        let hold = board.director_fallback_hold().unwrap().unwrap();
+        assert_eq!(hold.holder, format!("timer:{timer}"));
+        assert!(
+            board
+                .list_timers(None)
+                .unwrap()
+                .iter()
+                .any(|t| t.id == timer && t.status == "pending")
+        );
+        assert!(wakes_for(&board, "director").is_empty());
+    }
+
+    #[test]
+    fn prune_expires_build_rows_with_notice_and_drops_finished_builds_silently() {
+        let (_d, mut board) = temp_board();
+        let a = mk_build(&mut board, "a");
+        let done = mk_build(&mut board, "done");
+        set_build(&mut board, &a, "coder", partial(None, Some("m"), None));
+        set_build(&mut board, &a, "lead", partial(None, Some("m"), None));
+        set_build(&mut board, &done, "lead", partial(None, Some("m"), None));
+        board
+            .conn()
+            .execute(
+                "UPDATE build_runner_overrides SET expires_at = '2020-01-01T00:00:00+00:00'
+                 WHERE build_id = ?1 AND scope = 'coder'",
+                params![a],
+            )
+            .unwrap();
+        board
+            .conn()
+            .execute(
+                "UPDATE build_runner_overrides SET expires_at = '2020-01-01T00:00:00+00:00'
+                 WHERE build_id = ?1",
+                params![done],
+            )
+            .unwrap();
+        board
+            .conn()
+            .execute(
+                "UPDATE builds SET status = 'merged' WHERE id = ?1",
+                params![done],
+            )
+            .unwrap();
+        assert_eq!(
+            board
+                .list_build_runner_overrides(None, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        let before = general_system_messages(&board).len();
+        board.prune_expired_runner_overrides().unwrap();
+        let rows = board.list_build_runner_overrides(None, true).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].build.as_str(), rows[0].scope.as_str()),
+            ("a", "lead")
+        );
+        let new = general_system_messages(&board)[before..].to_vec();
+        assert_eq!(
+            new.len(),
+            1,
+            "finished-build rows are dropped silently: {new:?}"
+        );
+        assert!(new[0].starts_with("Runner override expired for build `a`: `coder`"));
+    }
+
+    #[test]
+    fn active_spawn_overrides_lists_queued_and_running_jobs_with_their_turns() {
+        let (_d, mut board) = temp_board();
+        let a = mk_build(&mut board, "a");
+        let b = mk_build(&mut board, "b");
+        let req = partial(None, Some("m2"), None);
+        let queued = board
+            .enqueue_specialist_job_with_lineage(
+                &a,
+                "coder",
+                None,
+                "p",
+                true,
+                false,
+                None,
+                false,
+                Some(&req),
+            )
+            .unwrap();
+        let plain = board
+            .enqueue_specialist_job(&a, "tester", None, "p", false, false)
+            .unwrap();
+        let other = board
+            .enqueue_specialist_job_with_lineage(
+                &b,
+                "coder",
+                None,
+                "p",
+                true,
+                false,
+                None,
+                false,
+                Some(&req),
+            )
+            .unwrap();
+        assert_eq!(queued.spawn_override.as_ref(), Some(&req));
+        assert_eq!(plain.spawn_override, None);
+        // `other` is running with a launched turn.
+        let cfg = cfg_runner("claude", None);
+        board
+            .begin_turn_launch(&LaunchRequest {
+                turn_id: "t_other",
+                actor: "coder:b",
+                build_id: Some(&b),
+                target: RunnerTarget::build("coder", &b, Some(&req)),
+                transcript_rel: "runs/t.log",
+                config_runner: &cfg,
+            })
+            .unwrap();
+        board
+            .conn()
+            .execute(
+                "UPDATE specialist_jobs SET status = 'running', turn_id = 't_other' WHERE id = ?1",
+                params![other.id],
+            )
+            .unwrap();
+
+        let all = board.list_active_spawn_overrides(None).unwrap();
+        assert_eq!(
+            all.iter().map(|x| x.job.id.as_str()).collect::<Vec<_>>(),
+            vec![queued.id.as_str(), other.id.as_str()]
+        );
+        assert!(all[0].turn.is_none());
+        let running = all[1].turn.as_ref().unwrap();
+        assert_eq!(running.model.as_deref(), Some("m2"));
+        assert_eq!(running.runner_args, vec!["--cfg".to_string()]);
+        let only_a = board.list_active_spawn_overrides(Some(&a)).unwrap();
+        assert_eq!(only_a.len(), 1);
+        assert_eq!(only_a[0].build.slug, "a");
+
+        board
+            .conn()
+            .execute(
+                "UPDATE specialist_jobs SET status = 'completed' WHERE id = ?1",
+                params![queued.id],
+            )
+            .unwrap();
+        assert!(
+            board
+                .list_active_spawn_overrides(Some(&a))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// The pre-change shape of `specialist_jobs` / `turn_runs` (no `spawn_override`, no
+    /// `runner_args` / `override_layers`) and no `build_runner_overrides` table.
+    #[test]
+    fn pre_change_db_gains_build_overrides_table_and_columns_idempotently() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("pre.db");
+        {
+            let mut board = Board::open_and_init(&db).unwrap();
+            let a = mk_build(&mut board, "a");
+            board
+                .enqueue_specialist_job(&a, "coder", None, "keep me", true, false)
+                .unwrap();
+            board
+                .start_turn_run(Some("t_old"), "coder:a", Some(&a), "claude", None, None)
+                .unwrap();
+            board
+                .conn()
+                .execute_batch(
+                    "DROP TABLE build_runner_overrides;
+                     ALTER TABLE specialist_jobs DROP COLUMN spawn_override;
+                     ALTER TABLE turn_runs DROP COLUMN runner_args;
+                     ALTER TABLE turn_runs DROP COLUMN override_layers;",
+                )
+                .unwrap();
+            assert!(!Board::schema_is_current(board.conn()).unwrap());
+        }
+        for _ in 0..2 {
+            let board = Board::open_and_init(&db).unwrap();
+            assert!(Board::schema_is_current(board.conn()).unwrap());
+            let jobs = board.list_specialist_jobs(None, None).unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].prompt, "keep me");
+            assert_eq!(jobs[0].spawn_override, None);
+            let t = board.get_turn_run("t_old").unwrap().unwrap();
+            assert!(t.runner_args.is_empty() && t.override_layers.is_none());
+            assert!(
+                board
+                    .list_build_runner_overrides(None, true)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Each missing piece on its own makes the schema stale.
+        for ddl in [
+            "DROP TABLE build_runner_overrides",
+            "ALTER TABLE specialist_jobs DROP COLUMN spawn_override",
+            "ALTER TABLE turn_runs DROP COLUMN override_layers",
+        ] {
+            let board = Board::open_and_init(&db).unwrap();
+            board.conn().execute_batch(ddl).unwrap();
+            assert!(!Board::schema_is_current(board.conn()).unwrap(), "{ddl}");
+            drop(board);
+            assert!(Board::schema_is_current(Board::open_and_init(&db).unwrap().conn()).unwrap());
+        }
+    }
+
+    /// R8 older-reader smoke test: frozen, test-local copies of the **pre-change** reader
+    /// projections must still read a DB this binary migrated and wrote (named-column reads
+    /// ignore the new columns, and nothing the old readers select was renamed or dropped).
+    #[test]
+    fn pre_change_readers_tolerate_the_new_table_and_columns() {
+        fn old_row_to_specialist_job(row: &Row<'_>) -> rusqlite::Result<SpecialistJob> {
+            let write_access: i64 = row.get("write_access")?;
+            Ok(SpecialistJob {
+                id: row.get("id")?,
+                build_id: row.get("build_id")?,
+                role: row.get("role")?,
+                thread_id: row.get("thread_id")?,
+                prompt: row.get("prompt")?,
+                write_access: write_access != 0,
+                status: row.get("status")?,
+                exit_code: row.get("exit_code")?,
+                transcript_path: row.get("transcript_path")?,
+                result_summary: row.get("result_summary")?,
+                created_at: row.get("created_at")?,
+                started_at: row.get("started_at")?,
+                ended_at: row.get("ended_at")?,
+                turn_id: row.get("turn_id")?,
+                retry_of_job_id: row.get("retry_of_job_id")?,
+                retry_mode: row.get("retry_mode")?,
+                resume_of_job_id: row.get("resume_of_job_id")?,
+                assignment_updated: row.get::<_, i64>("assignment_updated")? != 0,
+                ..SpecialistJob::default()
+            })
+        }
+        fn old_row_to_turn_run(row: &Row<'_>) -> rusqlite::Result<TurnRun> {
+            Ok(TurnRun {
+                id: row.get("id")?,
+                actor: row.get("actor")?,
+                build_id: row.get("build_id")?,
+                runner: row.get("runner")?,
+                model: row.get("model")?,
+                started_at: row.get("started_at")?,
+                ended_at: row.get("ended_at")?,
+                exit_code: row.get("exit_code")?,
+                duration_ms: row.get("duration_ms")?,
+                transcript_path: row.get("transcript_path")?,
+                input_tokens: row.get("input_tokens")?,
+                output_tokens: row.get("output_tokens")?,
+                cached_tokens: row.get("cached_tokens")?,
+                total_tokens: row.get("total_tokens")?,
+                override_scope: row.get("override_scope")?,
+                director_launch: row.get("director_launch")?,
+                outcome: row.get("outcome")?,
+                outcome_cause: row.get("outcome_cause")?,
+                runner_session_id: row.get("runner_session_id")?,
+                session_source: row.get("session_source")?,
+                resumed_from_turn_id: row.get("resumed_from_turn_id")?,
+                prompt_delivery: row.get("prompt_delivery")?,
+                supervisor_holder: row.get("supervisor_holder")?,
+                lease_holder: row.get("lease_holder")?,
+                proc_pgid: row.get("proc_pgid")?,
+                proc_starttime: row.get("proc_starttime")?,
+                proc_boot_id: row.get("proc_boot_id")?,
+                reconcile_hold: row.get("reconcile_hold")?,
+                reconcile_note: row.get("reconcile_note")?,
+                ..TurnRun::default()
+            })
+        }
+
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("new.db");
+        let (job_id, a) = {
+            let mut board = Board::open_and_init(&db).unwrap();
+            let a = mk_build(&mut board, "a");
+            set_build(&mut board, &a, "coder", partial(None, Some("m2"), None));
+            board
+                .set_runner_override(&new_override("lead", "codex", None), "user")
+                .unwrap();
+            let req = partial(Some("codex"), None, Some(&["-q"]));
+            let job = board
+                .enqueue_specialist_job_with_lineage(
+                    &a,
+                    "coder",
+                    None,
+                    "p",
+                    true,
+                    false,
+                    None,
+                    false,
+                    Some(&req),
+                )
+                .unwrap();
+            let cfg = cfg_runner("claude", None);
+            board
+                .begin_turn_launch(&LaunchRequest {
+                    turn_id: "t_new",
+                    actor: "coder:a",
+                    build_id: Some(&a),
+                    target: RunnerTarget::build("coder", &a, Some(&req)),
+                    transcript_rel: "runs/t.log",
+                    config_runner: &cfg,
+                })
+                .unwrap();
+            (job.id, a)
+        };
+        // An older binary opens without this binary's migration.
+        let old = Board::open(&db).unwrap();
+        let job = old
+            .conn()
+            .query_row(
+                "SELECT * FROM specialist_jobs WHERE id = ?1",
+                params![job_id],
+                old_row_to_specialist_job,
+            )
+            .unwrap();
+        assert_eq!(
+            (job.role.as_str(), job.build_id.as_str()),
+            ("coder", a.as_str())
+        );
+        let turn = old
+            .conn()
+            .query_row(
+                "SELECT * FROM turn_runs WHERE id = 't_new'",
+                [],
+                old_row_to_turn_run,
+            )
+            .unwrap();
+        assert_eq!(turn.runner, "codex");
+        assert_eq!(turn.override_scope, None);
+        let repo_rows: Vec<RunnerOverride> = {
+            let mut stmt = old
+                .conn()
+                .prepare("SELECT * FROM runner_overrides ORDER BY scope ASC")
+                .unwrap();
+            stmt.query_map([], row_to_runner_override)
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            repo_rows.len(),
+            1,
+            "per-build rows never appear in runner_overrides"
         );
     }
 }

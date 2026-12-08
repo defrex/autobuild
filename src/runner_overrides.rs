@@ -858,4 +858,207 @@ mod tests {
             "Director fallback hold until 2026-01-01T00:30:00+00:00 (timer tmr_1), retry in 30m"
         );
     }
+
+    fn base() -> ResolvedRoleRunner {
+        ResolvedRoleRunner {
+            runner: "claude".into(),
+            model: Some("m1".into()),
+            args: vec!["--cfg".into()],
+        }
+    }
+
+    fn p(
+        runner: Option<&str>,
+        model: Option<&str>,
+        args: Option<&[&str]>,
+    ) -> PartialRunnerOverride {
+        PartialRunnerOverride {
+            runner: runner.map(str::to_string),
+            model: model.map(str::to_string),
+            args: args.map(|a| a.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    fn rr(runner: &str, model: Option<&str>, args: &[&str]) -> ResolvedRoleRunner {
+        ResolvedRoleRunner {
+            runner: runner.into(),
+            model: model.map(str::to_string),
+            args: args.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn apply_partial_matrix_keeps_or_drops_inherited_fields() {
+        let b = base();
+        // No flags: unchanged.
+        assert_eq!(apply_partial(&b, &PartialRunnerOverride::default()), b);
+        // `--model` only keeps the runner and args.
+        assert_eq!(
+            apply_partial(&b, &p(None, Some("m2"), None)),
+            rr("claude", Some("m2"), &["--cfg"])
+        );
+        // Same `--runner`, no args: keeps model and args.
+        assert_eq!(apply_partial(&b, &p(Some("claude"), None, None)), b);
+        // Same `--runner` + `--arg`: args replace (never append); model kept.
+        assert_eq!(
+            apply_partial(&b, &p(Some("claude"), None, Some(&["-x"]))),
+            rr("claude", Some("m1"), &["-x"])
+        );
+        // `--arg` only: replaces args on the same runner.
+        assert_eq!(
+            apply_partial(&b, &p(None, None, Some(&["-y", "-z"]))),
+            rr("claude", Some("m1"), &["-y", "-z"])
+        );
+        // Different `--runner`: drops inherited model and args.
+        assert_eq!(
+            apply_partial(&b, &p(Some("codex"), None, None)),
+            rr("codex", None, &[])
+        );
+        // Different `--runner` + `--model` / `--arg`: only those apply.
+        assert_eq!(
+            apply_partial(&b, &p(Some("codex"), Some("gpt"), Some(&["-q"]))),
+            rr("codex", Some("gpt"), &["-q"])
+        );
+        // An empty `--arg ""` is one empty argv element, not a clear.
+        assert_eq!(
+            apply_partial(&b, &p(None, None, Some(&[""]))).args,
+            vec![String::new()]
+        );
+    }
+
+    #[test]
+    fn partial_override_flags_validation_and_description() {
+        assert_eq!(PartialRunnerOverride::from_flags(None, None, &[]), None);
+        let o =
+            PartialRunnerOverride::from_flags(Some("codex"), Some("gpt"), &["-q".into()]).unwrap();
+        assert_eq!(o, p(Some("codex"), Some("gpt"), Some(&["-q"])));
+        assert_eq!(o.describe(), r#"runner `codex` model `gpt` args ["-q"]"#);
+        assert_eq!(p(None, Some("m"), None).describe(), "model `m`");
+        o.validate().unwrap();
+        p(Some("sh:echo hi"), None, None).validate().unwrap();
+        for bad in [
+            PartialRunnerOverride::default(),
+            p(Some("bogus"), None, None),
+            p(Some("sh:"), None, None),
+            p(None, Some(" "), None),
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        // Compact JSON (absent fields omitted) round-trips.
+        let json = serde_json::to_string(&p(None, Some("m"), None)).unwrap();
+        assert_eq!(json, r#"{"model":"m"}"#);
+        assert_eq!(
+            serde_json::from_str::<PartialRunnerOverride>(&json).unwrap(),
+            p(None, Some("m"), None)
+        );
+    }
+
+    #[test]
+    fn build_scopes_exclude_the_director() {
+        assert!(validate_build_override_scope("default").is_ok());
+        assert!(validate_build_override_scope("lead").is_ok());
+        assert!(validate_build_override_scope("coder").is_ok());
+        let err = validate_build_override_scope("director").unwrap_err();
+        assert!(err.to_string().contains("repo-wide"), "{err}");
+        assert!(validate_build_override_scope("bogus").is_err());
+        assert!(!build_override_scopes().contains(&"director"));
+    }
+
+    #[test]
+    fn layers_round_trip_and_label_provenance() {
+        let layers = OverrideLayers {
+            v: OVERRIDE_LAYERS_VERSION,
+            build: vec!["default".into(), "coder".into()],
+            spawn: Some(p(None, Some("m2"), None)),
+        };
+        let json = layers.to_json();
+        assert_eq!(
+            json,
+            r#"{"v":1,"build":["default","coder"],"spawn":{"model":"m2"}}"#
+        );
+        assert_eq!(OverrideLayers::parse(&json), Some(layers.clone()));
+        assert_eq!(OverrideLayers::parse(r#"{"v":2,"build":[]}"#), None);
+        assert_eq!(OverrideLayers::parse("not json"), None);
+        assert_eq!(
+            override_label(Some("default"), Some(&layers)).as_deref(),
+            Some("spawn ← build coder ← build default ← repo default")
+        );
+        assert_eq!(
+            override_label(Some("coder"), None).as_deref(),
+            Some("repo coder")
+        );
+        assert_eq!(override_label(None, None), None);
+    }
+
+    #[test]
+    fn build_and_job_lines_and_compact_items() {
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let row = BuildRunnerOverride {
+            build: "foo".into(),
+            build_id: "bld_1".into(),
+            scope: "coder".into(),
+            runner: None,
+            model: Some("m2".into()),
+            args: None,
+            expires_at: Some("2026-01-01T02:00:00+00:00".into()),
+            set_by: "director".into(),
+            reason: "cheaper".into(),
+            created_at: "2026-01-01T00:00:00+00:00".into(),
+        };
+        assert_eq!(
+            format_build_override_line(&row, now),
+            "foo/coder → model `m2` (set by `director`, expires in 2h00m) — cheaper"
+        );
+        let job = JobRunnerOverride {
+            build: "foo".into(),
+            build_id: "bld_1".into(),
+            role: "tester".into(),
+            job_id: "job_1".into(),
+            status: "queued".into(),
+            requested: p(Some("codex"), None, None),
+            effective: EffectiveFacts {
+                source: EffectiveSource::Preview,
+                turn_id: None,
+                runner: "codex".into(),
+                model: None,
+                args: vec![],
+                override_scope: None,
+                layers: Some(OverrideLayers {
+                    v: 1,
+                    build: vec![],
+                    spawn: Some(p(Some("codex"), None, None)),
+                }),
+            },
+        };
+        assert_eq!(
+            format_job_override_line(&job),
+            "foo/tester job_1 [queued] requested runner `codex`; would resolve now: `codex` (spawn)"
+        );
+        let mut launched = job.clone();
+        launched.status = "running".into();
+        launched.effective.source = EffectiveSource::Launch;
+        launched.effective.turn_id = Some("trn_1".into());
+        assert!(
+            format_job_override_line(&launched)
+                .contains("[running] requested runner `codex`; launched `codex`")
+        );
+        let items = compact_build_override_items(
+            &[row],
+            &[SpawnOverrideItem {
+                build: "foo".into(),
+                role: "coder".into(),
+                job_id: "job_2".into(),
+                requested: p(None, Some("m3"), None),
+            }],
+            now,
+        );
+        assert_eq!(items, vec!["foo/coder→m2 2h00m", "foo/coder job→m3"]);
+        // JSON entries are discriminated by `kind`.
+        let v = serde_json::to_value(RunnerListEntry::Job(job)).unwrap();
+        assert_eq!(v["kind"], "job");
+        assert_eq!(v["override"]["runner"], "codex");
+        assert_eq!(v["effective"]["source"], "preview");
+    }
 }
