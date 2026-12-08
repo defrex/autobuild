@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,8 @@ pub enum HookOutcome {
     Failed { reason: String, tail: String },
     /// A stop was requested: neither success nor failure.
     Cancelled,
+    /// The supervisor lease was lost (the fence flag was set): neither success nor failure.
+    Fenced,
 }
 
 fn open_log(path: &Path) -> std::io::Result<(File, u64)> {
@@ -164,16 +167,28 @@ pub(crate) fn configure_env(cmd: &mut Command, spec: &HookCommandSpec<'_>) {
 }
 
 /// Runs `sh -lc <command>` in the repo root in its own process group, writing `input` to its
-/// stdin, until it exits, `deadline` passes (TERM, grace, KILL) or `stop` is set (same, then
-/// [`HookOutcome::Cancelled`]). The group is killed after the leader exits.
+/// stdin, until it exits, `deadline` passes (TERM, grace, KILL), `stop` is set (same, then
+/// [`HookOutcome::Cancelled`]) or `fence` is set (same, then [`HookOutcome::Fenced`]). Stop and
+/// fence are checked every poll slice, independently of whoever sets them. The group is killed
+/// after the leader exits.
 pub fn run_hook_command(
     spec: &HookCommandSpec<'_>,
     input: &[u8],
     deadline: Instant,
     stop: &StopToken,
+    fence: &AtomicBool,
 ) -> HookOutcome {
-    if stop.is_set() {
-        return HookOutcome::Cancelled;
+    let interrupted = || {
+        if stop.is_set() {
+            Some(HookOutcome::Cancelled)
+        } else if fence.load(Ordering::SeqCst) {
+            Some(HookOutcome::Fenced)
+        } else {
+            None
+        }
+    };
+    if let Some(out) = interrupted() {
+        return out;
     }
     let (log, log_start) = match open_log(spec.log_path) {
         Ok(v) => v,
@@ -240,17 +255,17 @@ pub fn run_hook_command(
         if let LeaderState::Exited(code) = group.peek_exit() {
             break code;
         }
-        // 3. Stop / deadline.
-        if stop.is_set() {
+        // 3. Stop / fence / deadline.
+        if let Some(out) = interrupted() {
             drop(stdin.take());
             group.term_kill_and_reap(grace_for(spec, stop));
-            return HookOutcome::Cancelled;
+            return out;
         }
         if Instant::now() >= deadline {
             drop(stdin.take());
             group.term_kill_and_reap(grace_for(spec, stop));
-            if stop.is_set() {
-                return HookOutcome::Cancelled;
+            if let Some(out) = interrupted() {
+                return out;
             }
             return failed("timed out".to_string());
         }

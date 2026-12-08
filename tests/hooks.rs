@@ -397,3 +397,49 @@ fn shutdown_kills_in_flight_hooks_and_ignores_escaped_descendants() {
     // Not delivered: the next supervisor redelivers it.
     assert_eq!(repo.cursor("busy").unwrap().1, ev - 1);
 }
+
+/// A started supervisor (not running its loop) whose `busy` hook has a command in flight.
+fn supervisor_with_a_busy_hook(repo: &Repo) -> (Supervisor, i64, i32) {
+    let leader = repo.side("leader.pid");
+    let began = repo.side("began");
+    repo.set_hooks(&format!(
+        "\n[hooks.busy]\ncommand = \"echo $$ > {}; touch {}; sleep 1000\"\nevents = [\"message.general\"]\ntimeout_seconds = 600\n",
+        leader.display(),
+        began.display()
+    ));
+    let mut sup = Supervisor::new(repo.root.clone(), Config::load(&repo.root).unwrap());
+    sup.startup().unwrap();
+    wait_until("cursor", LIMIT, || {
+        sup.tick_once().unwrap();
+        repo.cursor("busy").is_some()
+    });
+    let ev = repo.post("work");
+    // No further ticks: the worker delivers on its own.
+    wait_until("hook began", LIMIT, || began.exists());
+    let pid: i32 = fs::read_to_string(&leader).unwrap().trim().parse().unwrap();
+    assert!(alive(pid));
+    (sup, ev, pid)
+}
+
+#[test]
+fn dropping_the_supervisor_without_a_drain_stops_in_flight_hooks() {
+    let repo = Repo::new("");
+    let (sup, ev, leader) = supervisor_with_a_busy_hook(&repo);
+    let t0 = Instant::now();
+    drop(sup);
+    assert!(t0.elapsed() < Duration::from_secs(5), "drop blocked");
+    wait_until("hook killed", Duration::from_secs(5), || !alive(leader));
+    assert_eq!(repo.cursor("busy").unwrap().1, ev - 1, "not delivered");
+}
+
+#[test]
+fn lease_loss_kills_an_in_flight_hook_without_a_tick_or_drain() {
+    let repo = Repo::new("");
+    let (sup, ev, leader) = supervisor_with_a_busy_hook(&repo);
+    // The lease keeper's flag alone (no tick, no drain, no stop request) ends the run.
+    sup.fenced_flag_for_tests()
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    wait_until("hook killed", Duration::from_secs(5), || !alive(leader));
+    assert_eq!(repo.cursor("busy").unwrap().1, ev - 1, "not delivered");
+    drop(sup);
+}

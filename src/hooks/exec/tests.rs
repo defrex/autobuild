@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -110,6 +110,17 @@ fn run_in_thread(
     timeout: Duration,
     stop: StopToken,
 ) -> thread::JoinHandle<HookOutcome> {
+    run_in_thread_fenced(fx, command, input, timeout, stop, Arc::default())
+}
+
+fn run_in_thread_fenced(
+    fx: &Fixture,
+    command: String,
+    input: Vec<u8>,
+    timeout: Duration,
+    stop: StopToken,
+    fence: Arc<AtomicBool>,
+) -> thread::JoinHandle<HookOutcome> {
     let root = fx.root().to_path_buf();
     let log = fx.log.clone();
     thread::spawn(move || {
@@ -121,7 +132,7 @@ fn run_in_thread(
             event: "build.merged",
             term_grace: GRACE,
         };
-        run_hook_command(&spec, &input, Instant::now() + timeout, &stop)
+        run_hook_command(&spec, &input, Instant::now() + timeout, &stop, &fence)
     })
 }
 
@@ -162,6 +173,7 @@ fn success_feeds_stdin_env_and_cwd() {
         b"{\"v\":1}\n",
         Instant::now() + Duration::from_secs(10),
         &StopToken::new(),
+        &AtomicBool::new(false),
     );
     assert_eq!(out, HookOutcome::Success);
     assert_eq!(
@@ -220,6 +232,7 @@ fn non_zero_exit_fails_with_the_log_tail() {
         b"",
         Instant::now() + Duration::from_secs(10),
         &StopToken::new(),
+        &AtomicBool::new(false),
     );
     let HookOutcome::Failed { reason, tail } = out else {
         panic!("{out:?}");
@@ -242,6 +255,7 @@ fn oversized_log_is_truncated_at_delivery_start() {
         b"",
         Instant::now() + Duration::from_secs(10),
         &StopToken::new(),
+        &AtomicBool::new(false),
     );
     assert_eq!(out, HookOutcome::Success);
     assert_eq!(std::fs::read_to_string(&fx.log).unwrap(), "fresh\n");
@@ -259,6 +273,7 @@ fn spawn_error_fails() {
         b"",
         Instant::now() + Duration::from_secs(5),
         &StopToken::new(),
+        &AtomicBool::new(false),
     );
     assert!(
         matches!(&out, HookOutcome::Failed { reason, .. } if reason.starts_with("spawn failed")),
@@ -357,6 +372,49 @@ fn stop_mid_run_cancels_and_kills_the_group() {
     let out = join_within(h, start, Duration::from_millis(50) + GRACE + SLACK);
     assert_eq!(out, HookOutcome::Cancelled);
     assert!(wait_dead(leader, Duration::from_secs(1)));
+}
+
+#[test]
+fn fence_mid_run_kills_the_group_without_a_stop() {
+    let fx = Fixture::new();
+    let guard = PidGuard::default();
+    let stop = StopToken::new();
+    let fence = Arc::new(AtomicBool::new(false));
+    let h = run_in_thread_fenced(
+        &fx,
+        "echo $$ > leader; sleep 1000 & echo $! > grandchild; sleep 1000".to_string(),
+        Vec::new(),
+        Duration::from_secs(60),
+        stop.clone(),
+        fence.clone(),
+    );
+    let leader = read_pid(&fx.root().join("leader"), Duration::from_secs(5));
+    let gc = read_pid(&fx.root().join("grandchild"), Duration::from_secs(5));
+    guard.record(gc);
+    let start = Instant::now();
+    fence.store(true, Ordering::SeqCst);
+    let out = join_within(h, start, Duration::from_millis(50) + GRACE + SLACK);
+    assert_eq!(out, HookOutcome::Fenced);
+    assert!(!stop.is_set(), "the fence alone ended the run");
+    assert!(wait_dead(leader, Duration::from_secs(1)));
+    assert!(
+        wait_dead(gc, Duration::from_secs(1)),
+        "grandchild {gc} survived"
+    );
+}
+
+#[test]
+fn fence_set_before_the_run_spawns_nothing() {
+    let fx = Fixture::new();
+    let out = run_hook_command(
+        &fx.spec("touch ran"),
+        b"",
+        Instant::now() + Duration::from_secs(10),
+        &StopToken::new(),
+        &AtomicBool::new(true),
+    );
+    assert_eq!(out, HookOutcome::Fenced);
+    assert!(!fx.root().join("ran").exists());
 }
 
 #[test]

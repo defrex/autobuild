@@ -770,3 +770,99 @@ fn fencing_stops_the_worker() {
     assert_eq!(h.join().unwrap().reason, ExitReason::Fenced);
     let _ = Utc::now();
 }
+
+/// Alive = exists and is not a zombie.
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks existence.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rfind(')')
+            .and_then(|i| stat[i + 1..].split_whitespace().next())
+            != Some("Z")
+    })
+}
+
+/// SIGKILLs the recorded process groups when dropped, so a failed assertion leaks nothing.
+struct KillGroupOnDrop(i32);
+
+impl Drop for KillGroupOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: plain kill(2) on a recorded test process group.
+        unsafe {
+            libc::kill(-self.0, libc::SIGKILL);
+        }
+    }
+}
+
+fn read_pid(path: &Path) -> i32 {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn fencing_mid_run_kills_the_command_and_a_restart_redelivers() {
+    let hx = Harness::new();
+    std::fs::write(hx.path("slow"), "").unwrap();
+    // The first run (while `slow` exists) blocks with a grandchild in its group; a redelivery
+    // succeeds at once.
+    let cfg = hook(
+        "cat >> got.jsonl; if [ -f slow ]; then rm slow; echo $$ > leader; \
+         sleep 1000 & echo $! > gc; touch running; sleep 1000; fi",
+        Some(&["message.general"]),
+    );
+    let (stop, h) = hx.spawn("h", cfg.clone(), HookTiming::fast(), system());
+    wait_until("cursor", Duration::from_secs(5), || {
+        hx.cursor("h").is_some()
+    });
+    let before = hx.cursor("h").unwrap();
+    let ev = hx.post("general", "x");
+    wait_until("command in flight", Duration::from_secs(5), || {
+        hx.path("running").exists()
+    });
+    let leader = read_pid(&hx.path("leader"));
+    let gc = read_pid(&hx.path("gc"));
+    // The hook runs in its own group led by `leader`; the grandchild stays in it.
+    let _guard = KillGroupOnDrop(leader);
+    assert!(alive(leader) && alive(gc));
+
+    // Fence only: nobody requests the stop token.
+    let start = Instant::now();
+    hx.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let bound = HookTiming::fast().term_grace + Duration::from_millis(1500);
+    while !h.is_finished() {
+        assert!(
+            start.elapsed() < bound,
+            "fenced worker kept running its command"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(h.join().unwrap().reason, ExitReason::Fenced);
+    assert!(!stop.is_set(), "the fence alone ended the run");
+    assert!(!alive(leader), "leader {leader} survived the fence");
+    wait_until("grandchild killed", Duration::from_secs(1), || !alive(gc));
+
+    // Neither success nor failure was recorded: the cursor did not move.
+    let c = hx.cursor("h").unwrap();
+    assert_eq!(c.last_event_id, before.last_event_id);
+    assert!(c.last_event_id < ev);
+    assert_eq!(c.delivered, 0);
+    assert_eq!(c.attempts, 0);
+    assert!(c.failing_since.is_none());
+
+    // The successor supervisor's worker redelivers the same event.
+    hx.fenced.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (stop, h) = hx.spawn("h", cfg, HookTiming::fast(), system());
+    wait_until("redelivered", Duration::from_secs(10), || {
+        hx.cursor("h").unwrap().last_event_id == ev
+    });
+    let got = lines(&hx.path("got.jsonl"));
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0]["seq"], ev);
+    assert_eq!(got[1]["seq"], ev);
+    assert_eq!(stop_and_join(&stop, h).reason, ExitReason::Stopped);
+}

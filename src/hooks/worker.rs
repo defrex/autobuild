@@ -362,7 +362,7 @@ impl Worker {
                 };
                 let deadline =
                     Instant::now() + Duration::from_secs(self.p.cfg.timeout_seconds.max(1));
-                match run_hook_command(&spec, &line, deadline, &self.p.stop) {
+                match run_hook_command(&spec, &line, deadline, &self.p.stop, &self.p.fenced) {
                     HookOutcome::Success => {
                         let id = ev.id;
                         let w = self.db_retry(&mut board, "recording a delivery", |b| {
@@ -428,6 +428,11 @@ impl Worker {
                         break;
                     }
                     HookOutcome::Cancelled => return Err(ExitReason::Stopped),
+                    // Lease lost mid-run: the cursor stays put, so the successor redelivers.
+                    HookOutcome::Fenced => {
+                        self.log("supervisor lease lost; cancelled the in-flight delivery");
+                        return Err(ExitReason::Fenced);
+                    }
                 }
                 if let Some(r) = self.stopped() {
                     return Err(r);
