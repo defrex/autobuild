@@ -4790,6 +4790,194 @@ mod tests {
         assert_eq!(buf.cell(pos).unwrap().fg, Color::Yellow);
     }
 
+    fn build_override_row(
+        slug: &str,
+        scope: &str,
+        model: &str,
+    ) -> crate::board::BuildRunnerOverride {
+        crate::board::BuildRunnerOverride {
+            build: slug.to_string(),
+            build_id: format!("bld_{slug}"),
+            scope: scope.to_string(),
+            runner: None,
+            model: Some(model.to_string()),
+            args: None,
+            expires_at: None,
+            set_by: "director".to_string(),
+            reason: String::new(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    fn spawn_override_item(
+        slug: &str,
+        role: &str,
+        model: &str,
+    ) -> crate::runner_overrides::SpawnOverrideItem {
+        crate::runner_overrides::SpawnOverrideItem {
+            build: slug.to_string(),
+            role: role.to_string(),
+            job_id: format!("job_{slug}_{role}"),
+            requested: crate::runner_overrides::PartialRunnerOverride {
+                model: Some(model.to_string()),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Per-build rows + per-spawn jobs on builds `a` (ticket `T-1`) and sibling `c` (no ticket).
+    fn app_with_build_overrides() -> App {
+        let mut app = App::new(None);
+        let mut a = sample_build("a", "active", "coding", None, None, "none");
+        a.ticket_id = Some("T-1".to_string());
+        let c = sample_build("c", "active", "coding", None, None, "none");
+        app.builds = vec![a, c];
+        app.build_runner_overrides = vec![
+            build_override_row("a", "default", "bm"),
+            build_override_row("c", "default", "cx-sibling"),
+        ];
+        app.spawn_runner_overrides = vec![
+            spawn_override_item("a", "coder", "jm"),
+            spawn_override_item("c", "tester", "cjob-sibling"),
+        ];
+        app
+    }
+
+    #[test]
+    fn build_channel_pinned_shows_only_its_own_build_overrides() {
+        let mut app = app_with_build_overrides();
+        app.feeds_open = true;
+        app.selected_feed = FeedLoadTarget::Channel("build-a".to_string());
+        app.loaded_channel_id = Some("build-a".to_string());
+        app.loaded_channel_build = app.builds.iter().find(|b| b.slug == "a").cloned();
+        app.loaded_channel_messages = vec![make_message("Hello")];
+
+        // No pinned summary: the override line alone opens the Pinned pane.
+        let buf = render_app_buffer(&app, 160, 32);
+        let text = buffer_to_string(&buf);
+        assert!(text.contains("Pinned"), "missing Pinned pane:\n{text}");
+        assert!(
+            text.contains("overrides: default→bm · coder job→jm"),
+            "build-scoped summary drops the build prefix:\n{text}"
+        );
+        assert!(
+            !text.contains("cx-sibling") && !text.contains("cjob-sibling"),
+            "sibling build overrides leak into #build-a:\n{text}"
+        );
+        assert!(
+            !text.contains("a/default") && !text.contains("T-1/"),
+            "{text}"
+        );
+        let pos = find_substring_pos(&buf, "default→bm").unwrap();
+        assert_eq!(buf.cell(pos).unwrap().fg, Color::Yellow);
+
+        // Alongside a pinned summary, both render.
+        app.loaded_channel_pinned_summary = Some("Stage: coding".to_string());
+        let text = buffer_to_string(&render_app_buffer(&app, 160, 32));
+        assert!(
+            text.contains("overrides: default→bm · coder job→jm") && text.contains("Stage: coding"),
+            "{text}"
+        );
+
+        // A build with no overrides of its own shows no override line.
+        app.build_runner_overrides.retain(|o| o.build != "a");
+        app.spawn_runner_overrides.retain(|j| j.build != "a");
+        let text = buffer_to_string(&render_app_buffer(&app, 160, 32));
+        assert!(!text.contains("overrides:"), "{text}");
+    }
+
+    #[test]
+    fn general_pinned_labels_build_overrides_by_ticket_id() {
+        let mut app = app_with_build_overrides();
+        app.director_briefing = Some("FYI\n- all quiet".to_string());
+        app.runner_overrides = vec![crate::board::RunnerOverride {
+            scope: "coder".into(),
+            runner: "codex".into(),
+            model: None,
+            args: Vec::new(),
+            expires_at: None,
+            set_by: "director".into(),
+            reason: String::new(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            source_turn_id: None,
+            activated_at: Some("2026-01-01T00:00:00Z".into()),
+            pending_ttl_seconds: None,
+        }];
+        let expected = "overrides: coder→codex · T-1/default→bm · c/default→cx-sibling · \
+                        T-1/coder job→jm · c/tester job→cjob-sibling";
+
+        // Dashboard briefing.
+        let text = buffer_to_string(&render_app_buffer(&app, 300, 40));
+        assert!(text.contains(expected), "{text}");
+        assert!(
+            !text.contains("a/default"),
+            "ticket ID replaces the slug:\n{text}"
+        );
+
+        // Feeds `#general` Pinned pane.
+        app.feeds_open = true;
+        app.selected_feed = FeedLoadTarget::Channel("general".to_string());
+        app.loaded_channel_id = Some("general".to_string());
+        let text = buffer_to_string(&render_app_buffer(&app, 300, 40));
+        assert!(text.contains(expected), "{text}");
+
+        // Build and spawn layers alone (no repo rows) still surface the line.
+        app.runner_overrides.clear();
+        let text = buffer_to_string(&render_app_buffer(&app, 300, 40));
+        assert!(
+            text.contains("overrides: T-1/default→bm · c/default→cx-sibling"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn agent_view_meta_shows_runner_args_and_override_provenance() {
+        let mut app = App::new(None);
+        app.feeds_open = true;
+        app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
+        app.loaded_agent_turn = Some(TurnRun {
+            id: "turn_1".to_string(),
+            actor: "coder:a".to_string(),
+            build_id: Some("bld_a".to_string()),
+            runner: "codex".to_string(),
+            model: Some("m2".to_string()),
+            started_at: "2026-01-01T12:00:00Z".to_string(),
+            ended_at: Some("2026-01-01T12:00:10Z".to_string()),
+            duration_ms: Some(10_000),
+            override_scope: Some("coder".to_string()),
+            runner_args: vec!["--bcoder".to_string(), "--y z".to_string()],
+            override_layers: Some(crate::runner_overrides::OverrideLayers {
+                v: crate::runner_overrides::OVERRIDE_LAYERS_VERSION,
+                build: vec!["default".to_string(), "coder".to_string()],
+                spawn: Some(crate::runner_overrides::PartialRunnerOverride {
+                    model: Some("m2".to_string()),
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        });
+        let text = buffer_to_string(&render_app_buffer(&app, 200, 32));
+        assert!(
+            text.contains(
+                "runner: codex · model: m2 · args: --bcoder --y z · \
+                 override: spawn ← build coder ← build default ← repo coder"
+            ),
+            "{text}"
+        );
+
+        // A plain config launch shows neither args nor provenance.
+        let turn = app.loaded_agent_turn.as_mut().unwrap();
+        turn.override_scope = None;
+        turn.override_layers = None;
+        turn.runner_args.clear();
+        let text = buffer_to_string(&render_app_buffer(&app, 200, 32));
+        assert!(text.contains("runner: codex · model: m2"), "{text}");
+        assert!(
+            !text.contains("args:") && !text.contains("override:"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn feed_view_renders_single_line_and_multiline_markdown_pinned_summaries() {
         use super::super::data::TuiChannelSummary;

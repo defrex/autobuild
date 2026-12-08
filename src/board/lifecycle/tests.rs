@@ -167,6 +167,12 @@ fn migration_is_idempotent_and_keeps_self_linked_rows() {
             [&j1.id],
         )
         .unwrap();
+    // A populated per-spawn request (runner + model + args) must survive every rebuild (R8).
+    let request = crate::runner_overrides::PartialRunnerOverride {
+        runner: Some("cmd:/bin/true".to_string()),
+        model: Some("m2".to_string()),
+        args: Some(vec!["--x".to_string(), "--y z".to_string()]),
+    };
     let j2 = board
         .enqueue_specialist_job_with_lineage(
             &b.id,
@@ -177,9 +183,10 @@ fn migration_is_idempotent_and_keeps_self_linked_rows() {
             false,
             Some((&j1.id, RetryMode::Resume)),
             false,
-            None,
+            Some(&request),
         )
         .unwrap();
+    assert_eq!(j2.spawn_override.as_ref(), Some(&request));
     let path = dir.path().join("board.db");
     drop(board);
     for _ in 0..2 {
@@ -188,6 +195,7 @@ fn migration_is_idempotent_and_keeps_self_linked_rows() {
         assert_eq!(again.retry_of_job_id.as_deref(), Some(j1.id.as_str()));
         assert_eq!(again.resume_of_job_id.as_deref(), Some(j1.id.as_str()));
         assert_eq!(again.retry_mode.as_deref(), Some("resume"));
+        assert_eq!(again.spawn_override.as_ref(), Some(&request));
     }
     // Forcing a rebuild on an already-upgraded DB keeps the self-linked rows.
     let mut b2 = Board::open(&path).unwrap();
@@ -201,6 +209,18 @@ fn migration_is_idempotent_and_keeps_self_linked_rows() {
     }
     b2.conn().pragma_update(None, "foreign_keys", "ON").unwrap();
     let again = b2.get_specialist_job(&j2.id).unwrap().unwrap();
+    assert_eq!(again.retry_of_job_id.as_deref(), Some(j1.id.as_str()));
+    assert_eq!(again.resume_of_job_id.as_deref(), Some(j1.id.as_str()));
+    assert_eq!(again.retry_mode.as_deref(), Some("resume"));
+    assert_eq!(again.spawn_override.as_ref(), Some(&request));
+    // The un-requested parent stays NULL rather than picking up a stray value.
+    let parent = b2.get_specialist_job(&j1.id).unwrap().unwrap();
+    assert_eq!(parent.spawn_override, None);
+    drop(b2);
+    // And after a reopen through the migrating path.
+    let reopened = Board::open_and_init(&path).unwrap();
+    let again = reopened.get_specialist_job(&j2.id).unwrap().unwrap();
+    assert_eq!(again.spawn_override.as_ref(), Some(&request));
     assert_eq!(again.retry_of_job_id.as_deref(), Some(j1.id.as_str()));
 }
 
