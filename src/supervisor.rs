@@ -22,8 +22,8 @@ use crate::board::{
     build_channel_id, new_turn_id, now_rfc3339, turn_transcript_rel_path,
 };
 use crate::config::{
-    CONFIG_FILE, Config, DirectorMode, ResolvedRoleRunner, TicketsConfig, artifacts_dir,
-    board_db_path, config_warnings_from_bytes,
+    CONFIG_FILE, Config, ConfigSources, DirectorMode, LOCAL_CONFIG_LABEL, ResolvedRoleRunner,
+    TicketsConfig, artifacts_dir, board_db_path, config_warnings_from_sources, local_config_path,
 };
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
@@ -186,12 +186,36 @@ impl SupervisorLogSink {
     }
 }
 
+/// One config file as last observed by the hot-reload check.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ConfigFileState {
-    Unobserved,
+enum FileState {
     Missing,
     Present(Vec<u8>),
-    ReadError,
+    ReadError(String),
+}
+
+impl FileState {
+    fn observe(path: &Path) -> Self {
+        match fs::read(path) {
+            Ok(bytes) => Self::Present(bytes),
+            Err(err) if err.kind() == ErrorKind::NotFound => Self::Missing,
+            Err(err) => Self::ReadError(format!("failed to read {}: {err}", path.display())),
+        }
+    }
+
+    fn bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Present(bytes) => Some(bytes.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Both config layers (`autobuild.toml` and `.autobuild/local.toml`) as last observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigFilesState {
+    base: FileState,
+    local: FileState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,7 +354,8 @@ pub struct Supervisor {
     fenced: Arc<AtomicBool>,
     keeper: Option<LeaseKeeper>,
     ready: bool,
-    last_config_state: ConfigFileState,
+    /// `None` until the first hot-reload check.
+    last_config_state: Option<ConfigFilesState>,
     last_config_error: Option<String>,
     last_config_warnings: Vec<String>,
     log_sink: SupervisorLogSink,
@@ -367,7 +392,7 @@ impl Supervisor {
             fenced: Arc::new(AtomicBool::new(false)),
             keeper: None,
             ready: false,
-            last_config_state: ConfigFileState::Unobserved,
+            last_config_state: None,
             last_config_error: None,
             last_config_warnings: Vec::new(),
             log_sink,
@@ -594,7 +619,7 @@ impl Supervisor {
         let logged = self.last_config_error.as_deref() != Some(msg.as_str());
         if logged {
             self.log_sink.log(format!(
-                "[ab up] warning: failed to reload autobuild.toml (keeping previous config): {msg}"
+                "[ab up] warning: failed to reload config (keeping previous config): {msg}"
             ));
             self.last_config_error = Some(msg.clone());
         }
@@ -614,81 +639,91 @@ impl Supervisor {
         self.last_config_warnings = warnings;
     }
 
+    /// Hot-reloads the layered config (`autobuild.toml` + `.autobuild/local.toml`) when either
+    /// file changed. A read, parse, allowlist or validation failure keeps the last good config;
+    /// defaults apply only when both files are missing.
     fn reload_config_if_changed(&mut self) -> ConfigReloadOutcome {
-        let path = self.repo_root.join(CONFIG_FILE);
-        let was_unobserved = self.last_config_state == ConfigFileState::Unobserved;
+        const UI_RESTART_NOTE: &str =
+            "[ab up] note: [ui] settings changed; restart `ab up` to apply [ui].tui changes";
+        let base_path = self.repo_root.join(CONFIG_FILE);
+        let observed = ConfigFilesState {
+            base: FileState::observe(&base_path),
+            local: FileState::observe(&local_config_path(&self.repo_root)),
+        };
+        let was_unobserved = self.last_config_state.is_none();
+        let read_error =
+            [&observed.base, &observed.local]
+                .into_iter()
+                .find_map(|state| match state {
+                    FileState::ReadError(msg) => Some(msg.clone()),
+                    _ => None,
+                });
+        // Read errors re-check every tick (deduplicated by message) so recovery is noticed.
+        if read_error.is_none() && self.last_config_state.as_ref() == Some(&observed) {
+            return ConfigReloadOutcome::Unchanged;
+        }
+        if let Some(msg) = read_error {
+            self.last_config_state = Some(observed);
+            return self.record_config_error(msg);
+        }
 
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let observed = ConfigFileState::Present(bytes);
-                if !was_unobserved && observed == self.last_config_state {
-                    return ConfigReloadOutcome::Unchanged;
-                }
-                let raw_bytes = match &observed {
-                    ConfigFileState::Present(b) => b.as_slice(),
-                    _ => unreachable!(),
-                };
-                match Config::from_toml_bytes(raw_bytes, &path) {
-                    Ok(new_cfg) => {
-                        let warnings = config_warnings_from_bytes(raw_bytes);
-                        self.last_config_state = observed;
-                        self.last_config_error = None;
-                        if was_unobserved && new_cfg == self.config {
-                            self.log_config_warnings_if_changed(warnings);
-                            return ConfigReloadOutcome::Unchanged;
-                        }
-                        let ui_changed = new_cfg.ui != self.config.ui;
-                        self.config = new_cfg;
-                        self.log_sink.log(format!(
-                            "[ab up] reloaded autobuild.toml (director_mode={:?}, health_check_interval_seconds={}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={}, review_turns_interval={})",
-                            self.config.director.mode,
-                            self.config.director.health_check_interval_seconds,
-                            self.config.runtime.max_concurrent_turns,
-                            self.config.runtime.poll_interval_ms,
-                            self.config.runtime.turn_timeout_seconds,
-                            self.config.runtime.lease_ttl_seconds,
-                            self.config.runtime.review_turns_interval
-                        ));
-                        self.log_config_warnings_if_changed(warnings);
-                        if ui_changed {
-                            self.log_sink.log(
-                                "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply [ui].tui changes",
-                            );
-                        }
-                        ConfigReloadOutcome::Reloaded
-                    }
-                    Err(err) => {
-                        self.last_config_state = observed;
-                        self.record_config_error(format!("{err:#}"))
-                    }
-                }
+        if observed.base == FileState::Missing && observed.local == FileState::Missing {
+            self.last_config_state = Some(observed);
+            self.last_config_error = None;
+            self.last_config_warnings.clear();
+            let defaults = Config::default();
+            if was_unobserved && self.config == defaults {
+                return ConfigReloadOutcome::Unchanged;
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                if self.last_config_state == ConfigFileState::Missing {
-                    return ConfigReloadOutcome::Unchanged;
-                }
-                self.last_config_state = ConfigFileState::Missing;
+            let ui_changed = defaults.ui != self.config.ui;
+            self.config = defaults;
+            self.log_sink
+                .log("[ab up] autobuild.toml removed; reloaded default config");
+            if ui_changed {
+                self.log_sink.log(UI_RESTART_NOTE);
+            }
+            return ConfigReloadOutcome::ReloadedDefault;
+        }
+
+        let sources = ConfigSources {
+            base: observed.base.bytes(),
+            local: observed.local.bytes(),
+        };
+        let has_local = sources.local.is_some();
+        // Remember the observation either way, so unchanged rejected bytes are not re-logged.
+        self.last_config_state = Some(observed);
+        match Config::from_sources_at(&sources, &base_path) {
+            Ok(new_cfg) => {
+                let warnings = config_warnings_from_sources(&sources);
                 self.last_config_error = None;
-                self.last_config_warnings.clear();
-                let defaults = Config::default();
-                if was_unobserved && self.config == defaults {
+                if was_unobserved && new_cfg == self.config {
+                    self.log_config_warnings_if_changed(warnings);
                     return ConfigReloadOutcome::Unchanged;
                 }
-                let ui_changed = defaults.ui != self.config.ui;
-                self.config = defaults;
-                self.log_sink
-                    .log("[ab up] autobuild.toml removed; reloaded default config");
+                let ui_changed = new_cfg.ui != self.config.ui;
+                self.config = new_cfg;
+                let files = if has_local {
+                    format!("{CONFIG_FILE} + {LOCAL_CONFIG_LABEL}")
+                } else {
+                    CONFIG_FILE.to_string()
+                };
+                self.log_sink.log(format!(
+                    "[ab up] reloaded {files} (director_mode={:?}, health_check_interval_seconds={}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={}, review_turns_interval={})",
+                    self.config.director.mode,
+                    self.config.director.health_check_interval_seconds,
+                    self.config.runtime.max_concurrent_turns,
+                    self.config.runtime.poll_interval_ms,
+                    self.config.runtime.turn_timeout_seconds,
+                    self.config.runtime.lease_ttl_seconds,
+                    self.config.runtime.review_turns_interval
+                ));
+                self.log_config_warnings_if_changed(warnings);
                 if ui_changed {
-                    self.log_sink.log(
-                        "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply [ui].tui changes",
-                    );
+                    self.log_sink.log(UI_RESTART_NOTE);
                 }
-                ConfigReloadOutcome::ReloadedDefault
+                ConfigReloadOutcome::Reloaded
             }
-            Err(err) => {
-                self.last_config_state = ConfigFileState::ReadError;
-                self.record_config_error(format!("failed to read {}: {err}", path.display()))
-            }
+            Err(err) => self.record_config_error(format!("{err:#}")),
         }
     }
 
@@ -1043,7 +1078,8 @@ impl Supervisor {
     }
 
     /// Executes one non-blocking supervisor pass:
-    /// 0. Hot-reloads `autobuild.toml` if changed on disk and reconciles the ticket watch worker.
+    /// 0. Hot-reloads `autobuild.toml` + `.autobuild/local.toml` if either changed on disk and
+    ///    reconciles the ticket watch worker.
     /// 1. Fires due Timers into Wakes.
     ///    Then (1c) enqueues the periodic Director `health_check` wake when due (ADR 016 §2).
     /// 2. Spawns runnable Specialist jobs (up to concurrency limit).
@@ -2873,6 +2909,297 @@ mod tests {
         fs::write(dir.join(CONFIG_FILE), contents).unwrap();
     }
 
+    // ---- `.autobuild/local.toml` hot-reload ------------------------------------------------
+
+    fn write_local_toml(dir: &Path, contents: &str) {
+        let path = local_config_path(dir);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn buffered_supervisor(dir: &Path, cfg: Config) -> (Supervisor, Arc<SupervisorLogBuffer>) {
+        let buffer = Arc::new(SupervisorLogBuffer::new(200));
+        let sink = SupervisorLogSink::buffered(
+            Arc::clone(&buffer),
+            crate::config::supervisor_log_path(dir),
+        );
+        (
+            Supervisor::with_log_sink(dir.to_path_buf(), cfg, sink),
+            buffer,
+        )
+    }
+
+    fn new_log_lines(buffer: &SupervisorLogBuffer, cursor: &mut usize) -> Vec<String> {
+        let all: Vec<String> = buffer.snapshot().into_iter().map(|e| e.message).collect();
+        let fresh = all[*cursor..].to_vec();
+        *cursor = all.len();
+        fresh
+    }
+
+    const LOCAL_TEST_BASE: &str =
+        "base_branch = \"main-v2\"\n[runtime]\nmax_concurrent_turns = 5\n";
+
+    #[test]
+    fn hot_reload_when_only_local_changes() {
+        let tmp = TempDir::new().unwrap();
+        write_toml(tmp.path(), LOCAL_TEST_BASE);
+        let base_cfg = Config::load(tmp.path()).unwrap();
+        let (mut sup, buffer) = buffered_supervisor(tmp.path(), base_cfg.clone());
+        let mut cursor = 0;
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        write_local_toml(tmp.path(), "[runtime]\nmax_concurrent_turns = 2\n");
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 2);
+        assert_eq!(sup.config.base_branch, "main-v2");
+        let lines = new_log_lines(&buffer, &mut cursor);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("reloaded autobuild.toml + .autobuild/local.toml")
+                && lines[0].contains("max_concurrent_turns=2"),
+            "{lines:?}"
+        );
+
+        write_local_toml(tmp.path(), "[runtime]\nmax_concurrent_turns = 3\n");
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 3);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        fs::remove_file(local_config_path(tmp.path())).unwrap();
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config, base_cfg);
+        let lines = new_log_lines(&buffer, &mut cursor);
+        let last = lines.last().unwrap();
+        assert!(
+            last.contains("reloaded autobuild.toml (") && !last.contains("local.toml"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn hot_reload_first_observation_with_local_is_quiet() {
+        let tmp = TempDir::new().unwrap();
+        write_toml(tmp.path(), LOCAL_TEST_BASE);
+        write_local_toml(
+            tmp.path(),
+            "[runtime]\nmax_concurrent_turns = 1\n[ui]\ntui = false\n",
+        );
+        let cfg = Config::load(tmp.path()).unwrap();
+        assert_eq!(cfg.runtime.max_concurrent_turns, 1);
+        let (mut sup, buffer) = buffered_supervisor(tmp.path(), cfg);
+        let mut cursor = 0;
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        assert!(new_log_lines(&buffer, &mut cursor).is_empty());
+    }
+
+    #[test]
+    fn hot_reload_rejects_disallowed_local_key_keeps_last_good() {
+        let tmp = TempDir::new().unwrap();
+        write_toml(tmp.path(), LOCAL_TEST_BASE);
+        let good = Config::load(tmp.path()).unwrap();
+        let (mut sup, buffer) = buffered_supervisor(tmp.path(), good.clone());
+        let mut cursor = 0;
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        write_local_toml(tmp.path(), "[forge]\nmerge_policy = \"human\"\n");
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { message, logged } => {
+                assert!(logged);
+                assert!(
+                    message.contains("`forge.merge_policy`")
+                        && message.contains(".autobuild/local.toml"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert_eq!(sup.config, good);
+        let lines = new_log_lines(&buffer, &mut cursor);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("failed to reload config (keeping previous config)")
+                && lines[0].contains("forge.merge_policy"),
+            "{lines:?}"
+        );
+        // Unchanged rejected bytes are remembered: no re-log.
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        assert!(new_log_lines(&buffer, &mut cursor).is_empty());
+
+        write_local_toml(tmp.path(), "[runtime]\nmax_concurrent_turns = 2\n");
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 2);
+        // The error state was cleared: the same rejection logs again.
+        write_local_toml(tmp.path(), "[forge]\nmerge_policy = \"human\"\n");
+        assert!(matches!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Error { logged: true, .. }
+        ));
+    }
+
+    #[test]
+    fn hot_reload_local_read_error_recovers() {
+        let tmp = TempDir::new().unwrap();
+        write_toml(tmp.path(), LOCAL_TEST_BASE);
+        let good = Config::load(tmp.path()).unwrap();
+        let (mut sup, _buffer) = buffered_supervisor(tmp.path(), good.clone());
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        fs::create_dir_all(local_config_path(tmp.path())).unwrap();
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { message, logged } => {
+                assert!(logged);
+                assert!(
+                    message.starts_with("failed to read")
+                        && message.contains(".autobuild/local.toml"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert_eq!(sup.config, good);
+        assert!(matches!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Error { logged: false, .. }
+        ));
+        assert_eq!(sup.config, good);
+
+        fs::remove_dir(local_config_path(tmp.path())).unwrap();
+        write_local_toml(tmp.path(), "[runtime]\nmax_concurrent_turns = 2\n");
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 2);
+    }
+
+    #[test]
+    fn hot_reload_local_warnings_dedup() {
+        let tmp = TempDir::new().unwrap();
+        write_toml(tmp.path(), LOCAL_TEST_BASE);
+        let good = Config::load(tmp.path()).unwrap();
+        let (mut sup, buffer) = buffered_supervisor(tmp.path(), good);
+        let mut cursor = 0;
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        new_log_lines(&buffer, &mut cursor);
+
+        write_local_toml(
+            tmp.path(),
+            "[ui]\nweb = true\n[runtime]\nmax_concurrent_turns = 2\n",
+        );
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        let lines = new_log_lines(&buffer, &mut cursor);
+        let warnings: Vec<_> = lines.iter().filter(|l| l.contains("[ui].web")).collect();
+        assert_eq!(warnings.len(), 1, "{lines:?}");
+        assert!(warnings[0].contains("remove it from .autobuild/local.toml"));
+
+        // Same warning after an unrelated edit: not re-logged.
+        write_local_toml(
+            tmp.path(),
+            "[ui]\nweb = true\n[runtime]\nmax_concurrent_turns = 3\n",
+        );
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        let lines = new_log_lines(&buffer, &mut cursor);
+        assert!(!lines.iter().any(|l| l.contains("[ui].web")), "{lines:?}");
+    }
+
+    #[test]
+    fn hot_reload_both_files_deleted() {
+        let local = "[runtime]\nmax_concurrent_turns = 2\n";
+        let defaults_plus_local = {
+            let mut cfg = Config::default();
+            cfg.runtime.max_concurrent_turns = 2;
+            cfg
+        };
+
+        // Base deleted while local remains -> defaults + local, then local deleted -> defaults.
+        let tmp = TempDir::new().unwrap();
+        write_toml(tmp.path(), LOCAL_TEST_BASE);
+        write_local_toml(tmp.path(), local);
+        let (mut sup, _buffer) = buffered_supervisor(tmp.path(), Config::load(tmp.path()).unwrap());
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        fs::remove_file(tmp.path().join(CONFIG_FILE)).unwrap();
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config, defaults_plus_local);
+        fs::remove_file(local_config_path(tmp.path())).unwrap();
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::ReloadedDefault
+        );
+        assert_eq!(sup.config, Config::default());
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        // Both deleted in one tick -> defaults, and active warnings are cleared.
+        let tmp = TempDir::new().unwrap();
+        write_toml(tmp.path(), LOCAL_TEST_BASE);
+        write_local_toml(tmp.path(), "[roles.foo]\nrunner = \"codex\"\n");
+        let (mut sup, _buffer) = buffered_supervisor(tmp.path(), Config::load(tmp.path()).unwrap());
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        assert_eq!(sup.last_config_warnings.len(), 1);
+        fs::remove_file(tmp.path().join(CONFIG_FILE)).unwrap();
+        fs::remove_file(local_config_path(tmp.path())).unwrap();
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::ReloadedDefault
+        );
+        assert_eq!(sup.config, Config::default());
+        assert!(sup.last_config_warnings.is_empty());
+    }
+
     #[test]
     fn startup_unchanged_file_and_missing_file_record_baseline_without_reload() {
         // Existing config file matching Startup Config -> tick 1 records baseline without Reloaded.
@@ -3653,7 +3980,7 @@ enabled = true
         }
         let err_msgs = take_new_messages(&buffer, &mut cursor);
         assert_eq!(err_msgs.len(), 1, "err msgs: {err_msgs:?}");
-        assert!(err_msgs[0].contains("failed to reload autobuild.toml"));
+        assert!(err_msgs[0].contains("failed to reload config"));
 
         write_toml(tmp.path(), unrelated_edit);
         assert_eq!(

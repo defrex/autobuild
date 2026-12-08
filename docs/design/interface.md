@@ -123,7 +123,7 @@ The **TUI** is flag-toggleable and configurable under `[ui]` in `autobuild.toml`
   [ui]
   tui = true            # whether `ab up` launches the foreground TUI by default
   ```
-  Legacy Web UI keys (`[ui].web`, `[ui].host`, `[ui].port`, and the older `[ui].enabled`) are accepted with any value and ignored. Each emits a non-fatal warning that the Web UI is not included in Autobuild 2.0, so existing `autobuild.toml` files keep working.
+  Legacy Web UI keys (`[ui].web`, `[ui].host`, `[ui].port`, and the older `[ui].enabled`) are accepted with any value and ignored. Each emits a non-fatal warning that the Web UI is not included in Autobuild 2.0, so existing `autobuild.toml` files keep working. `[ui].tui` may be overridden per checkout in `.autobuild/local.toml` ([`runtime.md`](runtime.md) §6 "Local Overrides").
 - **Integrated `ab up` (supervisor + UI):**
   - Default behavior: runs the reactive `Supervisor` in a background thread and launches the interactive **TUI** in the foreground.
   - Flags (all override `autobuild.toml`):

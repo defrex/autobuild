@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 pub const CONFIG_FILE: &str = "autobuild.toml";
@@ -370,8 +370,13 @@ pub const DEPRECATED_UI_ENABLED_NOTICE: &str = "[ui].enabled is deprecated and i
 /// Warning for a removed Web UI `[ui]` key (`web`, `host`, `port`). The Web UI is not part of
 /// Autobuild 2.0, so these keys are accepted (any value) and ignored.
 pub fn removed_web_ui_key_notice(key: &str) -> String {
+    removed_web_ui_key_notice_in(key, CONFIG_FILE)
+}
+
+/// [`removed_web_ui_key_notice`] for a key found in `file`.
+fn removed_web_ui_key_notice_in(key: &str, file: &str) -> String {
     format!(
-        "[ui].{key} is no longer supported and ignored: the Web UI is not included in Autobuild 2.0 (deferred to a future release); remove it from autobuild.toml"
+        "[ui].{key} is no longer supported and ignored: the Web UI is not included in Autobuild 2.0 (deferred to a future release); remove it from {file}"
     )
 }
 
@@ -451,6 +456,13 @@ const KNOWN_ROLE_KEYS: &[&str] = &[
 ];
 const KNOWN_ROLE_FIELD_KEYS: &[&str] = &["runner", "model", "args"];
 
+/// 1.x role-field migration hints, shared by the `autobuild.toml` warnings and the
+/// `.autobuild/local.toml` rejections.
+const ROLE_RUNTIME_1X_HINT: &str = "use `runner` (and \"agy\" instead of \"antigravity\")";
+const ROLE_ALTERNATES_1X_HINT: &str = "2.0 has no alternates chain — use `ab runner override <scope>` for temporary swaps and `[director.fallback]` for Director failover (ADR 009)";
+const ROLE_ACCOUNT_1X_HINT: &str =
+    "unused in 2.0 (runners use the installed CLI's own login or environment credentials)";
+
 fn sorted_table_entries(table: &toml::map::Map<String, toml::Value>) -> Vec<(&str, &toml::Value)> {
     let mut entries: Vec<(&str, &toml::Value)> =
         table.iter().map(|(k, v)| (k.as_str(), v)).collect();
@@ -471,6 +483,15 @@ fn push_unique_warning(warnings: &mut Vec<String>, seen: &mut HashSet<String>, w
 /// Returns an empty list if the bytes are not valid UTF-8 or valid TOML (parse errors are reported
 /// separately by [`Config::load`] / [`Config::from_toml_bytes`]).
 pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
+    config_warnings_from_bytes_as(bytes, CONFIG_FILE)
+}
+
+/// [`config_warnings_from_bytes`] attributed to `file`. With [`LOCAL_CONFIG_LABEL`] the bytes are
+/// read as a `.autobuild/local.toml` layer: `[hooks]` gets the reserved-namespace notice, and
+/// committed-only checks (such as `[tickets].scope_label` advisories) are skipped because those
+/// keys are hard errors there.
+fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
+    let local = file == LOCAL_CONFIG_LABEL;
     let Ok(raw) = std::str::from_utf8(bytes) else {
         return Vec::new();
     };
@@ -485,48 +506,65 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
     let mut seen = HashSet::new();
 
     for (key, value) in sorted_table_entries(root) {
+        if local && LOCAL_RESERVED_NAMESPACES.iter().any(|ns| ns[0] == key) {
+            push_unique_warning(
+                &mut warnings,
+                &mut seen,
+                format!(
+                    "`[{key}]` in {file} is reserved for {key} settings that are not supported yet; ignored"
+                ),
+            );
+            continue;
+        }
         if !KNOWN_TOP_LEVEL_KEYS.contains(&key) {
             let msg = match key {
                 "baseBranch" => {
-                    "unknown key `baseBranch` in autobuild.toml (1.x); use `base_branch`".to_string()
+                    format!("unknown key `baseBranch` in {file} (1.x); use `base_branch`")
                 }
                 "capacity" => {
-                    "unknown key `capacity` in autobuild.toml (1.x); use `[runtime].max_concurrent_turns`"
-                        .to_string()
+                    format!(
+                        "unknown key `capacity` in {file} (1.x); use `[runtime].max_concurrent_turns`"
+                    )
                 }
                 "policy" => {
-                    "unknown section `[policy]` in autobuild.toml (1.x); unused in 2.0 (see `[runtime].default_turns_budget`)"
-                        .to_string()
+                    format!(
+                        "unknown section `[policy]` in {file} (1.x); unused in 2.0 (see `[runtime].default_turns_budget`)"
+                    )
                 }
                 "merge" => {
-                    "unknown section `[[merge]]` in autobuild.toml (1.x); unused in 2.0 (merge authority belongs to the Director)"
-                        .to_string()
+                    format!(
+                        "unknown section `[[merge]]` in {file} (1.x); unused in 2.0 (merge authority belongs to the Director)"
+                    )
                 }
                 "finalize" => {
-                    "unknown section `[finalize]` in autobuild.toml (1.x); unused in 2.0"
-                        .to_string()
+                    format!("unknown section `[finalize]` in {file} (1.x); unused in 2.0")
                 }
                 "workspace" => {
-                    "unknown section `[workspace]` in autobuild.toml (1.x); unused in 2.0 (Autobuild runs the installed agent CLIs locally with your shell credentials; there is no sandbox provisioning)"
-                        .to_string()
+                    format!(
+                        "unknown section `[workspace]` in {file} (1.x); unused in 2.0 (Autobuild runs the installed agent CLIs locally with your shell credentials; there is no sandbox provisioning)"
+                    )
                 }
                 "accounts" => {
-                    "unknown section `[accounts]` in autobuild.toml (1.x); unused in 2.0 (runners use each installed CLI's own login or environment credentials)"
-                        .to_string()
+                    format!(
+                        "unknown section `[accounts]` in {file} (1.x); unused in 2.0 (runners use each installed CLI's own login or environment credentials)"
+                    )
                 }
                 "store" => {
-                    "unknown section `[store]` in autobuild.toml (1.x hosted store); unused in 2.0 (state lives in the local `.autobuild/board.db`)"
-                        .to_string()
+                    format!(
+                        "unknown section `[store]` in {file} (1.x hosted store); unused in 2.0 (state lives in the local `.autobuild/board.db`)"
+                    )
                 }
                 "generated" => {
-                    "unknown section `[[generated]]` in autobuild.toml (1.x); unused in 2.0 (move regeneration steps into the `## Repository Customizations` of the `ab-reconciler` and `ab-coder` skills)"
-                        .to_string()
+                    format!(
+                        "unknown section `[[generated]]` in {file} (1.x); unused in 2.0 (move regeneration steps into the `## Repository Customizations` of the `ab-reconciler` and `ab-coder` skills)"
+                    )
                 }
                 "pr" => {
-                    "unknown section `[pr]` in autobuild.toml (1.x); unused in 2.0 (agents open PRs with `gh pr create`; put PR conventions in your agent instructions, e.g. AGENTS.md)"
-                        .to_string()
+                    format!(
+                        "unknown section `[pr]` in {file} (1.x); unused in 2.0 (agents open PRs with `gh pr create`; put PR conventions in your agent instructions, e.g. AGENTS.md)"
+                    )
                 }
-                other => format!("unknown key `{other}` in autobuild.toml"),
+                other => format!("unknown key `{other}` in {file}"),
             };
             push_unique_warning(&mut warnings, &mut seen, msg);
             continue;
@@ -547,7 +585,7 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                                         &mut warnings,
                                         &mut seen,
                                         format!(
-                                            "unknown key `director.fallback.{fb_key}` in autobuild.toml"
+                                            "unknown key `director.fallback.{fb_key}` in {file}"
                                         ),
                                     );
                                 }
@@ -559,7 +597,7 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                         push_unique_warning(
                             &mut warnings,
                             &mut seen,
-                            format!("unknown key `director.{subkey}` in autobuild.toml"),
+                            format!("unknown key `director.{subkey}` in {file}"),
                         );
                     }
                 }
@@ -570,7 +608,7 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                         push_unique_warning(
                             &mut warnings,
                             &mut seen,
-                            format!("unknown key `runtime.{subkey}` in autobuild.toml"),
+                            format!("unknown key `runtime.{subkey}` in {file}"),
                         );
                     }
                 }
@@ -581,26 +619,32 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                         push_unique_warning(
                             &mut warnings,
                             &mut seen,
-                            DEPRECATED_UI_ENABLED_NOTICE.to_string(),
+                            if local {
+                                format!("{DEPRECATED_UI_ENABLED_NOTICE} (in {file})")
+                            } else {
+                                DEPRECATED_UI_ENABLED_NOTICE.to_string()
+                            },
                         );
                     } else if REMOVED_WEB_UI_KEYS.contains(&subkey) {
                         push_unique_warning(
                             &mut warnings,
                             &mut seen,
-                            removed_web_ui_key_notice(subkey),
+                            removed_web_ui_key_notice_in(subkey, file),
                         );
                     } else if !KNOWN_UI_KEYS.contains(&subkey) {
                         push_unique_warning(
                             &mut warnings,
                             &mut seen,
-                            format!("unknown key `ui.{subkey}` in autobuild.toml"),
+                            format!("unknown key `ui.{subkey}` in {file}"),
                         );
                     }
                 }
             }
             "tickets" => {
-                for msg in scope_label_warnings(section) {
-                    push_unique_warning(&mut warnings, &mut seen, msg);
+                if !local {
+                    for msg in scope_label_warnings(section) {
+                        push_unique_warning(&mut warnings, &mut seen, msg);
+                    }
                 }
                 for (subkey, subval) in sorted_table_entries(section) {
                     if subkey == "github" {
@@ -610,9 +654,7 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                                     push_unique_warning(
                                         &mut warnings,
                                         &mut seen,
-                                        format!(
-                                            "unknown key `tickets.github.{gh_key}` in autobuild.toml"
-                                        ),
+                                        format!("unknown key `tickets.github.{gh_key}` in {file}"),
                                     );
                                 }
                             }
@@ -624,41 +666,49 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                     }
                     let msg = match subkey {
                         "createLabels" => {
-                            "unknown key `tickets.createLabels` in autobuild.toml (1.x); use `tickets.create_labels`"
-                                .to_string()
+                            format!(
+                                "unknown key `tickets.createLabels` in {file} (1.x); use `tickets.create_labels`"
+                            )
                         }
                         "readyLabels" => {
-                            "unknown key `tickets.readyLabels` in autobuild.toml (1.x); use `tickets.ready_labels`"
-                                .to_string()
+                            format!(
+                                "unknown key `tickets.readyLabels` in {file} (1.x); use `tickets.ready_labels`"
+                            )
                         }
                         "createAssignee" => {
-                            "unknown key `tickets.createAssignee` in autobuild.toml (1.x); use `tickets.create_assignee`"
-                                .to_string()
+                            format!(
+                                "unknown key `tickets.createAssignee` in {file} (1.x); use `tickets.create_assignee`"
+                            )
                         }
                         "readyAssignee" => {
-                            "unknown key `tickets.readyAssignee` in autobuild.toml (1.x); use `tickets.ready_assignee`"
-                                .to_string()
+                            format!(
+                                "unknown key `tickets.readyAssignee` in {file} (1.x); use `tickets.ready_assignee`"
+                            )
                         }
                         "readyState" | "claimedState" | "doneState" => format!(
-                            "unknown key `tickets.{subkey}` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`"
+                            "unknown key `tickets.{subkey}` in {file} (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`"
                         ),
                         "teamKey" => {
-                            "unknown key `tickets.teamKey` in autobuild.toml (1.x); unused in 2.0 (ticket IDs come from the ticket source)"
-                                .to_string()
+                            format!(
+                                "unknown key `tickets.teamKey` in {file} (1.x); unused in 2.0 (ticket IDs come from the ticket source)"
+                            )
                         }
                         "createState" => {
-                            "unknown key `tickets.createState` in autobuild.toml (1.x); pass `ab ticket create --status <triage|icebox|ready>` (default `ready`)"
-                                .to_string()
+                            format!(
+                                "unknown key `tickets.createState` in {file} (1.x); pass `ab ticket create --status <triage|icebox|ready>` (default `ready`)"
+                            )
                         }
                         "backlogState" => {
-                            "unknown key `tickets.backlogState` in autobuild.toml (1.x); use the canonical `icebox` status (`[tickets.github].state_labels.icebox` on GitHub)"
-                                .to_string()
+                            format!(
+                                "unknown key `tickets.backlogState` in {file} (1.x); use the canonical `icebox` status (`[tickets.github].state_labels.icebox` on GitHub)"
+                            )
                         }
                         "rejectedState" => {
-                            "unknown key `tickets.rejectedState` in autobuild.toml (1.x); use the canonical `closed` status (a GitHub issue closed as not planned)"
-                                .to_string()
+                            format!(
+                                "unknown key `tickets.rejectedState` in {file} (1.x); use the canonical `closed` status (a GitHub issue closed as not planned)"
+                            )
                         }
-                        other => format!("unknown key `tickets.{other}` in autobuild.toml"),
+                        other => format!("unknown key `tickets.{other}` in {file}"),
                     };
                     push_unique_warning(&mut warnings, &mut seen, msg);
                 }
@@ -672,9 +722,7 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                                     push_unique_warning(
                                         &mut warnings,
                                         &mut seen,
-                                        format!(
-                                            "unknown key `forge.github.{gh_key}` in autobuild.toml"
-                                        ),
+                                        format!("unknown key `forge.github.{gh_key}` in {file}"),
                                     );
                                 }
                             }
@@ -686,10 +734,10 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                     }
                     let msg = if KNOWN_FORGE_GITHUB_KEYS.contains(&subkey) {
                         format!(
-                            "unknown key `forge.{subkey}` in autobuild.toml; use `[forge.github].{subkey}`"
+                            "unknown key `forge.{subkey}` in {file}; use `[forge.github].{subkey}`"
                         )
                     } else {
-                        format!("unknown key `forge.{subkey}` in autobuild.toml")
+                        format!("unknown key `forge.{subkey}` in {file}")
                     };
                     push_unique_warning(&mut warnings, &mut seen, msg);
                 }
@@ -701,7 +749,7 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                             &mut warnings,
                             &mut seen,
                             format!(
-                                "unknown key `commands.{subkey}` in autobuild.toml (only `commands.setup` is supported in 2.0; move check commands to `[verify].commands`)"
+                                "unknown key `commands.{subkey}` in {file} (only `commands.setup` is supported in 2.0; move check commands to `[verify].commands`)"
                             ),
                         );
                     }
@@ -713,13 +761,15 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                         continue;
                     }
                     let msg = if subkey == "steps" {
-                        "unknown key `verify.steps` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)".to_string()
+                        format!(
+                            "unknown key `verify.steps` in {file} (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)"
+                        )
                     } else if subval.is_table() {
                         format!(
-                            "unknown section `[verify.{subkey}]` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)"
+                            "unknown section `[verify.{subkey}]` in {file} (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)"
                         )
                     } else {
-                        format!("unknown key `verify.{subkey}` in autobuild.toml")
+                        format!("unknown key `verify.{subkey}` in {file}")
                     };
                     push_unique_warning(&mut warnings, &mut seen, msg);
                 }
@@ -729,12 +779,16 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                     if !KNOWN_ROLE_KEYS.contains(&role) {
                         let role_msg = match role {
                             "plan-review" => {
-                                "unknown role `roles.plan-review` in autobuild.toml (1.x); use `[roles.plan-reviewer]`".to_string()
+                                format!(
+                                    "unknown role `roles.plan-review` in {file} (1.x); use `[roles.plan-reviewer]`"
+                                )
                             }
                             "code-review" => {
-                                "unknown role `roles.code-review` in autobuild.toml (1.x); use `[roles.code-reviewer]`".to_string()
+                                format!(
+                                    "unknown role `roles.code-review` in {file} (1.x); use `[roles.code-reviewer]`"
+                                )
                             }
-                            other => format!("unknown role `roles.{other}` in autobuild.toml"),
+                            other => format!("unknown role `roles.{other}` in {file}"),
                         };
                         push_unique_warning(&mut warnings, &mut seen, role_msg);
                     }
@@ -746,16 +800,16 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                             }
                             let field_msg = match field {
                                 "runtime" => format!(
-                                    "unknown key `roles.{role}.runtime` in autobuild.toml (1.x); use `runner` (and \"agy\" instead of \"antigravity\")"
+                                    "unknown key `roles.{role}.runtime` in {file} (1.x); {ROLE_RUNTIME_1X_HINT}"
                                 ),
                                 "alternates" => format!(
-                                    "unknown key `roles.{role}.alternates` in autobuild.toml (1.x); 2.0 has no alternates chain — use `ab runner override <scope>` for temporary swaps and `[director.fallback]` for Director failover (ADR 009)"
+                                    "unknown key `roles.{role}.alternates` in {file} (1.x); {ROLE_ALTERNATES_1X_HINT}"
                                 ),
                                 "account" => format!(
-                                    "unknown key `roles.{role}.account` in autobuild.toml (1.x); unused in 2.0 (runners use the installed CLI's own login or environment credentials)"
+                                    "unknown key `roles.{role}.account` in {file} (1.x); {ROLE_ACCOUNT_1X_HINT}"
                                 ),
                                 other => {
-                                    format!("unknown key `roles.{role}.{other}` in autobuild.toml")
+                                    format!("unknown key `roles.{role}.{other}` in {file}")
                                 }
                             };
                             push_unique_warning(&mut warnings, &mut seen, field_msg);
@@ -770,13 +824,503 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
     warnings
 }
 
-/// Reads `<repo_root>/autobuild.toml` (if present) and returns any unknown-key or 1.x migration
-/// warnings. Returns an empty list if the file is missing or unreadable.
+/// Warnings for both config layers: `autobuild.toml` first, then `.autobuild/local.toml`
+/// (attributed to that file), deduplicated. A missing layer contributes nothing.
+pub fn config_warnings_from_sources(src: &ConfigSources) -> Vec<String> {
+    let mut warnings = src
+        .base
+        .as_deref()
+        .map(config_warnings_from_bytes)
+        .unwrap_or_default();
+    if let Some(local) = &src.local {
+        for warning in config_warnings_from_bytes_as(local, LOCAL_CONFIG_LABEL) {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+    }
+    warnings
+}
+
+/// Reads `<repo_root>/autobuild.toml` and `<repo_root>/.autobuild/local.toml` (each if present)
+/// and returns any unknown-key, inert-key or 1.x migration warnings (see
+/// [`config_warnings_from_sources`]). A missing or unreadable file contributes no warnings.
 pub fn config_warnings(repo_root: &Path) -> Vec<String> {
-    let Ok(bytes) = fs::read(repo_root.join(CONFIG_FILE)) else {
-        return Vec::new();
+    let src = ConfigSources {
+        base: fs::read(repo_root.join(CONFIG_FILE)).ok(),
+        local: fs::read(local_config_path(repo_root)).ok(),
     };
-    config_warnings_from_bytes(&bytes)
+    config_warnings_from_sources(&src)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local overrides: `.autobuild/local.toml` (docs/design/runtime.md §6 "Local Overrides").
+// ---------------------------------------------------------------------------------------------
+
+/// File name of the untracked per-checkout override layer inside [`STATE_DIR`].
+pub const LOCAL_CONFIG_FILE: &str = "local.toml";
+/// How every diagnostic derived from the local layer names it.
+pub const LOCAL_CONFIG_LABEL: &str = ".autobuild/local.toml";
+
+/// `<repo_root>/.autobuild/local.toml`. `repo_root` is the main checkout (ADR 012), so worktree
+/// commands read the main checkout's file, like `board.db`.
+pub fn local_config_path(repo_root: &Path) -> PathBuf {
+    state_dir(repo_root).join(LOCAL_CONFIG_FILE)
+}
+
+/// Raw bytes of both config layers; `None` means the file is missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigSources {
+    pub base: Option<Vec<u8>>,
+    pub local: Option<Vec<u8>>,
+}
+
+impl ConfigSources {
+    /// Reads both layers. A missing file is `None`; any other I/O error names the path.
+    pub fn read(repo_root: &Path) -> Result<Self> {
+        Ok(Self {
+            base: read_optional(&repo_root.join(CONFIG_FILE))?,
+            local: read_optional(&local_config_path(repo_root))?,
+        })
+    }
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+/// One segment of a classified TOML key path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seg {
+    Key(&'static str),
+    /// Matches exactly one map-key segment (role names, ticket state names).
+    AnyKey,
+}
+
+impl Seg {
+    fn matches(self, segment: &str) -> bool {
+        match self {
+            Seg::Key(key) => key == segment,
+            Seg::AnyKey => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyLayer {
+    /// Set in `autobuild.toml`, overridable in `.autobuild/local.toml`.
+    Local,
+    /// `autobuild.toml` only (committed repository policy); rejected in `.autobuild/local.toml`.
+    Committed,
+    /// Accepted-and-ignored deprecated key. In `.autobuild/local.toml` it warns and is dropped
+    /// before the merge.
+    Inert,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KeyRule {
+    path: &'static [Seg],
+    layer: KeyLayer,
+}
+
+macro_rules! key_seg {
+    (*) => {
+        Seg::AnyKey
+    };
+    ($key:literal) => {
+        Seg::Key($key)
+    };
+}
+
+macro_rules! key_rule {
+    ($layer:ident, $($seg:tt),+) => {
+        KeyRule {
+            path: &[$(key_seg!($seg)),+],
+            layer: KeyLayer::$layer,
+        }
+    };
+}
+
+/// Every recognized setting, classified per leaf (docs/design/runtime.md §6 "Local Overrides").
+///
+/// - Adding a field to `Config` fails `key_policy_covers_exact_schema` until it is listed here.
+/// - New fields should default to `Committed`. Mark one `Local` only together with the
+///   runtime.md §6 allowed list.
+/// - If a release removes a `Local` key, reclassify it `Inert` (like `ui.web`) so existing local
+///   files keep loading.
+const CONFIG_KEY_RULES: &[KeyRule] = &[
+    key_rule!(Committed, "base_branch"),
+    key_rule!(Local, "director", "mode"),
+    key_rule!(Local, "director", "runner"),
+    key_rule!(Local, "director", "model"),
+    key_rule!(Local, "director", "args"),
+    key_rule!(Local, "director", "fallback_after_seconds"),
+    key_rule!(Local, "director", "fallback_cooldown_seconds"),
+    key_rule!(Local, "director", "health_check_interval_seconds"),
+    key_rule!(Local, "director", "fallback", "runner"),
+    key_rule!(Local, "director", "fallback", "model"),
+    key_rule!(Local, "director", "fallback", "args"),
+    key_rule!(Local, "runtime", "max_concurrent_turns"),
+    key_rule!(Local, "runtime", "default_turns_budget"),
+    key_rule!(Local, "runtime", "review_turns_interval"),
+    key_rule!(Local, "runtime", "turn_timeout_seconds"),
+    key_rule!(Local, "runtime", "poll_interval_ms"),
+    key_rule!(Local, "runtime", "lease_ttl_seconds"),
+    key_rule!(Local, "runtime", "resume_interrupted"),
+    key_rule!(Local, "runtime", "max_resume_chain"),
+    key_rule!(Local, "ui", "tui"),
+    key_rule!(Inert, "ui", "enabled"),
+    key_rule!(Inert, "ui", "web"),
+    key_rule!(Inert, "ui", "host"),
+    key_rule!(Inert, "ui", "port"),
+    key_rule!(Committed, "tickets", "source"),
+    key_rule!(Committed, "tickets", "command"),
+    key_rule!(Committed, "tickets", "scope_label"),
+    key_rule!(Committed, "tickets", "create_labels"),
+    key_rule!(Committed, "tickets", "ready_labels"),
+    key_rule!(Local, "tickets", "create_assignee"),
+    key_rule!(Local, "tickets", "ready_assignee"),
+    key_rule!(Local, "tickets", "intake_wake"),
+    key_rule!(Local, "tickets", "poll_interval_seconds"),
+    key_rule!(Committed, "tickets", "github", "repo"),
+    key_rule!(Committed, "tickets", "github", "state_labels", *),
+    key_rule!(Committed, "forge", "provider"),
+    key_rule!(Committed, "forge", "command"),
+    key_rule!(Committed, "forge", "merge_policy"),
+    key_rule!(Local, "forge", "poll_interval_seconds"),
+    key_rule!(Committed, "forge", "github", "repo"),
+    key_rule!(Committed, "forge", "github", "merge_method"),
+    key_rule!(Committed, "forge", "github", "auto_merge"),
+    key_rule!(Committed, "forge", "github", "delete_branch_on_merge"),
+    key_rule!(Committed, "forge", "github", "ignore_bot_comments"),
+    key_rule!(Committed, "commands", "setup"),
+    key_rule!(Committed, "verify", "command"),
+    key_rule!(Committed, "verify", "commands"),
+    key_rule!(Local, "roles", *, "runner"),
+    key_rule!(Local, "roles", *, "model"),
+    key_rule!(Local, "roles", *, "args"),
+];
+
+/// Namespaces reserved for future local settings: accepted in `.autobuild/local.toml`, warned and
+/// dropped before the merge. `hooks` waits on #1569, which must replace this reservation with
+/// explicit `CONFIG_KEY_RULES` entries.
+const LOCAL_RESERVED_NAMESPACES: &[&[&str]] = &[&["hooks"]];
+
+/// 1.x migration hints for rejected local keys, matched by segment prefix (descendants inherit
+/// them): `(path, prefix, hint)` renders as ` (<prefix>; <hint>)`.
+const LOCAL_1X_HINTS: &[(&[Seg], &str, &str)] = &[
+    (
+        &[Seg::Key("capacity")],
+        "1.x",
+        "use `[runtime].max_concurrent_turns`",
+    ),
+    (
+        &[Seg::Key("ticketScanIntervalSeconds")],
+        "1.x",
+        "use `[tickets].poll_interval_seconds`",
+    ),
+    (
+        &[Seg::Key("accounts")],
+        "1.x `[accounts]`",
+        "unused in 2.0, remove it",
+    ),
+    (
+        &[Seg::Key("operator")],
+        "1.x `[operator]`",
+        "unused in 2.0, remove it",
+    ),
+    (
+        &[Seg::Key("upgrade")],
+        "1.x `[upgrade]`",
+        "unused in 2.0, remove it",
+    ),
+    (
+        &[Seg::Key("roles"), Seg::AnyKey, Seg::Key("runtime")],
+        "1.x",
+        ROLE_RUNTIME_1X_HINT,
+    ),
+    (
+        &[Seg::Key("roles"), Seg::AnyKey, Seg::Key("alternates")],
+        "1.x",
+        ROLE_ALTERNATES_1X_HINT,
+    ),
+    (
+        &[Seg::Key("roles"), Seg::AnyKey, Seg::Key("account")],
+        "1.x",
+        ROLE_ACCOUNT_1X_HINT,
+    ),
+];
+
+fn rule_matches(rule: &[Seg], path: &[String]) -> bool {
+    rule.len() == path.len() && rule.iter().zip(path).all(|(seg, key)| seg.matches(key))
+}
+
+/// `path` is a strict segment-prefix of `rule` (an interior table leading to classified leaves).
+fn rule_has_strict_prefix(rule: &[Seg], path: &[String]) -> bool {
+    path.len() < rule.len() && rule.iter().zip(path).all(|(seg, key)| seg.matches(key))
+}
+
+fn is_reserved_local_path(path: &[String]) -> bool {
+    LOCAL_RESERVED_NAMESPACES
+        .iter()
+        .any(|ns| path.len() >= ns.len() && ns.iter().zip(path).all(|(a, b)| *a == b.as_str()))
+}
+
+/// Renders a key path, TOML-quoting any segment that is not a bare key (so a quoted
+/// `"tickets.ready_assignee"` key is visibly one segment).
+fn render_key_path(path: &[String]) -> String {
+    path.iter()
+        .map(|seg| {
+            let bare = !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if bare {
+                seg.clone()
+            } else {
+                toml::Value::String(seg.clone()).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn render_rule_path(path: &[Seg]) -> String {
+    path.iter()
+        .map(|seg| match seg {
+            Seg::Key(key) => (*key).to_string(),
+            Seg::AnyKey => "<name>".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// `allowed in .autobuild/local.toml: …`, generated from the `Local` rules so it cannot drift.
+fn allowed_local_keys_line(rules: &[KeyRule]) -> String {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for rule in rules.iter().filter(|r| r.layer == KeyLayer::Local) {
+        let (leaf, parent) = rule.path.split_last().expect("rules are non-empty");
+        let parent = render_rule_path(parent);
+        let leaf = render_rule_path(std::slice::from_ref(leaf));
+        match groups.iter_mut().find(|(p, _)| *p == parent) {
+            Some((_, leaves)) => leaves.push(leaf),
+            None => groups.push((parent, vec![leaf])),
+        }
+    }
+    let rendered: Vec<String> = groups
+        .into_iter()
+        .map(|(parent, leaves)| {
+            let leaves = if leaves.len() == 1 {
+                leaves[0].clone()
+            } else {
+                format!("{{{}}}", leaves.join(","))
+            };
+            if parent.is_empty() {
+                leaves
+            } else {
+                format!("{parent}.{leaves}")
+            }
+        })
+        .collect();
+    format!(
+        "allowed in {LOCAL_CONFIG_LABEL}: {} (see docs/design/runtime.md §6)",
+        rendered.join(", ")
+    )
+}
+
+fn local_1x_hint(path: &[String]) -> String {
+    LOCAL_1X_HINTS
+        .iter()
+        .find(|(prefix, _, _)| {
+            path.len() >= prefix.len() && prefix.iter().zip(path).all(|(seg, key)| seg.matches(key))
+        })
+        .map(|(_, lead, hint)| format!(" ({lead}; {hint})"))
+        .unwrap_or_default()
+}
+
+/// Validates a parsed `.autobuild/local.toml` against `rules` (default-deny) and returns the
+/// overlay to merge: only `Local` leaves and the interior tables leading to them. Reserved
+/// namespaces and `Inert` keys are dropped; anything else is a violation, and all violations are
+/// reported together, sorted by path.
+fn check_local_table(local: &toml::Table, rules: &[KeyRule]) -> Result<toml::Table> {
+    let mut violations: Vec<(String, String)> = Vec::new();
+    let overlay = walk_local_table(local, rules, &mut Vec::new(), &mut violations);
+    if violations.is_empty() {
+        return Ok(overlay);
+    }
+    violations.sort();
+    violations.dedup();
+    let mut lines: Vec<String> = violations.into_iter().map(|(_, msg)| msg).collect();
+    lines.push(allowed_local_keys_line(rules));
+    bail!("{}", lines.join("\n"))
+}
+
+fn walk_local_table(
+    table: &toml::Table,
+    rules: &[KeyRule],
+    path: &mut Vec<String>,
+    violations: &mut Vec<(String, String)>,
+) -> toml::Table {
+    let mut overlay = toml::Table::new();
+    for (key, value) in sorted_table_entries(table) {
+        path.push(key.to_string());
+        if is_reserved_local_path(path) {
+            // Warned by the warnings pass; never merged.
+        } else if let Some(rule) = rules.iter().find(|r| rule_matches(r.path, path)) {
+            match rule.layer {
+                KeyLayer::Local => {
+                    overlay.insert(key.to_string(), value.clone());
+                }
+                KeyLayer::Committed => {
+                    let rendered = render_key_path(path);
+                    violations.push((
+                        rendered.clone(),
+                        format!(
+                            "{LOCAL_CONFIG_LABEL}: `{rendered}` can only be set in {CONFIG_FILE} (committed repository policy)"
+                        ),
+                    ));
+                }
+                KeyLayer::Inert => {}
+            }
+        } else if rules.iter().any(|r| rule_has_strict_prefix(r.path, path)) {
+            match value {
+                toml::Value::Table(sub) => {
+                    let sub_overlay = walk_local_table(sub, rules, path, violations);
+                    if !sub_overlay.is_empty() {
+                        overlay.insert(key.to_string(), toml::Value::Table(sub_overlay));
+                    }
+                }
+                _ => {
+                    let rendered = render_key_path(path);
+                    violations.push((
+                        rendered.clone(),
+                        format!("{LOCAL_CONFIG_LABEL}: `{rendered}` must be a table"),
+                    ));
+                }
+            }
+        } else {
+            push_unrecognized_local(value, path, violations);
+        }
+        path.pop();
+    }
+    overlay
+}
+
+/// Reports an unrecognized local key; a non-empty unrecognized table reports each leaf.
+fn push_unrecognized_local(
+    value: &toml::Value,
+    path: &mut Vec<String>,
+    violations: &mut Vec<(String, String)>,
+) {
+    if let Some(table) = value.as_table().filter(|t| !t.is_empty()) {
+        for (key, sub) in sorted_table_entries(table) {
+            path.push(key.to_string());
+            push_unrecognized_local(sub, path, violations);
+            path.pop();
+        }
+        return;
+    }
+    let rendered = render_key_path(path);
+    let hint = local_1x_hint(path);
+    violations.push((
+        rendered.clone(),
+        format!(
+            "{LOCAL_CONFIG_LABEL}: `{rendered}` is not a setting {LOCAL_CONFIG_LABEL} accepts{hint}"
+        ),
+    ));
+}
+
+/// The classified leaves present in an overlay, with their values.
+fn collect_overlay_leaves(
+    table: &toml::Table,
+    rules: &[KeyRule],
+    path: &mut Vec<String>,
+    out: &mut Vec<(Vec<String>, toml::Value)>,
+) {
+    for (key, value) in sorted_table_entries(table) {
+        path.push(key.to_string());
+        if rules.iter().any(|r| rule_matches(r.path, path)) {
+            out.push((path.clone(), value.clone()));
+        } else if let Some(sub) = value.as_table() {
+            collect_overlay_leaves(sub, rules, path, out);
+        }
+        path.pop();
+    }
+}
+
+fn nest_value(path: &[String], value: toml::Value) -> toml::Table {
+    let (leaf, parents) = path.split_last().expect("leaf paths are non-empty");
+    let mut table = toml::Table::new();
+    table.insert(leaf.clone(), value);
+    for parent in parents.iter().rev() {
+        let mut outer = toml::Table::new();
+        outer.insert(parent.clone(), toml::Value::Table(table));
+        table = outer;
+    }
+    table
+}
+
+fn toml_error_text(err: impl std::fmt::Display) -> String {
+    err.to_string().trim().to_string()
+}
+
+/// Type-checks the overlay alone (no semantic validation, so a partial `[director.fallback]`
+/// can still inherit the base's `runner`), naming the full path of the first bad leaf.
+fn type_check_local_overlay(overlay: &toml::Table) -> Result<()> {
+    let Err(err) = toml::Value::Table(overlay.clone()).try_into::<Config>() else {
+        return Ok(());
+    };
+    let mut leaves = Vec::new();
+    collect_overlay_leaves(overlay, CONFIG_KEY_RULES, &mut Vec::new(), &mut leaves);
+    for (path, value) in leaves {
+        if let Err(leaf_err) = toml::Value::Table(nest_value(&path, value)).try_into::<Config>() {
+            let key = render_key_path(&path);
+            let text = toml_error_text(leaf_err);
+            // The deserializer may already append the path; it is named up front instead.
+            let text = text
+                .strip_suffix(&format!("in `{key}`"))
+                .map_or(text.as_str(), str::trim_end);
+            bail!("{LOCAL_CONFIG_LABEL}: invalid value for `{key}`: {text}");
+        }
+    }
+    bail!(
+        "{LOCAL_CONFIG_LABEL}: invalid value: {}",
+        toml_error_text(err)
+    )
+}
+
+/// Parses `.autobuild/local.toml` bytes into the overlay to merge (parse → allowlist → types).
+fn local_overlay(bytes: &[u8]) -> Result<toml::Table> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|err| anyhow!("failed to parse {LOCAL_CONFIG_LABEL}: invalid UTF-8 ({err})"))?;
+    let table: toml::Table = toml::from_str(raw).map_err(|err| {
+        anyhow!(
+            "failed to parse {LOCAL_CONFIG_LABEL}: {}",
+            toml_error_text(err)
+        )
+    })?;
+    let overlay = check_local_table(&table, CONFIG_KEY_RULES)?;
+    type_check_local_overlay(&overlay)?;
+    Ok(overlay)
+}
+
+/// Recursive table merge: a table over a table recurses; anything else (scalars, arrays, type
+/// changes) replaces the whole value.
+fn merge_tables(base: &mut toml::Table, overlay: toml::Table) {
+    for (key, value) in overlay {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base_sub)), toml::Value::Table(overlay_sub)) => {
+                merge_tables(base_sub, overlay_sub);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -932,68 +1476,111 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Loads the effective config: `autobuild.toml` (or defaults) with `.autobuild/local.toml`
+    /// layered on top (docs/design/runtime.md §6 "Local Overrides").
     pub fn load(repo_root: &Path) -> Result<Self> {
-        let path = repo_root.join(CONFIG_FILE);
-        match fs::read(&path) {
-            Ok(bytes) => Self::from_toml_bytes(&bytes, &path),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+        let src = ConfigSources::read(repo_root)?;
+        Self::from_sources_at(&src, &repo_root.join(CONFIG_FILE))
+    }
+
+    /// Builds the effective config from both layers; `autobuild.toml` errors name it, and every
+    /// error the local layer introduces names `.autobuild/local.toml`.
+    #[cfg(test)]
+    pub(crate) fn from_sources(src: &ConfigSources) -> Result<Self> {
+        Self::from_sources_at(src, Path::new(CONFIG_FILE))
+    }
+
+    /// [`Config::from_sources`], naming `autobuild.toml` parse errors by `base_path`.
+    pub(crate) fn from_sources_at(src: &ConfigSources, base_path: &Path) -> Result<Self> {
+        // 1. The base is validated alone, so its errors are attributed to autobuild.toml.
+        let (base_cfg, mut merged) = match &src.base {
+            Some(bytes) => {
+                let cfg = Self::from_toml_bytes(bytes, base_path)?;
+                let raw = std::str::from_utf8(bytes)
+                    .with_context(|| format!("failed to read {} as UTF-8", base_path.display()))?;
+                let table: toml::Table = toml::from_str(raw)
+                    .with_context(|| format!("failed to parse {}", base_path.display()))?;
+                (cfg, table)
+            }
+            None => (Self::default(), toml::Table::new()),
+        };
+        // 2. No local layer: exactly the base-only behavior.
+        let Some(local) = &src.local else {
+            return Ok(base_cfg);
+        };
+        // 3-5. Parse, allowlist and type-check the local layer.
+        let overlay = local_overlay(local)?;
+        if overlay.is_empty() {
+            return Ok(base_cfg);
         }
+        // 6-8. Merge, then deserialize and validate the result. The base passed alone and the
+        // overlay holds only `Local` keys, so any new failure comes from the local layer.
+        merge_tables(&mut merged, overlay);
+        let cfg: Self = toml::Value::Table(merged).try_into().map_err(|err| {
+            anyhow!(
+                "{LOCAL_CONFIG_LABEL}: invalid value: {}",
+                toml_error_text(err)
+            )
+        })?;
+        cfg.validate_as(LOCAL_CONFIG_LABEL)?;
+        Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_as(CONFIG_FILE)
+    }
+
+    /// [`Config::validate`] with errors attributed to `file` (`autobuild.toml`, or
+    /// `.autobuild/local.toml` when validating the merged layered config).
+    fn validate_as(&self, file: &str) -> Result<()> {
         if self.base_branch.trim().is_empty() {
-            bail!("autobuild.toml: base_branch must not be empty");
+            bail!("{file}: base_branch must not be empty");
         }
         if self.runtime.max_concurrent_turns == 0 {
-            bail!("autobuild.toml: runtime.max_concurrent_turns must be >= 1");
+            bail!("{file}: runtime.max_concurrent_turns must be >= 1");
         }
         if self.runtime.default_turns_budget <= 0 {
-            bail!("autobuild.toml: runtime.default_turns_budget must be >= 1");
+            bail!("{file}: runtime.default_turns_budget must be >= 1");
         }
         if self.runtime.review_turns_interval < 0 {
-            bail!("autobuild.toml: runtime.review_turns_interval must be >= 0 (0 disables)");
+            bail!("{file}: runtime.review_turns_interval must be >= 0 (0 disables)");
         }
         if self.runtime.turn_timeout_seconds == 0 {
-            bail!("autobuild.toml: runtime.turn_timeout_seconds must be >= 1");
+            bail!("{file}: runtime.turn_timeout_seconds must be >= 1");
         }
         if self.runtime.turn_timeout_seconds > MAX_TURN_TIMEOUT_SECONDS {
-            bail!(
-                "autobuild.toml: runtime.turn_timeout_seconds must be <= {MAX_TURN_TIMEOUT_SECONDS}"
-            );
+            bail!("{file}: runtime.turn_timeout_seconds must be <= {MAX_TURN_TIMEOUT_SECONDS}");
         }
         if self.runtime.lease_ttl_seconds <= 0 {
-            bail!("autobuild.toml: runtime.lease_ttl_seconds must be >= 1");
+            bail!("{file}: runtime.lease_ttl_seconds must be >= 1");
         }
         if self.runtime.lease_ttl_seconds > MAX_LEASE_TTL_SECONDS {
-            bail!("autobuild.toml: runtime.lease_ttl_seconds must be <= {MAX_LEASE_TTL_SECONDS}");
+            bail!("{file}: runtime.lease_ttl_seconds must be <= {MAX_LEASE_TTL_SECONDS}");
         }
 
         if self.tickets.source == "file" {
             bail!(
-                "autobuild.toml: tickets.source = \"file\" is a 1.x setting and is no longer supported in 2.0; remove `source = \"file\"` (or set `source = \"local\"`). 2.0 keeps local tickets in `.autobuild/board.db`; re-create `.autobuild/tickets/*.md` entries with `ab ticket create` (see the `ab-guide` skill's `references/migrate-1x.md`, installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
+                "{file}: tickets.source = \"file\" is a 1.x setting and is no longer supported in 2.0; remove `source = \"file\"` (or set `source = \"local\"`). 2.0 keeps local tickets in `.autobuild/board.db`; re-create `.autobuild/tickets/*.md` entries with `ab ticket create` (see the `ab-guide` skill's `references/migrate-1x.md`, installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
             );
         }
         if self.tickets.source == "hosted" {
             bail!(
-                "autobuild.toml: tickets.source = \"hosted\" is a 1.x setting (the hosted ticket store) and is not supported in 2.0; set `source = \"local\"` (or omit it) or `source = \"github\"`. 2.0 cannot read the hosted store: to keep its tickets, export them with your 1.x `ab ticket show <id> --json` (reinstall 1.x temporarily if needed) and re-create them with `ab ticket create`; see the `ab-guide` skill's `references/migrate-1x.md` (installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
+                "{file}: tickets.source = \"hosted\" is a 1.x setting (the hosted ticket store) and is not supported in 2.0; set `source = \"local\"` (or omit it) or `source = \"github\"`. 2.0 cannot read the hosted store: to keep its tickets, export them with your 1.x `ab ticket show <id> --json` (reinstall 1.x temporarily if needed) and re-create them with `ab ticket create`; see the `ab-guide` skill's `references/migrate-1x.md` (installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
             );
         }
         if !matches!(self.tickets.source.as_str(), "local" | "github" | "command") {
             bail!(
-                "autobuild.toml: invalid tickets.source `{}` (expected \"local\", \"github\", or \"command\")",
+                "{file}: invalid tickets.source `{}` (expected \"local\", \"github\", or \"command\")",
                 self.tickets.source
             );
         }
         if let Some(cmd) = &self.tickets.command
             && (cmd.is_empty() || cmd[0].trim().is_empty())
         {
-            bail!(
-                "autobuild.toml: tickets.command must contain a non-empty executable in element 0"
-            );
+            bail!("{file}: tickets.command must contain a non-empty executable in element 0");
         }
         if self.tickets.source == "command" && self.tickets.command.is_none() {
-            bail!("autobuild.toml: tickets.command is required when tickets.source = \"command\"");
+            bail!("{file}: tickets.command is required when tickets.source = \"command\"");
         }
         if let Some(scope) = &self.tickets.scope_label {
             validate_scope_label_format(scope)?;
@@ -1001,30 +1588,26 @@ impl Config {
         for label in &self.tickets.create_labels {
             if label.is_empty() || label != label.trim() {
                 bail!(
-                    "autobuild.toml: tickets.create_labels entries must be non-empty and trimmed (got `{label}`)"
+                    "{file}: tickets.create_labels entries must be non-empty and trimmed (got `{label}`)"
                 );
             }
         }
         for label in &self.tickets.ready_labels {
             if label.is_empty() || label != label.trim() {
                 bail!(
-                    "autobuild.toml: tickets.ready_labels entries must be non-empty and trimmed (got `{label}`)"
+                    "{file}: tickets.ready_labels entries must be non-empty and trimmed (got `{label}`)"
                 );
             }
         }
         if let Some(a) = &self.tickets.create_assignee
             && (a.is_empty() || a != a.trim())
         {
-            bail!(
-                "autobuild.toml: tickets.create_assignee must be non-empty and trimmed (got `{a}`)"
-            );
+            bail!("{file}: tickets.create_assignee must be non-empty and trimmed (got `{a}`)");
         }
         if let Some(a) = &self.tickets.ready_assignee
             && (a.is_empty() || a != a.trim())
         {
-            bail!(
-                "autobuild.toml: tickets.ready_assignee must be non-empty and trimmed (got `{a}`)"
-            );
+            bail!("{file}: tickets.ready_assignee must be non-empty and trimmed (got `{a}`)");
         }
         if let Some(repo) = &self.tickets.github.repo {
             validate_github_repo("tickets.github.repo", repo)?;
@@ -1032,7 +1615,7 @@ impl Config {
         for (state_key, label_val) in &self.tickets.github.state_labels {
             if label_val.is_empty() || label_val != label_val.trim() {
                 bail!(
-                    "autobuild.toml: tickets.github.state_labels.{state_key} must be non-empty and trimmed (got `{label_val}`)"
+                    "{file}: tickets.github.state_labels.{state_key} must be non-empty and trimmed (got `{label_val}`)"
                 );
             }
         }
@@ -1040,61 +1623,61 @@ impl Config {
             || self.director.fallback_after_seconds > MAX_TURN_TIMEOUT_SECONDS
         {
             bail!(
-                "autobuild.toml: director.fallback_after_seconds must be in 1..={MAX_TURN_TIMEOUT_SECONDS}"
+                "{file}: director.fallback_after_seconds must be in 1..={MAX_TURN_TIMEOUT_SECONDS}"
             );
         }
         if self.director.fallback_cooldown_seconds == 0
             || self.director.fallback_cooldown_seconds > MAX_LEASE_TTL_SECONDS as u64
         {
             bail!(
-                "autobuild.toml: director.fallback_cooldown_seconds must be in 1..={MAX_LEASE_TTL_SECONDS}"
+                "{file}: director.fallback_cooldown_seconds must be in 1..={MAX_LEASE_TTL_SECONDS}"
             );
         }
         if self.director.health_check_interval_seconds > MAX_LEASE_TTL_SECONDS as u64 {
             bail!(
-                "autobuild.toml: director.health_check_interval_seconds must be in 0..={MAX_LEASE_TTL_SECONDS} (0 disables)"
+                "{file}: director.health_check_interval_seconds must be in 0..={MAX_LEASE_TTL_SECONDS} (0 disables)"
             );
         }
         if let Some(fb) = &self.director.fallback {
             validate_runner_spec(&fb.runner)
-                .context("autobuild.toml: director.fallback.runner is invalid")?;
+                .with_context(|| format!("{file}: director.fallback.runner is invalid"))?;
         }
         if self.tickets.poll_interval_seconds < 5 {
             bail!(
-                "autobuild.toml: tickets.poll_interval_seconds must be >= 5 (got {})",
+                "{file}: tickets.poll_interval_seconds must be >= 5 (got {})",
                 self.tickets.poll_interval_seconds
             );
         }
-        self.validate_forge()?;
+        self.validate_forge(file)?;
 
         Ok(())
     }
 
-    fn validate_forge(&self) -> Result<()> {
+    fn validate_forge(&self, file: &str) -> Result<()> {
         let forge = &self.forge;
         if !matches!(forge.provider.as_str(), "local" | "github" | "command") {
             bail!(
-                "autobuild.toml: forge.provider `{}` is invalid (expected \"local\", \"github\", or \"command\")",
+                "{file}: forge.provider `{}` is invalid (expected \"local\", \"github\", or \"command\")",
                 forge.provider
             );
         }
         if let Some(cmd) = &forge.command
             && (cmd.is_empty() || cmd[0].trim().is_empty())
         {
-            bail!("autobuild.toml: forge.command must contain a non-empty executable in element 0");
+            bail!("{file}: forge.command must contain a non-empty executable in element 0");
         }
         if forge.provider == "command" && forge.command.is_none() {
-            bail!("autobuild.toml: forge.command is required when forge.provider = \"command\"");
+            bail!("{file}: forge.command is required when forge.provider = \"command\"");
         }
         if !matches!(forge.merge_policy.as_str(), "director" | "human") {
             bail!(
-                "autobuild.toml: forge.merge_policy `{}` is invalid (expected \"director\" or \"human\")",
+                "{file}: forge.merge_policy `{}` is invalid (expected \"director\" or \"human\")",
                 forge.merge_policy
             );
         }
         if forge.poll_interval_seconds < 5 {
             bail!(
-                "autobuild.toml: forge.poll_interval_seconds must be >= 5 (got {})",
+                "{file}: forge.poll_interval_seconds must be >= 5 (got {})",
                 forge.poll_interval_seconds
             );
         }
@@ -1103,7 +1686,7 @@ impl Config {
             "auto" | "merge" | "squash" | "rebase"
         ) {
             bail!(
-                "autobuild.toml: forge.github.merge_method `{}` is invalid (expected \"auto\", \"merge\", \"squash\", or \"rebase\")",
+                "{file}: forge.github.merge_method `{}` is invalid (expected \"auto\", \"merge\", \"squash\", or \"rebase\")",
                 forge.github.merge_method
             );
         }
@@ -2420,5 +3003,799 @@ health_check_interval_seconds = 60
         let raw = toml::to_string(&cfg).unwrap();
         let back = parse_cfg(&raw).unwrap();
         assert_eq!(back.forge, cfg.forge);
+    }
+
+    // ---- Local overrides (`.autobuild/local.toml`) ----------------------------------------
+
+    fn layers(base: Option<&str>, local: Option<&str>) -> ConfigSources {
+        ConfigSources {
+            base: base.map(|b| b.as_bytes().to_vec()),
+            local: local.map(|l| l.as_bytes().to_vec()),
+        }
+    }
+
+    fn load_layers(base: Option<&str>, local: Option<&str>) -> Result<Config> {
+        Config::from_sources(&layers(base, local))
+    }
+
+    fn local_err(base: Option<&str>, local: &str) -> String {
+        format!(
+            "{:#}",
+            load_layers(base, Some(local)).expect_err("local layer should be rejected")
+        )
+    }
+
+    /// Every config struct as a full literal, never `..Default::default()`: adding a field to any
+    /// config struct fails to compile here until it is listed, and `key_policy_covers_exact_schema`
+    /// then fails until `CONFIG_KEY_RULES` classifies it (a `Local` key also belongs in the
+    /// docs/design/runtime.md §6 allowed list). Every `Option` is `Some`, every `Vec`/map is
+    /// non-empty, and the value set is valid.
+    fn exhaustive_config() -> Config {
+        Config {
+            base_branch: "trunk".to_string(),
+            director: DirectorConfig {
+                mode: DirectorMode::Interactive,
+                runner: "codex".to_string(),
+                model: Some("director-model".to_string()),
+                args: vec!["--director".to_string()],
+                fallback: Some(DirectorFallbackConfig {
+                    runner: "claude".to_string(),
+                    model: Some("fallback-model".to_string()),
+                    args: vec!["--fallback".to_string()],
+                }),
+                fallback_after_seconds: 60,
+                fallback_cooldown_seconds: 120,
+                health_check_interval_seconds: 0,
+            },
+            runtime: RuntimeConfig {
+                max_concurrent_turns: 2,
+                default_turns_budget: 10,
+                review_turns_interval: 5,
+                turn_timeout_seconds: 100,
+                poll_interval_ms: 50,
+                lease_ttl_seconds: 200,
+                resume_interrupted: false,
+                max_resume_chain: 1,
+            },
+            ui: UiConfig { tui: false },
+            tickets: TicketsConfig {
+                source: "github".to_string(),
+                command: Some(vec!["tickets-adapter".to_string()]),
+                scope_label: Some("autobuild".to_string()),
+                create_labels: vec!["created".to_string()],
+                ready_labels: vec!["groomed".to_string()],
+                create_assignee: Some("me".to_string()),
+                ready_assignee: Some("me".to_string()),
+                ready_assignee_resolved: false,
+                intake_wake: false,
+                poll_interval_seconds: 60,
+                github: GitHubTicketsConfig {
+                    repo: Some("owner/tickets".to_string()),
+                    state_labels: BTreeMap::from([(
+                        "ready".to_string(),
+                        "status:ready".to_string(),
+                    )]),
+                },
+            },
+            forge: ForgeConfig {
+                provider: "github".to_string(),
+                command: Some(vec!["forge-adapter".to_string()]),
+                merge_policy: "human".to_string(),
+                poll_interval_seconds: 45,
+                github: GitHubForgeConfig {
+                    repo: Some("owner/forge".to_string()),
+                    merge_method: "squash".to_string(),
+                    auto_merge: true,
+                    delete_branch_on_merge: false,
+                    ignore_bot_comments: false,
+                },
+            },
+            commands: CommandsConfig {
+                setup: Some("make setup".to_string()),
+            },
+            verify: VerifyConfig {
+                command: Some("make check".to_string()),
+                commands: vec!["make test".to_string()],
+            },
+            roles: BTreeMap::from([(
+                "coder".to_string(),
+                RoleConfig {
+                    runner: Some("agy".to_string()),
+                    model: Some("role-model".to_string()),
+                    args: Some(vec!["--role".to_string()]),
+                },
+            )]),
+        }
+    }
+
+    /// Map-key slots normalized to `*` when comparing schema paths with rule paths.
+    const MAP_KEY_SLOTS: &[&[&str]] = &[&["roles"], &["tickets", "github", "state_labels"]];
+
+    /// Leaf paths (real segments) and values of a serialized table; arrays are leaf values.
+    fn schema_leaves(
+        table: &toml::Table,
+        path: &mut Vec<String>,
+        out: &mut Vec<(Vec<String>, toml::Value)>,
+    ) {
+        for (key, value) in table {
+            path.push(key.clone());
+            match value {
+                toml::Value::Table(sub) => schema_leaves(sub, path, out),
+                other => out.push((path.clone(), other.clone())),
+            }
+            path.pop();
+        }
+    }
+
+    fn normalize_schema_path(path: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = path.to_vec();
+        for slot in MAP_KEY_SLOTS {
+            if out.len() > slot.len() && slot.iter().zip(&out).all(|(a, b)| *a == b.as_str()) {
+                out[slot.len()] = "*".to_string();
+            }
+        }
+        out
+    }
+
+    fn rule_path_strings(path: &[Seg]) -> Vec<String> {
+        path.iter()
+            .map(|seg| match seg {
+                Seg::Key(key) => (*key).to_string(),
+                Seg::AnyKey => "*".to_string(),
+            })
+            .collect()
+    }
+
+    fn exhaustive_leaves() -> Vec<(Vec<String>, toml::Value)> {
+        let toml::Value::Table(table) = toml::Value::try_from(exhaustive_config()).unwrap() else {
+            panic!("config serializes to a table");
+        };
+        let mut leaves = Vec::new();
+        schema_leaves(&table, &mut Vec::new(), &mut leaves);
+        leaves
+    }
+
+    /// Exhaustive-config leaves (with real map keys) whose rule has `layer`.
+    fn leaves_with_layer(layer: KeyLayer) -> Vec<(Vec<String>, toml::Value)> {
+        exhaustive_leaves()
+            .into_iter()
+            .filter(|(path, _)| {
+                CONFIG_KEY_RULES
+                    .iter()
+                    .any(|r| r.layer == layer && rule_matches(r.path, path))
+            })
+            .collect()
+    }
+
+    fn toml_for_leaves(leaves: &[(Vec<String>, toml::Value)]) -> String {
+        let mut table = toml::Table::new();
+        for (path, value) in leaves {
+            merge_tables(&mut table, nest_value(path, value.clone()));
+        }
+        toml::to_string(&table).unwrap()
+    }
+
+    #[test]
+    fn local_missing_is_identical_to_base_only() {
+        let bases = [
+            "",
+            "base_branch = \"trunk\"\n[runtime]\nmax_concurrent_turns = 2\n[roles.coder]\nrunner = \"codex\"\n",
+            "[ui]\nweb = true\nfrobnicate = 1\n",
+        ];
+        for base in bases {
+            let layered = load_layers(Some(base), None).unwrap();
+            assert_eq!(layered, parse_cfg(base).unwrap());
+            assert_eq!(
+                config_warnings_from_sources(&layers(Some(base), None)),
+                config_warnings_from_bytes(base.as_bytes())
+            );
+        }
+        let bad = "[runtime]\nmax_concurrent_turns = 0\n";
+        assert_eq!(
+            format!("{:#}", load_layers(Some(bad), None).unwrap_err()),
+            format!("{:#}", parse_cfg(bad).unwrap_err())
+        );
+        assert_eq!(load_layers(None, None).unwrap(), Config::default());
+        assert!(config_warnings_from_sources(&layers(None, None)).is_empty());
+        // An empty local file is a no-op.
+        let base = bases[1];
+        assert_eq!(
+            load_layers(Some(base), Some("")).unwrap(),
+            parse_cfg(base).unwrap()
+        );
+    }
+
+    #[test]
+    fn local_recursive_table_merge() {
+        let base = r#"
+[director]
+runner = "codex"
+model = "dm"
+fallback_after_seconds = 300
+
+[director.fallback]
+runner = "claude"
+model = "fm"
+args = ["--fb"]
+
+[roles.default]
+runner = "claude"
+model = "base-model"
+"#;
+        let local = r#"
+[director]
+model = "local-dm"
+
+[director.fallback]
+model = "local-fm"
+
+[roles.coder]
+runner = "codex"
+"#;
+        let cfg = load_layers(Some(base), Some(local)).unwrap();
+        assert_eq!(cfg.director.runner, "codex");
+        assert_eq!(cfg.director.model.as_deref(), Some("local-dm"));
+        assert_eq!(cfg.director.fallback_after_seconds, 300);
+        let fb = cfg.director.fallback.as_ref().unwrap();
+        assert_eq!(fb.runner, "claude");
+        assert_eq!(fb.model.as_deref(), Some("local-fm"));
+        assert_eq!(fb.args, vec!["--fb"]);
+        let default = cfg.roles.get("default").unwrap();
+        assert_eq!(default.runner.as_deref(), Some("claude"));
+        assert_eq!(default.model.as_deref(), Some("base-model"));
+        let coder = cfg.resolve_role("coder");
+        assert_eq!(coder.runner, "codex");
+        assert_eq!(coder.model.as_deref(), Some("base-model"));
+    }
+
+    #[test]
+    fn local_partial_fallback_inherits_base_runner() {
+        // The overlay type-check must not run semantic validation: a model-only local
+        // `[director.fallback]` is valid once merged over a base `fallback.runner`.
+        let base = "[director.fallback]\nrunner = \"codex\"\n";
+        let cfg = load_layers(Some(base), Some("[director.fallback]\nmodel = \"m\"\n")).unwrap();
+        let fb = cfg.director.fallback.unwrap();
+        assert_eq!(fb.runner, "codex");
+        assert_eq!(fb.model.as_deref(), Some("m"));
+
+        // Without a base fallback the merged partial fallback fails validation, attributed to local.
+        let err = local_err(None, "[director.fallback]\nmodel = \"m\"\n");
+        assert!(
+            err.contains(".autobuild/local.toml: director.fallback.runner is invalid"),
+            "{err}"
+        );
+        let err = local_err(Some(base), "[director.fallback]\nrunner = \"bogus:\"\n");
+        assert!(
+            err.contains(".autobuild/local.toml: director.fallback.runner is invalid"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn local_scalars_and_arrays_replace_whole() {
+        let base = "[roles.default]\nrunner = \"claude\"\nargs = [\"x\", \"y\"]\n[runtime]\nmax_concurrent_turns = 6\n[tickets]\nintake_wake = true\n";
+        let local = "[roles.default]\nargs = [\"z\"]\n[runtime]\nmax_concurrent_turns = 2\n[tickets]\nintake_wake = false\n";
+        let cfg = load_layers(Some(base), Some(local)).unwrap();
+        assert_eq!(
+            cfg.roles["default"].args.as_deref(),
+            Some(&["z".to_string()][..])
+        );
+        assert_eq!(cfg.roles["default"].runner.as_deref(), Some("claude"));
+        assert_eq!(cfg.runtime.max_concurrent_turns, 2);
+        assert!(!cfg.tickets.intake_wake);
+        let cfg = load_layers(Some(base), Some("[roles.default]\nargs = []\n")).unwrap();
+        assert_eq!(cfg.roles["default"].args.as_deref(), Some(&[][..]));
+    }
+
+    #[test]
+    fn local_committed_keys_rejected() {
+        let committed = leaves_with_layer(KeyLayer::Committed);
+        let rendered: Vec<String> = committed.iter().map(|(p, _)| render_key_path(p)).collect();
+        for must in [
+            "forge.merge_policy",
+            "tickets.github.state_labels.ready",
+            "base_branch",
+        ] {
+            assert!(
+                rendered.iter().any(|r| r == must),
+                "{must} missing: {rendered:?}"
+            );
+        }
+        for (path, value) in &committed {
+            let local = toml_for_leaves(&[(path.clone(), value.clone())]);
+            let err = local_err(None, &local);
+            let key = render_key_path(path);
+            assert!(
+                err.contains(&format!(
+                    ".autobuild/local.toml: `{key}` can only be set in autobuild.toml"
+                )),
+                "{key}: {err}"
+            );
+        }
+        // Every violation is reported together, sorted by path, with the allowed list last.
+        let err = local_err(None, &toml_for_leaves(&committed));
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), committed.len() + 1, "{err}");
+        let mut sorted = rendered.clone();
+        sorted.sort();
+        for (line, key) in lines.iter().zip(&sorted) {
+            assert!(line.contains(&format!("`{key}`")), "{line} vs {key}");
+        }
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .starts_with("allowed in .autobuild/local.toml: ")
+        );
+    }
+
+    #[test]
+    fn local_allowed_keys_accepted() {
+        let local_leaves = leaves_with_layer(KeyLayer::Local);
+        let rule_count = CONFIG_KEY_RULES
+            .iter()
+            .filter(|r| r.layer == KeyLayer::Local)
+            .count();
+        assert_eq!(local_leaves.len(), rule_count);
+        let cfg = load_layers(Some(""), Some(&toml_for_leaves(&local_leaves))).unwrap();
+        let exhaustive = exhaustive_config();
+        assert_eq!(cfg.director, exhaustive.director);
+        assert_eq!(cfg.runtime, exhaustive.runtime);
+        assert_eq!(cfg.ui, exhaustive.ui);
+        assert_eq!(cfg.roles, exhaustive.roles);
+        assert_eq!(
+            cfg.tickets.ready_assignee,
+            exhaustive.tickets.ready_assignee
+        );
+        assert_eq!(
+            cfg.tickets.create_assignee,
+            exhaustive.tickets.create_assignee
+        );
+        assert_eq!(cfg.tickets.intake_wake, exhaustive.tickets.intake_wake);
+        assert_eq!(
+            cfg.tickets.poll_interval_seconds,
+            exhaustive.tickets.poll_interval_seconds
+        );
+        assert_eq!(
+            cfg.forge.poll_interval_seconds,
+            exhaustive.forge.poll_interval_seconds
+        );
+        // Committed settings keep their base values.
+        assert_eq!(cfg.forge.merge_policy, "director");
+        assert_eq!(cfg.tickets.source, "local");
+        assert_eq!(cfg.base_branch, "main");
+        // The allowed line names every Local rule.
+        let line = allowed_local_keys_line(CONFIG_KEY_RULES);
+        for must in [
+            "director.{mode,runner,model,args,fallback_after_seconds,fallback_cooldown_seconds,health_check_interval_seconds}",
+            "director.fallback.{runner,model,args}",
+            "ui.tui",
+            "roles.<name>.{runner,model,args}",
+            "forge.poll_interval_seconds",
+        ] {
+            assert!(line.contains(must), "{must} not in {line}");
+        }
+    }
+
+    #[test]
+    fn local_unrecognized_keys_rejected() {
+        for (local, key) in [
+            ("[runtime]\ntypo = 1\n", "runtime.typo"),
+            ("[roles.coder]\ntypo = 1\n", "roles.coder.typo"),
+            ("[director.fallback]\ntypo = 1\n", "director.fallback.typo"),
+            ("frobnicate = 1\n", "frobnicate"),
+            ("[frobnicate]\n", "frobnicate"),
+        ] {
+            let err = local_err(None, local);
+            assert!(
+                err.contains(&format!(
+                    ".autobuild/local.toml: `{key}` is not a setting .autobuild/local.toml accepts"
+                )),
+                "{key}: {err}"
+            );
+            assert!(err.contains("(see docs/design/runtime.md §6)"), "{err}");
+        }
+        let err = local_err(None, "director = 5\n");
+        assert!(
+            err.contains(".autobuild/local.toml: `director` must be a table"),
+            "{err}"
+        );
+        let err = local_err(None, "[roles]\ncoder = \"codex\"\n");
+        assert!(
+            err.contains(".autobuild/local.toml: `roles.coder` must be a table"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn local_quoted_dotted_keys_do_not_masquerade() {
+        for (local, key) in [
+            (
+                "\"tickets.ready_assignee\" = \"me\"\n",
+                "`\"tickets.ready_assignee\"`",
+            ),
+            (
+                "[tickets]\n\"github.repo\" = \"o/n\"\n",
+                "`tickets.\"github.repo\"`",
+            ),
+            (
+                "[runtime]\n\"max_concurrent_turns.x\" = 1\n",
+                "`runtime.\"max_concurrent_turns.x\"`",
+            ),
+        ] {
+            let err = local_err(None, local);
+            assert!(
+                err.contains(&format!(
+                    "{key} is not a setting .autobuild/local.toml accepts"
+                )),
+                "{key}: {err}"
+            );
+        }
+        let cfg = load_layers(None, Some("tickets.ready_assignee = \"me\"\n")).unwrap();
+        assert_eq!(cfg.tickets.ready_assignee.as_deref(), Some("me"));
+    }
+
+    #[test]
+    fn local_1x_keys_get_hints() {
+        for (local, key, hint) in [
+            (
+                "capacity = 3\n",
+                "capacity",
+                "(1.x; use `[runtime].max_concurrent_turns`)",
+            ),
+            (
+                "ticketScanIntervalSeconds = 30\n",
+                "ticketScanIntervalSeconds",
+                "(1.x; use `[tickets].poll_interval_seconds`)",
+            ),
+            (
+                "[accounts]\nx = 1\n",
+                "accounts.x",
+                "(1.x `[accounts]`; unused in 2.0, remove it)",
+            ),
+            (
+                "[operator.a]\nb = 1\n",
+                "operator.a.b",
+                "(1.x `[operator]`; unused in 2.0, remove it)",
+            ),
+            (
+                "[upgrade]\nchannel = \"beta\"\n",
+                "upgrade.channel",
+                "(1.x `[upgrade]`; unused in 2.0, remove it)",
+            ),
+            (
+                "[roles.coder]\nalternates = []\n",
+                "roles.coder.alternates",
+                ROLE_ALTERNATES_1X_HINT,
+            ),
+            (
+                "[roles.coder]\nruntime = \"claude\"\n",
+                "roles.coder.runtime",
+                ROLE_RUNTIME_1X_HINT,
+            ),
+        ] {
+            let err = local_err(None, local);
+            let line = err
+                .lines()
+                .find(|l| l.contains(&format!("`{key}`")))
+                .unwrap_or_else(|| panic!("{key} not reported: {err}"));
+            assert!(
+                line.contains("is not a setting .autobuild/local.toml accepts"),
+                "{line}"
+            );
+            assert!(line.contains(hint), "{line}");
+        }
+    }
+
+    #[test]
+    fn local_errors_name_local_file() {
+        let err = local_err(Some(""), "[runtime]\nmax_concurrent_turns = 0\n");
+        assert!(
+            err.contains(".autobuild/local.toml: runtime.max_concurrent_turns must be >= 1"),
+            "{err}"
+        );
+        let base_err = format!(
+            "{:#}",
+            load_layers(Some("[runtime]\nmax_concurrent_turns = 0\n"), Some("")).unwrap_err()
+        );
+        assert!(
+            base_err.contains("autobuild.toml: runtime.max_concurrent_turns must be >= 1")
+                && !base_err.contains("local.toml"),
+            "{base_err}"
+        );
+        // A broken base is attributed to the base even when local is valid.
+        let base_err = format!(
+            "{:#}",
+            load_layers(
+                Some("[forge]\nprovider = \"bogus\"\n"),
+                Some("[ui]\ntui = false\n")
+            )
+            .unwrap_err()
+        );
+        assert!(
+            base_err.starts_with("autobuild.toml: forge.provider"),
+            "{base_err}"
+        );
+
+        let err = local_err(None, "[forge]\npoll_interval_seconds = 1\n");
+        assert!(
+            err.contains(".autobuild/local.toml: forge.poll_interval_seconds must be >= 5"),
+            "{err}"
+        );
+        for (local, key) in [
+            (
+                "[runtime]\nmax_concurrent_turns = \"two\"\n",
+                "runtime.max_concurrent_turns",
+            ),
+            ("[ui]\ntui = 1\n", "ui.tui"),
+            ("[roles.coder]\nargs = \"x\"\n", "roles.coder.args"),
+            ("[director.fallback]\nargs = 3\n", "director.fallback.args"),
+        ] {
+            let err = local_err(None, local);
+            assert!(
+                err.starts_with(&format!(
+                    ".autobuild/local.toml: invalid value for `{key}`: "
+                )),
+                "{key}: {err}"
+            );
+        }
+        let err = local_err(None, "[runtime\n");
+        assert!(
+            err.starts_with("failed to parse .autobuild/local.toml: "),
+            "{err}"
+        );
+        let err = format!(
+            "{:#}",
+            Config::from_sources(&ConfigSources {
+                base: None,
+                local: Some(vec![0xff, 0xfe]),
+            })
+            .unwrap_err()
+        );
+        assert!(
+            err.starts_with("failed to parse .autobuild/local.toml: invalid UTF-8"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn local_inert_and_reserved_warn_with_attribution() {
+        let base = "[roles.default]\nrunner = \"claude\"\n[ui]\nweb = true\n";
+        let local = r#"
+[roles.foo]
+runner = "codex"
+
+[roles.plan-review]
+runner = "codex"
+
+[ui]
+web = true
+enabled = true
+
+[hooks.pre_merge]
+run = "x"
+"#;
+        let src = layers(Some(base), Some(local));
+        let cfg = Config::from_sources(&src).unwrap();
+        // Inert `[ui]` keys and the reserved `[hooks]` never reach the effective config...
+        assert_eq!(cfg.ui, UiConfig::default());
+        assert_eq!(cfg, {
+            let mut expected = parse_cfg(base).unwrap();
+            for role in ["foo", "plan-review"] {
+                expected.roles.insert(
+                    role.to_string(),
+                    RoleConfig {
+                        runner: Some("codex".to_string()),
+                        model: None,
+                        args: None,
+                    },
+                );
+            }
+            expected
+        });
+        // ...while unknown role entries are accepted map slots and retained.
+        assert_eq!(cfg.resolve_role("foo").runner, "codex");
+
+        let warnings = config_warnings_from_sources(&src);
+        let base_warnings = config_warnings_from_bytes(base.as_bytes());
+        assert_eq!(base_warnings, vec![removed_web_ui_key_notice("web")]);
+        assert_eq!(&warnings[..base_warnings.len()], &base_warnings[..]);
+        let local_warnings = &warnings[base_warnings.len()..];
+        assert_eq!(local_warnings.len(), 5, "{local_warnings:#?}");
+        for warning in local_warnings {
+            assert!(warning.contains(".autobuild/local.toml"), "{warning}");
+            assert!(!warning.contains("in autobuild.toml"), "{warning}");
+        }
+        for must in [
+            "unknown role `roles.foo` in .autobuild/local.toml",
+            "unknown role `roles.plan-review` in .autobuild/local.toml (1.x); use `[roles.plan-reviewer]`",
+            "`[hooks]` in .autobuild/local.toml is reserved",
+            "remove it from .autobuild/local.toml",
+            "(in .autobuild/local.toml)",
+        ] {
+            assert!(
+                local_warnings.iter().any(|w| w.contains(must)),
+                "{must}: {local_warnings:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_reads_local_from_state_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join(CONFIG_FILE),
+            "[runtime]\nmax_concurrent_turns = 6\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(tmp.path())
+                .unwrap()
+                .runtime
+                .max_concurrent_turns,
+            6
+        );
+        fs::create_dir_all(state_dir(tmp.path())).unwrap();
+        assert_eq!(
+            local_config_path(tmp.path()),
+            tmp.path().join(".autobuild").join("local.toml")
+        );
+        fs::write(
+            local_config_path(tmp.path()),
+            "[runtime]\nmax_concurrent_turns = 2\n[roles.foo]\nrunner = \"codex\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(tmp.path())
+                .unwrap()
+                .runtime
+                .max_concurrent_turns,
+            2
+        );
+        assert_eq!(
+            config_warnings(tmp.path()),
+            vec!["unknown role `roles.foo` in .autobuild/local.toml".to_string()]
+        );
+        // Local without a base file layers over the defaults.
+        fs::remove_file(tmp.path().join(CONFIG_FILE)).unwrap();
+        assert_eq!(
+            Config::load(tmp.path())
+                .unwrap()
+                .runtime
+                .max_concurrent_turns,
+            2
+        );
+        // A directory at local.toml is a read error naming the path.
+        fs::remove_file(local_config_path(tmp.path())).unwrap();
+        fs::create_dir(local_config_path(tmp.path())).unwrap();
+        let err = format!("{:#}", Config::load(tmp.path()).unwrap_err());
+        assert!(
+            err.contains("failed to read") && err.contains(".autobuild/local.toml"),
+            "{err}"
+        );
+        assert!(config_warnings(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn key_policy_covers_exact_schema() {
+        let schema: std::collections::BTreeSet<Vec<String>> = exhaustive_leaves()
+            .iter()
+            .map(|(path, _)| normalize_schema_path(path))
+            .collect();
+        let classified: std::collections::BTreeSet<Vec<String>> = CONFIG_KEY_RULES
+            .iter()
+            .filter(|r| matches!(r.layer, KeyLayer::Local | KeyLayer::Committed))
+            .map(|r| rule_path_strings(r.path))
+            .collect();
+        let unclassified: Vec<_> = schema.difference(&classified).collect();
+        let stale: Vec<_> = classified.difference(&schema).collect();
+        assert!(
+            unclassified.is_empty(),
+            "classify these settings in CONFIG_KEY_RULES (and runtime.md §6 if Local): {unclassified:?}"
+        );
+        assert!(stale.is_empty(), "rules without a setting: {stale:?}");
+        for rule in CONFIG_KEY_RULES
+            .iter()
+            .filter(|r| r.layer == KeyLayer::Inert)
+        {
+            let path = rule_path_strings(rule.path);
+            assert!(
+                !schema.contains(&path),
+                "Inert rule is a live setting: {path:?}"
+            );
+        }
+        for path in &schema {
+            assert!(
+                !is_reserved_local_path(path),
+                "{path:?} lies under a reserved namespace; replace the reservation with explicit rules"
+            );
+        }
+        // Rules are unique.
+        let mut all: Vec<Vec<String>> = CONFIG_KEY_RULES
+            .iter()
+            .map(|r| rule_path_strings(r.path))
+            .collect();
+        let total = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), total, "duplicate CONFIG_KEY_RULES entries");
+    }
+
+    #[test]
+    fn key_policy_covers_known_key_lists() {
+        let lists: &[(&[&str], &[&str])] = &[
+            (&[], KNOWN_TOP_LEVEL_KEYS),
+            (&["director"], KNOWN_DIRECTOR_KEYS),
+            (&["director", "fallback"], KNOWN_DIRECTOR_FALLBACK_KEYS),
+            (&["runtime"], KNOWN_RUNTIME_KEYS),
+            (&["ui"], KNOWN_UI_KEYS),
+            (&["ui"], REMOVED_WEB_UI_KEYS),
+            (&["ui"], &["enabled"]),
+            (&["tickets"], KNOWN_TICKETS_KEYS),
+            (&["tickets", "github"], KNOWN_TICKETS_GITHUB_KEYS),
+            (&["forge"], KNOWN_FORGE_KEYS),
+            (&["forge", "github"], KNOWN_FORGE_GITHUB_KEYS),
+            (&["commands"], KNOWN_COMMANDS_KEYS),
+            (&["verify"], KNOWN_VERIFY_KEYS),
+            (&["roles"], KNOWN_ROLE_KEYS),
+            (&["roles", "coder"], KNOWN_ROLE_FIELD_KEYS),
+        ];
+        for (parent, keys) in lists {
+            for key in *keys {
+                let mut path: Vec<String> = parent.iter().map(|s| s.to_string()).collect();
+                path.push(key.to_string());
+                assert!(
+                    CONFIG_KEY_RULES
+                        .iter()
+                        .any(|r| rule_matches(r.path, &path)
+                            || rule_has_strict_prefix(r.path, &path)),
+                    "{path:?} is a known key but not classified in CONFIG_KEY_RULES"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unclassified_field_cannot_acquire_local_permission() {
+        let local: toml::Table =
+            toml::from_str("[runtime]\nmax_concurrent_turns = 2\nnew_field = 1\n").unwrap();
+        let base_rules = [key_rule!(Local, "runtime", "max_concurrent_turns")];
+        let err = format!("{:#}", check_local_table(&local, &base_rules).unwrap_err());
+        assert!(
+            err.contains("`runtime.new_field` is not a setting .autobuild/local.toml accepts"),
+            "{err}"
+        );
+        let committed_rules = [
+            key_rule!(Local, "runtime", "max_concurrent_turns"),
+            key_rule!(Committed, "runtime", "new_field"),
+        ];
+        let err = format!(
+            "{:#}",
+            check_local_table(&local, &committed_rules).unwrap_err()
+        );
+        assert!(
+            err.contains("`runtime.new_field` can only be set in autobuild.toml"),
+            "{err}"
+        );
+        let local_rules = [
+            key_rule!(Local, "runtime", "max_concurrent_turns"),
+            key_rule!(Local, "runtime", "new_field"),
+        ];
+        assert_eq!(check_local_table(&local, &local_rules).unwrap(), local);
+
+        // The overlay never carries a non-Local leaf, so serde never sees one.
+        let mixed: toml::Table = toml::from_str(
+            "[runtime]\nmax_concurrent_turns = 2\nold = 1\n[hooks.x]\ny = 1\n[ui]\nweb = true\n",
+        )
+        .unwrap();
+        let rules = [
+            key_rule!(Local, "runtime", "max_concurrent_turns"),
+            key_rule!(Inert, "runtime", "old"),
+            key_rule!(Inert, "ui", "web"),
+        ];
+        let overlay = check_local_table(&mixed, &rules).unwrap();
+        let expected: toml::Table =
+            toml::from_str("[runtime]\nmax_concurrent_turns = 2\n").unwrap();
+        assert_eq!(overlay, expected);
     }
 }
