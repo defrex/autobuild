@@ -1249,7 +1249,7 @@ impl Supervisor {
             let write_lease_key = format!("worktree-write:{}", build.slug);
             let ch_id = build_channel_id(&build.slug);
             let channel = board.get_channel(&ch_id)?;
-            let recent = board.read_messages(Some(&ch_id), job.thread_id, None, 25)?;
+            let recent = board.read_recent_messages(Some(&ch_id), job.thread_id, 25)?;
             let last_msg_before = board.latest_message_id(&ch_id)?;
 
             let actor = format!("{}:{}", job.role, build.slug);

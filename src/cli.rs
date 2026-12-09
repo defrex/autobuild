@@ -504,13 +504,17 @@ pub enum MsgCmd {
         #[arg(long = "as", value_name = "ACTOR")]
         as_actor: Option<String>,
     },
-    /// Read messages from a channel or thread
+    /// Read messages from a channel or thread: the newest `--limit` in chronological order
+    /// (older ones dropped); with `--since`, the oldest `--limit` after that id
     Read {
         channel: String,
+        /// Read only this thread (its root message plus replies)
         #[arg(long)]
         thread: Option<i64>,
+        /// Page forward: messages with an id greater than this
         #[arg(long)]
         since: Option<i64>,
+        /// Max messages to return
         #[arg(long, default_value_t = 50)]
         limit: i64,
     },

@@ -11,8 +11,8 @@ use clap::Parser;
 use serde::Serialize;
 
 use autobuild::board::{
-    Attachment, CreateTicketOptions, Message, SpecialistJob, Ticket, TurnRun, UpdateTicketOptions,
-    Wake, format_attachments_inline, format_author_plain,
+    Attachment, Board, CreateTicketOptions, Message, SpecialistJob, Ticket, TurnRun,
+    UpdateTicketOptions, Wake, format_attachments_inline, format_author_plain,
 };
 use autobuild::cli::{
     BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, RunnerCmd, SkillsCmd, TicketCmd,
@@ -1727,15 +1727,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
 
         Commands::Tail { channel, last } => {
             let board = svc.open_board()?;
-            let initial = board.read_messages(channel.as_deref(), None, None, 1000)?;
-            let start = initial.len().saturating_sub(last);
-            let mut last_id = 0i64;
-            for m in &initial[start..] {
+            let (initial, mut last_id) = tail_initial_window(&board, channel.as_deref(), last)?;
+            for m in &initial {
                 println!("{}", tail_line(m));
-                last_id = last_id.max(m.id);
-            }
-            if let Some(m) = initial.last() {
-                last_id = last_id.max(m.id);
             }
 
             let shutdown = Arc::new(AtomicBool::new(false));
@@ -1757,6 +1751,21 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Initial `ab tail` window: the newest `last` messages (ascending) plus the id to poll forward
+/// from (the newest message's id, or 0 on an empty board/channel). `last = 0` prints nothing but
+/// still starts after the current newest message.
+fn tail_initial_window(
+    board: &Board,
+    channel: Option<&str>,
+    last: usize,
+) -> Result<(Vec<Message>, i64)> {
+    let fetch = i64::try_from(last.max(1)).unwrap_or(i64::MAX);
+    let mut window = board.read_recent_messages(channel, None, fetch)?;
+    let cursor = window.last().map_or(0, |m| m.id);
+    window.drain(..window.len().saturating_sub(last));
+    Ok((window, cursor))
 }
 
 /// One unread message in `ab inbox` / `ab wait` text output. A thread reply carries
@@ -2033,5 +2042,44 @@ mod tests {
         );
         let plain = build("merged", "x", None);
         assert_eq!(landing_line(&plain, Some("local_merge")), "local merge");
+    }
+
+    #[test]
+    fn tail_initial_window_prints_newest_last_beyond_1000() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        let ids_of = |msgs: &[Message]| msgs.iter().map(|m| m.id).collect::<Vec<_>>();
+
+        let (rows, cursor) = tail_initial_window(&board, None, 5).unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(cursor, 0, "empty board polls from the start");
+
+        let mut merges = Vec::new();
+        for i in 0..1050 {
+            let ch = if i % 2 == 0 { "merges" } else { "escalations" };
+            let m = board
+                .post_message(ch, None, "system", &format!("n{i}"), &[])
+                .unwrap();
+            if ch == "merges" {
+                merges.push(m.id);
+            }
+        }
+        let newest = board.latest_message_id("escalations").unwrap();
+        assert!(newest > 1000);
+
+        let (rows, cursor) = tail_initial_window(&board, None, 5).unwrap();
+        assert_eq!(ids_of(&rows), ((newest - 4)..=newest).collect::<Vec<_>>());
+        assert_eq!(cursor, newest);
+
+        let (rows, cursor) = tail_initial_window(&board, Some("merges"), 3).unwrap();
+        assert_eq!(ids_of(&rows), merges[merges.len() - 3..].to_vec());
+        assert_eq!(cursor, *merges.last().unwrap());
+
+        let (rows, cursor) = tail_initial_window(&board, None, 0).unwrap();
+        assert!(rows.is_empty(), "--last 0 prints nothing");
+        assert_eq!(
+            cursor, newest,
+            "--last 0 still follows after the newest message"
+        );
     }
 }

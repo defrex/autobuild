@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use autobuild::board::{Board, build_channel_id};
-use autobuild::config::{ResolvedRoleRunner, artifacts_dir, board_db_path};
+use autobuild::config::{Config, ResolvedRoleRunner, artifacts_dir, board_db_path};
 use autobuild::runner::{
     AGY_PROMPT_INLINE_MAX_BYTES, PROMPT_MESSAGES_MAX_BYTES, TurnRequest, compose_specialist_prompt,
     run_headless_turn,
 };
 use autobuild::service::Service;
+use autobuild::supervisor::Supervisor;
 
 mod support;
 
@@ -138,7 +139,7 @@ poll_interval_ms = 50
             .unwrap();
     }
 
-    let recent = board.read_messages(Some(&ch), None, None, 25).unwrap();
+    let recent = board.read_recent_messages(Some(&ch), None, 25).unwrap();
     assert_eq!(recent.len(), 25);
     let total_raw_bytes: usize = recent.iter().map(|m| m.body.len()).sum();
     assert!(total_raw_bytes > 200 * 1024);
@@ -499,5 +500,153 @@ runner = "codex"
             .join(format!("prompts/{}.md", tester_run.id))
             .exists(),
         "codex turn must not create a prompt artifact file"
+    );
+}
+
+/// Drives `Supervisor::tick_once` until the job finishes, returning the prompt the fake runner
+/// captured on stdin.
+fn run_specialist_and_capture(root: &Path, db_path: &Path, job_id: &str, capture: &Path) -> String {
+    let _ = fs::remove_file(capture);
+    let config = Config::load(root).unwrap();
+    let mut sup = Supervisor::new(root.to_path_buf(), config);
+    let done = wait_until(Duration::from_secs(20), || {
+        sup.tick_once().expect("tick_once");
+        let board = Board::open_and_init(db_path).unwrap();
+        board
+            .list_specialist_jobs(None, None)
+            .unwrap()
+            .iter()
+            .any(|j| j.id == job_id && j.status == "completed")
+    });
+    assert!(done, "specialist job {job_id} did not complete");
+    fs::read_to_string(capture).unwrap()
+}
+
+/// Positions of `markers` in `prompt`, asserting each appears.
+fn marker_positions(prompt: &str, markers: impl Iterator<Item = String>) -> Vec<usize> {
+    markers
+        .map(|m| {
+            prompt
+                .find(&m)
+                .unwrap_or_else(|| panic!("prompt missing {m}:\n{prompt}"))
+        })
+        .collect()
+}
+
+/// A specialist spawned into a build channel (or thread) longer than its 25-message context
+/// window gets the 25 *newest* messages, oldest first.
+#[test]
+fn specialist_prompt_receives_newest_25_channel_and_thread_messages() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let capture = root.join(".autobuild/planner_prompt.txt");
+    write_config(
+        &root,
+        &format!(
+            r#"
+base_branch = "main-v2"
+
+[director]
+mode = "interactive"
+
+[runtime]
+max_concurrent_turns = 2
+turn_timeout_seconds = 30
+poll_interval_ms = 50
+
+[roles.lead]
+runner = "sh:cat >/dev/null"
+
+[roles.planner]
+runner = "sh:cat > '{}'"
+"#,
+            capture.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    stage_init_skills(&root);
+    run_git(&root, &["commit", "-m", "commit skills"]);
+    let ticket = director
+        .ticket_create(
+            "Recent window",
+            "Newest-25 specialist context",
+            "ready",
+            None,
+        )
+        .unwrap();
+    let build = director
+        .build_start(&ticket.id, Some("recent-window"), None)
+        .unwrap();
+    let ch = build_channel_id(&build.slug);
+    let db_path = board_db_path(&root);
+
+    // Channel window: 40 numbered posts after the build-start message.
+    let channel_job = {
+        let mut board = Board::open_and_init(&db_path).unwrap();
+        for i in 1..=40 {
+            board
+                .post_message(&ch, None, "user", &format!("[[CH-{i:02}]]"), &[])
+                .unwrap();
+        }
+        board
+            .enqueue_specialist_job(&build.id, "planner", None, "plan it", false, false)
+            .unwrap()
+    };
+    let prompt = run_specialist_and_capture(&root, &db_path, &channel_job.id, &capture);
+    let pos = marker_positions(&prompt, (16..=40).map(|i| format!("[[CH-{i:02}]]")));
+    assert!(pos.windows(2).all(|w| w[0] < w[1]), "chronological order");
+    for i in 1..=15 {
+        assert!(
+            !prompt.contains(&format!("[[CH-{i:02}]]")),
+            "oldest CH-{i:02} should be trimmed"
+        );
+    }
+
+    // Thread window: root + 30 replies interleaved with top-level posts; the thread job sees the
+    // 25 newest replies only (the root and the oldest replies fall outside the window).
+    let thread_job = {
+        let mut board = Board::open_and_init(&db_path).unwrap();
+        let root_msg = board
+            .post_message(&ch, None, "user", "[[THREAD-ROOT]]", &[])
+            .unwrap();
+        for i in 1..=30 {
+            board
+                .post_message(
+                    &ch,
+                    Some(root_msg.id),
+                    "user",
+                    &format!("[[TH-{i:02}]]"),
+                    &[],
+                )
+                .unwrap();
+            board
+                .post_message(&ch, None, "user", &format!("[[TOP-{i:02}]]"), &[])
+                .unwrap();
+        }
+        board
+            .enqueue_specialist_job(
+                &build.id,
+                "planner",
+                Some(root_msg.id),
+                "thread it",
+                false,
+                false,
+            )
+            .unwrap()
+    };
+    let prompt = run_specialist_and_capture(&root, &db_path, &thread_job.id, &capture);
+    let pos = marker_positions(&prompt, (6..=30).map(|i| format!("[[TH-{i:02}]]")));
+    assert!(pos.windows(2).all(|w| w[0] < w[1]), "chronological order");
+    for i in 1..=5 {
+        assert!(
+            !prompt.contains(&format!("[[TH-{i:02}]]")),
+            "oldest TH-{i:02} should be trimmed"
+        );
+    }
+    assert!(!prompt.contains("[[THREAD-ROOT]]"));
+    assert!(
+        !prompt.contains("[[TOP-"),
+        "thread window excludes top-level posts"
     );
 }

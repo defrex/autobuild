@@ -2369,7 +2369,12 @@ impl Service {
         limit: i64,
     ) -> Result<Vec<Message>> {
         let board = self.open_board()?;
-        board.read_messages(Some(channel), thread_id, since_id, limit)
+        match since_id {
+            // Cursor pagination: ascending forward from `since_id`.
+            Some(_) => board.read_messages(Some(channel), thread_id, since_id, limit),
+            // No cursor: the newest `limit` messages, ascending (oldest dropped).
+            None => board.read_recent_messages(Some(channel), thread_id, limit),
+        }
     }
 
     pub fn msg_pin_summary(&self, channel: &str, summary: &str) -> Result<()> {
