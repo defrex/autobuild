@@ -378,6 +378,43 @@ pub struct Supervisor {
     lock_strikes: LockRefusalStrikes,
     /// `[hooks.<name>]` command hook workers (runtime.md §1 "Command hooks").
     hooks: crate::hooks::manager::HookManager,
+    /// Set by the foreground TUI while a draft, attachment, send, paste, drag or modal is open
+    /// (ADR 021 §4); a `when_idle` restart waits for it to clear.
+    unsent_draft: Arc<AtomicBool>,
+    /// The on-disk version probe for this launch (`None`: no probe).
+    probe_cmd: Option<crate::restart::ProbeCommand>,
+    probe: Option<crate::restart::probe::VersionProbeWorker>,
+    /// Whether startup recorded `supervisor_runtime` (the probe then writes only on change).
+    runtime_recorded: bool,
+    restart: RestartState,
+    /// The shutdown drain actually deleted our supervisor lease row.
+    lease_released: bool,
+    /// Bound of the shutdown drain ([`SHUTDOWN_DRAIN`]; tests shorten it).
+    drain_timeout: Duration,
+}
+
+/// Restart progress for this incarnation (ADR 021 §4).
+#[derive(Debug, Default)]
+struct RestartState {
+    /// A `when_idle` request is waiting for idle: no new launches or health checks.
+    draining: bool,
+    /// A restart was decided: the shutdown signal fired for it.
+    intent: bool,
+}
+
+/// What `ab up` does once [`Supervisor::run`] returned `Ok` (ADR 021 §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitAction {
+    Quit,
+    /// Re-exec: a restart was decided and the drain released the lease.
+    Restart,
+    /// A restart was decided but the lease was not released; exit non-zero with this message.
+    RestartAborted(String),
+}
+
+enum RestartStep {
+    Continue,
+    Hold,
 }
 
 impl Supervisor {
@@ -420,6 +457,45 @@ impl Supervisor {
             lock_refusals_logged: BoundedDedupSet::new(256),
             lock_strikes: LockRefusalStrikes::default(),
             hooks,
+            unsent_draft: Arc::new(AtomicBool::new(false)),
+            probe_cmd: None,
+            probe: None,
+            runtime_recorded: false,
+            restart: RestartState::default(),
+            lease_released: false,
+            drain_timeout: SHUTDOWN_DRAIN,
+        }
+    }
+
+    /// Enables durable restart (ADR 021 §4): the TUI's unsent-draft flag and the on-disk
+    /// version probe for this launch.
+    pub fn with_restart(
+        mut self,
+        unsent_draft: Arc<AtomicBool>,
+        probe_cmd: Option<crate::restart::ProbeCommand>,
+    ) -> Self {
+        self.unsent_draft = unsent_draft;
+        self.probe_cmd = probe_cmd;
+        self
+    }
+
+    /// Shortens the shutdown drain (tests).
+    #[doc(hidden)]
+    pub fn set_drain_timeout_for_tests(&mut self, d: Duration) {
+        self.drain_timeout = d;
+    }
+
+    /// What to do after [`Supervisor::run`] returned `Ok`.
+    pub fn exit_action(&self) -> ExitAction {
+        if !self.restart.intent {
+            return ExitAction::Quit;
+        }
+        if self.lease_released {
+            ExitAction::Restart
+        } else {
+            ExitAction::RestartAborted(
+                "[ab up] restart requested, but `ab up` did not drain and release the supervisor lease; not restarting. Run `ab up` again.".to_string(),
+            )
         }
     }
 
@@ -872,8 +948,54 @@ impl Supervisor {
         if let Some(line) = outcome.log_line() {
             self.log_sink.log(line);
         }
+        // Durable restart (ADR 021 §4): record our version and drop requests aimed at an
+        // earlier incarnation. Never fatal.
+        let rt = crate::board::restart::SupervisorRuntime::new(
+            &encoded,
+            env!("CARGO_PKG_VERSION"),
+            None,
+        );
+        match board.init_supervisor_runtime(&encoded, &rt) {
+            Ok(crate::board::forge::Guarded::Done(stale)) => {
+                self.runtime_recorded = true;
+                if stale > 0 {
+                    self.log_sink.log(
+                        "[ab up] cleared a restart request left by an earlier `ab up`".to_string(),
+                    );
+                }
+            }
+            Ok(crate::board::forge::Guarded::Fenced) => {}
+            Err(err) => self.log_sink.log(format!(
+                "[ab up] failed to record supervisor runtime: {err:#}"
+            )),
+        }
         self.holder = Some(encoded);
         Ok(())
+    }
+
+    /// Spawns the on-disk version probe thread (after `startup`, when a probe is configured).
+    fn start_probe(&mut self) {
+        if self.probe.is_some() {
+            return;
+        }
+        let (Some(cmd), Some(holder)) = (self.probe_cmd.clone(), self.holder.clone()) else {
+            return;
+        };
+        let Ok(running) = semver::Version::parse(env!("CARGO_PKG_VERSION")) else {
+            return;
+        };
+        let sink = self.log_sink.clone();
+        self.probe = Some(crate::restart::probe::VersionProbeWorker::spawn(
+            crate::restart::probe::ProbeWorkerParams {
+                cmd,
+                db_path: board_db_path(&self.repo_root),
+                holder,
+                running,
+                recorded: self.runtime_recorded.then_some(None),
+                cfg: crate::restart::probe::ProbeConfig::from_env(),
+                log: Arc::new(move |line| sink.log(line)),
+            },
+        ));
     }
 
     /// Spawns the background finalizer thread (after `startup`).
@@ -1001,6 +1123,7 @@ impl Supervisor {
     ) -> Result<()> {
         self.startup()?;
         self.start_finalizer();
+        self.start_probe();
         if !self.ready {
             self.ready = true;
             self.log_sink.log(format!(
@@ -1026,7 +1149,7 @@ impl Supervisor {
     /// we still own it; otherwise it is kept for the next startup to take over.
     fn drain(&mut self) -> Result<()> {
         let reason = self.shutdown.reason().unwrap_or(CancelReason::Shutdown);
-        let deadline = Deadline::after(SHUTDOWN_DRAIN);
+        let deadline = Deadline::after(self.drain_timeout);
         // Cancel every worker first, so each turn's reason is set before any signal reaches it.
         // Then mark the process registry closing: it SIGTERMs every registered turn group and
         // kills any turn spawned from now on at registration (T-29). Workers cut a pipe drain held
@@ -1065,7 +1188,7 @@ impl Supervisor {
                 self.workers.active_count()
             ));
         } else if !fenced && let Some(holder) = self.holder.take() {
-            self.release_lease_within(&holder, deadline);
+            self.lease_released = self.release_lease_within(&holder, deadline);
         }
         if fenced {
             anyhow::bail!(LeaseLost);
@@ -1084,6 +1207,9 @@ impl Supervisor {
         if let Some(f) = &self.finalizer {
             f.request_stop();
         }
+        if let Some(p) = &self.probe {
+            p.request_stop();
+        }
         self.hooks
             .request_stop_all(Some(Instant::now() + SHUTDOWN_DRAIN));
     }
@@ -1095,21 +1221,95 @@ impl Supervisor {
         if let Some(f) = self.finalizer.take() {
             f.stop_and_join();
         }
+        if let Some(p) = self.probe.take() {
+            p.stop_and_join();
+        }
     }
 
-    fn release_lease_within(&self, holder: &str, deadline: Deadline) {
+    /// Deletes our supervisor lease row within `deadline`. `true` only when the row was actually
+    /// deleted (a restart re-execs only then).
+    fn release_lease_within(&self, holder: &str, deadline: Deadline) -> bool {
         let Ok(left) = deadline.remaining() else {
-            return;
+            self.log_sink
+                .log("[ab up] drain deadline passed before releasing the supervisor lease");
+            return false;
         };
         let res = Board::open(&board_db_path(&self.repo_root)).and_then(|mut b| {
             b.conn().busy_timeout(left)?;
             b.release_supervisor_lease(holder)
         });
-        if let Err(err) = res {
-            self.log_sink.log(format!(
-                "[ab up] failed to release supervisor lease: {err:#}"
-            ));
+        match res {
+            Ok(true) => true,
+            Ok(false) => {
+                self.log_sink
+                    .log("[ab up] supervisor lease was no longer ours; nothing released");
+                false
+            }
+            Err(err) => {
+                self.log_sink.log(format!(
+                    "[ab up] failed to release supervisor lease: {err:#}"
+                ));
+                false
+            }
         }
+    }
+
+    /// Step 0c: acts on a `restart_request` aimed at this incarnation (ADR 021 §4). `Hold` ends
+    /// the tick before health checks and launches.
+    fn restart_step(&mut self, board: &mut Board, holder: &str) -> RestartStep {
+        let req = match board.restart_request() {
+            Ok(req) => req.filter(|r| r.incarnation == holder),
+            Err(err) => {
+                self.log_sink
+                    .log(format!("[ab up] failed to read restart request: {err:#}"));
+                return if self.restart.draining {
+                    RestartStep::Hold
+                } else {
+                    RestartStep::Continue
+                };
+            }
+        };
+        let Some(req) = req else {
+            if self.restart.draining {
+                self.restart.draining = false;
+                self.log_sink
+                    .log("[ab up] restart cancelled; resuming dispatch");
+            }
+            return RestartStep::Continue;
+        };
+        if req.mode == crate::board::restart::RestartMode::WhenIdle {
+            let running = self.workers.active_count();
+            let draft = self.unsent_draft.load(Ordering::SeqCst);
+            if !self.restart.draining {
+                self.restart.draining = true;
+                self.log_sink.log(format!(
+                    "[ab up] draining for restart (when_idle): waiting for {running} running turn(s){}",
+                    if draft { " and an unsent TUI draft" } else { "" }
+                ));
+            }
+            if running > 0 || draft {
+                return RestartStep::Hold;
+            }
+        }
+        match board.clear_restart_request_for(holder) {
+            Ok(crate::board::forge::Guarded::Done(true)) => {}
+            // Cancelled or replaced between the read and the clear: re-read next tick.
+            Ok(crate::board::forge::Guarded::Done(false)) => return RestartStep::Hold,
+            // Lease loss takes over.
+            Ok(crate::board::forge::Guarded::Fenced) => return RestartStep::Hold,
+            Err(err) => {
+                self.log_sink
+                    .log(format!("[ab up] failed to clear restart request: {err:#}"));
+                return RestartStep::Hold;
+            }
+        }
+        self.restart.intent = true;
+        self.log_sink.log(format!(
+            "[ab up] restarting ({}, requested by {})",
+            req.mode, req.requested_by
+        ));
+        self.shutdown.trigger(CancelReason::Shutdown);
+        RestartStep::Hold
     }
 
     /// Executes one non-blocking supervisor pass:
@@ -1180,6 +1380,15 @@ impl Supervisor {
             Err(err) => self
                 .log_sink
                 .log(format!("[ab up] failed to prune runner overrides: {err:#}")),
+        }
+
+        // 0c. Restart request (ADR 021 §4): a `when_idle` drain or a decided restart ends the tick
+        // here, so no health check, specialist job or wake launches.
+        if !self.is_fenced()
+            && let Some(holder) = self.holder.clone()
+            && let RestartStep::Hold = self.restart_step(&mut board, &holder)
+        {
+            return Ok(0);
         }
 
         // 1c. Director health check. Every input is a Board row, so restarts neither reset nor
@@ -2944,6 +3153,9 @@ fn push_prompt_section(prompt: &mut String, section: &str) {
     prompt.push_str(section);
     prompt.push('\n');
 }
+
+#[cfg(test)]
+mod restart_tests;
 
 #[cfg(test)]
 mod tests {
