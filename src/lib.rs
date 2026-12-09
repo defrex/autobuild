@@ -24,6 +24,7 @@ pub mod supervisor;
 #[doc(hidden)]
 pub mod test_support;
 pub mod tickets;
+pub mod timezone;
 pub mod tui;
 pub mod verify;
 pub mod worktree_lock;

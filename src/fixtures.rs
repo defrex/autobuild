@@ -166,6 +166,8 @@ runner = "codex"
 
         let db_path = board_db_path(&repo_root);
         let mut board = Board::open_and_init(&db_path)?;
+        // A fixed display zone so fixture frames never depend on the host `TZ` (interface.md §2).
+        board.set_setting(crate::timezone::DISPLAY_TIMEZONE_KEY, "UTC", "fixture")?;
 
         // Construct Service with explicit literal `"user"` actor so host AB_ACTOR never leaks.
         let svc = Service::for_repo(repo_root.clone(), "user".to_string(), None)?;
@@ -2613,6 +2615,44 @@ mod tests {
         let agent = render(&a, &agent_keys);
         assert!(agent.contains("[RUNNING · 05:30"), "{agent}");
         assert_eq!(agent, render(&b, &agent_keys));
+    }
+
+    /// The fixture pins its display zone to UTC; changing the stored zone re-renders every
+    /// absolute HH:MM in that zone (interface.md §2).
+    #[test]
+    fn showcase_frame_follows_the_stored_display_timezone() {
+        let fixed = fixture_fixed_now();
+        let ws = FixtureWorkspace::create_at(FixtureScenario::Showcase, false, fixed).unwrap();
+        let render = || {
+            crate::tui::render_frame_to_string_at(
+                ws.repo_root(),
+                160,
+                50,
+                &[],
+                Some("showcase"),
+                Some(fixed),
+            )
+            .unwrap()
+        };
+        let utc = render();
+        assert!(utc.contains("Pinned · 12:00"), "{utc}");
+        assert!(utc.contains("11:46 director"), "{utc}");
+
+        let mut board = Board::open(&board_db_path(ws.repo_root())).unwrap();
+        let tz = board.display_timezone().unwrap();
+        assert_eq!(tz.tz, chrono_tz::Tz::UTC);
+        assert_eq!(tz.set_by.as_deref(), Some("fixture"));
+        board
+            .set_setting(
+                crate::timezone::DISPLAY_TIMEZONE_KEY,
+                "Asia/Kolkata",
+                "user",
+            )
+            .unwrap();
+        let ist = render();
+        assert!(ist.contains("Pinned · 17:30"), "{ist}");
+        assert!(ist.contains("17:16 director"), "{ist}");
+        assert!(!ist.contains("11:46 director"), "{ist}");
     }
 
     #[test]

@@ -394,12 +394,13 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
 /// T-47: headless `--fixture --dump-frame` uses a fixed clock shared by the fixture builder
 /// and the renderer, so dumps from separate processes are byte-identical. Covers the default
 /// frame, an opened agent feed (`RUNNING · elapsed` + HH:MM chat lines), and clock-sensitive
-/// zoom/pan key replay, and asserts fixed-time evidence rather than mere equality.
+/// zoom/pan key replay under two host `TZ` values (the fixture stores a fixed UTC display
+/// zone), and asserts fixed-time evidence rather than mere equality.
 #[test]
 fn fixture_dump_frame_is_byte_identical_across_processes() {
     let workdir = TempDir::new().unwrap();
-    let env: Vec<(&str, &OsStr)> = vec![("TZ", OsStr::new("UTC"))];
-    let dump = |keys: Option<&str>| -> String {
+    let dump_in = |tz: &str, keys: Option<&str>| -> String {
+        let env: Vec<(&str, &OsStr)> = vec![("TZ", OsStr::new(tz))];
         let mut args = vec!["ui", "--fixture", "--no-sim", "--dump-frame", "160x50"];
         if let Some(k) = keys {
             args.extend(["--keys", k]);
@@ -415,9 +416,11 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
         );
         String::from_utf8(out.stdout).unwrap()
     };
+    // Separate processes under different host `TZ` values: the fixture stores a fixed UTC
+    // display zone, so the frames (including absolute HH:MM) must not differ.
     let assert_identical = |keys: Option<&str>| -> String {
-        let a = dump(keys);
-        let b = dump(keys);
+        let a = dump_in("UTC", keys);
+        let b = dump_in("Asia/Kolkata", keys);
         assert_eq!(
             a, b,
             "separate-process dumps differ for keys {keys:?}:\n--- a ---\n{a}\n--- b ---\n{b}"
@@ -426,7 +429,7 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     };
 
     // Default frame: `#general` pinned summary and chat lines render at the fixed clock
-    // (FIXTURE_FIXED_NOW = 2026-01-15T12:00:30Z, TZ=UTC).
+    // (FIXTURE_FIXED_NOW = 2026-01-15T12:00:30Z) in the fixture's stored UTC display zone.
     let home = assert_identical(None);
     assert!(home.contains("[FIXTURE: showcase]"), "{home}");
     assert!(home.contains("Pinned · 12:00"), "{home}");

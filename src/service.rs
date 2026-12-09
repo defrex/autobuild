@@ -2753,6 +2753,41 @@ impl Service {
         }
     }
 
+    // --- Display timezone (#1599, board.md §2 `board_settings`) ---
+
+    /// Seeds the display timezone from the host when unset (`ab up` / `ab ui` boot). Never
+    /// overwrites a stored value; no role gate.
+    pub fn seed_display_timezone(&self) -> Result<()> {
+        let zone = crate::timezone::detect_host_zone();
+        let mut board = self.open_board()?;
+        board
+            .seed_setting(crate::timezone::DISPLAY_TIMEZONE_KEY, &zone)
+            .context("failed to seed the display timezone")?;
+        Ok(())
+    }
+
+    /// `ab timezone`: the effective display zone (any actor, read-only).
+    pub fn timezone_show(&self) -> Result<TimezoneResponse> {
+        let board = self.open_board()?;
+        let dt = board.display_timezone()?;
+        Ok(TimezoneResponse::new(&dt, chrono::Utc::now()))
+    }
+
+    /// `ab timezone set <zone>`: Director / User only. Validates before any write and stores the
+    /// canonical IANA name.
+    pub fn timezone_set(&self, zone: &str) -> Result<TimezoneResponse> {
+        self.require_director_or_user("set the display timezone")?;
+        let tz = crate::timezone::parse_zone(zone)?;
+        let mut board = self.open_board()?;
+        board.set_setting(
+            crate::timezone::DISPLAY_TIMEZONE_KEY,
+            tz.name(),
+            &self.actor,
+        )?;
+        let dt = board.display_timezone()?;
+        Ok(TimezoneResponse::new(&dt, chrono::Utc::now()))
+    }
+
     // --- Runner overrides (ADR 009) ---
 
     #[allow(clippy::too_many_arguments)]
@@ -3861,6 +3896,41 @@ pub fn parse_duration_seconds(input: &str) -> Result<i64> {
     }
     s.parse::<i64>()
         .with_context(|| format!("invalid duration `{input}` (use e.g. `30s`, `5m`, `1h`)"))
+}
+
+/// `ab timezone [--json]` output.
+#[derive(Debug, Clone, Serialize)]
+pub struct TimezoneResponse {
+    pub zone: String,
+    pub source: crate::timezone::ZoneSource,
+    pub set_by: Option<String>,
+    pub updated_at: Option<String>,
+    /// RFC 3339 UTC (`Z`).
+    pub now_utc: String,
+    /// RFC 3339 with the zone's offset.
+    pub now_local: String,
+    /// `±HH:MM`.
+    pub utc_offset: String,
+    pub abbreviation: String,
+}
+
+impl TimezoneResponse {
+    pub fn new(dt: &crate::timezone::DisplayTimezone, now: chrono::DateTime<chrono::Utc>) -> Self {
+        let now =
+            chrono::DateTime::<chrono::Utc>::from_timestamp(now.timestamp(), 0).unwrap_or(now);
+        Self {
+            zone: dt.tz.name().to_string(),
+            source: dt.source,
+            set_by: dt.set_by.clone(),
+            updated_at: dt.updated_at.clone(),
+            now_utc: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            now_local: now
+                .with_timezone(&dt.tz)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+            utc_offset: crate::timezone::utc_offset(dt.tz, now),
+            abbreviation: crate::timezone::abbreviation(dt.tz, now),
+        }
+    }
 }
 
 /// Resolves `ab timer list --target` into a Board filter (`None` = every target).

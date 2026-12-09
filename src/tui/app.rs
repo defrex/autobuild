@@ -405,6 +405,8 @@ pub struct App {
     pub build_runner_overrides: Vec<BuildRunnerOverride>,
     pub spawn_runner_overrides: Vec<SpawnOverrideItem>,
     pub director_fallback_hold: Option<DirectorFallbackHold>,
+    /// The Board's stored display timezone; UTC until the first snapshot.
+    pub display_tz: chrono_tz::Tz,
 
     // Loaded modal feed content (when `feeds_open` is true)
     pub loaded_channel_id: Option<String>,
@@ -550,6 +552,7 @@ impl App {
             build_runner_overrides: Vec::new(),
             spawn_runner_overrides: Vec::new(),
             director_fallback_hold: None,
+            display_tz: chrono_tz::Tz::UTC,
             loaded_channel_id: None,
             loaded_channel_pinned_summary: None,
             loaded_channel_messages: Vec::new(),
@@ -650,6 +653,7 @@ impl App {
         self.build_runner_overrides = snap.build_runner_overrides;
         self.spawn_runner_overrides = snap.spawn_runner_overrides;
         self.director_fallback_hold = snap.director_fallback_hold;
+        self.display_tz = snap.display_tz;
         self.loaded_channel_id = snap.loaded_channel_id;
         self.loaded_channel_pinned_summary = snap.loaded_channel_pinned_summary;
         self.loaded_channel_messages = snap.loaded_channel_messages;
@@ -3899,6 +3903,7 @@ mod tests {
             build_runner_overrides: Vec::new(),
             spawn_runner_overrides: Vec::new(),
             director_fallback_hold: None,
+            display_tz: chrono_tz::Tz::UTC,
             loaded_channel_id: None,
             loaded_channel_pinned_summary: None,
             loaded_channel_messages: Vec::new(),

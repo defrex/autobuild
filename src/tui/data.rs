@@ -82,6 +82,8 @@ pub struct TuiDataSnapshot {
     pub build_runner_overrides: Vec<BuildRunnerOverride>,
     pub spawn_runner_overrides: Vec<SpawnOverrideItem>,
     pub director_fallback_hold: Option<DirectorFallbackHold>,
+    /// The Board's stored display timezone (`interface.md` §2): every absolute HH:MM renders here.
+    pub display_tz: chrono_tz::Tz,
 
     // Loaded Feed-mode content (either channel messages OR agent stream)
     pub loaded_channel_id: Option<String>,
@@ -280,6 +282,7 @@ impl TuiDataLoader {
                 })
             })
             .collect();
+        let display_tz = board.display_timezone()?.tz;
         let director_fallback_hold = board
             .director_fallback_hold()?
             .as_ref()
@@ -454,6 +457,7 @@ impl TuiDataLoader {
             build_runner_overrides,
             spawn_runner_overrides,
             director_fallback_hold,
+            display_tz,
             loaded_channel_id,
             loaded_channel_pinned_summary,
             loaded_channel_messages,
@@ -944,6 +948,31 @@ mod tests {
         assert_eq!(raw, vec!["raw 0"]);
         assert_eq!(pos.raw_start, 0);
         assert_ne!(pos.epoch, epoch0);
+    }
+
+    /// A display-timezone change reaches the TUI on the normal poll path (no restart).
+    #[test]
+    fn poll_updates_reloads_when_the_display_timezone_changes() {
+        use crate::timezone::DISPLAY_TIMEZONE_KEY;
+        let (dir, mut board) = setup_board();
+        board
+            .seed_setting(DISPLAY_TIMEZONE_KEY, "America/Toronto")
+            .unwrap();
+        let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let first = loader.load_full(None).unwrap();
+        assert_eq!(first.display_tz, chrono_tz::Tz::America__Toronto);
+        assert!(matches!(
+            loader.poll_updates(None).unwrap(),
+            TuiPollUpdate::Unchanged
+        ));
+
+        board
+            .set_setting(DISPLAY_TIMEZONE_KEY, "Asia/Kolkata", "user")
+            .unwrap();
+        match loader.poll_updates(None).unwrap() {
+            TuiPollUpdate::Full(snap) => assert_eq!(snap.display_tz, chrono_tz::Tz::Asia__Kolkata),
+            _ => panic!("expected a full reload after the zone changed"),
+        }
     }
 
     #[test]

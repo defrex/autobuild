@@ -10,7 +10,8 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -1302,7 +1303,7 @@ fn build_general_pinned_lines(app: &App, show_inner_header: bool, width: usize) 
         )];
         if let Some(ts) = app.director_last_seen_at.as_deref() {
             header_spans.push(Span::styled(
-                format!(" · {}", format_hhmm(ts)),
+                format!(" · {}", format_hhmm(ts, app.display_tz)),
                 Style::default().fg(Color::DarkGray),
             ));
         }
@@ -1310,7 +1311,7 @@ fn build_general_pinned_lines(app: &App, show_inner_header: bool, width: usize) 
         lines.push(Line::from(""));
     } else if let Some(ts) = app.director_last_seen_at.as_deref() {
         lines.push(Line::from(Span::styled(
-            format!("Updated {}", format_hhmm(ts)),
+            format!("Updated {}", format_hhmm(ts, app.display_tz)),
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(""));
@@ -1514,7 +1515,12 @@ fn render_general_messages_content(
         return;
     }
 
-    let mut lines = render_message_lines_inner(&app.director_messages, inner.width as usize, false);
+    let mut lines = render_message_lines_inner(
+        &app.director_messages,
+        inner.width as usize,
+        false,
+        app.display_tz,
+    );
     if let Some(reply_line) = channel_reply_indicator(app.general_reply_state, "director", app) {
         push_reply_indicator(&mut lines, reply_line, !app.director_messages.is_empty());
     }
@@ -1554,13 +1560,14 @@ fn push_reply_indicator(lines: &mut LinkedLines, reply_line: Line<'static>, gap:
 
 #[cfg(test)]
 fn render_message_lines(messages: &[Message], width: usize) -> Vec<Line<'static>> {
-    render_message_lines_inner(messages, width, true).lines
+    render_message_lines_inner(messages, width, true, Tz::UTC).lines
 }
 
 fn render_message_lines_inner(
     messages: &[Message],
     width: usize,
     show_threads: bool,
+    tz: Tz,
 ) -> LinkedLines {
     if messages.is_empty() {
         let mut out = LinkedLines::from_lines(vec![Line::from(Span::styled(
@@ -1583,7 +1590,7 @@ fn render_message_lines_inner(
             );
         }
         let block = BlockKey::Msg(m.id).id();
-        let ts = format_hhmm(&m.created_at);
+        let ts = format_hhmm(&m.created_at, tz);
         let is_reply = show_threads && m.thread_id.is_some();
         let prefix = if is_reply { "  ↳ " } else { "" };
 
@@ -2571,7 +2578,8 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     content_area.width.saturating_sub(2),
                     content_area.height,
                 );
-                let mut lines = LinkedLines::from_lines(render_receipt_lines(loaded));
+                let mut lines =
+                    LinkedLines::from_lines(render_receipt_lines(loaded, app.display_tz));
                 lines.set_block(BlockKey::Whole.id());
                 hits.modal_view_max_scroll = render_scrollable_lines(
                     frame,
@@ -3099,6 +3107,7 @@ fn render_feed_channel_column(
             &app.loaded_channel_messages,
             padded.width as usize,
             !is_general,
+            app.display_tz,
         );
         let owner = match &app.selected_feed {
             FeedLoadTarget::Channel(cid) => Some(LinkOwner::Channel(cid.clone())),
@@ -3725,9 +3734,10 @@ fn format_stream_event_line(ev: &TurnStreamEvent) -> Line<'static> {
     }
 }
 
-fn format_hhmm(rfc3339: &str) -> String {
+/// `HH:MM` of an RFC 3339 instant in the Board's display zone (never the host's).
+fn format_hhmm(rfc3339: &str, tz: Tz) -> String {
     parse_rfc3339_utc(rfc3339)
-        .map(|dt| dt.with_timezone(&Local).format("%H:%M").to_string())
+        .map(|dt| dt.with_timezone(&tz).format("%H:%M").to_string())
         .unwrap_or_else(|| "--:--".to_string())
 }
 
@@ -4156,7 +4166,7 @@ fn build_header_line_2(
     build_candidate(false, false, false, false, false)
 }
 
-fn render_receipt_lines(loaded: &LoadedVerifyReceipt) -> Vec<Line<'static>> {
+fn render_receipt_lines(loaded: &LoadedVerifyReceipt, tz: Tz) -> Vec<Line<'static>> {
     let r = &loaded.receipt;
     let mut lines: Vec<Line<'static>> = Vec::new();
 
@@ -4213,7 +4223,10 @@ fn render_receipt_lines(loaded: &LoadedVerifyReceipt) -> Vec<Line<'static>> {
         Span::styled(" · tree: ", Style::default().fg(Color::DarkGray)),
         Span::styled(short_tree, Style::default().fg(Color::Gray)),
         Span::styled(" · ran: ", Style::default().fg(Color::DarkGray)),
-        Span::styled(format_hhmm(&r.created_at), Style::default().fg(Color::Gray)),
+        Span::styled(
+            format_hhmm(&r.created_at, tz),
+            Style::default().fg(Color::Gray),
+        ),
     ]));
     lines.push(Line::from(vec![
         Span::styled("log: ", Style::default().fg(Color::DarkGray)),
@@ -5658,7 +5671,7 @@ mod tests {
         // With `director_last_seen_at`: shows `Pinned · HH:MM` inside `#general`.
         let ts = "2026-01-01T12:00:00Z";
         app.director_last_seen_at = Some(ts.to_string());
-        let expected_hhmm = format_hhmm(ts);
+        let expected_hhmm = format_hhmm(ts, Tz::UTC);
         let seen = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(
             seen.contains(&format!("Pinned · {expected_hhmm}")),
@@ -7356,10 +7369,40 @@ mod tests {
     }
 
     #[test]
+    fn format_hhmm_uses_the_given_zone_not_the_host() {
+        let ts = "2026-01-01T12:00:00Z";
+        assert_eq!(format_hhmm(ts, Tz::UTC), "12:00");
+        assert_eq!(format_hhmm(ts, Tz::Asia__Kolkata), "17:30");
+        assert_eq!(format_hhmm(ts, Tz::America__Toronto), "07:00");
+        // DST is resolved per instant.
+        assert_eq!(
+            format_hhmm("2026-07-01T12:00:00Z", Tz::America__Toronto),
+            "08:00"
+        );
+        assert_eq!(format_hhmm("not a time", Tz::Asia__Kolkata), "--:--");
+    }
+
+    #[test]
+    fn display_tz_drives_pinned_header_and_chat_timestamps() {
+        let mut app = App::new(None);
+        app.director_last_seen_at = Some("2026-01-01T12:00:00Z".to_string());
+        app.director_messages = vec![make_message("hello")];
+        let utc = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(utc.contains("Pinned · 12:00"), "{utc}");
+        assert!(utc.contains("12:00 director"), "{utc}");
+
+        app.display_tz = Tz::Asia__Kolkata;
+        let ist = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(ist.contains("Pinned · 17:30"), "{ist}");
+        assert!(ist.contains("17:30 director"), "{ist}");
+        assert!(!ist.contains("12:00 director"), "{ist}");
+    }
+
+    #[test]
     fn header_attachment_chips_wrap_with_body_indent() {
         // "HH:MM director" (14) + " [image:img_….png]" (33) fits 60; the second chip does not.
-        let ts = format_hhmm(&two_chip_message().created_at);
-        let lines = render_message_lines_inner(&[two_chip_message()], 60, false).lines;
+        let ts = format_hhmm(&two_chip_message().created_at, Tz::UTC);
+        let lines = render_message_lines_inner(&[two_chip_message()], 60, false, Tz::UTC).lines;
         assert_eq!(
             line_text(&lines[0]),
             format!("{ts} director [image:img_0123456789abcdef.png]")
@@ -7373,7 +7416,7 @@ mod tests {
         assert_eq!(line_text(&lines[2]), "  see screenshots");
 
         // Wide enough: both chips stay on the lead line.
-        let lines = render_message_lines_inner(&[two_chip_message()], 120, false).lines;
+        let lines = render_message_lines_inner(&[two_chip_message()], 120, false, Tz::UTC).lines;
         assert!(line_text(&lines[0]).ends_with("[image:img_fedcba9876543210.png]"));
         assert_eq!(line_text(&lines[1]), "  see screenshots");
     }
@@ -7383,8 +7426,8 @@ mod tests {
         let mut reply = two_chip_message();
         reply.id = 8;
         reply.thread_id = Some(7);
-        let ts = format_hhmm(&reply.created_at);
-        let lines = render_message_lines_inner(&[reply], 60, true).lines;
+        let ts = format_hhmm(&reply.created_at, Tz::UTC);
+        let lines = render_message_lines_inner(&[reply], 60, true, Tz::UTC).lines;
         assert_eq!(
             line_text(&lines[0]),
             format!("  ↳ {ts} director re #7 [image:img_0123456789abcdef.png]")
@@ -7436,12 +7479,14 @@ mod tests {
     fn external_agent_header_renders_badge_truncates_and_wraps_chips() {
         let mut msg = make_message("hello from outside");
         msg.author = "external:antigravity".to_string();
-        let ts = format_hhmm(&msg.created_at);
-        let lines = render_message_lines_inner(std::slice::from_ref(&msg), 80, false).lines;
+        let ts = format_hhmm(&msg.created_at, Tz::UTC);
+        let lines =
+            render_message_lines_inner(std::slice::from_ref(&msg), 80, false, Tz::UTC).lines;
         assert_eq!(line_text(&lines[0]), format!("{ts} antigravity [external]"));
 
         // Narrow pane: a single truncated header line within the width.
-        let lines = render_message_lines_inner(std::slice::from_ref(&msg), 12, false).lines;
+        let lines =
+            render_message_lines_inner(std::slice::from_ref(&msg), 12, false, Tz::UTC).lines;
         let header = line_text(&lines[0]);
         assert!(header.chars().count() <= 12, "{header:?}");
         assert!(header.ends_with('…'), "{header:?}");
@@ -7449,7 +7494,7 @@ mod tests {
         // Chips wrap onto an indented continuation line; the badge stays intact.
         let mut chipped = two_chip_message();
         chipped.author = "external:antigravity".to_string();
-        let lines = render_message_lines_inner(&[chipped], 40, false).lines;
+        let lines = render_message_lines_inner(&[chipped], 40, false, Tz::UTC).lines;
         assert_eq!(line_text(&lines[0]), format!("{ts} antigravity [external]"));
         assert!(
             line_text(&lines[1]).starts_with("  [image:"),
@@ -8329,7 +8374,7 @@ mod tests {
                 reference: "ENG-123456789012345678".to_string(),
             },
         ];
-        let lines = render_message_lines_inner(&[msg], 40, false);
+        let lines = render_message_lines_inner(&[msg], 40, false, Tz::UTC);
         assert_eq!(lines.targets, vec!["ENG-123456789012345678"]);
         assert_eq!(lines.links.len(), 1);
         let seg = lines.links[0];

@@ -229,3 +229,14 @@ CREATE TABLE IF NOT EXISTS build_finalizations (
     last_error TEXT,
     completed_at TEXT
 );
+
+-- #1599 (docs/design/board.md §2 `board_settings`): install-level Board preferences that change at
+-- runtime (e.g. `display_timezone`). Additive key/value table; older clients ignore it.
+-- `source` is 'detected' (seeded on boot, never overwrites) or 'set' (explicit, by `set_by`).
+CREATE TABLE IF NOT EXISTS board_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    source TEXT NOT NULL,
+    set_by TEXT,
+    updated_at TEXT NOT NULL
+);

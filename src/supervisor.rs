@@ -2044,6 +2044,15 @@ impl Supervisor {
             }
         };
 
+        // One `## Display Timezone` snapshot feeds both prompt variants. Display-only: a read
+        // error falls back to UTC rather than blocking the Director turn.
+        let display_tz_section = crate::runner::format_display_timezone_section(
+            &board
+                .display_timezone()
+                .unwrap_or_else(|_| crate::timezone::DisplayTimezone::unset()),
+            chrono::Utc::now(),
+        );
+
         let config_runner = self.config.resolve_role("director");
         let runner_cfg = board
             .preview_effective_runner(&RunnerTarget::director(), &config_runner)?
@@ -2106,6 +2115,7 @@ impl Supervisor {
                     push_prompt_section(&mut prompt, section);
                 }
                 push_prompt_section(&mut prompt, &format_pending_timers_section(&pending_timers));
+                push_prompt_section(&mut prompt, &display_tz_section);
                 Some((prompt, delivery, plan))
             }
             _ => None,
@@ -2143,6 +2153,7 @@ impl Supervisor {
                 health_section.as_deref(),
                 forge_ctx.as_ref(),
                 &pending_timers,
+                Some(&display_tz_section),
             )?;
             prompt.push_str(&fresh_notices);
             Ok::<_, anyhow::Error>(prompt)

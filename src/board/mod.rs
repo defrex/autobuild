@@ -8,6 +8,7 @@ pub mod hooks;
 pub mod lifecycle;
 pub mod overrides;
 pub mod queries;
+pub mod settings;
 pub mod skill_upgrade;
 
 use std::collections::HashSet;
@@ -810,7 +811,8 @@ impl Board {
         let has_forge_tables: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'forge_events_seen')
                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'build_finalizations')
-                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_upgrade_notices')",
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_upgrade_notices')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'board_settings')",
             [],
             |r| r.get(0),
         )?;
@@ -1705,6 +1707,8 @@ pub struct BoardChangeSnapshot {
     pub user_cursors_digest: u128,
     /// Digest of `runner_overrides` rows plus the Director fallback hold lease.
     pub overrides_digest: u128,
+    /// Digest of `board_settings` rows (0 when the table is missing).
+    pub settings_digest: u128,
 }
 
 #[cfg(test)]

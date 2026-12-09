@@ -4271,6 +4271,7 @@ impl Board {
 
         Ok(BoardChangeSnapshot {
             overrides_digest: overrides_h.finish(),
+            settings_digest: super::settings::settings_digest(self.conn())?,
             latest_message_id,
             message_count,
             builds_digest: builds_h.finish(),
