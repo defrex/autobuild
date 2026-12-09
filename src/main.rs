@@ -16,7 +16,7 @@ use autobuild::board::{
 };
 use autobuild::cli::{
     BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, RunnerCmd, SkillsCmd, TicketCmd,
-    TimerCmd, UpUiFlags, resolve_up_ui,
+    TimerCmd, TimezoneCmd, UpUiFlags, resolve_up_ui,
 };
 use autobuild::config::{Config, config_warnings, supervisor_log_path};
 use autobuild::fixtures::{FixtureWorkspace, fixture_fixed_now};
@@ -130,6 +130,26 @@ fn print_skills_check(report: &autobuild::skill_upgrade::CheckReport) {
             report.violations.len()
         );
     }
+}
+
+/// Plain-text `ab timezone` output.
+fn format_timezone_text(res: &autobuild::service::TimezoneResponse) -> String {
+    use autobuild::timezone::ZoneSource;
+    let head = match res.source {
+        ZoneSource::Unset => "UTC (unset; ab up / ab ui seed it on boot)".to_string(),
+        ZoneSource::Set => match res.set_by.as_deref() {
+            Some(by) => format!("{} (set by {by})", res.zone),
+            None => format!("{} (set)", res.zone),
+        },
+        ZoneSource::Detected => format!("{} (detected)", res.zone),
+    };
+    let local = chrono::DateTime::parse_from_rfc3339(&res.now_local)
+        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|_| res.now_local.clone());
+    format!(
+        "{head}\nnow: {local} {} (UTC{}) · {}\n",
+        res.abbreviation, res.utc_offset, res.now_utc
+    )
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
@@ -503,6 +523,7 @@ fn main() -> Result<()> {
             } else {
                 let svc = Service::from_env(&cwd)?;
                 let _ = svc.open_board()?;
+                svc.seed_display_timezone()?;
                 if dump_frame.is_none() {
                     for warning in config_warnings(&svc.repo_root) {
                         eprintln!("[ab ui] warning: {warning}");
@@ -608,6 +629,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
 
         Commands::Up { tui, no_tui, no_ui } => {
             let _ = svc.open_board()?;
+            svc.seed_display_timezone()?;
             let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             let resolved =
                 resolve_up_ui(&svc.config.ui, &UpUiFlags { tui, no_tui, no_ui }, is_tty)?;
@@ -1372,6 +1394,18 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 if let Some(o) = &job.spawn_override {
                     println!("  runner override: {}", o.describe());
                 }
+            }
+        }
+
+        Commands::Timezone { cmd } => {
+            let res = match cmd {
+                None => svc.timezone_show()?,
+                Some(TimezoneCmd::Set { zone }) => svc.timezone_set(&zone)?,
+            };
+            if cli_json {
+                print_json(&res)?;
+            } else {
+                print!("{}", format_timezone_text(&res));
             }
         }
 

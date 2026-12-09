@@ -239,6 +239,12 @@ pub enum Commands {
         cmd: TimerCmd,
     },
 
+    /// Show or set the display timezone used by Mission Control (set: Director / User only)
+    Timezone {
+        #[command(subcommand)]
+        cmd: Option<TimezoneCmd>,
+    },
+
     /// Director-driven ephemeral runner overrides (ADR 009; Director / User only)
     Runner {
         #[command(subcommand)]
@@ -546,6 +552,15 @@ pub enum BriefingCmd {
         /// Clear the current briefing
         #[arg(long)]
         clear: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TimezoneCmd {
+    /// Store an IANA zone (e.g. `America/Toronto`) as the display timezone (Director / User only)
+    Set {
+        /// IANA timezone name (case-insensitive; stored canonically)
+        zone: String,
     },
 }
 
