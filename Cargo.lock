@@ -170,11 +170,13 @@ dependencies = [
  "pulldown-cmark",
  "ratatui",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "toml",
+ "ureq",
  "uuid",
 ]
 

@@ -26,5 +26,6 @@ pub mod test_support;
 pub mod tickets;
 pub mod timezone;
 pub mod tui;
+pub mod updates;
 pub mod verify;
 pub mod worktree_lock;
