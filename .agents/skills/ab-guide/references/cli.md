@@ -19,7 +19,12 @@ ab up                               # supervisor plus terminal UI
 ab up --no-tui                      # headless supervisor, logs on stderr
 ab ui                               # standalone terminal UI
 ab director                         # interactive Director session (`[director].mode = "interactive"`)
+ab timezone                         # display timezone, its source, and the current local time
+ab timezone set America/Toronto     # change it (Director / User only)
 ```
+
+`ab up` and `ab ui` store the host's timezone on first boot and never overwrite it afterwards.
+Mission Control shows every time in that stored zone; agent-facing CLI text and `--json` stay UTC.
 
 ## Status and Messages
 
@@ -34,7 +39,8 @@ ab tail <channel> --last 50
 ab msg post <channel> "<text>"
 ab msg post <channel> "<text>" --as <name>     # an external AI agent naming itself (posts as external:<name>)
 ab msg post <channel> "<text>" --as user       # a human posting from a shell an agent harness tagged
-ab msg read <channel> --since <id> --limit 20
+ab msg read <channel> --limit 20          # the newest 20, oldest first
+ab msg read <channel> --since <id> --limit 20   # page forward from <id>
 ab briefing show
 ab briefing set "<text>"
 ab briefing set --clear
