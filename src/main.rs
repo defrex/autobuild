@@ -35,6 +35,7 @@ use autobuild::tui::{
     DEFAULT_POLL_INTERVAL, TuiOptions, parse_frame_size, parse_input_script,
     render_script_to_string_at, run_live,
 };
+use autobuild::updates::UpdateChecker;
 
 struct FinishFlag(Arc<AtomicBool>);
 
@@ -555,7 +556,15 @@ fn main() -> Result<()> {
                         "`ab ui` requires an interactive TTY (stdin and stdout must be terminals); use `--dump-frame <WxH>` for headless rendering"
                     );
                 }
-                run_live(TuiOptions::standalone(repo_root, fixture_label))
+                let mut opts = TuiOptions::standalone(repo_root, fixture_label);
+                // Live, non-fixture sessions only; `--fixture` and `--dump-frame` never check.
+                if opts.fixture_label.is_none() {
+                    let initial = Config::load(&opts.repo_root)
+                        .map(|c| c.updates)
+                        .unwrap_or_default();
+                    opts.update_checker = UpdateChecker::start(&opts.repo_root, &initial);
+                }
+                run_live(opts)
             };
 
             drop(_fixture);
@@ -704,6 +713,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     external_shutdown: Some(Arc::clone(&shutdown)),
                     supervisor_finished: Some(sup_finished),
                     poll_interval: DEFAULT_POLL_INTERVAL,
+                    update_checker: UpdateChecker::start(&svc.repo_root, &svc.config.updates),
                 });
 
                 // TerminalGuard has already dropped and restored the terminal here.
