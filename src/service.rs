@@ -3898,7 +3898,6 @@ pub fn parse_duration_seconds(input: &str) -> Result<i64> {
         .with_context(|| format!("invalid duration `{input}` (use e.g. `30s`, `5m`, `1h`)"))
 }
 
-/// Resolves `ab timer list --target` into a Board filter (`None` = every target).
 /// `ab timezone [--json]` output.
 #[derive(Debug, Clone, Serialize)]
 pub struct TimezoneResponse {
@@ -3934,6 +3933,7 @@ impl TimezoneResponse {
     }
 }
 
+/// Resolves `ab timer list --target` into a Board filter (`None` = every target).
 pub fn timer_list_target(actor: &str, target: Option<&str>) -> Option<String> {
     match target.map(str::trim) {
         Some("all") => None,
