@@ -6,6 +6,8 @@
 
 use std::ops::Range;
 
+use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono_tz::Tz;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -23,6 +25,9 @@ pub(crate) struct MarkdownOptions<'a> {
     /// highlighted (matching Board `Message.mentions` routing). When `None`, any
     /// syntactically routable `@handle` is highlighted.
     pub allowed_mentions: Option<&'a [String]>,
+    /// Zone `[label](time:<instant>)` links render in (the Board's stored display zone).
+    /// Defaults to UTC.
+    pub display_tz: Tz,
 }
 
 fn parser_options() -> Options {
@@ -34,6 +39,8 @@ fn parser_options() -> Options {
 pub(crate) const TICKET_LINK_HOVER_STYLE: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
 
 const TICKET_SCHEME: &str = "ticket:";
+
+const TIME_SCHEME: &str = "time:";
 
 /// A rendered span plus the internal ticket link it belongs to (an index into the
 /// accompanying `targets` list), if any.
@@ -228,6 +235,36 @@ pub(crate) fn ticket_link_target(dest: &str) -> Option<String> {
     let clean = sanitize_log_line(&dest[TICKET_SCHEME.len()..]);
     let id = clean.trim();
     (!id.is_empty()).then(|| id.to_string())
+}
+
+/// True when a link destination uses the internal `time:` scheme (ASCII case-insensitive).
+fn has_time_scheme(dest: &str) -> bool {
+    dest.get(..TIME_SCHEME.len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(TIME_SCHEME))
+}
+
+/// The instant of a `time:<instant>` link destination, sanitized like any other URL
+/// (`sanitize_log_line` + trim). Accepts RFC 3339 with any offset (converted to UTC) or the
+/// minute-precision UTC form `YYYY-MM-DDTHH:MMZ`. `None` for other schemes and for anything
+/// that does not name an unambiguous instant (e.g. a zone-less `2026-12-09T16:01`).
+pub(crate) fn time_link_instant(dest: &str) -> Option<DateTime<Utc>> {
+    if !has_time_scheme(dest) {
+        return None;
+    }
+    let clean = sanitize_log_line(&dest[TIME_SCHEME.len()..]);
+    let rest = clean.trim();
+    if let Ok(instant) = DateTime::parse_from_rfc3339(rest) {
+        return Some(instant.with_timezone(&Utc));
+    }
+    let naive = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z'))?;
+    NaiveDateTime::parse_from_str(naive, "%Y-%m-%dT%H:%M")
+        .ok()
+        .map(|n| n.and_utc())
+}
+
+/// The rendered form of a `time:` link: `MM-DD HH:MM` in `tz`.
+pub(crate) fn format_time_link(instant: DateTime<Utc>, tz: Tz) -> String {
+    instant.with_timezone(&tz).format("%m-%d %H:%M").to_string()
 }
 
 /// Renders CommonMark + GFM Markdown into width-bounded, Mission-Control-styled
@@ -510,7 +547,7 @@ fn briefing_cuts(text: &str, lines: &[Range<usize>]) -> Vec<usize> {
 /// parsing as in the full document (see [`briefing_cuts`]). Marker lines render as Red (`NEEDS…`) or Cyan
 /// (`FYI…`) bold headings, and each section body as indented Markdown (White with Yellow
 /// ordered-list markers under `NEEDS`, Gray elsewhere), pre-wrapped to `width`.
-pub(crate) fn render_briefing_linked(text: &str, width: usize) -> LinkedLines {
+pub(crate) fn render_briefing_linked(text: &str, width: usize, tz: Tz) -> LinkedLines {
     if text.trim().is_empty() {
         return LinkedLines::from_lines(vec![
             Line::from(Span::styled(
@@ -543,6 +580,7 @@ pub(crate) fn render_briefing_linked(text: &str, width: usize) -> LinkedLines {
             heading,
             body_start..range.start,
             width,
+            tz,
         );
         section = next;
         heading = Some(idx);
@@ -556,10 +594,12 @@ pub(crate) fn render_briefing_linked(text: &str, width: usize) -> LinkedLines {
         heading,
         body_start..text.len(),
         width,
+        tz,
     );
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_briefing_section(
     out: &mut LinkedLines,
     text: &str,
@@ -568,6 +608,7 @@ fn render_briefing_section(
     heading: Option<usize>,
     body: Range<usize>,
     width: usize,
+    tz: Tz,
 ) {
     if let Some(h) = heading {
         let blank_before = h > 0 && text[lines[h - 1].clone()].trim().is_empty();
@@ -584,6 +625,7 @@ fn render_briefing_section(
             MarkdownOptions {
                 base_style: Style::default().fg(color).add_modifier(Modifier::BOLD),
                 allowed_mentions: None,
+                display_tz: tz,
             },
         );
         let wrapped = wrap_tagged_spans(spans, Vec::new(), Vec::new(), width, 0);
@@ -615,6 +657,7 @@ fn render_briefing_section(
         MarkdownOptions {
             base_style: Style::default().fg(base),
             allowed_mentions: None,
+            display_tz: tz,
         },
         block_style,
     ));
@@ -853,6 +896,9 @@ enum LinkKind {
     /// A `ticket:` link: the index into `targets`, or `None` when the id is empty (the
     /// label then renders as plain, unclickable text).
     Ticket(Option<usize>),
+    /// A `time:` link: its whole label is replaced by the localized time (see
+    /// [`LinkFrame::replacement`]), or renders as plain text when the instant is malformed.
+    Time,
     Image,
 }
 
@@ -861,6 +907,8 @@ struct LinkFrame {
     dest_url: String,
     label_text: String,
     kind: LinkKind,
+    /// For a valid `time:` link, the localized time replacing the label; `None` otherwise.
+    replacement: Option<String>,
 }
 
 struct InlineState<'a> {
@@ -923,6 +971,14 @@ impl<'a> InlineState<'a> {
     }
 
     /// The ticket link (target index) the current content belongs to, if any.
+    /// Inside the label of a valid `time:` link, whose content is replaced on close and so
+    /// renders nothing itself.
+    fn suppressing_label(&self) -> bool {
+        self.link_stack
+            .iter()
+            .any(|f| f.kind == LinkKind::Time && f.replacement.is_some())
+    }
+
     fn current_link(&self) -> Option<usize> {
         self.link_stack.iter().rev().find_map(|f| match f.kind {
             LinkKind::Ticket(Some(idx)) => Some(idx),
@@ -980,11 +1036,16 @@ impl<'a> InlineState<'a> {
             Tag::Emphasis => self.emphasis_depth += 1,
             Tag::Strikethrough => self.strike_depth += 1,
             Tag::Link { dest_url, .. } => {
+                let mut replacement = None;
                 let kind = if has_ticket_scheme(&dest_url) {
                     LinkKind::Ticket(ticket_link_target(&dest_url).map(|id| {
                         self.targets.push(id);
                         self.targets.len() - 1
                     }))
+                } else if has_time_scheme(&dest_url) {
+                    replacement = time_link_instant(&dest_url)
+                        .map(|instant| format_time_link(instant, self.opts.display_tz));
+                    LinkKind::Time
                 } else {
                     LinkKind::External
                 };
@@ -992,6 +1053,7 @@ impl<'a> InlineState<'a> {
                     dest_url: dest_url.into_string(),
                     label_text: String::new(),
                     kind,
+                    replacement,
                 });
             }
             Tag::Image { dest_url, .. } => {
@@ -999,6 +1061,7 @@ impl<'a> InlineState<'a> {
                     dest_url: dest_url.into_string(),
                     label_text: String::new(),
                     kind: LinkKind::Image,
+                    replacement: None,
                 });
             }
             _ => {}
@@ -1015,6 +1078,7 @@ impl<'a> InlineState<'a> {
                     let clean_url = match frame.kind {
                         LinkKind::Ticket(Some(idx)) => self.targets[idx].clone(),
                         LinkKind::Ticket(None) => String::new(),
+                        LinkKind::Time => frame.replacement.clone().unwrap_or_default(),
                         LinkKind::External | LinkKind::Image => sanitize_log_line(&frame.dest_url),
                     };
                     let url_trimmed = clean_url.trim();
@@ -1035,7 +1099,15 @@ impl<'a> InlineState<'a> {
                         }
                         return;
                     }
-                    if let LinkKind::Ticket(target) = frame.kind {
+                    if frame.kind == LinkKind::Time {
+                        // A valid time link renders as just the localized time in the metadata
+                        // style (no suffix, not clickable); a malformed one already rendered
+                        // its label as plain text.
+                        if let Some(time) = frame.replacement.as_deref() {
+                            let style = self.current_style().fg(Color::DarkGray);
+                            self.push_literal_link(time, style, None);
+                        }
+                    } else if let LinkKind::Ticket(target) = frame.kind {
                         // Ticket links render as just their label (no ` (ticket:…)` suffix);
                         // an empty label falls back to the id.
                         if label_trimmed.is_empty()
@@ -1096,7 +1168,7 @@ impl<'a> InlineState<'a> {
         if let Some(frame) = self.link_stack.last_mut() {
             frame.label_text.push_str(text);
         }
-        if self.in_image() {
+        if self.in_image() || self.suppressing_label() {
             return;
         }
         let exact_source_range = self
@@ -1119,7 +1191,7 @@ impl<'a> InlineState<'a> {
         if let Some(frame) = self.link_stack.last_mut() {
             frame.label_text.push_str(code);
         }
-        if self.in_image() {
+        if self.in_image() || self.suppressing_label() {
             return;
         }
         let cur = self.current_style();
@@ -1146,7 +1218,7 @@ impl<'a> InlineState<'a> {
     }
 
     fn push_literal_link(&mut self, text: &str, style: Style, link: Option<usize>) {
-        if text.is_empty() {
+        if text.is_empty() || self.suppressing_label() {
             return;
         }
         self.pieces.push(InlinePiece::Literal {
@@ -1737,7 +1809,9 @@ impl<'a> BlockRenderer<'a> {
                 self.mark_block_finished(range.start, range.end, false);
             }
             Event::SoftBreak | Event::HardBreak => {
-                if self.table.is_some() {
+                if self.inline.suppressing_label() {
+                    // Inside a valid `time:` label, which is replaced whole on close.
+                } else if self.table.is_some() {
                     self.inline.push_literal(" ", self.inline.current_style());
                 } else {
                     self.flush_inline_line(false);
@@ -2936,6 +3010,7 @@ mod tests {
         let opts = MarkdownOptions {
             base_style: Style::default().fg(Color::Gray),
             allowed_mentions: None,
+            ..Default::default()
         };
         let spans = render_inline_markdown(
             "**bold** *italic* ~~strike~~ ***both*** `code` **bold `code` @user**",
@@ -2992,6 +3067,7 @@ mod tests {
             let opts = MarkdownOptions {
                 base_style: Style::default(),
                 allowed_mentions: allowed,
+                ..Default::default()
             };
             let lines = render_markdown_lines(body, "", 120, opts);
             let cyan_tokens: Vec<&str> = lines[0]
@@ -3035,6 +3111,7 @@ mod tests {
             MarkdownOptions {
                 base_style: Style::default(),
                 allowed_mentions: Some(&["director".to_string()]),
+                ..Default::default()
             },
         );
         let cyan_gated: Vec<&str> = gated
@@ -3781,6 +3858,7 @@ mod tests {
         let out = render_briefing_linked(
             "NEEDS YOUR INPUT [T-42](ticket:T-42)\n1. a\n\nFYI [T-7](ticket:T-7)\n- b",
             80,
+            Tz::UTC,
         );
         assert_eq!(out.targets, vec!["T-42", "T-7"]);
         assert_segs_match(&out, &[("T-42", "T-42"), ("T-7", "T-7")]);
@@ -3808,7 +3886,7 @@ mod tests {
             "NEEDS YOUR INPUT\n1. x\nFYI `\n[T-42](ticket:T-42)\n`",
             "FYI `\n[T-42](ticket:T-42)\n`",
         ] {
-            let out = render_briefing_linked(input, 80);
+            let out = render_briefing_linked(input, 80, Tz::UTC);
             assert!(out.targets.is_empty() && out.links.is_empty(), "{input:?}");
             assert!(!has_heading(&out, Color::Cyan), "{input:?}");
             let text = briefing_text(&out);
@@ -3822,6 +3900,7 @@ mod tests {
         let out = render_briefing_linked(
             "NEEDS YOUR INPUT\n1. x\n\nFYI [long\nlabel](ticket:T-42) tail",
             80,
+            Tz::UTC,
         );
         assert_eq!(out.targets, vec!["T-42"]);
         assert!(out.links.iter().all(|s| s.link == 0));
@@ -3829,7 +3908,7 @@ mod tests {
         assert!(!has_heading(&out, Color::Cyan));
         assert!(has_heading(&out, Color::Red));
 
-        let preamble = render_briefing_linked("NEEDS YOUR INPUT [a\nb](ticket:T-42)", 80);
+        let preamble = render_briefing_linked("NEEDS YOUR INPUT [a\nb](ticket:T-42)", 80, Tz::UTC);
         assert_eq!(preamble.targets, vec!["T-42"]);
         assert_segs_match(&preamble, &[("a", "T-42"), ("b", "T-42")]);
         assert!(!has_heading(&preamble, Color::Red));
@@ -3842,7 +3921,7 @@ mod tests {
             "    FYI [T-42](ticket:T-42)\n",
             "NEEDS YOUR INPUT\n1. x\n\n       FYI [T-42](ticket:T-42)\n",
         ] {
-            let out = render_briefing_linked(input, 80);
+            let out = render_briefing_linked(input, 80, Tz::UTC);
             assert!(out.targets.is_empty() && out.links.is_empty(), "{input:?}");
             assert!(!has_heading(&out, Color::Cyan), "{input:?}");
             let text = briefing_text(&out);
@@ -3851,6 +3930,7 @@ mod tests {
         let out = render_briefing_linked(
             "NEEDS YOUR INPUT\n1. x\n\n       FYI [T-42](ticket:T-42)\n",
             80,
+            Tz::UTC,
         );
         assert!(has_heading(&out, Color::Red));
         let item = out
@@ -3880,7 +3960,7 @@ mod tests {
                 Color::Red,
             ),
         ] {
-            let out = render_briefing_linked(input, 80);
+            let out = render_briefing_linked(input, 80, Tz::UTC);
             assert_eq!(out.targets, vec!["T-42"], "{input:?}");
             assert_segs_match(&out, &[("T-42", "T-42")]);
             assert!(!has_heading(&out, color), "{input:?}");
@@ -3891,6 +3971,7 @@ mod tests {
         let out = render_briefing_linked(
             "NEEDS YOUR INPUT\n1. a\n\nFYI\n    [T-42](ticket:T-42)\n",
             80,
+            Tz::UTC,
         );
         assert_eq!(out.targets, vec!["T-42"]);
         assert_segs_match(&out, &[("T-42", "T-42")]);
@@ -3898,7 +3979,8 @@ mod tests {
         assert!(!has_heading(&out, Color::Cyan));
 
         // Ordinary continuation lines still split under the heading.
-        let out = render_briefing_linked("FYI\nThe build [T-7](ticket:T-7) merged.\n- b", 80);
+        let out =
+            render_briefing_linked("FYI\nThe build [T-7](ticket:T-7) merged.\n- b", 80, Tz::UTC);
         assert_eq!(
             lines_text(&out.lines),
             vec!["FYI", "  The build T-7 merged.", "  • b"]
@@ -3935,7 +4017,7 @@ mod tests {
         ];
         for input in corpus {
             let full = render_markdown_linked(input, "", 80, MarkdownOptions::default());
-            let briefing = render_briefing_linked(input, 80);
+            let briefing = render_briefing_linked(input, 80, Tz::UTC);
             assert_eq!(briefing.targets, full.targets, "{input:?}");
             let seg_ids: Vec<&str> = briefing
                 .links
@@ -3959,6 +4041,7 @@ mod tests {
         let out = render_briefing_linked(
             "FYI\n```\n[T-42](ticket:T-42)\nFYI nope\n```\n- `[T-1](ticket:T-1)` and \\[T-2\\](ticket:T-2)",
             80,
+            Tz::UTC,
         );
         assert!(out.links.is_empty() && out.targets.is_empty());
         let text = briefing_text(&out);
@@ -3982,6 +4065,7 @@ mod tests {
         let out = render_briefing_linked(
             "NEEDS YOUR INPUT\n1. Decide on [the very long ticket label here](ticket:T-42) now\n\nFYI\n1. fyi item\n- bullet",
             30,
+            Tz::UTC,
         );
         assert!(out.lines.iter().all(|l| l.width() <= 30));
         let parts: Vec<String> = out.links.iter().map(|s| seg_text(&out.lines, s)).collect();
@@ -4007,19 +4091,19 @@ mod tests {
 
     #[test]
     fn briefing_preserves_blank_lines_before_markers_and_placeholder() {
-        let tight = render_briefing_linked("NEEDS INPUT\n- a\nFYI\n- b", 80);
+        let tight = render_briefing_linked("NEEDS INPUT\n- a\nFYI\n- b", 80, Tz::UTC);
         assert_eq!(
             lines_text(&tight.lines),
             vec!["NEEDS INPUT", "  • a", "FYI", "  • b"]
         );
-        let loose = render_briefing_linked("intro\n\nNEEDS INPUT\n- a\n\nFYI\n- b", 80);
+        let loose = render_briefing_linked("intro\n\nNEEDS INPUT\n- a\n\nFYI\n- b", 80, Tz::UTC);
         assert_eq!(
             lines_text(&loose.lines),
             vec!["  intro", "", "NEEDS INPUT", "  • a", "", "FYI", "  • b"]
         );
 
         for empty in ["", "  \n "] {
-            let out = render_briefing_linked(empty, 80);
+            let out = render_briefing_linked(empty, 80, Tz::UTC);
             assert_eq!(
                 lines_text(&out.lines),
                 vec![
@@ -4030,6 +4114,227 @@ mod tests {
             );
             assert!(out.links.is_empty());
         }
+    }
+
+    // --- #1597: internal time links `[label](time:<instant>)` -------------------------------
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn linked_tz(md: &str, width: usize, tz: Tz) -> LinkedLines {
+        render_markdown_linked(
+            md,
+            "",
+            width,
+            MarkdownOptions {
+                display_tz: tz,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn time_link_instant_parses_rfc3339_and_minute_precision_utc() {
+        let want = utc("2026-12-09T16:01:00Z");
+        for dest in [
+            "time:2026-12-09T16:01Z",
+            "time:2026-12-09T16:01z",
+            "time:2026-12-09T16:01:00Z",
+            "time:2026-12-09T21:31:00+05:30",
+            "TIME:2026-12-09T16:01Z",
+            "Time:  2026-12-09T16:01Z  ",
+            "time:\u{1b}[31m2026-12-09T16:01Z",
+        ] {
+            assert_eq!(time_link_instant(dest), Some(want), "{dest}");
+        }
+        assert_eq!(
+            time_link_instant("time:2026-12-09T16:01:02.5Z"),
+            Some(utc("2026-12-09T16:01:02.5Z"))
+        );
+    }
+
+    #[test]
+    fn time_link_instant_rejects_ambiguous_and_malformed_destinations() {
+        for dest in [
+            "time:",
+            "time:   ",
+            "time:2026-12-09",
+            // Zone-less: the instant would be ambiguous, so a `Z` (or offset) is required.
+            "time:2026-12-09T16:01",
+            "time:2026-12-09T16:01:00",
+            "time:2026-13-40T99:99Z",
+            "time:2026-12-09T16:01ZZ",
+            "time:garbage",
+            // Control sequences are stripped like any URL's; nothing is left to parse.
+            "time:\u{1b}[31m",
+            "ticket:2026-12-09T16:01Z",
+            "https://x/time:2026-12-09T16:01Z",
+            "tim",
+        ] {
+            assert_eq!(time_link_instant(dest), None, "{dest:?}");
+        }
+    }
+
+    #[test]
+    fn format_time_link_localizes_date_and_time_across_zones_and_dst() {
+        let at = utc("2026-12-09T16:01:00Z");
+        assert_eq!(format_time_link(at, Tz::UTC), "12-09 16:01");
+        assert_eq!(format_time_link(at, Tz::Asia__Kolkata), "12-09 21:31");
+        assert_eq!(format_time_link(at, Tz::America__Toronto), "12-09 11:01");
+        assert_eq!(
+            format_time_link(utc("2026-07-01T16:01:00Z"), Tz::America__Toronto),
+            "07-01 12:01"
+        );
+        assert_eq!(
+            format_time_link(utc("2026-12-09T23:30:00Z"), Tz::Asia__Kolkata),
+            "12-10 05:00"
+        );
+    }
+
+    #[test]
+    fn time_links_render_localized_metadata_without_suffix_or_targets() {
+        let md = "- [12-09 16:01Z](time:2026-12-09T16:01Z) did X";
+        for (tz, want) in [
+            (Tz::UTC, "12-09 16:01 did X"),
+            (Tz::Asia__Kolkata, "12-09 21:31 did X"),
+        ] {
+            let out = linked_tz(md, 80, tz);
+            let text = lines_text(&out.lines);
+            assert_eq!(text, vec![format!("• {want}")], "{tz}");
+            assert!(!text[0].contains("(time:") && !text[0].contains('Z'));
+            assert!(out.links.is_empty() && out.targets.is_empty());
+            let col = text[0].find(&want[..5]).unwrap();
+            let col = text[0][..col].chars().count();
+            let style = style_at(&out.lines[0], col).unwrap();
+            assert_eq!(style.fg, Some(Color::DarkGray));
+            assert!(!style.add_modifier.contains(Modifier::UNDERLINED));
+        }
+    }
+
+    #[test]
+    fn time_link_label_contents_are_replaced_whole_on_one_row() {
+        for label in [
+            "old\nlabel",
+            "old  \nlabel",
+            "old\\\nlabel",
+            "![alt](https://img.example/x.png) lbl",
+            "`code` lbl",
+            "<b>x</b> lbl",
+            "@lead lbl",
+            "**old** *label*",
+        ] {
+            let md = format!("before [{label}](time:2026-12-09T16:01Z) after");
+            let out = linked_tz(&md, 120, Tz::Asia__Kolkata);
+            let text = lines_text(&out.lines);
+            assert_eq!(text, vec!["before 12-09 21:31 after"], "{label:?}");
+            assert_eq!(text[0].matches("21:31").count(), 1);
+            for leaked in [
+                "old",
+                "label",
+                "alt",
+                "img.example",
+                "[image",
+                "code",
+                "<b>",
+                "lbl",
+                "@lead",
+            ] {
+                assert!(!text[0].contains(leaked), "{label:?} leaked {leaked}");
+            }
+            assert!(out.targets.is_empty() && out.links.is_empty(), "{label:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_time_links_render_their_label_as_plain_text() {
+        let out = linked_tz(
+            "before [old\nlabel](time:nope) after",
+            120,
+            Tz::Asia__Kolkata,
+        );
+        assert_eq!(lines_text(&out.lines), vec!["before old", "label after"]);
+        assert!(out.links.is_empty() && out.targets.is_empty());
+
+        for dest in [
+            "time:",
+            "<time:   >",
+            "time:2026-13-40T99:99Z",
+            "time:2026-12-09",
+            "time:2026-12-09T16:01",
+            "time:garbage",
+        ] {
+            let md = format!("- [12-09 16:01Z]({dest}) did X");
+            let out = linked_tz(&md, 80, Tz::Asia__Kolkata);
+            let text = lines_text(&out.lines);
+            assert_eq!(text, vec!["• 12-09 16:01Z did X"], "{dest:?}");
+            assert!(out.links.is_empty() && out.targets.is_empty());
+            let style = style_at(&out.lines[0], 2).unwrap();
+            assert_ne!(style.fg, Some(Color::Cyan), "{dest:?}");
+            assert!(!style.add_modifier.contains(Modifier::UNDERLINED));
+        }
+    }
+
+    #[test]
+    fn legacy_and_literal_time_text_is_never_localized() {
+        let legacy = "- [12-09 16:01Z] did X";
+        for tz in [Tz::UTC, Tz::Asia__Kolkata] {
+            assert_eq!(
+                lines_text(&linked_tz(legacy, 80, tz).lines),
+                vec!["• [12-09 16:01Z] did X"]
+            );
+        }
+        let literal = "`[a](time:2026-12-09T16:01Z)` and \\[b\\](time:2026-12-09T16:01Z)\n\n```\n[c](time:2026-12-09T16:01Z)\n```";
+        let text = lines_text(&linked_tz(literal, 120, Tz::Asia__Kolkata).lines).join("\n");
+        assert_eq!(
+            text.matches("(time:2026-12-09T16:01Z)").count(),
+            3,
+            "{text}"
+        );
+        assert!(!text.contains("21:31"));
+    }
+
+    #[test]
+    fn time_links_keep_enclosing_modifiers_and_render_empty_labels() {
+        let out = linked_tz("**at [x](time:2026-12-09T16:01Z)**", 80, Tz::UTC);
+        assert_eq!(lines_text(&out.lines), vec!["at 12-09 16:01"]);
+        let style = style_at(&out.lines[0], 3).unwrap();
+        assert_eq!(style.fg, Some(Color::DarkGray));
+        assert!(style.add_modifier.contains(Modifier::BOLD));
+
+        let out = linked_tz("at [](time:2026-12-09T16:01Z).", 80, Tz::Asia__Kolkata);
+        assert_eq!(lines_text(&out.lines), vec!["at 12-09 21:31."]);
+    }
+
+    #[test]
+    fn inline_renderer_replaces_time_labels_without_stray_spaces() {
+        let opts = MarkdownOptions {
+            display_tz: Tz::Asia__Kolkata,
+            ..Default::default()
+        };
+        let (spans, targets) =
+            render_inline_markdown_linked("a [old\nlabel](time:2026-12-09T16:01Z) b", opts);
+        let text: String = spans.iter().map(|t| t.span.content.as_ref()).collect();
+        assert_eq!(text, "a 12-09 21:31 b");
+        assert!(targets.is_empty() && spans.iter().all(|t| t.link.is_none()));
+    }
+
+    #[test]
+    fn briefing_localizes_time_links_in_headings_and_bodies() {
+        let input = "NEEDS YOUR INPUT [12-09 16:11Z](time:2026-12-09T16:11Z)\n1. Defaulting to A at [12-09 16:11Z](time:2026-12-09T16:11Z) (10m) unless you say otherwise.\n\nFYI\n- [12-09 16:01Z](time:2026-12-09T16:01Z) merged X";
+        let out = render_briefing_linked(input, 120, Tz::Asia__Kolkata);
+        assert_eq!(
+            lines_text(&out.lines),
+            vec![
+                "NEEDS YOUR INPUT 12-09 21:41",
+                "  1. Defaulting to A at 12-09 21:41 (10m) unless you say otherwise.",
+                "",
+                "FYI",
+                "  • 12-09 21:31 merged X",
+            ]
+        );
+        assert!(has_heading(&out, Color::Red) && has_heading(&out, Color::Cyan));
+        assert!(out.links.is_empty() && out.targets.is_empty());
     }
 
     // --- Copy metadata (selection) -------------------------------------------------------

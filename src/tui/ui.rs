@@ -1321,6 +1321,7 @@ fn build_general_pinned_lines(app: &App, show_inner_header: bool, width: usize) 
     linked.append(markdown::render_briefing_linked(
         app.director_briefing.as_deref().unwrap_or_default(),
         width,
+        app.display_tz,
     ));
     linked
 }
@@ -1642,6 +1643,7 @@ fn render_message_lines_inner(
                 MarkdownOptions {
                     base_style: Style::default(),
                     allowed_mentions: Some(&m.mentions),
+                    display_tz: tz,
                 },
             ),
             block,
@@ -2171,6 +2173,7 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             MarkdownOptions {
                 base_style: Style::default().fg(Color::White),
                 allowed_mentions: None,
+                display_tz: app.display_tz,
             },
         )
     };
@@ -3213,6 +3216,7 @@ fn render_feed_channel_pinned(
                 MarkdownOptions {
                     base_style: Style::default().fg(Color::Gray),
                     allowed_mentions: None,
+                    display_tz: app.display_tz,
                 },
             ));
         }
@@ -4445,6 +4449,7 @@ mod tests {
             MarkdownOptions {
                 base_style,
                 allowed_mentions: None,
+                ..Default::default()
             },
         )
     }
@@ -7396,6 +7401,52 @@ mod tests {
         assert!(ist.contains("Pinned · 17:30"), "{ist}");
         assert!(ist.contains("17:30 director"), "{ist}");
         assert!(!ist.contains("12:00 director"), "{ist}");
+    }
+
+    #[test]
+    fn display_tz_localizes_briefing_and_chat_time_links() {
+        let mut app = App::new(None);
+        app.set_fixed_now(Some(
+            "2026-12-09T18:00:00Z"
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap(),
+        ));
+        app.director_last_seen_at = Some("2026-01-01T12:00:00Z".to_string());
+        app.director_briefing =
+            Some("FYI\n- [12-09 16:01Z](time:2026-12-09T16:01Z) held the merge window".to_string());
+        app.director_messages = vec![make_message(
+            "Defaulting to A at [12-09 16:05Z](time:2026-12-09T16:05Z) unless you say otherwise.",
+        )];
+
+        let utc = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(utc.contains("12-09 16:01 held the merge window"), "{utc}");
+        assert!(
+            utc.contains("Defaulting to A at 12-09 16:05 unless"),
+            "{utc}"
+        );
+        assert!(!utc.contains("(time:") && !utc.contains("16:01Z"), "{utc}");
+
+        app.display_tz = Tz::Asia__Kolkata;
+        let ist = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(ist.contains("12-09 21:31 held the merge window"), "{ist}");
+        assert!(
+            ist.contains("Defaulting to A at 12-09 21:35 unless"),
+            "{ist}"
+        );
+        assert!(!ist.contains("16:01") && !ist.contains("16:05"), "{ist}");
+
+        // Every zone-rendered time is listed explicitly; nothing else may differ.
+        let mut expected = utc.clone();
+        for (from, to) in [
+            ("Pinned · 12:00", "Pinned · 17:30"),
+            ("12:00 director", "17:30 director"),
+            ("12-09 16:01 held", "12-09 21:31 held"),
+            ("A at 12-09 16:05 unless", "A at 12-09 21:35 unless"),
+        ] {
+            assert_eq!(expected.matches(from).count(), 1, "{from}: {utc}");
+            expected = expected.replace(from, to);
+        }
+        assert_eq!(expected, ist);
     }
 
     #[test]
