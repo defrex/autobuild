@@ -33,6 +33,7 @@ use crate::stream::{
     TRANSCRIPT_HEADER_PREFIX,
 };
 use crate::tui::data::reply_responder_for_channel;
+use crate::updates::{AvailableUpdate, RUNNING_VERSION};
 
 /// Fixed wall-clock instant used for headless `--fixture --dump-frame` renders so dumps
 /// from separate processes are byte-identical. The `:30` seconds keep the millisecond
@@ -62,6 +63,9 @@ pub enum FixtureScenario {
     Showcase,
     /// Freshly initialized Board with only the 4 default repo channels and zero builds/tickets.
     Empty,
+    /// The Showcase workspace plus a deterministic mock newer release, so the top-bar `↑ <ver>`
+    /// badge and the Update modal can be exercised (ADR 021 §2).
+    Update,
 }
 
 impl FixtureScenario {
@@ -69,9 +73,88 @@ impl FixtureScenario {
         match self {
             Self::Showcase => "showcase",
             Self::Empty => "empty",
+            Self::Update => "update",
+        }
+    }
+
+    /// The mock release this scenario publishes in place of the update checker (only
+    /// `update`): the running version with its last numeric identifier bumped.
+    pub fn mock_update(self) -> Option<AvailableUpdate> {
+        match self {
+            Self::Showcase | Self::Empty => None,
+            Self::Update => {
+                let version = fixture_next_version(RUNNING_VERSION);
+                Some(AvailableUpdate {
+                    tag: format!("v{version}"),
+                    html_url: format!(
+                        "https://github.com/defrex/autobuild/releases/tag/v{version}"
+                    ),
+                    name: Some(format!("Autobuild {version}")),
+                    body: FIXTURE_RELEASE_NOTES.to_string(),
+                    published_at: Some("2026-01-15T09:30:00Z".to_string()),
+                    version,
+                })
+            }
         }
     }
 }
+
+/// `version` with its last numeric identifier bumped (`2.0.0-beta.3` → `2.0.0-beta.4`,
+/// `2.1.0` → `2.1.1`); build metadata is dropped. A deterministic, plausible "next release".
+pub fn fixture_next_version(version: &str) -> String {
+    let core = version.split('+').next().unwrap_or(version);
+    let mut parts: Vec<String> = core.split('.').map(str::to_string).collect();
+    if let Some(last) = parts
+        .iter_mut()
+        .rev()
+        .find(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        let n: u64 = last.parse().unwrap_or(0);
+        *last = n.saturating_add(1).to_string();
+    }
+    parts.join(".")
+}
+
+/// Release notes of the `update` fixture's mock release: long enough to scroll at 120x40.
+const FIXTURE_RELEASE_NOTES: &str = "## Highlights
+
+- **Update alerts:** Mission Control shows a top-bar badge when a newer release is out.
+- **Agent-led upgrades:** `[Upgrade]` files a ticket and the Director runs the upgrade build.
+- **Draft-safe restarts:** `ab restart` waits for unsent composer drafts.
+
+## Mission Control
+
+- The Update modal renders these notes with the CommonMark + GFM renderer.
+- `Tab`, `←` and `→` switch between `[Upgrade]` and `[Cancel]`.
+- `Esc` closes the modal and keeps the badge.
+
+## CLI
+
+```sh
+ab restart --now
+ab restart --cancel
+```
+
+## Fixes
+
+- Feeds keeps each channel's draft across switches.
+- The Issues sidebar no longer flickers on refresh.
+- Gantt rows keep their colors while a build waits for review.
+- Verify Receipts show the command that failed first.
+- Long ticket titles ellipsize instead of wrapping.
+
+## Upgrade notes
+
+1. Pin the new version in your package manifest.
+2. Let the upgrade build refresh the installed skills.
+3. Restart `ab up` when the badge reads `↻ Restart`.
+
+See the [full changelog](https://github.com/defrex/autobuild/releases) for every change.
+
+## Thanks
+
+Thanks to everyone who filed issues and tested the betas.
+";
 
 impl fmt::Display for FixtureScenario {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -174,7 +257,7 @@ runner = "codex"
 
         let sim_target = match scenario {
             FixtureScenario::Empty => None,
-            FixtureScenario::Showcase => {
+            FixtureScenario::Showcase | FixtureScenario::Update => {
                 Some(populate_showcase(&repo_root, &mut board, &svc, now)?)
             }
         };

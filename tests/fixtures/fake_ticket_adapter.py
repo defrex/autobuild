@@ -210,6 +210,15 @@ def main():
     parser.add_argument("--fail-method", action="append", default=[])
     parser.add_argument("--fail-code", type=int, default=ERR_UPSTREAM_ERROR)
     parser.add_argument("--hang-method", action="append", default=[])
+    parser.add_argument(
+        "--gate-method",
+        action="append",
+        default=[],
+        metavar="METHOD=DIR",
+        help="On METHOD (after tracing it): append `<pid>` to DIR/entered, then wait for "
+        "DIR/release (10 ms polls, at most 25 s, below the host's 30 s RPC timeout) before "
+        "handling the request normally (repeatable).",
+    )
     parser.add_argument("--timeout-after-write-method", default=None)
     parser.add_argument("--timeout-after-write-status", default=None)
     parser.add_argument("--validate-fail", action="store_true")
@@ -294,6 +303,11 @@ def main():
         leaked = {k: v for k, v in os.environ.items() if k.startswith("AB_")}
         with open(args.env_dump_file, "a", encoding="utf-8") as ef:
             ef.write(json.dumps(leaked, sort_keys=True) + "\n")
+
+    gates = {}
+    for spec in args.gate_method:
+        gate_method, _, gate_dir = spec.partition("=")
+        gates[gate_method] = gate_dir
 
     disabled = {c.strip() for c in args.disable_caps.split(",") if c.strip()}
     caps = {
@@ -454,6 +468,17 @@ def main():
             if method in args.hang_method:
                 time.sleep(60)
                 continue
+
+            if method in gates:
+                gate_dir = gates[method]
+                os.makedirs(gate_dir, exist_ok=True)
+                with open(os.path.join(gate_dir, "entered"), "a", encoding="utf-8") as gf:
+                    gf.write(f"{os.getpid()}\n")
+                    gf.flush()
+                release_path = os.path.join(gate_dir, "release")
+                gate_deadline = time.monotonic() + 25.0
+                while not os.path.exists(release_path) and time.monotonic() < gate_deadline:
+                    time.sleep(0.01)
 
             if method in args.fail_method:
                 send_error(req_id, args.fail_code, f"injected failure for {method}")

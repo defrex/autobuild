@@ -2643,3 +2643,162 @@ fn cli_ticket_search_local_and_external() {
     let sent = fs::read_to_string(&trace).unwrap();
     assert!(!sent.contains("ticket.search"), "{sent}");
 }
+
+/// Mission Control upgrade filing (ADR 021 §2) on an external ticket source: B is refused on the
+/// filing lock while A is *inside* the gated `ticket.create` RPC, so the lock is held across the
+/// RPC and its mirror upsert, not just the initial re-check. Exactly one create reaches the
+/// adapter. Every wait is a watchdog bound, never an ordering sleep.
+#[cfg(unix)]
+#[test]
+fn upgrade_ticket_filing_holds_lock_across_external_create() {
+    use autobuild::tui::update_worker::{FileOutcome, FilingHooks, file_upgrade_ticket_for_tests};
+    use autobuild::updates::AvailableUpdate;
+    use std::sync::mpsc;
+
+    const WATCHDOG: Duration = Duration::from_secs(20);
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let state_file = root.join("adapter-state.json");
+    let trace = root.join("trace.log");
+    let gate_dir = root.join("gate");
+    let gate_spec = format!("ticket.create={}", gate_dir.display());
+    let cmd = adapter_cmd_args(
+        &state_file,
+        &[
+            "--trace-file",
+            &trace.display().to_string(),
+            "--gate-method",
+            &gate_spec,
+        ],
+    );
+    write_config(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"command\"\ncommand = {}\n",
+            toml_string_array(&cmd)
+        ),
+    );
+    Service::for_repo(root.clone(), "director".into(), None)
+        .unwrap()
+        .init(false)
+        .unwrap();
+
+    let update = AvailableUpdate {
+        version: "2.0.1".into(),
+        tag: "v2.0.1".into(),
+        html_url: "https://github.com/defrex/autobuild/releases/tag/v2.0.1".into(),
+        name: None,
+        body: "notes".into(),
+        published_at: None,
+    };
+    let creates = || {
+        trace_lines(&trace)
+            .iter()
+            .filter(|l| l.as_str() == "ticket.create")
+            .count()
+    };
+    let entered = || {
+        fs::read_to_string(gate_dir.join("entered"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+
+    let (a_tx, a_rx) = mpsc::channel();
+    let (a_root, a_update) = (root.clone(), update.clone());
+    let a = thread::spawn(move || {
+        let svc = Service::for_repo(a_root.clone(), "user".into(), None).unwrap();
+        let refused = |_: u32| panic!("A must not be refused");
+        let hooks = FilingHooks {
+            on_lock_refused: &refused,
+            after_lock: &|| {},
+        };
+        let out =
+            file_upgrade_ticket_for_tests(&svc, &a_root, "2.0.0", &a_update, WATCHDOG, &hooks);
+        a_tx.send(out.map_err(|e| format!("{e:#}"))).unwrap();
+    });
+
+    // A holds the lock and is inside `ticket.create`.
+    assert!(
+        wait_until(WATCHDOG, || gate_dir.join("entered").exists()),
+        "A never reached ticket.create"
+    );
+    assert_eq!(creates(), 1);
+
+    let (b_refused_tx, b_refused_rx) = mpsc::channel::<u32>();
+    let (b_tx, b_rx) = mpsc::channel();
+    let (b_root, b_update) = (root.clone(), update.clone());
+    let b = thread::spawn(move || {
+        let svc = Service::for_repo(b_root.clone(), "user".into(), None).unwrap();
+        let refused = |n: u32| {
+            let _ = b_refused_tx.send(n);
+        };
+        let hooks = FilingHooks {
+            on_lock_refused: &refused,
+            after_lock: &|| {},
+        };
+        let out =
+            file_upgrade_ticket_for_tests(&svc, &b_root, "2.0.0", &b_update, WATCHDOG, &hooks);
+        b_tx.send(out.map_err(|e| format!("{e:#}"))).unwrap();
+    });
+
+    assert_eq!(
+        b_refused_rx
+            .recv_timeout(WATCHDOG)
+            .expect("B must be refused while A's create response is gated"),
+        0
+    );
+    assert!(!gate_dir.join("release").exists());
+    assert_eq!(entered(), 1);
+    assert!(!b.is_finished());
+
+    fs::write(gate_dir.join("release"), "").unwrap();
+    let a_out = a_rx.recv_timeout(WATCHDOG).expect("A finished").unwrap();
+    let b_out = b_rx.recv_timeout(WATCHDOG).expect("B finished").unwrap();
+    a.join().unwrap();
+    b.join().unwrap();
+
+    let FileOutcome::Filed(t) = a_out else {
+        panic!("A must file, got {a_out:?}");
+    };
+    assert_eq!(t.status, "ready");
+    assert_eq!(
+        b_out,
+        FileOutcome::AlreadyOpen {
+            id: t.id.clone(),
+            version: "2.0.1".into()
+        }
+    );
+    assert_eq!(creates(), 1);
+    assert_eq!(entered(), 1);
+
+    // Exactly one upgrade ticket in the Board mirror, the adapter's list, and its state.
+    let svc = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let is_upgrade = |title: &str| title == "Upgrade Autobuild to 2.0.1";
+    let mirrored: Vec<String> = svc
+        .open_board()
+        .unwrap()
+        .list_tickets(None)
+        .unwrap()
+        .into_iter()
+        .filter(|t| is_upgrade(&t.title))
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(mirrored, vec![t.id.clone()]);
+    let listed: Vec<String> = svc
+        .ticket_list(None, false)
+        .unwrap()
+        .into_iter()
+        .filter(|t| is_upgrade(&t.title))
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(listed, vec![t.id.clone()]);
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    let upstream = state["tickets"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|v| v["title"].as_str().is_some_and(is_upgrade))
+        .count();
+    assert_eq!(upstream, 1);
+}

@@ -17,6 +17,8 @@ mod probe_loop_tests;
 pub mod selection;
 pub mod terminal;
 pub mod ui;
+pub mod update;
+pub mod update_worker;
 
 use std::io;
 use std::ops::ControlFlow;
@@ -46,6 +48,7 @@ use data::{TuiDataLoader, TuiPollUpdate};
 use palette::{ProbedColors, derive_pulse_palette};
 use probe::{FilterOutput, ProbeReplyFilter, ProbeSlot};
 use terminal::TerminalGuard;
+use update_worker::{EXIT_DRAIN_LIMIT, UpdateJob, UpdateJobSink, UpdateWorker};
 
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(100);
@@ -183,12 +186,14 @@ struct LoopFlags {
 }
 
 /// Routes one terminal input event to the app and performs the resulting [`AppAction`].
+#[allow(clippy::too_many_arguments)]
 fn dispatch_event(
     ev: Event,
     app: &mut App,
     loader: &mut TuiDataLoader,
     ingest: &mut IngestWorker,
     copy: &mut dyn CopySink,
+    jobs: &mut dyn UpdateJobSink,
     last_hits: &HitRegions,
     flags: &mut LoopFlags,
 ) {
@@ -249,6 +254,21 @@ fn dispatch_event(
                     app.note_ingest_submit(Err(msg), false, channel_id);
                 }
             }
+        }
+        AppAction::FileUpgradeTicket {
+            job_id,
+            current,
+            update,
+        } => jobs.submit(UpdateJob::FileUpgradeTicket {
+            id: job_id,
+            current,
+            update,
+        }),
+        AppAction::RequestRestartNow { job_id, version } => {
+            jobs.submit(UpdateJob::RequestRestartNow {
+                id: job_id,
+                version,
+            });
         }
         AppAction::None => {}
     }
@@ -371,13 +391,14 @@ fn handle_output(
     loader: &mut TuiDataLoader,
     ingest: &mut IngestWorker,
     copy: &mut dyn CopySink,
+    jobs: &mut dyn UpdateJobSink,
     last_hits: &HitRegions,
     flags: &mut LoopFlags,
     probed: &mut ProbedColors,
 ) -> ControlFlow<()> {
     match o {
         FilterOutput::Deliver(ev) => {
-            dispatch_event(ev, app, loader, ingest, copy, last_hits, flags);
+            dispatch_event(ev, app, loader, ingest, copy, jobs, last_hits, flags);
             if flags.quit_now {
                 return ControlFlow::Break(());
             }
@@ -431,11 +452,15 @@ pub enum TuiExit {
 /// `external_shutdown` becomes true, and reports which one ended it.
 pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
     // A named binding (never `let _ =`) keeps the checker alive until `run_live` returns on any
-    // path, so it stops with the TUI. Seam for the update badge: hand
-    // `_update_checker.as_ref().map(UpdateChecker::reader)` to `App`.
+    // path, so it stops with the TUI. The badge reads its snapshot before every draw.
     let _update_checker = opts.update_checker;
+    let update_reader = _update_checker
+        .as_ref()
+        .map(crate::updates::UpdateChecker::reader);
+    let fixture_release = fixture_update(opts.fixture_label.as_deref());
     let mut loader = TuiDataLoader::new(opts.repo_root.clone());
     let mut app = App::new(opts.fixture_label);
+    app.restart_foreground = opts.unsent_draft.is_some();
     app.truecolor = app::colorterm_supports_truecolor(std::env::var("COLORTERM").ok().as_deref());
 
     let initial = loader.load_full(app.active_feed_load_target())?;
@@ -461,6 +486,8 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
     let mut ingest = IngestWorker::new();
     // Copy-on-select clipboard writes; like `ingest`, live mode only.
     let mut copy = LiveCopy::new();
+    // Upgrade ticket filing and restart requests (ADR 021 §2); live mode only.
+    let mut jobs = UpdateWorker::new(opts.repo_root.clone());
 
     let exit = loop {
         if let Some(shutdown) = &opts.external_shutdown
@@ -480,6 +507,14 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
         for (id, outcome) in ingest.poll(Instant::now()) {
             app.apply_ingest_result(id, outcome);
         }
+        let mut job_refresh = false;
+        for done in jobs.poll() {
+            job_refresh |= app.apply_update_job_result(done);
+        }
+        app.available_update = update_reader
+            .as_ref()
+            .and_then(crate::updates::UpdateSnapshot::get)
+            .or_else(|| fixture_release.clone());
 
         app.expire_toast(Instant::now());
         app.anim_elapsed = anim_start.elapsed();
@@ -489,9 +524,12 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
         })?;
         app.sync_layout_metrics(&last_hits);
 
-        let mut flags = LoopFlags::default();
+        let mut flags = LoopFlags {
+            force_refresh: job_refresh,
+            ..LoopFlags::default()
+        };
         let mut base = event_poll_timeout(app.visible_channel_replying());
-        if ingest.busy() || copy.active() {
+        if ingest.busy() || copy.active() || jobs.busy() {
             // Surface ingest and copy results promptly without raising idle redraw cost.
             base = base.min(INGEST_POLL_TIMEOUT);
         }
@@ -510,6 +548,7 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
                 &mut loader,
                 &mut ingest,
                 &mut copy,
+                &mut jobs,
                 &last_hits,
                 &mut flags,
                 &mut probed,
@@ -553,6 +592,16 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
             }
         }
     };
+
+    // Give an in-flight upgrade filing (or restart request) a bounded chance to finish, so a
+    // quit right after `[Upgrade]` does not strand an adapter create before its mirror.
+    if jobs.busy() {
+        app.set_notice("Finishing upgrade request…", false);
+        let _ = guard.terminal_mut().draw(|frame| {
+            let _ = ui::render(frame, &app);
+        });
+        let _ = jobs.drain(EXIT_DRAIN_LIMIT);
+    }
 
     // Kill in-flight clipboard tools before the exit drain so quit never waits on them. A
     // proven copy holder is released instead, so the copied text outlives `ab ui`.
@@ -675,11 +724,23 @@ fn apply_headless_action(
             app.finish_channel_send(&channel_id, Ok(draft.attachments.len()));
         }
         AppAction::CopySelection { text } => app.note_copy_simulated(&text),
+        AppAction::FileUpgradeTicket { .. } | AppAction::RequestRestartNow { .. } => {
+            // The App already admitted the job (`[Filing…]` / `↻ Restarting…` show); headless
+            // mode never writes to the Board.
+        }
         AppAction::ReadClipboard { .. } | AppAction::IngestPath { .. } | AppAction::None => {
             // Never probe the OS clipboard or filesystem in headless mode.
         }
     }
     Ok(false)
+}
+
+/// The deterministic mock release a fixture scenario publishes (only `update` has one); live
+/// fixtures never start the real checker.
+pub(crate) fn fixture_update(label: Option<&str>) -> Option<Arc<crate::updates::AvailableUpdate>> {
+    use clap::ValueEnum;
+    let scenario = crate::fixtures::FixtureScenario::from_str(label?, true).ok()?;
+    scenario.mock_update().map(Arc::new)
 }
 
 /// Replays `events` headlessly and returns the final [`TestBackend`] buffer. A frame is
@@ -695,6 +756,7 @@ pub fn render_frame_to_buffer_at(
 ) -> Result<ratatui::buffer::Buffer> {
     let mut loader = TuiDataLoader::new(repo_root.to_path_buf());
     let mut app = App::new(fixture_label.map(str::to_string));
+    app.available_update = fixture_update(fixture_label);
     // Set before the initial load and key replay: some keys (zoom/scroll) read the clock.
     app.set_fixed_now(now);
     // One fixed instant: scripted clicks always fall inside the double-click window.
@@ -738,6 +800,10 @@ pub fn render_frame_to_buffer_at(
 #[cfg(test)]
 #[path = "selection_flow_tests.rs"]
 mod selection_flow_tests;
+
+#[cfg(test)]
+#[path = "update_frame_tests.rs"]
+mod update_frame_tests;
 
 #[cfg(test)]
 mod tests {

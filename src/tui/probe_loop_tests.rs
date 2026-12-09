@@ -652,6 +652,7 @@ struct Harness {
     loader: TuiDataLoader,
     ingest: IngestWorker,
     copy: RecordingCopy,
+    jobs: update_worker::RecordingUpdateJobs,
     hits: HitRegions,
     filter: ProbeReplyFilter,
     probed: ProbedColors,
@@ -683,6 +684,7 @@ impl Harness {
             // Never touches the real OS clipboard: Ctrl+V finds no backends.
             ingest: IngestWorker::for_tests(Vec::new()),
             copy: RecordingCopy::default(),
+            jobs: update_worker::RecordingUpdateJobs::default(),
             hits,
             filter: ProbeReplyFilter::armed(),
             probed: ProbedColors::default(),
@@ -707,6 +709,7 @@ impl Harness {
                 loader,
                 ingest,
                 copy,
+                jobs,
                 hits,
                 filter,
                 probed,
@@ -714,7 +717,7 @@ impl Harness {
                 ..
             } = self;
             let _ = pump_input(src, filter, Duration::from_millis(50), |o| {
-                handle_output(o, app, loader, ingest, copy, hits, &mut flags, probed)
+                handle_output(o, app, loader, ingest, copy, jobs, hits, &mut flags, probed)
             })
             .unwrap();
             assert_eq!(filter.next_deadline(), None, "L5");
@@ -1029,12 +1032,13 @@ fn l8_outputs_after_quit_are_dropped() {
         loader,
         ingest,
         copy,
+        jobs,
         hits,
         probed,
         ..
     } = &mut h;
     let flow = drain_outputs(&mut out, &mut |o| {
-        handle_output(o, app, loader, ingest, copy, hits, &mut flags, probed)
+        handle_output(o, app, loader, ingest, copy, jobs, hits, &mut flags, probed)
     });
     assert!(flow.is_break());
     assert!(flags.quit_now);
@@ -1043,5 +1047,112 @@ fn l8_outputs_after_quit_are_dropped() {
         h.app.focus,
         FocusPane::Builds,
         "`i` after Quit was not dispatched"
+    );
+}
+
+// --- Update jobs through the loop (ADR 021 §2) ------------------------------------------
+
+impl Harness {
+    /// Dispatches `evs` through the live loop's handler, redrawing first so mouse events
+    /// hit-test against a fresh frame.
+    fn dispatch(&mut self, evs: Vec<Event>) {
+        for ev in evs {
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            let mut hits = HitRegions::default();
+            terminal
+                .draw(|frame| {
+                    hits = ui::render(frame, &self.app);
+                })
+                .unwrap();
+            self.app.sync_layout_metrics(&hits);
+            self.hits = hits;
+            let mut flags = LoopFlags::default();
+            let Harness {
+                app,
+                loader,
+                ingest,
+                copy,
+                jobs,
+                hits,
+                probed,
+                ..
+            } = self;
+            let _ = handle_output(
+                FilterOutput::Deliver(ev),
+                app,
+                loader,
+                ingest,
+                copy,
+                jobs,
+                hits,
+                &mut flags,
+                probed,
+            );
+        }
+    }
+
+    /// A left press on the badge's first cell (always right after `Autobuild 2.0`); the
+    /// next [`Harness::dispatch`] redraws before hit-testing it.
+    fn badge_click(&self) -> Event {
+        let r = self.hits.update_badge.expect("badge drawn");
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+            column: r.x,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+}
+
+#[test]
+fn update_jobs_submit_once_and_serialize_through_the_loop() {
+    use super::update::{UpdateJobDone, UpdateJobResult};
+    use super::update_worker::UpdateJob;
+
+    let mut h = Harness::new();
+    h.app.available_update = fixture_update(Some("update"));
+    let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    // `[Upgrade]` twice, then Esc → `u` → Enter: exactly one filing job.
+    h.dispatch(vec![
+        key('u'),
+        enter.clone(),
+        enter.clone(),
+        esc,
+        key('u'),
+        enter,
+    ]);
+    assert_eq!(h.jobs.jobs.len(), 1, "{:?}", h.jobs.jobs);
+    let UpdateJob::FileUpgradeTicket { id: filing, .. } = h.jobs.jobs[0].clone() else {
+        panic!("expected a filing job: {:?}", h.jobs.jobs);
+    };
+
+    // A newer binary appears: clicking `↻ Restart` while the filing is unresolved submits
+    // nothing.
+    h.app.update_modal = None;
+    h.app.supervisor_runtime = Some(crate::board::restart::SupervisorRuntime::new(
+        "h1",
+        "2.0.0",
+        Some("9.0.0".into()),
+    ));
+    let click = h.badge_click();
+    h.dispatch(vec![click]);
+    assert_eq!(h.jobs.jobs.len(), 1);
+
+    // Once the filing's result is applied, the click submits the next job id.
+    h.app.apply_update_job_result(UpdateJobDone {
+        id: filing,
+        result: UpdateJobResult::FileFailed("boom".into()),
+    });
+    let click = h.badge_click();
+    h.dispatch(vec![click]);
+    assert_eq!(h.jobs.jobs.len(), 2);
+    assert_eq!(
+        h.jobs.jobs[1],
+        UpdateJob::RequestRestartNow {
+            id: filing + 1,
+            version: Some("9.0.0".into())
+        }
     );
 }
