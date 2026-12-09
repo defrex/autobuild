@@ -22,9 +22,15 @@ ab director                         # interactive Director session (`[director].
 ab timezone                         # display timezone, its source, and the current local time
 ab timezone set America/Toronto     # change it (Director / User only)
 ab restart --reason "upgraded to <version>"   # restart ab up once idle (Director / User only)
+ab restart                          # same, with the reason `manual restart`
 ab restart --now                    # restart now through the graceful drain
 ab restart --cancel                 # drop a pending restart request
 ```
+
+- `ab restart` refuses when no `ab up` supervisor is running (except `--cancel`), and `--json` prints the request it recorded.
+- The default `when_idle` mode stops new wakes, specialist jobs and health checks, then waits for every turn `ab up` runs (the caller's own included) and any unsent Mission Control draft before restarting.
+  `--now` supersedes it.
+- `ab status` shows `Restart ready: running <old> → <new> on disk` and any `Restart pending (<mode>) by <actor> at <time>: <reason>`; `ab --json status` adds `supervisor_runtime` and `restart_request`.
 
 `ab up` and `ab ui` store the host's timezone on first boot and never overwrite it afterwards.
 Mission Control shows every time in that stored zone; agent-facing CLI text and `--json` stay UTC.

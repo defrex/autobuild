@@ -289,6 +289,7 @@ check_interval_seconds = 21600 # 6h default; 0 or 300..=604800; 0 = check once a
 - `AB_NO_UPDATE_CHECK=1` (any non-empty value) disables the checker for that process.
 - Results are cached per user at `$XDG_CACHE_HOME/autobuild/update-check.json` (else `~/.cache/…`, or `~/Library/Caches/…` on macOS) and shared by every repository.
 - Network and cache failures are silent; headless `ab up`, `--fixture` and `--dump-frame` never check.
+- What an alert leads to (the upgrade build and the restart) is in `system.md` "Updates, Upgrade Builds and Restart".
 
 ## Local Overrides (`.autobuild/local.toml`)
 

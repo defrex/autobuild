@@ -1211,7 +1211,8 @@ mod tests {
         assert_eq!(checked, ALL_ROLES.len() + NON_ROLE_SKILLS.len());
     }
 
-    /// ADR 017 §4: the Director, Lead, reconciler and code-reviewer document skill-upgrade builds.
+    /// ADR 017 §4 and ADR 021 §3–4: the Director, Lead, reconciler and code-reviewer document
+    /// skill-upgrade and Autobuild-upgrade builds.
     #[test]
     fn skills_document_skill_upgrade_builds() {
         let cases: &[(&str, &[&str])] = &[
@@ -1226,12 +1227,24 @@ mod tests {
                     "ab ticket create \"Upgrade Autobuild skills to <version>\" --body \"$(ab skills upgrade --ticket-body)\" --status ready",
                     "ab ticket update <id> --title \"Upgrade Autobuild skills to <version>\" --body \"$(ab skills upgrade --ticket-body)\"",
                     "Add a Briefing `FYI` only if the merge request says `reconciler` resolved conflicts",
+                    // ADR 021 §3–4: agent-led upgrade builds, post-merge sync and auto-restart.
+                    "## Autobuild Upgrades",
+                    "## Restarting `ab up`",
+                    "ab restart --reason \"upgraded to <version>\"",
+                    "./node_modules/.bin/ab --version",
+                    "Never run `ab restart --now` on your own",
+                    "Close the ticket first, because `ab build abort` resets an `in_progress` ticket to `ready`",
                 ],
             ),
             (
                 "lead",
                 &[
-                    "## Skill Upgrade Builds",
+                    "## Autobuild Upgrade Builds",
+                    "### `Upgrade Autobuild to <version>`",
+                    "### `Upgrade Autobuild skills to <version>`",
+                    "<new-ab> skills upgrade --json",
+                    "<new-ab> verify",
+                    "without opening an empty PR",
                     "**Workflow exception:**",
                     "## Lead procedure",
                     "ab skills upgrade --ticket-body",
@@ -2196,6 +2209,10 @@ mod tests {
             "## Repository Customizations",
             "`ab-guide` is distributed",
             "ab build budget",
+            "## Updates, Upgrade Builds and Restart",
+            "`Upgrade Autobuild to <version>`",
+            "`↻ Restart <version>`",
+            "exits with code 75",
         ] {
             assert!(system.contains(phrase), "system.md lacks `{phrase}`");
         }
