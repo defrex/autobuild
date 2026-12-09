@@ -1,6 +1,7 @@
 //! ADR 015 boundary: `crates/ab-github` and the `ab-tickets-github` /
 //! `ab-forge-github` companions are built and tested with the workspace, but
-//! core `ab` never links any of them (or any HTTP client such as `ureq`).
+//! core `ab` never links any of them. The only HTTP client core links is
+//! `ureq`, for the update checker alone (ADR 021), confined to `src/updates/`.
 
 use toml::Value;
 
@@ -73,10 +74,13 @@ fn ab_forge_github_does_not_depend_on_core() {
     }
 }
 
-const FORBIDDEN_CORE_DEPS: &[&str] = &["ab-github", "ab-tickets-github", "ab-forge-github", "ureq"];
+const FORBIDDEN_CORE_DEPS: &[&str] = &["ab-github", "ab-tickets-github", "ab-forge-github"];
+
+/// The one core module allowed to use the `ureq` HTTP client (ADR 021 update checker).
+const UREQ_ALLOWED_DIR: &str = "src/updates";
 
 #[test]
-fn core_does_not_depend_on_github_crates_or_http_clients() {
+fn core_does_not_depend_on_github_crates() {
     let manifest = root_manifest();
     let mut tables: Vec<(String, &Value)> =
         ["dependencies", "dev-dependencies", "build-dependencies"]
@@ -112,4 +116,43 @@ fn core_does_not_depend_on_github_crates_or_http_clients() {
             }
         }
     }
+}
+
+/// ADR 021 adds `ureq` to core for the update checker only: no other core source file may use
+/// it, so forge and ticket HTTP stays in the companion adapters (ADR 015).
+#[test]
+fn core_http_client_is_confined_to_the_update_checker() {
+    fn visit(dir: &std::path::Path, root: &std::path::Path, offenders: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                if rel != UREQ_ALLOWED_DIR {
+                    visit(&path, root, offenders);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                if text.contains("ureq") {
+                    offenders.push(rel);
+                }
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut offenders = Vec::new();
+    visit(&root.join("src"), root, &mut offenders);
+    assert!(
+        offenders.is_empty(),
+        "only {UREQ_ALLOWED_DIR}/ may use ureq in core; found it in {offenders:?}"
+    );
+    assert!(
+        std::fs::read_to_string(root.join(UREQ_ALLOWED_DIR).join("mod.rs"))
+            .unwrap()
+            .contains("ureq::"),
+        "the guard must point at the module that actually uses ureq"
+    );
 }

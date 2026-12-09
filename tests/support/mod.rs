@@ -54,7 +54,8 @@ pub fn sanitized_command(program: impl AsRef<OsStr>) -> Command {
 
 /// Builds an `ab` command with all inherited `AB_*` removed from `parent_env`, `current_dir` set
 /// to `repo_root`, and `AB_REPO_ROOT` pinned explicitly to the canonical `repo_root` (matching
-/// what `ab` would resolve from Git on its own).
+/// what `ab` would resolve from Git on its own). `AB_NO_UPDATE_CHECK=1` disables the update
+/// checker.
 pub fn ab_command_from_env<I, K, V>(bin: &Path, repo_root: &Path, parent_env: I) -> Command
 where
     I: IntoIterator<Item = (K, V)>,
@@ -64,6 +65,8 @@ where
     let canonical = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let mut cmd = sanitized_command_from_env(bin, parent_env);
     cmd.current_dir(&canonical).env("AB_REPO_ROOT", &canonical);
+    // Spawned `ab` never polls GitHub Releases or touches the user's update cache.
+    cmd.env("AB_NO_UPDATE_CHECK", "1");
     cmd
 }
 

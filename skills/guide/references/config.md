@@ -274,6 +274,22 @@ A full envelope:
 - Hooks write nothing to the Board except their own delivery state and the two notices above; a hook's exit status and output never reach a workflow decision.
 - A hook that calls `ab` acts as the user. Hooks should not write to the Board (post, update builds or tickets); this is not enforced.
 
+## `[updates]`
+
+Mission Control (the `ab up` TUI and live `ab ui`) checks GitHub Releases for a newer Autobuild in the background.
+
+```toml
+[updates]
+check = true                   # false disables all checks
+check_interval_seconds = 21600 # 6h default; 0 or 300..=604800; 0 = check once at startup only
+```
+
+- Stable binaries see newer stable releases; pre-release binaries also see newer pre-releases on their own track (`beta`, `rc`, ...).
+- Both keys hot-reload from `autobuild.toml` and `.autobuild/local.toml` every 5s.
+- `AB_NO_UPDATE_CHECK=1` (any non-empty value) disables the checker for that process.
+- Results are cached per user at `$XDG_CACHE_HOME/autobuild/update-check.json` (else `~/.cache/…`, or `~/Library/Caches/…` on macOS) and shared by every repository.
+- Network and cache failures are silent; headless `ab up`, `--fixture` and `--dump-frame` never check.
+
 ## Local Overrides (`.autobuild/local.toml`)
 
 `.autobuild/local.toml` holds personal settings for one checkout, layered over `autobuild.toml`.
@@ -289,6 +305,7 @@ It is never committed (`ab init` excludes `.autobuild/`), and build worktrees re
 | `[tickets]` | `ready_assignee`, `create_assignee`, `intake_wake`, `poll_interval_seconds` |
 | `[forge]` | `poll_interval_seconds` |
 | `[hooks.<name>]` | `command`, `events`, `timeout_seconds`, `enabled` |
+| `[updates]` | `check`, `check_interval_seconds` |
 
 ```toml-local
 [runtime]

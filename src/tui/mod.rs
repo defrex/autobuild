@@ -76,6 +76,9 @@ pub struct TuiOptions {
     pub external_shutdown: Option<Arc<AtomicBool>>,
     pub supervisor_finished: Option<Arc<AtomicBool>>,
     pub poll_interval: Duration,
+    /// Background GitHub Releases update checker (ADR 021 §1); `None` for fixtures, headless
+    /// rendering and when disabled. Dropped with the TUI when [`run_live`] returns.
+    pub update_checker: Option<crate::updates::UpdateChecker>,
 }
 
 impl TuiOptions {
@@ -88,6 +91,7 @@ impl TuiOptions {
             external_shutdown: None,
             supervisor_finished: None,
             poll_interval: DEFAULT_POLL_INTERVAL,
+            update_checker: None,
         }
     }
 }
@@ -412,6 +416,10 @@ fn start_color_probe(
 /// Runs the interactive live TUI until the user quits (`q` / `Ctrl-C`) or
 /// `external_shutdown` becomes true.
 pub fn run_live(opts: TuiOptions) -> Result<()> {
+    // A named binding (never `let _ =`) keeps the checker alive until `run_live` returns on any
+    // path, so it stops with the TUI. Seam for the update badge: hand
+    // `_update_checker.as_ref().map(UpdateChecker::reader)` to `App`.
+    let _update_checker = opts.update_checker;
     let mut loader = TuiDataLoader::new(opts.repo_root.clone());
     let mut app = App::new(opts.fixture_label);
     app.truecolor = app::colorterm_supports_truecolor(std::env::var("COLORTERM").ok().as_deref());
