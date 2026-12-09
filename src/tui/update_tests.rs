@@ -701,10 +701,7 @@ fn old_results_never_disturb_a_reopened_modal() {
         .push(ticket("#42", "Upgrade Autobuild to 9.9.9", "ready"));
     app.apply_update_job_result(UpdateJobDone {
         id: job,
-        result: UpdateJobResult::AlreadyOpen {
-            id: "#42".into(),
-            version: "9.9.9".into(),
-        },
+        result: already_open_42(),
     });
     assert!(app.update_modal.is_none());
     assert_eq!(app.active_tab(), ScreenTab::Dashboard);
@@ -720,14 +717,69 @@ fn old_results_never_disturb_a_reopened_modal() {
         .push(ticket("#42", "Upgrade Autobuild to 9.9.9", "ready"));
     app.apply_update_job_result(UpdateJobDone {
         id: job,
-        result: UpdateJobResult::AlreadyOpen {
-            id: "#42".into(),
-            version: "9.9.9".into(),
-        },
+        result: already_open_42(),
     });
     assert!(app.update_modal.is_none());
     assert_eq!(app.active_tab(), ScreenTab::Issues);
     assert_eq!(app.selected_issue_id.as_deref(), Some("#42"));
+    assert_eq!(app.tickets.iter().filter(|t| t.id == "#42").count(), 1);
+}
+
+#[test]
+fn already_open_navigates_to_a_ticket_this_app_has_not_polled_yet() {
+    // Another session filed #42 after this App's last poll: the worker's re-check finds it,
+    // but `app.tickets` does not have it yet. The initiating modal is still open.
+    let mut app = available_app();
+    app.tickets = vec![ticket("#1", "Unrelated", "ready")];
+    let job = start_filing(&mut app);
+    assert!(!app.tickets.iter().any(|t| t.id == "#42"));
+    let refresh = app.apply_update_job_result(UpdateJobDone {
+        id: job,
+        result: already_open_42(),
+    });
+    assert!(refresh);
+    assert!(app.update_modal.is_none());
+    assert_eq!(app.active_tab(), ScreenTab::Issues);
+    assert_eq!(app.selected_issue_id.as_deref(), Some("#42"));
+    assert_eq!(
+        app.status_notice.as_deref(),
+        Some("Upgrade ticket #42 is already open")
+    );
+    assert!(matches!(
+        app.update_badge(),
+        Some(UpdateBadge::Upgrading { ref ticket_id, .. }) if ticket_id == "#42"
+    ));
+
+    // Same race after Esc and reopening: the ticket is known, but nobody is pulled away.
+    let mut app = available_app();
+    app.tickets = vec![ticket("#1", "Unrelated", "ready")];
+    let job = start_filing(&mut app);
+    key(&mut app, "Esc");
+    key(&mut app, "u");
+    app.apply_update_job_result(UpdateJobDone {
+        id: job,
+        result: already_open_42(),
+    });
+    assert!(app.update_modal.is_none());
+    assert_eq!(app.active_tab(), ScreenTab::Dashboard);
+    assert!(app.tickets.iter().any(|t| t.id == "#42"));
+
+    // Same race after Esc with no modal reopened: no navigation either.
+    let mut app = available_app();
+    let job = start_filing(&mut app);
+    key(&mut app, "Esc");
+    app.apply_update_job_result(UpdateJobDone {
+        id: job,
+        result: already_open_42(),
+    });
+    assert_eq!(app.active_tab(), ScreenTab::Dashboard);
+}
+
+fn already_open_42() -> UpdateJobResult {
+    UpdateJobResult::AlreadyOpen {
+        ticket: Box::new(ticket("#42", "Upgrade Autobuild to 9.9.9", "ready")),
+        version: "9.9.9".into(),
+    }
 }
 
 // ---- 11. applying results ---------------------------------------------------------------------

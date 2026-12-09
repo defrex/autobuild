@@ -2763,11 +2763,14 @@ fn upgrade_ticket_filing_holds_lock_across_external_create() {
     };
     assert_eq!(t.status, "ready");
     assert_eq!(
-        b_out,
-        FileOutcome::AlreadyOpen {
-            id: t.id.clone(),
-            version: "2.0.1".into()
-        }
+        match &b_out {
+            FileOutcome::AlreadyOpen { ticket, version } => {
+                assert_eq!(ticket.title, t.title, "AlreadyOpen carries the open ticket");
+                Some((ticket.id.clone(), version.clone()))
+            }
+            FileOutcome::Filed(_) => None,
+        },
+        Some((t.id.clone(), "2.0.1".to_string()))
     );
     assert_eq!(creates(), 1);
     assert_eq!(entered(), 1);

@@ -7,6 +7,7 @@ use super::*;
 use crate::board::Board;
 use crate::board::lifecycle::SUPERVISOR_LEASE;
 use crate::board::restart::RestartMode;
+use crate::tui::update::upgrade_ticket_version;
 
 fn repo() -> TempDir {
     let dir = TempDir::new().unwrap();
@@ -30,6 +31,20 @@ fn release(version: &str) -> AvailableUpdate {
         name: None,
         body: "notes".to_string(),
         published_at: None,
+    }
+}
+
+/// The `(id, version)` of an `AlreadyOpen` outcome, after checking it carries the whole ticket.
+fn already_open(outcome: &FileOutcome) -> Option<(String, String)> {
+    match outcome {
+        FileOutcome::AlreadyOpen { ticket, version } => {
+            assert_eq!(
+                upgrade_ticket_version(&ticket.title).as_deref(),
+                Some(version.as_str())
+            );
+            Some((ticket.id.clone(), version.clone()))
+        }
+        FileOutcome::Filed(_) => None,
     }
 }
 
@@ -71,19 +86,15 @@ fn files_one_ready_ticket_announces_intake_and_dedupes() {
 
     // A second call finds it.
     assert_eq!(
-        file_upgrade_ticket(&svc(&dir), dir.path(), "2.0.0", &up).unwrap(),
-        FileOutcome::AlreadyOpen {
-            id: t.id.clone(),
-            version: "2.0.1".into()
-        }
+        already_open(&file_upgrade_ticket(&svc(&dir), dir.path(), "2.0.0", &up).unwrap()),
+        Some((t.id.clone(), "2.0.1".to_string()))
     );
     // An open ticket for another version blocks too (the badge would read Upgrading).
     assert_eq!(
-        file_upgrade_ticket(&svc(&dir), dir.path(), "2.0.0", &release("2.0.2")).unwrap(),
-        FileOutcome::AlreadyOpen {
-            id: t.id.clone(),
-            version: "2.0.1".into()
-        }
+        already_open(
+            &file_upgrade_ticket(&svc(&dir), dir.path(), "2.0.0", &release("2.0.2")).unwrap()
+        ),
+        Some((t.id.clone(), "2.0.1".to_string()))
     );
     assert_eq!(upgrade_tickets(&dir).len(), 1);
 
@@ -319,11 +330,8 @@ mod lock_tests {
             panic!("A must file, got {a_out:?}");
         };
         assert_eq!(
-            b_out,
-            FileOutcome::AlreadyOpen {
-                id: t.id.clone(),
-                version: "2.0.1".into()
-            }
+            already_open(&b_out),
+            Some((t.id.clone(), "2.0.1".to_string()))
         );
         assert_eq!(upgrade_tickets(&dir).len(), 1);
         assert_eq!(intake_count(&dir), 1);

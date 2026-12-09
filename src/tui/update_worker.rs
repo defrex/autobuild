@@ -49,9 +49,10 @@ pub fn upgrade_ticket_lock_path(repo_root: &Path) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileOutcome {
     Filed(Box<Ticket>),
-    /// An upgrade ticket (any version) was already open; the highest one.
+    /// An upgrade ticket (any version) was already open; the highest one, as the re-check
+    /// read it, so a caller can show it before its own snapshot catches up.
     AlreadyOpen {
-        id: String,
+        ticket: Box<Ticket>,
         version: String,
     },
 }
@@ -132,7 +133,7 @@ fn file_upgrade_ticket_inner(
         let builds = board.list_builds(true)?;
         if let Some(open) = highest_open_upgrade(&tickets, &builds) {
             return Ok(FileOutcome::AlreadyOpen {
-                id: open.ticket.id.clone(),
+                ticket: Box::new(open.ticket.clone()),
                 version: open.version(),
             });
         }
@@ -244,8 +245,8 @@ impl UpdateJob {
                 current, update, ..
             } => match file_upgrade_ticket(&svc, repo_root, &current, &update) {
                 Ok(FileOutcome::Filed(ticket)) => UpdateJobResult::Filed(ticket),
-                Ok(FileOutcome::AlreadyOpen { id, version }) => {
-                    UpdateJobResult::AlreadyOpen { id, version }
+                Ok(FileOutcome::AlreadyOpen { ticket, version }) => {
+                    UpdateJobResult::AlreadyOpen { ticket, version }
                 }
                 Err(err) => UpdateJobResult::FileFailed(format!("{err:#}")),
             },

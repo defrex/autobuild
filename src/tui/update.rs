@@ -315,7 +315,12 @@ impl UpdateJobs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateJobResult {
     Filed(Box<Ticket>),
-    AlreadyOpen { id: String, version: String },
+    /// Carries the open ticket the worker's re-check found; it may be newer than the App's
+    /// snapshot (another session just filed it).
+    AlreadyOpen {
+        ticket: Box<Ticket>,
+        version: String,
+    },
     FileFailed(String),
     RestartRequested,
     NoSupervisor,
@@ -694,7 +699,13 @@ impl App {
                 self.set_notice(format!("Filed {id}: {title}"), false);
                 true
             }
-            UpdateJobResult::AlreadyOpen { id, .. } => {
+            UpdateJobResult::AlreadyOpen { ticket, .. } => {
+                let id = ticket.id.clone();
+                // The re-check may have seen a ticket this App has not polled yet; insert it so
+                // the badge and the navigation below see it before the refresh lands.
+                if !self.tickets.iter().any(|t| t.id == id) {
+                    self.tickets.push(*ticket);
+                }
                 let waiting_modal = match &job.kind {
                     UpdateJobKind::Filing { modal_id, .. } => self
                         .update_modal
@@ -704,7 +715,7 @@ impl App {
                 };
                 self.close_update_modal();
                 // Navigate only for the user still waiting in the modal that started the job.
-                if waiting_modal && self.tickets.iter().any(|t| t.id == id) {
+                if waiting_modal {
                     let _ = self.open_ticket_link(&id);
                 }
                 self.set_notice(format!("Upgrade ticket {id} is already open"), false);
