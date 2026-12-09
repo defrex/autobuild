@@ -307,7 +307,7 @@ impl TuiDataLoader {
             .find(|c| c.id == "general")
             .and_then(|c| c.pinned_summary.clone());
         let director_messages =
-            board.read_messages(Some("general"), None, None, MAX_CHANNEL_MESSAGES)?;
+            board.read_recent_messages(Some("general"), None, MAX_CHANNEL_MESSAGES)?;
         let director_active = active_turn_runs.iter().any(|t| t.actor == "director");
         let director_wakes = board.list_active_wakes("director")?;
         // Board-backed lookup so the derivation stays correct beyond the display window.
@@ -320,11 +320,12 @@ impl TuiDataLoader {
             &active_turn_runs,
             latest_director_msg_id,
         );
-        let latest_director_msg_at = director_messages
-            .iter()
-            .rev()
-            .find(|m| m.author == "director")
-            .map(|m| m.created_at.clone());
+        // Board-backed too: the Director's last post may be older than the display window.
+        let latest_director_msg_at = latest_director_msg_id
+            .map(|id| board.get_message(id))
+            .transpose()?
+            .flatten()
+            .map(|m| m.created_at);
         let director_last_seen_at = match (latest_director_turn_at, latest_director_msg_at) {
             (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
             (a, b) => a.or(b),
@@ -347,7 +348,7 @@ impl TuiDataLoader {
                         loaded_channel_messages = if ch.id == "general" {
                             director_messages.clone()
                         } else {
-                            board.read_messages(Some(&ch.id), None, None, MAX_CHANNEL_MESSAGES)?
+                            board.read_recent_messages(Some(&ch.id), None, MAX_CHANNEL_MESSAGES)?
                         };
                         loaded_channel_reply_state = if ch.id == "general" {
                             general_reply_state
@@ -1716,32 +1717,94 @@ mod tests {
     fn load_full_reply_state_uses_latest_responder_message_beyond_display_window() {
         let (dir, mut board) = setup_board();
         let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let window = usize::try_from(MAX_CHANNEL_MESSAGES).unwrap();
         for ch in ["intake", "general"] {
+            let load_ch = |loader: &mut TuiDataLoader| {
+                loader
+                    .load_full(Some(&FeedLoadTarget::Channel(ch.to_string())))
+                    .unwrap()
+            };
             // Director posts wake no one; push the channel past the display window.
             for i in 0..(MAX_CHANNEL_MESSAGES + 5) {
                 board
                     .post_message(ch, None, "director", &format!("filler {i}"), &[])
                     .unwrap();
             }
-            board
+            let question = board
                 .post_message(ch, None, "user", "question", &[])
                 .unwrap();
-            let snap = loader
-                .load_full(Some(&FeedLoadTarget::Channel(ch.to_string())))
-                .unwrap();
-            assert_eq!(snap.loaded_channel_reply_state, ChannelReplyState::Queued);
-            board
+            assert_eq!(
+                load_ch(&mut loader).loaded_channel_reply_state,
+                ChannelReplyState::Queued,
+                "{ch}"
+            );
+            let answer = board
                 .post_message(ch, None, "director", "answer", &[])
                 .unwrap();
-            let snap = loader
-                .load_full(Some(&FeedLoadTarget::Channel(ch.to_string())))
+
+            // (1) The display window holds the newest rows, ascending; the oldest drop off.
+            let snap = load_ch(&mut loader);
+            let msgs = &snap.loaded_channel_messages;
+            assert_eq!(msgs.len(), window, "{ch}");
+            assert!(msgs.windows(2).all(|w| w[0].id < w[1].id), "{ch}");
+            assert_eq!(msgs[window - 2].id, question.id, "{ch}");
+            assert_eq!(msgs[window - 1].id, answer.id, "{ch}");
+            // 125 fillers + question + answer = 127 rows; the oldest 7 are trimmed.
+            for i in 0..=6 {
+                let body = format!("filler {i}");
+                assert!(!msgs.iter().any(|m| m.body == body), "{ch}: {body}");
+            }
+            assert_eq!(msgs[0].body, "filler 7", "{ch}");
+            if ch == "general" {
+                let ids = |v: &[Message]| v.iter().map(|m| m.id).collect::<Vec<_>>();
+                assert_eq!(ids(&snap.director_messages), ids(msgs));
+            }
+            assert_eq!(
+                snap.loaded_channel_reply_state,
+                ChannelReplyState::Idle,
+                "{ch}"
+            );
+
+            // (2) Non-responder chatter pushes the answer out of the window. Every non-Director
+            // post here wakes the Director; complete those wakes (the Director handled them) but
+            // leave the question's wake pending, so only the board-backed latest-reply lookup
+            // (not the window) can tell that the question was answered.
+            for i in 0..(MAX_CHANNEL_MESSAGES + 5) {
+                board
+                    .post_message(ch, None, "user", &format!("chatter {i}"), &[])
+                    .unwrap();
+            }
+            board
+                .conn()
+                .execute(
+                    "UPDATE wakes SET status = 'done'
+                     WHERE target = 'director' AND channel_id = ?1 AND message_id > ?2",
+                    rusqlite::params![ch, answer.id],
+                )
                 .unwrap();
-            // The reply is outside the oldest-first 120-row window the TUI displays.
+            let pending_question_wake: i64 = board
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM wakes
+                     WHERE target = 'director' AND message_id = ?1 AND status = 'pending'",
+                    rusqlite::params![question.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pending_question_wake, 1, "{ch}");
+
+            let snap = load_ch(&mut loader);
+            assert_eq!(snap.loaded_channel_messages.len(), window, "{ch}");
             assert!(
                 !snap
                     .loaded_channel_messages
                     .iter()
-                    .any(|m| m.body == "answer")
+                    .any(|m| m.id == answer.id || m.id == question.id),
+                "{ch}: answer is outside the newest-120 window"
+            );
+            assert_eq!(
+                snap.loaded_channel_messages.last().unwrap().body,
+                format!("chatter {}", MAX_CHANNEL_MESSAGES + 4)
             );
             assert_eq!(
                 snap.loaded_channel_reply_state,
@@ -1749,6 +1812,19 @@ mod tests {
                 "{ch}"
             );
             assert_eq!(snap.general_reply_state, ChannelReplyState::Idle, "{ch}");
+            if ch == "general" {
+                // Last-seen time is board-backed too, not derived from the display window.
+                assert!(
+                    !snap
+                        .director_messages
+                        .iter()
+                        .any(|m| m.author == "director")
+                );
+                assert_eq!(
+                    snap.director_last_seen_at.as_deref(),
+                    Some(answer.created_at.as_str())
+                );
+            }
         }
     }
 }

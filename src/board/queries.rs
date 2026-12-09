@@ -3031,6 +3031,9 @@ impl Board {
             .map_err(Into::into)
     }
 
+    /// Reads forward from `since_id` (exclusive; `None` = from the start): the *oldest* `limit`
+    /// matching messages, ascending. This is cursor pagination; for a bounded display window
+    /// (the newest `limit` messages) use [`Self::read_recent_messages`].
     pub fn read_messages(
         &self,
         channel_id: Option<&str>,
@@ -3073,6 +3076,59 @@ impl Board {
                 }
             }
         }
+        Ok(out)
+    }
+
+    /// The newest `limit` messages for `(channel, thread)` (all channels when `channel_id` is
+    /// `None`), returned in chronological (ascending id) order; older messages beyond `limit` are
+    /// dropped. A thread window includes the root (`id = thread_id`) only when it is among the
+    /// newest `limit`. `limit <= 0` returns nothing. For forward cursor pagination use
+    /// [`Self::read_messages`] with `since_id`.
+    pub fn read_recent_messages(
+        &self,
+        channel_id: Option<&str>,
+        thread_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<Message>> {
+        // SQLite treats a negative LIMIT as unlimited.
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        match (channel_id.map(normalize_channel_id), thread_id) {
+            (Some(cid), Some(tid)) => {
+                let mut stmt = self.conn().prepare(
+                    "SELECT * FROM messages
+                     WHERE channel_id = ?1 AND (id = ?2 OR thread_id = ?2)
+                     ORDER BY id DESC LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![cid, tid, limit], row_to_message)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            (Some(cid), None) => {
+                let mut stmt = self.conn().prepare(
+                    "SELECT * FROM messages
+                     WHERE channel_id = ?1
+                     ORDER BY id DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![cid, limit], row_to_message)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            (None, _) => {
+                let mut stmt = self
+                    .conn()
+                    .prepare("SELECT * FROM messages ORDER BY id DESC LIMIT ?1")?;
+                let rows = stmt.query_map(params![limit], row_to_message)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+        }
+        out.reverse();
         Ok(out)
     }
 
@@ -7776,5 +7832,101 @@ Unquoted prose @lead:recovered\r\n";
         );
         assert_eq!(wake_status(&board, w.id), "pending", "no half ack");
         assert_eq!(board.get_cursor("director", "general").unwrap(), 0);
+    }
+
+    #[test]
+    fn read_recent_messages_returns_newest_window_ascending() {
+        let (_dir, mut board) = temp_board();
+        let mut merges_ids = Vec::new();
+        for i in 0..30 {
+            // `system` posts wake no one; interleave a second channel.
+            merges_ids.push(
+                board
+                    .post_message("merges", None, "system", &format!("m{i}"), &[])
+                    .unwrap()
+                    .id,
+            );
+            board
+                .post_message("escalations", None, "system", &format!("e{i}"), &[])
+                .unwrap();
+        }
+        let ids = |msgs: Vec<Message>| msgs.into_iter().map(|m| m.id).collect::<Vec<_>>();
+
+        // Channel arm: the 10 newest `#merges` rows, ascending.
+        let recent = ids(board
+            .read_recent_messages(Some("#merges"), None, 10)
+            .unwrap());
+        assert_eq!(recent, merges_ids[20..].to_vec());
+        // A window at least as large as the channel returns everything, ascending.
+        let all = ids(board
+            .read_recent_messages(Some("merges"), None, 100)
+            .unwrap());
+        assert_eq!(all, merges_ids);
+
+        // Thread arm: root + 15 replies, limit 5 → the 5 newest replies (root trimmed).
+        let root = board
+            .post_message("merges", None, "system", "root", &[])
+            .unwrap()
+            .id;
+        let mut replies = Vec::new();
+        for i in 0..15 {
+            replies.push(
+                board
+                    .post_message("merges", Some(root), "system", &format!("r{i}"), &[])
+                    .unwrap()
+                    .id,
+            );
+            board
+                .post_message("merges", None, "system", &format!("top {i}"), &[])
+                .unwrap();
+        }
+        let thread = ids(board
+            .read_recent_messages(Some("merges"), Some(root), 5)
+            .unwrap());
+        assert_eq!(thread, replies[10..].to_vec());
+        let whole_thread = ids(board
+            .read_recent_messages(Some("merges"), Some(root), 50)
+            .unwrap());
+        assert_eq!(whole_thread[0], root);
+        assert_eq!(whole_thread[1..].to_vec(), replies);
+
+        // All-channels arm: the 3 globally newest rows.
+        let newest = board.latest_message_id("merges").unwrap();
+        let global = ids(board.read_recent_messages(None, None, 3).unwrap());
+        assert_eq!(global, vec![newest - 2, newest - 1, newest]);
+
+        // Non-positive limits return nothing (SQLite would treat a negative LIMIT as unlimited).
+        assert!(
+            board
+                .read_recent_messages(Some("merges"), None, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            board
+                .read_recent_messages(Some("merges"), None, -1)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            board
+                .read_recent_messages(None, None, -1)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            board
+                .read_recent_messages(Some("merges"), Some(root), -5)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Regression guard: cursor pagination still reads forward, ascending, from `since_id`.
+        let forward = ids(board
+            .read_messages(Some("merges"), None, Some(merges_ids[4]), 5)
+            .unwrap());
+        assert_eq!(forward, merges_ids[5..10].to_vec());
+        let oldest = ids(board.read_messages(Some("merges"), None, None, 3).unwrap());
+        assert_eq!(oldest, merges_ids[..3].to_vec());
     }
 }

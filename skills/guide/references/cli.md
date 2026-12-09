@@ -34,7 +34,8 @@ ab tail <channel> --last 50
 ab msg post <channel> "<text>"
 ab msg post <channel> "<text>" --as <name>     # an external AI agent naming itself (posts as external:<name>)
 ab msg post <channel> "<text>" --as user       # a human posting from a shell an agent harness tagged
-ab msg read <channel> --since <id> --limit 20
+ab msg read <channel> --limit 20          # the newest 20, oldest first
+ab msg read <channel> --since <id> --limit 20   # page forward from <id>
 ab briefing show
 ab briefing set "<text>"
 ab briefing set --clear
