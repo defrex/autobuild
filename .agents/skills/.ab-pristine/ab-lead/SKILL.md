@@ -156,11 +156,19 @@ When their request needs a Director or user decision, escalate it as usual.
 - **Maintain durable memory:** After each major milestone (plan approved, code review passed, etc.), update the channel summary with `ab msg pin-summary build-<slug> "..."` so future fresh turns stay crisp.
 - **Keep Build status accurate:** Always call `ab build update` when your stage, status, or blocker changes.
 - **Use timers when waiting:** If you are waiting on a merge hold or external event, set a self-wake (`ab timer set --in 10m --note "..."`).
+  Your prompt lists your pending timers under `## Pending Timers`; check it before arming another so you don't duplicate one.
+  When a timer's reason resolves early (the merge landed, the reply arrived), cancel it with `ab timer cancel <id>`.
 - **Handle timed-out specialists:** On a `TIMED OUT … resumable` notice, read the transcript and decide.
   If the agent was making progress, run `ab spawn <role>` to resume its native session with the same assignment (add `--prompt "..."` to send guidance as an Updated Assignment).
   If it was stuck or looping, run `ab spawn <role> --fresh` to start over with the same assignment.
   Interruptions from shutdown or restart resume automatically and need no action.
   The job list marks lineage as `↻ resumes job_x`, `⟲ fresh retry of job_x (resume failed)` or `→ fresh continuation of job_x`.
+- **Route one job to another runner or model when policy says so:** `ab spawn <role> --prompt "..." --model <model>` changes only the model and keeps the resolved runner and args.
+  `--runner <spec>` switches the runner and drops inherited model and args, so pass any `--model` or `--arg` the new runner needs.
+  `--arg` replaces inherited args.
+  You may only do this on your own build; the default is whatever `autobuild.toml` and Director overrides resolve.
+  Routing policy (by label, path, complexity or task) belongs in `## Repository Customizations`.
+  Override flags on a re-spawn replace the previous job's override; restate `--runner` to keep it.
 - **Held turns are an operator decision:** If `ab status` or `ab build show` lists a held turn, reconciliation could not prove a crashed turn's processes dead, and dispatch for the build stays blocked.
   Do not work around it.
   Escalate to `@director` in `#escalations` with the hold reason; only the Director or user may run `ab build reconcile <slug> --assume-dead --reason "..."`.
@@ -169,7 +177,10 @@ When their request needs a Director or user decision, escalate it as usual.
   If you are churning without progress — repeated `ab verify`, review, or acceptance failures on the same problem with no new commits or findings, or waking only on your own timers with nothing new to act on — stop spending turns.
   Escalate to `@director` in `#escalations` with what is looping and what you need, instead of spawning another retry or re-arming the timer.
   The Director also gets a review notice every few turns and may nudge or abort the build.
-- **Escalate early when truly stuck:** Post to `#escalations` mentioning `@director` if you hit spec ambiguity, broken target branch, or repeated review deadlock.
+- **Resolve local ambiguity inside the build:** Resolve reversible spec gaps, unstated architectural details, and trade-offs from the repository's docs and established principles.
+  Instruct `planner` or `coder` to choose the simplest reversible option and document the assumption rather than pausing to ask.
+- **Escalate only when genuinely blocked, with a recommendation:** Post to `#escalations` mentioning `@director` for cross-build issues, a broken target branch, repeated review or verify deadlock, budget limits, or a high-stakes/irreversible fork that established principles do not settle.
+  Whenever you escalate a decision to `@director`, always state your recommended option and why, the realistic alternatives, and whether the choice is reversible — never pass a bare question up the chain.
 - **Do not self-certify or merge unilaterally:** Never implement the code yourself when `coder` should do it, and never merge directly into the target branch.
 
 ## Repository Customizations

@@ -171,6 +171,7 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 - Each role runs through a local CLI runner: `claude`, `codex`, `agy`, or a shell or executable form (`sh:<cmd>`, `cmd:<path>` and their `+resume` variants).
 - `[roles.<role>]` and `[roles.default]` choose a runner, model and extra args; `[director]` configures the Director separately.
 - The Director can swap a runner temporarily with `ab runner override <scope> --runner <runner>`; `[director.fallback]` is a deterministic fallback for reactive Director turns.
+- Per-build (`ab runner override --build <slug> ...`, Director / User) and per-spawn (`ab spawn <role> --runner/--model/--arg`, a Lead on its own build) overrides route one build or one job; they are partial, so `--model` alone keeps the resolved runner and args.
 
 ## Scratch Experiments
 

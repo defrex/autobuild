@@ -49,15 +49,18 @@ Never copy them into a 2.0 repository.
 | `[roles.*].runtime` | `[roles.*].runner` | `"antigravity"` becomes `"agy"`. |
 | `[roles.plan-review]`, `[roles.code-review]` | `[roles.plan-reviewer]`, `[roles.code-reviewer]` | |
 | `[roles.*].alternates` | `ab runner override`, `[director.fallback]` | |
+| `[profiles.<name>]` (per-ticket model routing) | `ab spawn --runner/--model/--arg`, `ab runner override --build <slug>` | Routing policy goes in `ab-lead` / `ab-director` customizations. See "Per-Ticket Model Routing" in `cookbook.md`. |
 | `[policy]` | `[runtime].default_turns_budget`, `review_turns_interval`, `ab-lead` customizations | See "Tighter Review and Stall Caps" in `cookbook.md`. |
 | `[[merge]]` | `ab-director` customizations, `[forge].merge_policy` | See "Conditional Merge Consent" in `cookbook.md`. |
 | `[[generated]]` | `ab-reconciler` and `ab-coder` customizations | See "Generated File Regeneration" in `cookbook.md`. |
 | `[finalize]`, `[pr]` | Dropped | PR conventions go in `ab-coder` or `ab-lead` customizations. |
+| `[hooks.<name>]` (`url`, `secretEnv`, `timeoutSeconds`) | `[hooks.<name>]` with `command`, `events`, `timeout_seconds` | `timeoutSeconds` becomes `timeout_seconds`. `url` / `secret_env` are not supported yet (an error): wrap delivery in a `command`, e.g. `curl`; see "Notify Slack" in `cookbook.md`. Event names differ: the 2.0 default filter is `message.escalations`, `briefing.needs_input`, `build.merged`, `build.aborted`, `director.failover`, `director.gave_up`, `build.orphaned`. |
 | `forge = "github"` | `[forge] provider = "github"` | A scalar `forge` fails to parse in 2.0. |
 | `forge = "local-git"` | Omit `[forge]` | `local` is the default. |
 | `[tickets] source = "file"` / `"hosted"` | `source = "local"` (or omit) / `"github"` / `"command"` | `file` and `hosted` are rejected by validation. |
 | `createLabels`, `readyLabels`, `createAssignee`, `readyAssignee` | `create_labels`, `ready_labels`, `create_assignee`, `ready_assignee` | |
 | `readyState`, `claimedState`, `doneState`, other state keys | Canonical statuses, or `[tickets.github].state_labels` | |
+| `.autobuild/local.toml` | `.autobuild/local.toml` with 2.0 keys only | Only the personal keys in `config.md` "Local Overrides" are allowed; `capacity`, `ticketScanIntervalSeconds`, `[accounts]`, `[operator]` and `[upgrade]` are rejected with hints. |
 
 A 1.x file (rejected or warned by 2.0):
 

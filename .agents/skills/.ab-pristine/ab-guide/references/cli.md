@@ -42,6 +42,19 @@ ab briefing set --clear
 
 Channel names are written without `#` (`general`, `merges`, `build-<slug>`).
 
+When any `[hooks.<name>]` is configured (enabled or not), `ab status` ends with a `Hooks (N):` section, one line per hook:
+
+| State | Line |
+|---|---|
+| ok | ``<name>: ok · delivered 12 · last 2m ago · backlog ≈ 5`` (`nothing delivered yet` before the first delivery) |
+| failing | ``<name>: failing since <utc> · attempt 7 · next retry in 40s · backlog ≈ 5 · <error tail>`` (`retrying now` once due) |
+| not started | ``<name>: not started (starts with `ab up`)`` |
+| disabled | ``<name>: disabled`` |
+
+- `backlog ≈ N` is a sequence distance (latest event `seq` minus the hook's cursor), not an exact count: it includes events the hook filters out.
+- `ab --json status` always has a `hooks` array of `{name, enabled, state, delivered, last_success_at, failing_since, attempts, next_attempt_at, last_error, backlog_estimate, log_path}`.
+  `state` is `ok`, `failing`, `pending` (not started) or `disabled`; timestamps are UTC RFC 3339; `backlog_estimate` is `null` until the hook first starts; `log_path` is the hook's `.autobuild/hooks/<name>.log`.
+
 `ab msg post` resolves its author in this order: inside an Autobuild turn, the turn's `AB_ACTOR` (and `--as` is refused); then `--as`; then a non-empty `AB_ACTOR`; then a detected agent harness; otherwise `user`.
 `--as` accepts `user`, `external`, `external:<name>` or a bare `<name>` (ASCII letters, digits, `.`, `_`, `-`; up to 48 characters), and refuses Autobuild role names.
 Detected harnesses: Antigravity, Claude Code, Codex, OpenCode, Cursor, Pi and Gemini CLI (for example `external:claude`).
@@ -96,11 +109,21 @@ ab build reconcile <slug> --assume-dead --reason "<text>"
 ```sh
 ab spawn planner --prompt "<assignment>"
 ab spawn coder --prompt "<assignment>" --force
+ab spawn coder --prompt "<assignment>" --model <model>
+ab spawn code-reviewer --prompt "<assignment>" --runner codex --model <model>
 ab timer set --in 30m --note "<reminder>"
+ab timer set --in 10m --channel escalations --note "<reminder>"
+ab timer list
+ab --json timer list --status all --target all
 ab timer cancel <id>
 ```
 
 `ab spawn` accepts `planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester` and `reconciler`.
+`--runner`, `--model` and `--arg` route one job; a Lead may use them only on its own build.
+`--model` alone keeps the resolved runner and args; a different `--runner` drops the inherited model and args; `--arg` replaces inherited args.
+On a re-spawn of an interrupted job, any of these flags replaces the previous job's override.
+`ab timer list` shows your own pending timers by default (every target for `user`); `--status` and `--target <actor>|all` widen it, and `--json` adds each timer's `kind` (`scheduled` or `fallback_hold`).
+`ab timer cancel` refuses the Director fallback-hold cooldown timer; lift the hold with `ab runner clear director`.
 
 ## Runner Overrides (Director / User)
 
@@ -109,7 +132,17 @@ ab runner override coder --runner codex --ttl 2h --reason "<text>"
 ab runner list
 ab runner clear coder
 ab runner clear --all
+ab runner override --build <slug> lead --model <model>
+ab runner override --build <slug> default --runner codex --model <model> --ttl 4h
+ab runner list --build <slug>
+ab runner clear --build <slug> lead
+ab runner clear --build <slug> --all
 ```
+
+Repo-wide overrides replace runner, model and args wholesale and need `--runner`.
+`--build <slug>` overrides are partial, apply only to that build, and never accept `director`.
+Precedence is per-spawn, then per-build role, per-build `default`, repo-wide role, repo-wide `default`, `.autobuild/local.toml`, and `autobuild.toml`.
+Bare `ab runner clear --all` also clears every per-build override.
 
 ## Verification and Merge
 
