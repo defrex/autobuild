@@ -433,7 +433,7 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     let home = assert_identical(None);
     assert!(home.contains("[FIXTURE: showcase]"), "{home}");
     assert!(home.contains("Pinned · 12:00"), "{home}");
-    assert!(home.contains("11:46 director"), "{home}");
+    assert!(home.contains("12:00 director"), "{home}");
     assert!(home.contains("-15m"), "{home}");
 
     // Agent feed for the live coder turn (first AGENTS entry after 17 channels).

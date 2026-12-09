@@ -1209,7 +1209,7 @@ mod tests {
         let hit = hits
             .ticket_links
             .iter()
-            .find(|h| h.ticket_id == done.id)
+            .find(|h| matches!(&h.target, app::LinkTarget::Ticket(id) if id == &done.id))
             .unwrap_or_else(|| panic!("no link to {}: {:?}", done.id, hits.ticket_links))
             .clone();
         assert!(hits.ticket_links.len() >= 5, "{:?}", hits.ticket_links);

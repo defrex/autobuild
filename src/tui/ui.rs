@@ -26,7 +26,7 @@ use crate::stream::TurnStreamEvent;
 
 use super::app::{
     App, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane, HitRegions, IssuesFocus, LinkOwner,
-    ScreenTab, StatusTone, TicketLinkHit,
+    LinkTarget, ScreenTab, StatusTone, TicketLinkHit,
 };
 use super::attachments::layout_chips;
 use super::composer::{Composer, ComposerGeometry};
@@ -183,12 +183,12 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
         ));
     }
 
-    // Top-right navigation tabs: `Dashboard` | `Feeds` | `Issues` (1/2/3 still jump)
+    // Top-right navigation tabs: `Dashboard` | `Issues` | `Feeds` (1/2/3 still jump)
     let active_tab = app.active_tab();
     let tab_defs: [(ScreenTab, &str); 3] = [
         (ScreenTab::Dashboard, "Dashboard"),
-        (ScreenTab::Feeds, "Feeds"),
         (ScreenTab::Issues, "Issues"),
+        (ScreenTab::Feeds, "Feeds"),
     ];
 
     let mut right_spans: Vec<Span> = Vec::new();
@@ -325,32 +325,122 @@ fn put_border_cell(frame: &mut Frame, x: u16, y: u16, symbol: &str, style: Style
     }
 }
 
-/// Screen rect of `badge` inside the bottom-border hints `with_pane_hints` draws for `area`
-/// (`" {hints} "`, right-aligned before the corner), where `prefix` is the hint text before
-/// the badge. `None` when the title would be clipped, so a partial badge is never clickable.
-fn receipt_badge_rect(area: Rect, hints: &str, prefix: &str, badge: &str) -> Option<Rect> {
-    let title_w = display_width(hints) + 2;
-    if area.height < 2 || (area.width as usize) < title_w + 2 {
-        return None;
-    }
-    let title_x = area.right() as usize - 1 - title_w;
-    let x = title_x + 1 + display_width(prefix);
-    Some(Rect::new(
-        x as u16,
-        area.bottom() - 1,
-        display_width(badge) as u16,
-        1,
-    ))
+#[derive(Debug, Clone, Copy, Default)]
+struct ScrollRenderMetrics {
+    max_scroll: u16,
+    lines_below: usize,
 }
 
-fn with_pane_hints(block: Block<'static>, hints: &str) -> Block<'static> {
-    if hints.is_empty() {
-        return block;
+/// Paints right-aligned muted `hints` (joined by `" · "`) and/or a `↓ N lines` scroll-below
+/// indicator (cyan `↓`, muted gray count/label) inline on a horizontal border row at `y`,
+/// within `[span_x .. span_x + span_width)` and never left of `min_x`.
+///
+/// When `track_badge` is `Some(badge)`, returns the exact screen `Rect` where that hint token
+/// was drawn (or `None` if it did not fit), so clickable badges stay aligned even alongside
+/// `↓ N lines`.
+#[allow(clippy::too_many_arguments)]
+fn draw_bottom_border_items(
+    frame: &mut Frame,
+    y: u16,
+    span_x: u16,
+    span_width: u16,
+    min_x: u16,
+    hints: &[&str],
+    track_badge: Option<&str>,
+    lines_below: usize,
+) -> Option<Rect> {
+    let span_right = span_x.saturating_add(span_width);
+    if min_x >= span_right {
+        return None;
     }
-    let style = Style::default()
+    let available = span_right.saturating_sub(min_x) as usize;
+    let scroll_suffix = (lines_below > 0).then(|| {
+        if lines_below == 1 {
+            " 1 line".to_string()
+        } else {
+            format!(" {lines_below} lines")
+        }
+    });
+
+    // Choose the richest combination that fits cleanly without clipping corners or left tags.
+    let mut chosen_hints: Vec<&str> = hints.to_vec();
+    let total_width = |hs: &[&str], scroll: Option<&str>| -> usize {
+        let mut w = 0usize;
+        for (i, h) in hs.iter().enumerate() {
+            if i > 0 {
+                w += 3; // " · "
+            }
+            w += display_width(h);
+        }
+        if let Some(s) = scroll {
+            if !hs.is_empty() {
+                w += 3; // " · "
+            }
+            w += 1 + display_width(s); // "↓" + suffix
+        }
+        if w == 0 { 0 } else { w + 2 } // leading + trailing space
+    };
+
+    let mut chosen_scroll = scroll_suffix.as_deref();
+    if total_width(&chosen_hints, chosen_scroll) > available {
+        // First drop non-badge hints (e.g. "PgUp/PgDn scroll", "↑/↓ scroll", "↑/↓ select").
+        chosen_hints.retain(|h| track_badge == Some(*h));
+        if total_width(&chosen_hints, chosen_scroll) > available {
+            // Next keep just the scroll indicator if present, else just the tracked badge.
+            if chosen_scroll.is_some() {
+                chosen_hints.clear();
+                if total_width(&chosen_hints, chosen_scroll) > available {
+                    chosen_scroll = None;
+                }
+            } else {
+                chosen_hints.clear();
+            }
+        }
+    }
+
+    let total_w = total_width(&chosen_hints, chosen_scroll);
+    if total_w == 0 || total_w > available {
+        return None;
+    }
+
+    let muted_style = Style::default()
         .fg(Color::DarkGray)
         .remove_modifier(Modifier::BOLD);
-    block.title_bottom(Line::from(Span::styled(format!(" {hints} "), style)).right_aligned())
+    let arrow_style = Style::default()
+        .fg(Color::Cyan)
+        .remove_modifier(Modifier::BOLD);
+
+    let mut x = span_right.saturating_sub(total_w as u16);
+    let paint = |frame: &mut Frame, cursor_x: &mut u16, text: &str, style: Style| {
+        for ch in text.chars() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            put_border_cell(frame, *cursor_x, y, s, style);
+            *cursor_x = cursor_x.saturating_add(display_width(s).max(1) as u16);
+        }
+    };
+
+    paint(frame, &mut x, " ", muted_style);
+    let mut badge_rect: Option<Rect> = None;
+    for (i, h) in chosen_hints.iter().enumerate() {
+        if i > 0 {
+            paint(frame, &mut x, " · ", muted_style);
+        }
+        let item_x = x;
+        paint(frame, &mut x, h, muted_style);
+        if track_badge == Some(*h) {
+            badge_rect = Some(Rect::new(item_x, y, x.saturating_sub(item_x), 1));
+        }
+    }
+    if let Some(suffix) = chosen_scroll {
+        if !chosen_hints.is_empty() {
+            paint(frame, &mut x, " · ", muted_style);
+        }
+        paint(frame, &mut x, "↓", arrow_style);
+        paint(frame, &mut x, suffix, muted_style);
+    }
+    paint(frame, &mut x, " ", muted_style);
+    badge_rect
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -563,6 +653,7 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 
     let max_build_rows = (inner.height as usize).saturating_sub(1).max(1);
 
+    let mut builds_below = 0usize;
     if rows.is_empty() {
         lines.push(Line::from(Span::styled(
             "  (no active builds — post in #general below)",
@@ -575,6 +666,9 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         } else {
             0
         };
+        builds_below = rows
+            .len()
+            .saturating_sub(scroll_start.saturating_add(max_build_rows));
 
         for (offset, row) in rows
             .iter()
@@ -604,6 +698,18 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+    if builds_below > 0 && area.height >= 2 && area.width >= 4 {
+        draw_bottom_border_items(
+            frame,
+            area.bottom() - 1,
+            area.x.saturating_add(1),
+            area.width.saturating_sub(2),
+            area.x.saturating_add(1),
+            &[],
+            None,
+            builds_below,
+        );
+    }
 }
 
 fn build_ruler_line(
@@ -1135,17 +1241,9 @@ fn render_gantt_bar_spans(
 fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     let section_focused =
         !app.tabs_focused && !app.feeds_open && app.focus == FocusPane::DirectorInput;
-    let pane_hints = if section_focused && app.director_chat_max_scroll > 0 {
-        "PgUp/PgDn scroll"
-    } else {
-        ""
-    };
 
     let outer_border_style = pane_border_style(section_focused);
-    let block = with_pane_hints(
-        pane_block("#general".to_string(), section_focused),
-        pane_hints,
-    );
+    let block = pane_block("#general".to_string(), section_focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1154,6 +1252,7 @@ fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
     }
 
     let internal_div_style = Style::default().fg(Color::DarkGray);
+    let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
 
     if area.width >= SIDE_BY_SIDE_MIN_WIDTH {
         let split = Layout::default()
@@ -1174,15 +1273,9 @@ fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         for y in div_col.y..div_col.y.saturating_add(div_col.height) {
             put_border_cell(frame, div_x, y, "│", internal_div_style);
         }
-        put_border_cell(
-            frame,
-            div_x,
-            area.y.saturating_add(area.height.saturating_sub(1)),
-            "┴",
-            outer_border_style,
-        );
+        put_border_cell(frame, div_x, bottom_y, "┴", outer_border_style);
 
-        render_general_feed_column(
+        let chat_metrics = render_general_feed_column(
             frame,
             feed_col,
             app,
@@ -1192,7 +1285,22 @@ fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
             div_x,
             internal_div_style,
         );
-        render_general_pinned_content(frame, pinned_col, app, hits, true);
+        let pinned_metrics = render_general_pinned_content(frame, pinned_col, app, hits, true);
+
+        let mut hints: Vec<&str> = Vec::new();
+        if section_focused && (chat_metrics.max_scroll > 0 || pinned_metrics.max_scroll > 0) {
+            hints.push("PgUp/PgDn scroll");
+        }
+        draw_bottom_border_items(
+            frame,
+            bottom_y,
+            pinned_col.x,
+            pinned_col.width,
+            pinned_col.x,
+            &hints,
+            None,
+            pinned_metrics.lines_below,
+        );
     } else {
         let split = Layout::default()
             .direction(Direction::Vertical)
@@ -1213,8 +1321,20 @@ fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         }
         put_border_cell(frame, right_border_x, div_row.y, "┤", outer_border_style);
 
-        render_general_pinned_content(frame, pinned_area, app, hits, true);
-        render_general_feed_column(
+        let pinned_metrics = render_general_pinned_content(frame, pinned_area, app, hits, true);
+        if pinned_metrics.lines_below > 0 {
+            draw_bottom_border_items(
+                frame,
+                div_row.y,
+                div_row.x,
+                div_row.width,
+                div_row.x,
+                &[],
+                None,
+                pinned_metrics.lines_below,
+            );
+        }
+        let chat_metrics = render_general_feed_column(
             frame,
             feed_area,
             app,
@@ -1224,6 +1344,18 @@ fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
             right_border_x,
             outer_border_style,
         );
+        if section_focused && (chat_metrics.max_scroll > 0 || pinned_metrics.max_scroll > 0) {
+            draw_bottom_border_items(
+                frame,
+                bottom_y,
+                area.x.saturating_add(1),
+                area.width.saturating_sub(2),
+                area.x.saturating_add(1),
+                &["PgUp/PgDn scroll"],
+                None,
+                0,
+            );
+        }
     }
 }
 
@@ -1237,14 +1369,14 @@ fn render_general_feed_column(
     left_junction_style: Style,
     right_border_x: u16,
     right_junction_style: Style,
-) {
+) -> ScrollRenderMetrics {
     let input_h = compute_director_input_height(app, area);
     let chat_split = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(2), Constraint::Length(input_h)])
         .split(area);
 
-    render_general_messages_content(frame, chat_split[0], app, hits);
+    let metrics = render_general_messages_content(frame, chat_split[0], app, hits);
     render_inline_general_composer(
         frame,
         chat_split[1],
@@ -1254,7 +1386,9 @@ fn render_general_feed_column(
         left_junction_style,
         right_border_x,
         right_junction_style,
+        metrics.lines_below,
     );
+    metrics
 }
 
 fn render_general_pinned_content(
@@ -1263,10 +1397,10 @@ fn render_general_pinned_content(
     app: &App,
     hits: &mut HitRegions,
     show_inner_header: bool,
-) {
+) -> ScrollRenderMetrics {
     hits.briefing_pane = Some(area);
     if area.width < 4 || area.height < 1 {
-        return;
+        return ScrollRenderMetrics::default();
     }
     let inner = Rect::new(
         area.x.saturating_add(1),
@@ -1275,12 +1409,12 @@ fn render_general_pinned_content(
         area.height,
     );
     if inner.width < 2 || inner.height < 1 {
-        return;
+        return ScrollRenderMetrics::default();
     }
 
     let mut lines = build_general_pinned_lines(app, show_inner_header, inner.width as usize);
     lines.set_block(BlockKey::Whole.id());
-    hits.briefing_max_scroll = render_scrollable_linked(
+    let metrics = render_scrollable_linked(
         frame,
         inner,
         lines,
@@ -1290,6 +1424,8 @@ fn render_general_pinned_content(
         Some((SelectPane::DashboardPinned, area)),
         hits,
     );
+    hits.briefing_max_scroll = metrics.max_scroll;
+    metrics
 }
 
 fn build_general_pinned_lines(app: &App, show_inner_header: bool, width: usize) -> LinkedLines {
@@ -1501,10 +1637,10 @@ fn render_general_messages_content(
     area: Rect,
     app: &App,
     hits: &mut HitRegions,
-) {
+) -> ScrollRenderMetrics {
     hits.director_chat_pane = Some(area);
     if area.width < 4 || area.height < 1 {
-        return;
+        return ScrollRenderMetrics::default();
     }
     let inner = Rect::new(
         area.x.saturating_add(1),
@@ -1513,7 +1649,7 @@ fn render_general_messages_content(
         area.height,
     );
     if inner.width < 2 || inner.height < 1 {
-        return;
+        return ScrollRenderMetrics::default();
     }
 
     let mut lines = render_message_lines_inner(
@@ -1525,7 +1661,7 @@ fn render_general_messages_content(
     if let Some(reply_line) = channel_reply_indicator(app.general_reply_state, "director", app) {
         push_reply_indicator(&mut lines, reply_line, !app.director_messages.is_empty());
     }
-    hits.director_chat_max_scroll = render_scrollable_linked(
+    let metrics = render_scrollable_linked(
         frame,
         inner,
         lines,
@@ -1535,6 +1671,8 @@ fn render_general_messages_content(
         Some((SelectPane::DashboardChat, area)),
         hits,
     );
+    hits.director_chat_max_scroll = metrics.max_scroll;
+    metrics
 }
 
 /// Appends the animated reply indicator as never-copied decor rows, so its pulse never
@@ -1791,8 +1929,7 @@ fn render_issues_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
 fn render_issues_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.issues_sidebar = Some(area);
     let focused = !app.tabs_focused && app.issues_focus == IssuesFocus::List;
-    let pane_hints = if focused { "↑/↓ select" } else { "" };
-    let block = with_pane_hints(pane_block("Issues".to_string(), focused), pane_hints);
+    let block = pane_block("Issues".to_string(), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1906,7 +2043,23 @@ fn render_issues_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
         }
     }
 
+    let lines_below = lines
+        .len()
+        .saturating_sub((scroll_y as usize).saturating_add(visible_h));
     frame.render_widget(Paragraph::new(lines).scroll((scroll_y, 0)), inner);
+    if area.height >= 2 && area.width >= 4 {
+        let hints: &[&str] = if focused { &["↑/↓ select"] } else { &[] };
+        draw_bottom_border_items(
+            frame,
+            area.bottom() - 1,
+            area.x.saturating_add(1),
+            area.width.saturating_sub(2),
+            area.x.saturating_add(1),
+            hints,
+            None,
+            lines_below,
+        );
+    }
 }
 
 fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
@@ -1933,13 +2086,8 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     let title_budget = (area.width as usize).saturating_sub(4).max(8);
     let raw_title = format!("{} {}", ticket.id, ticket.title);
     let title = truncate_display_width(&raw_title, title_budget);
-    let pane_hints = if focused && app.issue_detail_max_scroll > 0 {
-        "↑/↓ scroll"
-    } else {
-        ""
-    };
     let outer_border_style = pane_border_style(focused);
-    let block = with_pane_hints(pane_block(title, focused), pane_hints);
+    let block = pane_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -2012,10 +2160,10 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::UNDERLINED),
             ),
-            parent,
+            LinkTarget::Ticket(parent.to_string()),
         );
     }
-    let mut meta_links: Vec<Vec<(usize, usize, String)>> = Vec::new();
+    let mut meta_links: Vec<Vec<(usize, usize, LinkTarget)>> = Vec::new();
     let (line, links) = line1.finish(meta_budget);
     meta_lines.push(line);
     meta_links.push(links);
@@ -2026,7 +2174,23 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             line.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
         }
     };
+    if let Some(ch_id) = app.channel_for_ticket(&ticket.id) {
+        line2.push(Span::styled(
+            "channel: ",
+            Style::default().fg(Color::DarkGray),
+        ));
+        line2.push_link(
+            Span::styled(
+                format!("#{ch_id}"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::UNDERLINED),
+            ),
+            LinkTarget::Channel(ch_id),
+        );
+    }
     if !ticket.labels.is_empty() {
+        push_sep(&mut line2);
         line2.push(Span::styled(
             "labels: ",
             Style::default().fg(Color::DarkGray),
@@ -2069,7 +2233,7 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
                         .fg(blocker_color)
                         .add_modifier(Modifier::UNDERLINED),
                 ),
-                blocker,
+                LinkTarget::Ticket(blocker.clone()),
             );
         }
     }
@@ -2128,7 +2292,7 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
                 hits.next_link_group += 1;
                 hits.ticket_links.push(TicketLinkHit {
                     rect: Rect::new(x, y, width, 1),
-                    ticket_id: target,
+                    target,
                     owner: owner.clone(),
                     group,
                 });
@@ -2179,7 +2343,7 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     };
 
     lines.set_block(BlockKey::Whole.id());
-    hits.issues_detail_max_scroll = render_scrollable_linked(
+    let metrics = render_scrollable_linked(
         frame,
         body_padded,
         lines,
@@ -2189,15 +2353,33 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         Some((SelectPane::IssueBody(ticket.id.clone()), body_area)),
         hits,
     );
+    hits.issues_detail_max_scroll = metrics.max_scroll;
+    if area.height >= 2 && area.width >= 4 {
+        let hints: &[&str] = if focused && metrics.max_scroll > 0 {
+            &["↑/↓ scroll"]
+        } else {
+            &[]
+        };
+        draw_bottom_border_items(
+            frame,
+            area.bottom() - 1,
+            area.x.saturating_add(1),
+            area.width.saturating_sub(2),
+            area.x.saturating_add(1),
+            hints,
+            None,
+            metrics.lines_below,
+        );
+    }
 }
 
-/// One unwrapped metadata line whose spans may include ticket links at known columns.
+/// One unwrapped metadata line whose spans may include internal links at known columns.
 #[derive(Default)]
 struct LinkedSpanLine {
     spans: Vec<Span<'static>>,
     width: usize,
-    /// `(col, width, ticket id)` of each linked span.
-    links: Vec<(usize, usize, String)>,
+    /// `(col, width, target)` of each linked span.
+    links: Vec<(usize, usize, LinkTarget)>,
 }
 
 impl LinkedSpanLine {
@@ -2214,18 +2396,19 @@ impl LinkedSpanLine {
         self.spans.push(span);
     }
 
-    fn push_link(&mut self, span: Span<'static>, target: &str) {
-        let target = target.trim();
-        if !target.is_empty() {
-            self.links
-                .push((self.width, span.width(), target.to_string()));
+    fn push_link(&mut self, span: Span<'static>, target: LinkTarget) {
+        let empty = match &target {
+            LinkTarget::Ticket(s) | LinkTarget::Channel(s) => s.trim().is_empty(),
+        };
+        if !empty {
+            self.links.push((self.width, span.width(), target));
         }
         self.push(span);
     }
 
     /// Truncates the line to `budget` cells like [`truncate_spans`] and keeps only the
     /// visible part of each link (never the `…` cell).
-    fn finish(self, budget: usize) -> (Line<'static>, Vec<(usize, usize, String)>) {
+    fn finish(self, budget: usize) -> (Line<'static>, Vec<(usize, usize, LinkTarget)>) {
         let truncated = self.width > budget;
         let spans = truncate_spans(self.spans, budget);
         let shown: usize = spans.iter().map(Span::width).sum();
@@ -2291,8 +2474,7 @@ fn render_feed_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     let channels = app.visible_channels();
     let agents = app.visible_agents();
     let title = "Feeds".to_string();
-    let pane_hints = if focused { "↑/↓ select" } else { "" };
-    let block = with_pane_hints(pane_block(title, focused), pane_hints);
+    let block = pane_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -2475,7 +2657,23 @@ fn render_feed_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         }
     }
 
+    let lines_below = lines
+        .len()
+        .saturating_sub((scroll_y as usize).saturating_add(visible_h));
     frame.render_widget(Paragraph::new(lines).scroll((scroll_y, 0)), inner);
+    if area.height >= 2 && area.width >= 4 {
+        let hints: &[&str] = if focused { &["↑/↓ select"] } else { &[] };
+        draw_bottom_border_items(
+            frame,
+            area.bottom() - 1,
+            area.x.saturating_add(1),
+            area.width.saturating_sub(2),
+            area.x.saturating_add(1),
+            hints,
+            None,
+            lines_below,
+        );
+    }
 }
 
 fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
@@ -2502,14 +2700,6 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 format!("#{cid}")
             };
 
-            let mut hint_parts: Vec<&str> = Vec::new();
-            if focused && app.feed_max_scroll > 0 {
-                hint_parts.push(if show_receipt {
-                    "↑/↓ scroll"
-                } else {
-                    "PgUp/PgDn scroll"
-                });
-            }
             // Clickable receipt badge; the key shown is the one that works from this focus.
             let receipt_badge = active_receipt.map(|_| {
                 if show_receipt {
@@ -2520,19 +2710,8 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     "v receipt"
                 }
             });
-            let badge_prefix = if hint_parts.is_empty() {
-                String::new()
-            } else {
-                format!("{} · ", hint_parts.join(" · "))
-            };
-            hint_parts.extend(receipt_badge);
-            let pane_hints = hint_parts.join(" · ");
-            if let Some(badge) = receipt_badge {
-                hits.receipt_toggle = receipt_badge_rect(area, &pane_hints, &badge_prefix, badge)
-                    .map(|r| (r, cid.clone()));
-            }
             let outer_border_style = pane_border_style(focused);
-            let block = with_pane_hints(pane_block(label, focused), &pane_hints);
+            let block = pane_block(label, focused);
             let inner = block.inner(area);
             frame.render_widget(block, area);
 
@@ -2541,6 +2720,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
             }
 
             let right_border_x = area.x.saturating_add(area.width.saturating_sub(1));
+            let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
             let internal_div_style = Style::default().fg(Color::DarkGray);
 
             let (content_area, top_junction_y, top_junction_style) = if let Some(build) =
@@ -2557,12 +2737,29 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     split[0].width.saturating_sub(2),
                     2,
                 );
-                let hdr_lines =
-                    build_feed_header_lines(build, active_receipt, hdr_padded.width as usize);
+                let (hdr_lines, issue_link) = build_feed_header_lines_linked(
+                    build,
+                    active_receipt,
+                    hdr_padded.width as usize,
+                );
                 frame.render_widget(
                     Paragraph::new(hdr_lines.into_iter().take(2).collect::<Vec<_>>()),
                     hdr_padded,
                 );
+                if !show_receipt && let Some((col, width, ticket_id)) = issue_link {
+                    let x = hdr_padded.x.saturating_add(col as u16);
+                    let w = (width as u16).min(hdr_padded.right().saturating_sub(x));
+                    if w > 0 {
+                        let group = hits.next_link_group;
+                        hits.next_link_group += 1;
+                        hits.ticket_links.push(TicketLinkHit {
+                            rect: Rect::new(x, hdr_padded.y, w, 1),
+                            target: LinkTarget::Ticket(ticket_id),
+                            owner: LinkOwner::Channel(cid.clone()),
+                            group,
+                        });
+                    }
+                }
                 let div_y = split[0].y.saturating_add(2);
                 put_border_cell(frame, area.x, div_y, "├", outer_border_style);
                 for x in split[0].x..split[0].x.saturating_add(split[0].width) {
@@ -2584,7 +2781,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 let mut lines =
                     LinkedLines::from_lines(render_receipt_lines(loaded, app.display_tz));
                 lines.set_block(BlockKey::Whole.id());
-                hits.modal_view_max_scroll = render_scrollable_lines(
+                let metrics = render_scrollable_lines(
                     frame,
                     padded,
                     lines,
@@ -2596,6 +2793,24 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     )),
                     hits,
                 );
+                hits.modal_view_max_scroll = metrics.max_scroll;
+
+                let mut hint_parts: Vec<&str> = Vec::new();
+                if focused && metrics.max_scroll > 0 {
+                    hint_parts.push("↑/↓ scroll");
+                }
+                hint_parts.extend(receipt_badge);
+                hits.receipt_toggle = draw_bottom_border_items(
+                    frame,
+                    bottom_y,
+                    area.x.saturating_add(1),
+                    area.width.saturating_sub(2),
+                    area.x.saturating_add(1),
+                    &hint_parts,
+                    receipt_badge,
+                    metrics.lines_below,
+                )
+                .map(|r| (r, cid.clone()));
             } else {
                 let is_general = cid == "general";
                 let pinned_text = if app.loaded_channel_id.as_deref() == Some(cid.as_str()) {
@@ -2639,15 +2854,9 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     for y in div_col.y..div_col.y.saturating_add(div_col.height) {
                         put_border_cell(frame, div_x, y, "│", internal_div_style);
                     }
-                    put_border_cell(
-                        frame,
-                        div_x,
-                        area.y.saturating_add(area.height.saturating_sub(1)),
-                        "┴",
-                        outer_border_style,
-                    );
+                    put_border_cell(frame, div_x, bottom_y, "┴", outer_border_style);
 
-                    render_feed_channel_column(
+                    let msg_metrics = render_feed_channel_column(
                         frame,
                         feed_col,
                         app,
@@ -2659,7 +2868,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                         div_x,
                         internal_div_style,
                     );
-                    render_feed_channel_pinned(
+                    let pinned_metrics = render_feed_channel_pinned(
                         frame,
                         pinned_col,
                         app,
@@ -2667,6 +2876,23 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                         is_general,
                         pinned_text,
                     );
+
+                    let mut hint_parts: Vec<&str> = Vec::new();
+                    if focused && (msg_metrics.max_scroll > 0 || pinned_metrics.max_scroll > 0) {
+                        hint_parts.push("PgUp/PgDn scroll");
+                    }
+                    hint_parts.extend(receipt_badge);
+                    hits.receipt_toggle = draw_bottom_border_items(
+                        frame,
+                        bottom_y,
+                        pinned_col.x,
+                        pinned_col.width,
+                        pinned_col.x,
+                        &hint_parts,
+                        receipt_badge,
+                        pinned_metrics.lines_below,
+                    )
+                    .map(|r| (r, cid.clone()));
                 } else if has_pinned && content_area.height >= 7 {
                     let split = Layout::default()
                         .direction(Direction::Vertical)
@@ -2686,7 +2912,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     }
                     put_border_cell(frame, right_border_x, div_row.y, "┤", outer_border_style);
 
-                    render_feed_channel_pinned(
+                    let pinned_metrics = render_feed_channel_pinned(
                         frame,
                         pinned_area,
                         app,
@@ -2694,7 +2920,19 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                         is_general,
                         pinned_text,
                     );
-                    render_feed_channel_column(
+                    if pinned_metrics.lines_below > 0 {
+                        draw_bottom_border_items(
+                            frame,
+                            div_row.y,
+                            div_row.x,
+                            div_row.width,
+                            div_row.x,
+                            &[],
+                            None,
+                            pinned_metrics.lines_below,
+                        );
+                    }
+                    let msg_metrics = render_feed_channel_column(
                         frame,
                         feed_area,
                         app,
@@ -2706,8 +2944,25 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                         right_border_x,
                         outer_border_style,
                     );
+
+                    let mut hint_parts: Vec<&str> = Vec::new();
+                    if focused && (msg_metrics.max_scroll > 0 || pinned_metrics.max_scroll > 0) {
+                        hint_parts.push("PgUp/PgDn scroll");
+                    }
+                    hint_parts.extend(receipt_badge);
+                    hits.receipt_toggle = draw_bottom_border_items(
+                        frame,
+                        bottom_y,
+                        area.x.saturating_add(1),
+                        area.width.saturating_sub(2),
+                        area.x.saturating_add(1),
+                        &hint_parts,
+                        receipt_badge,
+                        0,
+                    )
+                    .map(|r| (r, cid.clone()));
                 } else {
-                    render_feed_channel_column(
+                    let msg_metrics = render_feed_channel_column(
                         frame,
                         content_area,
                         app,
@@ -2719,6 +2974,23 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                         right_border_x,
                         outer_border_style,
                     );
+
+                    let mut hint_parts: Vec<&str> = Vec::new();
+                    if focused && msg_metrics.max_scroll > 0 {
+                        hint_parts.push("PgUp/PgDn scroll");
+                    }
+                    hint_parts.extend(receipt_badge);
+                    hits.receipt_toggle = draw_bottom_border_items(
+                        frame,
+                        bottom_y,
+                        area.x.saturating_add(1),
+                        area.width.saturating_sub(2),
+                        area.x.saturating_add(1),
+                        &hint_parts,
+                        receipt_badge,
+                        0,
+                    )
+                    .map(|r| (r, cid.clone()));
                 }
             }
         }
@@ -2767,13 +3039,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
             } else {
                 "r raw"
             };
-            let pane_hints = if focused && app.feed_max_scroll > 0 {
-                format!("↑/↓ scroll · {raw_hint}")
-            } else {
-                raw_hint.to_string()
-            };
-            let block = with_pane_hints(pane_block(title, focused), &pane_hints)
-                .padding(Padding::horizontal(1));
+            let block = pane_block(title, focused).padding(Padding::horizontal(1));
             let inner = block.inner(area);
             frame.render_widget(block, area);
 
@@ -2852,7 +3118,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 area.width.saturating_sub(2),
                 area.height.saturating_sub(2),
             );
-            hits.modal_view_max_scroll = render_scrollable_lines(
+            let metrics = render_scrollable_lines(
                 frame,
                 inner,
                 lines,
@@ -2867,6 +3133,24 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 )),
                 hits,
             );
+            hits.modal_view_max_scroll = metrics.max_scroll;
+            if area.height >= 2 && area.width >= 4 {
+                let mut hints: Vec<&str> = Vec::new();
+                if focused && metrics.max_scroll > 0 {
+                    hints.push("↑/↓ scroll");
+                }
+                hints.push(raw_hint);
+                draw_bottom_border_items(
+                    frame,
+                    area.bottom() - 1,
+                    area.x.saturating_add(1),
+                    area.width.saturating_sub(2),
+                    area.x.saturating_add(1),
+                    &hints,
+                    Some(raw_hint),
+                    metrics.lines_below,
+                );
+            }
         }
     }
 }
@@ -2951,7 +3235,7 @@ fn render_scrollable_lines(
     follow_bottom: bool,
     select: Option<(SelectPane, Rect)>,
     hits: &mut HitRegions,
-) -> u16 {
+) -> ScrollRenderMetrics {
     render_scrollable_linked(
         frame,
         area,
@@ -2967,7 +3251,7 @@ fn render_scrollable_lines(
 /// Renders a scrollable pane from pre-wrapped rows (one row per visual line, only the visible
 /// slice is drawn), records the visible ticket link rects of `linked` for `owner` (none when
 /// `owner` is `None`), and, with `select = Some((pane, pane_rect))`, publishes all rows as a
-/// [`SelectableHit`] for mouse selection. Returns the max scroll offset.
+/// [`SelectableHit`] for mouse selection. Returns the scroll metrics for the current frame.
 #[allow(clippy::too_many_arguments)]
 fn render_scrollable_linked(
     frame: &mut Frame,
@@ -2978,7 +3262,7 @@ fn render_scrollable_linked(
     owner: Option<&LinkOwner>,
     select: Option<(SelectPane, Rect)>,
     hits: &mut HitRegions,
-) -> u16 {
+) -> ScrollRenderMetrics {
     let LinkedLines {
         lines,
         links,
@@ -2995,6 +3279,7 @@ fn render_scrollable_linked(
         manual_scroll.min(max_scroll)
     } as usize;
     let visible_end = (scroll_y + area.height as usize).min(lines.len());
+    let lines_below = lines.len().saturating_sub(visible_end);
     let visible: Vec<Line<'static>> = lines
         .get(scroll_y..visible_end)
         .map(<[Line<'static>]>::to_vec)
@@ -3020,7 +3305,7 @@ fn render_scrollable_linked(
             }
             hits.ticket_links.push(TicketLinkHit {
                 rect: Rect::new(x, area.y + (row - scroll_y) as u16, width, 1),
-                ticket_id: targets[seg.link].clone(),
+                target: LinkTarget::Ticket(targets[seg.link].clone()),
                 owner: owner.clone(),
                 group: base_group + seg.link,
             });
@@ -3037,7 +3322,10 @@ fn render_scrollable_linked(
             meta,
         });
     }
-    max_scroll
+    ScrollRenderMetrics {
+        max_scroll,
+        lines_below,
+    }
 }
 
 /// Computes the dynamic height of an inline channel composer inside its column:
@@ -3084,7 +3372,7 @@ fn render_feed_channel_column(
     left_junction_style: Style,
     right_border_x: u16,
     right_junction_style: Style,
-) {
+) -> ScrollRenderMetrics {
     let composer = app.active_feed_composer();
     // Records whose draft the chip/cursor regions below belong to (see `HitRegions`).
     hits.composer_owner = match &app.selected_feed {
@@ -3099,6 +3387,7 @@ fn render_feed_channel_column(
     let msg_area = split[0];
     let input_area = split[1];
 
+    let mut metrics = ScrollRenderMetrics::default();
     if msg_area.width >= 4 && msg_area.height >= 1 {
         let padded = Rect::new(
             msg_area.x.saturating_add(1),
@@ -3136,7 +3425,7 @@ fn render_feed_channel_column(
             )),
             FeedLoadTarget::Agent(_) => None,
         };
-        hits.modal_view_max_scroll = render_scrollable_linked(
+        metrics = render_scrollable_linked(
             frame,
             padded,
             lines,
@@ -3146,6 +3435,7 @@ fn render_feed_channel_column(
             select,
             hits,
         );
+        hits.modal_view_max_scroll = metrics.max_scroll;
     }
 
     hits.modal_composer_geometry = render_inline_channel_composer(
@@ -3158,7 +3448,9 @@ fn render_feed_channel_column(
         left_junction_style,
         right_border_x,
         right_junction_style,
+        metrics.lines_below,
     );
+    metrics
 }
 
 fn render_feed_channel_pinned(
@@ -3168,10 +3460,10 @@ fn render_feed_channel_pinned(
     hits: &mut HitRegions,
     is_general: bool,
     pinned_text: Option<&str>,
-) {
+) -> ScrollRenderMetrics {
     hits.modal_pinned_pane = Some(area);
     if area.width < 4 || area.height < 1 {
-        return;
+        return ScrollRenderMetrics::default();
     }
     let inner = Rect::new(
         area.x.saturating_add(1),
@@ -3180,7 +3472,7 @@ fn render_feed_channel_pinned(
         area.height,
     );
     if inner.width < 2 || inner.height < 1 {
-        return;
+        return ScrollRenderMetrics::default();
     }
 
     let mut lines = if is_general {
@@ -3232,7 +3524,7 @@ fn render_feed_channel_pinned(
         FeedLoadTarget::Channel(cid) => Some((SelectPane::FeedPinned(cid.clone()), area)),
         FeedLoadTarget::Agent(_) => None,
     };
-    hits.modal_pinned_max_scroll = render_scrollable_linked(
+    let metrics = render_scrollable_linked(
         frame,
         inner,
         lines,
@@ -3242,6 +3534,8 @@ fn render_feed_channel_pinned(
         select,
         hits,
     );
+    hits.modal_pinned_max_scroll = metrics.max_scroll;
+    metrics
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3254,6 +3548,7 @@ fn render_inline_general_composer(
     left_junction_style: Style,
     right_border_x: u16,
     right_junction_style: Style,
+    lines_below: usize,
 ) {
     hits.director_input_pane = Some(area);
     let focused = !app.tabs_focused && !app.feeds_open && app.focus == FocusPane::DirectorInput;
@@ -3268,6 +3563,7 @@ fn render_inline_general_composer(
         left_junction_style,
         right_border_x,
         right_junction_style,
+        lines_below,
     );
 }
 
@@ -3282,6 +3578,7 @@ fn render_inline_channel_composer(
     left_junction_style: Style,
     right_border_x: u16,
     right_junction_style: Style,
+    lines_below: usize,
 ) -> Option<ComposerGeometry> {
     let is_compact = area.height < 2;
 
@@ -3350,6 +3647,7 @@ fn render_inline_channel_composer(
         }
         rule_tag.push_str(&format!("(+{n_att} img)"));
     }
+    let mut left_tag_end = area.x;
     if !rule_tag.is_empty() && area.width as usize > rule_tag.len() + 4 {
         let tag_text = format!(" {rule_tag} ");
         let tag_style = Style::default().fg(Color::Gray);
@@ -3358,8 +3656,27 @@ fn render_inline_channel_composer(
             if x < area.x.saturating_add(area.width) {
                 let mut buf = [0u8; 4];
                 put_border_cell(frame, x, sep_y, ch.encode_utf8(&mut buf), tag_style);
+                left_tag_end = x.saturating_add(1);
             }
         }
+    }
+    if lines_below > 0 {
+        // Leave at least one `─` between any left-aligned draft/image tag and ` ↓ N `.
+        let min_x = if left_tag_end > area.x {
+            left_tag_end.saturating_add(1)
+        } else {
+            area.x
+        };
+        draw_bottom_border_items(
+            frame,
+            sep_y,
+            area.x,
+            area.width,
+            min_x,
+            &[],
+            None,
+            lines_below,
+        );
     }
 
     let full_inner = Rect::new(
@@ -3871,19 +4188,32 @@ fn build_header_status_badge(status: &str, compact: bool) -> Option<(&'static st
     }
 }
 
+#[cfg(test)]
 fn build_feed_header_lines(
     build: &Build,
     receipt: Option<&LoadedVerifyReceipt>,
     max_width: usize,
 ) -> Vec<Line<'static>> {
-    vec![
-        build_header_line_1(build, max_width),
-        build_header_line_2(build, receipt, max_width),
-        Line::from(Span::styled(
-            "─".repeat(max_width),
-            Style::default().fg(Color::DarkGray),
-        )),
-    ]
+    build_feed_header_lines_linked(build, receipt, max_width).0
+}
+
+fn build_feed_header_lines_linked(
+    build: &Build,
+    receipt: Option<&LoadedVerifyReceipt>,
+    max_width: usize,
+) -> (Vec<Line<'static>>, Option<(usize, usize, String)>) {
+    let (line1, issue_link) = build_header_line_1(build, max_width);
+    (
+        vec![
+            line1,
+            build_header_line_2(build, receipt, max_width),
+            Line::from(Span::styled(
+                "─".repeat(max_width),
+                Style::default().fg(Color::DarkGray),
+            )),
+        ],
+        issue_link,
+    )
 }
 
 /// Linked-PR badge text and style (`PR #42 open`): open=Green, draft=DarkGray, merged=Magenta,
@@ -3905,8 +4235,38 @@ fn pr_badge(build: &Build) -> Option<(String, Style)> {
     Some((format!("{label} {state}"), Style::default().fg(color)))
 }
 
-fn build_header_line_1(build: &Build, max_width: usize) -> Line<'static> {
+fn build_header_line_1(
+    build: &Build,
+    max_width: usize,
+) -> (Line<'static>, Option<(usize, usize, String)>) {
     let pr = pr_badge(build);
+    let ticket_id = build
+        .ticket_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let make_issue_prefix =
+        |with_label: bool| -> (Vec<Span<'static>>, Option<(usize, usize, String)>) {
+            let Some(tid) = ticket_id else {
+                return (Vec::new(), None);
+            };
+            let mut spans = Vec::new();
+            let mut col = 0usize;
+            if with_label {
+                let lbl = "issue: ";
+                col += display_width(lbl);
+                spans.push(Span::styled(lbl, Style::default().fg(Color::DarkGray)));
+            }
+            let w = display_width(tid);
+            spans.push(Span::styled(
+                tid.to_string(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::UNDERLINED),
+            ));
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            (spans, Some((col, w, tid.to_string())))
+        };
     let with_pr = |mut spans: Vec<Span<'static>>| -> Vec<Span<'static>> {
         if let Some((text, style)) = &pr {
             spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
@@ -3966,31 +4326,34 @@ fn build_header_line_1(build: &Build, max_width: usize) -> Line<'static> {
 
     // Tier 0: everything plus the PR badge (the first thing dropped under width pressure).
     if pr.is_some() {
-        let mut tier0 = make_left(build.branch.clone(), build.target_branch.clone());
+        let (mut tier0, link) = make_issue_prefix(true);
+        tier0.extend(make_left(build.branch.clone(), build.target_branch.clone()));
         tier0.extend(with_pr(make_right(true, false)));
         let line0 = Line::from(tier0);
         if line0.width() <= max_width {
-            return line0;
+            return (line0, link);
         }
     }
 
-    // Tier 1: Full branch -> target + labeled stage & turns
-    let mut tier1 = make_left(build.branch.clone(), build.target_branch.clone());
+    // Tier 1: Full issue + branch -> target + labeled stage & turns
+    let (mut tier1, link1) = make_issue_prefix(true);
+    tier1.extend(make_left(build.branch.clone(), build.target_branch.clone()));
     tier1.extend(make_right(true, false));
     let line1 = Line::from(tier1);
     if line1.width() <= max_width {
-        return line1;
+        return (line1, link1);
     }
 
-    // Tier 2: Drop word labels ("stage: " / "turns: ") first
-    let mut tier2 = make_left(build.branch.clone(), build.target_branch.clone());
+    // Tier 2: Drop word labels ("issue: " / "stage: " / "turns: ") first
+    let (mut tier2, link2) = make_issue_prefix(false);
+    tier2.extend(make_left(build.branch.clone(), build.target_branch.clone()));
     tier2.extend(make_right(false, false));
     let line2 = Line::from(tier2);
     if line2.width() <= max_width {
-        return line2;
+        return (line2, link2);
     }
 
-    // Tier 3: Ellipsize branch by display width, always preserving stage, status, turns
+    // Tier 3: Ellipsize branch by display width, always preserving issue link, stage, status, turns
     let right_full = make_right(false, false);
     let right_full_w = Line::from(right_full.clone()).width();
     let right = if max_width.saturating_sub(right_full_w) >= 16 {
@@ -3999,26 +4362,36 @@ fn build_header_line_1(build: &Build, max_width: usize) -> Line<'static> {
         make_right(false, true)
     };
     let right_w = Line::from(right.clone()).width();
-    let left_budget = max_width.saturating_sub(right_w);
+    let (issue_spans, issue_link) = make_issue_prefix(false);
+    let issue_w = Line::from(issue_spans.clone()).width();
+    let (mut spans, final_link, left_budget) = if issue_w > 0 && issue_w + right_w <= max_width {
+        (
+            issue_spans,
+            issue_link,
+            max_width.saturating_sub(right_w + issue_w),
+        )
+    } else {
+        (Vec::new(), None, max_width.saturating_sub(right_w))
+    };
 
-    let mut spans = Vec::new();
+    let mut branch_spans = Vec::new();
     let target_w = display_width(&build.target_branch);
     let arrow_w = display_width(" → ");
     if left_budget >= target_w + arrow_w + 4 {
         let branch_budget = left_budget - target_w - arrow_w;
-        spans.extend(make_left(
+        branch_spans.extend(make_left(
             truncate_display_width(&build.branch, branch_budget),
             build.target_branch.clone(),
         ));
     } else if left_budget >= arrow_w + 6 {
         let target_budget = ((left_budget - arrow_w) / 3).max(4);
         let branch_budget = left_budget.saturating_sub(arrow_w + target_budget).max(2);
-        spans.extend(make_left(
+        branch_spans.extend(make_left(
             truncate_display_width(&build.branch, branch_budget),
             truncate_display_width(&build.target_branch, target_budget),
         ));
     } else if left_budget >= 4 {
-        spans.push(Span::styled(
+        branch_spans.push(Span::styled(
             truncate_display_width(&build.branch, left_budget),
             Style::default()
                 .fg(Color::Cyan)
@@ -4026,13 +4399,19 @@ fn build_header_line_1(build: &Build, max_width: usize) -> Line<'static> {
         ));
     }
 
-    if spans.is_empty() {
-        // Skip leading " · " separator when nothing fits on the left
-        spans.extend(right.into_iter().skip(1));
+    if branch_spans.is_empty() {
+        if spans.is_empty() {
+            // Skip leading " · " separator when nothing fits on the left
+            spans.extend(right.into_iter().skip(1));
+        } else {
+            // Issue prefix already ends with " · "; drop duplicate separator from right
+            spans.extend(right.into_iter().skip(1));
+        }
     } else {
+        spans.extend(branch_spans);
         spans.extend(right);
     }
-    Line::from(spans)
+    (Line::from(spans), final_link)
 }
 
 fn build_header_line_2(
@@ -5142,7 +5521,7 @@ mod tests {
     #[test]
     fn build_header_pr_badge_colors_and_drops_first_under_width_pressure() {
         let mut b = sample_build("feat", "active", "coding", None, None, "none");
-        let plain = line_text(&build_header_line_1(&b, 120));
+        let plain = line_text(&build_header_line_1(&b, 120).0);
         assert!(!plain.contains("PR #"), "{plain}");
 
         for (state, color) in [
@@ -5153,7 +5532,7 @@ mod tests {
         ] {
             b.pr_number = Some(42);
             b.pr_state = Some(state.to_string());
-            let line = build_header_line_1(&b, 120);
+            let line = build_header_line_1(&b, 120).0;
             let badge = line
                 .spans
                 .iter()
@@ -5169,14 +5548,14 @@ mod tests {
         let without_pr_w = {
             let mut nb = b.clone();
             nb.pr_number = None;
-            build_header_line_1(&nb, 200).width()
+            build_header_line_1(&nb, 200).0.width()
         };
-        let narrow = build_header_line_1(&b, without_pr_w);
+        let narrow = build_header_line_1(&b, without_pr_w).0;
         let text = line_text(&narrow);
         assert!(!text.contains("PR #42"), "{text}");
         assert!(text.contains("coding") && text.contains("turns"), "{text}");
         for w in [52, 30, 20] {
-            let l = build_header_line_1(&b, w);
+            let l = build_header_line_1(&b, w).0;
             assert!(l.width() <= w, "{w}: {}", line_text(&l));
         }
     }
@@ -5186,7 +5565,7 @@ mod tests {
         let mut b = sample_build("feat", "active", "coding", None, None, "none");
         b.pr_url = Some("https://forge.example/reviews/abc-def".into());
         b.pr_state = Some("open".into());
-        let line = build_header_line_1(&b, 120);
+        let line = build_header_line_1(&b, 120).0;
         let badge = line
             .spans
             .iter()
@@ -5196,7 +5575,7 @@ mod tests {
         assert_eq!(badge.style.fg, Some(Color::Green));
         // No URL and no number: no badge.
         b.pr_url = None;
-        assert!(!line_text(&build_header_line_1(&b, 120)).contains("PR"));
+        assert!(!line_text(&build_header_line_1(&b, 120).0).contains("PR"));
     }
 
     #[test]
@@ -7226,6 +7605,7 @@ mod tests {
                     border_style,
                     area.x.saturating_add(area.width.saturating_sub(1)),
                     border_style,
+                    0,
                 );
             })
             .unwrap();
@@ -7711,7 +8091,7 @@ mod tests {
         triage_ticket.status = "triage".to_string();
 
         app.tickets = vec![active_ticket, queued_ticket, triage_ticket];
-        for key in crate::tui::app::parse_key_sequence("3").unwrap() {
+        for key in crate::tui::app::parse_key_sequence("2").unwrap() {
             app.handle_key(key);
         }
 
@@ -7923,7 +8303,9 @@ mod tests {
         assert!(app.is_feed_channel_composer_active());
         let (text, _, _) = badge_of(&app);
         assert_eq!(text, "^R receipt");
-        app.feed_max_scroll = 5;
+        app.loaded_channel_messages = (0..25)
+            .map(|i| make_message(&format!("message {i}")))
+            .collect();
         let (text, r, hits) = badge_of(&app);
         assert_eq!(text, "^R receipt");
         let (buf, _, _) = render_with_hits(&app, 120, 32);
@@ -7953,21 +8335,29 @@ mod tests {
         let mut app = two_channel_feeds_app();
         with_receipt(&mut app, "build-a");
         app.feed_modal_focus = FeedModalFocus::View;
-        app.feed_max_scroll = 5;
-        let hints = " PgUp/PgDn scroll · ^R receipt ";
+        app.loaded_channel_messages = (0..25)
+            .map(|i| make_message(&format!("message {i}")))
+            .collect();
+        let badge_only = " ^R receipt ";
         let (mut fit, mut clipped) = (false, false);
-        for width in 30..=90 {
-            let (buf, hits, _) = render_with_hits(&app, width, 32);
-            let view = hits.modal_view.expect("feed view");
-            let fits = view.width as usize >= display_width(hints) + 2;
+        for view_w in 8..=60u16 {
+            let mut terminal = Terminal::new(TestBackend::new(view_w, 32)).unwrap();
+            let mut hits = HitRegions::default();
+            terminal
+                .draw(|frame| {
+                    render_feed_view(frame, Rect::new(0, 0, view_w, 32), &app, &mut hits);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let fits = view_w as usize >= display_width(badge_only) + 2;
             match &hits.receipt_toggle {
                 Some((r, _)) => {
-                    assert!(fits, "badge region at clipped width {width}");
-                    assert_eq!(cells_text(&buf, *r), "^R receipt", "width {width}");
+                    assert!(fits, "badge region at clipped width {view_w}");
+                    assert_eq!(cells_text(&buf, *r), "^R receipt", "width {view_w}");
                     fit = true;
                 }
                 None => {
-                    assert!(!fits, "missing badge region at width {width}");
+                    assert!(!fits, "missing badge region at width {view_w}");
                     clipped = true;
                 }
             }
@@ -8033,7 +8423,10 @@ mod tests {
         hits.ticket_links
             .iter()
             .filter(|h| &h.owner == owner)
-            .map(|h| (rect_text(buf, h.rect), h.ticket_id.clone()))
+            .filter_map(|h| match &h.target {
+                LinkTarget::Ticket(id) => Some((rect_text(buf, h.rect), id.clone())),
+                LinkTarget::Channel(_) => None,
+            })
             .collect()
     }
 
@@ -8074,10 +8467,10 @@ mod tests {
         terminal
             .draw(|frame| match surface {
                 PinnedSurface::Dashboard => {
-                    render_general_pinned_content(frame, area, app, &mut hits, false)
+                    render_general_pinned_content(frame, area, app, &mut hits, false);
                 }
                 PinnedSurface::Feeds => {
-                    render_feed_channel_pinned(frame, area, app, &mut hits, true, None)
+                    render_feed_channel_pinned(frame, area, app, &mut hits, true, None);
                 }
             })
             .unwrap();
@@ -8316,12 +8709,12 @@ mod tests {
             let t42: Vec<&TicketLinkHit> = hits
                 .ticket_links
                 .iter()
-                .filter(|h| h.ticket_id == "T-42")
+                .filter(|h| matches!(&h.target, LinkTarget::Ticket(id) if id == "T-42"))
                 .collect();
             let t7 = hits
                 .ticket_links
                 .iter()
-                .find(|h| h.ticket_id == "T-7")
+                .find(|h| matches!(&h.target, LinkTarget::Ticket(id) if id == "T-7"))
                 .unwrap();
 
             mouse(
@@ -8442,7 +8835,7 @@ mod tests {
     fn issue_app(ticket: crate::board::Ticket) -> App {
         let mut app = App::new(None);
         app.tickets = vec![ticket];
-        for key in crate::tui::app::parse_key_sequence("3").unwrap() {
+        for key in crate::tui::app::parse_key_sequence("2").unwrap() {
             app.handle_key(key);
         }
         app
@@ -8473,7 +8866,7 @@ mod tests {
         let blocker = hits
             .ticket_links
             .iter()
-            .find(|h| h.ticket_id == "T-2")
+            .find(|h| matches!(&h.target, LinkTarget::Ticket(id) if id == "T-2"))
             .unwrap();
         let cell = buf.cell(blocker.rect.as_position()).unwrap();
         assert_eq!(cell.fg, Color::Red);
@@ -8502,5 +8895,129 @@ mod tests {
                 assert!(h.rect.right() < area.right(), "{width}: {h:?}");
             }
         }
+    }
+
+    #[test]
+    fn scroll_below_indicator_shows_cyan_arrow_and_muted_line_count_when_scrolled_up() {
+        let mut app = App::new(None);
+        app.director_messages = (0..25)
+            .map(|i| make_message(&format!("message number {i}")))
+            .collect();
+
+        // Following bottom: no scroll indicator on composer divider.
+        app.director_chat_follow_bottom = true;
+        let (buf_bottom, hits, _) = render_with_hits(&app, 110, 32);
+        let txt_bottom = buffer_to_string(&buf_bottom);
+        assert!(
+            !txt_bottom.contains("↓ "),
+            "unexpected scroll indicator at bottom:\n{txt_bottom}"
+        );
+        assert!(hits.director_chat_max_scroll > 5);
+
+        // Scrolled up by 1 line: singular `↓ 1 line`, cyan arrow, muted dark-gray text.
+        app.director_chat_follow_bottom = false;
+        app.director_chat_scroll = hits.director_chat_max_scroll - 1;
+        let (buf_one, _, _) = render_with_hits(&app, 110, 32);
+        let pos_one = find_substring_pos(&buf_one, "↓ 1 line").expect("singular indicator");
+        assert_eq!(
+            buf_one.cell((pos_one.0, pos_one.1)).unwrap().fg,
+            Color::Cyan
+        );
+        assert_eq!(
+            buf_one.cell((pos_one.0 + 2, pos_one.1)).unwrap().fg,
+            Color::DarkGray
+        );
+
+        // Scrolled up by 7 lines: plural `↓ 7 lines` and preserves left `draft` tag on divider.
+        app.director_chat_scroll = hits.director_chat_max_scroll - 7;
+        app.composer.insert_str("unsent");
+        let (buf_many, _, _) = render_with_hits(&app, 110, 32);
+        let pos_many = find_substring_pos(&buf_many, "↓ 7 lines").expect("plural indicator");
+        let divider_row = cells_text(&buf_many, Rect::new(0, pos_many.1, 110, 1));
+        assert!(divider_row.contains(" draft "), "{divider_row}");
+        assert!(divider_row.contains(" ↓ 7 lines ┤"), "{divider_row}");
+    }
+
+    #[test]
+    fn issue_and_channel_headers_link_bidirectionally_with_exact_cells() {
+        let mut build = sample_build("t-42-auth", "active", "coding", None, None, "passed");
+        build.ticket_id = Some("T-42".to_string());
+        let ch_id = "build-t-42-auth".to_string();
+
+        let mut app = App::new(None);
+        app.builds = vec![build.clone()];
+        app.channels = vec![
+            TuiChannelSummary {
+                id: "general".to_string(),
+                kind: "repo".to_string(),
+                build_id: None,
+                pinned_summary: None,
+            },
+            TuiChannelSummary {
+                id: ch_id.clone(),
+                kind: "build".to_string(),
+                build_id: Some(build.id.clone()),
+                pinned_summary: None,
+            },
+        ];
+        app.tickets = vec![mk_ticket("T-42", "Auth flow")];
+
+        // 1. Issues detail header renders `channel: #build-t-42-auth` and links to Feeds.
+        for key in crate::tui::app::parse_key_sequence("2").unwrap() {
+            app.handle_key(key);
+        }
+        assert_eq!(app.active_tab(), ScreenTab::Issues);
+        let (buf, hits, _) = render_with_hits(&app, 120, 30);
+        let ch_hit = hits
+            .ticket_links
+            .iter()
+            .find(|h| matches!(&h.target, LinkTarget::Channel(c) if c == &ch_id))
+            .unwrap_or_else(|| panic!("missing channel link in:\n{}", buffer_to_string(&buf)))
+            .clone();
+        assert_eq!(rect_text(&buf, ch_hit.rect), format!("#{ch_id}"));
+        assert_eq!(ch_hit.owner, LinkOwner::Issue("T-42".to_string()));
+
+        // Clicking the channel link (Down + Up in selectable IssueMeta) opens Feeds on that channel.
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(
+                MouseEvent {
+                    kind,
+                    column: ch_hit.rect.x,
+                    row: ch_hit.rect.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &hits,
+            );
+        }
+        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+        assert_eq!(app.selected_feed, FeedLoadTarget::Channel(ch_id.clone()));
+
+        // 2. Feeds `#build-t-42-auth` header renders `issue: T-42` / `T-42` and links back to Issues.
+        app.loaded_channel_id = Some(ch_id.clone());
+        app.loaded_channel_build = Some(build);
+        let (buf, hits, _) = render_with_hits(&app, 120, 30);
+        let issue_hit = hits
+            .ticket_links
+            .iter()
+            .find(|h| matches!(&h.target, LinkTarget::Ticket(id) if id == "T-42"))
+            .unwrap_or_else(|| panic!("missing issue link in:\n{}", buffer_to_string(&buf)))
+            .clone();
+        assert_eq!(rect_text(&buf, issue_hit.rect), "T-42");
+        assert_eq!(issue_hit.owner, LinkOwner::Channel(ch_id));
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: issue_hit.rect.x,
+                row: issue_hit.rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hits,
+        );
+        assert_eq!(app.active_tab(), ScreenTab::Issues);
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-42"));
     }
 }

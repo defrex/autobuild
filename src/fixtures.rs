@@ -329,27 +329,82 @@ fn populate_showcase(
          • `t-104-sqlite-wal-checkpoint` passed `ab verify`, code review & acceptance; waiting on merge window.\n\
          • All **8/8** worker slots are full; `t-101-auth-session-refresh` is queued next for plan review.",
     )?;
-    let _gen_msg_1 = board.post_message(
-        "general",
-        None,
-        "director",
-        "All **8/8** worker slots are active across `t-105-observability-v2` and standalone builds. `t-103-webhook-retry-backoff` is paused on a **7d vs 30d** retention decision — details in the Briefing.",
-        &[],
-    )?;
-    let _gen_msg_2 = board.post_message(
-        "general",
-        None,
-        "user",
-        "Probably **30d** unless dead-letter storage blows up SQLite size. How big are typical payloads?",
-        &[],
-    )?;
-    let _gen_msg_3 = board.post_message(
-        "general",
-        None,
-        "director",
-        "Roughly **2 KB** average, ~200 failures/day worst case (`<12 MB` over 30d). Want me to tell `lead:t-103` to proceed with **30d**?",
-        &[],
-    )?;
+    let seed_general_messages: &[(&str, &str)] = &[
+        (
+            "director",
+            "Morning — kicked off the **Observability v2** integration wave (`t-105-observability-v2`) with 3 child builds targeting `ab/t-105-observability-v2`.",
+        ),
+        (
+            "user",
+            "Sounds good. Keep an eye on `t-100` first — config schema validation has a bunch of edge cases around bind hosts.",
+        ),
+        (
+            "director",
+            "Will do. `lead:t-100` already finished planning and got a clean pass from `plan-reviewer` with zero scope drift. Coder is spinning up now.",
+        ),
+        (
+            "director",
+            "Quick update: `t-100-bootstrap-config-schema` passed `ab verify` (142 unit tests + 18 integration tests, 0 warnings) and code review signed off. Acceptance tester is exercising invalid TOML combinations.",
+        ),
+        (
+            "user",
+            "Nice. Did we catch the IPv6 bracketed bind-host case too?",
+        ),
+        (
+            "director",
+            "Yep — tester verified `[::1]:8080`, `0.0.0.0:0` rejection, and trailing whitespace trimming. Merging `t-100` onto `ab/t-105-observability-v2` now.",
+        ),
+        (
+            "director",
+            "`t-100-bootstrap-config-schema` landed cleanly on `ab/t-105-observability-v2` (**1/3** children landed). Next up: `t-102-streaming-log-tailer` is moving into coding and `t-101-auth-session-refresh` is queued for plan review.",
+        ),
+        (
+            "user",
+            "What about the standalone queue? Anything blocked on external rate limits or flaky tests?",
+        ),
+        (
+            "director",
+            "No flakiness so far. Summary of standalone builds:\n\
+             - `t-104-sqlite-wal-checkpoint`: finished coding, review, and acceptance — waiting on merge window.\n\
+             - `t-103-webhook-retry-backoff`: hit a product decision during planning around dead-letter retention.\n\
+             - Background maintenance builds (`t-7` through `t-13`) are making steady progress across the remaining slots.",
+        ),
+        (
+            "user",
+            "Can we hold off merging `t-104` until I glance at the WAL checkpoint interval default? I want to make sure it doesn't stall reads under heavy TUI polling.",
+        ),
+        (
+            "director",
+            "Holding `t-104` in `#merges`. Default is `PASSIVE` checkpoint every `30s` with a `1000`-page threshold (`busy_timeout = 5000ms`), so readers never block:\n\
+             ```sql\n\
+             PRAGMA wal_checkpoint(PASSIVE);\n\
+             ```\n\
+             Let me know whenever you want me to land it.",
+        ),
+        (
+            "external:ci-watch",
+            "Observed 0 regressions across the last 4 `ab verify` runs on `main-v2`; median verify duration is `14.2s`.",
+        ),
+        (
+            "user",
+            "Great, `PASSIVE` at 30s sounds safe. Leave it staged for now while we sort out `t-103`.",
+        ),
+        (
+            "director",
+            "All **8/8** worker slots are active across `t-105-observability-v2` and standalone builds. `t-103-webhook-retry-backoff` is paused on a **7d vs 30d** retention decision — details in the Briefing.",
+        ),
+        (
+            "user",
+            "Probably **30d** unless dead-letter storage blows up SQLite size. How big are typical payloads?",
+        ),
+        (
+            "director",
+            "Roughly **2 KB** average, ~200 failures/day worst case (`<12 MB` over 30d). Want me to tell `lead:t-103` to proceed with **30d**?",
+        ),
+    ];
+    for (author, body) in seed_general_messages {
+        board.post_message("general", None, author, body, &[])?;
+    }
     // Mark `_gen_msg_2`'s wake as already answered by `_gen_msg_3` so startup starts
     // quiet even while `trn_fix_director_live` runs background work.
     let prior_general_wakes: Vec<i64> = board
@@ -1333,20 +1388,26 @@ fn populate_ticket_links(
         &format!(
             "NEEDS YOUR INPUT · {t103_link}\n\
              1. **t-103-webhook-retry-backoff** — Should dead-lettered webhook payloads expire after **7d** or **30d**? (from @lead:t-103-webhook-retry-backoff)\n\
+             2. **Merge window for {t104_link}** — `PASSIVE` WAL checkpoint (30s / 1000 pages) passed verify, review & acceptance. Ready to land on `main-v2` on your go-ahead.\n\
+             3. **Runner override check** — `T-4` is currently pinned to `codex` for code review and `gemini-2.5-pro` for coding; keep for remaining children of {integ_link}?\n\
              \n\
              FYI\n\
              - [{t100_id}: {t100_title}](ticket:{t100_id}) landed cleanly on integration branch {integ_link} (1/3).\n\
+             - {t102_link} is actively coding incremental byte-offset tailing (`ab/t-102-streaming-log-tailer`).\n\
              - {t104_link} passed `ab verify`, code review & acceptance; waiting on merge window.\n\
              - [{held_label}](time:{held_at}) Held t-104 merge until the integration restack finished.\n\
              - Delivery logging already shipped in {done_link}. Link syntax stays literal in code, e.g. `[T-1](ticket:T-1)`:\n\
              \n\
              ```markdown\n\
              [T-1](ticket:T-1)\n\
-             ```",
+             ```\n\
+             - All **8/8** worker slots are currently saturated; triage backlog has 2 items waiting for grooming.\n\
+             - Median `ab verify` duration across the last 4 runs is `14.2s` with zero flaky failures.",
             t103_link = link(t103),
             t100_id = t100.id,
             t100_title = t100.title,
             integ_link = link(t_integ),
+            t102_link = link(t102),
             t104_link = link(t104),
             held_label = held.format("%m-%d %H:%MZ"),
             held_at = held.format("%Y-%m-%dT%H:%MZ"),
@@ -2643,7 +2704,7 @@ mod tests {
         };
         let utc = render();
         assert!(utc.contains("Pinned · 12:00"), "{utc}");
-        assert!(utc.contains("11:46 director"), "{utc}");
+        assert!(utc.contains("12:00 director"), "{utc}");
         assert!(utc.contains("01-15 11:13 Held t-104 merge"), "{utc}");
         assert!(!utc.contains("(time:"), "{utc}");
 
@@ -2660,8 +2721,8 @@ mod tests {
             .unwrap();
         let ist = render();
         assert!(ist.contains("Pinned · 17:30"), "{ist}");
-        assert!(ist.contains("17:16 director"), "{ist}");
-        assert!(!ist.contains("11:46 director"), "{ist}");
+        assert!(ist.contains("17:30 director"), "{ist}");
+        assert!(!ist.contains("12:00 director"), "{ist}");
         assert!(ist.contains("01-15 16:43 Held t-104 merge"), "{ist}");
         assert!(!ist.contains("01-15 11:13 Held"), "{ist}");
     }
