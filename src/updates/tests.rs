@@ -1261,6 +1261,8 @@ fn interval_zero_does_not_spin() {
         Some(tmp.path().join("update-check.json")),
         Opts::default(),
     );
+    // Wait for the first check so a delayed worker cannot fail the exact counts below.
+    h.wait_checks(1);
     thread::sleep(Duration::from_millis(300));
     assert_eq!(server.requests(), 1);
     assert_eq!(h.checks(), 1);
