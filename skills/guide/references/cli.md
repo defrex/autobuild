@@ -21,6 +21,9 @@ ab ui                               # standalone terminal UI
 ab director                         # interactive Director session (`[director].mode = "interactive"`)
 ab timezone                         # display timezone, its source, and the current local time
 ab timezone set America/Toronto     # change it (Director / User only)
+ab restart --reason "upgraded to <version>"   # restart ab up once idle (Director / User only)
+ab restart --now                    # restart now through the graceful drain
+ab restart --cancel                 # drop a pending restart request
 ```
 
 `ab up` and `ab ui` store the host's timezone on first boot and never overwrite it afterwards.
