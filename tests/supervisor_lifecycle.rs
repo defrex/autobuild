@@ -2492,6 +2492,8 @@ fn resumed_prompt_lists_then_drops_pending_timers(lead: bool) {
     let me = Service::for_repo(root.clone(), actor.into(), None).unwrap();
     let timer = me.timer_set(3600, note, Some(channel), None).unwrap();
     assert_eq!(timer.target, actor);
+    // #1599: the Director's continuation also carries a fresh `## Display Timezone`.
+    user.timezone_set("Asia/Kolkata").unwrap();
 
     // Cycle 2: the continuation lists the pending timer.
     let (signal, handle) = run_supervisor(root.clone());
@@ -2509,6 +2511,13 @@ fn resumed_prompt_lists_then_drops_pending_timers(lead: bool) {
     assert!(prompt.contains(&timer.fire_at), "{prompt}");
     assert!(prompt.contains(&format!("`#{channel}`")), "{prompt}");
     assert!(prompt.contains(note), "{prompt}");
+    assert_eq!(
+        prompt.contains(
+            "## Display Timezone\nThe user's display timezone is `Asia/Kolkata` (set). Current local time: "
+        ),
+        !lead,
+        "{prompt}"
+    );
     wait_session(Some(&second_turn));
     signal.trigger(CancelReason::Shutdown);
     handle.join().unwrap().unwrap();

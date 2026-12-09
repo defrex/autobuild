@@ -802,6 +802,43 @@ fn interactive_launch_activates_after_spawn() {
     );
 }
 
+/// #1599: the interactive Director's Live Session Context carries the stored display zone and
+/// the current local time.
+#[test]
+fn interactive_prompt_carries_the_display_timezone_bullet() {
+    let (tmp, mut board, cfg) = interactive_repo_with_pending("claude");
+    board
+        .set_setting(
+            autobuild::timezone::DISPLAY_TIMEZONE_KEY,
+            "Asia/Kolkata",
+            "user",
+        )
+        .unwrap();
+    let out = TempDir::new().unwrap();
+    let prompt_file = out.path().join("prompt.txt");
+    let bin = fake_claude_dir(&format!(
+        "for a in \"$@\"; do last=\"$a\"; done; printf '%s' \"$last\" > '{}'",
+        prompt_file.display()
+    ));
+    let mut hooks = autobuild::runner::InteractiveLaunchHooks {
+        path_override: Some(bin.path().as_os_str().to_owned()),
+        ..Default::default()
+    };
+    autobuild::runner::launch_interactive_director_with(tmp.path(), &cfg, &mut board, &mut hooks)
+        .unwrap();
+    let prompt = fs::read_to_string(&prompt_file).unwrap();
+    let ctx = prompt.split_once("## Live Session Context").unwrap().1;
+    let bullet = ctx
+        .lines()
+        .find(|l| l.starts_with("- Display timezone:"))
+        .unwrap_or_else(|| panic!("missing display timezone bullet:\n{ctx}"));
+    assert!(bullet.contains("`Asia/Kolkata` (set)"), "{bullet}");
+    assert!(
+        bullet.contains("current local time ") && bullet.contains("IST (UTC+05:30)"),
+        "{bullet}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Checkpoint 2: Lead-failure escalation, reactive Director failover, process teardown.
 // ---------------------------------------------------------------------------------------------

@@ -1560,8 +1560,13 @@ pub fn launch_interactive_director_with(
     let forge_section = crate::forge::prompt_context(config)
         .map(|f| format!("\n\n{}", f.render_section().trim_end()))
         .unwrap_or_default();
+    // Display-only: an unreadable setting falls back to UTC rather than blocking the session.
+    let display_tz = board
+        .display_timezone()
+        .unwrap_or_else(|_| crate::timezone::DisplayTimezone::unset());
+    let tz_bullet = format_display_timezone_bullet(&display_tz, chrono::Utc::now());
     let initial_prompt = format!(
-        "{skill}\n\n---\n\n## Live Session Context\n- Repository: `{}`\n- Base branch: `{}`\n- Active builds:\n{builds_block}\n- Pending wakes for director: {}{forge_section}\n\nGreet the user concisely, summarize any pending `#merges` or `#escalations` (check `ab inbox`), and ask what they want to direct next.",
+        "{skill}\n\n---\n\n## Live Session Context\n- Repository: `{}`\n- Base branch: `{}`\n{tz_bullet}\n- Active builds:\n{builds_block}\n- Pending wakes for director: {}{forge_section}\n\nGreet the user concisely, summarize any pending `#merges` or `#escalations` (check `ab inbox`), and ask what they want to direct next.",
         repo_root.display(),
         config.base_branch,
         pending_wakes.len()
@@ -2177,11 +2182,41 @@ pub fn compose_reactive_director_prompt(
         health_check,
         None,
         &[],
+        None,
     )
 }
 
-/// [`compose_reactive_director_prompt`] with the optional `## Forge` section (A11) and the
-/// `## Pending Timers` snapshot (`pending_timers`: already filtered and sorted by the caller).
+/// The Director's `## Display Timezone` section (#1599): the Board's stored zone and the current
+/// local time, so the Director can quote user-facing times in the user's zone.
+pub fn format_display_timezone_section(
+    dt: &crate::timezone::DisplayTimezone,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    format!(
+        "## Display Timezone\nThe user's display timezone is `{}` ({}). Current local time: {} — {}. Quote times to the user in this zone; keep `ab` inputs and Board times in UTC.",
+        dt.tz.name(),
+        dt.source.as_str(),
+        crate::timezone::local_time_line(dt.tz, now),
+        now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
+}
+
+/// The interactive Director's `- Display timezone:` Live Session Context bullet (#1599).
+pub fn format_display_timezone_bullet(
+    dt: &crate::timezone::DisplayTimezone,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    format!(
+        "- Display timezone: `{}` ({}); current local time {} — quote user-facing times in this zone, keep `ab` inputs in UTC",
+        dt.tz.name(),
+        dt.source.as_str(),
+        crate::timezone::local_time_line(dt.tz, now),
+    )
+}
+
+/// [`compose_reactive_director_prompt`] with the optional `## Forge` section (A11), the
+/// `## Pending Timers` snapshot (`pending_timers`: already filtered and sorted by the caller), and
+/// the pre-rendered `## Display Timezone` section (placed right after the `---` header).
 #[allow(clippy::too_many_arguments)]
 pub fn compose_reactive_director_prompt_with(
     repo_root: &Path,
@@ -2193,8 +2228,14 @@ pub fn compose_reactive_director_prompt_with(
     health_check: Option<&str>,
     forge: Option<&crate::forge::PromptForgeContext>,
     pending_timers: &[Timer],
+    display_timezone: Option<&str>,
 ) -> Result<String> {
     let skill = skills::load_skill(repo_root, "director")?;
+    let display_timezone_section = display_timezone
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s}\n\n"))
+        .unwrap_or_default();
     let forge_section = forge
         .map(|f| format!("\n{}", f.render_section().trim_end()))
         .unwrap_or_default();
@@ -2224,7 +2265,7 @@ pub fn compose_reactive_director_prompt_with(
     let timers_section = format_pending_timers_section(pending_timers);
 
     Ok(format!(
-        "{skill}\n\n---\n\n## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}{timers_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`, `ab timer cancel`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged. {TICKET_LINK_REMINDER}\n"
+        "{skill}\n\n---\n\n{display_timezone_section}## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}{timers_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`, `ab timer cancel`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged. {TICKET_LINK_REMINDER}\n"
     ))
 }
 
@@ -4392,6 +4433,7 @@ echo "OK:${{#p_arg}}"
                 None,
                 Some(&ctx),
                 &[],
+                None,
             )
             .unwrap();
             assert!(director.contains("## Forge\n- Provider:"), "{director}");
@@ -5246,6 +5288,70 @@ echo "OK:${{#p_arg}}"
     }
 
     #[test]
+    fn display_timezone_section_renders_zone_and_local_time() {
+        use chrono::TimeZone;
+        let dt = crate::timezone::DisplayTimezone {
+            tz: crate::timezone::parse_zone("America/Toronto").unwrap(),
+            source: crate::timezone::ZoneSource::Detected,
+            set_by: None,
+            updated_at: None,
+        };
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 9, 19, 32, 0)
+            .unwrap();
+        assert_eq!(
+            format_display_timezone_section(&dt, now),
+            "## Display Timezone\nThe user's display timezone is `America/Toronto` (detected). Current local time: 2026-12-09 14:32 EST (UTC-05:00) — 2026-12-09T19:32:00Z. Quote times to the user in this zone; keep `ab` inputs and Board times in UTC."
+        );
+        assert_eq!(
+            format_display_timezone_bullet(&dt, now),
+            "- Display timezone: `America/Toronto` (detected); current local time 2026-12-09 14:32 EST (UTC-05:00) — quote user-facing times in this zone, keep `ab` inputs in UTC"
+        );
+        let unset =
+            format_display_timezone_section(&crate::timezone::DisplayTimezone::unset(), now);
+        assert!(unset.contains("`UTC` (unset)"), "{unset}");
+    }
+
+    #[test]
+    fn director_prompt_places_display_timezone_before_active_builds_only_when_given() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let compose = |tz: Option<&str>| {
+            compose_reactive_director_prompt_with(
+                tmp.path(),
+                &[],
+                &[],
+                None,
+                &[],
+                &[],
+                None,
+                None,
+                &[],
+                tz,
+            )
+            .unwrap()
+        };
+        let without = compose(None);
+        let plain =
+            compose_reactive_director_prompt(tmp.path(), &[], &[], None, &[], &[], None).unwrap();
+        assert_eq!(without, plain);
+        assert!(without.contains("\n\n---\n\n## Active Builds\n"));
+        assert!(!without.contains("## Display Timezone"));
+
+        let section = "## Display Timezone\nThe user's display timezone is `Asia/Kolkata` (set).";
+        let with = compose(Some(section));
+        assert!(
+            with.contains(&format!("\n\n---\n\n{section}\n\n## Active Builds\n")),
+            "{with}"
+        );
+        assert_eq!(with.replace(&format!("{section}\n\n"), ""), without);
+
+        let lead =
+            compose_lead_prompt_with(tmp.path(), &sample_build(), None, &[], &[], &[], None, &[])
+                .unwrap();
+        assert!(!lead.contains("## Display Timezone"));
+    }
+
+    #[test]
     fn lead_and_director_prompts_place_pending_timers_section() {
         let tmp = tempfile::TempDir::new().unwrap();
         let build = sample_build();
@@ -5267,6 +5373,7 @@ echo "OK:${{#p_arg}}"
             None,
             None,
             &[],
+            None,
         )
         .unwrap();
         assert!(!generated(&director, DIRECTOR_CTX).contains("## Pending Timers"));
@@ -5293,6 +5400,7 @@ echo "OK:${{#p_arg}}"
             Some("## Health Check\nall good"),
             None,
             &timers,
+            None,
         )
         .unwrap();
         let ctx = generated(&director, DIRECTOR_CTX);
