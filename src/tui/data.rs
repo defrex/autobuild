@@ -84,6 +84,10 @@ pub struct TuiDataSnapshot {
     pub director_fallback_hold: Option<DirectorFallbackHold>,
     /// The Board's stored display timezone (`interface.md` §2): every absolute HH:MM renders here.
     pub display_tz: chrono_tz::Tz,
+    /// `board_settings.supervisor_runtime` and `restart_request` (ADR 021 §4), for the top-bar
+    /// restart badge. Changes bump `settings_digest`, so the normal poll reloads them.
+    pub supervisor_runtime: Option<crate::board::restart::SupervisorRuntime>,
+    pub restart_request: Option<crate::board::restart::RestartRequest>,
 
     // Loaded Feed-mode content (either channel messages OR agent stream)
     pub loaded_channel_id: Option<String>,
@@ -283,6 +287,8 @@ impl TuiDataLoader {
             })
             .collect();
         let display_tz = board.display_timezone()?.tz;
+        let supervisor_runtime = board.supervisor_runtime()?;
+        let restart_request = board.restart_request()?;
         let director_fallback_hold = board
             .director_fallback_hold()?
             .as_ref()
@@ -458,6 +464,8 @@ impl TuiDataLoader {
             spawn_runner_overrides,
             director_fallback_hold,
             display_tz,
+            supervisor_runtime,
+            restart_request,
             loaded_channel_id,
             loaded_channel_pinned_summary,
             loaded_channel_messages,
@@ -972,6 +980,54 @@ mod tests {
         match loader.poll_updates(None).unwrap() {
             TuiPollUpdate::Full(snap) => assert_eq!(snap.display_tz, chrono_tz::Tz::Asia__Kolkata),
             _ => panic!("expected a full reload after the zone changed"),
+        }
+    }
+
+    /// The restart rows (ADR 021 §4) reach the snapshot on the normal poll: `settings_digest`
+    /// forces a full reload and `load_full` reads both rows.
+    #[test]
+    fn poll_updates_reloads_when_restart_rows_change() {
+        use crate::board::lifecycle::SUPERVISOR_LEASE;
+        use crate::board::restart::{RestartMode, SupervisorRuntime};
+        let (dir, mut board) = setup_board();
+        let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let first = loader.load_full(None).unwrap();
+        assert_eq!(first.supervisor_runtime, None);
+        assert_eq!(first.restart_request, None);
+        assert!(matches!(
+            loader.poll_updates(None).unwrap(),
+            TuiPollUpdate::Unchanged
+        ));
+
+        board
+            .conn()
+            .execute(
+                "INSERT INTO leases (resource, holder, expires_at, acquired_at)
+                 VALUES (?1, 'h1', '9999-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![SUPERVISOR_LEASE],
+            )
+            .unwrap();
+        let rt = SupervisorRuntime::new("h1", "2.0.0", Some("2.0.1".into()));
+        board.init_supervisor_runtime("h1", &rt).unwrap();
+        match loader.poll_updates(None).unwrap() {
+            TuiPollUpdate::Full(snap) => {
+                assert_eq!(snap.supervisor_runtime, Some(rt.clone()));
+                assert_eq!(snap.restart_request, None);
+            }
+            _ => panic!("expected a full reload after supervisor_runtime changed"),
+        }
+
+        let (req, _) = board
+            .request_restart(RestartMode::WhenIdle, "director", "upgrade")
+            .unwrap()
+            .unwrap();
+        match loader.poll_updates(None).unwrap() {
+            TuiPollUpdate::Full(snap) => {
+                let got = snap.restart_request.expect("restart request loaded");
+                assert_eq!(got, req);
+                assert_eq!(got.incarnation, rt.holder);
+            }
+            _ => panic!("expected a full reload after restart_request changed"),
         }
     }
 

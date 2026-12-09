@@ -39,6 +39,7 @@ use super::palette::PulsePalette;
 use super::selection::{
     self, BlockKey, FeedViewKind, RowMeta, SelectPane, SelectableHit, number_blocks,
 };
+use super::update::{UPDATE_MODAL_HINTS, UpdateBadge, UpdateButton, UpdateModalHits};
 
 /// Minimum terminal width to render `#general` feed and Pinned side-by-side on Dashboard;
 /// narrower terminals stack them vertically automatically.
@@ -70,6 +71,7 @@ pub fn render(frame: &mut Frame, app: &App) -> HitRegions {
     }
     apply_ticket_link_hover(frame, app, &hits);
     apply_text_selection(frame, app, &mut hits);
+    render_update_modal(frame, area, app, &mut hits);
     render_footer(frame, vertical[2], app);
     render_toast(frame, vertical[2], app);
 
@@ -166,9 +168,27 @@ fn apply_ticket_link_hover(frame: &mut Frame, app: &App, hits: &HitRegions) {
     }
 }
 
+/// Top-bar style of each update badge state.
+fn update_badge_style(badge: &UpdateBadge) -> Style {
+    match badge {
+        UpdateBadge::Available { .. } => Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+        UpdateBadge::Upgrading { .. } => Style::default().fg(Color::Cyan),
+        UpdateBadge::Restart { .. } => Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD),
+        UpdateBadge::Restarting | UpdateBadge::RestartPending => Style::default().fg(Color::Yellow),
+    }
+}
+
+/// Gap between `Autobuild 2.0` and the update badge.
+const UPDATE_BADGE_GAP: &str = "  ";
+
 fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+    let product = "Autobuild 2.0";
     let mut left_spans = vec![Span::styled(
-        "Autobuild 2.0",
+        product,
         Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD),
@@ -231,9 +251,25 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
         tab_offsets.push((start, seg_w, tab));
     }
 
-    let left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
+    let mut left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
     let right_len: usize = cursor_w;
     let total_w = area.width as usize;
+
+    // The update badge sits right after `Autobuild 2.0`, only when it fits beside the tabs with
+    // the usual 2-cell gap; otherwise the header keeps exactly its badge-less layout.
+    if let Some(badge) = app.update_badge() {
+        let label = badge.label();
+        let badge_w = display_width(UPDATE_BADGE_GAP) + display_width(&label);
+        if total_w >= left_len + badge_w + right_len + 2 {
+            let x = area
+                .x
+                .saturating_add((display_width(product) + display_width(UPDATE_BADGE_GAP)) as u16);
+            hits.update_badge = Some(Rect::new(x, area.y, display_width(&label) as u16, 1));
+            left_spans.insert(1, Span::raw(UPDATE_BADGE_GAP));
+            left_spans.insert(2, Span::styled(label, update_badge_style(&badge)));
+            left_len += badge_w;
+        }
+    }
 
     let mut all_spans = left_spans;
     let right_start_x = if total_w >= left_len + right_len + 2 {
@@ -3820,9 +3856,154 @@ fn render_attachment_strip(
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+/// Maximum Update modal width.
+const UPDATE_MODAL_MAX_WIDTH: u16 = 96;
+
+/// Draws the centered Update modal over the frame (ADR 021 §2): release notes rendered as
+/// Markdown (scrollable, with the `↓ N lines` indicator) above right-aligned `[Upgrade]` and
+/// `[Cancel]` buttons.
+fn render_update_modal(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+    let Some(modal) = &app.update_modal else {
+        return;
+    };
+    let w = area.width.saturating_sub(4).min(UPDATE_MODAL_MAX_WIDTH);
+    let h = area
+        .height
+        .saturating_sub(2)
+        .min((area.height as u32 * 80 / 100).max(12) as u16);
+    if w < 8 || h < 5 {
+        return;
+    }
+    let rect = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(ratatui::widgets::Clear, rect);
+    let title = format!(
+        " Autobuild Update · {} → {} ",
+        sanitize_log_line(&modal.current),
+        sanitize_log_line(&modal.update.version)
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    // Last inner row: buttons. One spacer row above it when there is room.
+    let buttons_y = inner.bottom().saturating_sub(1);
+    let spacer = u16::from(inner.height >= 4);
+    let body_h = inner.height.saturating_sub(1 + spacer);
+    let pad = u16::from(inner.width >= 6);
+    let body = Rect::new(
+        inner.x + pad,
+        inner.y,
+        inner.width.saturating_sub(2 * pad),
+        body_h,
+    );
+
+    let update = &modal.update;
+    let lines = if update.body.trim().is_empty() {
+        LinkedLines::from_lines(vec![Line::from(Span::styled(
+            format!(
+                "Release {} ({})",
+                sanitize_log_line(&update.tag),
+                sanitize_log_line(&update.html_url)
+            ),
+            Style::default().fg(Color::White),
+        ))])
+    } else {
+        markdown::render_markdown_linked(
+            &update.body,
+            "",
+            body.width.max(1) as usize,
+            MarkdownOptions {
+                base_style: Style::default().fg(Color::White),
+                allowed_mentions: Some(&[]),
+                display_tz: app.display_tz,
+            },
+        )
+    };
+    let metrics = if body.height > 0 && body.width > 0 {
+        render_scrollable_lines(frame, body, lines, modal.scroll, false, None, hits)
+    } else {
+        ScrollRenderMetrics::default()
+    };
+    draw_bottom_border_items(
+        frame,
+        rect.bottom().saturating_sub(1),
+        rect.x + 1,
+        rect.width.saturating_sub(2),
+        rect.x + 1,
+        &[],
+        None,
+        metrics.lines_below,
+    );
+
+    // Buttons, right-aligned with a 1-cell margin.
+    let filing = app.update_jobs.filing().is_some();
+    let upgrade_label = if filing { "[Filing…]" } else { "[Upgrade]" };
+    let cancel_label = "[Cancel]";
+    let focused = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let normal = Style::default().fg(Color::White);
+    let upgrade_style = if filing {
+        Style::default().fg(Color::DarkGray)
+    } else if modal.focus == UpdateButton::Upgrade {
+        focused
+    } else {
+        normal
+    };
+    let cancel_style = if modal.focus == UpdateButton::Cancel {
+        focused
+    } else {
+        normal
+    };
+    let up_w = display_width(upgrade_label) as u16;
+    let cancel_w = display_width(cancel_label) as u16;
+    let total = up_w + 2 + cancel_w + 1;
+    let mut upgrade_rect = None;
+    let mut cancel_rect = None;
+    if inner.height >= 1 && inner.width >= total {
+        let x0 = inner.right() - total;
+        let up = Rect::new(x0, buttons_y, up_w, 1);
+        let cancel = Rect::new(x0 + up_w + 2, buttons_y, cancel_w, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(upgrade_label, upgrade_style))),
+            up,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(cancel_label, cancel_style))),
+            cancel,
+        );
+        upgrade_rect = Some(up);
+        cancel_rect = Some(cancel);
+    }
+
+    hits.update_modal = Some(UpdateModalHits {
+        area: rect,
+        body,
+        body_max_scroll: metrics.max_scroll,
+        upgrade: upgrade_rect,
+        cancel: cancel_rect,
+    });
+}
+
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let has_receipt = app.feeds_open && app.active_channel_receipt().is_some();
-    let hints = if app.tabs_focused {
+    let hints = if app.update_modal.is_some() {
+        UPDATE_MODAL_HINTS
+    } else if app.tabs_focused {
         "←/→: switch tab  Tab/Enter: focus pane  1-3: jump  q: quit"
     } else if app.is_feed_channel_composer_active() {
         if has_receipt {

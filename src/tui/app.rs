@@ -33,6 +33,7 @@ use super::palette::PulsePalette;
 use super::selection::{
     self, Anchor, BlockId, FeedViewKind, SelPhase, SelectPane, SelectableHit, TextSelection,
 };
+use super::update::{UpdateJobs, UpdateModal, UpdateModalHits};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenTab {
@@ -257,6 +258,10 @@ pub struct HitRegions {
     /// Set by the renderer when the current text selection no longer validates against this
     /// frame; [`App::sync_layout_metrics`] then cancels it.
     pub selection_invalid: bool,
+    /// The top-bar update/restart badge's glyph and text cells (ADR 021 §2).
+    pub update_badge: Option<Rect>,
+    /// The open Update modal's geometry.
+    pub update_modal: Option<UpdateModalHits>,
 }
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
@@ -389,6 +394,18 @@ pub enum AppAction {
     /// simulated headlessly).
     CopySelection {
         text: String,
+    },
+    /// File `Upgrade Autobuild to <ver>` off the UI thread (live mode only; headless only
+    /// shows the admitted job).
+    FileUpgradeTicket {
+        job_id: u64,
+        current: String,
+        update: std::sync::Arc<crate::updates::AvailableUpdate>,
+    },
+    /// Request a `now` restart off the UI thread (live mode only).
+    RequestRestartNow {
+        job_id: u64,
+        version: Option<String>,
     },
     Quit,
 }
@@ -531,6 +548,22 @@ pub struct App {
     /// Bumped whenever the visible content is replaced (tab, channel, ticket, view toggle,
     /// resize, transcript reset). Selections and presses from an older epoch never act.
     pub view_epoch: u64,
+    // Update & restart badge, Update modal and update jobs (ADR 021 §2)
+    /// The checker's newest release (or a fixture's mock), refreshed before every draw.
+    pub available_update: Option<std::sync::Arc<crate::updates::AvailableUpdate>>,
+    pub supervisor_runtime: Option<crate::board::restart::SupervisorRuntime>,
+    pub restart_request: Option<crate::board::restart::RestartRequest>,
+    pub update_modal: Option<UpdateModal>,
+    /// The one update job (filing or restart) admitted and not yet finished.
+    pub update_jobs: UpdateJobs,
+    pub next_update_modal_id: u64,
+    /// This TUI clicked `↻ Restart`; shows `↻ Restarting…` until the supervisor takes over.
+    pub restart_clicked: bool,
+    /// The supervisor incarnation `restart_clicked` was aimed at.
+    pub restart_click_holder: Option<String>,
+    /// The foreground `ab up` TUI, whose draft flag the supervisor reads.
+    pub restart_foreground: bool,
+
     /// Test override standing in for an open overlay modal in [`App::modal_open`].
     #[cfg(test)]
     pub test_modal_open: bool,
@@ -633,6 +666,15 @@ impl App {
             autoscroll: None,
             toast: None,
             view_epoch: 0,
+            available_update: None,
+            supervisor_runtime: None,
+            restart_request: None,
+            update_modal: None,
+            update_jobs: UpdateJobs::default(),
+            next_update_modal_id: 0,
+            restart_clicked: false,
+            restart_click_holder: None,
+            restart_foreground: false,
             #[cfg(test)]
             test_modal_open: false,
         }
@@ -641,18 +683,19 @@ impl App {
     /// Whether a centered overlay modal is open. This is the single list of overlay modals:
     /// every overlay must be added here, because an open modal defers a `when_idle` restart
     /// through [`App::has_unsent_draft`]. The Feeds and Issues tabs are top-level tabs, not
-    /// modals, and never count. There are no overlays today.
+    /// modals, and never count. Overlays: the Update modal.
     pub fn modal_open(&self) -> bool {
         #[cfg(test)]
         if self.test_modal_open {
             return true;
         }
-        false
+        self.update_modal.is_some()
     }
 
     /// Whether a restart now could lose user input (ADR 021 §4): a non-empty draft or pending
     /// attachment in any composer, a send in flight, a paste or drop being ingested, a mouse
-    /// drag, or an open modal.
+    /// drag, an open modal, or an update job (upgrade ticket filing or restart request) in
+    /// flight.
     pub fn has_unsent_draft(&self) -> bool {
         self.composer.has_draft()
             || self.channel_drafts.values().any(|c| c.has_draft())
@@ -661,6 +704,7 @@ impl App {
             || self.mouse_press.is_some()
             || self.autoscroll.is_some()
             || self.modal_open()
+            || self.update_jobs.busy()
     }
 
     /// The wall-clock instant used for time-relative rendering and Gantt navigation:
@@ -691,6 +735,7 @@ impl App {
         self.spawn_runner_overrides = snap.spawn_runner_overrides;
         self.director_fallback_hold = snap.director_fallback_hold;
         self.display_tz = snap.display_tz;
+        self.apply_restart_rows(snap.supervisor_runtime, snap.restart_request);
         self.loaded_channel_id = snap.loaded_channel_id;
         self.loaded_channel_pinned_summary = snap.loaded_channel_pinned_summary;
         self.loaded_channel_messages = snap.loaded_channel_messages;
@@ -882,6 +927,7 @@ impl App {
         if let Some(geom) = &hits.modal_composer_geometry {
             self.last_feed_composer_width = geom.text_width;
         }
+        self.sync_update_modal_metrics(hits);
         self.briefing_max_scroll = hits.briefing_max_scroll;
         self.briefing_scroll = self.briefing_scroll.min(self.briefing_max_scroll);
         self.feed_pinned_max_scroll = hits.modal_pinned_max_scroll;
@@ -1557,7 +1603,7 @@ impl App {
 
     /// Opens a channel link: switches to the Feeds tab directly onto `channel_id` and focuses
     /// the channel pane. An unknown channel leaves the screen unchanged with a warning notice.
-    fn open_channel_link(&mut self, channel_id: &str) -> AppAction {
+    pub(crate) fn open_channel_link(&mut self, channel_id: &str) -> AppAction {
         if !self.channels.iter().any(|c| c.id == channel_id) {
             self.set_notice(format!("Channel #{channel_id} not found"), true);
             return AppAction::None;
@@ -1577,7 +1623,7 @@ impl App {
     /// Opens a ticket link: switches to the Issues tab with the ticket shown and the detail
     /// pane focused, pinning it when it is not in the sidebar. An unknown id leaves the
     /// screen unchanged with a warning notice.
-    fn open_ticket_link(&mut self, raw: &str) -> AppAction {
+    pub(crate) fn open_ticket_link(&mut self, raw: &str) -> AppAction {
         let canonical = self
             .tickets
             .iter()
@@ -1770,6 +1816,14 @@ impl App {
         {
             self.should_quit = true;
             return AppAction::Quit;
+        }
+
+        // The Update modal takes every other key while it is open.
+        if self.update_modal.is_some() {
+            return self.handle_update_modal_key(key);
+        }
+        if let Some(action) = self.update_hotkey(key) {
+            return action;
         }
 
         if self.tabs_focused {
@@ -2347,7 +2401,7 @@ impl App {
         }
     }
 
-    fn set_notice(&mut self, msg: impl Into<String>, warn: bool) {
+    pub(crate) fn set_notice(&mut self, msg: impl Into<String>, warn: bool) {
         self.status_notice = Some(msg.into());
         self.status_notice_warn = warn;
     }
@@ -2386,6 +2440,9 @@ impl App {
     /// payload that lexically looks like a single local image path requests an off-thread
     /// ingest; anything else (including whitespace-only pastes) is inserted verbatim.
     pub fn handle_paste(&mut self, text: &str) -> AppAction {
+        if self.update_modal.is_some() {
+            return AppAction::None;
+        }
         let on_dashboard_input = !self.tabs_focused
             && !self.feeds_open
             && !self.issues_open
@@ -2625,6 +2682,17 @@ impl App {
     /// Handles mouse hover, click-to-focus/select, double-click build open, and scroll wheel.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, hits: &HitRegions) -> AppAction {
         let pos = Position::new(mouse.column, mouse.row);
+
+        // The Update modal swallows every mouse event it does not handle.
+        if self.update_modal.is_some() {
+            return self.handle_update_modal_mouse(mouse, hits);
+        }
+        // The top-bar update badge is clickable from any screen, including while typing.
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && hits.update_badge.is_some_and(|r| r.contains(pos))
+        {
+            return self.activate_update_badge();
+        }
 
         if let Some(action) = self.selection_mouse(mouse, pos, hits) {
             return action;
@@ -4045,6 +4113,8 @@ mod tests {
             spawn_runner_overrides: Vec::new(),
             director_fallback_hold: None,
             display_tz: chrono_tz::Tz::UTC,
+            supervisor_runtime: None,
+            restart_request: None,
             loaded_channel_id: None,
             loaded_channel_pinned_summary: None,
             loaded_channel_messages: Vec::new(),
