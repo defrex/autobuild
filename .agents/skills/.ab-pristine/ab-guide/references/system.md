@@ -31,7 +31,7 @@ Everything else is judgment written down in skills.
 ## Board and Channels
 
 The Board is a SQLite database at `.autobuild/board.db`.
-It holds channels, messages, tickets, builds, leases, receipts, wakes, timers and turn transcripts.
+It holds channels, messages, tickets, builds, leases, receipts, wakes, timers and turn transcripts, plus Board settings such as the user's display timezone (`ab timezone`).
 `.autobuild/` is reserved local state: never commit it and never edit it by hand.
 
 | Channel | Purpose |
