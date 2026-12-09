@@ -5,8 +5,8 @@
 `autobuild.toml` lives at the repository root and is repository policy: commit it.
 `ab init` writes a starter file when none exists.
 Every key is optional and has a default.
-An unknown key is a warning, never an error, and many 1.x keys get a targeted migration hint.
-`ab up` reloads the file while running; a few settings (such as adapters) apply on the next start.
+In `autobuild.toml`, an unknown key is a warning, never an error, and many 1.x keys get a targeted migration hint.
+`ab up` reloads `autobuild.toml` and `.autobuild/local.toml` while running; a few settings (such as adapters) apply on the next start.
 
 Every example below is a valid 2.0 file on its own.
 
@@ -155,6 +155,168 @@ args = ["--example-flag"]
 - A role falls back to `[roles.default]` field by field.
 - The Director's runner comes from `[director]`, not from `[roles.default]`.
 
+## `[hooks.<name>]`
+
+A command hook runs a shell command once per matching Board event, with the event's JSON envelope on stdin.
+Hooks run only under `ab up` and are observe-only: they notify or mirror, and never block or steer the workflow.
+
+```toml
+[hooks.notify]
+command = "./scripts/notify.sh"                  # required when enabled
+events = ["build.merged", "message.escalations"] # globs; omit for the default filter
+timeout_seconds = 30
+enabled = true
+```
+
+| Key | Default | Rules |
+|---|---|---|
+| `command` | none | Required when enabled; must not be blank. Run as `sh -lc <command>`. |
+| `events` | default filter | Non-empty array of globs; every glob must match a current event name. |
+| `timeout_seconds` | `30` | `1..=3600`. On expiry: TERM, up to 2 s grace, KILL; the delivery counts as failed. |
+| `enabled` | `true` | `false` is treated exactly like removing the hook (see Delivery). |
+
+- `<name>` matches `^[A-Za-z0-9_-]{1,64}$`; at most 32 hooks.
+- `url` and `secret_env` are hard errors in either file: ``url hooks are not supported yet; wrap delivery in a `command` (e.g. `curl …`) or remove the hook``.
+- 1.x `timeoutSeconds` and `secretEnv` get migration hints (see Validation); other unknown hook keys follow the usual unknown-key rule.
+
+### Events
+
+| Event | Fires when |
+|---|---|
+| `message.general`, `message.intake`, `message.merges`, `message.escalations` | A message is posted in that channel. |
+| `message.build` | A message is posted in a `build-<slug>` channel (`build` and `ticket` are set). |
+| `message.other` | A message is posted in any other channel. |
+| `briefing.needs_input` | The Briefing is set and a line starts with `NEEDS YOUR INPUT` or `NEEDS INPUT` (case-insensitive). |
+| `briefing.updated` | The Briefing is set to anything else. |
+| `briefing.cleared` | The Briefing is cleared or set blank. |
+| `build.started` | A build is created. |
+| `build.active`, `build.waiting`, `build.blocked`, `build.ready_to_merge`, `build.merged`, `build.aborted` | A build's status changes to that value. |
+| `build.stage_changed` | A build's stage changes (a combined change emits the stage event, then the status event; a same-value update emits nothing). |
+| `build.orphaned` | A Director health check finds a non-terminal build with no running turn, no pending Lead wake and no armed timer (each check; never when `health_check_interval_seconds = 0`). |
+| `director.failover` | A failed reactive Director turn fails over to `[director.fallback]`. |
+| `director.gave_up` | A failed Director turn has nothing left to fail over to. |
+
+- **Default filter** (`events` omitted): `message.escalations`, `briefing.needs_input`, `build.merged`, `build.aborted`, `director.failover`, `director.gave_up`, `build.orphaned`.
+- **Globs:** `*` matches any run of characters, dots included; `?` matches exactly one character; everything else is literal. `"*"` selects every event, `"build.*"` every build event.
+- **Why every glob must match a current event name:** it catches typos such as `build.merge`, which would otherwise leave a hook silent forever.
+  The cost is that you cannot subscribe ahead of time to a name only a newer release emits; a family glob such as `build.*` is accepted if it matches any current name, and picks up new names in that family after an upgrade.
+  The Autobuild version is pinned per repository, so a committed config and its binary move together.
+
+### Envelope
+
+stdin carries one JSON line (envelope v1, the same for every hook), then EOF.
+Every field except `seq` and `repo_root` is snapshotted in the same transaction as the change, so a later edit or deletion of the build, ticket or message never changes or drops an event.
+
+| Field | Meaning |
+|---|---|
+| `v` | `1`. |
+| `seq` | Journal sequence: increasing, never reused. Deduplicate on (`repo_root`, `seq`). |
+| `event` | The event name. |
+| `at` | Event time, UTC RFC 3339 with milliseconds. |
+| `title` | A one-line summary. |
+| `repo_root` | Absolute path of the main checkout. |
+| `build` | `{id, slug, ticket_id, branch, target_branch}`, or `null`. |
+| `ticket` | `{id, title}` (title as of the event), or `null`. |
+| `data` | The event's own fields (below). |
+
+A full envelope:
+
+``{"v":1,"seq":4182,"event":"build.merged","at":"2026-12-08T10:00:00.000Z","title":"Build `login-fix` merged","repo_root":"/work/widgets","build":{"id":"bld_1","slug":"login-fix","ticket_id":"42","branch":"ab/login-fix","target_branch":"main"},"ticket":{"id":"42","title":"Fix login redirect"},"data":{"from":"ready_to_merge","to":"merged","stage":"review","prev_stage":"review","summary":"Ready.","blocked_reason":null}}``
+
+`title` and `data` per source (`build` and `ticket` are `null` for briefing and Director events, and for messages outside a build channel):
+
+| Event | `title` | `data` |
+|---|---|---|
+| `message.*` | ``lead:login-fix posted in #build-login-fix`` | ``{"message_id":7,"channel":"build-login-fix","thread_id":null,"author":"lead:login-fix","mentions":["director"],"created_at":"2026-12-08T10:00:00.792867787+00:00","body":"…","body_truncated":false}`` |
+| `briefing.*` | `Briefing needs your input` / `Briefing updated` / `Briefing cleared` | ``{"text":"NEEDS YOUR INPUT\n1. Approve login-fix","had_text":true}`` |
+| `build.started` | ``Build `login-fix` started`` | ``{"status":"active","stage":"planning","summary":"","blocked_reason":null}`` |
+| `build.stage_changed` | ``Build `login-fix` stage planning → coding`` | ``{"from":"planning","to":"coding","status":"active","prev_status":"active","summary":"…"}`` |
+| `build.<status>` | ``Build `login-fix` merged`` (also `aborted`, `blocked`), ``Build `login-fix` is waiting`` (also `is active`, `is ready to merge`) | ``{"from":"active","to":"waiting","stage":"coding","prev_stage":"coding","summary":"…","blocked_reason":null}`` |
+| `build.orphaned` | ``Build `login-fix` looks orphaned`` | ``{"status":"active","stage":"coding","last_post_at":"2026-12-08T09:12:00.413052911+00:00","last_post_author":"lead:login-fix"}`` |
+| `director.failover` | `Director failing over to its fallback runner` | ``{"turn_id":"trn_1","status":"exit 3","runner":{"runner":"claude","model":null,"args":[]},"fallback":{"runner":"codex","model":"gpt-6.1-sol","args":[]},"cooldown_seconds":1800}`` |
+| `director.gave_up` | `Director gave up after failing` | ``{"turn_id":"trn_1","status":"exit 3","runner":{"runner":"codex","model":null,"args":[]},"fallback_attempt":true,"cooldown_seconds":1800,"retry_at":"2026-12-08T10:30:00.792867787+00:00"}`` |
+
+- `body` keeps the first 65 536 characters; `body_truncated` says whether more existed.
+- `mentions` is an array; `thread_id` is `null` for a top-level post.
+- Only the envelope `at` is normalized to milliseconds with `Z`; timestamps inside `data` (`created_at`, `last_post_at`, `retry_at`) are copied verbatim from the Board, so parse them as general RFC 3339.
+
+### Execution
+
+- `sh -lc <command>` in its own process group, with the main checkout as the working directory.
+- Environment: inherited from `ab up`, plus `AB_HOOK` (hook name), `AB_REPO_ROOT` and `AB_EVENT`; agent-turn variables (`AB_ACTOR`, `AB_ROLE`, `AB_BUILD`, `AB_BUILD_BRANCH`, `AB_TARGET_BRANCH`, `AB_TURN_ID`, `AB_RESUME_SESSION_ID`, `AB_RESUME_FROM_TURN_ID`) are removed.
+- stdout and stderr append to `.autobuild/hooks/<name>.log`, which is truncated at the start of a delivery once it exceeds 1 MiB. The last 1 KiB of a failed run becomes its error.
+- Success is exit 0 within `timeout_seconds`. Non-zero exit, a signal, a timeout or a spawn error is a failure.
+- Processes left in the group after the command exits 0 are killed. A command that daemonizes (`setsid`, double fork) escapes the group and is not supervised.
+
+### Delivery
+
+- **Start from now:** a new hook sees only events after it first starts; there is no backfill.
+- **In order, at least once, per hook:** a hook never skips an event, and a crash or stop between exit and cursor commit redelivers it. Deduplicate on (`repo_root`, `seq`).
+- **Retries:** a failed delivery retries the same event after 1 s, doubling to at most 300 s; later events wait behind it. The delay resets on success, and backoff state survives `ab up` restarts.
+- **Isolation:** each hook has its own worker; a slow or failing hook never delays another hook or the workflow.
+- **Config change** (`command`, `events`, `timeout_seconds`): resumes from the cursor and loses nothing. An in-flight run is cancelled and redelivered under the new config; a hook never has two deliveries in flight.
+- **Remove or `enabled = false`:** the cursor is deleted once the worker has stopped.
+  Re-adding before that resumes from the old cursor; re-adding after starts from now.
+- **Rename:** a removal plus an add.
+- Other hooks are never affected by one hook's change, removal or failure.
+
+### Diagnostics
+
+- Each failed attempt logs one `[ab up] hook <name>: …` line.
+- After at least 5 minutes of continuous failure and at least 3 attempts, one `system` notice goes to `#escalations` per failure episode, waking the Director with reason `hook_failing`.
+- The first success after a reported episode posts one recovery notice, without a Director wake.
+- Both notices are `message.escalations` events themselves: a healthy hook on the default filter hears that another hook is broken.
+- `ab status` shows each hook's health (see `cli.md`).
+
+### Trust and Limits
+
+- Same trust model as `[commands].setup` and `[verify].commands`: a committed hook runs on every checkout that runs `ab up`. Review hook changes like code.
+- Hooks write nothing to the Board except their own delivery state and the two notices above; a hook's exit status and output never reach a workflow decision.
+- A hook that calls `ab` acts as the user. Hooks should not write to the Board (post, update builds or tickets); this is not enforced.
+
+## Local Overrides (`.autobuild/local.toml`)
+
+`.autobuild/local.toml` holds personal settings for one checkout, layered over `autobuild.toml`.
+It is never committed (`ab init` excludes `.autobuild/`), and build worktrees read the main checkout's file.
+
+| Allowed | Keys |
+|---|---|
+| `[director]` | `mode`, `runner`, `model`, `args`, `fallback_after_seconds`, `fallback_cooldown_seconds`, `health_check_interval_seconds` |
+| `[director.fallback]` | `runner`, `model`, `args` |
+| `[runtime]` | `max_concurrent_turns`, `default_turns_budget`, `review_turns_interval`, `turn_timeout_seconds`, `poll_interval_ms`, `lease_ttl_seconds`, `resume_interrupted`, `max_resume_chain` |
+| `[ui]` | `tui` |
+| `[roles.<name>]` | `runner`, `model`, `args` |
+| `[tickets]` | `ready_assignee`, `create_assignee`, `intake_wake`, `poll_interval_seconds` |
+| `[forge]` | `poll_interval_seconds` |
+| `[hooks.<name>]` | `command`, `events`, `timeout_seconds`, `enabled` |
+
+```toml-local
+[runtime]
+max_concurrent_turns = 2
+
+[ui]
+tui = false
+
+[roles.coder]
+runner = "codex"
+
+[tickets]
+ready_assignee = "me"
+
+[hooks.notify] # turn off a committed hook in this checkout
+enabled = false
+
+[hooks.desktop] # a personal hook
+command = "./scripts/desktop-notify.sh"
+```
+
+- Every other key is an error, never a warning (except the warned keys below): committed policy (`base_branch`, `[tickets]` source and labels, `[tickets.github]`, `[forge]` provider, command and `merge_policy`, `[forge.github]`, `[commands]`, `[verify]`), typos, and 1.x keys.
+- Tables merge key by key; a scalar or array replaces the whole value (`args = []` clears inherited args, and a local `events` replaces the committed array).
+- A local `[roles.<name>]` with no `[roles]` in `autobuild.toml` replaces the default role map, as if written there.
+- A local `[hooks.<name>]` adds a personal hook or overrides a committed one key by key; `enabled = false` turns a committed hook off for this checkout.
+- Errors and warnings from the local file name `.autobuild/local.toml`; while `ab up` runs, a bad local file keeps the last good config.
+- Warned, not errors: deprecated `[ui]` keys (`enabled`, `web`, `host`, `port`) are ignored, and unknown role names are kept, as in `autobuild.toml`.
+
 ## Runners
 
 | Runner | Meaning |
@@ -168,4 +330,7 @@ args = ["--example-flag"]
 
 - `ab init --validate` and `ab ticket validate` check the configured adapters.
 - Most commands print config warnings in human mode; `ab up` logs them at startup and on reload.
+- A disallowed key in `.autobuild/local.toml` fails every command that loads config, naming the key and the file.
 - `tickets.source = "file"` and other non-2.0 sources are errors; see `migrate-1x.md`.
+- `[hooks.<name>]` errors (either file, naming it): `invalid hook name`, ``at most 32 [hooks.<name>] tables are supported``, ``hooks.<name>.command must not be blank``, ``hooks.<name>.command is required (or set `enabled = false`)``, ``hooks.<name>.timeout_seconds must be in 1..=3600``, ``hooks.<name>.events must not be empty (omit it for the default filter, or set enabled = false)``, ``hooks.<name>.events entries must not be blank``, ``hooks.<name>.events entry `<glob>` matches no event (known events: …)``, and the `url` / `secret_env` error above.
+- 1.x hook keys: ``hooks.<name>.timeoutSeconds`` (use `timeout_seconds`) and ``hooks.<name>.secretEnv`` (url hooks are not supported yet) warn in `autobuild.toml` and are errors in `.autobuild/local.toml`.

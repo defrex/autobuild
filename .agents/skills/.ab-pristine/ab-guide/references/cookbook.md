@@ -172,6 +172,30 @@ The Director extends a paused build with:
 ab build budget <slug> --add 25
 ```
 
+## Per-Ticket Model Routing
+
+- **1.x feature:** declarative `[profiles.<name>]` tables in `autobuild.toml` that picked runners and models per ticket.
+- **2.0 approach:** `autobuild.toml` is the default policy.
+  Agents apply routing rules with per-spawn flags (`ab spawn <role> --model ...`) or per-build overrides (`ab runner override --build <slug> ...`).
+  The rules themselves live in skills.
+- **Where:** `ab-lead` customizations for per-job routing, `ab-director` customizations for whole-build routing.
+
+```markdown
+- **Model routing.**
+  For tickets labelled `docs`, spawn `coder` with `--model <cheap-model>`.
+  For changes touching `src/board/`, spawn `code-reviewer` with `--runner codex --model <model>` for a second vendor's opinion.
+  Restate `--runner` when re-spawning an interrupted job you routed, because new flags replace the old override.
+```
+
+```sh
+ab spawn coder --prompt "<assignment>" --model <model>
+ab runner override --build <slug> default --model <model> --reason "<why>"
+```
+
+- `--model` alone keeps the runner and args that would otherwise resolve.
+- A different `--runner` drops inherited model and args, so pass any `--model` or `--arg` it needs.
+- `ab runner list --build <slug>` shows what routes a build, including running jobs' launched runner.
+
 ## Mid-Build Waits and Steering
 
 - **1.x feature:** `ab wait-on`, `pause`, `reopen`, `priority` and `restack`.
@@ -192,6 +216,42 @@ ab timer set --in 30m --note "<what to check>"
 - Steer a running build by posting to `#build-<slug>` with an `@lead:<slug>` mention, or ask the Director in `#general`.
 - Reopen finished work by moving its ticket back to `ready` (or filing a follow-up).
 - A Lead waiting on something external sets a timer instead of polling.
+- Coordinators see their pending timers under `## Pending Timers` and cancel a check-in (`ab timer cancel <id>`) once its reason resolves.
+
+## Notify Slack (or a Desktop) on Escalations and Merges
+
+- **1.x feature:** `[hooks]` webhook notifications (`url`, `secretEnv`).
+- **2.0 approach:** A `[hooks.<name>]` command reads the event envelope from stdin and delivers it however you like.
+  There is no built-in `url` delivery yet, so wrap the webhook in a script.
+- **Where:** `[hooks.<name>]` in `autobuild.toml` (or `.autobuild/local.toml` for a personal hook), plus a script in the repository.
+
+```toml
+[hooks.notify]
+command = "./scripts/notify.sh"
+events = ["message.escalations", "briefing.needs_input", "build.merged", "build.aborted"]
+```
+
+```sh
+#!/bin/sh
+# Post one Autobuild event (envelope JSON on stdin) to a chat webhook that accepts {"text": ...}.
+set -eu
+: "${NOTIFY_WEBHOOK_URL:?NOTIFY_WEBHOOK_URL is not set}"
+jq -c '{text: ("*" + .title + "*" + (if .data.body then "\n" + .data.body[0:1500] else "" end))}' |
+  curl -fsS --max-time 20 -H 'Content-Type: application/json' --data-binary @- "$NOTIFY_WEBHOOK_URL"
+```
+
+A desktop notification needs no script:
+
+```toml-local
+[hooks.desktop]
+command = 'notify-send "Autobuild" "$(jq -r .title)"'
+events = ["message.escalations", "briefing.needs_input"]
+```
+
+- Keep the webhook URL in the environment `ab up` runs in, never in committed config; hooks inherit that environment.
+- Exit non-zero when delivery fails (`curl -f`): Autobuild retries the same event with backoff, and posts to `#escalations` if the hook keeps failing.
+- Delivery is at least once, so a chat may occasionally see a duplicate; deduplicate on `seq` if that matters.
+- Omit `events` for the default attention filter (see `config.md`), and check health and the log path with `ab status`.
 
 ## Soft Optimization Loops
 
@@ -230,3 +290,39 @@ ab ticket update <id> --status closed
 - Measure with a harness the candidates do not change, or the comparison is meaningless.
 - If two identical runs disagree by more than the gain you care about, fix the noise before optimizing.
 - An aborted child does not count toward the node's `(landed/total)` progress and does not block the node's final merge.
+
+## Tuning Autonomy and Escalation Thresholds
+
+- **Default behavior:** `ab-director` uses a four-tier escalation ladder (decide silently → decide & log `FYI` → 10-minute time-boxed check-in → hard block), and `ab-planner` / `ab-lead` resolve reversible spec and architecture details from repository docs and established principles.
+- **2.0 approach:** Dial autonomy down (more human oversight, longer or disabled auto-proceed windows, stricter hard-block domains) or up (longer unattended horizons) in skill customizations rather than config flags.
+- **Where:** `ab-director` customizations (and `ab-lead` / `ab-planner` customizations if you want tighter escalation inside builds).
+
+Tighter human oversight (longer window or no auto-proceed, plus domain-specific hard blocks):
+
+```markdown
+- **No auto-proceed.**
+  Never auto-proceed after a timer on `NEEDS YOUR INPUT` items; treat Tier 3 check-ins as Tier 4 hard blocks and wait for a user reply.
+- **Hard-block domains.**
+  Always treat public CLI flag changes, database schema migrations, and auth or permission changes as Tier 4 hard blocks, even when a reversible default exists.
+```
+
+Longer check-in window while keeping time-boxed defaults:
+
+```markdown
+- **Longer check-in window.**
+  Use a 30-minute window (`--in 30m`) instead of 10 minutes for Tier 3 time-boxed check-ins.
+```
+
+Higher autonomy for long unattended runs:
+
+```markdown
+- **Unattended mode.**
+  Treat reversible product and UX judgment calls as Tier 2 (decide & log `FYI`) instead of Tier 3; reserve Tier 3 (10m time-boxed check-in) for medium-risk architectural or API choices.
+```
+
+Time-boxed check-in timers use `#escalations` so fired notices do not clutter `#general`:
+
+```sh
+ab timer set --in 30m --channel escalations --note "Auto-proceed <slug>: <choice> if user has not replied"
+ab timer cancel <id>
+```
