@@ -390,8 +390,8 @@ impl App {
     fn composer_capturing_keys(&self) -> bool {
         (self.focus == FocusPane::DirectorInput
             && !self.tabs_focused
-            && !self.issues_open
-            && !self.feeds_open)
+            && !self.tickets_open
+            && !self.channels_open)
             || self.is_feed_channel_composer_active()
     }
 
@@ -733,7 +733,7 @@ impl App {
             }
             UpdateJobResult::FileFailed(err) => {
                 self.set_notice(
-                    format!("Upgrade ticket failed: {err} (check Issues before retrying)"),
+                    format!("Upgrade ticket failed: {err} (check Tickets before retrying)"),
                     true,
                 );
                 false

@@ -127,8 +127,8 @@ pub fn number_blocks(meta: &mut [RowMeta]) {
 pub enum SelectPane {
     DashboardPinned,
     DashboardChat,
-    IssueMeta(String),
-    IssueBody(String),
+    TicketMeta(String),
+    TicketBody(String),
     FeedView(FeedViewKind),
     FeedPinned(String),
 }

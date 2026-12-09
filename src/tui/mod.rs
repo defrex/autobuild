@@ -37,9 +37,8 @@ use crate::supervisor::{SupervisorLogBuffer, SupervisorLogSink};
 
 use crate::board::Message;
 pub use app::{
-    App, AppAction, BuildStatusInfo, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane,
-    GanttWindow, HitRegions, ScriptEvent, StatusTone, parse_frame_size, parse_input_script,
-    parse_key_sequence,
+    App, AppAction, BuildStatusInfo, BuildTreeRow, ChannelsFocus, FeedItem, FocusPane, GanttWindow,
+    HitRegions, ScriptEvent, StatusTone, parse_frame_size, parse_input_script, parse_key_sequence,
 };
 use clipboard::{IngestJob, IngestWorker};
 use clipboard_copy::{CopyCmd, CopySequencer, CopyWorker};
@@ -970,7 +969,7 @@ mod tests {
         assert!(frame_120.contains("├─T-4 Incremental transcript"));
         assert!(!frame_120.contains("t-102-streaming-log-tailer"));
         assert!(frame_120.contains("Dashboard"));
-        assert!(frame_120.contains("Feeds"));
+        assert!(frame_120.contains("Channels"));
         assert!(frame_120.contains("NEEDS YOUR INPUT"));
         // Unified `#general` frame with `Pinned · HH:MM` on the right and no background working badge.
         assert!(frame_120.contains("┌ #general ─"));
@@ -984,7 +983,7 @@ mod tests {
         assert!(frame_120.contains("╍ blocked ╍"));
         assert!(frame_120.contains("[/]: window"));
 
-        // Scripted keys: `j,Tab` changes build selection and focuses `#general` input; `f` opens Feeds tab.
+        // Scripted keys: `j,Tab` changes build selection and focuses `#general` input; `f` opens the Channels tab.
         let keys = parse_key_sequence("j,Tab").unwrap();
         let frame_80 =
             render_frame_to_string(fixture.repo_root(), 80, 24, &keys, Some("showcase")).unwrap();
@@ -996,8 +995,8 @@ mod tests {
         let frame_modal =
             render_frame_to_string(fixture.repo_root(), 120, 40, &modal_keys, Some("showcase"))
                 .unwrap();
-        assert!(frame_modal.contains("┌ Feeds ─"));
-        assert!(!frame_modal.contains("Feeds ("));
+        assert!(frame_modal.contains("┌ Channels ─"));
+        assert!(!frame_modal.contains("Channels ("));
         assert!(!frame_modal.contains("[*] "));
         assert!(frame_modal.contains("#escalations"));
         assert!(frame_modal.contains("#merges"));
@@ -1035,11 +1034,11 @@ mod tests {
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
-        // Select the first running agent inside the Feeds modal (`@coder:t-102-streaming-log-tailer`).
+        // Select the first running agent inside the Channels tab (`@coder:t-102-streaming-log-tailer`).
         let initial_running = app.active_turn_runs.len();
         assert_eq!(initial_running, 9);
         let active_id = app.active_turn_runs[0].id.clone();
-        app.feeds_open = true;
+        app.channels_open = true;
         app.selected_feed = data::FeedLoadTarget::Agent(active_id.clone());
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
@@ -1098,13 +1097,13 @@ mod tests {
             let initial_running = app.active_turn_runs.len();
             let active_id = app.active_turn_runs[0].id.clone();
 
-            // Open Feed mode and focus the running agent.
+            // Open the Channels tab and focus the running agent.
             app.handle_key(parse_key_sequence("f").unwrap()[0]);
             app.selected_feed = data::FeedLoadTarget::Agent(active_id.clone());
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
 
-            // Finish that turn on the Board and reload while Feed mode is open.
+            // Finish that turn on the Board and reload while the Channels tab is open.
             let mut board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
             board
                 .finish_turn_run(&active_id, Some(0), 9000, None, None)
@@ -1119,16 +1118,16 @@ mod tests {
                     .any(|(t, running)| t.id == active_id && !*running)
             );
 
-            // Switching List <-> View inside Feed mode keeps the finished agent pinned.
+            // Switching List <-> View inside the Channels tab keeps the finished agent pinned.
             app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-            assert_eq!(app.feed_modal_focus, FeedModalFocus::View);
+            assert_eq!(app.channels_focus, ChannelsFocus::View);
             assert!(
                 app.visible_agents()
                     .iter()
                     .any(|(t, running)| t.id == active_id && !*running)
             );
 
-            // Close Feed mode using each supported exit path.
+            // Close the Channels tab using each supported exit path.
             match method {
                 CloseMethod::Esc => {
                     // Esc focuses top-level tabs; Left switches back to Dashboard.
@@ -1162,7 +1161,7 @@ mod tests {
                 }
             }
 
-            assert!(!app.feeds_open);
+            assert!(!app.channels_open);
             assert!(app.pinned_agent_turn.is_none());
             assert_eq!(app.visible_agents().len(), initial_running - 1);
             assert!(!app.visible_agents().iter().any(|(t, _)| t.id == active_id));
@@ -1171,7 +1170,7 @@ mod tests {
                 data::FeedLoadTarget::Channel(_)
             ));
 
-            // Re-opening Feeds (`f`) + snapshot reload must NOT resurrect the finished agent.
+            // Re-opening Channels (`f`) + snapshot reload must NOT resurrect the finished agent.
             app.handle_key(parse_key_sequence("f").unwrap()[0]);
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
@@ -1189,7 +1188,7 @@ mod tests {
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
-        // Open `#build-t-102-streaming-log-tailer` in Feed mode.
+        // Open `#build-t-102-streaming-log-tailer` in the Channels tab.
         let target_slug = "t-102-streaming-log-tailer";
         let target_ch = crate::board::build_channel_id(target_slug);
         app.handle_key(parse_key_sequence("f").unwrap()[0]);
@@ -1198,7 +1197,7 @@ mod tests {
         app.apply_snapshot(snap);
         assert!(app.visible_channels().iter().any(|c| c.id == target_ch));
 
-        // Merge the build on the Board while Feed mode is inspecting its channel.
+        // Merge the build on the Board while the Channels tab is inspecting its channel.
         let mut board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
         board
             .update_build_fields(target_slug, Some("merged"), None, None, None, None)
@@ -1207,33 +1206,33 @@ mod tests {
 
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
-        // Channel stays pinned while Feed mode remains open.
+        // Channel stays pinned while the Channels tab remains open.
         assert!(app.visible_channels().iter().any(|c| c.id == target_ch));
         assert_eq!(
             app.selected_feed,
             data::FeedLoadTarget::Channel(target_ch.clone())
         );
 
-        // Close Feed mode (`Esc` -> `Left`, then `Tab` into Dashboard): finished build channel
+        // Close the Channels tab (`Esc` -> `Left`, then `Tab` into Dashboard): finished build channel
         // drops and `selected_feed` falls back.
         app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
         assert!(app.tabs_focused);
         app.handle_key(parse_key_sequence("Left").unwrap()[0]);
         app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-        assert!(!app.feeds_open);
+        assert!(!app.channels_open);
         assert!(!app.visible_channels().iter().any(|c| c.id == target_ch));
         assert_ne!(
             app.selected_feed,
             data::FeedLoadTarget::Channel(target_ch.clone())
         );
 
-        // Re-opening Feeds (`f`) + reload does NOT resurrect the finished channel.
+        // Re-opening Channels (`f`) + reload does NOT resurrect the finished channel.
         app.handle_key(parse_key_sequence("f").unwrap()[0]);
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
         assert!(!app.visible_channels().iter().any(|c| c.id == target_ch));
 
-        // Close Feeds via `1` and verify an agent finishing while `feeds_open == false` clears stale state.
+        // Close Channels via `1` and verify an agent finishing while `channels_open == false` clears stale state.
         app.handle_key(parse_key_sequence("1").unwrap()[0]);
         let agent_id = app.active_turn_runs[0].id.clone();
         app.selected_feed = data::FeedLoadTarget::Agent(agent_id.clone());
@@ -1290,7 +1289,7 @@ mod tests {
         assert!(rendered.contains("[T-1](ticket:T-1)"), "{rendered}");
 
         // Every Dashboard link rect shows (a prefix of) a ticket label; pick the link to the
-        // `done` ticket, which is outside the Issues sidebar.
+        // `done` ticket, which is outside the Tickets sidebar.
         let done = app
             .tickets
             .iter()
@@ -1332,7 +1331,7 @@ mod tests {
             title_row.contains(&format!("{} {}", done.id, done.title)),
             "{title_row}"
         );
-        assert_eq!(app.pinned_issue_id.as_deref(), Some(done.id.as_str()));
+        assert_eq!(app.pinned_ticket_id.as_deref(), Some(done.id.as_str()));
     }
 
     #[test]
@@ -1408,9 +1407,9 @@ mod tests {
         );
         assert_eq!(app.focus, FocusPane::Builds);
         assert_eq!(app.selected_build_slug.as_deref(), Some(row2_slug.as_str()));
-        assert!(!app.feeds_open);
+        assert!(!app.channels_open);
 
-        // Immediate second click (double-click) opens the Feeds modal to that build's channel.
+        // Immediate second click (double-click) opens the Channels tab to that build's channel.
         let act = app.handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -1421,9 +1420,9 @@ mod tests {
             &hits,
         );
         assert_eq!(act, AppAction::SelectionChanged);
-        assert!(app.feeds_open);
+        assert!(app.channels_open);
 
-        // Re-render full-screen Feed mode and verify clicking `[← Builds]` returns to Build mode.
+        // Re-render full-screen the Channels tab and verify clicking `[← Builds]` returns to Build mode.
         terminal
             .draw(|frame| {
                 hits = ui::render(frame, &app);
@@ -1431,7 +1430,7 @@ mod tests {
             .unwrap();
         let back_rect = hits
             .back_to_builds
-            .expect("back_to_builds pill expected in Feed mode");
+            .expect("back_to_builds pill expected in the Channels tab");
         let act = app.handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -1442,7 +1441,7 @@ mod tests {
             &hits,
         );
         assert_eq!(act, AppAction::SelectionChanged);
-        assert!(!app.feeds_open);
+        assert!(!app.channels_open);
     }
 
     /// `j` presses (comma-terminated, ready for a trailing key) that move the Builds
@@ -1590,8 +1589,8 @@ mod tests {
         app.apply_snapshot(snap);
 
         // Open `#build-t-104-sqlite-wal-checkpoint` and load its build + receipt.
-        app.feeds_open = true;
-        app.feed_modal_focus = FeedModalFocus::List;
+        app.channels_open = true;
+        app.channels_focus = ChannelsFocus::List;
         app.select_channel("build-t-104-sqlite-wal-checkpoint".to_string());
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
@@ -1867,7 +1866,7 @@ mod tests {
 
         let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
         let mut app = App::new(None);
-        app.feeds_open = true;
+        app.channels_open = true;
         app.select_channel(build_ch.clone());
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
@@ -1904,7 +1903,7 @@ mod tests {
 
         // 2. Focus channel View via `Tab` (composer active), then scroll messages via `PageUp`.
         app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-        assert_eq!(app.feed_modal_focus, FeedModalFocus::View);
+        assert_eq!(app.channels_focus, ChannelsFocus::View);
         assert!(app.is_feed_channel_composer_active());
         app.handle_key(parse_key_sequence("PageUp").unwrap()[0]);
         assert!(!app.feed_follow_bottom);
@@ -1980,9 +1979,9 @@ mod tests {
         assert!(rows_back.iter().any(|(_, r)| r.contains("Pinned")));
         assert!(rows_back.iter().any(|(_, r)| r.contains("MSG-24")));
 
-        // 5. Return to Feeds sidebar (`Tab`) so `v` toggles Verify Receipt (hiding Pinned) and restores it.
+        // 5. Return to Channels sidebar (`Tab`) so `v` toggles Verify Receipt (hiding Pinned) and restores it.
         app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-        assert_eq!(app.feed_modal_focus, FeedModalFocus::List);
+        assert_eq!(app.channels_focus, ChannelsFocus::List);
         app.handle_key(parse_key_sequence("v").unwrap()[0]);
         assert!(app.feed_receipt_view);
         let (_, hits_rcpt) = render_test_frame(&mut app, 100, 28);
@@ -2003,14 +2002,14 @@ mod tests {
             "stale loaded_channel_id must not leak pinned_summary"
         );
 
-        // 7. `#general` renders its Pinned briefing in Feeds with full Dashboard parity.
+        // 7. `#general` renders its Pinned briefing in Channels with full Dashboard parity.
         app.select_channel("general".to_string());
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
         let (buf_gen, hits_gen) = render_test_frame(&mut app, 100, 28);
         assert!(
             hits_gen.modal_pinned_pane.is_some(),
-            "#general must show Pinned briefing in Feeds"
+            "#general must show Pinned briefing in Channels"
         );
         let rows_gen = pane_inner_rows(&buf_gen, hits_gen.modal_view.unwrap());
         assert!(rows_gen.iter().any(|(_, r)| r.contains("Pinned")));
@@ -2071,7 +2070,7 @@ mod tests {
 
         let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
         let mut app = App::new(None);
-        app.feeds_open = true;
+        app.channels_open = true;
         app.select_channel(build_ch);
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
@@ -2155,7 +2154,7 @@ mod tests {
 
         let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
         let mut app = App::new(None);
-        app.feeds_open = true;
+        app.channels_open = true;
 
         // 1. Build channel: stacked at 80x24 shows Pinned + messages; tiny height omits Pinned gracefully.
         app.select_channel(build_ch);
@@ -2197,7 +2196,7 @@ mod tests {
         );
 
         // 3. Narrow & extreme tiny terminals: no-panic smoke tests (note: widths < 20 return early
-        //    from `render_feeds_screen` / `render`, verifying graceful no-panic handling).
+        //    from `render_channels_screen` / `render`, verifying graceful no-panic handling).
         for (w, h) in [(80, 24), (40, 8), (20, 8), (12, 8), (10, 6)] {
             let _ = render_test_frame(&mut app, w, h);
         }
@@ -2435,7 +2434,7 @@ mod tests {
                 "PageDown should return `#general` chat to bottom at {w}x{h}:\n{build_back_bottom}"
             );
 
-            // 2. Feed mode: open `#build-t-20-markdown-demo` (Enter on the single build).
+            // 2. Channels tab: open `#build-t-20-markdown-demo` (Enter on the single build).
             app.focus = FocusPane::Builds;
             let act = app.handle_key(parse_key_sequence("Enter").unwrap()[0]);
             assert_eq!(act, AppAction::SelectionChanged);
@@ -2446,7 +2445,7 @@ mod tests {
             app.sync_layout_metrics(&feed_hits);
             assert!(
                 !feed_bottom.contains('\x1b'),
-                "raw ANSI leaked in Feed mode at {w}x{h}:\n{feed_bottom}"
+                "raw ANSI leaked in the Channels tab at {w}x{h}:\n{feed_bottom}"
             );
             assert!(
                 feed_bottom.contains("↳") && feed_bottom.contains("FEED_REPLY_BOTTOM_MARKER"),
@@ -2481,7 +2480,7 @@ mod tests {
             }
 
             // Scroll Feed view to top with PageUp presses (while channel composer is focused) and verify Pinned + top blocks.
-            app.feed_modal_focus = FeedModalFocus::View;
+            app.channels_focus = ChannelsFocus::View;
             let page_up = parse_key_sequence("PageUp").unwrap()[0];
             for _ in 0..20 {
                 app.handle_key(page_up);

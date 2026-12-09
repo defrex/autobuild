@@ -899,7 +899,7 @@ fn c7_main_screen_esc_gap_bracket_zooms_out_without_opening_modal() {
     h.run_until(400);
     assert!(h.app.tabs_focused);
     assert_eq!(h.app.gantt_window, GanttWindow::Minutes(15));
-    assert!(!h.app.feeds_open);
+    assert!(!h.app.channels_open);
 }
 
 // --- C8–C10: paste / Ctrl+V while a reply is in flight (T-57) ----------------------------

@@ -152,7 +152,7 @@ The `## Forge` section also shows the build's `Linked PR` (or `none yet`) and th
 
 Format every ticket reference as an internal ticket link: `[<id>](ticket:<id>)`, or `[<id>: <short title>](ticket:<id>)` when a title helps (e.g. `[PROJ-123](ticket:PROJ-123)`, `[#42](ticket:#42)`, `[PROJ-123: Fix login](ticket:PROJ-123)`).
 Use it in channel messages, `#general` Briefing items (`NEEDS YOUR INPUT` / `FYI`), and ticket bodies.
-Mission Control renders these links as clickable and opens the ticket in its Issues view; a bare `PROJ-123` or `#42` is not linked.
+Mission Control renders these links as clickable and opens the ticket in its Tickets view; a bare `PROJ-123` or `#42` is not linked.
 
 ## Check for Newer Messages Before Irreversible Actions
 
