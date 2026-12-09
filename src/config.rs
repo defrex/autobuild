@@ -33,6 +33,8 @@ pub struct Config {
     pub roles: BTreeMap<String, RoleConfig>,
     /// `[hooks.<name>]` command hooks (runtime.md §1 "Command hooks").
     pub hooks: BTreeMap<String, HookConfig>,
+    /// `[updates]` GitHub Releases update checker (runtime.md §1 "Update checker", ADR 021).
+    pub updates: UpdatesConfig,
 }
 
 impl Default for Config {
@@ -73,6 +75,7 @@ impl Default for Config {
             verify: VerifyConfig::default(),
             roles,
             hooks: BTreeMap::new(),
+            updates: UpdatesConfig::default(),
         }
     }
 }
@@ -291,6 +294,32 @@ impl Default for RuntimeConfig {
     }
 }
 
+/// Default `[updates].check_interval_seconds` (6 hours).
+pub const DEFAULT_UPDATE_CHECK_INTERVAL_SECONDS: u64 = 21_600;
+/// Minimum non-zero `[updates].check_interval_seconds` (5 minutes).
+pub const MIN_UPDATE_CHECK_INTERVAL_SECONDS: u64 = 300;
+/// Maximum `[updates].check_interval_seconds` (7 days).
+pub const MAX_UPDATE_CHECK_INTERVAL_SECONDS: u64 = 604_800;
+
+/// `[updates]`: the periodic GitHub Releases update checker (runtime.md §1 "Update checker").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    /// Check for newer Autobuild releases (default `true`).
+    pub check: bool,
+    /// Seconds between re-checks; `0` checks once at startup only.
+    pub check_interval_seconds: u64,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            check: true,
+            check_interval_seconds: DEFAULT_UPDATE_CHECK_INTERVAL_SECONDS,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
@@ -437,7 +466,9 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "verify",
     "roles",
     "hooks",
+    "updates",
 ];
+const KNOWN_UPDATES_KEYS: &[&str] = &["check", "check_interval_seconds"];
 const KNOWN_HOOK_KEYS: &[&str] = &["command", "events", "timeout_seconds", "enabled"];
 const KNOWN_DIRECTOR_KEYS: &[&str] = &[
     "mode",
@@ -779,6 +810,17 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                     push_unique_warning(&mut warnings, &mut seen, msg);
                 }
             }
+            "updates" => {
+                for (subkey, _) in sorted_table_entries(section) {
+                    if !KNOWN_UPDATES_KEYS.contains(&subkey) {
+                        push_unique_warning(
+                            &mut warnings,
+                            &mut seen,
+                            format!("unknown key `updates.{subkey}` in {file}"),
+                        );
+                    }
+                }
+            }
             "commands" => {
                 for (subkey, _) in sorted_table_entries(section) {
                     if !KNOWN_COMMANDS_KEYS.contains(&subkey) {
@@ -1068,6 +1110,8 @@ const CONFIG_KEY_RULES: &[KeyRule] = &[
     key_rule!(Local, "hooks", *, "events"),
     key_rule!(Local, "hooks", *, "timeout_seconds"),
     key_rule!(Local, "hooks", *, "enabled"),
+    key_rule!(Local, "updates", "check"),
+    key_rule!(Local, "updates", "check_interval_seconds"),
 ];
 
 /// 1.x migration hints for rejected local keys, matched by segment prefix (descendants inherit
@@ -1742,6 +1786,15 @@ impl Config {
                 self.tickets.poll_interval_seconds
             );
         }
+        let interval = self.updates.check_interval_seconds;
+        if interval != 0
+            && !(MIN_UPDATE_CHECK_INTERVAL_SECONDS..=MAX_UPDATE_CHECK_INTERVAL_SECONDS)
+                .contains(&interval)
+        {
+            bail!(
+                "{file}: updates.check_interval_seconds must be 0 or in {MIN_UPDATE_CHECK_INTERVAL_SECONDS}..={MAX_UPDATE_CHECK_INTERVAL_SECONDS} (0 disables periodic re-checks)"
+            );
+        }
         self.validate_forge(file)?;
         self.validate_hooks(file)?;
 
@@ -2309,6 +2362,10 @@ mod tests {
                     enabled: true,
                 },
             )]),
+            updates: UpdatesConfig {
+                check: false,
+                check_interval_seconds: 3600,
+            },
         };
         let serialized = toml::to_string(&full).expect("serialize full Config");
         assert_eq!(
@@ -3267,6 +3324,10 @@ health_check_interval_seconds = 60
                     enabled: false,
                 },
             )]),
+            updates: UpdatesConfig {
+                check: false,
+                check_interval_seconds: 300,
+            },
         }
     }
 
@@ -3538,6 +3599,7 @@ runner = "codex"
             "ui.tui",
             "roles.<name>.{runner,model,args}",
             "forge.poll_interval_seconds",
+            "updates.{check,check_interval_seconds}",
         ] {
             assert!(line.contains(must), "{must} not in {line}");
         }
@@ -4118,5 +4180,92 @@ enabled = true
             .unwrap_err()
         );
         assert!(err.starts_with("autobuild.toml: hooks.n.command"), "{err}");
+    }
+
+    // ---- `[updates]` ------------------------------------------------------------------------
+
+    #[test]
+    fn updates_defaults_and_base_load() {
+        let cfg = parse_cfg("base_branch = \"main\"\n").unwrap();
+        assert_eq!(cfg.updates, UpdatesConfig::default());
+        assert!(cfg.updates.check);
+        assert_eq!(
+            cfg.updates.check_interval_seconds,
+            DEFAULT_UPDATE_CHECK_INTERVAL_SECONDS
+        );
+        assert_eq!(Config::default().updates, UpdatesConfig::default());
+
+        let raw = "[updates]\ncheck = false\ncheck_interval_seconds = 3600\n";
+        let cfg = parse_cfg(raw).unwrap();
+        assert_eq!(
+            cfg.updates,
+            UpdatesConfig {
+                check: false,
+                check_interval_seconds: 3600
+            }
+        );
+        assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn updates_local_override_allowed() {
+        let cfg = load_layers(
+            Some("[updates]\ncheck_interval_seconds = 3600\n"),
+            Some("[updates]\ncheck = false\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.updates,
+            UpdatesConfig {
+                check: false,
+                check_interval_seconds: 3600
+            }
+        );
+        let cfg = load_layers(None, Some("[updates]\ncheck_interval_seconds = 0\n")).unwrap();
+        assert!(cfg.updates.check);
+        assert_eq!(cfg.updates.check_interval_seconds, 0);
+    }
+
+    #[test]
+    fn updates_interval_bounds() {
+        for ok in [0, 300, 604_800] {
+            let raw = format!("[updates]\ncheck_interval_seconds = {ok}\n");
+            let cfg = parse_cfg(&raw).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
+            assert_eq!(cfg.updates.check_interval_seconds, ok);
+        }
+        for bad in [1, 299, 604_801] {
+            let raw = format!("[updates]\ncheck_interval_seconds = {bad}\n");
+            let err = format!("{:#}", parse_cfg(&raw).unwrap_err());
+            assert!(
+                err.contains(
+                    "autobuild.toml: updates.check_interval_seconds must be 0 or in 300..=604800 (0 disables periodic re-checks)"
+                ),
+                "{bad}: {err}"
+            );
+            let err = local_err(None, &raw);
+            assert!(
+                err.starts_with(
+                    ".autobuild/local.toml: updates.check_interval_seconds must be 0 or in 300..=604800"
+                ),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn updates_unknown_key_warns_in_base_and_rejects_in_local() {
+        let raw = "[updates]\nfoo = 1\n";
+        assert_eq!(
+            config_warnings_from_bytes(raw.as_bytes()),
+            vec!["unknown key `updates.foo` in autobuild.toml".to_string()]
+        );
+        parse_cfg(raw).expect("an unknown base key only warns");
+        let err = local_err(None, raw);
+        assert!(
+            err.contains(
+                ".autobuild/local.toml: `updates.foo` is not a setting .autobuild/local.toml accepts"
+            ),
+            "{err}"
+        );
     }
 }
