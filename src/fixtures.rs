@@ -1248,7 +1248,7 @@ fn populate_showcase(
 
     // --- 9. Internal ticket links (`[label](ticket:<id>)`) across every surface ---
     // Created last so the ids of the tickets above stay stable.
-    populate_ticket_links(board, svc, &t_integ, &t100, &t102, &t103, &t104, &t105)?;
+    populate_ticket_links(board, svc, now, &t_integ, &t100, &t102, &t103, &t104, &t105)?;
 
     // Calibrate `user` read cursors so `#general` and `#intake` are caught up while
     // `#escalations` (with @user mention), `#merges` (ready build), `#build-t-102` (live coding),
@@ -1288,6 +1288,7 @@ fn populate_showcase(
 fn populate_ticket_links(
     board: &mut Board,
     svc: &Service,
+    now: DateTime<Utc>,
     t_integ: &Ticket,
     t100: &Ticket,
     t102: &Ticket,
@@ -1325,6 +1326,8 @@ fn populate_ticket_links(
         None,
     )?;
 
+    // A Briefing FYI stamped with a `time:` link, rendered in the Board's display zone.
+    let held = now - ChronoDuration::minutes(47);
     board.set_pinned_summary(
         "general",
         &format!(
@@ -1334,6 +1337,7 @@ fn populate_ticket_links(
              FYI\n\
              - [{t100_id}: {t100_title}](ticket:{t100_id}) landed cleanly on integration branch {integ_link} (1/3).\n\
              - {t104_link} passed `ab verify`, code review & acceptance; waiting on merge window.\n\
+             - [{held_label}](time:{held_at}) Held t-104 merge until the integration restack finished.\n\
              - Delivery logging already shipped in {done_link}. Link syntax stays literal in code, e.g. `[T-1](ticket:T-1)`:\n\
              \n\
              ```markdown\n\
@@ -1344,6 +1348,8 @@ fn populate_ticket_links(
             t100_title = t100.title,
             integ_link = link(t_integ),
             t104_link = link(t104),
+            held_label = held.format("%m-%d %H:%MZ"),
+            held_at = held.format("%Y-%m-%dT%H:%MZ"),
             done_link = link(&t_done),
         ),
     )?;
@@ -2449,6 +2455,7 @@ mod tests {
             briefing.contains(&done_link) && briefing.contains("```"),
             "{briefing}"
         );
+        assert!(briefing.contains("](time:"), "{briefing}");
         let ready = &ready_tickets[0];
         assert!(ready.body.contains(&done_link), "{}", ready.body);
         assert!(
@@ -2637,6 +2644,8 @@ mod tests {
         let utc = render();
         assert!(utc.contains("Pinned · 12:00"), "{utc}");
         assert!(utc.contains("11:46 director"), "{utc}");
+        assert!(utc.contains("01-15 11:13 Held t-104 merge"), "{utc}");
+        assert!(!utc.contains("(time:"), "{utc}");
 
         let mut board = Board::open(&board_db_path(ws.repo_root())).unwrap();
         let tz = board.display_timezone().unwrap();
@@ -2653,6 +2662,8 @@ mod tests {
         assert!(ist.contains("Pinned · 17:30"), "{ist}");
         assert!(ist.contains("17:16 director"), "{ist}");
         assert!(!ist.contains("11:46 director"), "{ist}");
+        assert!(ist.contains("01-15 16:43 Held t-104 merge"), "{ist}");
+        assert!(!ist.contains("01-15 11:13 Held"), "{ist}");
     }
 
     #[test]

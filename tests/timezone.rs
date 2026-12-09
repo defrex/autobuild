@@ -319,7 +319,11 @@ fn agent_facing_output_is_byte_identical_across_host_tz_and_zone_changes() {
     ab_ok(
         &root,
         &[("AB_ACTOR", "director")],
-        &["briefing", "set", "FYI: stable (2026-12-09T12:00:00Z)"],
+        &[
+            "briefing",
+            "set",
+            "FYI\n- [12-09 12:00Z](time:2026-12-09T12:00Z) stable",
+        ],
     );
     ab_ok(
         &root,
@@ -356,6 +360,75 @@ fn agent_facing_output_is_byte_identical_across_host_tz_and_zone_changes() {
     ab_ok(&root, &[], &["timezone", "set", "Asia/Kolkata"]);
     assert_eq!(snapshot("UTC"), base);
     assert_eq!(snapshot("America/Toronto"), base);
+}
+
+/// Replaces the `HH:MM` after each `marker` (the clock-derived Briefing header time) with `<T>`.
+fn mask_header_time(frame: &str, marker: &str) -> String {
+    let mut out = String::with_capacity(frame.len());
+    let mut rest = frame;
+    while let Some(idx) = rest.find(marker) {
+        let after = idx + marker.len();
+        out.push_str(&rest[..after]);
+        let tail = &rest[after..];
+        let is_hhmm = tail.len() >= 5
+            && tail.as_bytes()[2] == b':'
+            && tail[..5]
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| i == 2 || b.is_ascii_digit());
+        if is_hhmm {
+            out.push_str("<T>");
+            rest = &tail[5..];
+        } else {
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// #1597: a Briefing FYI's `time:` link renders in the stored display zone, independent of the
+/// host `TZ`, while `ab briefing show` keeps the stored UTC text.
+#[test]
+fn real_board_briefing_time_link_follows_the_stored_zone() {
+    let (_dir, root) = init_repo();
+    let fyi = "[12-09 16:01Z](time:2026-12-09T16:01Z)";
+    ab_ok(
+        &root,
+        &[("AB_ACTOR", "director")],
+        &["briefing", "set", &format!("FYI\n- {fyi} tz probe fyi")],
+    );
+    let show = || ab_ok(&root, &[("AB_ACTOR", "director")], &["briefing", "show"]);
+    let shown = show();
+    assert!(shown.contains(fyi), "{shown}");
+
+    let dump = |tz: &str| ab_ok(&root, &[("TZ", tz)], &["ui", "--dump-frame", "160x40"]);
+    let host_utc = dump("UTC");
+    assert!(host_utc.contains("12-09 16:01 tz probe fyi"), "{host_utc}");
+    assert!(!host_utc.contains("(time:"), "{host_utc}");
+    assert_eq!(dump("Asia/Tokyo"), host_utc);
+
+    ab_ok(&root, &[], &["timezone", "set", "Asia/Kolkata"]);
+    let kolkata = dump("UTC");
+    assert!(kolkata.contains("12-09 21:31 tz probe fyi"), "{kolkata}");
+    assert!(!kolkata.contains("16:01"), "{kolkata}");
+
+    ab_ok(&root, &[], &["timezone", "set", "America/Toronto"]);
+    let toronto = dump("Asia/Tokyo");
+    assert!(toronto.contains("12-09 11:01 tz probe fyi"), "{toronto}");
+    assert!(!toronto.contains("16:01"), "{toronto}");
+
+    // Only the FYI time and the clock-derived Briefing header time differ between zones.
+    let normalize = |frame: &str, fyi_row: &str| {
+        let masked = mask_header_time(frame, "Pinned · ");
+        mask_header_time(&masked, "Updated ").replace(fyi_row, "<FYI>")
+    };
+    assert_eq!(
+        normalize(&kolkata, "12-09 21:31 tz probe fyi"),
+        normalize(&toronto, "12-09 11:01 tz probe fyi")
+    );
+
+    assert_eq!(show(), shown);
 }
 
 /// The reactive Director's fresh prompt carries the stored zone and the current local time right
