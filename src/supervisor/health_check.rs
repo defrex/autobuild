@@ -37,6 +37,51 @@ impl BuildHealth {
     }
 }
 
+/// Restart state for the health-check `Restart ready` line (ADR 021 §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartLine {
+    pub running: String,
+    /// Newer on-disk version; `None` when only a request is pending.
+    pub on_disk: Option<String>,
+    pub pending_mode: Option<crate::board::restart::RestartMode>,
+}
+
+impl RestartLine {
+    /// `None` unless a newer version is on disk or a restart request is pending.
+    pub fn from_board(board: &Board) -> Option<Self> {
+        let rt = board.supervisor_runtime().ok().flatten();
+        let req = board.restart_request().ok().flatten();
+        let on_disk = rt
+            .as_ref()
+            .and_then(|r| r.restart_ready())
+            .map(str::to_string);
+        if on_disk.is_none() && req.is_none() {
+            return None;
+        }
+        Some(Self {
+            running: rt
+                .map(|r| r.running_version)
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+            on_disk,
+            pending_mode: req.map(|r| r.mode),
+        })
+    }
+
+    pub fn render(&self) -> String {
+        match (&self.on_disk, self.pending_mode) {
+            (Some(on_disk), Some(mode)) => format!(
+                "Restart ready: running {}, {on_disk} on disk; restart pending ({mode})",
+                self.running
+            ),
+            (Some(on_disk), None) => {
+                format!("Restart ready: running {}, {on_disk} on disk", self.running)
+            }
+            (None, Some(mode)) => format!("Restart pending ({mode})"),
+            (None, None) => String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthCheckSnapshot {
     /// Non-terminal builds (`active|waiting|blocked|ready_to_merge`).
@@ -48,6 +93,8 @@ pub struct HealthCheckSnapshot {
     pub builds: Vec<BuildHealth>,
     /// Every claimed wake is a health check (no other trigger this turn).
     pub only_trigger: bool,
+    /// A newer `ab` on disk or a pending restart (ADR 021 §4).
+    pub restart: Option<RestartLine>,
 }
 
 /// Reads the health-check snapshot for a Director turn that claimed `claimed` wakes.
@@ -79,6 +126,7 @@ pub fn build_health_check_snapshot(
         queue: board.list_promotable_ready_tickets(scope)?,
         builds,
         only_trigger: claimed.iter().all(|w| w.reason == HEALTH_CHECK_REASON),
+        restart: RestartLine::from_board(board),
     })
 }
 
@@ -163,6 +211,10 @@ pub fn format_health_check_section(snap: &HealthCheckSnapshot, now: DateTime<Utc
         "Capacity: {} non-terminal builds / {} (max_concurrent_turns) — room for {room}\n",
         snap.capacity_used, snap.capacity_total
     ));
+    if let Some(line) = &snap.restart {
+        out.push_str(&line.render());
+        out.push('\n');
+    }
 
     out.push_str("### Unblocked Ready Tickets (promotion order)\n");
     if snap.queue.is_empty() {

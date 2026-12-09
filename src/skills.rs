@@ -818,6 +818,7 @@ mod tests {
                 queue: vec![],
                 builds: vec![],
                 only_trigger: true,
+                restart: None,
             },
             chrono::Utc::now(),
         );

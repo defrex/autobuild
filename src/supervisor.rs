@@ -2053,6 +2053,13 @@ impl Supervisor {
             chrono::Utc::now(),
         );
 
+        // One `## Restart Ready` snapshot (ADR 021 §4) feeds both prompt variants. A read error
+        // omits it rather than blocking the Director turn.
+        let restart_section = crate::runner::format_restart_section(
+            board.supervisor_runtime().ok().flatten().as_ref(),
+            board.restart_request().ok().flatten().as_ref(),
+        );
+
         let config_runner = self.config.resolve_role("director");
         let runner_cfg = board
             .preview_effective_runner(&RunnerTarget::director(), &config_runner)?
@@ -2116,6 +2123,9 @@ impl Supervisor {
                 }
                 push_prompt_section(&mut prompt, &format_pending_timers_section(&pending_timers));
                 push_prompt_section(&mut prompt, &display_tz_section);
+                if let Some(section) = &restart_section {
+                    push_prompt_section(&mut prompt, section);
+                }
                 Some((prompt, delivery, plan))
             }
             _ => None,
@@ -2155,6 +2165,9 @@ impl Supervisor {
                 &pending_timers,
                 Some(&display_tz_section),
             )?;
+            if let Some(section) = &restart_section {
+                push_prompt_section(&mut prompt, section);
+            }
             prompt.push_str(&fresh_notices);
             Ok::<_, anyhow::Error>(prompt)
         })();

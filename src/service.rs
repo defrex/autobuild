@@ -127,7 +127,26 @@ pub struct StatusResponse {
     pub director_fallback_hold: Option<DirectorFallbackHold>,
     /// Every configured `[hooks.<name>]`, enabled or disabled (runtime.md §1 "Command hooks").
     pub hooks: Vec<crate::hooks::status::HookStatus>,
+    /// The running `ab up` version and any newer on-disk version (ADR 021 §4).
+    pub supervisor_runtime: Option<crate::board::restart::SupervisorRuntime>,
+    /// A pending `ab restart` request (ADR 021 §4).
+    pub restart_request: Option<crate::board::restart::RestartRequest>,
 }
+
+/// `ab restart [--json]` output.
+#[derive(Debug, Clone, Serialize)]
+pub struct RestartResponse {
+    /// `requested`, `cancelled` or `none_pending`.
+    pub action: String,
+    /// The request written (`requested`) or removed (`cancelled`).
+    pub request: Option<crate::board::restart::RestartRequest>,
+    /// The request a new one replaced.
+    pub previous: Option<crate::board::restart::RestartRequest>,
+    pub supervisor_runtime: Option<crate::board::restart::SupervisorRuntime>,
+}
+
+/// Default `ab restart --reason`.
+pub const DEFAULT_RESTART_REASON: &str = "manual restart";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct InboxChannel {
@@ -825,6 +844,8 @@ impl Service {
             board.latest_event_id()?,
             &self.repo_root,
         );
+        let supervisor_runtime = board.supervisor_runtime()?;
+        let restart_request = board.restart_request()?;
 
         Ok(StatusResponse {
             repo_root: self.repo_root.display().to_string(),
@@ -840,6 +861,55 @@ impl Service {
             spawn_runner_overrides,
             director_fallback_hold,
             hooks,
+            supervisor_runtime,
+            restart_request,
+        })
+    }
+
+    /// `ab restart [--now] [--cancel] [--reason]` (ADR 021 §4): Director / User only. Writes a
+    /// `restart_request` stamped with the running supervisor's lease holder; refuses when no
+    /// `ab up` supervisor is running, except for `--cancel`.
+    pub fn restart(
+        &self,
+        now: bool,
+        cancel: bool,
+        reason: Option<&str>,
+    ) -> Result<RestartResponse> {
+        use crate::board::restart::RestartMode;
+        self.require_director_or_user("restart the supervisor")?;
+        let mut board = self.open_board()?;
+        let supervisor_runtime = board.supervisor_runtime()?;
+        if cancel {
+            let removed = board.cancel_restart_request()?;
+            return Ok(RestartResponse {
+                action: if removed.is_some() {
+                    "cancelled"
+                } else {
+                    "none_pending"
+                }
+                .to_string(),
+                request: removed,
+                previous: None,
+                supervisor_runtime,
+            });
+        }
+        let mode = if now {
+            RestartMode::Now
+        } else {
+            RestartMode::WhenIdle
+        };
+        let reason = reason
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or(DEFAULT_RESTART_REASON);
+        let Some((request, previous)) = board.request_restart(mode, &self.actor, reason)? else {
+            bail!("no `ab up` supervisor is running (nothing to restart)");
+        };
+        Ok(RestartResponse {
+            action: "requested".to_string(),
+            request: Some(request),
+            previous,
+            supervisor_runtime,
         })
     }
 

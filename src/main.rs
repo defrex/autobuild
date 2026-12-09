@@ -133,6 +133,50 @@ fn print_skills_check(report: &autobuild::skill_upgrade::CheckReport) {
     }
 }
 
+/// `ab status` restart lines (ADR 021 §4): `Restart ready: …` and/or `Restart pending …`.
+fn format_restart_status_lines(
+    rt: Option<&autobuild::board::restart::SupervisorRuntime>,
+    req: Option<&autobuild::board::restart::RestartRequest>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(rt) = rt
+        && let Some(on_disk) = rt.restart_ready()
+    {
+        out.push(format!(
+            "Restart ready: running {} → {on_disk} on disk",
+            rt.running_version
+        ));
+    }
+    if let Some(req) = req {
+        out.push(format!(
+            "Restart pending ({}) by {} at {}: {}",
+            req.mode, req.requested_by, req.requested_at, req.reason
+        ));
+    }
+    out
+}
+
+/// Plain-text `ab restart` output.
+fn format_restart_text(res: &autobuild::service::RestartResponse) -> String {
+    match (res.action.as_str(), &res.request) {
+        ("requested", Some(req)) => {
+            let pid = autobuild::supervisor::lifecycle::SupervisorHolder::parse(&req.incarnation)
+                .map(|h| h.pid.to_string())
+                .unwrap_or_else(|| req.incarnation.clone());
+            let superseded = match &res.previous {
+                Some(prev) => format!("; superseded pending {} request", prev.mode),
+                None => String::new(),
+            };
+            format!(
+                "Restart requested ({}) for supervisor pid {pid}: {}{superseded}\n",
+                req.mode, req.reason
+            )
+        }
+        ("cancelled", _) => "Restart request cancelled\n".to_string(),
+        _ => "No restart request pending\n".to_string(),
+    }
+}
+
 /// Plain-text `ab timezone` output.
 fn format_timezone_text(res: &autobuild::service::TimezoneResponse) -> String {
     use autobuild::timezone::ZoneSource;
@@ -748,6 +792,12 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     "Autobuild 2.0 | repo={} | base={} | director={}",
                     res.repo_root, res.base_branch, res.director_mode
                 );
+                for line in format_restart_status_lines(
+                    res.supervisor_runtime.as_ref(),
+                    res.restart_request.as_ref(),
+                ) {
+                    println!("{line}");
+                }
                 println!("\nBuilds ({}):", res.builds.len());
                 if res.builds.is_empty() {
                     println!("  (none)");
@@ -1416,6 +1466,19 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 print_json(&res)?;
             } else {
                 print!("{}", format_timezone_text(&res));
+            }
+        }
+
+        Commands::Restart {
+            now,
+            cancel,
+            reason,
+        } => {
+            let res = svc.restart(now, cancel, reason.as_deref())?;
+            if cli_json {
+                print_json(&res)?;
+            } else {
+                print!("{}", format_restart_text(&res));
             }
         }
 
@@ -2124,6 +2187,60 @@ mod tests {
         assert_eq!(
             cursor, newest,
             "--last 0 still follows after the newest message"
+        );
+    }
+
+    #[test]
+    fn restart_status_and_response_text() {
+        use autobuild::board::restart::{RestartMode, RestartRequest, SupervisorRuntime};
+        use autobuild::service::RestartResponse;
+        let holder = autobuild::supervisor::lifecycle::SupervisorHolder::current().encode();
+        let req = |mode| RestartRequest {
+            v: 1,
+            incarnation: holder.clone(),
+            mode,
+            requested_by: "user".into(),
+            reason: "manual restart".into(),
+            requested_at: "2026-12-09T00:00:00Z".into(),
+        };
+        let ready = SupervisorRuntime::new(&holder, "1.0.0", Some("1.1.0".into()));
+        let idle = SupervisorRuntime::new(&holder, "1.0.0", None);
+        assert!(format_restart_status_lines(Some(&idle), None).is_empty());
+        assert_eq!(
+            format_restart_status_lines(Some(&ready), Some(&req(RestartMode::Now))),
+            vec![
+                "Restart ready: running 1.0.0 → 1.1.0 on disk".to_string(),
+                "Restart pending (now) by user at 2026-12-09T00:00:00Z: manual restart".to_string(),
+            ]
+        );
+        let res = |action: &str, request, previous| RestartResponse {
+            action: action.into(),
+            request,
+            previous,
+            supervisor_runtime: None,
+        };
+        let pid = std::process::id();
+        assert_eq!(
+            format_restart_text(&res("requested", Some(req(RestartMode::WhenIdle)), None)),
+            format!("Restart requested (when_idle) for supervisor pid {pid}: manual restart\n")
+        );
+        assert_eq!(
+            format_restart_text(&res(
+                "requested",
+                Some(req(RestartMode::Now)),
+                Some(req(RestartMode::WhenIdle))
+            )),
+            format!(
+                "Restart requested (now) for supervisor pid {pid}: manual restart; superseded pending when_idle request\n"
+            )
+        );
+        assert_eq!(
+            format_restart_text(&res("cancelled", Some(req(RestartMode::Now)), None)),
+            "Restart request cancelled\n"
+        );
+        assert_eq!(
+            format_restart_text(&res("none_pending", None, None)),
+            "No restart request pending\n"
         );
     }
 }

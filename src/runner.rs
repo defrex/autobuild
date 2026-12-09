@@ -2201,6 +2201,32 @@ pub fn format_display_timezone_section(
     )
 }
 
+/// The Director's `## Restart Ready` section (ADR 021 §4): shown while a newer `ab` is on disk
+/// or a restart request is pending; `None` otherwise.
+pub fn format_restart_section(
+    rt: Option<&crate::board::restart::SupervisorRuntime>,
+    req: Option<&crate::board::restart::RestartRequest>,
+) -> Option<String> {
+    let ready = rt.and_then(|rt| rt.restart_ready().map(|v| (rt.running_version.as_str(), v)));
+    if ready.is_none() && req.is_none() {
+        return None;
+    }
+    let mut out = String::from("## Restart Ready\n");
+    if let Some((running, on_disk)) = ready {
+        out.push_str(&format!(
+            "`ab up` is running {running}, and {on_disk} is installed on disk. Follow your skill's restart guidance (e.g. `ab restart --reason \"upgraded to {on_disk}\"` once quiet).\n"
+        ));
+    }
+    if let Some(req) = req {
+        out.push_str(&format!(
+            "A {} restart is already pending (requested by `{}`: {}); do not request another.\n",
+            req.mode, req.requested_by, req.reason
+        ));
+    }
+    out.truncate(out.trim_end().len());
+    Some(out)
+}
+
 /// The interactive Director's `- Display timezone:` Live Session Context bullet (#1599).
 pub fn format_display_timezone_bullet(
     dt: &crate::timezone::DisplayTimezone,
@@ -5310,6 +5336,46 @@ echo "OK:${{#p_arg}}"
         let unset =
             format_display_timezone_section(&crate::timezone::DisplayTimezone::unset(), now);
         assert!(unset.contains("`UTC` (unset)"), "{unset}");
+    }
+
+    #[test]
+    fn restart_section_only_when_ready_or_pending() {
+        use crate::board::restart::{RestartMode, RestartRequest, SupervisorRuntime};
+        let rt = |on_disk: Option<&str>| {
+            SupervisorRuntime::new("h", "2.0.0-beta.3", on_disk.map(str::to_string))
+        };
+        let req = RestartRequest {
+            v: 1,
+            incarnation: "h".into(),
+            mode: RestartMode::WhenIdle,
+            requested_by: "director".into(),
+            reason: "upgraded to 2.0.0".into(),
+            requested_at: "2026-12-09T00:00:00Z".into(),
+        };
+        assert_eq!(format_restart_section(None, None), None);
+        assert_eq!(format_restart_section(Some(&rt(None)), None), None);
+        assert_eq!(
+            format_restart_section(Some(&rt(Some("2.0.0-beta.3"))), None),
+            None
+        );
+        let ready = format_restart_section(Some(&rt(Some("2.0.0"))), None).unwrap();
+        assert_eq!(
+            ready,
+            "## Restart Ready\n`ab up` is running 2.0.0-beta.3, and 2.0.0 is installed on disk. Follow your skill's restart guidance (e.g. `ab restart --reason \"upgraded to 2.0.0\"` once quiet)."
+        );
+        let both = format_restart_section(Some(&rt(Some("2.0.0"))), Some(&req)).unwrap();
+        assert!(both.starts_with(&ready), "{both}");
+        assert!(
+            both.ends_with(
+                "\nA when_idle restart is already pending (requested by `director`: upgraded to 2.0.0); do not request another."
+            ),
+            "{both}"
+        );
+        let pending = format_restart_section(None, Some(&req)).unwrap();
+        assert!(
+            pending.starts_with("## Restart Ready\nA when_idle restart"),
+            "{pending}"
+        );
     }
 
     #[test]

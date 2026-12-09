@@ -43,6 +43,7 @@ fn snap(queue: Vec<Ticket>, builds: Vec<BuildHealth>, only_trigger: bool) -> Hea
         queue,
         builds,
         only_trigger,
+        restart: None,
     }
 }
 
@@ -261,4 +262,72 @@ fn snapshot_reads_board_and_marks_only_trigger() {
     assert!(s.builds[0].is_orphaned());
     let mixed = build_health_check_snapshot(&board, &cfg, &[hc, msg]).unwrap();
     assert!(!mixed.only_trigger);
+}
+
+#[test]
+fn restart_line_follows_capacity() {
+    use crate::board::restart::RestartMode;
+    let mut s = snap(vec![], vec![], true);
+    assert!(!format_health_check_section(&s, now()).contains("Restart"));
+    s.restart = Some(RestartLine {
+        running: "2.0.0-beta.3".into(),
+        on_disk: Some("2.0.0".into()),
+        pending_mode: None,
+    });
+    let out = format_health_check_section(&s, now());
+    assert!(
+        out.contains(
+            "room for 4\nRestart ready: running 2.0.0-beta.3, 2.0.0 on disk\n### Unblocked"
+        ),
+        "{out}"
+    );
+    s.restart.as_mut().unwrap().pending_mode = Some(RestartMode::WhenIdle);
+    let out = format_health_check_section(&s, now());
+    assert!(
+        out.contains(
+            "Restart ready: running 2.0.0-beta.3, 2.0.0 on disk; restart pending (when_idle)\n"
+        ),
+        "{out}"
+    );
+    s.restart.as_mut().unwrap().on_disk = None;
+    let out = format_health_check_section(&s, now());
+    assert!(
+        out.contains("room for 4\nRestart pending (when_idle)\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn restart_line_reads_the_board() {
+    use crate::board::restart::{RESTART_REQUEST_KEY, SUPERVISOR_RUNTIME_KEY};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut b = Board::open_and_init(&tmp.path().join("board.db")).unwrap();
+    assert_eq!(RestartLine::from_board(&b), None);
+    b.set_setting(
+        SUPERVISOR_RUNTIME_KEY,
+        r#"{"v":1,"holder":"h","running_version":"1.0.0","on_disk_version":"1.0.0","checked_at":"x"}"#,
+        "user",
+    )
+    .unwrap();
+    assert_eq!(
+        RestartLine::from_board(&b),
+        None,
+        "equal versions are not ready"
+    );
+    b.set_setting(
+        SUPERVISOR_RUNTIME_KEY,
+        r#"{"v":1,"holder":"h","running_version":"1.0.0","on_disk_version":"1.1.0","checked_at":"x"}"#,
+        "user",
+    )
+    .unwrap();
+    b.set_setting(
+        RESTART_REQUEST_KEY,
+        r#"{"v":1,"incarnation":"h","mode":"now","requested_by":"user","reason":"r","requested_at":"x"}"#,
+        "user",
+    )
+    .unwrap();
+    assert_eq!(
+        RestartLine::from_board(&b).unwrap().render(),
+        "Restart ready: running 1.0.0, 1.1.0 on disk; restart pending (now)"
+    );
 }
