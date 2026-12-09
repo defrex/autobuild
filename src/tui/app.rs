@@ -415,7 +415,7 @@ pub struct App {
     /// The Board's stored display timezone; UTC until the first snapshot.
     pub display_tz: chrono_tz::Tz,
 
-    // Loaded modal feed content (when `feeds_open` is true)
+    // Loaded Feeds tab content (when `feeds_open` is true)
     pub loaded_channel_id: Option<String>,
     pub loaded_channel_pinned_summary: Option<String>,
     pub loaded_channel_messages: Vec<Message>,
@@ -446,7 +446,7 @@ pub struct App {
     pub director_chat_max_scroll: u16,
     pub director_chat_follow_bottom: bool,
 
-    // Modal Feeds inspector state (`f` or `Enter` on a build)
+    // Feeds tab state (`f` or `Enter` on a build, or the top-level `Feeds` tab)
     pub feeds_open: bool,
     pub feed_modal_focus: FeedModalFocus,
     pub selected_feed: FeedLoadTarget,
@@ -531,6 +531,9 @@ pub struct App {
     /// Bumped whenever the visible content is replaced (tab, channel, ticket, view toggle,
     /// resize, transcript reset). Selections and presses from an older epoch never act.
     pub view_epoch: u64,
+    /// Test override standing in for an open overlay modal in [`App::modal_open`].
+    #[cfg(test)]
+    pub test_modal_open: bool,
 }
 
 /// Returns true when a `COLORTERM` value advertises 24-bit color (`truecolor` / `24bit`).
@@ -630,7 +633,34 @@ impl App {
             autoscroll: None,
             toast: None,
             view_epoch: 0,
+            #[cfg(test)]
+            test_modal_open: false,
         }
+    }
+
+    /// Whether a centered overlay modal is open. This is the single list of overlay modals:
+    /// every overlay must be added here, because an open modal defers a `when_idle` restart
+    /// through [`App::has_unsent_draft`]. The Feeds and Issues tabs are top-level tabs, not
+    /// modals, and never count. There are no overlays today.
+    pub fn modal_open(&self) -> bool {
+        #[cfg(test)]
+        if self.test_modal_open {
+            return true;
+        }
+        false
+    }
+
+    /// Whether a restart now could lose user input (ADR 021 §4): a non-empty draft or pending
+    /// attachment in any composer, a send in flight, a paste or drop being ingested, a mouse
+    /// drag, or an open modal.
+    pub fn has_unsent_draft(&self) -> bool {
+        self.composer.has_draft()
+            || self.channel_drafts.values().any(|c| c.has_draft())
+            || self.send_pending
+            || !self.ingest_targets.is_empty()
+            || self.mouse_press.is_some()
+            || self.autoscroll.is_some()
+            || self.modal_open()
     }
 
     /// The wall-clock instant used for time-relative rendering and Gantt navigation:
@@ -3625,6 +3655,71 @@ fn parse_single_key(token: &str) -> Result<KeyEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn has_unsent_draft_truth_table() {
+        let fresh = || App::new(None);
+        let mut app = fresh();
+        assert!(!app.has_unsent_draft());
+        // Feeds and Issues are tabs, not modals: open tabs with empty composers never defer.
+        app.feeds_open = true;
+        assert!(!app.has_unsent_draft());
+        app.feeds_open = false;
+        app.issues_open = true;
+        assert!(!app.has_unsent_draft());
+        assert!(!app.modal_open());
+
+        let mut app = fresh();
+        app.composer.insert_str("hi");
+        assert!(app.has_unsent_draft());
+
+        let mut app = fresh();
+        app.composer
+            .add_attachment(crate::tui::composer::PendingAttachment {
+                display_name: "image-1".into(),
+                ext: "png",
+                bytes: vec![1],
+            })
+            .unwrap();
+        assert!(app.has_unsent_draft());
+
+        let mut app = fresh();
+        let mut draft = Composer::new();
+        app.channel_drafts.insert("build-x".into(), Composer::new());
+        assert!(
+            !app.has_unsent_draft(),
+            "an empty channel draft does not count"
+        );
+        draft.insert_str("note");
+        app.channel_drafts.insert("build-x".into(), draft);
+        assert!(app.has_unsent_draft());
+
+        let mut app = fresh();
+        app.send_pending = true;
+        assert!(app.has_unsent_draft());
+
+        let mut app = fresh();
+        app.ingest_targets.insert(1, "general".into());
+        assert!(app.has_unsent_draft());
+
+        let mut app = fresh();
+        app.mouse_press = Some(Press {
+            pos: Position::new(1, 1),
+            pane: None,
+            epoch: 0,
+            anchor: None,
+            pending_link: None,
+            selecting: true,
+        });
+        assert!(app.has_unsent_draft());
+
+        let mut app = fresh();
+        app.test_modal_open = true;
+        assert!(app.modal_open());
+        assert!(app.has_unsent_draft());
+        app.test_modal_open = false;
+        assert!(!app.has_unsent_draft());
+    }
 
     #[test]
     fn colorterm_supports_truecolor_detects_24bit_values() {

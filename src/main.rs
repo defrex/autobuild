@@ -29,13 +29,26 @@ use autobuild::service::{
     BuildStartOptions, InboxChannel, InboxResponse, Service, WaitResponse, parse_duration_seconds,
 };
 use autobuild::supervisor::{
-    DEFAULT_LOG_BUFFER_CAPACITY, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
+    DEFAULT_LOG_BUFFER_CAPACITY, ExitAction, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
 };
 use autobuild::tui::{
     DEFAULT_POLL_INTERVAL, TuiOptions, parse_frame_size, parse_input_script,
     render_script_to_string_at, run_live,
 };
 use autobuild::updates::UpdateChecker;
+
+/// Acts on the supervisor's [`ExitAction`] once it returned `Ok` and the TUI (if any) restored
+/// the terminal: re-exec for a restart, exit 1 for an aborted one.
+fn handle_exit(action: ExitAction, launch: &autobuild::restart::LaunchContext) {
+    match action {
+        ExitAction::Quit => {}
+        ExitAction::Restart => autobuild::restart::restart_process(launch),
+        ExitAction::RestartAborted(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
+    }
+}
 
 struct FinishFlag(Arc<AtomicBool>);
 
@@ -681,6 +694,10 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         }
 
         Commands::Up { tui, no_tui, no_ui } => {
+            // Before anything can replace the binary on disk (ADR 021 §4).
+            let launch = autobuild::restart::LaunchContext::capture();
+            let probe_cmd = autobuild::restart::probe_command(&launch);
+            let unsent_draft = Arc::new(AtomicBool::new(false));
             let _ = svc.open_board()?;
             svc.seed_display_timezone()?;
             let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -709,8 +726,12 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     svc.config.director.mode,
                     svc.config.runtime.max_concurrent_turns
                 );
-                let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone());
+                let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone())
+                    .with_restart(unsent_draft, probe_cmd);
                 sup.run_until_shutdown(shutdown)?;
+                let action = sup.exit_action();
+                drop(sup);
+                handle_exit(action, &launch);
             } else {
                 let log_buffer = Arc::new(SupervisorLogBuffer::new(DEFAULT_LOG_BUFFER_CAPACITY));
                 let log_sink = SupervisorLogSink::buffered(
@@ -739,13 +760,27 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 let sup_config = svc.config.clone();
                 let sup_sink = log_sink.clone();
 
+                // Set by the supervisor thread when it ends for a restart, before it asks the TUI
+                // to exit; a TUI that ended without it was quit by the user.
+                let restart_exit = Arc::new(AtomicBool::new(false));
+                let sup_restart_exit = Arc::clone(&restart_exit);
+                let sup_unsent_draft = Arc::clone(&unsent_draft);
+
                 let sup_handle = thread::Builder::new()
                     .name("ab-supervisor".to_string())
-                    .spawn(move || -> Result<()> {
+                    .spawn(move || -> Result<ExitAction> {
                         let _finish_guard = FinishFlag(sup_finished_clone);
                         let mut sup =
-                            Supervisor::with_log_sink(sup_repo_root, sup_config, sup_sink);
-                        sup.run_until_shutdown(sup_shutdown)
+                            Supervisor::with_log_sink(sup_repo_root, sup_config, sup_sink)
+                                .with_restart(sup_unsent_draft, probe_cmd);
+                        sup.run_until_shutdown(Arc::clone(&sup_shutdown))?;
+                        let action = sup.exit_action();
+                        if action != ExitAction::Quit {
+                            // End the TUI so the terminal is restored before the re-exec.
+                            sup_restart_exit.store(true, Ordering::SeqCst);
+                            sup_shutdown.store(true, Ordering::SeqCst);
+                        }
+                        Ok(action)
                     })
                     .context("failed to spawn ab-supervisor thread")?;
 
@@ -758,7 +793,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     supervisor_finished: Some(sup_finished),
                     poll_interval: DEFAULT_POLL_INTERVAL,
                     update_checker: UpdateChecker::start(&svc.repo_root, &svc.config.updates),
+                    unsent_draft: Some(unsent_draft),
                 });
+                let user_quit = !restart_exit.load(Ordering::SeqCst);
 
                 // TerminalGuard has already dropped and restored the terminal here.
                 eprintln!("[ab up] shutting down...");
@@ -770,7 +807,11 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 };
 
                 tui_res?;
-                sup_res?;
+                let action = sup_res?;
+                // A quit during the restart drain wins over the restart.
+                if !(user_quit && action == ExitAction::Restart) {
+                    handle_exit(action, &launch);
+                }
             }
         }
 

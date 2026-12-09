@@ -212,3 +212,16 @@ fn parse_version_output_cases() {
     assert_eq!(parse_version_output(""), None);
     assert_eq!(parse_version_output("ab garbage"), None);
 }
+
+#[test]
+fn npm_wrapper_embeds_the_resolver_verbatim() {
+    let wrapper = include_str!("../../npm/autobuild/bin/ab.js");
+    assert!(
+        wrapper.contains(&format!("const RESOLVER_SOURCE = `{NPM_RESOLVE_JS}`;")),
+        "npm/autobuild/bin/ab.js RESOLVER_SOURCE drifted from src/restart/npm_resolve.js"
+    );
+    assert!(wrapper.contains(&format!("const AB_EXIT_RESTART = {AB_EXIT_RESTART};")));
+    for var in LAUNCH_ENV_VARS {
+        assert!(wrapper.contains(var), "ab.js never sets {var}");
+    }
+}

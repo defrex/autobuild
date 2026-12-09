@@ -79,6 +79,9 @@ pub struct TuiOptions {
     /// Background GitHub Releases update checker (ADR 021 §1); `None` for fixtures, headless
     /// rendering and when disabled. Dropped with the TUI when [`run_live`] returns.
     pub update_checker: Option<crate::updates::UpdateChecker>,
+    /// Mirrors [`App::has_unsent_draft`] after every input pump, for the supervisor's
+    /// draft-safe `when_idle` restart (ADR 021 §4).
+    pub unsent_draft: Option<Arc<AtomicBool>>,
 }
 
 impl TuiOptions {
@@ -92,6 +95,7 @@ impl TuiOptions {
             supervisor_finished: None,
             poll_interval: DEFAULT_POLL_INTERVAL,
             update_checker: None,
+            unsent_draft: None,
         }
     }
 }
@@ -501,6 +505,9 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
                 &mut probed,
             )
         })?;
+        if let Some(flag) = &opts.unsent_draft {
+            flag.store(app.has_unsent_draft(), Ordering::SeqCst);
+        }
 
         if flags.quit_now || app.should_quit {
             break;

@@ -481,6 +481,10 @@ fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) {
         .env("AB_REPO_ROOT", &req.repo_root)
         .env("AB_TURN_ID", &req.turn_id)
         .env("PATH", prepend_self_to_path());
+    // `ab up` launch details (npm wrapper, restart count) are never a turn's business.
+    for var in crate::restart::LAUNCH_ENV_VARS {
+        cmd.env_remove(var);
+    }
 
     match &req.build_slug {
         Some(slug) => cmd.env("AB_BUILD", slug),
@@ -522,6 +526,9 @@ fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) {
         .env_remove("AB_TURN_ID")
         .env_remove("AB_RESUME_SESSION_ID")
         .env_remove("AB_RESUME_FROM_TURN_ID");
+    for var in crate::restart::LAUNCH_ENV_VARS {
+        cmd.env_remove(var);
+    }
 }
 
 /// Runs a single non-interactive agent turn using the configured local CLI adapter.
@@ -4156,6 +4163,10 @@ echo "OK:${{#p_arg}}"
             Some(&Some(OsStr::new("ab/parent")))
         );
         assert!(matches!(build_envs.get(OsStr::new("PATH")), Some(Some(_))));
+        // `ab up` launch details never reach a turn.
+        for var in crate::restart::LAUNCH_ENV_VARS {
+            assert_eq!(build_envs.get(OsStr::new(var)), Some(&None), "{var}");
+        }
 
         // 2. Repo-scoped headless turn (reactive `director`) overrides core vars and explicitly removes build vars.
         let director_req = TurnRequest {

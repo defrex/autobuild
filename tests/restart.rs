@@ -263,3 +263,304 @@ fn fresh_director_prompt_carries_restart_ready() {
         "{prompt}"
     );
 }
+
+#[cfg(target_os = "linux")]
+mod live {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::Child;
+
+    use autobuild::supervisor::lifecycle::SupervisorHolder;
+
+    use super::*;
+
+    /// A running `ab up --no-ui` launched as bare `ab` from a private copy of the binary on PATH.
+    /// Drop kills its process group (the exec'd successor keeps the pid and group).
+    struct Up {
+        child: Option<Child>,
+        bin: PathBuf,
+        log: PathBuf,
+    }
+
+    impl Drop for Up {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &format!("-{}", child.id())])
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Up {
+        fn start(root: &Path, tmp: &Path, env: &[(&str, &str)]) -> Self {
+            let bin_dir = tmp.join("bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let bin = bin_dir.join("ab");
+            fs::copy(ab_bin(), &bin).unwrap();
+            let log = tmp.join("up.log");
+            let path = format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let mut cmd = support::sanitized_command(&bin);
+            cmd.arg0("ab")
+                .args(["up", "--no-ui"])
+                .current_dir(root)
+                .env("AB_REPO_ROOT", root)
+                .env("PATH", path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&log).unwrap())
+                .process_group(0);
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            Self {
+                child: Some(cmd.spawn().unwrap()),
+                bin,
+                log,
+            }
+        }
+
+        fn pid(&self) -> u32 {
+            self.child.as_ref().unwrap().id()
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(&self.log).unwrap_or_default()
+        }
+
+        /// Atomically replaces the launched binary (the running image becomes `(deleted)`).
+        fn replace_bin(&self, from: &Path) {
+            let tmp = self.bin.with_extension("new");
+            fs::copy(from, &tmp).unwrap();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::rename(&tmp, &self.bin).unwrap();
+        }
+
+        fn wait_exit(&mut self, limit: Duration) -> std::process::ExitStatus {
+            let deadline = Instant::now() + limit;
+            loop {
+                if let Some(st) = self.child.as_mut().unwrap().try_wait().unwrap() {
+                    self.child = None;
+                    return st;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "ab up did not exit; log:\n{}",
+                    self.log()
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        fn term(&mut self) -> std::process::ExitStatus {
+            assert!(
+                Command::new("kill")
+                    .args(["-TERM", &self.pid().to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            self.wait_exit(Duration::from_secs(30))
+        }
+    }
+
+    /// Bounded poll; the message carries the `ab up` log.
+    fn wait_until<T>(up: &Up, what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(v) = f() {
+                return v;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; ab up log:\n{}",
+                up.log()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn runtime_holder(root: &Path) -> Option<String> {
+        board(root)
+            .supervisor_runtime()
+            .ok()
+            .flatten()
+            .map(|r| r.holder)
+    }
+
+    fn exe_link(pid: u32) -> String {
+        fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .display()
+            .to_string()
+    }
+
+    #[test]
+    fn native_restart_execs_in_place() {
+        let (dir, root) = init_repo(CONFIG);
+        let mut up = Up::start(&root, dir.path(), &[]);
+        let first = wait_until(&up, "first runtime", || runtime_holder(&root));
+        let pid = up.pid();
+        assert_eq!(SupervisorHolder::parse(&first).unwrap().pid, pid);
+
+        up.replace_bin(&ab_bin());
+        assert!(exe_link(pid).ends_with(" (deleted)"), "{}", exe_link(pid));
+
+        ab_ok(&root, &[], &["restart", "--now", "--reason", "test"]);
+        let second = wait_until(&up, "successor runtime", || {
+            runtime_holder(&root).filter(|h| *h != first)
+        });
+        assert_eq!(
+            SupervisorHolder::parse(&second).unwrap().pid,
+            pid,
+            "same pid"
+        );
+        assert!(!exe_link(pid).ends_with(" (deleted)"), "{}", exe_link(pid));
+        assert_eq!(exe_link(pid), up.bin.display().to_string());
+        let environ = fs::read(format!("/proc/{pid}/environ")).unwrap();
+        assert!(
+            environ
+                .split(|b| *b == 0)
+                .any(|kv| kv == b"AB_RESTART_COUNT=1"),
+            "successor env lacks AB_RESTART_COUNT=1"
+        );
+        assert!(board(&root).restart_request().unwrap().is_none());
+        assert!(
+            up.log()
+                .contains("[ab up] restarting (now, requested by user)")
+        );
+
+        let st = up.term();
+        assert!(st.success(), "{st:?}; log:\n{}", up.log());
+    }
+
+    #[test]
+    fn loop_guard_refuses_a_rapid_restart() {
+        let (dir, root) = init_repo(CONFIG);
+        let mut up = Up::start(&root, dir.path(), &[("AB_RESTART_COUNT", "3")]);
+        wait_until(&up, "runtime", || runtime_holder(&root));
+        let pid = up.pid();
+        ab_ok(&root, &[], &["restart", "--now"]);
+        let st = up.wait_exit(Duration::from_secs(30));
+        assert_eq!(st.code(), Some(1), "log:\n{}", up.log());
+        assert!(up.log().contains("restart loop detected"), "{}", up.log());
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[test]
+    fn npm_wrapper_child_exits_75_after_releasing_the_lease() {
+        let (dir, root) = init_repo(CONFIG);
+        let mut up = Up::start(&root, dir.path(), &[("AB_NPM_WRAPPER", "1")]);
+        wait_until(&up, "runtime", || runtime_holder(&root));
+        ab_ok(&root, &[], &["restart", "--now"]);
+        let st = up.wait_exit(Duration::from_secs(30));
+        assert_eq!(st.code(), Some(75), "log:\n{}", up.log());
+        assert!(board(&root).observe_supervisor_lease().unwrap().is_none());
+    }
+
+    fn on_disk(root: &Path) -> Option<String> {
+        board(root)
+            .supervisor_runtime()
+            .ok()
+            .flatten()
+            .and_then(|r| r.on_disk_version)
+    }
+
+    #[test]
+    fn native_probe_reports_a_newer_binary() {
+        let (dir, root) = init_repo(CONFIG);
+        let mut up = Up::start(
+            &root,
+            dir.path(),
+            &[("AB_TEST_VERSION_PROBE_INTERVAL_MS", "200")],
+        );
+        wait_until(&up, "runtime", || runtime_holder(&root));
+        let fake = dir.path().join("fake-ab");
+        fs::write(&fake, "#!/bin/sh\necho 'ab 99.0.0'\n").unwrap();
+        up.replace_bin(&fake);
+        wait_until(&up, "on-disk 99.0.0", || {
+            on_disk(&root).filter(|v| v == "99.0.0")
+        });
+        let status = ab_json(&root, &[], &["status"]);
+        assert_eq!(status["supervisor_runtime"]["on_disk_version"], "99.0.0");
+        let text = ab_ok(&root, &[], &["status"]);
+        assert!(
+            text.contains(&format!(
+                "Restart ready: running {} → 99.0.0 on disk",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{text}"
+        );
+        assert!(up.term().success());
+    }
+
+    fn host_pkg() -> (&'static str, &'static str) {
+        match std::env::consts::ARCH {
+            "aarch64" => ("@defrex/autobuild-linux-arm64", "autobuild-linux-arm64"),
+            _ => ("@defrex/autobuild-linux-x64", "autobuild-linux-x64"),
+        }
+    }
+
+    #[test]
+    fn npm_probe_resolves_from_the_install_anchor() {
+        let node = Command::new("sh")
+            .args(["-c", "command -v node"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let Some(node) = node.filter(|n| !n.is_empty()) else {
+            eprintln!("skipping: node is not on PATH");
+            return;
+        };
+        let (dir, root) = init_repo(CONFIG);
+        // pnpm-shaped install whose current platform binary reports 99.0.0, while `ab up` itself
+        // runs the real binary from its own PATH copy.
+        let (pkg, subdir) = host_pkg();
+        let anchor = dir.path().join("proj");
+        let nm = anchor.join("node_modules");
+        let store = nm.join(".pnpm/@defrex+autobuild@2/node_modules/@defrex");
+        fs::create_dir_all(store.join("autobuild/bin")).unwrap();
+        fs::write(store.join("autobuild/bin/ab.js"), "").unwrap();
+        let plat = nm.join(format!(
+            ".pnpm/@defrex+{subdir}@2/node_modules/@defrex/{subdir}/bin"
+        ));
+        fs::create_dir_all(&plat).unwrap();
+        fs::write(plat.join("ab"), "#!/bin/sh\necho 'ab 99.0.0'\n").unwrap();
+        fs::set_permissions(plat.join("ab"), fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(
+            format!("../../../@defrex+{subdir}@2/node_modules/@defrex/{subdir}"),
+            store.join(subdir),
+        )
+        .unwrap();
+        fs::create_dir_all(nm.join("@defrex")).unwrap();
+        std::os::unix::fs::symlink(
+            "../.pnpm/@defrex+autobuild@2/node_modules/@defrex/autobuild",
+            nm.join("@defrex/autobuild"),
+        )
+        .unwrap();
+
+        let anchor_s = anchor.display().to_string();
+        let mut up = Up::start(
+            &root,
+            dir.path(),
+            &[
+                ("AB_NPM_WRAPPER_NODE", node.as_str()),
+                ("AB_NPM_WRAPPER_ANCHOR", anchor_s.as_str()),
+                ("AB_NPM_WRAPPER_PKG", pkg),
+            ],
+        );
+        wait_until(&up, "on-disk 99.0.0 via npm", || {
+            on_disk(&root).filter(|v| v == "99.0.0")
+        });
+        let text = ab_ok(&root, &[], &["status"]);
+        assert!(text.contains("→ 99.0.0 on disk"), "{text}");
+        assert!(up.term().success());
+    }
+}
