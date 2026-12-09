@@ -50,14 +50,6 @@ fn handle_exit(action: ExitAction, launch: &autobuild::restart::LaunchContext) {
     }
 }
 
-struct FinishFlag(Arc<AtomicBool>);
-
-impl Drop for FinishFlag {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
 /// Prints ticket adapter diagnostics to stderr, one `warning:` line each, with control
 /// characters stripped (not truncated). `--json` output keeps the raw strings.
 fn warn_ticket_adapter_diagnostics(diagnostics: &[String]) {
@@ -621,7 +613,7 @@ fn main() -> Result<()> {
                         .unwrap_or_default();
                     opts.update_checker = UpdateChecker::start(&opts.repo_root, &initial);
                 }
-                run_live(opts)
+                run_live(opts).map(|_| ())
             };
 
             drop(_fixture);
@@ -746,72 +738,47 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     svc.config.runtime.max_concurrent_turns
                 ));
 
-                let shutdown = Arc::new(AtomicBool::new(false));
-                let s_clone = Arc::clone(&shutdown);
-                // Silent ctrlc handler in TUI mode: never write raw stderr over alt screen.
+                let flags = autobuild::restart::foreground::ForegroundFlags::default();
+                let (s_clone, signal_clone) =
+                    (Arc::clone(&flags.shutdown), Arc::clone(&flags.user_signal));
+                // Silent ctrlc handler in TUI mode: never write raw stderr over alt screen. A
+                // signal is a user quit (it wins over a restart); the supervisor's own shutdown
+                // reaching the TUI is not.
                 ctrlc::set_handler(move || {
+                    signal_clone.store(true, Ordering::SeqCst);
                     s_clone.store(true, Ordering::SeqCst);
                 })?;
 
-                let sup_finished = Arc::new(AtomicBool::new(false));
-                let sup_finished_clone = Arc::clone(&sup_finished);
-                let sup_shutdown = Arc::clone(&shutdown);
                 let sup_repo_root = svc.repo_root.clone();
                 let sup_config = svc.config.clone();
                 let sup_sink = log_sink.clone();
-
-                // Set by the supervisor thread when it ends for a restart, before it asks the TUI
-                // to exit; a TUI that ended without it was quit by the user.
-                let restart_exit = Arc::new(AtomicBool::new(false));
-                let sup_restart_exit = Arc::clone(&restart_exit);
                 let sup_unsent_draft = Arc::clone(&unsent_draft);
-
-                let sup_handle = thread::Builder::new()
-                    .name("ab-supervisor".to_string())
-                    .spawn(move || -> Result<ExitAction> {
-                        let _finish_guard = FinishFlag(sup_finished_clone);
-                        let mut sup =
-                            Supervisor::with_log_sink(sup_repo_root, sup_config, sup_sink)
-                                .with_restart(sup_unsent_draft, probe_cmd);
-                        sup.run_until_shutdown(Arc::clone(&sup_shutdown))?;
-                        let action = sup.exit_action();
-                        if action != ExitAction::Quit {
-                            // End the TUI so the terminal is restored before the re-exec.
-                            sup_restart_exit.store(true, Ordering::SeqCst);
-                            sup_shutdown.store(true, Ordering::SeqCst);
-                        }
-                        Ok(action)
-                    })
-                    .context("failed to spawn ab-supervisor thread")?;
-
-                let tui_res = run_live(TuiOptions {
+                let tui_opts = TuiOptions {
                     repo_root: svc.repo_root.clone(),
                     fixture_label: None,
                     supervisor_logs: Some(log_buffer),
                     log_sink: Some(log_sink),
-                    external_shutdown: Some(Arc::clone(&shutdown)),
-                    supervisor_finished: Some(sup_finished),
+                    external_shutdown: Some(Arc::clone(&flags.shutdown)),
+                    supervisor_finished: Some(Arc::clone(&flags.supervisor_finished)),
                     poll_interval: DEFAULT_POLL_INTERVAL,
                     update_checker: UpdateChecker::start(&svc.repo_root, &svc.config.updates),
                     unsent_draft: Some(unsent_draft),
-                });
-                let user_quit = !restart_exit.load(Ordering::SeqCst);
-
-                // TerminalGuard has already dropped and restored the terminal here.
-                eprintln!("[ab up] shutting down...");
-                shutdown.store(true, Ordering::SeqCst);
-
-                let sup_res = match sup_handle.join() {
-                    Ok(res) => res,
-                    Err(_) => Err(anyhow::anyhow!("supervisor thread panicked")),
                 };
 
-                tui_res?;
-                let action = sup_res?;
-                // A quit during the restart drain wins over the restart.
-                if !(user_quit && action == ExitAction::Restart) {
-                    handle_exit(action, &launch);
-                }
+                let action = autobuild::restart::foreground::run_foreground(
+                    &flags,
+                    move |shutdown| {
+                        let mut sup =
+                            Supervisor::with_log_sink(sup_repo_root, sup_config, sup_sink)
+                                .with_restart(sup_unsent_draft, probe_cmd);
+                        sup.run_until_shutdown(shutdown)?;
+                        Ok(sup.exit_action())
+                    },
+                    || run_live(tui_opts),
+                    // TerminalGuard has already dropped and restored the terminal here.
+                    || eprintln!("[ab up] shutting down..."),
+                )?;
+                handle_exit(action, &launch);
             }
         }
 

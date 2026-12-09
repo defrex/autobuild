@@ -444,3 +444,134 @@ fn restart_decision_is_fenced_by_lease_loss() {
     let _ = sup.drain();
     assert_eq!(sup.exit_action(), ExitAction::Quit);
 }
+
+// --- Foreground `ab up` orchestration (TUI + supervisor thread, ADR 021 §4) ----------------------
+
+mod foreground {
+    use super::*;
+    use crate::restart::foreground::{ForegroundFlags, run_foreground};
+    use crate::tui::TuiExit;
+
+    /// `env` whose Lead's TERM trap blocks until `drain.release` exists: a restart's drain stays
+    /// open, after the bridge has already ended the TUI, until the test opens the gate.
+    fn gated_drain_env() -> Env {
+        let e = env("", 0);
+        let s = e.side.path();
+        script(
+            &s.join("lead.sh"),
+            &format!(
+                "trap 'while [ ! -e {gate} ]; do sleep 0.02; done; exit 0' TERM\ncat >/dev/null\necho $$ >> {started}\nwhile [ ! -e {release} ]; do sleep 0.05; done",
+                gate = s.join("drain.release").display(),
+                started = s.join("lead.started").display(),
+                release = s.join("lead.release").display(),
+            ),
+        );
+        e
+    }
+
+    fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The real `ab up` supervisor body.
+    fn supervisor_body(
+        root: PathBuf,
+    ) -> impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<ExitAction> + Send + 'static {
+        move |shutdown| {
+            let mut sup = Supervisor::new(root.clone(), Config::load(&root)?)
+                .with_restart(Arc::new(AtomicBool::new(false)), None);
+            sup.run_until_shutdown(shutdown)?;
+            Ok(sup.exit_action())
+        }
+    }
+
+    /// A stand-in for `run_live`: waits for the Lead, requests `restart --now`, then waits until
+    /// the bridged shutdown reaches the TUI flag (as `run_live`'s loop does). The drain is still
+    /// gated at that point. Returns `exit` (a `q` read in that same input pump gives `Quit`).
+    fn tui_until_restart(e: &Env, flags: &ForegroundFlags, exit: TuiExit) -> TuiExit {
+        wait_for("lead turn", || e.lines("lead.started") == 1);
+        e.request(RestartMode::Now);
+        wait_for("bridged shutdown", || flags.shutdown.load(Ordering::SeqCst));
+        assert!(
+            !flags.supervisor_finished.load(Ordering::SeqCst),
+            "the drain is gated: the TUI ends before the supervisor"
+        );
+        exit
+    }
+
+    fn open_gate(e: &Env) {
+        fs::write(e.side.path().join("drain.release"), "").unwrap();
+    }
+
+    #[test]
+    fn restart_without_user_input_re_execs_after_a_slow_drain() {
+        let e = gated_drain_env();
+        let flags = ForegroundFlags::default();
+        let action = run_foreground(
+            &flags,
+            supervisor_body(e.root.clone()),
+            || Ok(tui_until_restart(&e, &flags, TuiExit::Shutdown)),
+            || open_gate(&e),
+        )
+        .unwrap();
+        assert_eq!(action, ExitAction::Restart);
+        assert_eq!(e.lease_holder(), None, "the drain released the lease");
+    }
+
+    #[test]
+    fn a_quit_key_during_the_restart_drain_quits() {
+        let e = gated_drain_env();
+        let flags = ForegroundFlags::default();
+        let action = run_foreground(
+            &flags,
+            supervisor_body(e.root.clone()),
+            || Ok(tui_until_restart(&e, &flags, TuiExit::Quit)),
+            || open_gate(&e),
+        )
+        .unwrap();
+        assert_eq!(action, ExitAction::Quit);
+        assert_eq!(e.lease_holder(), None);
+    }
+
+    #[test]
+    fn a_signal_during_the_restart_drain_quits() {
+        let e = gated_drain_env();
+        let flags = ForegroundFlags::default();
+        let action = run_foreground(
+            &flags,
+            supervisor_body(e.root.clone()),
+            || Ok(tui_until_restart(&e, &flags, TuiExit::Shutdown)),
+            || {
+                // Ctrl-C after the terminal was restored: the TUI-mode signal handler.
+                flags.user_signal.store(true, Ordering::SeqCst);
+                flags.shutdown.store(true, Ordering::SeqCst);
+                open_gate(&e);
+            },
+        )
+        .unwrap();
+        assert_eq!(action, ExitAction::Quit);
+    }
+
+    #[test]
+    fn a_quit_key_without_a_restart_quits() {
+        let e = gated_drain_env();
+        let flags = ForegroundFlags::default();
+        let action = run_foreground(
+            &flags,
+            supervisor_body(e.root.clone()),
+            || {
+                wait_for("lead turn", || e.lines("lead.started") == 1);
+                open_gate(&e);
+                Ok(TuiExit::Quit)
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(action, ExitAction::Quit);
+        assert_eq!(e.lease_holder(), None);
+    }
+}

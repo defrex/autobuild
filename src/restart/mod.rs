@@ -3,6 +3,7 @@
 //!
 //! [ADR 021]: ../../docs/decisions/021-update-alerts-and-restart.md
 
+pub mod foreground;
 pub mod probe;
 
 use std::ffi::{OsStr, OsString};
