@@ -5334,8 +5334,10 @@ echo "OK:${{#p_arg}}"
         let plain =
             compose_reactive_director_prompt(tmp.path(), &[], &[], None, &[], &[], None).unwrap();
         assert_eq!(without, plain);
-        assert!(without.contains("\n\n---\n\n## Active Builds\n"));
-        assert!(!without.contains("## Display Timezone"));
+        // The skill text itself mentions the section; check only the generated context.
+        let generated = |p: &str| p.split_once("\n\n---\n\n").unwrap().1.to_string();
+        assert!(generated(&without).starts_with("## Active Builds\n"));
+        assert!(!generated(&without).contains("## Display Timezone"));
 
         let section = "## Display Timezone\nThe user's display timezone is `Asia/Kolkata` (set).";
         let with = compose(Some(section));
@@ -5348,7 +5350,7 @@ echo "OK:${{#p_arg}}"
         let lead =
             compose_lead_prompt_with(tmp.path(), &sample_build(), None, &[], &[], &[], None, &[])
                 .unwrap();
-        assert!(!lead.contains("## Display Timezone"));
+        assert!(!generated(&lead).contains("## Display Timezone"));
     }
 
     #[test]
