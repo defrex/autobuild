@@ -5,7 +5,7 @@
 //! - Build mode (home screen): full-width Builds Gantt pane (integration branch tree +
 //!   phase-colored timeline) above a responsive Director section (Briefing + `@director`
 //!   chat with an inline auto-expanding composer)
-//! - Full-screen Feed mode (`#channels` + running `@agents`, zero unread badges) toggled
+//! - Full-screen Channels tab (`#channels` + running `@agents`, zero unread badges) toggled
 //!   via `f` or `Enter`/double-click on a build
 
 use std::time::Duration;
@@ -25,8 +25,8 @@ use crate::runner_overrides::{
 use crate::stream::TurnStreamEvent;
 
 use super::app::{
-    App, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane, HitRegions, IssuesFocus, LinkOwner,
-    LinkTarget, ScreenTab, StatusTone, TicketLinkHit,
+    App, BuildTreeRow, ChannelsFocus, FeedItem, FocusPane, HitRegions, LinkOwner, LinkTarget,
+    ScreenTab, StatusTone, TicketLinkHit, TicketsFocus,
 };
 use super::attachments::layout_chips;
 use super::composer::{Composer, ComposerGeometry};
@@ -44,7 +44,7 @@ use super::update::{UPDATE_MODAL_HINTS, UpdateBadge, UpdateButton, UpdateModalHi
 /// Minimum terminal width to render `#general` feed and Pinned side-by-side on Dashboard;
 /// narrower terminals stack them vertically automatically.
 const SIDE_BY_SIDE_MIN_WIDTH: u16 = 96;
-/// Minimum channel pane width to render channel feed and Pinned side-by-side in Feeds.
+/// Minimum channel pane width to render channel feed and Pinned side-by-side in Channels.
 const FEED_SIDE_BY_SIDE_MIN_WIDTH: u16 = 72;
 
 pub fn render(frame: &mut Frame, app: &App) -> HitRegions {
@@ -66,8 +66,8 @@ pub fn render(frame: &mut Frame, app: &App) -> HitRegions {
     render_header(frame, vertical[0], app, &mut hits);
     match app.active_tab() {
         ScreenTab::Dashboard => render_body(frame, vertical[1], app, &mut hits),
-        ScreenTab::Feeds => render_feeds_screen(frame, vertical[1], app, &mut hits),
-        ScreenTab::Issues => render_issues_screen(frame, vertical[1], app, &mut hits),
+        ScreenTab::Channels => render_channels_screen(frame, vertical[1], app, &mut hits),
+        ScreenTab::Tickets => render_tickets_screen(frame, vertical[1], app, &mut hits),
     }
     apply_ticket_link_hover(frame, app, &hits);
     apply_text_selection(frame, app, &mut hits);
@@ -203,12 +203,12 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
         ));
     }
 
-    // Top-right navigation tabs: `Dashboard` | `Issues` | `Feeds` (1/2/3 still jump)
+    // Top-right navigation tabs: `Dashboard` | `Tickets` | `Channels` (1/2/3 still jump)
     let active_tab = app.active_tab();
     let tab_defs: [(ScreenTab, &str); 3] = [
         (ScreenTab::Dashboard, "Dashboard"),
-        (ScreenTab::Issues, "Issues"),
-        (ScreenTab::Feeds, "Feeds"),
+        (ScreenTab::Tickets, "Tickets"),
+        (ScreenTab::Channels, "Channels"),
     ];
 
     let mut right_spans: Vec<Span> = Vec::new();
@@ -297,7 +297,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
                     height: 1,
                 };
                 hits.tab_regions.push((rect, tab));
-                if app.feeds_open && tab == ScreenTab::Dashboard {
+                if app.channels_open && tab == ScreenTab::Dashboard {
                     hits.back_to_builds = Some(rect);
                 }
             }
@@ -589,7 +589,7 @@ fn format_axis_duration(secs: i64) -> String {
 
 fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.builds_pane = Some(area);
-    let focused = !app.tabs_focused && !app.feeds_open && app.focus == FocusPane::Builds;
+    let focused = !app.tabs_focused && !app.channels_open && app.focus == FocusPane::Builds;
     let rows = app.visible_build_rows();
     let now = app.now();
     let window_secs = app.gantt_window_secs(&rows, now);
@@ -715,7 +715,7 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             let screen_y = inner.y + 1 + offset as u16;
             hits.build_rows.push((screen_y, row.build.slug.clone()));
             let is_selected = scroll_start + offset == sel_idx;
-            let is_hovered = !app.feeds_open
+            let is_hovered = !app.channels_open
                 && app.hovered_build_slug.as_deref() == Some(row.build.slug.as_str());
             lines.push(build_gantt_row(
                 app,
@@ -1276,7 +1276,7 @@ fn render_gantt_bar_spans(
 
 fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     let section_focused =
-        !app.tabs_focused && !app.feeds_open && app.focus == FocusPane::DirectorInput;
+        !app.tabs_focused && !app.channels_open && app.focus == FocusPane::DirectorInput;
 
     let outer_border_style = pane_border_style(section_focused);
     let block = pane_block("#general".to_string(), section_focused);
@@ -1945,7 +1945,7 @@ fn truncate_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>>
     out
 }
 
-fn render_issues_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+fn render_tickets_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     if area.width < 20 || area.height < 4 {
         return;
     }
@@ -1958,14 +1958,14 @@ fn render_issues_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
         .constraints([Constraint::Length(sidebar_w), Constraint::Min(14)])
         .split(area);
 
-    render_issues_sidebar(frame, split[0], app, hits);
-    render_issue_detail(frame, split[1], app, hits);
+    render_tickets_sidebar(frame, split[0], app, hits);
+    render_ticket_detail(frame, split[1], app, hits);
 }
 
-fn render_issues_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    hits.issues_sidebar = Some(area);
-    let focused = !app.tabs_focused && app.issues_focus == IssuesFocus::List;
-    let block = pane_block("Issues".to_string(), focused);
+fn render_tickets_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+    hits.tickets_sidebar = Some(area);
+    let focused = !app.tabs_focused && app.tickets_focus == TicketsFocus::List;
+    let block = pane_block("Tickets".to_string(), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1973,7 +1973,7 @@ fn render_issues_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
         return;
     }
 
-    let (active, queue, triage) = app.grouped_issues();
+    let (active, queue, triage) = app.grouped_tickets();
     let inner_w = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     let mut row_items: Vec<(usize, String)> = Vec::new();
@@ -2002,8 +2002,8 @@ fn render_issues_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
         }
 
         for ticket in tickets {
-            let is_selected = app.selected_issue_id.as_deref() == Some(ticket.id.as_str());
-            let is_hovered = app.hovered_issue_id.as_deref() == Some(ticket.id.as_str());
+            let is_selected = app.selected_ticket_id.as_deref() == Some(ticket.id.as_str());
+            let is_hovered = app.hovered_ticket_id.as_deref() == Some(ticket.id.as_str());
             if is_selected {
                 selected_row = Some(lines.len());
             }
@@ -2075,7 +2075,7 @@ fn render_issues_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
         let scroll = scroll_y as usize;
         if line_idx >= scroll && line_idx < scroll + visible_h {
             let screen_y = inner.y + (line_idx - scroll) as u16;
-            hits.issue_rows.push((screen_y, id));
+            hits.ticket_rows.push((screen_y, id));
         }
     }
 
@@ -2098,24 +2098,24 @@ fn render_issues_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
     }
 }
 
-fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    hits.issues_detail = Some(area);
-    let focused = !app.tabs_focused && app.issues_focus == IssuesFocus::Detail;
+fn render_ticket_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+    hits.tickets_detail = Some(area);
+    let focused = !app.tabs_focused && app.tickets_focus == TicketsFocus::Detail;
 
-    let Some(ticket) = app.selected_issue() else {
-        let block = pane_block("Issue".to_string(), focused).padding(Padding::new(1, 1, 1, 0));
+    let Some(ticket) = app.selected_ticket() else {
+        let block = pane_block("Ticket".to_string(), focused).padding(Padding::new(1, 1, 1, 0));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.width >= 4 && inner.height >= 1 {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    "(no open issues)",
+                    "(no open tickets)",
                     Style::default().fg(Color::DarkGray),
                 ))),
                 inner,
             );
         }
-        hits.issues_detail_max_scroll = 0;
+        hits.tickets_detail_max_scroll = 0;
         return;
     };
 
@@ -2285,7 +2285,7 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         meta_lines.push(line);
         meta_links.push(links);
     }
-    let owner = LinkOwner::Issue(ticket.id.clone());
+    let owner = LinkOwner::Ticket(ticket.id.clone());
 
     let meta_rows = meta_lines.len() as u16;
     let body_area = if inner.height >= meta_rows + 3 {
@@ -2308,7 +2308,7 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         meta_rows.set_block(BlockKey::Whole.id());
         number_blocks(&mut meta_rows.meta);
         hits.selectables.push(SelectableHit {
-            pane: SelectPane::IssueMeta(ticket.id.clone()),
+            pane: SelectPane::TicketMeta(ticket.id.clone()),
             pane_rect: split[0],
             text_rect: meta_padded,
             scroll_top: 0,
@@ -2383,13 +2383,13 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         frame,
         body_padded,
         lines,
-        app.issue_detail_scroll,
+        app.ticket_detail_scroll,
         false,
         Some(&owner),
-        Some((SelectPane::IssueBody(ticket.id.clone()), body_area)),
+        Some((SelectPane::TicketBody(ticket.id.clone()), body_area)),
         hits,
     );
-    hits.issues_detail_max_scroll = metrics.max_scroll;
+    hits.tickets_detail_max_scroll = metrics.max_scroll;
     if area.height >= 2 && area.width >= 4 {
         let hints: &[&str] = if focused && metrics.max_scroll > 0 {
             &["↑/↓ scroll"]
@@ -2464,7 +2464,7 @@ impl LinkedSpanLine {
     }
 }
 
-fn render_feeds_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+fn render_channels_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     if area.width < 20 || area.height < 4 {
         return;
     }
@@ -2477,7 +2477,7 @@ fn render_feeds_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         .constraints([Constraint::Length(sidebar_w), Constraint::Min(14)])
         .split(area);
 
-    render_feed_sidebar(frame, split[0], app, hits);
+    render_channels_sidebar(frame, split[0], app, hits);
     render_feed_view(frame, split[1], app, hits);
 }
 
@@ -2504,12 +2504,12 @@ fn agent_right_tag(turn: &TurnRun, running: bool, now: DateTime<Utc>) -> String 
     }
 }
 
-fn render_feed_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.modal_sidebar = Some(area);
-    let focused = !app.tabs_focused && app.feed_modal_focus == FeedModalFocus::List;
+    let focused = !app.tabs_focused && app.channels_focus == ChannelsFocus::List;
     let channels = app.visible_channels();
     let agents = app.visible_agents();
-    let title = "Feeds".to_string();
+    let title = "Channels".to_string();
     let block = pane_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -2714,7 +2714,7 @@ fn render_feed_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 
 fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.modal_view = Some(area);
-    let focused = !app.tabs_focused && app.feed_modal_focus == FeedModalFocus::View;
+    let focused = !app.tabs_focused && app.channels_focus == ChannelsFocus::View;
 
     match &app.selected_feed {
         FeedLoadTarget::Channel(cid) => {
@@ -2773,7 +2773,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     split[0].width.saturating_sub(2),
                     2,
                 );
-                let (hdr_lines, issue_link) = build_feed_header_lines_linked(
+                let (hdr_lines, ticket_link) = build_feed_header_lines_linked(
                     build,
                     active_receipt,
                     hdr_padded.width as usize,
@@ -2782,7 +2782,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     Paragraph::new(hdr_lines.into_iter().take(2).collect::<Vec<_>>()),
                     hdr_padded,
                 );
-                if !show_receipt && let Some((col, width, ticket_id)) = issue_link {
+                if !show_receipt && let Some((col, width, ticket_id)) = ticket_link {
                     let x = hdr_padded.x.saturating_add(col as u16);
                     let w = (width as u16).min(hdr_padded.right().saturating_sub(x));
                     if w > 0 {
@@ -3587,7 +3587,7 @@ fn render_inline_general_composer(
     lines_below: usize,
 ) {
     hits.director_input_pane = Some(area);
-    let focused = !app.tabs_focused && !app.feeds_open && app.focus == FocusPane::DirectorInput;
+    let focused = !app.tabs_focused && !app.channels_open && app.focus == FocusPane::DirectorInput;
     hits.composer_owner = Some("general".to_string());
     hits.composer_geometry = render_inline_channel_composer(
         frame,
@@ -4000,24 +4000,24 @@ fn render_update_modal(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let has_receipt = app.feeds_open && app.active_channel_receipt().is_some();
+    let has_receipt = app.channels_open && app.active_channel_receipt().is_some();
     let hints = if app.update_modal.is_some() {
         UPDATE_MODAL_HINTS
     } else if app.tabs_focused {
         "←/→: switch tab  Tab/Enter: focus pane  1-3: jump  q: quit"
     } else if app.is_feed_channel_composer_active() {
         if has_receipt {
-            "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: feeds list  Esc: tabs  Ctrl-U: clear"
+            "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: channels list  Esc: tabs  Ctrl-U: clear"
         } else {
-            "Enter: send  Shift+Enter: newline  Tab: feeds list  Esc: tabs  Ctrl-U: clear"
+            "Enter: send  Shift+Enter: newline  Tab: channels list  Esc: tabs  Ctrl-U: clear"
         }
-    } else if has_receipt && !app.issues_open {
+    } else if has_receipt && !app.tickets_open {
         if app.feed_receipt_view {
             "Tab: pane  v: messages  Esc: tabs  q: quit"
         } else {
             "Tab: pane  v: receipt  Esc: tabs  q: quit"
         }
-    } else if app.feeds_open || app.issues_open {
+    } else if app.channels_open || app.tickets_open {
         "Tab: pane  Esc: tabs  q: quit"
     } else if app.focus == FocusPane::DirectorInput {
         "Enter: send  Shift+Enter: newline  Ctrl-V: paste image  Tab: builds  Esc: tabs  Ctrl-U: clear"
@@ -4383,7 +4383,7 @@ fn build_feed_header_lines_linked(
     receipt: Option<&LoadedVerifyReceipt>,
     max_width: usize,
 ) -> (Vec<Line<'static>>, Option<(usize, usize, String)>) {
-    let (line1, issue_link) = build_header_line_1(build, max_width);
+    let (line1, ticket_link) = build_header_line_1(build, max_width);
     (
         vec![
             line1,
@@ -4393,7 +4393,7 @@ fn build_feed_header_lines_linked(
                 Style::default().fg(Color::DarkGray),
             )),
         ],
-        issue_link,
+        ticket_link,
     )
 }
 
@@ -4426,7 +4426,7 @@ fn build_header_line_1(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let make_issue_prefix =
+    let make_ticket_prefix =
         |with_label: bool| -> (Vec<Span<'static>>, Option<(usize, usize, String)>) {
             let Some(tid) = ticket_id else {
                 return (Vec::new(), None);
@@ -4434,7 +4434,7 @@ fn build_header_line_1(
             let mut spans = Vec::new();
             let mut col = 0usize;
             if with_label {
-                let lbl = "issue: ";
+                let lbl = "ticket: ";
                 col += display_width(lbl);
                 spans.push(Span::styled(lbl, Style::default().fg(Color::DarkGray)));
             }
@@ -4507,7 +4507,7 @@ fn build_header_line_1(
 
     // Tier 0: everything plus the PR badge (the first thing dropped under width pressure).
     if pr.is_some() {
-        let (mut tier0, link) = make_issue_prefix(true);
+        let (mut tier0, link) = make_ticket_prefix(true);
         tier0.extend(make_left(build.branch.clone(), build.target_branch.clone()));
         tier0.extend(with_pr(make_right(true, false)));
         let line0 = Line::from(tier0);
@@ -4517,7 +4517,7 @@ fn build_header_line_1(
     }
 
     // Tier 1: Full issue + branch -> target + labeled stage & turns
-    let (mut tier1, link1) = make_issue_prefix(true);
+    let (mut tier1, link1) = make_ticket_prefix(true);
     tier1.extend(make_left(build.branch.clone(), build.target_branch.clone()));
     tier1.extend(make_right(true, false));
     let line1 = Line::from(tier1);
@@ -4525,8 +4525,8 @@ fn build_header_line_1(
         return (line1, link1);
     }
 
-    // Tier 2: Drop word labels ("issue: " / "stage: " / "turns: ") first
-    let (mut tier2, link2) = make_issue_prefix(false);
+    // Tier 2: Drop word labels ("ticket: " / "stage: " / "turns: ") first
+    let (mut tier2, link2) = make_ticket_prefix(false);
     tier2.extend(make_left(build.branch.clone(), build.target_branch.clone()));
     tier2.extend(make_right(false, false));
     let line2 = Line::from(tier2);
@@ -4534,7 +4534,7 @@ fn build_header_line_1(
         return (line2, link2);
     }
 
-    // Tier 3: Ellipsize branch by display width, always preserving issue link, stage, status, turns
+    // Tier 3: Ellipsize branch by display width, always preserving ticket link, stage, status, turns
     let right_full = make_right(false, false);
     let right_full_w = Line::from(right_full.clone()).width();
     let right = if max_width.saturating_sub(right_full_w) >= 16 {
@@ -4543,13 +4543,13 @@ fn build_header_line_1(
         make_right(false, true)
     };
     let right_w = Line::from(right.clone()).width();
-    let (issue_spans, issue_link) = make_issue_prefix(false);
-    let issue_w = Line::from(issue_spans.clone()).width();
-    let (mut spans, final_link, left_budget) = if issue_w > 0 && issue_w + right_w <= max_width {
+    let (ticket_spans, ticket_link) = make_ticket_prefix(false);
+    let ticket_w = Line::from(ticket_spans.clone()).width();
+    let (mut spans, final_link, left_budget) = if ticket_w > 0 && ticket_w + right_w <= max_width {
         (
-            issue_spans,
-            issue_link,
-            max_width.saturating_sub(right_w + issue_w),
+            ticket_spans,
+            ticket_link,
+            max_width.saturating_sub(right_w + ticket_w),
         )
     } else {
         (Vec::new(), None, max_width.saturating_sub(right_w))
@@ -4585,7 +4585,7 @@ fn build_header_line_1(
             // Skip leading " · " separator when nothing fits on the left
             spans.extend(right.into_iter().skip(1));
         } else {
-            // Issue prefix already ends with " · "; drop duplicate separator from right
+            // Ticket prefix already ends with " · "; drop duplicate separator from right
             spans.extend(right.into_iter().skip(1));
         }
     } else {
@@ -5424,7 +5424,7 @@ mod tests {
     #[test]
     fn build_channel_pinned_shows_only_its_own_build_overrides() {
         let mut app = app_with_build_overrides();
-        app.feeds_open = true;
+        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Channel("build-a".to_string());
         app.loaded_channel_id = Some("build-a".to_string());
         app.loaded_channel_build = app.builds.iter().find(|b| b.slug == "a").cloned();
@@ -5492,8 +5492,8 @@ mod tests {
             "ticket ID replaces the slug:\n{text}"
         );
 
-        // Feeds `#general` Pinned pane.
-        app.feeds_open = true;
+        // Channels `#general` Pinned pane.
+        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Channel("general".to_string());
         app.loaded_channel_id = Some("general".to_string());
         let text = buffer_to_string(&render_app_buffer(&app, 300, 40));
@@ -5511,7 +5511,7 @@ mod tests {
     #[test]
     fn agent_view_meta_shows_runner_args_and_override_provenance() {
         let mut app = App::new(None);
-        app.feeds_open = true;
+        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
         app.loaded_agent_turn = Some(TurnRun {
             id: "turn_1".to_string(),
@@ -5561,7 +5561,7 @@ mod tests {
         use super::super::data::TuiChannelSummary;
 
         let mut app = App::new(None);
-        app.feeds_open = true;
+        app.channels_open = true;
         app.channels = vec![TuiChannelSummary {
             id: "build-demo".to_string(),
             kind: "build".to_string(),
@@ -5985,7 +5985,7 @@ mod tests {
 
     fn feeds_channel_app(cid: &str, state: ChannelReplyState) -> App {
         let mut app = App::new(None);
-        app.feeds_open = true;
+        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Channel(cid.to_string());
         app.loaded_channel_id = Some(cid.to_string());
         app.loaded_channel_messages = vec![make_message("Hello")];
@@ -6292,7 +6292,7 @@ mod tests {
         let builds_pos = find_substring_pos(&buf_builds, " Builds ").unwrap();
         let general_pos = find_substring_pos(&buf_builds, "┌ #general ").unwrap();
         let dash_tab_pos = find_substring_pos(&buf_builds, " Dashboard ").unwrap();
-        let feeds_tab_pos = find_substring_pos(&buf_builds, " Feeds ").unwrap();
+        let channels_tab_pos = find_substring_pos(&buf_builds, " Channels ").unwrap();
 
         // Focused Builds title cell is Cyan + BOLD; unfocused `#general` is Gray + not BOLD.
         let builds_cell = buf_builds.cell((builds_pos.0 + 1, builds_pos.1)).unwrap();
@@ -6320,7 +6320,10 @@ mod tests {
             assert_eq!(find_substring_pos(&buf, " Builds "), Some(builds_pos));
             assert_eq!(find_substring_pos(&buf, "┌ #general "), Some(general_pos));
             assert_eq!(find_substring_pos(&buf, " Dashboard "), Some(dash_tab_pos));
-            assert_eq!(find_substring_pos(&buf, " Feeds "), Some(feeds_tab_pos));
+            assert_eq!(
+                find_substring_pos(&buf, " Channels "),
+                Some(channels_tab_pos)
+            );
         }
 
         // Focused `#general` gets Cyan + BOLD styling while Builds reverts to Gray.
@@ -6348,8 +6351,8 @@ mod tests {
         );
         app.tabs_focused = false;
 
-        // Feeds tab: plain `Feeds` sidebar title, channel view, receipt view, running/done/missing agent.
-        app.feeds_open = true;
+        // Channels tab: plain `Channels` sidebar title, channel view, receipt view, running/done/missing agent.
+        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Channel("build-t-10-focus".to_string());
         app.loaded_channel_id = Some("build-t-10-focus".to_string());
         app.loaded_channel_receipt = Some(LoadedVerifyReceipt {
@@ -6369,16 +6372,19 @@ mod tests {
             log_error: None,
         });
 
-        app.feed_modal_focus = FeedModalFocus::List;
+        app.channels_focus = ChannelsFocus::List;
         let buf_list = render_app_buffer(&app, 120, 32);
-        let feeds_pos = find_substring_pos(&buf_list, "┌ Feeds ─").unwrap();
+        let channels_pos = find_substring_pos(&buf_list, "┌ Channels ─").unwrap();
         let ch_pos = find_substring_pos(&buf_list, " #build-t-10-focus ").unwrap();
         assert!(!buffer_to_string(&buf_list).contains("[*] "));
 
-        app.feed_modal_focus = FeedModalFocus::View;
+        app.channels_focus = ChannelsFocus::View;
         let buf_view = render_app_buffer(&app, 120, 32);
         assert!(!buffer_to_string(&buf_view).contains("[*] "));
-        assert_eq!(find_substring_pos(&buf_view, "┌ Feeds ─"), Some(feeds_pos));
+        assert_eq!(
+            find_substring_pos(&buf_view, "┌ Channels ─"),
+            Some(channels_pos)
+        );
         assert_eq!(
             find_substring_pos(&buf_view, " #build-t-10-focus "),
             Some(ch_pos)
@@ -8302,7 +8308,7 @@ mod tests {
             .expect("TRIAGE heading")
             .1;
         assert!(y_active < y_queue && y_queue < y_triage);
-        assert_eq!(hits.issue_rows.len(), 3);
+        assert_eq!(hits.ticket_rows.len(), 3);
 
         // Detail pane renders metadata strip, joined divider, and Markdown body (no raw `**`).
         assert!(txt.contains("T-4 Implement OAuth token rotation"), "{txt}");
@@ -8316,7 +8322,7 @@ mod tests {
         assert!(txt.contains("Tab: pane  Esc: tabs  q: quit"), "{txt}");
     }
 
-    // --- T-74: per-channel Feeds drafts and the receipt toggle -----------------------------
+    // --- T-74: per-channel Channels drafts and the receipt toggle -----------------------------
 
     use super::super::data::TuiChannelSummary;
     use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -8339,7 +8345,7 @@ mod tests {
         );
     }
 
-    /// Feeds open on `#build-a` (sidebar focused) with `#build-a` and `#build-b` listed.
+    /// Channels open on `#build-a` (sidebar focused) with `#build-a` and `#build-b` listed.
     fn two_channel_feeds_app() -> App {
         let mut app = App::new(None);
         app.builds = ["a", "b"]
@@ -8358,8 +8364,8 @@ mod tests {
                 pinned_summary: None,
             })
             .collect();
-        app.feeds_open = true;
-        app.feed_modal_focus = FeedModalFocus::List;
+        app.channels_open = true;
+        app.channels_focus = ChannelsFocus::List;
         app.selected_feed = FeedLoadTarget::Channel("build-a".to_string());
         app
     }
@@ -8394,7 +8400,7 @@ mod tests {
     fn feeds_draft_tag_and_composer_owner_follow_the_selected_channel() {
         let mut app = two_channel_feeds_app();
         feed_keys(&mut app, "i,h,i,Tab");
-        assert_eq!(app.feed_modal_focus, FeedModalFocus::List);
+        assert_eq!(app.channels_focus, ChannelsFocus::List);
 
         let (buf, hits, _) = render_with_hits(&app, 120, 32);
         let txt = buffer_to_string(&buf);
@@ -8480,7 +8486,7 @@ mod tests {
         assert_eq!(text, "v receipt");
 
         // Channel composer focused: `^R receipt`; with a scroll hint before it too.
-        app.feed_modal_focus = FeedModalFocus::View;
+        app.channels_focus = ChannelsFocus::View;
         assert!(app.is_feed_channel_composer_active());
         let (text, _, _) = badge_of(&app);
         assert_eq!(text, "^R receipt");
@@ -8515,7 +8521,7 @@ mod tests {
     fn receipt_badge_region_only_exists_when_hints_fit() {
         let mut app = two_channel_feeds_app();
         with_receipt(&mut app, "build-a");
-        app.feed_modal_focus = FeedModalFocus::View;
+        app.channels_focus = ChannelsFocus::View;
         app.loaded_channel_messages = (0..25)
             .map(|i| make_message(&format!("message {i}")))
             .collect();
@@ -8554,23 +8560,23 @@ mod tests {
     #[test]
     fn feeds_footer_advertises_receipt_keys_only_with_a_receipt() {
         let mut app = two_channel_feeds_app();
-        app.feed_modal_focus = FeedModalFocus::View;
+        app.channels_focus = ChannelsFocus::View;
         assert!(app.is_feed_channel_composer_active());
         let (_, row) = footer_row(&app, 140);
         assert!(row.contains(COMPOSER_HINTS), "{row:?}");
         assert!(!row.contains("Ctrl-R"), "{row:?}");
-        app.feed_modal_focus = FeedModalFocus::List;
+        app.channels_focus = ChannelsFocus::List;
         let (_, row) = footer_row(&app, 140);
         assert_eq!(row.trim_end(), "Tab: pane  Esc: tabs  q: quit");
 
         with_receipt(&mut app, "build-a");
         let (_, row) = footer_row(&app, 140);
         assert_eq!(row.trim_end(), "Tab: pane  v: receipt  Esc: tabs  q: quit");
-        app.feed_modal_focus = FeedModalFocus::View;
+        app.channels_focus = ChannelsFocus::View;
         let (_, row) = footer_row(&app, 140);
         assert_eq!(
             row.trim_end(),
-            "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: feeds list  Esc: tabs  Ctrl-U: clear"
+            "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: channels list  Esc: tabs  Ctrl-U: clear"
         );
         app.feed_receipt_view = true;
         let (_, row) = footer_row(&app, 140);
@@ -8621,16 +8627,16 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum PinnedSurface {
         Dashboard,
-        Feeds,
+        Channels,
     }
 
     impl PinnedSurface {
-        const ALL: [PinnedSurface; 2] = [PinnedSurface::Dashboard, PinnedSurface::Feeds];
+        const ALL: [PinnedSurface; 2] = [PinnedSurface::Dashboard, PinnedSurface::Channels];
 
         fn owner(self) -> LinkOwner {
             match self {
                 PinnedSurface::Dashboard => LinkOwner::Dashboard,
-                PinnedSurface::Feeds => LinkOwner::Channel("general".to_string()),
+                PinnedSurface::Channels => LinkOwner::Channel("general".to_string()),
             }
         }
     }
@@ -8650,7 +8656,7 @@ mod tests {
                 PinnedSurface::Dashboard => {
                     render_general_pinned_content(frame, area, app, &mut hits, false);
                 }
-                PinnedSurface::Feeds => {
+                PinnedSurface::Channels => {
                     render_feed_channel_pinned(frame, area, app, &mut hits, true, None);
                 }
             })
@@ -8847,8 +8853,8 @@ mod tests {
 
     fn feeds_general_app(briefing: &str) -> App {
         let mut app = briefing_app(briefing);
-        app.feeds_open = true;
-        app.feed_modal_focus = FeedModalFocus::View;
+        app.channels_open = true;
+        app.channels_focus = ChannelsFocus::View;
         app.selected_feed = FeedLoadTarget::Channel("general".to_string());
         app.loaded_channel_id = Some("general".to_string());
         app.loaded_channel_pinned_summary = Some(briefing.to_string());
@@ -8929,17 +8935,17 @@ mod tests {
                 t42[0].rect.as_position(),
                 &hits,
             );
-            assert_ne!(app.active_tab(), ScreenTab::Issues, "{owner:?}");
+            assert_ne!(app.active_tab(), ScreenTab::Tickets, "{owner:?}");
             mouse(
                 &mut app,
                 MouseEventKind::Up(MouseButton::Left),
                 t42[0].rect.as_position(),
                 &hits,
             );
-            assert_eq!(app.active_tab(), ScreenTab::Issues, "{owner:?}");
-            assert_eq!(app.selected_issue_id.as_deref(), Some("T-42"));
-            assert_eq!(app.pinned_issue_id.as_deref(), Some("T-42"));
-            assert_eq!(app.issues_focus, IssuesFocus::Detail);
+            assert_eq!(app.active_tab(), ScreenTab::Tickets, "{owner:?}");
+            assert_eq!(app.selected_ticket_id.as_deref(), Some("T-42"));
+            assert_eq!(app.pinned_ticket_id.as_deref(), Some("T-42"));
+            assert_eq!(app.tickets_focus, TicketsFocus::Detail);
             let text = buffer_to_string(&render_app_buffer(&app, 140, 40));
             assert!(text.contains("T-42 Shipped thing"), "{text}");
         }
@@ -8974,7 +8980,7 @@ mod tests {
         assert_eq!(joined, "wrapped long ticket label");
 
         let mut feeds = two_channel_feeds_app();
-        feeds.feed_modal_focus = FeedModalFocus::View;
+        feeds.channels_focus = ChannelsFocus::View;
         feeds.loaded_channel_id = Some("build-a".to_string());
         let mut chan_msg = msg.clone();
         chan_msg.channel_id = "build-a".to_string();
@@ -9030,7 +9036,7 @@ mod tests {
         ticket.blockers_resolved = false;
         ticket.body = "Body [修正バグ](ticket:T-20)\n\n| L | R | C |\n|:--|--:|:-:|\n| [a](ticket:T-30) | [bb](ticket:T-40) | [c](ticket:T-50) |\n| long cell | x | middle |".to_string();
         let app = issue_app(ticket);
-        let owner = LinkOwner::Issue("T-1".to_string());
+        let owner = LinkOwner::Ticket("T-1".to_string());
         let (buf, hits, _) = render_with_hits(&app, 120, 35);
         assert_eq!(
             link_texts(&buf, &hits, &owner),
@@ -9064,7 +9070,7 @@ mod tests {
         };
         for width in [70u16, 80, 90, 100] {
             let (buf, hits) = detail(width);
-            let area = hits.issues_detail.unwrap();
+            let area = hits.tickets_detail.unwrap();
             for (text, id) in link_texts(&buf, &hits, &owner) {
                 assert!(
                     !text.is_empty() && id.starts_with(&text),
@@ -9143,11 +9149,11 @@ mod tests {
         ];
         app.tickets = vec![mk_ticket("T-42", "Auth flow")];
 
-        // 1. Issues detail header renders `channel: #build-t-42-auth` and links to Feeds.
+        // 1. Tickets detail header renders `channel: #build-t-42-auth` and links to Channels.
         for key in crate::tui::app::parse_key_sequence("2").unwrap() {
             app.handle_key(key);
         }
-        assert_eq!(app.active_tab(), ScreenTab::Issues);
+        assert_eq!(app.active_tab(), ScreenTab::Tickets);
         let (buf, hits, _) = render_with_hits(&app, 120, 30);
         let ch_hit = hits
             .ticket_links
@@ -9156,9 +9162,9 @@ mod tests {
             .unwrap_or_else(|| panic!("missing channel link in:\n{}", buffer_to_string(&buf)))
             .clone();
         assert_eq!(rect_text(&buf, ch_hit.rect), format!("#{ch_id}"));
-        assert_eq!(ch_hit.owner, LinkOwner::Issue("T-42".to_string()));
+        assert_eq!(ch_hit.owner, LinkOwner::Ticket("T-42".to_string()));
 
-        // Clicking the channel link (Down + Up in selectable IssueMeta) opens Feeds on that channel.
+        // Clicking the channel link (Down + Up in selectable TicketMeta) opens Channels on that channel.
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Up(MouseButton::Left),
@@ -9173,10 +9179,10 @@ mod tests {
                 &hits,
             );
         }
-        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+        assert_eq!(app.active_tab(), ScreenTab::Channels);
         assert_eq!(app.selected_feed, FeedLoadTarget::Channel(ch_id.clone()));
 
-        // 2. Feeds `#build-t-42-auth` header renders `issue: T-42` / `T-42` and links back to Issues.
+        // 2. Channels `#build-t-42-auth` header renders `ticket: T-42` / `T-42` and links back to Tickets.
         app.loaded_channel_id = Some(ch_id.clone());
         app.loaded_channel_build = Some(build);
         let (buf, hits, _) = render_with_hits(&app, 120, 30);
@@ -9184,10 +9190,13 @@ mod tests {
             .ticket_links
             .iter()
             .find(|h| matches!(&h.target, LinkTarget::Ticket(id) if id == "T-42"))
-            .unwrap_or_else(|| panic!("missing issue link in:\n{}", buffer_to_string(&buf)))
+            .unwrap_or_else(|| panic!("missing ticket link in:\n{}", buffer_to_string(&buf)))
             .clone();
         assert_eq!(rect_text(&buf, issue_hit.rect), "T-42");
         assert_eq!(issue_hit.owner, LinkOwner::Channel(ch_id));
+        let header_row = cells_text(&buf, Rect::new(0, issue_hit.rect.y, 120, 1));
+        assert!(header_row.contains("ticket: T-42"), "{header_row}");
+        assert!(!header_row.contains("issue:"), "{header_row}");
 
         app.handle_mouse(
             MouseEvent {
@@ -9198,7 +9207,104 @@ mod tests {
             },
             &hits,
         );
-        assert_eq!(app.active_tab(), ScreenTab::Issues);
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-42"));
+        assert_eq!(app.active_tab(), ScreenTab::Tickets);
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-42"));
+    }
+
+    #[test]
+    fn build_channel_header_ticket_label_drops_under_width_pressure_and_stays_clickable() {
+        let mut build = sample_build("t-42-auth", "active", "coding", None, None, "passed");
+        build.ticket_id = Some("T-42".to_string());
+        let ch_id = "build-t-42-auth".to_string();
+        let full_branch = "ab/t-42-auth → main-v2";
+
+        // Tier widths from the constructed header: Tier 1 keeps the `ticket: ` label; Tier 2
+        // drops word labels but keeps the full branch and the bare `T-42` link at column 0.
+        let (wide, wide_link) = build_header_line_1(&build, 10_000);
+        let tier1_w = wide.width();
+        let wide_text = line_text(&wide);
+        assert!(wide_text.starts_with("ticket: T-42"), "{wide_text}");
+        assert_eq!(wide_link, Some((8, 4, "T-42".to_string())));
+        let (tier2, tier2_link) = build_header_line_1(&build, tier1_w - 1);
+        let tier2_w = tier2.width();
+        let tier2_text = line_text(&tier2);
+        assert!(tier2_text.starts_with("T-42"), "{tier2_text}");
+        assert!(!tier2_text.contains("ticket: "), "{tier2_text}");
+        assert!(tier2_text.contains(full_branch), "{tier2_text}");
+        assert_eq!(tier2_link, Some((0, 4, "T-42".to_string())));
+        assert!(tier2_w < tier1_w);
+        assert_eq!(
+            line_text(&build_header_line_1(&build, tier2_w).0),
+            tier2_text
+        );
+
+        let mut app = App::new(None);
+        app.builds = vec![build.clone()];
+        app.channels = vec![TuiChannelSummary {
+            id: ch_id.clone(),
+            kind: "build".to_string(),
+            build_id: Some(build.id.clone()),
+            pinned_summary: None,
+        }];
+        app.tickets = vec![mk_ticket("T-42", "Auth flow")];
+        app.open_channel_link(&ch_id);
+        assert_eq!(app.active_tab(), ScreenTab::Channels);
+        app.loaded_channel_id = Some(ch_id.clone());
+        app.loaded_channel_build = Some(build);
+
+        // Pick the first terminal width whose rendered header (feed pane minus borders and
+        // padding) lands in the Tier 2 window: Tier 2 fits, Tier 1 does not.
+        let (width, buf, hits) = (40u16..=200)
+            .find_map(|w| {
+                let (buf, hits, _) = render_with_hits(&app, w, 30);
+                let header_w = hits.modal_view?.width.saturating_sub(4) as usize;
+                (tier2_w <= header_w && header_w < tier1_w).then_some((w, buf, hits))
+            })
+            .expect("a terminal width renders a Tier 2 build header");
+        let view = hits.modal_view.unwrap();
+        let ticket_hit = hits
+            .ticket_links
+            .iter()
+            .find(|h| matches!(&h.target, LinkTarget::Ticket(id) if id == "T-42"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing ticket link at {width}:\n{}",
+                    buffer_to_string(&buf)
+                )
+            })
+            .clone();
+        let header_row = cells_text(&buf, Rect::new(view.x, ticket_hit.rect.y, view.width, 1));
+        assert!(!header_row.contains("ticket: "), "{header_row}");
+        assert!(header_row.contains(full_branch), "{header_row}");
+        assert_eq!(rect_text(&buf, ticket_hit.rect), "T-42");
+        assert_eq!(ticket_hit.rect.x, view.x + 2, "{header_row}");
+        assert_eq!(ticket_hit.owner, LinkOwner::Channel(ch_id));
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: ticket_hit.rect.x,
+                row: ticket_hit.rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hits,
+        );
+        assert_eq!(app.active_tab(), ScreenTab::Tickets);
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-42"));
+    }
+
+    #[test]
+    fn tickets_tab_empty_state_says_no_open_tickets() {
+        let mut app = App::new(None);
+        for key in crate::tui::app::parse_key_sequence("2").unwrap() {
+            app.handle_key(key);
+        }
+        assert_eq!(app.active_tab(), ScreenTab::Tickets);
+        let (buf, _, _) = render_with_hits(&app, 120, 30);
+        let txt = buffer_to_string(&buf);
+        assert!(txt.contains("┌ Tickets ─"), "{txt}");
+        assert!(txt.contains("┌ Ticket ─"), "{txt}");
+        assert!(txt.contains("(no open tickets)"), "{txt}");
+        assert!(!txt.to_lowercase().contains("issue"), "{txt}");
     }
 }

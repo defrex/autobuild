@@ -510,21 +510,21 @@ fn u_opens_from_non_composer_surfaces_and_types_in_composers() {
     key(&mut app, "u");
     assert!(app.update_modal.is_some(), "tabs");
 
-    // Issues list.
+    // Tickets list.
     let mut app = available_app();
     app.tickets = vec![ticket("#1", "Something", "ready")];
     key(&mut app, "2");
-    assert_eq!(app.active_tab(), ScreenTab::Issues);
+    assert_eq!(app.active_tab(), ScreenTab::Tickets);
     key(&mut app, "u");
-    assert!(app.update_modal.is_some(), "Issues");
+    assert!(app.update_modal.is_some(), "Tickets");
 
-    // Feeds sidebar.
+    // Channels sidebar.
     let mut app = available_app();
     key(&mut app, "3");
-    assert_eq!(app.active_tab(), ScreenTab::Feeds);
+    assert_eq!(app.active_tab(), ScreenTab::Channels);
     assert!(!app.is_feed_channel_composer_active());
     key(&mut app, "u");
-    assert!(app.update_modal.is_some(), "Feeds sidebar");
+    assert!(app.update_modal.is_some(), "Channels sidebar");
 
     // Dashboard composer types `u`.
     let mut app = available_app();
@@ -533,11 +533,11 @@ fn u_opens_from_non_composer_surfaces_and_types_in_composers() {
     assert!(app.update_modal.is_none());
     assert_eq!(app.composer.text(), "u");
 
-    // Feeds channel composer types `u`.
+    // Channels-tab channel composer types `u`.
     let mut app = available_app();
     key(&mut app, "3");
     app.selected_feed = FeedLoadTarget::Channel("general".into());
-    app.feed_modal_focus = crate::tui::app::FeedModalFocus::View;
+    app.channels_focus = crate::tui::app::ChannelsFocus::View;
     assert!(app.is_feed_channel_composer_active());
     key(&mut app, "u");
     assert!(app.update_modal.is_none());
@@ -683,7 +683,7 @@ fn old_results_never_disturb_a_reopened_modal() {
     assert!(app.status_notice_warn);
     assert_eq!(
         app.status_notice.as_deref(),
-        Some("Upgrade ticket failed: boom (check Issues before retrying)")
+        Some("Upgrade ticket failed: boom (check Tickets before retrying)")
     );
     key(&mut app, "Tab");
     assert!(matches!(
@@ -710,7 +710,7 @@ fn old_results_never_disturb_a_reopened_modal() {
         Some("Upgrade ticket #42 is already open")
     );
 
-    // AlreadyOpen with modal A still open: navigates to Issues on that ticket.
+    // AlreadyOpen with modal A still open: navigates to Tickets on that ticket.
     let mut app = available_app();
     let job = start_filing(&mut app);
     app.tickets
@@ -720,8 +720,8 @@ fn old_results_never_disturb_a_reopened_modal() {
         result: already_open_42(),
     });
     assert!(app.update_modal.is_none());
-    assert_eq!(app.active_tab(), ScreenTab::Issues);
-    assert_eq!(app.selected_issue_id.as_deref(), Some("#42"));
+    assert_eq!(app.active_tab(), ScreenTab::Tickets);
+    assert_eq!(app.selected_ticket_id.as_deref(), Some("#42"));
     assert_eq!(app.tickets.iter().filter(|t| t.id == "#42").count(), 1);
 }
 
@@ -739,8 +739,8 @@ fn already_open_navigates_to_a_ticket_this_app_has_not_polled_yet() {
     });
     assert!(refresh);
     assert!(app.update_modal.is_none());
-    assert_eq!(app.active_tab(), ScreenTab::Issues);
-    assert_eq!(app.selected_issue_id.as_deref(), Some("#42"));
+    assert_eq!(app.active_tab(), ScreenTab::Tickets);
+    assert_eq!(app.selected_ticket_id.as_deref(), Some("#42"));
     assert_eq!(
         app.status_notice.as_deref(),
         Some("Upgrade ticket #42 is already open")
@@ -822,8 +822,8 @@ fn fast_duplicate_check_navigates_without_a_job() {
     ));
     assert!(!app.update_jobs.busy());
     assert!(app.update_modal.is_none());
-    assert_eq!(app.active_tab(), ScreenTab::Issues);
-    assert_eq!(app.selected_issue_id.as_deref(), Some("#9"));
+    assert_eq!(app.active_tab(), ScreenTab::Tickets);
+    assert_eq!(app.selected_ticket_id.as_deref(), Some("#9"));
     assert_eq!(
         app.status_notice.as_deref(),
         Some("Upgrade ticket #9 is already open")
@@ -975,8 +975,8 @@ fn upgrading_badge_click_navigates_to_build_feed_or_issue() {
     assert!(frame.contains("↑ Upgrading 9.9.9"), "{frame}");
     let rect = hits.update_badge.expect("badge hit region");
     click_rect(&mut app, rect, &hits);
-    assert_eq!(app.active_tab(), ScreenTab::Issues);
-    assert_eq!(app.selected_issue_id.as_deref(), Some("#5"));
+    assert_eq!(app.active_tab(), ScreenTab::Tickets);
+    assert_eq!(app.selected_ticket_id.as_deref(), Some("#5"));
 
     let mut app = available_app();
     app.tickets = vec![ticket("#5", "Upgrade Autobuild to 9.9.9", "in_progress")];
@@ -984,7 +984,7 @@ fn upgrading_badge_click_navigates_to_build_feed_or_issue() {
     app.channels.push(channel("build-up"));
     let (hits, _) = render(&mut app, 120, 20);
     click_rect(&mut app, hits.update_badge.unwrap(), &hits);
-    assert_eq!(app.active_tab(), ScreenTab::Feeds);
+    assert_eq!(app.active_tab(), ScreenTab::Channels);
     assert_eq!(
         app.selected_feed,
         FeedLoadTarget::Channel("build-up".into())

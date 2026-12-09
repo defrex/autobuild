@@ -295,7 +295,7 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     assert!(child_row.contains('…'), "{child_row}");
     assert!(!frame_120.contains("t-102-streaming-log-tailer"));
     assert!(frame_120.contains("Dashboard"));
-    assert!(frame_120.contains("Feeds"));
+    assert!(frame_120.contains("Channels"));
     assert!(frame_120.contains("NEEDS YOUR INPUT"));
     // Unified `#general` frame with `Pinned · HH:MM` on the right and no background working badge.
     assert!(frame_120.contains("┌ #general ─"));

@@ -87,9 +87,8 @@ fn update_fixture_header_shows_the_badge_and_showcase_does_not() {
         h.starts_with(&format!("Autobuild 2.0  ↑ {} [FIXTURE: update]", next())),
         "{h}"
     );
-    for tab in ["Dashboard", "Issues", "Feeds"] {
-        assert!(h.contains(tab), "{h}");
-    }
+    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
+    assert!(!h.contains("Issues") && !h.contains("Feeds"), "{h}");
 
     let show = workspace(FixtureScenario::Showcase);
     let frame = dump(&show, 120, 40, "");
@@ -102,6 +101,17 @@ fn update_fixture_header_shows_the_badge_and_showcase_does_not() {
     let h = header(&frame);
     assert!(h.starts_with("Autobuild 2.0 [FIXTURE: update]"), "{h}");
     assert!(!h.contains('↑'), "{h}");
+
+    // The badge needs `Autobuild 2.0 [FIXTURE: update]` (31) + gap and badge (16) + the
+    // `Dashboard`/`Tickets`/`Channels` tabs (32) + a 2-cell gap = 81 columns.
+    let frame = dump(&ws, 81, 20, "");
+    let h = header(&frame);
+    assert!(h.contains('↑'), "{h}");
+    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
+    let frame = dump(&ws, 80, 20, "");
+    let h = header(&frame);
+    assert!(!h.contains('↑'), "{h}");
+    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
 }
 
 #[test]
@@ -119,10 +129,10 @@ fn upgrading_badge_clicks_through_to_issue_or_build_feed() {
     );
     // The badge starts at column 15 (after `Autobuild 2.0` and two spaces).
     let frame = dump(&ws, 120, 40, "click:15:0");
-    assert!(header(&frame).contains("Issues"), "{frame}");
+    assert!(header(&frame).contains("Tickets"), "{frame}");
     assert!(
         frame.contains(&title) && frame.contains(&t.id),
-        "Issues detail shows the ticket:\n{frame}"
+        "Tickets detail shows the ticket:\n{frame}"
     );
 
     board(&ws)

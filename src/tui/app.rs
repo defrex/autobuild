@@ -1,5 +1,5 @@
 //! Pure TUI application state: Builds Gantt tree, Director Briefing + Chat,
-//! full-screen Feed mode (`#channels` + `@agents`), and `@director` composer.
+//! full-screen the Channels tab (`#channels` + `@agents`), and `@director` composer.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -38,12 +38,12 @@ use super::update::{UpdateJobs, UpdateModal, UpdateModalHits};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenTab {
     Dashboard,
-    Feeds,
-    Issues,
+    Channels,
+    Tickets,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IssuesFocus {
+pub enum TicketsFocus {
     List,
     Detail,
 }
@@ -55,7 +55,7 @@ pub enum FocusPane {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FeedModalFocus {
+pub enum ChannelsFocus {
     List,
     View,
 }
@@ -190,10 +190,10 @@ pub enum FeedItem {
 pub enum LinkOwner {
     /// Dashboard `#general` messages and Pinned briefing.
     Dashboard,
-    /// A Feeds `#channel` (messages and Pinned), by channel id.
+    /// A Channels `#channel` (messages and Pinned), by channel id.
     Channel(String),
-    /// The Issues detail pane, by the shown ticket id.
-    Issue(String),
+    /// The Tickets detail pane, by the shown ticket id.
+    Ticket(String),
 }
 
 /// Destination of a clickable internal link rendered inside the TUI.
@@ -204,7 +204,7 @@ pub enum LinkTarget {
 }
 
 /// One rendered cell run of a clickable internal link (`[label](ticket:<id>)`, a `[ticket:…]`
-/// chip, an Issues metadata id/channel link, or a build channel header issue link).
+/// chip, a Tickets metadata id/channel link, or a build channel header ticket link).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketLinkHit {
     pub rect: Rect,
@@ -242,13 +242,13 @@ pub struct HitRegions {
     /// Input pumped between renders can switch channels, so mouse handlers reject regions
     /// whose owner no longer matches the visible composer.
     pub composer_owner: Option<String>,
-    /// The Feeds view's `v receipt` / `^R receipt` / `v messages` border badge and the channel
+    /// The Channels view's `v receipt` / `^R receipt` / `v messages` border badge and the channel
     /// it was rendered for.
     pub receipt_toggle: Option<(Rect, String)>,
-    pub issues_sidebar: Option<Rect>,
-    pub issue_rows: Vec<(u16, String)>,
-    pub issues_detail: Option<Rect>,
-    pub issues_detail_max_scroll: u16,
+    pub tickets_sidebar: Option<Rect>,
+    pub ticket_rows: Vec<(u16, String)>,
+    pub tickets_detail: Option<Rect>,
+    pub tickets_detail_max_scroll: u16,
     /// Visible internal ticket link rects, tagged with the surface that drew them.
     pub ticket_links: Vec<TicketLinkHit>,
     /// Next unused [`TicketLinkHit::group`] id in this frame.
@@ -432,7 +432,7 @@ pub struct App {
     /// The Board's stored display timezone; UTC until the first snapshot.
     pub display_tz: chrono_tz::Tz,
 
-    // Loaded Feeds tab content (when `feeds_open` is true)
+    // Loaded Channels tab content (when `channels_open` is true)
     pub loaded_channel_id: Option<String>,
     pub loaded_channel_pinned_summary: Option<String>,
     pub loaded_channel_messages: Vec<Message>,
@@ -463,12 +463,12 @@ pub struct App {
     pub director_chat_max_scroll: u16,
     pub director_chat_follow_bottom: bool,
 
-    // Feeds tab state (`f` or `Enter` on a build, or the top-level `Feeds` tab)
-    pub feeds_open: bool,
-    pub feed_modal_focus: FeedModalFocus,
+    // Channels tab state (`f` or `Enter` on a build, or the top-level `Channels` tab)
+    pub channels_open: bool,
+    pub channels_focus: ChannelsFocus,
     pub selected_feed: FeedLoadTarget,
-    /// Sticky agent turn kept visible in the Feeds sidebar if a focused running agent finishes
-    /// while Feed mode is open, cleared automatically when switching feeds or closing Feed mode.
+    /// Sticky agent turn kept visible in the Channels sidebar if a focused running agent finishes
+    /// while the Channels tab is open, cleared automatically when switching feeds or closing the Channels tab.
     pub pinned_agent_turn: Option<TurnRun>,
     pub feed_scroll: u16,
     pub feed_max_scroll: u16,
@@ -478,25 +478,25 @@ pub struct App {
     pub feed_receipt_view: bool,
     pub agent_raw_mode: bool,
 
-    // Issues tab state (`3` or top-level `Issues` tab)
-    pub issues_open: bool,
-    pub issues_focus: IssuesFocus,
-    pub selected_issue_id: Option<String>,
-    pub hovered_issue_id: Option<String>,
-    pub issue_detail_scroll: u16,
-    pub issue_detail_max_scroll: u16,
-    /// A ticket opened from a link that is not in the Issues sidebar (`done`, `closed`,
+    // Tickets tab state (`2` or the top-level `Tickets` tab)
+    pub tickets_open: bool,
+    pub tickets_focus: TicketsFocus,
+    pub selected_ticket_id: Option<String>,
+    pub hovered_ticket_id: Option<String>,
+    pub ticket_detail_scroll: u16,
+    pub ticket_detail_max_scroll: u16,
+    /// A ticket opened from a link that is not in the Tickets sidebar (`done`, `closed`,
     /// `icebox`). It stays selected across snapshot refreshes while it still exists, until
-    /// a sidebar ticket is picked or the Issues tab is left.
-    pub pinned_issue_id: Option<String>,
+    /// a sidebar ticket is picked or the Tickets tab is left.
+    pub pinned_ticket_id: Option<String>,
     /// Mouse position over a ticket link and the surface it was on; the link at that
     /// position in the current frame renders with the hover style.
     pub hovered_ticket_link: Option<(LinkOwner, Position)>,
 
-    // Single @director composer input (also shared when viewing `#general` in Feeds)
+    // Single @director composer input (also shared when viewing `#general` in Channels)
     pub composer: Composer,
     pub last_composer_width: usize,
-    /// Per-channel drafts for non-`#general` channels in the Feeds tab, keyed by channel id.
+    /// Per-channel drafts for non-`#general` channels in the Channels tab, keyed by channel id.
     /// Never holds `"general"`, which shares `composer` with the Dashboard.
     pub channel_drafts: HashMap<String, Composer>,
     pub last_feed_composer_width: usize,
@@ -619,8 +619,8 @@ impl App {
             director_chat_scroll: 0,
             director_chat_max_scroll: 0,
             director_chat_follow_bottom: true,
-            feeds_open: false,
-            feed_modal_focus: FeedModalFocus::List,
+            channels_open: false,
+            channels_focus: ChannelsFocus::List,
             selected_feed: FeedLoadTarget::Channel("general".to_string()),
             pinned_agent_turn: None,
             feed_scroll: 0,
@@ -630,13 +630,13 @@ impl App {
             feed_pinned_max_scroll: 0,
             feed_receipt_view: false,
             agent_raw_mode: false,
-            issues_open: false,
-            issues_focus: IssuesFocus::List,
-            selected_issue_id: None,
-            hovered_issue_id: None,
-            issue_detail_scroll: 0,
-            issue_detail_max_scroll: 0,
-            pinned_issue_id: None,
+            tickets_open: false,
+            tickets_focus: TicketsFocus::List,
+            selected_ticket_id: None,
+            hovered_ticket_id: None,
+            ticket_detail_scroll: 0,
+            ticket_detail_max_scroll: 0,
+            pinned_ticket_id: None,
             hovered_ticket_link: None,
             composer: Composer::new(),
             last_composer_width: 60,
@@ -682,7 +682,7 @@ impl App {
 
     /// Whether a centered overlay modal is open. This is the single list of overlay modals:
     /// every overlay must be added here, because an open modal defers a `when_idle` restart
-    /// through [`App::has_unsent_draft`]. The Feeds and Issues tabs are top-level tabs, not
+    /// through [`App::has_unsent_draft`]. The Channels and Tickets tabs are top-level tabs, not
     /// modals, and never count. Overlays: the Update modal.
     pub fn modal_open(&self) -> bool {
         #[cfg(test)]
@@ -757,9 +757,9 @@ impl App {
         }
 
         // Sticky focused agent handling: if the currently selected `@agent` stopped running
-        // while Feed mode is open, keep it pinned until the user switches feeds or closes
-        // Feed mode.
-        if !self.feeds_open {
+        // while the Channels tab is open, keep it pinned until the user switches feeds or closes
+        // the Channels tab.
+        if !self.channels_open {
             self.pinned_agent_turn = None;
         } else {
             match &self.selected_feed {
@@ -787,10 +787,10 @@ impl App {
             }
         }
 
-        // Maintain valid selections for Builds and Feeds.
+        // Maintain valid selections for Builds and Channels.
         self.reconcile_selected_build();
         self.reconcile_selected_feed();
-        self.reconcile_selected_issue();
+        self.reconcile_selected_ticket();
 
         if self.active_channel_receipt().is_none() {
             self.feed_receipt_view = false;
@@ -836,28 +836,28 @@ impl App {
         }
     }
 
-    /// True while the currently visible channel (Dashboard `#general`, or the Feeds-selected
+    /// True while the currently visible channel (Dashboard `#general`, or the Channels-selected
     /// `#channel`) shows a Replying indicator, which drives the fast animation poll. The
-    /// Issues tab shows no channel, and the Verify Receipt inspector hides the indicator, so
+    /// Tickets tab shows no channel, and the Verify Receipt inspector hides the indicator, so
     /// neither ever requests the fast poll.
     pub fn visible_channel_replying(&self) -> bool {
         match self.active_tab() {
-            ScreenTab::Feeds => {
+            ScreenTab::Channels => {
                 let receipt_view =
                     self.feed_receipt_view && self.active_channel_receipt().is_some();
                 !receipt_view && self.active_channel_reply_state() == ChannelReplyState::Replying
             }
             ScreenTab::Dashboard => self.general_reply_state == ChannelReplyState::Replying,
-            ScreenTab::Issues => false,
+            ScreenTab::Tickets => false,
         }
     }
 
-    /// True when the Feeds tab's right pane is focused on a `#channel` (not receipt view)
+    /// True when the Channels tab's right pane is focused on a `#channel` (not receipt view)
     /// so its inline channel composer is actively capturing input.
     pub fn is_feed_channel_composer_active(&self) -> bool {
-        self.feeds_open
+        self.channels_open
             && !self.tabs_focused
-            && self.feed_modal_focus == FeedModalFocus::View
+            && self.channels_focus == ChannelsFocus::View
             && matches!(self.selected_feed, FeedLoadTarget::Channel(_))
             && !(self.feed_receipt_view && self.active_channel_receipt().is_some())
     }
@@ -882,7 +882,7 @@ impl App {
             .or_default()
     }
 
-    /// The Feeds-selected channel id, or `None` when an agent turn is selected.
+    /// The Channels-selected channel id, or `None` when an agent turn is selected.
     fn selected_channel_id(&self) -> Option<&str> {
         match &self.selected_feed {
             FeedLoadTarget::Channel(cid) => Some(cid.as_str()),
@@ -890,7 +890,7 @@ impl App {
         }
     }
 
-    /// The channel whose draft a paste or clipboard read targets right now: the Feeds-selected
+    /// The channel whose draft a paste or clipboard read targets right now: the Channels-selected
     /// channel while its composer is active, otherwise the Dashboard's `#general`.
     fn paste_target(&self) -> String {
         if self.is_feed_channel_composer_active()
@@ -901,7 +901,7 @@ impl App {
         "general".to_owned()
     }
 
-    /// Returns the composer associated with the currently selected channel in Feeds
+    /// Returns the composer associated with the currently selected channel in Channels
     /// (`#general` shares the Dashboard composer; other channels keep their own draft).
     pub fn active_feed_composer(&self) -> &Composer {
         self.selected_channel_id()
@@ -932,8 +932,8 @@ impl App {
         self.briefing_scroll = self.briefing_scroll.min(self.briefing_max_scroll);
         self.feed_pinned_max_scroll = hits.modal_pinned_max_scroll;
         self.feed_pinned_scroll = self.feed_pinned_scroll.min(self.feed_pinned_max_scroll);
-        self.issue_detail_max_scroll = hits.issues_detail_max_scroll;
-        self.issue_detail_scroll = self.issue_detail_scroll.min(self.issue_detail_max_scroll);
+        self.ticket_detail_max_scroll = hits.tickets_detail_max_scroll;
+        self.ticket_detail_scroll = self.ticket_detail_scroll.min(self.ticket_detail_max_scroll);
 
         self.director_chat_max_scroll = hits.director_chat_max_scroll;
         if self.director_chat_follow_bottom {
@@ -1075,9 +1075,9 @@ impl App {
         }
     }
 
-    /// Returns the feed target to load/tail when the Feeds modal is open, or `None` when closed.
+    /// Returns the feed target to load/tail when the Channels tab is open, or `None` when closed.
     pub fn active_feed_load_target(&self) -> Option<&FeedLoadTarget> {
-        if self.feeds_open {
+        if self.channels_open {
             Some(&self.selected_feed)
         } else {
             None
@@ -1089,8 +1089,8 @@ impl App {
     /// pane is focused.
     pub fn visible_builds(&self) -> Vec<&Build> {
         let sticky_selected = !self.tabs_focused
-            && !self.feeds_open
-            && !self.issues_open
+            && !self.channels_open
+            && !self.tickets_open
             && self.focus == FocusPane::Builds;
         self.builds
             .iter()
@@ -1352,8 +1352,8 @@ impl App {
         rows.iter().position(|r| r.build.slug == slug)
     }
 
-    /// Channels shown in the Feeds modal sidebar: repo channels first, then build channels
-    /// for active builds (or the currently selected build channel while Feed mode is open).
+    /// Channels shown in the Channels tab sidebar: repo channels first, then build channels
+    /// for active builds (or the currently selected build channel while the Channels tab is open).
     pub fn visible_channels(&self) -> Vec<&TuiChannelSummary> {
         let active_build_channels: Vec<String> = self
             .builds
@@ -1368,7 +1368,7 @@ impl App {
                 if c.kind == "repo" {
                     return true;
                 }
-                if self.feeds_open
+                if self.channels_open
                     && matches!(&self.selected_feed, FeedLoadTarget::Channel(sel) if *sel == c.id)
                 {
                     return true;
@@ -1378,13 +1378,13 @@ impl App {
             .collect()
     }
 
-    /// Running agents shown under `AGENTS` in the Feeds modal sidebar, plus a sticky finished
-    /// agent while Feed mode is open and it remains selected.
+    /// Running agents shown under `AGENTS` in the Channels tab sidebar, plus a sticky finished
+    /// agent while the Channels tab is open and it remains selected.
     pub fn visible_agents(&self) -> Vec<(&TurnRun, bool)> {
         let mut out: Vec<(&TurnRun, bool)> =
             self.active_turn_runs.iter().map(|t| (t, true)).collect();
 
-        if self.feeds_open
+        if self.channels_open
             && let Some(pinned) = &self.pinned_agent_turn
             && !out.iter().any(|(t, _)| t.id == pinned.id)
         {
@@ -1404,7 +1404,7 @@ impl App {
     }
 
     fn reconcile_selected_feed(&mut self) {
-        if !self.feeds_open {
+        if !self.channels_open {
             self.pinned_agent_turn = None;
         }
 
@@ -1443,11 +1443,11 @@ impl App {
         }
     }
 
-    /// Tickets grouped for the Issues sidebar in display order:
+    /// Tickets grouped for the Tickets sidebar in display order:
     /// 1. `ACTIVE` (linked to an active build or `status == "in_progress"`, ordered to match `Builds`)
     /// 2. `QUEUE` (`status == "ready"`, excluding active builds)
     /// 3. `TRIAGE` (`status == "triage"`, excluding active builds)
-    pub fn grouped_issues(&self) -> (Vec<&Ticket>, Vec<&Ticket>, Vec<&Ticket>) {
+    pub fn grouped_tickets(&self) -> (Vec<&Ticket>, Vec<&Ticket>, Vec<&Ticket>) {
         let mut active_build_ticket_ids: Vec<&str> = Vec::new();
         let mut active_set: HashSet<&str> = HashSet::new();
         for row in self.visible_build_rows() {
@@ -1502,8 +1502,8 @@ impl App {
         (active, queue, triage)
     }
 
-    pub fn ordered_issue_ids(&self) -> Vec<String> {
-        let (active, queue, triage) = self.grouped_issues();
+    pub fn ordered_ticket_ids(&self) -> Vec<String> {
+        let (active, queue, triage) = self.grouped_tickets();
         active
             .into_iter()
             .chain(queue)
@@ -1512,8 +1512,8 @@ impl App {
             .collect()
     }
 
-    pub fn selected_issue(&self) -> Option<&Ticket> {
-        let id = self.selected_issue_id.as_deref()?;
+    pub fn selected_ticket(&self) -> Option<&Ticket> {
+        let id = self.selected_ticket_id.as_deref()?;
         self.tickets.iter().find(|t| t.id == id)
     }
 
@@ -1536,36 +1536,36 @@ impl App {
         self.channels.iter().any(|c| c.id == ch_id).then_some(ch_id)
     }
 
-    fn reconcile_selected_issue(&mut self) {
-        let ids = self.ordered_issue_ids();
-        if let Some(sel) = self.selected_issue_id.as_deref() {
+    fn reconcile_selected_ticket(&mut self) {
+        let ids = self.ordered_ticket_ids();
+        if let Some(sel) = self.selected_ticket_id.as_deref() {
             if ids.iter().any(|id| id == sel) {
-                if self.pinned_issue_id.as_deref().is_some_and(|p| p != sel) {
-                    self.pinned_issue_id = None;
+                if self.pinned_ticket_id.as_deref().is_some_and(|p| p != sel) {
+                    self.pinned_ticket_id = None;
                 }
                 return;
             }
             // A link-opened non-sidebar ticket stays shown while it still exists.
-            if self.pinned_issue_id.as_deref() == Some(sel)
+            if self.pinned_ticket_id.as_deref() == Some(sel)
                 && self.tickets.iter().any(|t| t.id == sel)
             {
                 return;
             }
         }
-        self.pinned_issue_id = None;
-        self.selected_issue_id = ids.into_iter().next();
-        self.issue_detail_scroll = 0;
+        self.pinned_ticket_id = None;
+        self.selected_ticket_id = ids.into_iter().next();
+        self.ticket_detail_scroll = 0;
     }
 
     /// The issue after (`down`) or before the selection in the sidebar order. A
     /// selection outside the sidebar (a pinned ticket) moves to the first sidebar issue.
-    fn adjacent_issue_id(&self, down: bool) -> Option<String> {
-        let ids = self.ordered_issue_ids();
+    fn adjacent_ticket_id(&self, down: bool) -> Option<String> {
+        let ids = self.ordered_ticket_ids();
         if ids.is_empty() {
             return None;
         }
         let curr = self
-            .selected_issue_id
+            .selected_ticket_id
             .as_deref()
             .and_then(|sel| ids.iter().position(|id| id == sel));
         let idx = match curr {
@@ -1577,12 +1577,12 @@ impl App {
     }
 
     /// The surface whose rendered ticket links are live right now, or `None` when the
-    /// visible screen shows no links (Feeds agent transcript or Verify Receipt view, or
-    /// Issues with nothing selected).
+    /// visible screen shows no links (Channels agent transcript or Verify Receipt view, or
+    /// Tickets with nothing selected).
     pub fn link_owner(&self) -> Option<LinkOwner> {
         match self.active_tab() {
             ScreenTab::Dashboard => Some(LinkOwner::Dashboard),
-            ScreenTab::Feeds => match &self.selected_feed {
+            ScreenTab::Channels => match &self.selected_feed {
                 FeedLoadTarget::Channel(cid)
                     if !(self.feed_receipt_view && self.active_channel_receipt().is_some()) =>
                 {
@@ -1590,7 +1590,7 @@ impl App {
                 }
                 FeedLoadTarget::Channel(_) | FeedLoadTarget::Agent(_) => None,
             },
-            ScreenTab::Issues => self.selected_issue_id.clone().map(LinkOwner::Issue),
+            ScreenTab::Tickets => self.selected_ticket_id.clone().map(LinkOwner::Ticket),
         }
     }
 
@@ -1601,7 +1601,7 @@ impl App {
         }
     }
 
-    /// Opens a channel link: switches to the Feeds tab directly onto `channel_id` and focuses
+    /// Opens a channel link: switches to the Channels tab directly onto `channel_id` and focuses
     /// the channel pane. An unknown channel leaves the screen unchanged with a warning notice.
     pub(crate) fn open_channel_link(&mut self, channel_id: &str) -> AppAction {
         if !self.channels.iter().any(|c| c.id == channel_id) {
@@ -1609,18 +1609,18 @@ impl App {
             return AppAction::None;
         }
         self.bump_view_epoch();
-        self.issues_open = false;
-        self.hovered_issue_id = None;
-        self.pinned_issue_id = None;
+        self.tickets_open = false;
+        self.hovered_ticket_id = None;
+        self.pinned_ticket_id = None;
         self.hovered_ticket_link = None;
         self.select_channel(channel_id.to_string());
-        self.feeds_open = true;
-        self.feed_modal_focus = FeedModalFocus::View;
+        self.channels_open = true;
+        self.channels_focus = ChannelsFocus::View;
         self.reconcile_selected_build();
         AppAction::SelectionChanged
     }
 
-    /// Opens a ticket link: switches to the Issues tab with the ticket shown and the detail
+    /// Opens a ticket link: switches to the Tickets tab with the ticket shown and the detail
     /// pane focused, pinning it when it is not in the sidebar. An unknown id leaves the
     /// screen unchanged with a warning notice.
     pub(crate) fn open_ticket_link(&mut self, raw: &str) -> AppAction {
@@ -1634,32 +1634,32 @@ impl App {
             self.set_notice(format!("Ticket {raw} not found"), true);
             return AppAction::None;
         };
-        let action = self.switch_tab(ScreenTab::Issues);
+        let action = self.switch_tab(ScreenTab::Tickets);
         self.bump_view_epoch();
-        self.pinned_issue_id =
-            (!self.ordered_issue_ids().contains(&canonical)).then(|| canonical.clone());
-        self.selected_issue_id = Some(canonical);
-        self.issues_focus = IssuesFocus::Detail;
-        self.issue_detail_scroll = 0;
+        self.pinned_ticket_id =
+            (!self.ordered_ticket_ids().contains(&canonical)).then(|| canonical.clone());
+        self.selected_ticket_id = Some(canonical);
+        self.tickets_focus = TicketsFocus::Detail;
+        self.ticket_detail_scroll = 0;
         self.hovered_ticket_link = None;
-        self.hovered_issue_id = None;
+        self.hovered_ticket_id = None;
         action
     }
 
-    fn select_issue(&mut self, id: String) {
-        self.pinned_issue_id = None;
-        if self.selected_issue_id.as_deref() != Some(id.as_str()) {
-            self.selected_issue_id = Some(id);
-            self.issue_detail_scroll = 0;
+    fn select_ticket(&mut self, id: String) {
+        self.pinned_ticket_id = None;
+        if self.selected_ticket_id.as_deref() != Some(id.as_str()) {
+            self.selected_ticket_id = Some(id);
+            self.ticket_detail_scroll = 0;
             self.bump_view_epoch();
         }
     }
 
     pub fn active_tab(&self) -> ScreenTab {
-        if self.issues_open {
-            ScreenTab::Issues
-        } else if self.feeds_open {
-            ScreenTab::Feeds
+        if self.tickets_open {
+            ScreenTab::Tickets
+        } else if self.channels_open {
+            ScreenTab::Channels
         } else {
             ScreenTab::Dashboard
         }
@@ -1671,39 +1671,39 @@ impl App {
         }
         match tab {
             ScreenTab::Dashboard => {
-                let was_feeds = self.feeds_open;
-                self.issues_open = false;
-                self.hovered_issue_id = None;
-                self.pinned_issue_id = None;
+                let was_channels = self.channels_open;
+                self.tickets_open = false;
+                self.hovered_ticket_id = None;
+                self.pinned_ticket_id = None;
                 self.hovered_ticket_link = None;
-                if was_feeds {
-                    self.close_feeds();
+                if was_channels {
+                    self.close_channels();
                     AppAction::SelectionChanged
                 } else {
                     AppAction::None
                 }
             }
-            ScreenTab::Feeds => {
-                self.issues_open = false;
-                self.hovered_issue_id = None;
-                self.pinned_issue_id = None;
+            ScreenTab::Channels => {
+                self.tickets_open = false;
+                self.hovered_ticket_id = None;
+                self.pinned_ticket_id = None;
                 self.hovered_ticket_link = None;
-                if !self.feeds_open {
-                    self.open_feeds_list();
+                if !self.channels_open {
+                    self.open_channels_list();
                     AppAction::SelectionChanged
                 } else {
                     AppAction::None
                 }
             }
-            ScreenTab::Issues => {
-                let was_feeds = self.feeds_open;
-                if was_feeds {
-                    self.close_feeds();
+            ScreenTab::Tickets => {
+                let was_channels = self.channels_open;
+                if was_channels {
+                    self.close_channels();
                 }
-                self.issues_open = true;
+                self.tickets_open = true;
                 self.reconcile_selected_build();
-                self.reconcile_selected_issue();
-                if was_feeds {
+                self.reconcile_selected_ticket();
+                if was_channels {
                     AppAction::SelectionChanged
                 } else {
                     AppAction::None
@@ -1717,12 +1717,12 @@ impl App {
         self.reconcile_selected_build();
     }
 
-    fn open_feeds_list(&mut self) {
+    fn open_channels_list(&mut self) {
         self.bump_view_epoch();
         self.reconcile_selected_feed();
-        self.feeds_open = true;
+        self.channels_open = true;
         self.feed_receipt_view = false;
-        self.feed_modal_focus = FeedModalFocus::List;
+        self.channels_focus = ChannelsFocus::List;
         self.reconcile_selected_build();
     }
 
@@ -1731,8 +1731,8 @@ impl App {
         if self.channels.iter().any(|c| c.id == ch_id) {
             self.bump_view_epoch();
             self.select_channel(ch_id);
-            self.feeds_open = true;
-            self.feed_modal_focus = FeedModalFocus::List;
+            self.channels_open = true;
+            self.channels_focus = ChannelsFocus::List;
             self.reconcile_selected_build();
             true
         } else {
@@ -1740,19 +1740,19 @@ impl App {
         }
     }
 
-    fn close_feeds(&mut self) {
-        // Reconcile while `feeds_open` is still true so a build that finished during Feed
+    fn close_channels(&mut self) {
+        // Reconcile while `channels_open` is still true so a build that finished during Feed
         // inspection cannot become sticky on return to Build mode.
         self.reconcile_selected_build();
         self.bump_view_epoch();
-        self.feeds_open = false;
+        self.channels_open = false;
         self.feed_receipt_view = false;
         self.hovered_feed_item = None;
         self.pinned_agent_turn = None;
         self.reconcile_selected_feed();
     }
 
-    /// Flattened navigable items in the Feeds modal sidebar (`CHANNELS` followed by `AGENTS`).
+    /// Flattened navigable items in the Channels tab sidebar (`CHANNELS` followed by `AGENTS`).
     pub fn feed_items(&self) -> Vec<FeedItem> {
         let mut items: Vec<FeedItem> = self
             .visible_channels()
@@ -1830,12 +1830,12 @@ impl App {
             return self.handle_tabs_key(key);
         }
 
-        if self.issues_open {
-            return self.handle_issues_key(key);
+        if self.tickets_open {
+            return self.handle_tickets_key(key);
         }
 
-        if self.feeds_open {
-            return self.handle_feeds_modal_key(key);
+        if self.channels_open {
+            return self.handle_channels_key(key);
         }
 
         if self.focus == FocusPane::DirectorInput {
@@ -1855,16 +1855,16 @@ impl App {
                     return AppAction::None;
                 }
                 KeyCode::Char('f') => {
-                    return self.switch_tab(ScreenTab::Feeds);
+                    return self.switch_tab(ScreenTab::Channels);
                 }
                 KeyCode::Char('1') => {
                     return self.switch_tab(ScreenTab::Dashboard);
                 }
                 KeyCode::Char('2') => {
-                    return self.switch_tab(ScreenTab::Issues);
+                    return self.switch_tab(ScreenTab::Tickets);
                 }
                 KeyCode::Char('3') => {
-                    return self.switch_tab(ScreenTab::Feeds);
+                    return self.switch_tab(ScreenTab::Channels);
                 }
                 KeyCode::Char(' ') => {
                     if self.focus == FocusPane::Builds
@@ -1958,8 +1958,8 @@ impl App {
         true
     }
 
-    fn handle_feeds_modal_key(&mut self, key: KeyEvent) -> AppAction {
-        // `Ctrl+R` toggles the Verify Receipt from any Feeds pane (sidebar, channel composer,
+    fn handle_channels_key(&mut self, key: KeyEvent) -> AppAction {
+        // `Ctrl+R` toggles the Verify Receipt from any Channels pane (sidebar, channel composer,
         // receipt view) without typing into the composer or moving focus.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R'))
@@ -1985,15 +1985,15 @@ impl App {
                     return self.switch_tab(ScreenTab::Dashboard);
                 }
                 KeyCode::Char('2') => {
-                    return self.switch_tab(ScreenTab::Issues);
+                    return self.switch_tab(ScreenTab::Tickets);
                 }
                 KeyCode::Char('3') => {
-                    return self.switch_tab(ScreenTab::Feeds);
+                    return self.switch_tab(ScreenTab::Channels);
                 }
                 KeyCode::Char('i') | KeyCode::Char('/') => {
                     if matches!(self.selected_feed, FeedLoadTarget::Channel(_)) {
                         self.feed_receipt_view = false;
-                        self.feed_modal_focus = FeedModalFocus::View;
+                        self.channels_focus = ChannelsFocus::View;
                         self.status_notice = None;
                     }
                     return AppAction::None;
@@ -2011,18 +2011,18 @@ impl App {
                     return AppAction::None;
                 }
                 KeyCode::Char('g') => {
-                    if self.feed_modal_focus == FeedModalFocus::View {
+                    if self.channels_focus == ChannelsFocus::View {
                         self.feed_follow_bottom = false;
                         self.feed_scroll = 0;
                     }
                     return AppAction::None;
                 }
                 KeyCode::Char('h') | KeyCode::Left => {
-                    self.feed_modal_focus = FeedModalFocus::List;
+                    self.channels_focus = ChannelsFocus::List;
                     return AppAction::None;
                 }
                 KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
-                    self.feed_modal_focus = FeedModalFocus::View;
+                    self.channels_focus = ChannelsFocus::View;
                     return AppAction::None;
                 }
                 _ => {}
@@ -2031,14 +2031,14 @@ impl App {
 
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
-                self.feed_modal_focus = match self.feed_modal_focus {
-                    FeedModalFocus::List => FeedModalFocus::View,
-                    FeedModalFocus::View => FeedModalFocus::List,
+                self.channels_focus = match self.channels_focus {
+                    ChannelsFocus::List => ChannelsFocus::View,
+                    ChannelsFocus::View => ChannelsFocus::List,
                 };
                 AppAction::None
             }
-            KeyCode::Down | KeyCode::Char('j') => match self.feed_modal_focus {
-                FeedModalFocus::List => {
+            KeyCode::Down | KeyCode::Char('j') => match self.channels_focus {
+                ChannelsFocus::List => {
                     let items = self.feed_items();
                     if items.is_empty() {
                         return AppAction::None;
@@ -2047,13 +2047,13 @@ impl App {
                     let next = (curr + 1).min(items.len() - 1);
                     self.select_feed_item(&items[next])
                 }
-                FeedModalFocus::View => {
+                ChannelsFocus::View => {
                     self.scroll_feed_view_down(1);
                     AppAction::None
                 }
             },
-            KeyCode::Up | KeyCode::Char('k') => match self.feed_modal_focus {
-                FeedModalFocus::List => {
+            KeyCode::Up | KeyCode::Char('k') => match self.channels_focus {
+                ChannelsFocus::List => {
                     let items = self.feed_items();
                     if items.is_empty() {
                         return AppAction::None;
@@ -2062,19 +2062,19 @@ impl App {
                     let prev = curr.saturating_sub(1);
                     self.select_feed_item(&items[prev])
                 }
-                FeedModalFocus::View => {
+                ChannelsFocus::View => {
                     self.scroll_feed_view_up(1);
                     AppAction::None
                 }
             },
             KeyCode::PageDown => {
-                if self.feed_modal_focus == FeedModalFocus::View {
+                if self.channels_focus == ChannelsFocus::View {
                     self.scroll_feed_view_down(10);
                 }
                 AppAction::None
             }
             KeyCode::PageUp => {
-                if self.feed_modal_focus == FeedModalFocus::View {
+                if self.channels_focus == ChannelsFocus::View {
                     self.scroll_feed_view_up(10);
                 }
                 AppAction::None
@@ -2085,7 +2085,7 @@ impl App {
 
     fn handle_feed_channel_input_key(&mut self, key: KeyEvent) -> AppAction {
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            self.feed_modal_focus = FeedModalFocus::List;
+            self.channels_focus = ChannelsFocus::List;
             return AppAction::None;
         }
         if key.code == KeyCode::PageUp {
@@ -2171,7 +2171,7 @@ impl App {
         }
     }
 
-    fn handle_issues_key(&mut self, key: KeyEvent) -> AppAction {
+    fn handle_tickets_key(&mut self, key: KeyEvent) -> AppAction {
         if key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Char('q') => {
@@ -2186,23 +2186,23 @@ impl App {
                     return self.switch_tab(ScreenTab::Dashboard);
                 }
                 KeyCode::Char('2') => {
-                    return self.switch_tab(ScreenTab::Issues);
+                    return self.switch_tab(ScreenTab::Tickets);
                 }
                 KeyCode::Char('3') | KeyCode::Char('f') => {
-                    return self.switch_tab(ScreenTab::Feeds);
+                    return self.switch_tab(ScreenTab::Channels);
                 }
                 KeyCode::Char('g') => {
-                    if self.issues_focus == IssuesFocus::Detail {
-                        self.issue_detail_scroll = 0;
+                    if self.tickets_focus == TicketsFocus::Detail {
+                        self.ticket_detail_scroll = 0;
                     }
                     return AppAction::None;
                 }
                 KeyCode::Char('h') | KeyCode::Left => {
-                    self.issues_focus = IssuesFocus::List;
+                    self.tickets_focus = TicketsFocus::List;
                     return AppAction::None;
                 }
                 KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
-                    self.issues_focus = IssuesFocus::Detail;
+                    self.tickets_focus = TicketsFocus::Detail;
                     return AppAction::None;
                 }
                 _ => {}
@@ -2211,51 +2211,51 @@ impl App {
 
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
-                self.issues_focus = match self.issues_focus {
-                    IssuesFocus::List => IssuesFocus::Detail,
-                    IssuesFocus::Detail => IssuesFocus::List,
+                self.tickets_focus = match self.tickets_focus {
+                    TicketsFocus::List => TicketsFocus::Detail,
+                    TicketsFocus::Detail => TicketsFocus::List,
                 };
                 AppAction::None
             }
-            KeyCode::Down | KeyCode::Char('j') => match self.issues_focus {
-                IssuesFocus::List => {
-                    if let Some(id) = self.adjacent_issue_id(true) {
-                        self.select_issue(id);
+            KeyCode::Down | KeyCode::Char('j') => match self.tickets_focus {
+                TicketsFocus::List => {
+                    if let Some(id) = self.adjacent_ticket_id(true) {
+                        self.select_ticket(id);
                     }
                     AppAction::None
                 }
-                IssuesFocus::Detail => {
-                    self.issue_detail_scroll = self
-                        .issue_detail_scroll
+                TicketsFocus::Detail => {
+                    self.ticket_detail_scroll = self
+                        .ticket_detail_scroll
                         .saturating_add(1)
-                        .min(self.issue_detail_max_scroll);
+                        .min(self.ticket_detail_max_scroll);
                     AppAction::None
                 }
             },
-            KeyCode::Up | KeyCode::Char('k') => match self.issues_focus {
-                IssuesFocus::List => {
-                    if let Some(id) = self.adjacent_issue_id(false) {
-                        self.select_issue(id);
+            KeyCode::Up | KeyCode::Char('k') => match self.tickets_focus {
+                TicketsFocus::List => {
+                    if let Some(id) = self.adjacent_ticket_id(false) {
+                        self.select_ticket(id);
                     }
                     AppAction::None
                 }
-                IssuesFocus::Detail => {
-                    self.issue_detail_scroll = self.issue_detail_scroll.saturating_sub(1);
+                TicketsFocus::Detail => {
+                    self.ticket_detail_scroll = self.ticket_detail_scroll.saturating_sub(1);
                     AppAction::None
                 }
             },
             KeyCode::PageDown => {
-                if self.issues_focus == IssuesFocus::Detail {
-                    self.issue_detail_scroll = self
-                        .issue_detail_scroll
+                if self.tickets_focus == TicketsFocus::Detail {
+                    self.ticket_detail_scroll = self
+                        .ticket_detail_scroll
                         .saturating_add(10)
-                        .min(self.issue_detail_max_scroll);
+                        .min(self.ticket_detail_max_scroll);
                 }
                 AppAction::None
             }
             KeyCode::PageUp => {
-                if self.issues_focus == IssuesFocus::Detail {
-                    self.issue_detail_scroll = self.issue_detail_scroll.saturating_sub(10);
+                if self.tickets_focus == TicketsFocus::Detail {
+                    self.ticket_detail_scroll = self.ticket_detail_scroll.saturating_sub(10);
                 }
                 AppAction::None
             }
@@ -2264,7 +2264,11 @@ impl App {
     }
 
     fn handle_tabs_key(&mut self, key: KeyEvent) -> AppAction {
-        const TABS: [ScreenTab; 3] = [ScreenTab::Dashboard, ScreenTab::Issues, ScreenTab::Feeds];
+        const TABS: [ScreenTab; 3] = [
+            ScreenTab::Dashboard,
+            ScreenTab::Tickets,
+            ScreenTab::Channels,
+        ];
 
         if key.modifiers.is_empty() {
             match key.code {
@@ -2276,22 +2280,22 @@ impl App {
                     return self.switch_tab(ScreenTab::Dashboard);
                 }
                 KeyCode::Char('2') => {
-                    return self.switch_tab(ScreenTab::Issues);
+                    return self.switch_tab(ScreenTab::Tickets);
                 }
                 KeyCode::Char('3') => {
-                    return self.switch_tab(ScreenTab::Feeds);
+                    return self.switch_tab(ScreenTab::Channels);
                 }
                 KeyCode::Char('i') | KeyCode::Char('/') => {
                     if self.active_tab() == ScreenTab::Dashboard {
                         self.tabs_focused = false;
                         self.set_focus(FocusPane::DirectorInput);
                         self.status_notice = None;
-                    } else if self.active_tab() == ScreenTab::Feeds
+                    } else if self.active_tab() == ScreenTab::Channels
                         && matches!(self.selected_feed, FeedLoadTarget::Channel(_))
                     {
                         self.tabs_focused = false;
                         self.feed_receipt_view = false;
-                        self.feed_modal_focus = FeedModalFocus::View;
+                        self.channels_focus = ChannelsFocus::View;
                         self.status_notice = None;
                     }
                     return AppAction::None;
@@ -2444,8 +2448,8 @@ impl App {
             return AppAction::None;
         }
         let on_dashboard_input = !self.tabs_focused
-            && !self.feeds_open
-            && !self.issues_open
+            && !self.channels_open
+            && !self.tickets_open
             && self.focus == FocusPane::DirectorInput;
         let on_feed_input = self.is_feed_channel_composer_active();
         if !on_dashboard_input && !on_feed_input {
@@ -2466,12 +2470,12 @@ impl App {
         AppAction::None
     }
 
-    /// Test shim: applies an outcome to the currently visible composer (the Feeds-selected
-    /// channel while Feeds is open, otherwise `#general`).
+    /// Test shim: applies an outcome to the currently visible composer (the Channels-selected
+    /// channel while Channels is open, otherwise `#general`).
     #[cfg(test)]
     pub fn apply_ingest_outcome(&mut self, outcome: IngestOutcome) {
         let target = match self.selected_channel_id() {
-            Some(cid) if self.feeds_open => cid.to_owned(),
+            Some(cid) if self.channels_open => cid.to_owned(),
             _ => "general".to_owned(),
         };
         self.apply_ingest_outcome_to(&target, outcome);
@@ -2500,8 +2504,8 @@ impl App {
             return;
         }
         let visible = match self.selected_channel_id() {
-            Some(cid) if self.feeds_open => cid,
-            _ if self.feeds_open => "",
+            Some(cid) if self.channels_open => cid,
+            _ if self.channels_open => "",
             _ => "general",
         };
         let suffix = if channel_id == visible {
@@ -2733,12 +2737,12 @@ impl App {
             _ => {}
         }
 
-        if self.issues_open {
-            return self.handle_issues_mouse(mouse, pos, hits);
+        if self.tickets_open {
+            return self.handle_tickets_mouse(mouse, pos, hits);
         }
 
-        if self.feeds_open {
-            return self.handle_feeds_modal_mouse(mouse, pos, hits);
+        if self.channels_open {
+            return self.handle_channels_mouse(mouse, pos, hits);
         }
 
         match mouse.kind {
@@ -2757,8 +2761,8 @@ impl App {
                 if let Some(&(_, idx)) =
                     hits.attachment_remove.iter().find(|(r, _)| r.contains(pos))
                 {
-                    // A chip drawn by a Feeds channel composer (stale frame after leaving
-                    // Feeds) must never remove from the Dashboard draft.
+                    // A chip drawn by a Channels-tab channel composer (stale frame after leaving
+                    // Channels) must never remove from the Dashboard draft.
                     if hits.composer_owner.as_deref() != Some("general") {
                         return AppAction::None;
                     }
@@ -2850,7 +2854,7 @@ impl App {
         }
     }
 
-    fn handle_issues_mouse(
+    fn handle_tickets_mouse(
         &mut self,
         mouse: MouseEvent,
         pos: Position,
@@ -2860,11 +2864,11 @@ impl App {
             MouseEventKind::Moved => {
                 self.hovered_build_slug = None;
                 self.hovered_feed_item = None;
-                self.hovered_issue_id =
-                    hits.issues_sidebar
+                self.hovered_ticket_id =
+                    hits.tickets_sidebar
                         .filter(|r| r.contains(pos))
                         .and_then(|_| {
-                            hits.issue_rows
+                            hits.ticket_rows
                                 .iter()
                                 .find(|(y, _)| *y == mouse.row)
                                 .map(|(_, id)| id.clone())
@@ -2872,36 +2876,36 @@ impl App {
                 AppAction::None
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if hits.issues_sidebar.is_some_and(|r| r.contains(pos)) {
-                    self.issues_focus = IssuesFocus::List;
-                    if let Some((_, id)) = hits.issue_rows.iter().find(|(y, _)| *y == mouse.row) {
-                        self.select_issue(id.clone());
+                if hits.tickets_sidebar.is_some_and(|r| r.contains(pos)) {
+                    self.tickets_focus = TicketsFocus::List;
+                    if let Some((_, id)) = hits.ticket_rows.iter().find(|(y, _)| *y == mouse.row) {
+                        self.select_ticket(id.clone());
                     }
                     return AppAction::None;
                 }
-                if hits.issues_detail.is_some_and(|r| r.contains(pos)) {
-                    self.issues_focus = IssuesFocus::Detail;
+                if hits.tickets_detail.is_some_and(|r| r.contains(pos)) {
+                    self.tickets_focus = TicketsFocus::Detail;
                     return AppAction::None;
                 }
                 AppAction::None
             }
             MouseEventKind::ScrollUp => {
-                if hits.issues_sidebar.is_some_and(|r| r.contains(pos)) {
-                    if let Some(id) = self.adjacent_issue_id(false) {
-                        self.select_issue(id);
+                if hits.tickets_sidebar.is_some_and(|r| r.contains(pos)) {
+                    if let Some(id) = self.adjacent_ticket_id(false) {
+                        self.select_ticket(id);
                     }
-                } else if hits.issues_detail.is_some_and(|r| r.contains(pos)) {
-                    self.scroll_issue_detail(-3, hits.issues_detail_max_scroll);
+                } else if hits.tickets_detail.is_some_and(|r| r.contains(pos)) {
+                    self.scroll_ticket_detail(-3, hits.tickets_detail_max_scroll);
                 }
                 AppAction::None
             }
             MouseEventKind::ScrollDown => {
-                if hits.issues_sidebar.is_some_and(|r| r.contains(pos)) {
-                    if let Some(id) = self.adjacent_issue_id(true) {
-                        self.select_issue(id);
+                if hits.tickets_sidebar.is_some_and(|r| r.contains(pos)) {
+                    if let Some(id) = self.adjacent_ticket_id(true) {
+                        self.select_ticket(id);
                     }
-                } else if hits.issues_detail.is_some_and(|r| r.contains(pos)) {
-                    self.scroll_issue_detail(3, hits.issues_detail_max_scroll);
+                } else if hits.tickets_detail.is_some_and(|r| r.contains(pos)) {
+                    self.scroll_ticket_detail(3, hits.tickets_detail_max_scroll);
                 }
                 AppAction::None
             }
@@ -2909,7 +2913,7 @@ impl App {
         }
     }
 
-    fn handle_feeds_modal_mouse(
+    fn handle_channels_mouse(
         &mut self,
         mouse: MouseEvent,
         pos: Position,
@@ -2932,11 +2936,11 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 // Clicking the `← Builds` pill in the top bar returns to Build mode.
                 if hits.back_to_builds.is_some_and(|r| r.contains(pos)) {
-                    self.close_feeds();
+                    self.close_channels();
                     return AppAction::SelectionChanged;
                 }
                 if hits.modal_sidebar.is_some_and(|r| r.contains(pos)) {
-                    self.feed_modal_focus = FeedModalFocus::List;
+                    self.channels_focus = ChannelsFocus::List;
                     if let Some((_, item)) =
                         hits.modal_feed_rows.iter().find(|(y, _)| *y == mouse.row)
                     {
@@ -2958,7 +2962,7 @@ impl App {
                     if Some(cid.as_str()) == self.selected_channel_id()
                         && self.toggle_feed_receipt_view()
                     {
-                        self.feed_modal_focus = FeedModalFocus::View;
+                        self.channels_focus = ChannelsFocus::View;
                     }
                     return AppAction::None;
                 }
@@ -2967,12 +2971,12 @@ impl App {
                 {
                     if let Some(owner) = &owner {
                         self.draft_for_mut(owner).remove_attachment(idx);
-                        self.feed_modal_focus = FeedModalFocus::View;
+                        self.channels_focus = ChannelsFocus::View;
                     }
                     return AppAction::None;
                 }
                 if hits.modal_view.is_some_and(|r| r.contains(pos)) {
-                    self.feed_modal_focus = FeedModalFocus::View;
+                    self.channels_focus = ChannelsFocus::View;
                     if let Some(owner) = &owner
                         && let Some(geom) = &hits.modal_composer_geometry
                         && geom.inner_rect.contains(pos)
@@ -3125,8 +3129,8 @@ impl App {
                 self.director_chat_scroll,
                 Some(self.director_chat_follow_bottom),
             ),
-            SelectPane::IssueMeta(_) => (0, None),
-            SelectPane::IssueBody(_) => (self.issue_detail_scroll, None),
+            SelectPane::TicketMeta(_) => (0, None),
+            SelectPane::TicketBody(_) => (self.ticket_detail_scroll, None),
             SelectPane::FeedView(_) => (self.feed_scroll, Some(self.feed_follow_bottom)),
             SelectPane::FeedPinned(_) => (self.feed_pinned_scroll, None),
         }
@@ -3141,8 +3145,8 @@ impl App {
                     self.director_chat_follow_bottom = f;
                 }
             }
-            SelectPane::IssueMeta(_) => {}
-            SelectPane::IssueBody(_) => self.issue_detail_scroll = scroll,
+            SelectPane::TicketMeta(_) => {}
+            SelectPane::TicketBody(_) => self.ticket_detail_scroll = scroll,
             SelectPane::FeedView(_) => {
                 self.feed_scroll = scroll;
                 if let Some(f) = follow {
@@ -3202,9 +3206,9 @@ impl App {
         }
     }
 
-    /// Wheel scrolling of the Issues detail pane.
-    fn scroll_issue_detail(&mut self, delta: i32, max: u16) {
-        self.scroll_pane(&SelectPane::IssueBody(String::new()), delta, max);
+    /// Wheel scrolling of the Tickets detail pane.
+    fn scroll_ticket_detail(&mut self, delta: i32, max: u16) {
+        self.scroll_pane(&SelectPane::TicketBody(String::new()), delta, max);
     }
 
     /// Stops a pane from following new content, keeping its current top (Decision 7).
@@ -3729,11 +3733,11 @@ mod tests {
         let fresh = || App::new(None);
         let mut app = fresh();
         assert!(!app.has_unsent_draft());
-        // Feeds and Issues are tabs, not modals: open tabs with empty composers never defer.
-        app.feeds_open = true;
+        // Channels and Tickets are tabs, not modals: open tabs with empty composers never defer.
+        app.channels_open = true;
         assert!(!app.has_unsent_draft());
-        app.feeds_open = false;
-        app.issues_open = true;
+        app.channels_open = false;
+        app.tickets_open = true;
         assert!(!app.has_unsent_draft());
         assert!(!app.modal_open());
 
@@ -4180,12 +4184,12 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec!["alpha", "beta"]
             );
-            // Sticky build in Builds must NOT leak into visible_channels when Feeds is closed.
+            // Sticky build in Builds must NOT leak into visible_channels when Channels is closed.
             assert!(!app.visible_channels().iter().any(|c| c.id == "build-alpha"));
             app
         };
 
-        // 1. Leaving Builds via Tab (`#general`), 2 (Feeds), i (`#general`), f (Feeds), or Esc (tabs)
+        // 1. Leaving Builds via Tab (`#general`), 2 (Channels), i (`#general`), f (Channels), or Esc (tabs)
         //    drops the finished build immediately and returning focus does not resurrect it.
         for key_seq in ["Tab", "2", "i", "f", "Esc"] {
             let mut app = setup_sticky();
@@ -4208,13 +4212,13 @@ mod tests {
             // Return focus to Builds; merged alpha must stay gone.
             if app.tabs_focused {
                 app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-            } else if app.feeds_open {
+            } else if app.channels_open {
                 app.handle_key(parse_key_sequence("1").unwrap()[0]);
             } else if app.focus == FocusPane::DirectorInput {
                 app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
             }
             assert!(!app.tabs_focused);
-            assert!(!app.feeds_open);
+            assert!(!app.channels_open);
             assert_eq!(app.focus, FocusPane::Builds);
             assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
             assert_eq!(
@@ -4344,15 +4348,15 @@ mod tests {
         ));
         assert_eq!(app.selected_build_slug.as_deref(), Some("alpha"));
 
-        // Press Enter on sticky finished build -> opens `#build-alpha` in Feed mode.
+        // Press Enter on sticky finished build -> opens `#build-alpha` in the Channels tab.
         let act = app.handle_key(parse_key_sequence("Enter").unwrap()[0]);
         assert_eq!(act, AppAction::SelectionChanged);
-        assert!(app.feeds_open);
+        assert!(app.channels_open);
         assert_eq!(
             app.selected_feed,
             FeedLoadTarget::Channel("build-alpha".to_string())
         );
-        // Channel stays visible in `visible_channels()` while Feed mode is open.
+        // Channel stays visible in `visible_channels()` while the Channels tab is open.
         assert!(app.visible_channels().iter().any(|c| c.id == "build-alpha"));
 
         // Press Esc -> focuses tabs, then Left -> returns to Dashboard; both finished build and
@@ -4364,7 +4368,7 @@ mod tests {
         assert!(app.tabs_focused);
         let act = app.handle_key(parse_key_sequence("Left").unwrap()[0]);
         assert_eq!(act, AppAction::SelectionChanged);
-        assert!(!app.feeds_open);
+        assert!(!app.channels_open);
         assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
         assert!(!app.visible_builds().iter().any(|b| b.slug == "alpha"));
         assert!(!app.visible_channels().iter().any(|c| c.id == "build-alpha"));
@@ -4373,11 +4377,11 @@ mod tests {
             FeedLoadTarget::Channel("general".to_string())
         );
 
-        // Drop back into Builds, then open Feeds (`f`) while `beta` is selected, then `beta` merges.
+        // Drop back into Builds, then open Channels (`f`) while `beta` is selected, then `beta` merges.
         app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
         assert!(!app.tabs_focused);
         app.handle_key(parse_key_sequence("f").unwrap()[0]);
-        assert!(app.feeds_open);
+        assert!(app.channels_open);
         app.apply_snapshot(make_test_snapshot(
             vec![
                 make_test_build("alpha", "merged"),
@@ -4385,9 +4389,9 @@ mod tests {
             ],
             make_test_channels(&["alpha", "beta"]),
         ));
-        // Closing Feeds via `1` must NOT make `beta` sticky on return to Dashboard.
+        // Closing Channels via `1` must NOT make `beta` sticky on return to Dashboard.
         app.handle_key(parse_key_sequence("1").unwrap()[0]);
-        assert!(!app.feeds_open);
+        assert!(!app.channels_open);
         assert!(app.visible_builds().is_empty());
         assert_eq!(app.selected_build_slug, None);
     }
@@ -4397,8 +4401,8 @@ mod tests {
         let mut app = App::new(None);
         let turn = make_test_turn("turn_1", "coder:alpha", true);
 
-        // Open Feed mode inspecting a finished pinned agent.
-        app.feeds_open = true;
+        // Open the Channels tab inspecting a finished pinned agent.
+        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
         let mut snap = make_test_snapshot(
             vec![make_test_build("alpha", "active")],
@@ -4417,7 +4421,7 @@ mod tests {
         );
         assert_eq!(app.loaded_agent_raw_lines, vec!["line 1".to_string()]);
 
-        // Transient `loaded_agent_turn: None` while Feeds is open must NOT drop the pin or kick
+        // Transient `loaded_agent_turn: None` while Channels is open must NOT drop the pin or kick
         // `selected_feed` back to `#general`.
         let transient_snap = make_test_snapshot(
             vec![make_test_build("alpha", "active")],
@@ -4656,17 +4660,17 @@ mod tests {
         press(&mut app, "Esc");
         assert!(app.tabs_focused);
 
-        // Right arrow cycles Dashboard -> Issues -> Feeds; Tab enters Feeds list.
+        // Right arrow cycles Dashboard -> Tickets -> Channels; Tab enters Channels list.
         press(&mut app, "Right");
-        assert_eq!(app.active_tab(), ScreenTab::Issues);
+        assert_eq!(app.active_tab(), ScreenTab::Tickets);
         assert!(app.tabs_focused);
         let act = press(&mut app, "Right");
         assert_eq!(act, AppAction::SelectionChanged);
-        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+        assert_eq!(app.active_tab(), ScreenTab::Channels);
         assert!(app.tabs_focused);
         press(&mut app, "Tab");
         assert!(!app.tabs_focused);
-        assert_eq!(app.feed_modal_focus, FeedModalFocus::List);
+        assert_eq!(app.channels_focus, ChannelsFocus::List);
 
         // Select `#intake` and press `i`: focuses channel composer; bracketed paste inserts text.
         app.select_channel("intake".to_string());
@@ -4685,7 +4689,7 @@ mod tests {
         assert!(app.active_feed_composer().is_empty());
         assert_eq!(app.status_notice.as_deref(), Some("Sent to #intake"));
 
-        // Esc from Feeds channel composer pops straight back to top-level tabs; paste ignored on tabs.
+        // Esc from Channels-tab channel composer pops straight back to top-level tabs; paste ignored on tabs.
         press(&mut app, "Esc");
         assert!(app.tabs_focused);
         assert_eq!(app.handle_paste("ignored"), AppAction::None);
@@ -4852,7 +4856,7 @@ mod tests {
         let mut app = App::new(None);
         app.apply_snapshot(snap);
 
-        let (active, queue, triage) = app.grouped_issues();
+        let (active, queue, triage) = app.grouped_tickets();
         assert_eq!(
             active.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec!["T-10", "T-11"]
@@ -4866,10 +4870,10 @@ mod tests {
             vec!["T-13"]
         );
         assert_eq!(
-            app.ordered_issue_ids(),
+            app.ordered_ticket_ids(),
             vec!["T-10", "T-11", "T-12", "T-13"]
         );
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-10"));
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-10"));
     }
 
     #[test]
@@ -4883,50 +4887,50 @@ mod tests {
         let mut app = App::new(None);
         app.apply_snapshot(snap);
 
-        // Esc -> Right -> Right cycles Dashboard -> Issues -> Feeds, then Left back to Issues.
+        // Esc -> Right -> Right cycles Dashboard -> Tickets -> Channels, then Left back to Tickets.
         press(&mut app, "Esc");
         assert!(app.tabs_focused);
         assert_eq!(app.active_tab(), ScreenTab::Dashboard);
         press(&mut app, "Right");
-        assert_eq!(app.active_tab(), ScreenTab::Issues);
+        assert_eq!(app.active_tab(), ScreenTab::Tickets);
         press(&mut app, "Right");
-        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+        assert_eq!(app.active_tab(), ScreenTab::Channels);
         press(&mut app, "Left");
-        assert_eq!(app.active_tab(), ScreenTab::Issues);
+        assert_eq!(app.active_tab(), ScreenTab::Tickets);
         assert!(app.tabs_focused);
 
-        // Tab drops into the Issues sidebar; j selects next issue.
+        // Tab drops into the Tickets sidebar; j selects next ticket.
         press(&mut app, "Tab");
         assert!(!app.tabs_focused);
-        assert_eq!(app.issues_focus, IssuesFocus::List);
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-1"));
+        assert_eq!(app.tickets_focus, TicketsFocus::List);
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-1"));
         press(&mut app, "j");
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-2"));
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-2"));
 
         // Enter / Tab / Right focuses detail; scroll works and resets when switching issues.
         press(&mut app, "Enter");
-        assert_eq!(app.issues_focus, IssuesFocus::Detail);
-        app.issue_detail_max_scroll = 25;
+        assert_eq!(app.tickets_focus, TicketsFocus::Detail);
+        app.ticket_detail_max_scroll = 25;
         press(&mut app, "PageDown");
-        assert_eq!(app.issue_detail_scroll, 10);
+        assert_eq!(app.ticket_detail_scroll, 10);
         press(&mut app, "j");
-        assert_eq!(app.issue_detail_scroll, 11);
+        assert_eq!(app.ticket_detail_scroll, 11);
         press(&mut app, "g");
-        assert_eq!(app.issue_detail_scroll, 0);
+        assert_eq!(app.ticket_detail_scroll, 0);
 
-        // Paste is a no-op on the read-only Issues tab.
+        // Paste is a no-op on the read-only Tickets tab.
         assert_eq!(app.handle_paste("ignored"), AppAction::None);
 
         // Mouse hover, click, and scroll wheel operate on sidebar & detail.
         let hits = HitRegions {
-            issues_sidebar: Some(Rect::new(0, 1, 30, 20)),
-            issue_rows: vec![
+            tickets_sidebar: Some(Rect::new(0, 1, 30, 20)),
+            ticket_rows: vec![
                 (3, "T-1".to_string()),
                 (6, "T-2".to_string()),
                 (9, "T-3".to_string()),
             ],
-            issues_detail: Some(Rect::new(30, 1, 70, 20)),
-            issues_detail_max_scroll: 20,
+            tickets_detail: Some(Rect::new(30, 1, 70, 20)),
+            tickets_detail_max_scroll: 20,
             ..HitRegions::default()
         };
         app.handle_mouse(
@@ -4938,11 +4942,11 @@ mod tests {
             },
             &hits,
         );
-        assert_eq!(app.hovered_issue_id.as_deref(), Some("T-3"));
+        assert_eq!(app.hovered_ticket_id.as_deref(), Some("T-3"));
 
         click(&mut app, 5, 9, &hits);
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-3"));
-        assert_eq!(app.issues_focus, IssuesFocus::List);
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-3"));
+        assert_eq!(app.tickets_focus, TicketsFocus::List);
 
         app.handle_mouse(
             MouseEvent {
@@ -4953,23 +4957,23 @@ mod tests {
             },
             &hits,
         );
-        assert_eq!(app.issue_detail_scroll, 3);
+        assert_eq!(app.ticket_detail_scroll, 3);
 
         // Direct `1` / `2` / `3` tab jumps work cleanly.
         press(&mut app, "1");
         assert_eq!(app.active_tab(), ScreenTab::Dashboard);
         press(&mut app, "2");
-        assert_eq!(app.active_tab(), ScreenTab::Issues);
+        assert_eq!(app.active_tab(), ScreenTab::Tickets);
         press(&mut app, "3");
-        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+        assert_eq!(app.active_tab(), ScreenTab::Channels);
         press(&mut app, "2");
-        assert_eq!(app.active_tab(), ScreenTab::Issues);
+        assert_eq!(app.active_tab(), ScreenTab::Tickets);
     }
 
     #[test]
     fn active_channel_reply_state_requires_loaded_channel_to_match_selection() {
         let mut app = App::new(None);
-        app.feeds_open = true;
+        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Channel("build-alpha".to_string());
         app.loaded_channel_id = Some("build-alpha".to_string());
         app.loaded_channel_reply_state = ChannelReplyState::Queued;
@@ -4992,14 +4996,14 @@ mod tests {
         app.general_reply_state = ChannelReplyState::Replying;
         assert!(app.visible_channel_replying());
 
-        // Feeds on #build-alpha Replying -> animate.
-        app.feeds_open = true;
+        // Channels on #build-alpha Replying -> animate.
+        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Channel("build-alpha".to_string());
         app.loaded_channel_id = Some("build-alpha".to_string());
         app.loaded_channel_reply_state = ChannelReplyState::Replying;
         assert!(app.visible_channel_replying());
 
-        // Feeds on #build-alpha Idle while #general Replying -> no animation.
+        // Channels on #build-alpha Idle while #general Replying -> no animation.
         app.loaded_channel_reply_state = ChannelReplyState::Idle;
         assert!(!app.visible_channel_replying());
 
@@ -5031,19 +5035,19 @@ mod tests {
         app.selected_feed = FeedLoadTarget::Agent("trn_x".to_string());
         assert!(!app.visible_channel_replying());
 
-        // Issues tab shows no channel -> no animation, even while #general is Replying.
-        app.feeds_open = false;
-        app.issues_open = true;
+        // Tickets tab shows no channel -> no animation, even while #general is Replying.
+        app.channels_open = false;
+        app.tickets_open = true;
         app.general_reply_state = ChannelReplyState::Replying;
         assert!(!app.visible_channel_replying());
     }
 
-    // --- T-74: per-channel Feeds drafts and the receipt toggle -----------------------------
+    // --- T-74: per-channel Channels drafts and the receipt toggle -----------------------------
 
     const CH_A: &str = "build-a";
     const CH_B: &str = "build-b";
 
-    /// Feeds open on `#general` (sidebar focused) with `#build-a` and `#build-b` listed.
+    /// Channels open on `#general` (sidebar focused) with `#build-a` and `#build-b` listed.
     fn feeds_app() -> App {
         let mut app = App::new(None);
         app.apply_snapshot(make_test_snapshot(
@@ -5054,14 +5058,14 @@ mod tests {
             make_test_channels(&["a", "b"]),
         ));
         press(&mut app, "3");
-        assert!(app.feeds_open);
-        app.feed_modal_focus = FeedModalFocus::List;
+        assert!(app.channels_open);
+        app.channels_focus = ChannelsFocus::List;
         app
     }
 
     /// Selects `cid` from the sidebar and focuses its composer with `i`.
     fn focus_channel(app: &mut App, cid: &str) {
-        app.feed_modal_focus = FeedModalFocus::List;
+        app.channels_focus = ChannelsFocus::List;
         app.select_feed_item(&FeedItem::Channel(cid.to_string()));
         press(app, "i");
         assert!(app.is_feed_channel_composer_active());
@@ -5120,7 +5124,7 @@ mod tests {
         assert_eq!(a.cursor(), 1);
         assert_eq!(app.draft_for(CH_B).text(), "bb");
 
-        // `#general` in Feeds still shares the Dashboard draft.
+        // `#general` in Channels still shares the Dashboard draft.
         press(&mut app, "k");
         assert_eq!(
             app.selected_feed,
@@ -5229,7 +5233,7 @@ mod tests {
             }
         );
         app.note_ingest_submit(Ok(3), true, "general".to_string());
-        app.switch_tab(ScreenTab::Feeds);
+        app.switch_tab(ScreenTab::Channels);
         focus_channel(&mut app, CH_A);
         app.apply_ingest_result(3, png_outcome(Some("dash.png")));
         assert_eq!(attachment_names(&app.composer), vec!["dash.png"]);
@@ -5372,7 +5376,7 @@ mod tests {
         assert!(!app.feed_follow_bottom);
         assert!(!app.is_feed_channel_composer_active());
         assert_eq!(app.draft_for(CH_A).text(), "wip", "no `r` typed");
-        assert_eq!(app.feed_modal_focus, FeedModalFocus::View);
+        assert_eq!(app.channels_focus, ChannelsFocus::View);
 
         // Ctrl+R again returns to the active composer with the draft intact.
         press(&mut app, "ctrl+r");
@@ -5385,7 +5389,7 @@ mod tests {
 
         // From the sidebar, Ctrl+R and `v` both toggle.
         press(&mut app, "Tab");
-        assert_eq!(app.feed_modal_focus, FeedModalFocus::List);
+        assert_eq!(app.channels_focus, ChannelsFocus::List);
         press(&mut app, "ctrl+r");
         assert!(app.feed_receipt_view);
         press(&mut app, "v");
@@ -5436,11 +5440,11 @@ mod tests {
         assert_eq!(app.draft_for(CH_A).attachments().len(), 2);
 
         // A stale cursor click does not move `#build-b`'s cursor (focus still follows).
-        app.feed_modal_focus = FeedModalFocus::List;
+        app.channels_focus = ChannelsFocus::List;
         assert_eq!(app.draft_for(CH_B).cursor(), 5);
         click(&mut app, 7, 20, &hits);
         assert_eq!(app.draft_for(CH_B).cursor(), 5);
-        assert_eq!(app.feed_modal_focus, FeedModalFocus::View);
+        assert_eq!(app.channels_focus, ChannelsFocus::View);
 
         // Once the frame is redrawn for `#build-b`, the chip applies to it.
         hits.composer_owner = Some(CH_B.to_string());
@@ -5458,7 +5462,7 @@ mod tests {
         press(&mut app, "h,i");
         app.loaded_channel_id = Some(CH_B.to_string());
         app.loaded_channel_receipt = Some(test_receipt());
-        app.feed_modal_focus = FeedModalFocus::List;
+        app.channels_focus = ChannelsFocus::List;
 
         let badge = Rect::new(60, 29, 10, 1);
         let mut hits = HitRegions {
@@ -5479,13 +5483,13 @@ mod tests {
         assert_eq!(click(&mut app, 62, 29, &hits), AppAction::None);
         assert!(!app.feed_receipt_view);
         assert_eq!(app.draft_for(CH_B).cursor(), 2);
-        assert_eq!(app.feed_modal_focus, FeedModalFocus::List);
+        assert_eq!(app.channels_focus, ChannelsFocus::List);
 
         // Badge drawn for the selected channel toggles and focuses the view.
         hits.receipt_toggle = Some((badge, CH_B.to_string()));
         click(&mut app, 62, 29, &hits);
         assert!(app.feed_receipt_view);
-        assert_eq!(app.feed_modal_focus, FeedModalFocus::View);
+        assert_eq!(app.channels_focus, ChannelsFocus::View);
         click(&mut app, 69, 29, &hits);
         assert!(!app.feed_receipt_view);
         assert!(app.is_feed_channel_composer_active());
@@ -5562,8 +5566,8 @@ mod tests {
     fn dashboard_link_clicks_open_issue_detail_before_pane_focus() {
         for (id, pinned) in [("T-2", None), ("T-42", Some("T-42"))] {
             let mut app = ticket_app();
-            app.issue_detail_scroll = 7;
-            app.issues_focus = IssuesFocus::List;
+            app.ticket_detail_scroll = 7;
+            app.tickets_focus = TicketsFocus::List;
             let hits = HitRegions {
                 briefing_pane: Some(Rect::new(0, 10, 40, 10)),
                 director_chat_pane: Some(Rect::new(40, 10, 40, 10)),
@@ -5576,11 +5580,11 @@ mod tests {
             for x in [5, 45] {
                 let mut app = app.clone();
                 assert_eq!(click(&mut app, x, 12, &hits), AppAction::None);
-                assert_eq!(app.active_tab(), ScreenTab::Issues);
-                assert_eq!(app.selected_issue_id.as_deref(), Some(id));
-                assert_eq!(app.pinned_issue_id.as_deref(), pinned);
-                assert_eq!(app.issues_focus, IssuesFocus::Detail);
-                assert_eq!(app.issue_detail_scroll, 0);
+                assert_eq!(app.active_tab(), ScreenTab::Tickets);
+                assert_eq!(app.selected_ticket_id.as_deref(), Some(id));
+                assert_eq!(app.pinned_ticket_id.as_deref(), pinned);
+                assert_eq!(app.tickets_focus, TicketsFocus::Detail);
+                assert_eq!(app.ticket_detail_scroll, 0);
                 assert_eq!(app.focus, FocusPane::Builds, "no composer focus");
             }
             // Outside the link, the pane-focus fallback still applies.
@@ -5609,9 +5613,9 @@ mod tests {
             ..HitRegions::default()
         };
         assert_eq!(click(&mut app, 31, 5, &hits), AppAction::SelectionChanged);
-        assert!(!app.feeds_open);
-        assert_eq!(app.active_tab(), ScreenTab::Issues);
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-42"));
+        assert!(!app.channels_open);
+        assert_eq!(app.active_tab(), ScreenTab::Tickets);
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-42"));
     }
 
     #[test]
@@ -5636,7 +5640,7 @@ mod tests {
             ..HitRegions::default()
         };
 
-        // Feeds channel A rendered, then channel B selected.
+        // Channels-tab channel A rendered, then channel B selected.
         let mut app = ticket_app();
         press(&mut app, "3");
         app.select_feed_item(&FeedItem::Channel(CH_A.to_string()));
@@ -5646,18 +5650,18 @@ mod tests {
         };
         app.select_feed_item(&FeedItem::Channel(CH_B.to_string()));
         assert_eq!(click(&mut app, 5, 5, &a_hits), AppAction::None);
-        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+        assert_eq!(app.active_tab(), ScreenTab::Channels);
         assert_eq!(app.selected_channel_id(), Some(CH_B));
 
-        // Dashboard rendered, then a Feeds agent transcript is shown.
+        // Dashboard rendered, then a Channels agent transcript is shown.
         let mut app = ticket_app();
         press(&mut app, "3");
         app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
         assert_eq!(app.link_owner(), None);
         assert_eq!(click(&mut app, 5, 5, &dash_hits), AppAction::None);
-        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+        assert_eq!(app.active_tab(), ScreenTab::Channels);
 
-        // Dashboard rendered, then the Feeds Verify Receipt view is shown.
+        // Dashboard rendered, then the Channels Verify Receipt view is shown.
         let mut app = ticket_app();
         press(&mut app, "3");
         app.select_feed_item(&FeedItem::Channel(CH_A.to_string()));
@@ -5667,28 +5671,28 @@ mod tests {
         assert_eq!(app.link_owner(), None);
         assert_eq!(click(&mut app, 5, 5, &dash_hits), AppAction::None);
         assert_eq!(click(&mut app, 5, 5, &a_hits), AppAction::None);
-        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+        assert_eq!(app.active_tab(), ScreenTab::Channels);
 
-        // Issue T-1 rendered, then T-2 selected.
+        // Ticket T-1 rendered, then T-2 selected.
         let mut app = ticket_app();
         press(&mut app, "2");
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-1"));
-        let issue_hits = HitRegions {
-            ticket_links: vec![link_hit(5, 5, "T-42", LinkOwner::Issue("T-1".to_string()))],
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-1"));
+        let ticket_hits = HitRegions {
+            ticket_links: vec![link_hit(5, 5, "T-42", LinkOwner::Ticket("T-1".to_string()))],
             ..HitRegions::default()
         };
         press(&mut app, "j");
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-2"));
-        click(&mut app, 5, 5, &issue_hits);
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-2"));
-        assert_eq!(app.pinned_issue_id, None);
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-2"));
+        click(&mut app, 5, 5, &ticket_hits);
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-2"));
+        assert_eq!(app.pinned_ticket_id, None);
 
-        // Issues with nothing selected owns no links.
+        // Tickets with nothing selected owns no links.
         let mut app = App::new(None);
         press(&mut app, "2");
         assert_eq!(app.link_owner(), None);
-        click(&mut app, 5, 5, &issue_hits);
-        assert_eq!(app.selected_issue_id, None);
+        click(&mut app, 5, 5, &ticket_hits);
+        assert_eq!(app.selected_ticket_id, None);
     }
 
     #[test]
@@ -5707,7 +5711,7 @@ mod tests {
         app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
         assert_eq!(app.link_owner(), None);
         press(&mut app, "2");
-        assert_eq!(app.link_owner(), Some(LinkOwner::Issue("T-1".to_string())));
+        assert_eq!(app.link_owner(), Some(LinkOwner::Ticket("T-1".to_string())));
     }
 
     #[test]
@@ -5757,31 +5761,31 @@ mod tests {
         for id in ["T-42", "T-43", "T-44"] {
             let mut app = ticket_app();
             open(&mut app, id);
-            assert_eq!(app.selected_issue_id.as_deref(), Some(id));
-            assert_eq!(app.pinned_issue_id.as_deref(), Some(id));
+            assert_eq!(app.selected_ticket_id.as_deref(), Some(id));
+            assert_eq!(app.pinned_ticket_id.as_deref(), Some(id));
             app.apply_snapshot(ticket_snapshot(&[]));
             assert_eq!(
-                app.selected_issue_id.as_deref(),
+                app.selected_ticket_id.as_deref(),
                 Some(id),
                 "survives refresh"
             );
-            assert_eq!(app.selected_issue().map(|t| t.id.as_str()), Some(id));
+            assert_eq!(app.selected_ticket().map(|t| t.id.as_str()), Some(id));
             // Re-clicking the tab keeps it.
             press(&mut app, "2");
-            assert_eq!(app.selected_issue_id.as_deref(), Some(id));
+            assert_eq!(app.selected_ticket_id.as_deref(), Some(id));
         }
 
         // A sidebar click releases the pin.
         let mut app = ticket_app();
         open(&mut app, "T-42");
         let hits = HitRegions {
-            issues_sidebar: Some(Rect::new(0, 1, 30, 20)),
-            issue_rows: vec![(3, "T-2".to_string())],
+            tickets_sidebar: Some(Rect::new(0, 1, 30, 20)),
+            ticket_rows: vec![(3, "T-2".to_string())],
             ..HitRegions::default()
         };
         click(&mut app, 5, 3, &hits);
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-2"));
-        assert_eq!(app.pinned_issue_id, None);
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-2"));
+        assert_eq!(app.pinned_ticket_id, None);
 
         // `↓` / `↑` from a pinned ticket select the first sidebar issue.
         for key in ["j", "k"] {
@@ -5789,39 +5793,39 @@ mod tests {
             open(&mut app, "T-42");
             press(&mut app, "h");
             press(&mut app, key);
-            assert_eq!(app.selected_issue_id.as_deref(), Some("T-1"), "{key}");
-            assert_eq!(app.pinned_issue_id, None);
+            assert_eq!(app.selected_ticket_id.as_deref(), Some("T-1"), "{key}");
+            assert_eq!(app.pinned_ticket_id, None);
         }
 
-        // Leaving Issues releases the pin; coming back shows the sidebar selection.
+        // Leaving Tickets releases the pin; coming back shows the sidebar selection.
         let mut app = ticket_app();
         open(&mut app, "T-42");
         press(&mut app, "1");
-        assert_eq!(app.pinned_issue_id, None);
+        assert_eq!(app.pinned_ticket_id, None);
         press(&mut app, "2");
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-1"));
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-1"));
 
         // A pruned pinned ticket falls back to the sidebar.
         let mut app = ticket_app();
         open(&mut app, "T-42");
-        app.issue_detail_scroll = 4;
+        app.ticket_detail_scroll = 4;
         let mut snap = ticket_snapshot(&[]);
         snap.tickets.retain(|t| t.id != "T-42");
         app.apply_snapshot(snap);
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-1"));
-        assert_eq!(app.pinned_issue_id, None);
-        assert_eq!(app.issue_detail_scroll, 0);
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-1"));
+        assert_eq!(app.pinned_ticket_id, None);
+        assert_eq!(app.ticket_detail_scroll, 0);
 
         // A link to the already-shown issue resets focus and scroll.
         let mut app = ticket_app();
         press(&mut app, "2");
-        app.issues_focus = IssuesFocus::List;
-        app.issue_detail_scroll = 5;
+        app.tickets_focus = TicketsFocus::List;
+        app.ticket_detail_scroll = 5;
         open(&mut app, "T-1");
-        assert_eq!(app.selected_issue_id.as_deref(), Some("T-1"));
-        assert_eq!(app.issues_focus, IssuesFocus::Detail);
-        assert_eq!(app.issue_detail_scroll, 0);
-        assert_eq!(app.pinned_issue_id, None);
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-1"));
+        assert_eq!(app.tickets_focus, TicketsFocus::Detail);
+        assert_eq!(app.ticket_detail_scroll, 0);
+        assert_eq!(app.pinned_ticket_id, None);
     }
 
     #[test]
@@ -5838,21 +5842,21 @@ mod tests {
         assert_eq!(app.channel_for_ticket("T-2"), None);
 
         press(&mut app, "2");
-        assert_eq!(app.active_tab(), ScreenTab::Issues);
+        assert_eq!(app.active_tab(), ScreenTab::Tickets);
 
         let hits = HitRegions {
             ticket_links: vec![TicketLinkHit {
                 rect: Rect::new(10, 3, 8, 1),
                 target: LinkTarget::Channel(CH_A.to_string()),
-                owner: LinkOwner::Issue("T-1".to_string()),
+                owner: LinkOwner::Ticket("T-1".to_string()),
                 group: 0,
             }],
             ..HitRegions::default()
         };
         assert_eq!(click(&mut app, 12, 3, &hits), AppAction::SelectionChanged);
-        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+        assert_eq!(app.active_tab(), ScreenTab::Channels);
         assert_eq!(app.selected_channel_id(), Some(CH_A));
-        assert_eq!(app.feed_modal_focus, FeedModalFocus::View);
+        assert_eq!(app.channels_focus, ChannelsFocus::View);
 
         // Missing channel leaves the screen unchanged with a warning notice.
         press(&mut app, "Esc,2");
@@ -5860,13 +5864,13 @@ mod tests {
             ticket_links: vec![TicketLinkHit {
                 rect: Rect::new(10, 3, 8, 1),
                 target: LinkTarget::Channel("build-missing".to_string()),
-                owner: LinkOwner::Issue("T-1".to_string()),
+                owner: LinkOwner::Ticket("T-1".to_string()),
                 group: 0,
             }],
             ..HitRegions::default()
         };
         assert_eq!(click(&mut app, 12, 3, &missing_hits), AppAction::None);
-        assert_eq!(app.active_tab(), ScreenTab::Issues);
+        assert_eq!(app.active_tab(), ScreenTab::Tickets);
         assert!(app.status_notice_warn);
         assert!(
             app.status_notice

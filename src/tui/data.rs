@@ -89,7 +89,7 @@ pub struct TuiDataSnapshot {
     pub supervisor_runtime: Option<crate::board::restart::SupervisorRuntime>,
     pub restart_request: Option<crate::board::restart::RestartRequest>,
 
-    // Loaded Feed-mode content (either channel messages OR agent stream)
+    // Loaded Channels-tab content (either channel messages OR agent stream)
     pub loaded_channel_id: Option<String>,
     pub loaded_channel_pinned_summary: Option<String>,
     pub loaded_channel_messages: Vec<Message>,

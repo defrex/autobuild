@@ -49,10 +49,10 @@ fn pos(raw_start: u64, epoch: u32) -> AgentStreamPos {
     }
 }
 
-/// An App showing the raw transcript of turn `t1` in the Feeds view.
+/// An App showing the raw transcript of turn `t1` in the Channels view.
 fn raw_app(lines: Vec<String>) -> App {
     let mut app = App::new(None);
-    app.feeds_open = true;
+    app.channels_open = true;
     app.selected_feed = FeedLoadTarget::Agent("t1".to_string());
     app.agent_raw_mode = true;
     app.apply_agent_stream(Some(turn("t1")), Vec::new(), lines, pos(0, 0));
@@ -731,9 +731,9 @@ fn a_link_opens_only_on_an_uninterrupted_release() {
     let (_fx, mut f) = showcase_flow();
     let (x, y) = first_link(&f);
     assert_eq!(f.down(x, y), AppAction::None);
-    assert!(!f.app.issues_open);
+    assert!(!f.app.tickets_open);
     f.up(x, y);
-    assert!(f.app.issues_open, "release opens the link");
+    assert!(f.app.tickets_open, "release opens the link");
 
     // A key between press and release disarms it.
     let (_fx, mut f) = showcase_flow();
@@ -741,7 +741,7 @@ fn a_link_opens_only_on_an_uninterrupted_release() {
     f.down(x, y);
     f.key(KeyCode::Char('j'));
     f.up(x, y);
-    assert!(!f.app.issues_open, "key");
+    assert!(!f.app.tickets_open, "key");
 
     // A tab switch between press and release disarms it.
     let (_fx, mut f) = showcase_flow();
@@ -750,7 +750,7 @@ fn a_link_opens_only_on_an_uninterrupted_release() {
     f.app.bump_view_epoch();
     f.draw();
     f.up(x, y);
-    assert!(!f.app.issues_open, "view change");
+    assert!(!f.app.tickets_open, "view change");
 
     // A drag that starts on a link selects instead of navigating.
     let (_fx, mut f) = showcase_flow();
@@ -762,7 +762,7 @@ fn a_link_opens_only_on_an_uninterrupted_release() {
         matches!(action, AppAction::CopySelection { .. }),
         "{action:?}"
     );
-    assert!(!f.app.issues_open);
+    assert!(!f.app.tickets_open);
 }
 
 #[test]

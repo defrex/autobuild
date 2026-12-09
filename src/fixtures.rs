@@ -137,8 +137,8 @@ ab restart --cancel
 
 ## Fixes
 
-- Feeds keeps each channel's draft across switches.
-- The Issues sidebar no longer flickers on refresh.
+- Channels keeps each channel's draft across switches.
+- The Tickets sidebar no longer flickers on refresh.
 - Gantt rows keep their colors while a build waits for review.
 - Verify Receipts show the command that failed first.
 - Long ticket titles ellipsize instead of wrapping.
@@ -1291,13 +1291,13 @@ fn populate_showcase(
             - Render a centered `Clear` + bordered `Keybindings` modal sized to fit the terminal (gracefully scrollable with `↑`/`↓`/`j`/`k` on short terminals like `80x24`).\n\
             - Group bindings into crisp two-column sections:\n\
               - **Navigation & Tabs:** `Esc` (focus tabs), `←`/`→` (switch tab), `1`/`2`/`3` (jump tab), `Tab` (switch pane), `q` / `Ctrl-C` (quit)\n\
-              - **Active Tab Controls:** tailored to `Dashboard` (Gantt `[`/`]`/`←`/`→`, `Space` fold, `Enter` open build feed), `Feeds` (`i` focus channel input, `v` Verify Receipt, `r` raw/parsed agent stream), or `Issues` (`↑`/`↓` select, `Tab` scroll body, `g` top)\n\
+              - **Active Tab Controls:** tailored to `Dashboard` (Gantt `[`/`]`/`←`/`→`, `Space` fold, `Enter` open build channel), `Channels` (`i` focus channel input, `v` Verify Receipt, `r` raw/parsed agent stream), or `Tickets` (`↑`/`↓` select, `Tab` scroll body, `g` top)\n\
               - **Channel Composer:** `Enter` send, `Shift+Enter` / `Alt+Enter` / `Ctrl+J` newline, `Ctrl+V` paste image, `Ctrl+U` clear, `PgUp`/`PgDn` scroll messages, `Shift+PgUp`/`PgDn` scroll Pinned\n\
          3. **Single source of truth:**\n\
             - Keep keybinding rows in a static table next to the TUI input handlers so docs and UI stay aligned.\n\
             - Update `docs/design/interface.md` §2 to document the `?` overlay.\n\n\
          ## Acceptance Criteria\n\n\
-         - [ ] `?` opens the overlay from `Dashboard` (`Builds`), `Feeds` (sidebar / `@agent`), `Issues`, and top-level `Tabs` focus, and types literal `?` inside channel composers.\n\
+         - [ ] `?` opens the overlay from `Dashboard` (`Builds`), `Channels` (sidebar / `@agent`), `Tickets`, and top-level `Tabs` focus, and types literal `?` inside channel composers.\n\
          - [ ] `Esc` and `?` close the overlay without leaking focus changes.\n\
          - [ ] Renders cleanly with zero overflow or panic at `120x40`, `80x24`, and `40x12`.\n\
          - [ ] Unit tests in `src/tui/app.rs` and `src/tui/ui.rs` cover open/close, key absorption, and narrow-terminal rendering.\n\
@@ -1317,7 +1317,7 @@ fn populate_showcase(
          Observed occasional `SQLITE_BUSY` latency spikes (`140ms–220ms`) during heavy parallel runs when **8+ builds** finish specialist turns and record verify receipts within the same second.\n\n\
          ## Reproduction Notes\n\n\
          1. Run `ab up` with `max_concurrent_turns = 8` on a repo with large test logs (~2–4 MiB per receipt).\n\
-         2. Keep `ab ui` open and actively scrolling `#build-*` feeds.\n\
+         2. Keep `ab ui` open and actively scrolling `#build-*` channels.\n\
          3. Watch `supervisor.log` for `board write retry` / slow `wal_checkpoint` warnings.\n\n\
          ## Diagnostic Queries\n\n\
          ```sql\n\
@@ -1420,7 +1420,7 @@ fn populate_showcase(
     })
 }
 
-/// Adds a `done` ticket (outside the Issues sidebar) and clickable `ticket:` links to the
+/// Adds a `done` ticket (outside the Tickets sidebar) and clickable `ticket:` links to the
 /// `#general` Briefing and chat, and to ticket bodies, using the real generated ids.
 #[allow(clippy::too_many_arguments)]
 fn populate_ticket_links(
