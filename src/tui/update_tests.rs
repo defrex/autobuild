@@ -910,6 +910,41 @@ fn restart_results_clear_or_keep_the_optimistic_state() {
 }
 
 #[test]
+fn restart_rows_seen_while_the_request_was_in_flight_still_retire_the_click() {
+    let mut app = App::new(None);
+    app.supervisor_runtime = Some(runtime("h1", "2.0.0", Some("2.0.1")));
+    let AppAction::RequestRestartNow { job_id, .. } = app.activate_update_badge() else {
+        panic!("expected a restart request");
+    };
+    // The regular poll picks up the job's own `now` row before the loop consumes the result.
+    app.apply_restart_rows(
+        Some(runtime("h1", "2.0.0", Some("2.0.1"))),
+        Some(request("h1", RestartMode::Now)),
+    );
+    assert!(app.restart_clicked, "the job is still in flight");
+    app.apply_update_job_result(UpdateJobDone {
+        id: job_id,
+        result: UpdateJobResult::RestartRequested,
+    });
+    assert!(!app.restart_clicked);
+    assert_eq!(app.update_badge(), Some(UpdateBadge::Restarting));
+    // A second click while the live `now` request stands still only notices.
+    assert_eq!(app.activate_update_badge(), AppAction::None);
+    assert_eq!(
+        app.status_notice.as_deref(),
+        Some("Restart already in progress")
+    );
+    // `ab restart --cancel` deletes the request; the plain Restart badge comes back.
+    app.apply_restart_rows(Some(runtime("h1", "2.0.0", Some("2.0.1"))), None);
+    assert_eq!(
+        app.update_badge(),
+        Some(UpdateBadge::Restart {
+            version: "2.0.1".into()
+        })
+    );
+}
+
+#[test]
 fn live_now_request_click_only_notices() {
     let mut app = App::new(None);
     app.supervisor_runtime = Some(runtime("h1", "2.0.0", Some("2.0.1")));

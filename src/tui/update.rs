@@ -662,7 +662,17 @@ impl App {
     ) {
         self.supervisor_runtime = runtime;
         self.restart_request = request;
-        if !self.restart_clicked || self.update_jobs.restart_in_flight() {
+        if self.update_jobs.restart_in_flight() {
+            return;
+        }
+        self.retire_restart_click_if_taken_over();
+    }
+
+    /// Clears `restart_clicked` when the restart rows this App holds show the supervisor
+    /// took over. Runs on every snapshot and again when the restart job finishes, because a
+    /// poll can deliver the job's own `now` row while the job is still in flight.
+    fn retire_restart_click_if_taken_over(&mut self) {
+        if !self.restart_clicked {
             return;
         }
         let live_now = live_restart_request(
@@ -735,6 +745,10 @@ impl App {
                     } => format!("Restart requested ({version})"),
                     _ => "Restart requested".to_string(),
                 };
+                // A poll may already have delivered this request's `now` row while the job was
+                // in flight (apply_restart_rows skips the check then), and the forced refresh
+                // can come back unchanged, so check the rows already held.
+                self.retire_restart_click_if_taken_over();
                 self.set_notice(msg, false);
                 true
             }
