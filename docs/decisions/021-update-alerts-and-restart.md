@@ -58,7 +58,7 @@ Canonical `skills/lead/SKILL.md` generalizes `## Skill Upgrade Builds` into **`#
 #### On-disk binary probe
 - At `ab up` startup, the runtime captures its `running_version` (`CARGO_PKG_VERSION`), its resolved launch target (before any upgrade unlinks/replaces the binary on disk), and a probe command (`<resolved_exe> --version`, or via `ab.js` when launched from npm).
 - Off the supervisor tick thread (2s timeout, non-blocking), `ab up` probes the on-disk binary's `--version` periodically (every 30s) and immediately after build finalizations or upgrade ticket completions.
-- When `on_disk_version > running_version`, the supervisor records `supervisor_runtime` (`running_version`, `on_disk_version`, `holder`, `updated_at`) in `board_settings` (ownership-guarded). Because `BoardChangeSnapshot.settings_digest` covers `board_settings`, `ab status`, standalone `ab ui`, and Director prompts / health checks all observe `restart_ready` automatically.
+- When `on_disk_version > running_version`, the supervisor records `supervisor_runtime` (`running_version`, `on_disk_version`, `holder`, `checked_at`) in `board_settings` (ownership-guarded). Because `BoardChangeSnapshot.settings_digest` covers `board_settings`, `ab status`, standalone `ab ui`, and Director prompts / health checks all observe `restart_ready` automatically.
 
 #### Durable restart signal (`ab restart`)
 - `ab restart [--now] [--cancel] [--reason <text>] [--json]` — authority: **`director` or `user` only**.

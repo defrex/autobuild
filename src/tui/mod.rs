@@ -79,6 +79,9 @@ pub struct TuiOptions {
     /// Background GitHub Releases update checker (ADR 021 §1); `None` for fixtures, headless
     /// rendering and when disabled. Dropped with the TUI when [`run_live`] returns.
     pub update_checker: Option<crate::updates::UpdateChecker>,
+    /// Mirrors [`App::has_unsent_draft`] after every input pump, for the supervisor's
+    /// draft-safe `when_idle` restart (ADR 021 §4).
+    pub unsent_draft: Option<Arc<AtomicBool>>,
 }
 
 impl TuiOptions {
@@ -92,6 +95,7 @@ impl TuiOptions {
             supervisor_finished: None,
             poll_interval: DEFAULT_POLL_INTERVAL,
             update_checker: None,
+            unsent_draft: None,
         }
     }
 }
@@ -413,9 +417,19 @@ fn start_color_probe(
     (ProbeReplyFilter::disarmed(), None)
 }
 
+/// Why [`run_live`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiExit {
+    /// The user quit (`q` / `Ctrl-C` key).
+    Quit,
+    /// `external_shutdown` became true (a signal, or the supervisor ending, e.g. for a restart).
+    /// Never a user quit on its own: the caller tracks signals separately.
+    Shutdown,
+}
+
 /// Runs the interactive live TUI until the user quits (`q` / `Ctrl-C`) or
-/// `external_shutdown` becomes true.
-pub fn run_live(opts: TuiOptions) -> Result<()> {
+/// `external_shutdown` becomes true, and reports which one ended it.
+pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
     // A named binding (never `let _ =`) keeps the checker alive until `run_live` returns on any
     // path, so it stops with the TUI. Seam for the update badge: hand
     // `_update_checker.as_ref().map(UpdateChecker::reader)` to `App`.
@@ -448,11 +462,11 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
     // Copy-on-select clipboard writes; like `ingest`, live mode only.
     let mut copy = LiveCopy::new();
 
-    loop {
+    let exit = loop {
         if let Some(shutdown) = &opts.external_shutdown
             && shutdown.load(Ordering::SeqCst)
         {
-            break;
+            break TuiExit::Shutdown;
         }
         if let Some(finished) = &opts.supervisor_finished
             && finished.load(Ordering::SeqCst)
@@ -501,9 +515,12 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
                 &mut probed,
             )
         })?;
+        if let Some(flag) = &opts.unsent_draft {
+            flag.store(app.has_unsent_draft(), Ordering::SeqCst);
+        }
 
         if flags.quit_now || app.should_quit {
-            break;
+            break TuiExit::Quit;
         }
 
         let now = Instant::now();
@@ -535,7 +552,7 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
                 }
             }
         }
-    }
+    };
 
     // Kill in-flight clipboard tools before the exit drain so quit never waits on them. A
     // proven copy holder is released instead, so the copied text outlives `ab ui`.
@@ -548,7 +565,7 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
         exit_drain(&mut src, &mut filter, sent_at + EXIT_DRAIN_WINDOW);
     }
 
-    Ok(())
+    Ok(exit)
 }
 
 /// Posts `draft` exactly once via `post` and applies the result to `app` (the draft is only

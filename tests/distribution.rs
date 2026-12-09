@@ -1568,3 +1568,247 @@ fn release_tarball_round_trip_includes_companion() {
         );
     }
 }
+
+/// A pnpm-shaped install (#1608): two content-addressed wrapper versions, each depending on its
+/// own platform package version, with the public `node_modules/@defrex/autobuild` link and the
+/// `.bin/ab` shim pointing at version 1.
+struct PnpmFixture {
+    _tmp: TempDir,
+    root: PathBuf,
+    log: PathBuf,
+}
+
+impl PnpmFixture {
+    fn new(v1_body: &str, v2_body: &str) -> Self {
+        let (_, host_pkg, host_subdir) = host_platform_entry();
+        let tmp = TempDir::new().expect("pnpm fixture tempdir");
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let nm = root.join("node_modules");
+        let log = root.join("log");
+        fs::create_dir_all(&log).unwrap();
+        let src_wrapper = repo_root().join("npm/autobuild/bin/ab.js");
+        for (v, body) in [(1, v1_body), (2, v2_body)] {
+            let store = nm.join(format!(".pnpm/@defrex+autobuild@{v}/node_modules/@defrex"));
+            fs::create_dir_all(store.join("autobuild/bin")).unwrap();
+            fs::copy(&src_wrapper, store.join("autobuild/bin/ab.js")).unwrap();
+            fs::set_permissions(
+                store.join("autobuild/bin/ab.js"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            let plat = nm.join(format!(
+                ".pnpm/@defrex+{host_subdir}@{v}/node_modules/@defrex/{host_subdir}/bin"
+            ));
+            fs::create_dir_all(&plat).unwrap();
+            let body = body
+                .replace("@ROOT@", &root.display().to_string())
+                .replace("@LOG@", &log.display().to_string())
+                .replace("@PKG@", host_pkg);
+            fs::write(plat.join("ab"), format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(plat.join("ab"), fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(
+                format!("../../../@defrex+{host_subdir}@{v}/node_modules/@defrex/{host_subdir}"),
+                store.join(host_subdir),
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(nm.join("@defrex")).unwrap();
+        std::os::unix::fs::symlink(
+            "../.pnpm/@defrex+autobuild@1/node_modules/@defrex/autobuild",
+            nm.join("@defrex/autobuild"),
+        )
+        .unwrap();
+        fs::create_dir_all(nm.join(".bin")).unwrap();
+        std::os::unix::fs::symlink("../@defrex/autobuild/bin/ab.js", nm.join(".bin/ab")).unwrap();
+        Self {
+            _tmp: tmp,
+            root,
+            log,
+        }
+    }
+
+    fn bin_shim(&self) -> PathBuf {
+        self.root.join("node_modules/.bin/ab")
+    }
+
+    fn versioned_entry(&self) -> PathBuf {
+        self.root
+            .join("node_modules/.pnpm/@defrex+autobuild@1/node_modules/@defrex/autobuild/bin/ab.js")
+    }
+
+    fn run(&self, entry: &Path) -> Output {
+        let mut child = node_cmd()
+            .current_dir(&self.root)
+            .arg(entry)
+            .args(["up", "--no-ui", "two words"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn wrapper");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("wrapper did not exit");
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.log.join(name)).unwrap_or_default()
+    }
+}
+
+/// v1: counts its runs, repoints the public wrapper link to version 2 and asks for a restart.
+const V1_UPGRADE: &str = "echo run >> @LOG@/v1.runs\n\
+    ln -sfn ../.pnpm/@defrex+autobuild@2/node_modules/@defrex/autobuild @ROOT@/node_modules/@defrex/autobuild\n\
+    exit 75";
+/// v2: records its argv and `AB_*` environment.
+const V2_RECORD: &str = "for a in \"$@\"; do echo \"$a\"; done > @LOG@/v2.args\n\
+    env | grep '^AB_' | sort > @LOG@/v2.env\n\
+    exit 0";
+
+#[test]
+fn wrapper_restart_respawns_the_freshly_installed_version() {
+    let (_, host_pkg, _) = host_platform_entry();
+    // Launched through `.bin/ab` and through the versioned pnpm path (pnpm shim style). Resolving
+    // relative to the running ab.js would pick v1 again in the second case.
+    for entry in ["bin", "versioned"] {
+        let f = PnpmFixture::new(V1_UPGRADE, V2_RECORD);
+        let path = if entry == "bin" {
+            f.bin_shim()
+        } else {
+            f.versioned_entry()
+        };
+        let out = f.run(&path);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{entry}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(f.read("v1.runs").lines().count(), 1, "{entry}");
+        assert_eq!(f.read("v2.args"), "up\n--no-ui\ntwo words\n", "{entry}");
+        let env = f.read("v2.env");
+        let root = f.root.display().to_string();
+        for want in [
+            "AB_NPM_WRAPPER=1".to_string(),
+            "AB_RESTART_COUNT=1".to_string(),
+            format!("AB_NPM_WRAPPER_ANCHOR={root}"),
+            format!("AB_NPM_WRAPPER_PKG={host_pkg}"),
+        ] {
+            assert!(
+                env.lines().any(|l| l == want),
+                "{entry}: missing {want} in {env}"
+            );
+        }
+        assert!(
+            env.lines().any(|l| l.starts_with("AB_NPM_WRAPPER_NODE=/")),
+            "{entry}: {env}"
+        );
+    }
+}
+
+#[test]
+fn wrapper_restart_fails_clearly_when_resolution_fails() {
+    let (_, host_pkg, _) = host_platform_entry();
+    let f = PnpmFixture::new(
+        "echo run >> @LOG@/v1.runs\nrm @ROOT@/node_modules/@defrex/autobuild\nexit 75",
+        V2_RECORD,
+    );
+    let out = f.run(&f.bin_shim());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "ab: restart failed: could not re-resolve {host_pkg} from {}",
+            f.root.display()
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Run \"ab up\" again."), "{stderr}");
+    assert_eq!(f.read("v1.runs").lines().count(), 1, "no stale respawn");
+    assert_eq!(f.read("v2.args"), "");
+}
+
+#[test]
+fn wrapper_restart_loop_guard_stops_rapid_restarts() {
+    let f = PnpmFixture::new(
+        "echo \"${AB_RESTART_COUNT:-0}\" >> @LOG@/v1.runs\nexit 75",
+        V2_RECORD,
+    );
+    let out = f.run(&f.bin_shim());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("ab: restart loop detected: 3 restarts in a row"),
+        "{stderr}"
+    );
+    assert_eq!(
+        f.read("v1.runs"),
+        "0\n1\n2\n3\n",
+        "three respawns, then stop"
+    );
+}
+
+#[test]
+fn wrapper_forwards_signals_after_a_restart() {
+    let f = PnpmFixture::new(
+        V1_UPGRADE,
+        "trap 'echo forwarded; exit 42' TERM\necho ready\nwhile :; do sleep 0.1; done",
+    );
+    let mut child = node_cmd()
+        .current_dir(&f.root)
+        .arg(f.bin_shim())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wrapper");
+    let pid = child.id();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut first = String::new();
+        let _ = reader.read_line(&mut first);
+        let _ = tx.send(first);
+        let mut rest = String::new();
+        let _ = reader.read_to_string(&mut rest);
+        rest
+    });
+    let first = match rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(line) => line,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("respawned v2 never printed ready");
+        }
+    };
+    assert_eq!(first.trim(), "ready");
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("wrapper did not exit after SIGTERM");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    let rest = reader.join().unwrap();
+    assert!(rest.contains("forwarded"), "{rest:?}");
+    assert_eq!(status.code(), Some(42));
+    assert_eq!(f.read("v1.runs").lines().count(), 1);
+}

@@ -29,7 +29,7 @@ use autobuild::service::{
     BuildStartOptions, InboxChannel, InboxResponse, Service, WaitResponse, parse_duration_seconds,
 };
 use autobuild::supervisor::{
-    DEFAULT_LOG_BUFFER_CAPACITY, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
+    DEFAULT_LOG_BUFFER_CAPACITY, ExitAction, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
 };
 use autobuild::tui::{
     DEFAULT_POLL_INTERVAL, TuiOptions, parse_frame_size, parse_input_script,
@@ -37,11 +37,16 @@ use autobuild::tui::{
 };
 use autobuild::updates::UpdateChecker;
 
-struct FinishFlag(Arc<AtomicBool>);
-
-impl Drop for FinishFlag {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+/// Acts on the supervisor's [`ExitAction`] once it returned `Ok` and the TUI (if any) restored
+/// the terminal: re-exec for a restart, exit 1 for an aborted one.
+fn handle_exit(action: ExitAction, launch: &autobuild::restart::LaunchContext) {
+    match action {
+        ExitAction::Quit => {}
+        ExitAction::Restart => autobuild::restart::restart_process(launch),
+        ExitAction::RestartAborted(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -130,6 +135,50 @@ fn print_skills_check(report: &autobuild::skill_upgrade::CheckReport) {
             "ab skills upgrade --check: {} violation(s)",
             report.violations.len()
         );
+    }
+}
+
+/// `ab status` restart lines (ADR 021 §4): `Restart ready: …` and/or `Restart pending …`.
+fn format_restart_status_lines(
+    rt: Option<&autobuild::board::restart::SupervisorRuntime>,
+    req: Option<&autobuild::board::restart::RestartRequest>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(rt) = rt
+        && let Some(on_disk) = rt.restart_ready()
+    {
+        out.push(format!(
+            "Restart ready: running {} → {on_disk} on disk",
+            rt.running_version
+        ));
+    }
+    if let Some(req) = req {
+        out.push(format!(
+            "Restart pending ({}) by {} at {}: {}",
+            req.mode, req.requested_by, req.requested_at, req.reason
+        ));
+    }
+    out
+}
+
+/// Plain-text `ab restart` output.
+fn format_restart_text(res: &autobuild::service::RestartResponse) -> String {
+    match (res.action.as_str(), &res.request) {
+        ("requested", Some(req)) => {
+            let pid = autobuild::supervisor::lifecycle::SupervisorHolder::parse(&req.incarnation)
+                .map(|h| h.pid.to_string())
+                .unwrap_or_else(|| req.incarnation.clone());
+            let superseded = match &res.previous {
+                Some(prev) => format!("; superseded pending {} request", prev.mode),
+                None => String::new(),
+            };
+            format!(
+                "Restart requested ({}) for supervisor pid {pid}: {}{superseded}\n",
+                req.mode, req.reason
+            )
+        }
+        ("cancelled", _) => "Restart request cancelled\n".to_string(),
+        _ => "No restart request pending\n".to_string(),
     }
 }
 
@@ -564,7 +613,7 @@ fn main() -> Result<()> {
                         .unwrap_or_default();
                     opts.update_checker = UpdateChecker::start(&opts.repo_root, &initial);
                 }
-                run_live(opts)
+                run_live(opts).map(|_| ())
             };
 
             drop(_fixture);
@@ -637,6 +686,10 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         }
 
         Commands::Up { tui, no_tui, no_ui } => {
+            // Before anything can replace the binary on disk (ADR 021 §4).
+            let launch = autobuild::restart::LaunchContext::capture();
+            let probe_cmd = autobuild::restart::probe_command(&launch);
+            let unsent_draft = Arc::new(AtomicBool::new(false));
             let _ = svc.open_board()?;
             svc.seed_display_timezone()?;
             let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -665,8 +718,12 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     svc.config.director.mode,
                     svc.config.runtime.max_concurrent_turns
                 );
-                let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone());
+                let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone())
+                    .with_restart(unsent_draft, probe_cmd);
                 sup.run_until_shutdown(shutdown)?;
+                let action = sup.exit_action();
+                drop(sup);
+                handle_exit(action, &launch);
             } else {
                 let log_buffer = Arc::new(SupervisorLogBuffer::new(DEFAULT_LOG_BUFFER_CAPACITY));
                 let log_sink = SupervisorLogSink::buffered(
@@ -681,52 +738,47 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     svc.config.runtime.max_concurrent_turns
                 ));
 
-                let shutdown = Arc::new(AtomicBool::new(false));
-                let s_clone = Arc::clone(&shutdown);
-                // Silent ctrlc handler in TUI mode: never write raw stderr over alt screen.
+                let flags = autobuild::restart::foreground::ForegroundFlags::default();
+                let (s_clone, signal_clone) =
+                    (Arc::clone(&flags.shutdown), Arc::clone(&flags.user_signal));
+                // Silent ctrlc handler in TUI mode: never write raw stderr over alt screen. A
+                // signal is a user quit (it wins over a restart); the supervisor's own shutdown
+                // reaching the TUI is not.
                 ctrlc::set_handler(move || {
+                    signal_clone.store(true, Ordering::SeqCst);
                     s_clone.store(true, Ordering::SeqCst);
                 })?;
 
-                let sup_finished = Arc::new(AtomicBool::new(false));
-                let sup_finished_clone = Arc::clone(&sup_finished);
-                let sup_shutdown = Arc::clone(&shutdown);
                 let sup_repo_root = svc.repo_root.clone();
                 let sup_config = svc.config.clone();
                 let sup_sink = log_sink.clone();
-
-                let sup_handle = thread::Builder::new()
-                    .name("ab-supervisor".to_string())
-                    .spawn(move || -> Result<()> {
-                        let _finish_guard = FinishFlag(sup_finished_clone);
-                        let mut sup =
-                            Supervisor::with_log_sink(sup_repo_root, sup_config, sup_sink);
-                        sup.run_until_shutdown(sup_shutdown)
-                    })
-                    .context("failed to spawn ab-supervisor thread")?;
-
-                let tui_res = run_live(TuiOptions {
+                let sup_unsent_draft = Arc::clone(&unsent_draft);
+                let tui_opts = TuiOptions {
                     repo_root: svc.repo_root.clone(),
                     fixture_label: None,
                     supervisor_logs: Some(log_buffer),
                     log_sink: Some(log_sink),
-                    external_shutdown: Some(Arc::clone(&shutdown)),
-                    supervisor_finished: Some(sup_finished),
+                    external_shutdown: Some(Arc::clone(&flags.shutdown)),
+                    supervisor_finished: Some(Arc::clone(&flags.supervisor_finished)),
                     poll_interval: DEFAULT_POLL_INTERVAL,
                     update_checker: UpdateChecker::start(&svc.repo_root, &svc.config.updates),
-                });
-
-                // TerminalGuard has already dropped and restored the terminal here.
-                eprintln!("[ab up] shutting down...");
-                shutdown.store(true, Ordering::SeqCst);
-
-                let sup_res = match sup_handle.join() {
-                    Ok(res) => res,
-                    Err(_) => Err(anyhow::anyhow!("supervisor thread panicked")),
+                    unsent_draft: Some(unsent_draft),
                 };
 
-                tui_res?;
-                sup_res?;
+                let action = autobuild::restart::foreground::run_foreground(
+                    &flags,
+                    move |shutdown| {
+                        let mut sup =
+                            Supervisor::with_log_sink(sup_repo_root, sup_config, sup_sink)
+                                .with_restart(sup_unsent_draft, probe_cmd);
+                        sup.run_until_shutdown(shutdown)?;
+                        Ok(sup.exit_action())
+                    },
+                    || run_live(tui_opts),
+                    // TerminalGuard has already dropped and restored the terminal here.
+                    || eprintln!("[ab up] shutting down..."),
+                )?;
+                handle_exit(action, &launch);
             }
         }
 
@@ -748,6 +800,12 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     "Autobuild 2.0 | repo={} | base={} | director={}",
                     res.repo_root, res.base_branch, res.director_mode
                 );
+                for line in format_restart_status_lines(
+                    res.supervisor_runtime.as_ref(),
+                    res.restart_request.as_ref(),
+                ) {
+                    println!("{line}");
+                }
                 println!("\nBuilds ({}):", res.builds.len());
                 if res.builds.is_empty() {
                     println!("  (none)");
@@ -1416,6 +1474,19 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 print_json(&res)?;
             } else {
                 print!("{}", format_timezone_text(&res));
+            }
+        }
+
+        Commands::Restart {
+            now,
+            cancel,
+            reason,
+        } => {
+            let res = svc.restart(now, cancel, reason.as_deref())?;
+            if cli_json {
+                print_json(&res)?;
+            } else {
+                print!("{}", format_restart_text(&res));
             }
         }
 
@@ -2124,6 +2195,60 @@ mod tests {
         assert_eq!(
             cursor, newest,
             "--last 0 still follows after the newest message"
+        );
+    }
+
+    #[test]
+    fn restart_status_and_response_text() {
+        use autobuild::board::restart::{RestartMode, RestartRequest, SupervisorRuntime};
+        use autobuild::service::RestartResponse;
+        let holder = autobuild::supervisor::lifecycle::SupervisorHolder::current().encode();
+        let req = |mode| RestartRequest {
+            v: 1,
+            incarnation: holder.clone(),
+            mode,
+            requested_by: "user".into(),
+            reason: "manual restart".into(),
+            requested_at: "2026-12-09T00:00:00Z".into(),
+        };
+        let ready = SupervisorRuntime::new(&holder, "1.0.0", Some("1.1.0".into()));
+        let idle = SupervisorRuntime::new(&holder, "1.0.0", None);
+        assert!(format_restart_status_lines(Some(&idle), None).is_empty());
+        assert_eq!(
+            format_restart_status_lines(Some(&ready), Some(&req(RestartMode::Now))),
+            vec![
+                "Restart ready: running 1.0.0 → 1.1.0 on disk".to_string(),
+                "Restart pending (now) by user at 2026-12-09T00:00:00Z: manual restart".to_string(),
+            ]
+        );
+        let res = |action: &str, request, previous| RestartResponse {
+            action: action.into(),
+            request,
+            previous,
+            supervisor_runtime: None,
+        };
+        let pid = std::process::id();
+        assert_eq!(
+            format_restart_text(&res("requested", Some(req(RestartMode::WhenIdle)), None)),
+            format!("Restart requested (when_idle) for supervisor pid {pid}: manual restart\n")
+        );
+        assert_eq!(
+            format_restart_text(&res(
+                "requested",
+                Some(req(RestartMode::Now)),
+                Some(req(RestartMode::WhenIdle))
+            )),
+            format!(
+                "Restart requested (now) for supervisor pid {pid}: manual restart; superseded pending when_idle request\n"
+            )
+        );
+        assert_eq!(
+            format_restart_text(&res("cancelled", Some(req(RestartMode::Now)), None)),
+            "Restart request cancelled\n"
+        );
+        assert_eq!(
+            format_restart_text(&res("none_pending", None, None)),
+            "No restart request pending\n"
         );
     }
 }

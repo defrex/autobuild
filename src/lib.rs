@@ -12,6 +12,7 @@ pub mod hooks;
 pub mod managed_paths;
 pub(crate) mod proc_group;
 pub mod process;
+pub mod restart;
 pub mod resume;
 pub mod runner;
 pub mod runner_overrides;

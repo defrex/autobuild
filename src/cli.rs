@@ -245,6 +245,21 @@ pub enum Commands {
         cmd: Option<TimezoneCmd>,
     },
 
+    /// Request a clean in-place restart of the running `ab up` supervisor (ADR 021; Director / User only)
+    Restart {
+        /// Restart now through the graceful shutdown drain instead of waiting for idle
+        #[arg(long, conflicts_with = "cancel")]
+        now: bool,
+
+        /// Cancel a pending restart request
+        #[arg(long)]
+        cancel: bool,
+
+        /// Why the restart is requested (default: `manual restart`)
+        #[arg(long, conflicts_with = "cancel")]
+        reason: Option<String>,
+    },
+
     /// Director-driven ephemeral runner overrides (ADR 009; Director / User only)
     Runner {
         #[command(subcommand)]

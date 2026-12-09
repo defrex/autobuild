@@ -8,6 +8,7 @@ pub mod hooks;
 pub mod lifecycle;
 pub mod overrides;
 pub mod queries;
+pub mod restart;
 pub mod settings;
 pub mod skill_upgrade;
 
