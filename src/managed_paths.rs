@@ -6,7 +6,8 @@
 //!
 //! Two different kinds of exception exist:
 //!
-//! - **Reserved local state (`.autobuild/`)**: Autobuild's board, artifacts, and build worktrees.
+//! - **Reserved local state (`.autobuild/`)**: Autobuild's board, artifacts, and legacy build
+//!   worktrees (new ones live outside the checkout).
 //!   Its contents are deliberately *not* inspected; the directory is reserved for Autobuild.
 //! - **Pristine installed skill artifacts**: matched exactly against what `ab init` writes, so a
 //!   customized, retargeted, or replaced artifact counts as a user change. This covers every

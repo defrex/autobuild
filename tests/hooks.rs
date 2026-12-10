@@ -21,6 +21,8 @@ use autobuild::service::Service;
 use autobuild::supervisor::lifecycle::ShutdownSignal;
 use autobuild::supervisor::{Supervisor, SupervisorLogBuffer, SupervisorLogSink};
 
+mod support;
+
 const BASE: &str = "base_branch = \"main\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\npoll_interval_ms = 50\n";
 
 fn run_git(dir: &Path, args: &[&str]) {
@@ -65,7 +67,7 @@ impl Repo {
     }
 
     fn svc(&self) -> Service {
-        Service::for_repo(self.root.clone(), "director".into(), None).unwrap()
+        support::service_for_repo(self.root.clone(), "director".into(), None).unwrap()
     }
 
     fn side(&self, name: &str) -> PathBuf {

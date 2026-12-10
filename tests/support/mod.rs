@@ -67,7 +67,35 @@ where
     cmd.current_dir(&canonical).env("AB_REPO_ROOT", &canonical);
     // Spawned `ab` never polls GitHub Releases or touches the user's update cache.
     cmd.env("AB_NO_UPDATE_CHECK", "1");
+    // Build worktrees land under the test's temp repository, never the user's real
+    // `~/.local/state` (runtime.md §3). Tests that need a root truly outside the checkout
+    // override this with a later `.env("XDG_STATE_HOME", ..)`.
+    cmd.env("XDG_STATE_HOME", test_state_home(repo_root));
     cmd
+}
+
+/// The `XDG_STATE_HOME` tests use for `repo_root`: `<canonical repo_root>/.autobuild/test-state`,
+/// inside the test's temp directory so it is cleaned up with it and never touches the user's
+/// real state home.
+pub fn test_state_home(repo_root: &Path) -> PathBuf {
+    std::fs::canonicalize(repo_root)
+        .unwrap_or_else(|_| repo_root.to_path_buf())
+        .join(".autobuild")
+        .join("test-state")
+}
+
+/// [`autobuild::service::Service::for_repo`] pinned to [`test_state_home`], so in-process
+/// `build_start` / `merge_approve` place worktrees under the test's temp repository.
+pub fn service_for_repo(
+    repo_root: PathBuf,
+    actor: String,
+    build_context: Option<String>,
+) -> anyhow::Result<autobuild::service::Service> {
+    let state_home = test_state_home(&repo_root);
+    Ok(
+        autobuild::service::Service::for_repo(repo_root, actor, build_context)?
+            .with_state_home(state_home),
+    )
 }
 
 /// [`ab_command_from_env`] using the current process environment.

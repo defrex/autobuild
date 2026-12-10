@@ -52,7 +52,7 @@ fn setup(config: &str) -> (TempDir, PathBuf, Service) {
     fs::write(root.join(CONFIG_FILE), config).unwrap();
     run_git(&root, &["add", "."]);
     run_git(&root, &["commit", "-m", "initial"]);
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
     run_git(&root, &["add", "-A"]);
     run_git(&root, &["commit", "-m", "skills"]);
@@ -229,7 +229,8 @@ runner = "cmd:{}"
     let (mut sup, _logs) = supervisor(&root);
     wait_until_idle(&mut sup, 80);
 
-    let lead = Service::for_repo(root.clone(), "lead:cap".into(), Some("cap".into())).unwrap();
+    let lead =
+        support::service_for_repo(root.clone(), "lead:cap".into(), Some("cap".into())).unwrap();
     lead.spawn_specialist("planner", "plan", None, Some("cap"), false)
         .unwrap();
     assert_eq!(sup.tick_once().unwrap(), 1);
@@ -240,7 +241,7 @@ runner = "cmd:{}"
         "planner running",
     );
 
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.msg_post("general", "status please", None, &[])
         .unwrap();
     user.msg_post("build-cap", "@lead:cap ping", None, &[])
@@ -317,7 +318,8 @@ runner = "cmd:{}"
     assert_eq!(sup.active_count(), 1);
     assert_eq!(sup.active_specialist_count(), 0);
 
-    let lead = Service::for_repo(root.clone(), "lead:slots".into(), Some("slots".into())).unwrap();
+    let lead =
+        support::service_for_repo(root.clone(), "lead:slots".into(), Some("slots".into())).unwrap();
     lead.spawn_specialist("planner", "plan", None, Some("slots"), false)
         .unwrap();
     // cap = 1 and one coordinator is running: the planner still gets the slot.
@@ -585,7 +587,7 @@ fn mixed_health_check_and_user_wake_keep_both_triggers() {
     let hc = board(&root)
         .enqueue_wake("director", "health_check", None, None)
         .unwrap();
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     let msg = user
         .msg_post("general", "please look at the queue ordering", None, &[])
         .unwrap();

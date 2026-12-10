@@ -19,7 +19,6 @@ use tempfile::TempDir;
 
 use autobuild::board::{Board, TurnRun};
 use autobuild::config::{artifacts_dir, board_db_path};
-use autobuild::service::Service;
 use autobuild::stream::{TurnStreamEvent, read_transcript_events_from_offset};
 
 mod support;
@@ -175,7 +174,7 @@ args = ["--thinking", "low"]
         fs::write(root.join("autobuild.toml"), config).unwrap();
         run_git(root, &["add", "."]);
         run_git(root, &["commit", "-q", "-m", "init"]);
-        let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+        let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
         director.init(false).unwrap();
         let ticket = director
             .ticket_create("Pi smoke", "custom runner smoke test", "ready", None)

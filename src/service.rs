@@ -21,8 +21,7 @@ use crate::board::{
     validate_ticket_priority, validate_ticket_status,
 };
 use crate::config::{
-    CONFIG_FILE, Config, artifacts_dir, board_db_path, config_warnings, validate_runner_spec,
-    worktrees_dir,
+    self, CONFIG_FILE, Config, artifacts_dir, board_db_path, config_warnings, validate_runner_spec,
 };
 use crate::forge::parse_pr_number;
 use crate::git;
@@ -52,6 +51,9 @@ pub struct Service {
     /// Test-only override of the forge merge client's `(session, pr.merge)` timeouts; see
     /// [`Service::with_forge_rpc_timeouts`]. Never set from the CLI or the environment.
     forge_rpc_timeouts: Option<(Duration, Duration)>,
+    /// Test-only override of the user state home under which new build worktrees are placed;
+    /// see [`Service::with_state_home`]. Never set from the CLI or the environment.
+    state_home: Option<PathBuf>,
 }
 
 /// TTL of the forge path's `merge:<target>` lease: the `pr.merge` RPC bound plus 300s for the
@@ -694,6 +696,7 @@ impl Service {
             actor,
             build_context,
             forge_rpc_timeouts: None,
+            state_home: None,
         })
     }
 
@@ -709,6 +712,7 @@ impl Service {
             actor,
             build_context,
             forge_rpc_timeouts: None,
+            state_home: None,
         })
     }
 
@@ -718,6 +722,36 @@ impl Service {
     pub fn with_forge_rpc_timeouts(mut self, session: Duration, merge: Duration) -> Self {
         self.forge_rpc_timeouts = Some((session, merge));
         self
+    }
+
+    /// Test seam: pins the user state home new build worktrees (and temporary local-merge
+    /// worktrees) are placed under, instead of `$XDG_STATE_HOME` / `$HOME/.local/state`, so tests
+    /// never write the real home. Production never calls it.
+    #[doc(hidden)]
+    pub fn with_state_home(mut self, state_home: PathBuf) -> Self {
+        self.state_home = Some(state_home);
+        self
+    }
+
+    /// The per-checkout directory new build worktrees live in (runtime.md §3):
+    /// `<state_home>/autobuild/worktrees/<name>-<hash12>`. Builds keep the absolute path
+    /// recorded at start, so this is consulted only when placing a new worktree.
+    pub fn build_worktrees_root(&self) -> Result<PathBuf> {
+        let state_home = match &self.state_home {
+            Some(path) => path.clone(),
+            None => {
+                #[cfg(test)]
+                panic!(
+                    "lib unit tests must call Service::with_state_home before placing worktrees"
+                );
+                #[cfg(not(test))]
+                config::state_home()?
+            }
+        };
+        Ok(config::isolated_worktrees_root(
+            &self.repo_root,
+            &state_home,
+        ))
     }
 
     /// The forge client `ab merge approve` uses for `pr.merge`: production defaults unless
@@ -787,7 +821,6 @@ impl Service {
     ) -> Result<InitResponse> {
         let db_path = board_db_path(&self.repo_root);
         fs::create_dir_all(artifacts_dir(&self.repo_root))?;
-        fs::create_dir_all(worktrees_dir(&self.repo_root))?;
         let _board = Board::open_and_init(&db_path)?;
 
         let cfg_path = self.repo_root.join(CONFIG_FILE);
@@ -2021,6 +2054,10 @@ impl Service {
             resolve_unique_implicit_slug(&board, &base)?
         };
 
+        // Resolved before the ticket lease so a missing state home fails fast with nothing to
+        // release. The absolute path is recorded on the build and read back everywhere else.
+        let wt_path = self.build_worktrees_root()?.join(&derived_slug);
+
         let lease_key = format!("ticket:{}", ticket.id);
         let acquired = board.acquire_lease(
             &lease_key,
@@ -2036,7 +2073,6 @@ impl Service {
 
         let target = target_branch.unwrap_or(&ticket.target_branch);
         let branch = format!("ab/{derived_slug}");
-        let wt_path = worktrees_dir(&self.repo_root).join(&derived_slug);
 
         // Remote target sync (forge.md §6): only with a forge, and never for an active
         // integration-branch target (that branch lives in a local parent worktree). Runs after the
@@ -3538,6 +3574,9 @@ impl Service {
             &build.branch,
             &commit_msg,
             merge_lock,
+            // Lazy: only a target checked out nowhere (Case 3) needs a temporary worktree, and
+            // a resolution error flows through `merge_result` so every lease is released below.
+            &|| self.build_worktrees_root(),
         );
 
         #[cfg(unix)]

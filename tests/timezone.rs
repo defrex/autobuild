@@ -11,7 +11,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use autobuild::config::Config;
-use autobuild::service::Service;
 use autobuild::supervisor::Supervisor;
 use chrono::DateTime;
 use serde_json::Value;
@@ -448,7 +447,7 @@ fn fresh_director_prompt_carries_the_display_timezone() {
         ),
     )
     .unwrap();
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.timezone_set("Asia/Kolkata").unwrap();
     user.msg_post("general", "what time is it?", None, &[])
         .unwrap();

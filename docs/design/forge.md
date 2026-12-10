@@ -284,7 +284,7 @@ Notices for the fallback kinds say "landed (head `<sha10>`; the forge did not re
 #### 5.1.2 Steps
 After the commit, the executor runs each owed step **once**, in order. Each step is idempotent, and its Board side is a compare-and-set on its `*_state` column inside the same guarded, claim-checked transaction as any message it posts. So posts are exactly-once, and a crash leaves either nothing (rollback) or a resumable row.
 
-1. **`cleanup`:** removes `.autobuild/worktrees/<slug>` and local `ab/<slug>`, gated by the fail-closed cleanup gate (§5.1.4). Missing targets are tolerated. Git errors are recorded in `cleanup_result` as warnings; they never roll back `merged`.
+1. **`cleanup`:** removes the build's recorded worktree (runtime.md §3) and local `ab/<slug>`, gated by the fail-closed cleanup gate (§5.1.4). Missing targets are tolerated. Git errors are recorded in `cleanup_result` as warnings; they never roll back `merged`.
 2. **`ticket`:** marks the linked ticket `done`, via the local Board or the external ticket adapter ([`design/tickets.md`](tickets.md) §4.2).
    - Adapter failures retry up to 3 attempts with `30s·2^(n-1)` backoff (`next_attempt_at`), then mark the step `failed` with a notice. They never roll back the landing.
    - CLI runs exhaust the remaining attempts inline.

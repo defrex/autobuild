@@ -12,9 +12,10 @@ All local Autobuild state lives inside the `.autobuild/` directory at the reposi
 .autobuild/
 ├── board.db            # SQLite database (WAL mode, busy_timeout = 5000ms, foreign_keys = ON)
 ├── artifacts/          # Saved verify logs, transcripts, plans, acceptance evidence
-├── hooks/              # Per-hook command output logs (<name>.log, truncated above 1 MiB; ADR 020)
-└── worktrees/          # Per-build isolated Git worktrees (<slug>/)
+└── hooks/              # Per-hook command output logs (<name>.log, truncated above 1 MiB; ADR 020)
 ```
+
+Build worktrees live outside the checkout, under `<XDG_STATE_HOME or ~/.local/state>/autobuild/worktrees/<repo>-<hash12>/<slug>` ([`runtime.md`](runtime.md) §3). Builds started before that move keep their recorded `.autobuild/worktrees/<slug>` until they merge or abort.
 
 - **Direct SQLite access:** Every `ab` CLI command opens `.autobuild/board.db` directly in WAL mode with immediate write transactions (`BEGIN IMMEDIATE`). Agents and humans can read and write reliably even if the supervisor daemon restarts, with no IPC socket fragility.
 - **Bounded connections (`Board::open_with`):** `Board::open` installs the 5 s busy timeout and retries `journal_mode = WAL` up to 40 × 25 ms. `Board::open_with(path, &OpenOptions)` lets a caller replace both: `BusyPolicy::Handler(fn)` is installed immediately after `Connection::open` and before the first PRAGMA, the WAL retry takes a `RetryBudget` (attempts, backoff, a cancel check and a stop-aware sleep), and `no_checkpoint_on_close` sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` first so even a connection dropped after a failed open never checkpoints. Hook threads use this with a stop-aware 250 ms slice ([ADR 020](../decisions/020-command-hooks.md)).

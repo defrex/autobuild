@@ -26,7 +26,7 @@ use crate::board::{
     Attachment, Board, CommandResultRecord, CreateTicketOptions, PostOptions, Ticket, TurnRun,
     TurnUsage, build_channel_id, new_verify_receipt_id, turn_transcript_rel_path,
 };
-use crate::config::{CONFIG_FILE, artifacts_dir, board_db_path, worktrees_dir};
+use crate::config::{CONFIG_FILE, artifacts_dir, board_db_path, legacy_worktrees_dir};
 use crate::service::Service;
 use crate::stream::{
     FOOTER_MARKER, STDOUT_LINE_PREFIX, STREAM_MARKER, TRANSCRIPT_FORMAT_V2,
@@ -244,7 +244,7 @@ runner = "codex"
             .context("failed to create fixture runs artifact directory")?;
         fs::create_dir_all(art_dir.join("verify"))
             .context("failed to create fixture verify artifact directory")?;
-        fs::create_dir_all(worktrees_dir(&repo_root))
+        fs::create_dir_all(legacy_worktrees_dir(&repo_root))
             .context("failed to create fixture worktrees directory")?;
 
         let db_path = board_db_path(&repo_root);
@@ -398,7 +398,7 @@ fn populate_showcase(
     now: DateTime<Utc>,
 ) -> Result<SimulatorTarget> {
     let art_dir = artifacts_dir(repo_root);
-    let wt_root = worktrees_dir(repo_root);
+    let wt_root = legacy_worktrees_dir(repo_root);
 
     // Seed a realistic Director Briefing (`pinned_summary` on `#general`) and a short
     // user <-> director conversation so both the Briefing and @director chat panes shine.

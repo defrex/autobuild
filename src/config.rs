@@ -2277,8 +2277,90 @@ pub fn artifacts_dir(repo_root: &Path) -> PathBuf {
     state_dir(repo_root).join("artifacts")
 }
 
-pub fn worktrees_dir(repo_root: &Path) -> PathBuf {
+/// The pre-upgrade in-checkout worktree location, `<repo>/.autobuild/worktrees`. New builds are
+/// placed under [`isolated_worktrees_root`] instead (runtime.md §3); builds started before the
+/// move keep their recorded `worktree_path` here. Only fixtures still create worktrees here.
+pub fn legacy_worktrees_dir(repo_root: &Path) -> PathBuf {
     state_dir(repo_root).join("worktrees")
+}
+
+/// The user state home over an injected environment, matching 1.x `hostStateHome`:
+/// `$XDG_STATE_HOME` when non-blank and absolute (judged on the untrimmed value), else
+/// `$HOME/.local/state` under the same test, else `None`.
+pub fn state_home_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    fn usable(v: std::ffi::OsString) -> Option<PathBuf> {
+        let non_blank = v.to_str().is_none_or(|s| !s.trim().is_empty());
+        let path = PathBuf::from(v);
+        (non_blank && path.is_absolute()).then_some(path)
+    }
+    if let Some(xdg) = get("XDG_STATE_HOME").and_then(usable) {
+        return Some(xdg);
+    }
+    get("HOME")
+        .and_then(usable)
+        .map(|home| home.join(".local").join("state"))
+}
+
+/// [`state_home_from`] over the process environment, with an actionable error when neither
+/// `XDG_STATE_HOME` nor `HOME` is usable.
+pub fn state_home() -> Result<PathBuf> {
+    state_home_from(|key| std::env::var_os(key)).ok_or_else(|| {
+        anyhow!(
+            "cannot place build worktrees: set XDG_STATE_HOME to an absolute directory (or HOME)"
+        )
+    })
+}
+
+/// A checkout basename made safe for a path component (1.x `worktreeKey` parity): each run of
+/// characters outside ASCII `[A-Za-z0-9._-]` becomes one `-`, leading `.`/`-` are stripped, and an
+/// empty result falls back to `repo`.
+pub fn sanitize_repo_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut in_run = false;
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            out.push(c);
+            in_run = false;
+        } else if !in_run {
+            out.push('-');
+            in_run = true;
+        }
+    }
+    let trimmed = out.trim_start_matches(['.', '-']);
+    if trimmed.is_empty() {
+        "repo".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Where new build worktrees of the checkout at `repo_root` live (runtime.md §3):
+/// `<state_home>/autobuild/worktrees/<name>-<hash12>`, where `<name>` is the sanitized checkout
+/// basename and `<hash12>` the first 12 lowercase hex digits of SHA-256 over the canonical
+/// checkout's `.autobuild` path. The key matches 1.x, so both share a per-checkout directory.
+pub fn isolated_worktrees_root(repo_root: &Path, state_home: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let canon = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let state = canon.join(STATE_DIR);
+    let name = sanitize_repo_name(
+        &canon
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    #[cfg(unix)]
+    let bytes: Vec<u8> = {
+        use std::os::unix::ffi::OsStrExt;
+        state.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes: Vec<u8> = state.to_string_lossy().into_owned().into_bytes();
+    let digest = Sha256::digest(&bytes);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    state_home
+        .join("autobuild")
+        .join("worktrees")
+        .join(format!("{name}-{}", &hex[..12]))
 }
 
 pub fn supervisor_log_path(repo_root: &Path) -> PathBuf {
@@ -2288,6 +2370,122 @@ pub fn supervisor_log_path(repo_root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn env_of(pairs: &[(&str, std::ffi::OsString)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        let pairs: Vec<(String, std::ffi::OsString)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn state_home_from_prefers_absolute_non_blank_xdg_then_home() {
+        let os = std::ffi::OsString::from;
+        let home = ("HOME", os("/home/u"));
+        let fallback = Some(PathBuf::from("/home/u/.local/state"));
+        assert_eq!(
+            state_home_from(env_of(&[
+                ("XDG_STATE_HOME", os("/xdg/state")),
+                home.clone()
+            ])),
+            Some(PathBuf::from("/xdg/state"))
+        );
+        for xdg in ["", "   ", "rel/state", "  /xdg/state"] {
+            assert_eq!(
+                state_home_from(env_of(&[("XDG_STATE_HOME", os(xdg)), home.clone()])),
+                fallback,
+                "XDG_STATE_HOME={xdg:?}"
+            );
+        }
+        assert_eq!(
+            state_home_from(env_of(std::slice::from_ref(&home))),
+            fallback
+        );
+        for bad_home in ["", "  ", "rel"] {
+            assert_eq!(
+                state_home_from(env_of(&[("HOME", os(bad_home))])),
+                None,
+                "HOME={bad_home:?}"
+            );
+        }
+        assert_eq!(state_home_from(env_of(&[])), None);
+        assert_eq!(
+            state_home_from(env_of(&[("XDG_STATE_HOME", os("rel"))])),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_home_from_accepts_non_utf8_absolute_xdg() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::OsStr::from_bytes(b"/st\xffate").to_os_string();
+        assert_eq!(
+            state_home_from(env_of(&[("XDG_STATE_HOME", raw.clone())])),
+            Some(PathBuf::from(raw))
+        );
+    }
+
+    #[test]
+    fn sanitize_repo_name_matches_1x_worktree_key() {
+        for (input, expected) in [
+            ("autobuild", "autobuild"),
+            ("my repo!!", "my-repo-"),
+            (".hidden", "hidden"),
+            ("--x", "x"),
+            ("...", "repo"),
+            ("日本", "repo"),
+            ("café", "caf-"),
+            ("a日本b", "a-b"),
+            ("", "repo"),
+            ("a.b_c-d", "a.b_c-d"),
+        ] {
+            assert_eq!(sanitize_repo_name(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn isolated_worktrees_root_is_keyed_by_name_and_state_dir_hash() {
+        // Golden: sha256("/nonexistent/ab-golden/my repo/.autobuild")[..12], pinning the hash
+        // input bytes and lowercase hex.
+        let root = isolated_worktrees_root(
+            Path::new("/nonexistent/ab-golden/my repo"),
+            Path::new("/state"),
+        );
+        assert_eq!(
+            root,
+            PathBuf::from("/state/autobuild/worktrees/my-repo-897a9cab8902")
+        );
+    }
+
+    #[test]
+    fn isolated_worktrees_root_separates_same_named_checkouts_and_follows_symlinks() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let a = tmp.path().join("a/proj");
+        let b = tmp.path().join("b/proj");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let state = Path::new("/state");
+        let ra = isolated_worktrees_root(&a, state);
+        let rb = isolated_worktrees_root(&b, state);
+        assert_ne!(ra, rb);
+        for r in [&ra, &rb] {
+            assert_eq!(r.parent().unwrap(), Path::new("/state/autobuild/worktrees"));
+            let name = r.file_name().unwrap().to_str().unwrap();
+            let hash = name
+                .strip_prefix("proj-")
+                .expect("sanitized basename prefix");
+            assert_eq!(hash.len(), 12);
+            assert!(hash.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        }
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&a, &link).unwrap();
+            assert_eq!(isolated_worktrees_root(&link, state), ra);
+        }
+    }
 
     #[test]
     fn validate_bounds_for_turn_timeout_and_lease_ttl() {

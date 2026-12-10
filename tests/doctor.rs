@@ -475,22 +475,48 @@ fn git_checks_distinguish_active_builds_from_leftovers() {
     assert_eq!(status(&json, "git.base_branch"), "error");
     env.write_config(HEALTHY);
 
-    // An active build owns its worktree and branch.
-    let svc =
-        autobuild::service::Service::for_repo(root.to_path_buf(), "director".into(), None).unwrap();
+    // An active build owns its worktree and branch. New builds live under the state home, so
+    // `live` is relocated to the legacy in-repo path (as a build started before the move).
+    let svc = support::service_for_repo(root.to_path_buf(), "director".into(), None).unwrap();
     let ticket = svc.ticket_create("Live", "Body", "ready", None).unwrap();
     let build = svc.build_start(&ticket.id, Some("live"), None).unwrap();
+    let fresh_ticket = svc.ticket_create("Fresh", "Body", "ready", None).unwrap();
+    let fresh = svc
+        .build_start(&fresh_ticket.id, Some("fresh"), None)
+        .unwrap();
     drop(svc);
+    assert!(!Path::new(&fresh.worktree_path).starts_with(root.join(".autobuild/worktrees")));
+    let legacy = root.join(".autobuild/worktrees/live");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    run_git(
+        root,
+        &[
+            "worktree",
+            "move",
+            &build.worktree_path,
+            legacy.to_str().unwrap(),
+        ],
+    );
+    let board = autobuild::board::Board::open_and_init(&root.join(".autobuild/board.db")).unwrap();
+    let updated = board
+        .conn()
+        .execute(
+            "UPDATE builds SET worktree_path = ?1 WHERE slug = 'live'",
+            rusqlite::params![legacy.to_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    drop(board);
     let (_, json, _) = env.doctor_json();
     let wt = check(&json, "git.legacy_worktrees");
     assert_eq!(wt["status"], "info", "{json:#}");
     assert!(wt.get("commands").is_none());
     assert!(!has_check(&json, "git.stale_branches"), "{json:#}");
+    let detail = wt["detail"].as_str().unwrap();
+    assert!(detail.contains(".autobuild/worktrees/live"), "{detail}");
     assert!(
-        wt["detail"]
-            .as_str()
-            .unwrap()
-            .contains(".autobuild/worktrees/live")
+        !detail.contains("fresh"),
+        "state-home worktrees are not legacy: {detail}"
     );
     assert_eq!(build.branch, "ab/live");
 

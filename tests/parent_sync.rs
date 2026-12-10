@@ -41,7 +41,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn svc(root: &Path) -> Service {
-    Service::for_repo(root.to_path_buf(), "director".into(), None).unwrap()
+    support::service_for_repo(root.to_path_buf(), "director".into(), None).unwrap()
 }
 
 fn board(root: &Path) -> Board {

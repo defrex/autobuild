@@ -9,7 +9,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 
 use super::{Category, Check, Ctx, Status, shell_quote};
-use crate::config::{board_db_path, state_dir, worktrees_dir};
+use crate::config::{board_db_path, legacy_worktrees_dir, state_dir};
 use crate::git;
 
 /// At most this many stale branches are listed (with ready-to-run commands).
@@ -213,7 +213,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
 
     // 3/4. Leftover worktrees and branches; the Board is read only when there is something to
     // match.
-    let worktree_entries: Vec<PathBuf> = fs::read_dir(worktrees_dir(root))
+    let worktree_entries: Vec<PathBuf> = fs::read_dir(legacy_worktrees_dir(root))
         .map(|rd| {
             let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
             v.sort();

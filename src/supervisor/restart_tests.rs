@@ -78,7 +78,9 @@ fn env(lead_prelude: &str, health_secs: u64) -> Env {
     .unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "-q", "-m", "init"]);
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = Service::for_repo(root.clone(), "director".into(), None)
+        .unwrap()
+        .with_state_home(root.join(".autobuild/test-state"));
     svc.init(false).unwrap();
     let ticket = svc
         .ticket_create("Restart", "restart test", "ready", None)

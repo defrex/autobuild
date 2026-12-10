@@ -7,7 +7,6 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
-use autobuild::service::Service;
 use autobuild::skills::default_skill_content;
 
 mod support;
@@ -223,7 +222,9 @@ fn linked_worktree_runs_write_the_worktree_and_keep_state_in_the_main_root() {
     assert!(ab(&root, &root, &["init"]).status.success());
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-q", "-m", "ab init"]);
-    let wt = root.join(".autobuild/worktrees/upgrade");
+    // Build worktrees live outside the checkout (runtime.md §3).
+    let outside = tempfile::TempDir::new().unwrap();
+    let wt = fs::canonicalize(outside.path()).unwrap().join("upgrade");
     git(
         &root,
         &[
@@ -377,7 +378,7 @@ fn init_with_options_returns_install_warnings_first() {
         root.join(".agents/skills/ab-coder"),
     )
     .unwrap();
-    let svc = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     let res = svc.init_with_options(false, false).unwrap();
     assert!(
         res.warnings[0].starts_with("skipped installing ab-coder: .agents/skills/ab-coder is a"),
@@ -467,7 +468,7 @@ fn ticket_body_is_read_only_and_needs_no_board() {
     assert_eq!(v["body"].as_str().unwrap(), body);
 
     // Service path too; neither touched the tree nor created a Board.
-    let svc = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     assert_eq!(svc.skills_ticket_body(&root).unwrap().body, body);
     assert_eq!(tree(&root), before);
     assert!(!root.join(".autobuild").exists());

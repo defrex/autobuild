@@ -15,6 +15,8 @@ use autobuild::config::{Config, board_db_path};
 use autobuild::service::Service;
 use autobuild::supervisor::Supervisor;
 
+mod support;
+
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
@@ -41,13 +43,13 @@ fn setup_repo(config: &str) -> (TempDir, PathBuf, Service) {
     fs::write(root.join("autobuild.toml"), config).unwrap();
     run_git(&root, &["add", "."]);
     run_git(&root, &["commit", "-m", "initial commit"]);
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.init(false).unwrap();
     (tmp, root, user)
 }
 
 fn svc(root: &Path, actor: &str) -> Service {
-    Service::for_repo(root.to_path_buf(), actor.into(), None).unwrap()
+    support::service_for_repo(root.to_path_buf(), actor.into(), None).unwrap()
 }
 
 fn open_board(root: &Path) -> Board {
@@ -55,13 +57,8 @@ fn open_board(root: &Path) -> Board {
 }
 
 fn isolated_ab_cmd(root: &Path, actor: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-    cmd.current_dir(root);
-    for (k, _) in std::env::vars() {
-        if k.starts_with("AB_") {
-            cmd.env_remove(k);
-        }
-    }
+    // Scrubs AB_*, pins AB_REPO_ROOT and keeps build worktrees in the test repo.
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
     cmd.env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")

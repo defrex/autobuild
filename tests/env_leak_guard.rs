@@ -187,7 +187,18 @@ impl LiveFixture {
             let out = run(cmd, &format!("fixture ab {}", args.join(" ")));
             assert_success(&out, &format!("fixture ab {}", args.join(" ")));
         }
-        let worktree = root.join(".autobuild/worktrees").join(FIXTURE_SLUG);
+        // The worktree lives under the (test) state home, not the checkout (runtime.md §3); read
+        // the recorded path rather than deriving one.
+        let mut show = support::ab_command(&bin, &root);
+        show.args(["--json", "build", "show", FIXTURE_SLUG]);
+        let out = run(show, "fixture ab build show");
+        assert_success(&out, "fixture ab build show");
+        let shown: Value = serde_json::from_str(&out.stdout).expect("build show json");
+        let worktree = PathBuf::from(
+            shown["build"]["worktree_path"]
+                .as_str()
+                .expect("build worktree_path"),
+        );
         assert!(worktree.is_dir(), "fixture build worktree missing");
         setup(&root);
         Self {
