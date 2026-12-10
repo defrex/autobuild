@@ -18,7 +18,7 @@ default-members = [
 
 [package]
 name = "autobuild"
-version = "2.0.0-beta.3"
+version = "2.0.0-beta.4"
 edition = "2024"
 description = "Autobuild 2.0 — agent-led software development over a durable local message board"
 license = "Apache-2.0"
