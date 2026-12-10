@@ -1269,7 +1269,15 @@ struct Svc {
 }
 
 impl Svc {
+    /// An unscoped (`scope_label = ""`) GitHub repository, so every seeded
+    /// issue is a ticket.
     fn new(mock: MockRepo) -> Self {
+        Self::with_scope_line(mock, "scope_label = \"\"\n")
+    }
+
+    /// `scope_line` is written verbatim into `[tickets]` (empty = the key is
+    /// omitted, so the `autobuild` default applies).
+    fn with_scope_line(mock: MockRepo, scope_line: &str) -> Self {
         let e = setup(mock);
         let root = tempfile::tempdir().unwrap();
         let st = Command::new("git")
@@ -1289,7 +1297,7 @@ impl Svc {
         std::fs::write(
             root.path().join("autobuild.toml"),
             format!(
-                "base_branch = \"main\"\n\n[tickets]\nsource = \"github\"\ncommand = {cmd_toml}\nintake_wake = true\n\n[tickets.github]\nrepo = \"octo/widgets\"\n"
+                "base_branch = \"main\"\n\n[tickets]\nsource = \"github\"\ncommand = {cmd_toml}\n{scope_line}intake_wake = true\n\n[tickets.github]\nrepo = \"octo/widgets\"\n"
             ),
         )
         .unwrap();
@@ -1315,6 +1323,53 @@ impl Svc {
             .unwrap()
             .len()
     }
+}
+
+/// tickets.md §1: `source = "github"` without `scope_label` manages only
+/// `autobuild`-labelled issues, and `ab ticket create` applies the label.
+#[test]
+fn svc_default_github_scope_is_autobuild() {
+    let mut m = MockRepo::new();
+    m.seed_managed_labels();
+    let ours = m.add_open("Ours", &["autobuild", "autobuild:ready"]);
+    m.add_open("A human issue", &["bug"]);
+    let sv = Svc::with_scope_line(m, "");
+    let svc = sv.svc();
+
+    let listed: Vec<String> = svc
+        .ticket_list(None, false)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(listed, vec![format!("#{ours}")]);
+
+    let t = svc
+        .ticket_create_with_options(
+            "New",
+            "body",
+            "triage",
+            None,
+            CreateTicketOptions::default(),
+        )
+        .unwrap();
+    let n: u64 = t.id.trim_start_matches('#').parse().unwrap();
+    let m = sv.e.mock();
+    assert!(
+        m.issue(n).labels.iter().any(|l| l == "autobuild"),
+        "{:?}",
+        m.issue(n).labels
+    );
+    let posts = m.requests("POST", "/issues");
+    let post = posts
+        .iter()
+        .find(|l| l.path.ends_with("/issues"))
+        .expect("create POST");
+    let labels = post.body.as_ref().unwrap()["labels"].clone();
+    assert!(
+        labels.as_array().unwrap().iter().any(|l| l == "autobuild"),
+        "{labels}"
+    );
 }
 
 #[test]
@@ -1491,6 +1546,7 @@ fn serve_mock_for_manual_acceptance() {
         "cat >> autobuild.toml <<'TOML'".into(),
         "[tickets]".into(),
         "source = \"github\"".into(),
+        "scope_label = \"\"   # every seeded issue (the default scope is `autobuild`)".into(),
         format!(
             "command = [\"env\", \"AB_GITHUB_API_BASE={url}\", \"GITHUB_TOKEN=x\", \"{}\"]",
             bin.display()

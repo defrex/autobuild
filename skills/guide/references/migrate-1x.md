@@ -58,8 +58,8 @@ Never copy them into a 2.0 repository.
 | `forge = "github"` | `[forge] provider = "github"` | A scalar `forge` fails to parse in 2.0. |
 | `forge = "local-git"` | Omit `[forge]` | `local` is the default. |
 | `[tickets] source = "file"` / `"hosted"` | `source = "local"` (or omit) / `"github"` / `"command"` | `file` and `hosted` are rejected by validation. |
-| `createLabels`, `readyLabels`, `createAssignee`, `readyAssignee` | `create_labels`, `ready_labels`, `create_assignee`, `ready_assignee` | |
-| `readyState`, `claimedState`, `doneState`, other state keys | Canonical statuses, or `[tickets.github].state_labels` | |
+| `createLabels`, `readyLabels`, `createAssignee`, `readyAssignee` | `create_labels`, `ready_labels`, `create_assignee`, `ready_assignee` | On `github`, 1.x's default `readyLabels = ["autobuild"]` is 2.0's default `scope_label = "autobuild"`, so it needs no `ready_labels` entry. |
+| `readyState`, `claimedState`, `doneState`, other state keys | Canonical statuses, or `[tickets.github].state_labels` | 1.x's `claimedState = "autobuild:doing"` maps to `state_labels = { in_progress = "doing" }`, or relabel those issues to `autobuild:in-progress`. |
 | `.autobuild/local.toml` | `.autobuild/local.toml` with 2.0 keys only | Only the personal keys in `config.md` "Local Overrides" are allowed; `capacity`, `ticketScanIntervalSeconds`, `[accounts]`, `[operator]` and `[upgrade]` are rejected with hints. |
 
 A 1.x file (rejected or warned by 2.0):
@@ -146,6 +146,9 @@ A guide whose `SKILL.md` matches the 2.0 one apart from your `## Repository Cust
   In the 1.x file tracker, a rejected proposal stays in `triage/` with `"rejected"` in its `labels`; import it as `--status closed`, not `triage`.
   Keep `.autobuild/tickets/` as a backup until the team trusts 2.0.
 - **GitHub Issues (`source = "github"`).**
+  2.0 manages only `autobuild`-labelled issues by default (`scope_label = "autobuild"`), like 1.x, so a 1.x repository upgrades in place; set `scope_label = ""` only to manage every issue.
+  1.x claimed issues with `autobuild:doing`, while 2.0 reads in-progress issues by `autobuild:in-progress`: keep 1.x's label with `[tickets.github] state_labels = { in_progress = "doing" }`, or relabel open issues.
+  `ab ticket validate` flags a leftover `autobuild:doing` label and lists the open issues carrying it.
   Pre-create the managed labels so they get tidy colors and descriptions: `autobuild:icebox`, `autobuild:ready`, `autobuild:in-progress`, `priority:urgent`, `priority:high`, `priority:low` and `node`.
   Relabel 1.x state labels, or point `[tickets.github].state_labels` at them.
   Right after a bulk import, allow GitHub a moment before trusting list counts.

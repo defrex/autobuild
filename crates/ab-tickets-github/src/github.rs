@@ -265,6 +265,38 @@ impl<'a> GitHubRepo<'a> {
             .collect()
     }
 
+    /// The numbers of open issues (never pull requests) carrying **every**
+    /// label in `labels`, from one bounded page (`per_page=100`, oldest
+    /// first). The flag is `true` when the page was full, i.e. more may exist;
+    /// it is computed before pull requests are dropped.
+    pub fn open_issue_numbers_labeled(
+        &self,
+        labels: &[&str],
+    ) -> Result<(Vec<u64>, bool), AdapterError> {
+        const PER_PAGE: usize = 100;
+        let joined: Vec<String> = labels.iter().map(|l| encode_path_segment(l)).collect();
+        let path = format!(
+            "{}/issues?state=open&labels={}&sort=created&direction=asc&per_page={PER_PAGE}",
+            self.base(),
+            joined.join(",")
+        );
+        let (v, _) = self.get_value(&path).map_err(|e| self.map(&e))?;
+        let Value::Array(items) = v else {
+            return Err(AdapterError::upstream(
+                "unexpected GitHub issue list shape (expected an array)",
+            ));
+        };
+        let more = items.len() >= PER_PAGE;
+        let mut numbers = Vec::new();
+        for item in items {
+            let issue = self.decode_issue(item)?;
+            if !issue.is_pr() {
+                numbers.push(issue.number);
+            }
+        }
+        Ok((numbers, more))
+    }
+
     /// Every issue (never a pull request) in `states` (GraphQL `IssueState`
     /// values), via [`ISSUE_LIST_QUERY`], oldest first. With `scope`, only
     /// issues carrying that label (filtered server-side, case-insensitive).

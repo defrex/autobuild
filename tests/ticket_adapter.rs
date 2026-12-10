@@ -1478,9 +1478,11 @@ fn github_source_path_discovery_with_isolated_binary() {
     // `ab-tickets-github` in target/debug can shadow it) and pass explicit `.env("PATH", ...)`.
     let repo_tmp = init_temp_repo("main-v2");
     let repo_root = repo_tmp.path().to_path_buf();
+    // github defaults scope_label to "autobuild" (tickets.md §1); this fake adapter does not
+    // advertise capabilities.scope, so opt out with `scope_label = ""` (covered below too).
     write_config(
         &repo_root,
-        "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"github\"\n",
+        "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"github\"\nscope_label = \"\"\n",
     );
 
     let ab_dir = TempDir::new().unwrap();
@@ -1520,6 +1522,32 @@ fn github_source_path_discovery_with_isolated_binary() {
     assert_eq!(init_json["ticket_validation"]["ok"], true);
     assert_eq!(init_json["ticket_validation"]["source"], "github");
     assert_eq!(init_json["ticket_validation"]["adapter_name"], "github");
+
+    // Without the key, the `autobuild` default applies and core refuses an adapter that cannot
+    // scope, naming the `scope_label = ""` opt-out.
+    let scoped_root = init_temp_repo("main-v2");
+    write_config(
+        scoped_root.path(),
+        "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"github\"\n",
+    );
+    let scoped_out = ab_cmd(&isolated_ab, scoped_root.path())
+        .args(["--json", "init", "--validate"])
+        .env("PATH", &test_path)
+        .output()
+        .unwrap();
+    let scoped_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&scoped_out.stdout),
+        String::from_utf8_lossy(&scoped_out.stderr)
+    );
+    assert!(
+        scoped_text.contains("capabilities.scope = false"),
+        "{scoped_text}"
+    );
+    assert!(
+        scoped_text.contains(r#"set scope_label = \"\""#),
+        "{scoped_text}"
+    );
 
     // Create + list through PATH-discovered `ab-tickets-github` shim
     let create_out = ab_cmd(&isolated_ab, &repo_root)
