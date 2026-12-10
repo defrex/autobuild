@@ -13,7 +13,11 @@ Placeholders are written `<like-this>`.
 ## Setup and Supervision
 
 ```sh
-ab init --validate                  # board, starter config, skills, adapter checks
+ab init                             # board, starter config, skills, .claude links, then the doctor report
+ab init --no-agent                  # the same, never launching a setup agent
+ab --json init                      # one InitResponse document with the doctor report in `doctor`
+ab doctor                           # read-only health report (config, skills, runners, adapters, Git)
+ab --json doctor                    # the same as { state, ok, checks[] }; exits 1 on any error
 ab init --overwrite-skills          # replace vendored skills and reset their baseline (discards local edits)
 ab up                               # supervisor plus terminal UI
 ab up --no-tui                      # headless supervisor, logs on stderr
@@ -27,6 +31,14 @@ ab restart --now                    # restart now through the graceful drain
 ab restart --cancel                 # drop a pending restart request
 ```
 
+- `ab doctor` never writes and never stops at the first problem: every check reports `ok`, `info`, `warn`, `error` or `skipped` (with the reason), many with a `hint` and ready-to-run `commands`.
+  The state is `uninitialized`, `legacy_1x`, `partial` or `healthy`; fix the errors and re-run until it exits `0`.
+- `ab init` installs the board, starter `autobuild.toml` (only when absent) and every skill *before* it loads the config, so it never fails on a broken or 1.x `autobuild.toml` / `.autobuild/local.toml`; it then prints the `ab doctor` report and a pointer to this guide (plus `references/migrate-1x.md` for a 1.x repository).
+  - **Agent mode** (a coding-agent harness, an Autobuild turn's `AB_TURN_ID` / `AB_ROLE` / `AB_ACTOR` / `AB_BUILD`, stdin or stdout not a terminal, `--no-agent`, `--json` or `--validate`): it stops there, so the calling agent drives the setup.
+  - **Interactive mode** (a human terminal): unless the report is already `healthy`, it launches a setup agent in `claude`, `codex` or `agy` (the configured `[director].runner` first, when installed) seeded with the report and this guide, and waits for it; with none on `PATH` it prints the next steps.
+  - It exits `0` once that mechanical phase succeeds, whatever the report says; `--json` adds `config_error` (when the config did not load) and `guide` (the paths to read next).
+- `ab init --validate` is a deprecated alias that runs `ab init` in agent mode, then exits `1` when the report has an `error`.
+- `ab upgrade` and `ab dispatch` are 1.x commands; 2.0 uses `ab skills upgrade` (plus your package manager) and `ab up`.
 - `ab restart` refuses when no `ab up` supervisor is running (except `--cancel`), and `--json` prints the request it recorded.
 - The default `when_idle` mode stops new wakes, specialist jobs and health checks, then waits for every turn `ab up` runs (the caller's own included) and any unsent Mission Control draft before restarting.
   `--now` supersedes it.
@@ -102,6 +114,25 @@ ab ticket validate
 - `create` takes repeatable `--label` and `--assignee`; `update` replaces the whole set with comma-separated `--labels` and `--assignees`.
 - `ticket search` covers every status unless `--status` is given. Query syntax depends on the ticket source: local search matches every term against id, title, body and labels, while GitHub uses its issue search (labels need `label:<name>`).
 - `--body` is the body text itself, not a file path. To read a file, use `--body-file spec.md`. To read stdin, use `--body -` or `--body-file -`, e.g. `printf '%s\n' "<spec>" | ab ticket create "<title>" --body -`. A literal body of `-` therefore needs `--body-file`.
+
+### Export and Import
+
+Moves tickets between ticket sources (`local`, `github`, `command`) and from 1.x stores. A nominal upgrade that stays on the same provider needs neither.
+
+```sh
+ab ticket export ./tickets-export --all
+ab ticket export ./tickets-export --status triage,icebox,ready --force
+ab ticket import ./tickets-export --dry-run
+ab ticket import .autobuild/tickets --status triage,icebox,ready
+```
+
+- `ab ticket export <dir>` writes `manifest.json` plus `tickets/<id>.md` (TOML frontmatter between `+++` fences, then the body). It exports open tickets by default; `--all` adds `done` and `closed`; `--status` picks exactly a comma-separated set. A non-empty `<dir>` needs `--force`, which replaces only `manifest.json` and `tickets/`.
+- `ab ticket import <dir>` reads a 2.0 bundle, a 1.x `ab ticket export` archive, or a 1.x `source = "file"` directory. It creates parents and blockers first and remaps their IDs. Relations that point outside the import are warned about and recorded in the body.
+- Every imported ticket gets a footer, `Imported from <origin>:<old id>`, because new IDs are assigned by the target.
+- `id-map.json` (in `<dir>`, or `--map-file <path>`) records `old → new` after each create. Re-run the same command to resume an interrupted import; already-imported tickets are skipped.
+- `--dry-run` prints the plan and warnings and writes nothing. `--json` prints a report; a cycle or an invalid file exits 1 before anything is created.
+- Imported `ready` tickets are announced in `#intake` exactly like `ab ticket create`, so the Director may start on them. To hold them back, import the other statuses first with `--status` and the `ready` ones when you are ready.
+- Imported `in_progress` tickets have no 2.0 build; move them to `ready` to dispatch them.
 
 ## Builds
 

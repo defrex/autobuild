@@ -1,6 +1,6 @@
 ---
 name: ab-guide
-description: Reference guide for Autobuild 2.0 as installed in this repository. Covers roles and authority, the Board and its channels, the build lifecycle, the `autobuild.toml` configuration surface, the `ab` CLI, skills and `## Repository Customizations`, integration branches, ticket and forge adapters, a cookbook of idiomatic patterns for features that 1.x hard-coded, and the 1.x to 2.0 migration checklist. Use when configuring, operating, customizing, or migrating Autobuild, when editing `autobuild.toml` or an installed `ab-*` skill, or when a question mentions Autobuild or the `ab` CLI.
+description: Reference guide for Autobuild 2.0 as installed in this repository. Covers roles and authority, the Board and its channels, the build lifecycle, the `autobuild.toml` configuration surface, the `ab` CLI, skills and `## Repository Customizations`, integration branches, ticket and forge adapters, custom runner adapters for other agent CLIs, a cookbook of idiomatic patterns for features that 1.x hard-coded, and the 1.x to 2.0 migration checklist. Use when configuring, operating, customizing, or migrating Autobuild, when editing `autobuild.toml` or an installed `ab-*` skill, or when a question mentions Autobuild or the `ab` CLI.
 ---
 <!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of this file; change the text above it only to deliberately change a default. -->
 
@@ -51,16 +51,22 @@ Read only the file your task needs.
 | `references/config.md` | You are reading or editing `autobuild.toml`. |
 | `references/cli.md` | You need an `ab` command or flag. |
 | `references/cookbook.md` | You want a 1.x feature, or a policy that is not a config key, in 2.0. |
+| `references/custom-runners.md` | You are wiring another agent CLI (Pi, OpenCode, Gemini CLI, a wrapper) in as a runner with `cmd:` / `sh:`. |
 | `references/migrate-1x.md` | You are upgrading a repository from Autobuild 1.x. |
 
 ## Quick Start
 
 ```sh
-ab init --validate
+ab init
+ab doctor
 ab up
 ```
 
 - `ab init` creates `.autobuild/board.db` and a starter `autobuild.toml`, vendors the Autobuild skills into `.agents/skills/ab-*`, records their pristine baseline, and links `.claude/skills/ab-*` when Claude is in use.
+  It never fails on a broken or 1.x config, and it ends with the `ab doctor` report.
+  From a coding agent (or with `--no-agent` / `--json`) it stops there; in a human terminal it launches a setup agent (`claude`, `codex` or `agy`) to finish the setup with you.
+- `ab doctor` is a read-only health report: fix what it flags (empty `[verify].commands`, missing runner CLIs, adapter credentials, 1.x leftovers) and re-run it until it exits `0`.
+  Re-run `ab init` after config changes so the `.claude/skills` links follow the configured runners.
 - `ab up` starts the supervisor and the terminal UI; talk to the Director in `#general`.
 - Commit `autobuild.toml`; committing `.agents/skills/` and `.claude/skills/` is recommended so the team shares the same skills.
 

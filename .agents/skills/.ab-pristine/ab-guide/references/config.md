@@ -61,7 +61,8 @@ A GitHub Issues tracker:
 ```toml
 [tickets]
 source = "github"            # "local" (default) | "github" | "command"
-create_labels = ["autobuild"] # added to every ticket `ab ticket create` makes
+# scope_label = "autobuild"  # default on github; "" = the whole repository; unset on local/command
+create_labels = ["agent-filed"] # added to every ticket `ab ticket create` makes
 ready_labels = []             # extra labels a ticket must carry to count as ready
 ready_assignee = "me"         # optional: only tickets assigned to this login count as ready
 intake_wake = true            # wake the Director when a ticket becomes ready
@@ -73,7 +74,12 @@ state_labels = { icebox = "icebox", ready = "ready", in_progress = "in-progress"
 ```
 
 - `state_labels` values are suffixes resolved to `autobuild:<value>`; `done` and `closed` come from the closed issue's state reason.
-- `scope_label = "<label>"` limits Autobuild to the subset of an external tracker carrying that label (ignored, with a warning, for `local`).
+- `scope_label = "<label>"` limits Autobuild to the subset of an external tracker carrying that label; Autobuild applies it to every ticket it creates and hides it from ticket labels.
+  On `github` it defaults to `"autobuild"`, matching 1.x, so human issues without the label stay out of `triage`.
+  `scope_label = ""` opts out and manages every issue in the repository.
+  Whitespace-only values are rejected; `local` ignores the key with a warning.
+- `ab ticket validate` (also `ab init --validate`) warns, read-only, when a GitHub repository still has 1.x's `autobuild:doing` label while `in_progress` is `autobuild:in-progress`.
+  Either set `state_labels = { in_progress = "doing" }` to keep 1.x's label, or relabel open issues to `autobuild:in-progress`.
 - `create_assignee = "<login>"` assigns every created ticket.
 
 Any other tracker, through your own adapter executable:
@@ -243,7 +249,7 @@ A full envelope:
 ### Execution
 
 - `sh -lc <command>` in its own process group, with the main checkout as the working directory.
-- Environment: inherited from `ab up`, plus `AB_HOOK` (hook name), `AB_REPO_ROOT` and `AB_EVENT`; agent-turn variables (`AB_ACTOR`, `AB_ROLE`, `AB_BUILD`, `AB_BUILD_BRANCH`, `AB_TARGET_BRANCH`, `AB_TURN_ID`, `AB_RESUME_SESSION_ID`, `AB_RESUME_FROM_TURN_ID`) are removed.
+- Environment: inherited from `ab up`, plus `AB_HOOK` (hook name), `AB_REPO_ROOT` and `AB_EVENT`; agent-turn variables (`AB_ACTOR`, `AB_ROLE`, `AB_BUILD`, `AB_BUILD_BRANCH`, `AB_TARGET_BRANCH`, `AB_TURN_ID`, `AB_RESUME_SESSION_ID`, `AB_RESUME_FROM_TURN_ID`, `AB_MODEL`, `AB_RUNNER`) are removed.
 - stdout and stderr append to `.autobuild/hooks/<name>.log`, which is truncated at the start of a delivery once it exceeds 1 MiB. The last 1 KiB of a failed run becomes its error.
 - Success is exit 0 within `timeout_seconds`. Non-zero exit, a signal, a timeout or a spawn error is a failure.
 - Processes left in the group after the command exits 0 are killed. A command that daemonizes (`setsid`, double fork) escapes the group and is not supervised.
@@ -340,13 +346,17 @@ command = "./scripts/desktop-notify.sh"
 | Runner | Meaning |
 |---|---|
 | `claude`, `codex`, `agy` | The installed CLI of that name. |
-| `sh:<cmd>` | Runs `sh -lc <cmd>` for each turn. |
+| `sh:<cmd>` | Runs `sh -lc <cmd> sh <args...>` for each turn (the configured args are `$1..$N`). |
 | `cmd:<path>` | Executes `<path>` with the configured args. |
 | `sh+resume:<cmd>`, `cmd+resume:<path>` | As above, and able to resume an interrupted session. |
 
+- `sh:` and `cmd:` runners get the prompt on stdin, plus `AB_MODEL` (the configured `model`, unset when none) and `AB_RUNNER` (the effective runner spec).
+- Give `cmd:` an absolute path or a bare name on `PATH`; a relative path containing `/` resolves differently by platform. For a script in the repository, use `sh:exec "$AB_REPO_ROOT/scripts/<name>" "$@"`.
+- Writing an adapter for another agent CLI (stream events, token usage, resume, exit codes): see `custom-runners.md`.
+
 ## Validation
 
-- `ab init --validate` and `ab ticket validate` check the configured adapters.
+- `ab doctor` reports every config error, warning and 1.x key at once (it also checks skills, runners, adapters and Git); `ab ticket validate` checks the ticket adapter alone.
 - Most commands print config warnings in human mode; `ab up` logs them at startup and on reload.
 - A disallowed key in `.autobuild/local.toml` fails every command that loads config, naming the key and the file.
 - `tickets.source = "file"` and other non-2.0 sources are errors; see `migrate-1x.md`.
