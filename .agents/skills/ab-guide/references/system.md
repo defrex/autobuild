@@ -83,7 +83,7 @@ ab wait --ack --timeout 0
 ## Build Lifecycle
 
 1. The Director runs `ab build start <ticket>`.
-   Autobuild takes a ticket lease, creates branch `ab/<slug>` in a worktree under `.autobuild/worktrees/<slug>`, opens `#build-<slug>`, runs `[commands].setup` in the worktree, and wakes the Lead.
+   Autobuild takes a ticket lease, creates branch `ab/<slug>` in a worktree outside the checkout at `<XDG_STATE_HOME or ~/.local/state>/autobuild/worktrees/<repo>-<hash12>/<slug>` (the path is recorded on the build), opens `#build-<slug>`, runs `[commands].setup` in the worktree, and wakes the Lead.
 2. The Lead spawns `planner` and `plan-reviewer` until the plan is approved.
 3. The Lead spawns `coder`, which commits and runs `ab verify`.
    `ab verify` runs `[verify].commands` in the worktree and records a tamper-evident Verify Receipt bound to the exact commit.
@@ -152,6 +152,7 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 ## Skills and Upgrades
 
 - `ab init` vendors every Autobuild skill into `.agents/skills/ab-<name>/`: the eight role skills and this non-role `ab-guide` skill (with its `references/`).
+  It does so before loading `autobuild.toml`, so a broken or 1.x config never keeps this guide from being installed; it then prints the `ab doctor` report and, in a human terminal, offers a setup agent (see `cli.md`).
 - It records the exact installed bytes as the pristine baseline in `.agents/skills/.ab-pristine/ab-<name>/`.
 - When `.claude` exists or any role uses the `claude` runner, it also links `.claude/skills/ab-<name>` to `../../.agents/skills/ab-<name>`.
 - An existing live file is never overwritten without `--overwrite-skills`, and its baseline is then not recorded.
@@ -189,7 +190,7 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 
 ## Runners
 
-- Each role runs through a local CLI runner: `claude`, `codex`, `agy`, or a shell or executable form (`sh:<cmd>`, `cmd:<path>` and their `+resume` variants).
+- Each role runs through a local CLI runner: `claude`, `codex`, `agy`, or a shell or executable form (`sh:<cmd>`, `cmd:<path>` and their `+resume` variants) that wraps any other agent CLI (see `custom-runners.md`).
 - `[roles.<role>]` and `[roles.default]` choose a runner, model and extra args; `[director]` configures the Director separately.
 - The Director can swap a runner temporarily with `ab runner override <scope> --runner <runner>`; `[director.fallback]` is a deterministic fallback for reactive Director turns.
 - Per-build (`ab runner override --build <slug> ...`, Director / User) and per-spawn (`ab spawn <role> --runner/--model/--arg`, a Lead on its own build) overrides route one build or one job; they are partial, so `--model` alone keeps the resolved runner and args.
