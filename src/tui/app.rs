@@ -448,6 +448,8 @@ pub struct App {
     pub loaded_agent_epoch: u32,
     /// Absolute line number of `loaded_agent_raw_lines[0]`.
     pub loaded_agent_raw_start: u64,
+    /// Running token total of the tailed transcript, shown while the turn is still running.
+    pub loaded_agent_live_tokens: Option<i64>,
 
     // Main screen navigation & layout state
     pub tabs_focused: bool,
@@ -608,6 +610,7 @@ impl App {
             loaded_agent_events_base: 0,
             loaded_agent_epoch: 0,
             loaded_agent_raw_start: 0,
+            loaded_agent_live_tokens: None,
             tabs_focused: false,
             focus: FocusPane::Builds,
             gantt_window: GanttWindow::Auto,
@@ -750,6 +753,7 @@ impl App {
         self.loaded_agent_events_base = snap.loaded_agent_events_base;
         self.loaded_agent_epoch = snap.loaded_agent_epoch;
         self.loaded_agent_raw_start = snap.loaded_agent_raw_start;
+        self.loaded_agent_live_tokens = snap.loaded_agent_live_tokens;
         if prev_turn != self.loaded_agent_turn.as_ref().map(|t| t.id.clone())
             || prev_epoch != self.loaded_agent_epoch
         {
@@ -1436,6 +1440,7 @@ impl App {
                 self.loaded_agent_turn = None;
                 self.loaded_agent_events.clear();
                 self.loaded_agent_raw_lines.clear();
+                self.loaded_agent_live_tokens = None;
                 self.feed_receipt_view = false;
                 self.feed_scroll = 0;
                 self.feed_follow_bottom = true;
@@ -4131,6 +4136,7 @@ mod tests {
             loaded_agent_events_base: 0,
             loaded_agent_epoch: 0,
             loaded_agent_raw_start: 0,
+            loaded_agent_live_tokens: None,
         }
     }
 

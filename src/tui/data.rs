@@ -14,7 +14,7 @@ use crate::board::{
 use crate::config::board_db_path;
 use crate::runner_overrides::{DirectorFallbackHold, SpawnOverrideItem};
 use crate::service::Service;
-use crate::stream::{TurnStreamEvent, read_transcript_events_from_offset};
+use crate::stream::{TurnStreamEvent, UsageAccumulator, read_transcript_events_from_offset};
 
 use super::attachments;
 use super::composer::PendingAttachment;
@@ -106,6 +106,8 @@ pub struct TuiDataSnapshot {
     pub loaded_agent_epoch: u32,
     /// Absolute line number of `loaded_agent_raw_lines[0]` in the transcript file.
     pub loaded_agent_raw_start: u64,
+    /// Running token total of the tailed transcript (`None` until it reports any usage).
+    pub loaded_agent_live_tokens: Option<i64>,
 }
 
 /// Window position of a tailed agent transcript, used to anchor selections to content.
@@ -124,6 +126,8 @@ pub enum TuiPollUpdate {
         events: Vec<TurnStreamEvent>,
         raw_lines: Vec<String>,
         pos: AgentStreamPos,
+        /// Running token total of the tailed transcript (`None` until it reports any usage).
+        live_tokens: Option<i64>,
     },
 }
 
@@ -146,6 +150,11 @@ pub struct TuiDataLoader {
     transcript_epoch: u32,
     /// Absolute line number of `raw_lines[0]`.
     raw_lines_start: u64,
+    /// Every `Usage` event of the tailed transcript, including the per-step ones that never
+    /// enter `live_events`.
+    live_usage: UsageAccumulator,
+    /// `live_usage`'s running total, `None` until a `Usage` event has been seen.
+    live_tokens: Option<i64>,
 }
 
 impl TuiDataLoader {
@@ -163,6 +172,8 @@ impl TuiDataLoader {
             events_base: 0,
             transcript_epoch: 0,
             raw_lines_start: 0,
+            live_usage: UsageAccumulator::new(),
+            live_tokens: None,
         }
     }
 
@@ -181,7 +192,63 @@ impl TuiDataLoader {
         self.raw_lines.clear();
         self.events_base = 0;
         self.raw_lines_start = 0;
+        self.live_usage = UsageAccumulator::new();
+        self.live_tokens = None;
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
+    }
+
+    /// Appends one parsed event to the live window and reports whether anything visible or
+    /// token-related changed.
+    ///
+    /// - Every `Usage` event feeds the running token total; per-step ones
+    ///   (`final_total: false`) are then dropped, so they take no window slot and never split a
+    ///   delta run.
+    /// - A `Text { delta: true }` right after another one is appended to it in place (likewise
+    ///   `Thinking { delta: true }`). Merging never pushes, so it never evicts, and the merged
+    ///   event keeps its absolute index.
+    /// - Anything else is pushed, evicting from the front at [`MAX_LIVE_EVENTS`].
+    fn push_live_event(&mut self, ev: TurnStreamEvent) -> bool {
+        let mut changed = false;
+        if matches!(ev, TurnStreamEvent::Usage { .. }) {
+            self.live_usage.ingest_event(&ev);
+            let total = self.live_usage.finish().total_tokens;
+            if total != self.live_tokens {
+                self.live_tokens = total;
+                changed = true;
+            }
+        }
+        match (self.live_events.back_mut(), ev) {
+            (
+                _,
+                TurnStreamEvent::Usage {
+                    final_total: false, ..
+                },
+            ) => return changed,
+            (
+                Some(TurnStreamEvent::Text {
+                    text: back,
+                    delta: true,
+                }),
+                TurnStreamEvent::Text { text, delta: true },
+            )
+            | (
+                Some(TurnStreamEvent::Thinking {
+                    text: back,
+                    delta: true,
+                }),
+                TurnStreamEvent::Thinking { text, delta: true },
+            ) => {
+                back.push_str(&text);
+            }
+            (_, ev) => {
+                while self.live_events.len() >= MAX_LIVE_EVENTS {
+                    self.live_events.pop_front();
+                    self.events_base += 1;
+                }
+                self.live_events.push_back(ev);
+            }
+        }
+        true
     }
 
     /// Posts a message as `user` to `#general` (automatically waking `director`), first
@@ -478,6 +545,7 @@ impl TuiDataLoader {
             loaded_agent_events_base: self.events_base,
             loaded_agent_epoch: self.transcript_epoch,
             loaded_agent_raw_start: self.raw_lines_start,
+            loaded_agent_live_tokens: self.live_tokens,
         })
     }
 
@@ -502,6 +570,7 @@ impl TuiDataLoader {
                 events: self.live_events.iter().cloned().collect(),
                 raw_lines: self.raw_lines.clone(),
                 pos: self.stream_pos(),
+                live_tokens: self.live_tokens,
             });
         }
 
@@ -570,12 +639,7 @@ impl TuiDataLoader {
         }
 
         for ev in events {
-            while self.live_events.len() >= MAX_LIVE_EVENTS {
-                self.live_events.pop_front();
-                self.events_base += 1;
-            }
-            self.live_events.push_back(ev);
-            changed = true;
+            changed |= self.push_live_event(ev);
         }
         changed
     }
@@ -959,6 +1023,176 @@ mod tests {
     }
 
     /// A display-timezone change reaches the TUI on the normal poll path (no restart).
+    fn text(t: &str, delta: bool) -> TurnStreamEvent {
+        TurnStreamEvent::Text {
+            text: t.to_string(),
+            delta,
+        }
+    }
+
+    fn think(t: &str, delta: bool) -> TurnStreamEvent {
+        TurnStreamEvent::Thinking {
+            text: t.to_string(),
+            delta,
+        }
+    }
+
+    fn usage(total: i64, final_total: bool) -> TurnStreamEvent {
+        TurnStreamEvent::Usage {
+            usage: crate::board::TurnUsage {
+                total_tokens: Some(total),
+                ..Default::default()
+            },
+            final_total,
+        }
+    }
+
+    fn window(loader: &TuiDataLoader) -> Vec<TurnStreamEvent> {
+        loader.live_events.iter().cloned().collect()
+    }
+
+    #[test]
+    fn live_window_coalesces_deltas_and_drops_step_usage() {
+        let mut l = TuiDataLoader::new(PathBuf::from("/nonexistent"));
+        // Text deltas merge in place; the base never moves.
+        assert!(l.push_live_event(text("Hel", true)));
+        assert!(l.push_live_event(text("lo ", true)));
+        assert!(l.push_live_event(text("world", true)));
+        assert_eq!(window(&l), vec![text("Hello world", true)]);
+        assert_eq!(l.events_base, 0);
+
+        // Complete (non-delta) text never merges, in either direction.
+        l.push_live_event(text("full", false));
+        l.push_live_event(text("next", true));
+        l.push_live_event(text("block", false));
+        assert_eq!(
+            window(&l),
+            vec![
+                text("Hello world", true),
+                text("full", false),
+                text("next", true),
+                text("block", false)
+            ]
+        );
+
+        // Thinking deltas merge with each other, never with text (or text onto thinking).
+        let mut l = TuiDataLoader::new(PathBuf::from("/nonexistent"));
+        l.push_live_event(think("a", true));
+        l.push_live_event(think("b", true));
+        l.push_live_event(text("c", true));
+        l.push_live_event(think("d", true));
+        l.push_live_event(think("full", false));
+        l.push_live_event(think("e", true));
+        assert_eq!(
+            window(&l),
+            vec![
+                think("ab", true),
+                text("c", true),
+                think("d", true),
+                think("full", false),
+                think("e", true)
+            ]
+        );
+
+        // A per-step usage between deltas is dropped without splitting the run, but it still
+        // reports a change (the running token total moved).
+        let mut l = TuiDataLoader::new(PathBuf::from("/nonexistent"));
+        l.push_live_event(text("one ", true));
+        assert_eq!(l.live_tokens, None);
+        assert!(l.push_live_event(usage(100, false)));
+        assert_eq!(l.live_tokens, Some(100));
+        l.push_live_event(text("two", true));
+        assert_eq!(window(&l), vec![text("one two", true)]);
+        assert!(l.push_live_event(usage(50, false)));
+        assert_eq!(l.live_tokens, Some(150));
+        // A final total is kept in the window and becomes authoritative.
+        assert!(l.push_live_event(usage(120, true)));
+        assert_eq!(l.live_tokens, Some(120));
+        assert_eq!(window(&l), vec![text("one two", true), usage(120, true)]);
+
+        // A reset clears the accumulator with the window.
+        l.reset_transcript();
+        assert_eq!(l.live_tokens, None);
+        assert!(l.live_events.is_empty());
+        l.push_live_event(usage(7, false));
+        assert_eq!(l.live_tokens, Some(7));
+    }
+
+    #[test]
+    fn live_window_merging_never_evicts_but_pushing_does() {
+        let mut l = TuiDataLoader::new(PathBuf::from("/nonexistent"));
+        for i in 0..MAX_LIVE_EVENTS - 1 {
+            l.push_live_event(text(&format!("e{i}"), false));
+        }
+        l.push_live_event(text("x", true));
+        assert_eq!(l.live_events.len(), MAX_LIVE_EVENTS);
+        for _ in 0..1000 {
+            l.push_live_event(text("x", true));
+        }
+        assert_eq!(l.live_events.len(), MAX_LIVE_EVENTS);
+        assert_eq!(l.events_base, 0);
+        assert_eq!(l.live_events.back(), Some(&text(&"x".repeat(1001), true)));
+        // One more distinct event evicts exactly one from the front.
+        l.push_live_event(text("tail", false));
+        assert_eq!(l.live_events.len(), MAX_LIVE_EVENTS);
+        assert_eq!(l.events_base, 1);
+        assert_eq!(l.live_events.front(), Some(&text("e1", false)));
+    }
+
+    /// A growing delta run keeps its absolute index and epoch across polls (so a selection on
+    /// it is cancelled by its changed content, not by a moved anchor), and live tokens follow
+    /// per-step usage even when a poll appends nothing else.
+    #[test]
+    fn poll_updates_grow_the_last_coalesced_event_in_place() {
+        let (dir, mut board) = setup_board();
+        let turn = board
+            .start_turn_run(None, "coder:x", None, "agy", None, None)
+            .unwrap();
+        let log = artifacts_dir(dir.path()).join(turn.transcript_path.as_deref().unwrap());
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let step = |fields: &str| {
+            format!(
+                "{{\"event\":\"step_update\",\"step_update\":{{\"step_index\":3,\"step_type\":\"agent_response\",\"state\":\"ACTIVE\",{fields}}}}}\n"
+            )
+        };
+        let tool = r#"{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"ACTIVE","tool_name":"read_file","tool_info":{"parameters":{"path":"a.rs"}}}}"#;
+        let mut body = format!("{tool}\n{}", step(r#""text_delta":"Hello ""#));
+        fs::write(&log, &body).unwrap();
+        drop(board);
+
+        let target = FeedLoadTarget::Agent(turn.id.clone());
+        let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let snap = loader.load_full(Some(&target)).unwrap();
+        assert_eq!(snap.loaded_agent_events.len(), 2);
+        assert_eq!(snap.loaded_agent_live_tokens, None);
+        let epoch0 = snap.loaded_agent_epoch;
+
+        let stream = |u: TuiPollUpdate| match u {
+            TuiPollUpdate::AgentStreamOnly {
+                events,
+                pos,
+                live_tokens,
+                ..
+            } => (events, pos, live_tokens),
+            _ => panic!("expected AgentStreamOnly"),
+        };
+
+        body.push_str(&step(r#""text_delta":"world","usage":{"total_tokens":40}"#));
+        fs::write(&log, &body).unwrap();
+        let (events, pos, tokens) = stream(loader.poll_updates(Some(&target)).unwrap());
+        assert_eq!(events.len(), 2, "the delta merged into the last event");
+        assert_eq!(events[1], text("Hello world", true));
+        assert_eq!((pos.events_base, pos.epoch), (0, epoch0));
+        assert_eq!(tokens, Some(40));
+
+        // A poll that appends only per-step usage still reports the new running total.
+        body.push_str(&step(r#""usage":{"total_tokens":2}"#));
+        fs::write(&log, &body).unwrap();
+        let (events, _, tokens) = stream(loader.poll_updates(Some(&target)).unwrap());
+        assert_eq!(events.len(), 2);
+        assert_eq!(tokens, Some(42));
+    }
+
     #[test]
     fn poll_updates_reloads_when_the_display_timezone_changes() {
         use crate::timezone::DISPLAY_TIMEZONE_KEY;

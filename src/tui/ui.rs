@@ -22,7 +22,6 @@ use crate::board::{Build, Message, Ticket, TurnRun, external_agent_name, is_exte
 use crate::runner_overrides::{
     compact_build_override_items, compact_overrides_summary, format_hold_line,
 };
-use crate::stream::TurnStreamEvent;
 
 use super::app::{
     App, BuildTreeRow, ChannelsFocus, FeedItem, FocusPane, HitRegions, LinkOwner, LinkTarget,
@@ -3044,8 +3043,14 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 };
                 let mode_str = if app.agent_raw_mode { "raw" } else { "parsed" };
                 let title = format!("@{} [{state} · {mode_str}]", turn.actor);
+                // Live totals stand in until the turn records its final count.
                 let tok = turn
                     .total_tokens
+                    .or(if running {
+                        app.loaded_agent_live_tokens
+                    } else {
+                        None
+                    })
                     .map(|t| format!(" · tokens: {t}"))
                     .unwrap_or_default();
                 let ovr = turn
@@ -3136,16 +3141,12 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 let (line, meta) = placeholder("(waiting for live stream events...)");
                 lines.push_line_meta(line, meta);
             } else {
-                for (i, ev) in app.loaded_agent_events.iter().enumerate() {
-                    lines.push_line_meta(
-                        format_stream_event_line(ev),
-                        RowMeta {
-                            block: BlockKey::Event(epoch, app.loaded_agent_events_base + i as u64)
-                                .id(),
-                            ..RowMeta::default()
-                        },
-                    );
-                }
+                lines.append(super::agent_stream::render_agent_events(
+                    &app.loaded_agent_events,
+                    app.loaded_agent_events_base,
+                    epoch,
+                    inner.width as usize,
+                ));
             }
 
             let pane_rect = Rect::new(
@@ -4118,121 +4119,6 @@ fn author_color(author: &str) -> Color {
         Color::LightGreen
     } else {
         Color::White
-    }
-}
-
-fn format_stream_event_line(ev: &TurnStreamEvent) -> Line<'static> {
-    match ev {
-        TurnStreamEvent::Init { runner, model, .. } => Line::from(vec![
-            Span::styled("[init] ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!("runner={runner} model={}", model.as_deref().unwrap_or("-")),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]),
-        TurnStreamEvent::Thinking { text } => Line::from(vec![
-            Span::styled("[think] ", Style::default().fg(Color::Magenta)),
-            Span::styled(
-                truncate_one_line(text, 140),
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
-            ),
-        ]),
-        TurnStreamEvent::Text { text, .. } => Line::from(vec![
-            Span::styled("[text] ", Style::default().fg(Color::Cyan)),
-            Span::styled(
-                truncate_one_line(text, 160),
-                Style::default().fg(Color::White),
-            ),
-        ]),
-        TurnStreamEvent::ToolCall { name, summary, .. } => {
-            let desc = summary.as_deref().unwrap_or("");
-            let body = if desc.is_empty() {
-                name.clone()
-            } else {
-                format!("{name}: {}", truncate_one_line(desc, 110))
-            };
-            Line::from(vec![
-                Span::styled("[tool] ", Style::default().fg(Color::Blue)),
-                Span::styled(body, Style::default().fg(Color::Gray)),
-            ])
-        }
-        TurnStreamEvent::ToolResult {
-            name,
-            is_error,
-            duration_ms,
-            output,
-            ..
-        } => {
-            let (tag, color) = if *is_error {
-                ("[err] ", Color::Red)
-            } else {
-                ("[ok] ", Color::Green)
-            };
-            let dur = duration_ms.map(|d| format!(" {d}ms")).unwrap_or_default();
-            let out = output
-                .as_deref()
-                .map(|o| format!(" — {}", truncate_one_line(o, 100)))
-                .unwrap_or_default();
-            Line::from(vec![
-                Span::styled(tag, Style::default().fg(color)),
-                Span::styled(
-                    format!("{}{dur}{out}", name.as_deref().unwrap_or("tool")),
-                    Style::default().fg(Color::Gray),
-                ),
-            ])
-        }
-        TurnStreamEvent::Usage { usage, final_total } => {
-            let tag = if *final_total {
-                "[usage:final] "
-            } else {
-                "[usage] "
-            };
-            Line::from(vec![
-                Span::styled(tag, Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!(
-                        "in={} out={} total={}",
-                        usage.input_tokens.unwrap_or(0),
-                        usage.output_tokens.unwrap_or(0),
-                        usage.total_tokens.unwrap_or(0)
-                    ),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ])
-        }
-        TurnStreamEvent::Result {
-            status,
-            is_error,
-            duration_ms,
-            ..
-        } => {
-            let st = status
-                .as_deref()
-                .unwrap_or(if *is_error { "error" } else { "ok" });
-            let dur = duration_ms.map(|d| format!(" ({d}ms)")).unwrap_or_default();
-            Line::from(vec![
-                Span::styled(
-                    "[result] ",
-                    Style::default()
-                        .fg(if *is_error { Color::Red } else { Color::Green })
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("{st}{dur}"), Style::default().fg(Color::White)),
-            ])
-        }
-        TurnStreamEvent::Stderr { text } => Line::from(vec![
-            Span::styled("[stderr] ", Style::default().fg(Color::Red)),
-            Span::styled(
-                truncate_one_line(text, 120),
-                Style::default().fg(Color::Red),
-            ),
-        ]),
-        TurnStreamEvent::Raw { text } => Line::from(Span::styled(
-            truncate_one_line(text, 140),
-            Style::default().fg(Color::DarkGray),
-        )),
     }
 }
 
@@ -6433,6 +6319,97 @@ mod tests {
         let txt_missing = buffer_to_string(&render_app_buffer(&app, 120, 32));
         assert!(txt_missing.contains(" @agent (turn_1) "));
         assert!(!txt_missing.contains("[*] "));
+    }
+
+    /// The parsed `@agent` view wraps text, previews edits, correlates tool results by
+    /// `call_id`, hides per-step usage, and shows live tokens while the turn runs.
+    #[test]
+    fn agent_view_renders_wrapped_previews_correlated_results_and_live_tokens() {
+        use crate::stream::TurnStreamEvent;
+        let mut app = App::new(None);
+        app.channels_open = true;
+        app.selected_feed = FeedLoadTarget::Agent("turn_s".to_string());
+        let long = "The tailer keeps partial lines buffered until a terminator arrives, so every \
+                    poll returns whole events and the window never splits a record in half.";
+        let events = vec![
+            TurnStreamEvent::Text {
+                text: long.to_string(),
+                delta: true,
+            },
+            TurnStreamEvent::Usage {
+                usage: crate::board::TurnUsage {
+                    total_tokens: Some(9),
+                    ..Default::default()
+                },
+                final_total: false,
+            },
+            TurnStreamEvent::ToolCall {
+                name: "Read".to_string(),
+                call_id: Some("toolu_1".to_string()),
+                input: Some(serde_json::json!({"file_path": "src/a.rs"})),
+                summary: None,
+            },
+            TurnStreamEvent::ToolResult {
+                name: None,
+                call_id: Some("toolu_1".to_string()),
+                output: Some("fn a() {}".to_string()),
+                exit_code: None,
+                is_error: false,
+                duration_ms: None,
+            },
+            TurnStreamEvent::ToolCall {
+                name: "Edit".to_string(),
+                call_id: Some("toolu_2".to_string()),
+                input: Some(serde_json::json!({
+                    "file_path": "src/a.rs",
+                    "old_string": "fn a() {}",
+                    "new_string": "fn a() -> u8 {\n    1\n}"
+                })),
+                summary: None,
+            },
+        ];
+        let turn = TurnRun {
+            id: "turn_s".to_string(),
+            actor: "coder:t-1".to_string(),
+            runner: "claude".to_string(),
+            started_at: "2026-01-01T12:00:00Z".to_string(),
+            ..Default::default()
+        };
+        app.apply_agent_stream(
+            Some(turn),
+            events,
+            Vec::new(),
+            crate::tui::data::AgentStreamPos::default(),
+        );
+        app.loaded_agent_live_tokens = Some(4321);
+        let txt = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(txt.contains("tokens: 4321"), "{txt}");
+        assert!(
+            txt.contains("[text] The tailer keeps partial lines"),
+            "{txt}"
+        );
+        assert!(
+            txt.lines()
+                .any(|l| l.contains("│        ") && l.contains("record in half.")),
+            "wrapped continuation hangs under the text:\n{txt}"
+        );
+        assert!(txt.contains("[tool] Read: src/a.rs"), "{txt}");
+        assert!(txt.contains("[ok] Read"), "{txt}");
+        assert!(txt.contains("[tool] Edit: src/a.rs"), "{txt}");
+        assert!(txt.contains("    - fn a() {}"), "{txt}");
+        assert!(txt.contains("    + fn a() -> u8 {"), "{txt}");
+        assert!(txt.contains("    +     1"), "{txt}");
+        assert!(!txt.contains("[usage]"), "{txt}");
+
+        // A recorded total wins over the live one; a finished turn never shows live tokens.
+        app.loaded_agent_turn.as_mut().unwrap().total_tokens = Some(5000);
+        let txt = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(txt.contains("tokens: 5000"), "{txt}");
+        let turn = app.loaded_agent_turn.as_mut().unwrap();
+        turn.total_tokens = None;
+        turn.ended_at = Some("2026-01-01T12:00:10Z".to_string());
+        let txt = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(!txt.contains("tokens:"), "{txt}");
     }
 
     #[test]

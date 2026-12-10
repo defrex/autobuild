@@ -3,6 +3,7 @@
 //! Queries `.autobuild/board.db` directly via [`Board`] and tails live turn
 //! transcripts from `.autobuild/artifacts/runs/` with zero HTTP overhead.
 
+pub(crate) mod agent_stream;
 pub mod app;
 pub mod attachments;
 pub mod clipboard;
@@ -578,8 +579,10 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
                     events,
                     raw_lines,
                     pos,
+                    live_tokens,
                 }) => {
                     app.apply_agent_stream(agent_turn.map(|b| *b), events, raw_lines, pos);
+                    app.loaded_agent_live_tokens = live_tokens;
                     app.last_error = None;
                 }
                 Ok(TuiPollUpdate::Unchanged) => {
