@@ -207,6 +207,26 @@ Autobuild 2.0 invokes native local CLIs on the host machine so users leverage th
 - **`agy`** — Antigravity CLI (headless turns via `agy --dangerously-skip-permissions --output-format stream-json [--model <model>] <args...> -p=<prompt>`; interactive Director via `agy`).
 - **Fake / script runner (for tests)** — Deterministic local command adapter so unit/integration tests exercise the full Board + daemon + worktree loop with zero live LLM calls.
 
+### Custom Runner Adapters (`cmd:` / `cmd+resume:` / `sh:` / `sh+resume:`)
+Autobuild 2.0 supports third-party and customer-authored agent CLIs without compiling new adapters into core `ab` via an out-of-process exec/env/NDJSON contract:
+
+- **Configuration:** Set `runner = "cmd:<path>"` (or `"cmd+resume:<path>"` when the adapter supports native session resume) or `"sh:<cmd>"` / `"sh+resume:<cmd>"` in `[roles.<role>]`, `[director]`, `[director.fallback]`, `ab runner override`, or `ab spawn --runner`.
+- **Invocation & environment:**
+  - `cmd:<path>` / `cmd+resume:<path>` executes `<path>` directly with configured `args` as `argv[1..]`.
+  - `sh:<cmd>` / `sh+resume:<cmd>` runs `sh -lc <cmd> sh <args...>` (forwarding any configured `args` as positional parameters `$1..$N`).
+  - The full UTF-8 turn prompt is delivered verbatim on `stdin` (closed with EOF).
+  - In addition to the standard turn environment variables above (`AB_ACTOR`, `AB_ROLE`, `AB_REPO_ROOT`, `AB_TURN_ID`, `AB_BUILD`, `AB_BUILD_BRANCH`, `AB_TARGET_BRANCH`, `AB_RESUME_SESSION_ID`, `AB_RESUME_FROM_TURN_ID`), core explicitly sets:
+    - `AB_MODEL`: the resolved `model` string when configured (explicitly unset otherwise);
+    - `AB_RUNNER`: the raw configured runner spec string.
+- **Structured stdout NDJSON stream (optional, backward-compatible):**
+  - Any stdout line that parses as a JSON object with a recognized `"ab_event"` custom-runner envelope is decoded natively by `src/stream.rs` into `TurnStreamEvent`s and `TurnUsage`:
+    - `{"ab_event":"init","session_id":"<non-empty-id>"}` → records `runner_session_id` mid-turn (`TurnStreamEvent::Init`) for interrupted-turn resume;
+    - `{"ab_event":"text","text":"..."}` → assistant output text (`TurnStreamEvent::Text`);
+    - `{"ab_event":"tool_use","name":"...","input":...}` / `{"ab_event":"tool_result","name":"...","output":"...","is_error":false}` → live tool-call streaming in Mission Control;
+    - `{"ab_event":"usage","input_tokens":N,"output_tokens":N,"cached_tokens":N,"total_tokens":N}` → persisted `TurnUsage` / `BuildTelemetry`.
+  - Plain text lines (and the legacy test marker `ab-session-id: <id>`) remain valid and fall back to `TurnStreamEvent::Raw` / `Init`, so minimal shell scripts work with zero boilerplate while full adapters get TUI streaming, token telemetry, and interrupted-turn resume.
+- **Reference smoke test & customer documentation:** A reference **Pi** adapter (implemented out-of-process using `cmd+resume:` the same way a customer writes one, rather than compiled into core) exercises every part of this contract (fresh turn, `AB_MODEL` routing, extra `args`, streaming progress + token usage, interrupted-turn resume via `AB_RESUME_SESSION_ID`) and anchors the customer-facing custom-runner guide in `ab-guide`.
+
 ### Adapter Contract
 Every headless turn receives:
 - Working directory: the Build's worktree path (or repo root for `director`)
@@ -453,10 +473,16 @@ Autobuild 2.0 does **not** rebuild 1.x's per-role `alternates` failover chain or
 
 ## 3. Git Worktrees & Local Merge Execution
 
+- **Isolated worktree root (1.x parity):**
+  - New build worktrees are created **outside** the repository checkout so language toolchains (Node/Bun/TypeScript `node_modules` resolution, ESLint, Vite, Next.js, Cargo, Python) cannot walk up parent directories into the main checkout's dependencies, `.env`, or configs:
+    `<state_home>/autobuild/worktrees/<sanitized-repo-name>-<sha256(state_dir)[:12]>/<slug>`
+    where `<state_home>` is `$XDG_STATE_HOME` (when set, non-blank, and absolute) else `$HOME/.local/state`, `<sanitized-repo-name>` strips leading `.`/`-` and replaces characters outside `[A-Za-z0-9._-]` with `-` (fallback `"repo"`), and `<state_dir>` is the canonical `<repo_root>/.autobuild` path (ensuring two checkouts of the same repo never collide).
+  - **Backward compatibility for existing 2.0 builds:** `builds.worktree_path` records the worktree path at build start; commands operating on pre-upgrade builds without a recorded path fall back to `<repo_root>/.autobuild/worktrees/<slug>` when it exists on disk, so in-flight builds verify, merge, and abort cleanly across the upgrade. `ab init` no longer creates `.autobuild/worktrees/`, and `ab doctor` flags stale/leftover in-repo worktrees.
+
 - **Provisioning (`ab build start`):**
   0. Fetches and mirrors the fresh ticket, then refuses with an error naming the blockers if that ticket has unresolved blockers, unless `--ignore-blockers` is passed. Nothing else has been written at that point. An override is recorded in the build's start post ([ADR 016](../decisions/016-director-queue-and-health-check.md)).
   1. Acquires `ticket:<id>` lease.
-  2. Creates branch `ab/<slug>` from `<target_branch>` and provisions a Git worktree at `.autobuild/worktrees/<slug>`.
+  2. Creates branch `ab/<slug>` from `<target_branch>` and provisions a Git worktree at the isolated worktree root above (recording its path on the build row).
   3. Runs optional `[commands].setup` inside the worktree if configured.
   4. Inserts `builds` + `channels` rows and enqueues the initial `build_created` Wake for `lead:<slug>`.
 - **Local Merge Execution (`ab merge approve <slug> [--waive-verify <reason>] [--allow-active-children]` — Bootstrap):**
@@ -483,7 +509,7 @@ Autobuild 2.0 does **not** rebuild 1.x's per-role `alternates` failover chain or
 - **Teardown (`ab build abort <slug> [--reason <text>]`):**
   1. Enforces caller identity (`director` or `user` only) and refuses already-`merged` or already-`aborted` builds.
   2. Atomically marks the Build `aborted` (recording actor/reason in `summary` and clearing `blocked_reason`), cancels queued `specialist_jobs`, drains pending `lead:<slug>` wakes, cancels pending timers targeting `lead:<slug>` or `#build-<slug>`, releases the build-held `ticket:<id>` lease, and resets an `in_progress` linked ticket back to `ready`.
-  3. Removes the Git worktree (`.autobuild/worktrees/<slug>`) and local branch (`ab/<slug>`) if present, recording any post-commit cleanup failures as warnings without rolling back committed Board state.
+  3. Removes the Git worktree (at its recorded path, with fallback to legacy `.autobuild/worktrees/<slug>`) and local branch (`ab/<slug>`) if present, recording any post-commit cleanup failures as warnings without rolling back committed Board state.
   4. Posts audit notices to `#build-<slug>` and `#general`. Message routing (`post_message`) suppresses new lead wakes for `merged` or `aborted` builds; if an already-running specialist completes after abort and directly enqueues a `specialist_done` wake, the supervisor drains it without launching a turn.
 - **Forge PR Landing & Auto-Finalization:** GitHub Pull Request merging, external-merge auto-finalization, and inbound PR event waking layer onto this seam via the out-of-process forge adapter protocol specified in [`design/forge.md`](forge.md) and [`decisions/015-forge-adapters.md`](../decisions/015-forge-adapters.md).
 
@@ -838,10 +864,12 @@ An untracked, per-checkout layer for personal settings, merged over `autobuild.t
 
 ---
 
-## 7. `[OPEN]` Post-Bootstrap Extensions
+## 7. Initialization (`ab init`), Diagnostics (`ab doctor`) & Post-Bootstrap Extensions
+
+- **Agent-driven `ab init` & `ab doctor` (decided, [ADR 022](../decisions/022-agent-driven-init-and-doctor.md)):** `ab init` always runs its mechanical scaffolding first (board DB, starter config when absent, 2.0 skills + pristine baselines, `.claude/skills/ab-*` symlinks, `.git/info/exclude`) without failing on invalid or 1.x `autobuild.toml` / `.autobuild/local.toml`, then delegates health reporting to read-only `ab doctor [--json]` (replacing `ab init --validate`). In agent / non-TTY / `--no-agent` / `--json` mode it prints the structured doctor report so the calling agent can repair or migrate the repo; in an interactive human TTY it probes installed CLIs (`claude`, `codex`, `agy`) and launches a guided setup agent session.
 
 - **Out-of-process ticket adapters (decided):** Specified in [`design/tickets.md`](tickets.md) and [`decisions/008-ticket-adapters.md`](../decisions/008-ticket-adapters.md) (stdio JSON-RPC 2.0 NDJSON bridge with adapter-owned ingestion pushing events to the `ab up` supervisor, starting with `ab-tickets-github`).
 - **Out-of-process forge adapters (decided):** Specified in [`design/forge.md`](forge.md) and [`decisions/015-forge-adapters.md`](../decisions/015-forge-adapters.md) (stdio JSON-RPC 2.0 NDJSON push bridge with `ab-forge-github`, agent + `gh` outbound PR workflow, consistent `ab merge approve` + `--local` fallback, and deterministic auto-finalization on `event.pr_merged`).
-- **Out-of-process custom runners (`[OPEN]`):** Define an analogous out-of-process contract for custom agent runners once needed.
+- **Out-of-process custom runners (decided):** Specified in §2 ("Custom Runner Adapters") via `cmd:` / `cmd+resume:` / `sh:` / `sh+resume:` with `AB_MODEL`, `AB_RUNNER`, forwarded `args`, and optional stdout `ab_event` NDJSON streaming/session/usage reporting, validated by a reference customer-style Pi adapter smoke test.
 - **Native CLI session resume (decided):** Limited to interrupted turns (timeout, shutdown, or crash). See §2 and [`decisions/010-interrupted-turn-resume.md`](../decisions/010-interrupted-turn-resume.md). General resume of completed turns as a prompt-cache optimization is not planned.
 - **Mid-turn message staleness (`[OPEN]`):** Deciding whether to add a deterministic unseen-message guard on irreversible commands, or live mid-turn injection, waits on how well the skill-level check works in practice. See §1 "Messages Arriving Mid-Turn" and [`decisions/011-mid-turn-messages.md`](../decisions/011-mid-turn-messages.md).
