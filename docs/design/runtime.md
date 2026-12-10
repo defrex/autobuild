@@ -902,7 +902,7 @@ An untracked, per-checkout layer for personal settings, merged over `autobuild.t
   6. Adds `/.autobuild/` to `.git/info/exclude` unless Git already ignores it.
   7. Scans for leftover 1.x skills (a warning).
 
-  Only I/O failures in steps 1-3 (and the `.claude` sync) are fatal. The library `Service::init` runs this phase only (no doctor, no network).
+  Only I/O failures in steps 1-3, 5 and 7 are fatal; a config error (step 4) is captured and a failed exclude write (step 6) is a warning. The library `Service::init` runs this phase only (no doctor, no network).
 - **Doctor:** the CLI then runs `ab doctor` and sets `doctor` plus `guide`: the repo-relative paths that exist among `.agents/skills/ab-guide/SKILL.md` and, for `legacy_1x`, `.agents/skills/ab-guide/references/migrate-1x.md`.
 - **Mode** (first match wins):
 

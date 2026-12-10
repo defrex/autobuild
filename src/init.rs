@@ -47,7 +47,8 @@ pub struct InitOptions {
 /// Order: state directories and the Board, the starter `autobuild.toml` when absent, the skills
 /// and their baselines, *then* the config (an error is captured in `config_error`, never
 /// returned), the `.claude/skills/ab-*` links, the Git exclude, and the 1.x skill scan. Only I/O
-/// failures (Board, starter config, skill install) are fatal.
+/// failures (Board, starter config, skill install, `.claude` sync, 1.x skill scan) are fatal; a
+/// failed Git exclude write is a warning.
 pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitResponse> {
     let db_path = board_db_path(repo_root);
     fs::create_dir_all(artifacts_dir(repo_root))?;
