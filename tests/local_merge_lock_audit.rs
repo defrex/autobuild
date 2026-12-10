@@ -160,8 +160,12 @@ fn every_locked_local_merge_child_inherits_the_lock() {
             std::env::set_var("AB_AUDIT_LOCK", &lock_path);
             std::env::set_var("AB_REAL_GIT", &g);
         }
+        // Temporary merge worktrees go outside the checkout, as in production.
+        let temp_root = tmp.path().join("merge-tmp");
         let m = |target: &str, source: &str| {
-            merge_branch_locally_with_lock(&root, target, source, "Merge", Some(&lock))
+            merge_branch_locally_with_lock(&root, target, source, "Merge", Some(&lock), &|| {
+                Ok(temp_root.clone())
+            })
         };
         vec![
             ("a: root checkout", m("main-v2", "fa")),

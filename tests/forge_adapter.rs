@@ -99,7 +99,7 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F) -> bool {
 }
 
 fn svc(root: &Path, actor: &str, build: Option<&str>) -> Service {
-    Service::for_repo(root.to_path_buf(), actor.into(), build.map(str::to_string)).unwrap()
+    support::service_for_repo(root.to_path_buf(), actor.into(), build.map(str::to_string)).unwrap()
 }
 
 /// A repo with `[forge] provider = "local"` (default), initialized, with one started build.

@@ -49,7 +49,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 pub fn svc(root: &Path) -> Service {
-    Service::for_repo(root.to_path_buf(), "director".into(), None).unwrap()
+    crate::support::service_for_repo(root.to_path_buf(), "director".into(), None).unwrap()
 }
 
 pub fn setup() -> Fixture {

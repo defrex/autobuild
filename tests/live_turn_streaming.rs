@@ -10,7 +10,6 @@ use tempfile::TempDir;
 
 use autobuild::board::{Board, TurnUsage};
 use autobuild::config::{Config, artifacts_dir, board_db_path};
-use autobuild::service::Service;
 use autobuild::stream::{TurnStreamEvent, read_transcript_events_from_offset};
 use autobuild::supervisor::Supervisor;
 
@@ -146,7 +145,7 @@ fn legacy_db_upgrades_cleanly_under_concurrent_opens_and_service_status() {
     }
 
     // Verify Service::status works seamlessly and new turns persist token counts.
-    let svc = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     let status = svc.status(false).unwrap();
     assert!(status.running_turns.is_empty());
 
@@ -226,7 +225,7 @@ runner = "cmd:{}"
         ),
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit skills"]);
@@ -403,7 +402,7 @@ runner = "codex"
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit skills"]);

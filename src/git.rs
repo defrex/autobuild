@@ -564,13 +564,17 @@ pub fn create_worktree_from(
         bail!("target branch `{target_branch}` does not exist locally");
     }
     if worktree_path.exists() {
-        bail!("worktree path already exists: {}", worktree_path.display());
+        bail!(
+            "worktree path already exists: {} (a leftover worktree from an earlier build or Autobuild 1.x?); remove it, then run `git worktree prune`, and retry",
+            worktree_path.display()
+        );
     }
+    // Checked before creating the parent so a non-UTF-8 path leaves no empty directory behind.
+    let wt_str = worktree_path.to_str().context("non-UTF8 worktree path")?;
     if let Some(parent) = worktree_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    let wt_str = worktree_path.to_str().context("non-UTF8 worktree path")?;
     let out = run_git(
         repo_root,
         &[
@@ -1151,11 +1155,15 @@ fn merge_in_existing_worktree_with(
 
 /// Safely merges `source_branch` into local `target_branch`.
 /// Returns the resulting commit SHA on `target_branch`.
+///
+/// When `target_branch` is not checked out anywhere, the merge runs in a short-lived
+/// `_merge-<id>` worktree under `temp_worktree_root`.
 pub fn merge_branch_locally(
     repo_root: &Path,
     target_branch: &str,
     source_branch: &str,
     commit_message: &str,
+    temp_worktree_root: &Path,
 ) -> Result<String> {
     merge_branch_locally_with_lock(
         repo_root,
@@ -1163,6 +1171,7 @@ pub fn merge_branch_locally(
         source_branch,
         commit_message,
         None,
+        &|| Ok(temp_worktree_root.to_path_buf()),
     )
 }
 
@@ -1176,12 +1185,17 @@ pub fn merge_branch_locally(
 /// maintenance and fsmonitor disabled (hooks stay enabled), and their parsed stdout is complete or
 /// the merge is refused ([`LOCAL_MERGE_STDOUT_LIMIT`]). Without `lock`, this is
 /// [`merge_branch_locally`].
+///
+/// `temp_worktree_root` resolves the directory for the temporary merge worktree. It is invoked
+/// only when `target_branch` is checked out nowhere (Case 3), so merges into a checked-out target
+/// never need it; its error is returned before any Git write.
 pub fn merge_branch_locally_with_lock(
     repo_root: &Path,
     target_branch: &str,
     source_branch: &str,
     commit_message: &str,
     lock: Option<&crate::worktree_lock::WorktreeLock>,
+    temp_worktree_root: &dyn Fn() -> Result<PathBuf>,
 ) -> Result<String> {
     merge_branch_locally_with(
         LocalGit::new(lock),
@@ -1189,6 +1203,7 @@ pub fn merge_branch_locally_with_lock(
         target_branch,
         source_branch,
         commit_message,
+        temp_worktree_root,
     )
 }
 
@@ -1198,6 +1213,7 @@ fn merge_branch_locally_with(
     target_branch: &str,
     source_branch: &str,
     commit_message: &str,
+    temp_worktree_root: &dyn Fn() -> Result<PathBuf>,
 ) -> Result<String> {
     if target_branch == source_branch {
         bail!("cannot merge branch `{source_branch}` into itself");
@@ -1240,11 +1256,20 @@ fn merge_branch_locally_with(
     }
 
     // Case 3: target_branch is NOT checked out anywhere — merge via short-lived temp worktree.
-    let tmp_wt = repo_root.join(".autobuild").join("worktrees").join(format!(
+    // The root is resolved here, before any Git write, so a failure leaves no Git state behind.
+    let root = temp_worktree_root().context("cannot create temporary merge worktree")?;
+    let tmp_wt = root.join(format!(
         "_merge-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     ));
+    // Checked before creating the root so a non-UTF-8 path leaves no empty directory behind.
     let wt_str = tmp_wt.to_str().context("non-UTF8 temp merge worktree")?;
+    std::fs::create_dir_all(&root).with_context(|| {
+        format!(
+            "cannot create temporary merge worktree: failed to create {}",
+            root.display()
+        )
+    })?;
     let add = git.write(repo_root, &["worktree", "add", wt_str, target_branch])?;
     if !add.success() {
         // A killed `worktree add` may have left a partial worktree behind.
@@ -1314,6 +1339,18 @@ mod tests {
 
     fn canon(p: &Path) -> PathBuf {
         p.canonicalize().unwrap()
+    }
+
+    /// Root for Case-3 temporary merge worktrees in these unit tests (production resolves it
+    /// under the user state home; see `Service::build_worktrees_root`).
+    fn merge_tmp(root: &Path) -> PathBuf {
+        root.join(".autobuild/merge-tmp")
+    }
+
+    fn rev_parse(root: &Path, rev: &str) -> Result<String> {
+        let out = run_git(root, &["rev-parse", rev])?;
+        assert!(out.status.success(), "rev-parse {rev} failed");
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
     #[test]
@@ -1598,6 +1635,108 @@ bare
         assert_eq!(find_worktree_for_branch(root, "ab/foo").unwrap(), None);
     }
 
+    /// A branch `feat` with one commit on top of `main-v2`, plus a `release` branch at `main-v2`
+    /// that is checked out nowhere (so merging into it is Case 3).
+    fn repo_with_unchecked_out_target() -> TempDir {
+        let tmp = init_repo();
+        let root = tmp.path();
+        git_ok(root, &["branch", "release"]);
+        git_ok(root, &["checkout", "-q", "-b", "feat"]);
+        fs::write(root.join("feat.txt"), "feat\n").unwrap();
+        git_ok(root, &["add", "feat.txt"]);
+        git_ok(root, &["commit", "-q", "-m", "feat"]);
+        git_ok(root, &["checkout", "-q", "main-v2"]);
+        tmp
+    }
+
+    #[test]
+    fn merge_case3_resolver_error_leaves_no_temp_worktree() {
+        let tmp = repo_with_unchecked_out_target();
+        let root = tmp.path();
+        let worktrees_before = list_worktrees(root).unwrap();
+        let release_before = rev_parse(root, "refs/heads/release").unwrap();
+
+        let err = merge_branch_locally_with_lock(root, "release", "feat", "Merge", None, &|| {
+            Err(anyhow::anyhow!("no state home"))
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("cannot create temporary merge worktree") && msg.contains("no state home"),
+            "{msg}"
+        );
+        assert_eq!(list_worktrees(root).unwrap(), worktrees_before);
+        assert_eq!(
+            rev_parse(root, "refs/heads/release").unwrap(),
+            release_before
+        );
+        assert!(
+            !root.join(".autobuild").exists(),
+            "nothing created in the checkout"
+        );
+
+        // A root that cannot be created (a regular file stands in its way) also fails before
+        // any Git write.
+        let blocker = TempDir::new().unwrap();
+        let file = blocker.path().join("not-a-dir");
+        fs::write(&file, "x").unwrap();
+        let err =
+            merge_branch_locally(root, "release", "feat", "Merge", &file.join("sub")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("cannot create temporary merge worktree"),
+            "{err:#}"
+        );
+        assert_eq!(list_worktrees(root).unwrap(), worktrees_before);
+        assert_eq!(
+            rev_parse(root, "refs/heads/release").unwrap(),
+            release_before
+        );
+    }
+
+    #[test]
+    fn merge_case3_places_temp_worktree_under_resolved_root_and_removes_it() {
+        let tmp = repo_with_unchecked_out_target();
+        let root = tmp.path();
+        let outside = TempDir::new().unwrap();
+        let temp_root = outside.path().join("nested/root");
+        let sha = merge_branch_locally(root, "release", "feat", "Merge", &temp_root).unwrap();
+        assert_eq!(rev_parse(root, "refs/heads/release").unwrap(), sha);
+        assert!(temp_root.is_dir(), "the resolved root is created on demand");
+        assert_eq!(
+            fs::read_dir(&temp_root).unwrap().count(),
+            0,
+            "temp worktree removed"
+        );
+        assert!(
+            !root.join(".autobuild").exists(),
+            "nothing created in the checkout"
+        );
+    }
+
+    #[test]
+    fn merge_into_checked_out_target_never_resolves_temp_root() {
+        let tmp = repo_with_unchecked_out_target();
+        let root = tmp.path();
+        // Case 1: `main-v2` is checked out in the main checkout.
+        let sha = merge_branch_locally_with_lock(root, "main-v2", "feat", "Merge", None, &|| {
+            panic!("Case 1 must not resolve a temporary merge worktree root")
+        })
+        .unwrap();
+        assert_eq!(head_sha(root).unwrap(), sha);
+
+        // Case 2: `release` is checked out in a linked worktree.
+        let wt = root.join(".autobuild/worktrees/release");
+        git_ok(
+            root,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "release"],
+        );
+        let sha = merge_branch_locally_with_lock(root, "release", "feat", "Merge", None, &|| {
+            panic!("Case 2 must not resolve a temporary merge worktree root")
+        })
+        .unwrap();
+        assert_eq!(head_sha(&wt).unwrap(), sha);
+    }
+
     #[test]
     fn merge_branch_locally_handles_linked_worktree_clean_dirty_conflict_and_temp_fallback() {
         let tmp = init_repo();
@@ -1616,8 +1755,14 @@ bare
 
         // Dirty parent worktree (tracked change) -> DirtyTargetWorktreeError.
         fs::write(parent_wt.join("shared.txt"), "dirty tracked edit\n").unwrap();
-        let dirty_tracked_err =
-            merge_branch_locally(root, "ab/parent", "ab/child-1", "Merge child-1").unwrap_err();
+        let dirty_tracked_err = merge_branch_locally(
+            root,
+            "ab/parent",
+            "ab/child-1",
+            "Merge child-1",
+            &merge_tmp(root),
+        )
+        .unwrap_err();
         assert!(
             dirty_tracked_err
                 .downcast_ref::<DirtyTargetWorktreeError>()
@@ -1628,8 +1773,14 @@ bare
 
         // Dirty parent worktree (untracked file) -> DirtyTargetWorktreeError.
         fs::write(parent_wt.join("scratch.tmp"), "untracked\n").unwrap();
-        let dirty_untracked_err =
-            merge_branch_locally(root, "ab/parent", "ab/child-1", "Merge child-1").unwrap_err();
+        let dirty_untracked_err = merge_branch_locally(
+            root,
+            "ab/parent",
+            "ab/child-1",
+            "Merge child-1",
+            &merge_tmp(root),
+        )
+        .unwrap_err();
         assert!(
             dirty_untracked_err
                 .downcast_ref::<DirtyTargetWorktreeError>()
@@ -1639,8 +1790,14 @@ bare
         fs::remove_file(parent_wt.join("scratch.tmp")).unwrap();
 
         // Clean linked parent worktree -> merges directly inside parent_wt and updates HEAD.
-        let merged_sha =
-            merge_branch_locally(root, "ab/parent", "ab/child-1", "Merge child-1").unwrap();
+        let merged_sha = merge_branch_locally(
+            root,
+            "ab/parent",
+            "ab/child-1",
+            "Merge child-1",
+            &merge_tmp(root),
+        )
+        .unwrap();
         assert_eq!(head_sha(&parent_wt).unwrap(), merged_sha);
         assert_eq!(
             fs::read_to_string(parent_wt.join("child1.txt")).unwrap(),
@@ -1659,8 +1816,14 @@ bare
         git_ok(&child2_wt, &["add", "shared.txt"]);
         git_ok(&child2_wt, &["commit", "-m", "child 2 conflicting edit"]);
 
-        let conflict_err =
-            merge_branch_locally(root, "ab/parent", "ab/child-2", "Merge child-2").unwrap_err();
+        let conflict_err = merge_branch_locally(
+            root,
+            "ab/parent",
+            "ab/child-2",
+            "Merge child-2",
+            &merge_tmp(root),
+        )
+        .unwrap_err();
         assert!(
             conflict_err
                 .downcast_ref::<DirtyTargetWorktreeError>()
@@ -1681,9 +1844,14 @@ bare
 
         // Target branch NOT checked out anywhere -> temp worktree fallback still works.
         git_ok(root, &["branch", "release"]);
-        let rel_sha =
-            merge_branch_locally(root, "release", "ab/parent", "Merge parent into release")
-                .unwrap();
+        let rel_sha = merge_branch_locally(
+            root,
+            "release",
+            "ab/parent",
+            "Merge parent into release",
+            &merge_tmp(root),
+        )
+        .unwrap();
         assert!(!rel_sha.is_empty());
         assert_eq!(find_worktree_for_branch(root, "release").unwrap(), None);
     }
@@ -1873,7 +2041,8 @@ bare
 
     fn assert_dirty_refusal(root: &Path, needle: &str) {
         let pre = head_sha(root).unwrap();
-        let err = merge_branch_locally(root, "main-v2", "feat", "Merge feat").unwrap_err();
+        let err = merge_branch_locally(root, "main-v2", "feat", "Merge feat", &merge_tmp(root))
+            .unwrap_err();
         let dirty = err
             .downcast_ref::<DirtyTargetWorktreeError>()
             .unwrap_or_else(|| panic!("expected DirtyTargetWorktreeError, got: {err:#}"));
@@ -1977,7 +2146,8 @@ bare
         git_ok(root, &["checkout", "--", "shared.txt"]);
 
         // Pristine artifacts only: merge lands and the artifacts survive untouched.
-        let merged = merge_branch_locally(root, "main-v2", "feat", "Merge feat").unwrap();
+        let merged =
+            merge_branch_locally(root, "main-v2", "feat", "Merge feat", &merge_tmp(root)).unwrap();
         assert_eq!(head_sha(root).unwrap(), merged);
         assert_eq!(
             fs::read_to_string(root.join("feat.txt")).unwrap(),
@@ -1996,7 +2166,8 @@ bare
         git_ok(&feat, &["commit", "-am", "feat shared"]);
         fs::write(root.join("shared.txt"), "main side\n").unwrap();
         git_ok(root, &["commit", "-am", "main shared"]);
-        let err = merge_branch_locally(root, "main-v2", "feat", "Merge feat").unwrap_err();
+        let err = merge_branch_locally(root, "main-v2", "feat", "Merge feat", &merge_tmp(root))
+            .unwrap_err();
         assert!(err.downcast_ref::<DirtyTargetWorktreeError>().is_none());
         assert!(err.to_string().contains("aborted cleanly"), "{err:#}");
         assert!(merge_blocking_changes(root).unwrap().is_empty());
@@ -2057,7 +2228,7 @@ bare
         assert_dirty_refusal(root, "M .autobuild/tracked.txt");
         git_ok(root, &["checkout", "--", ".autobuild/tracked.txt"]);
 
-        merge_branch_locally(root, "main-v2", "feat", "Merge feat").unwrap();
+        merge_branch_locally(root, "main-v2", "feat", "Merge feat", &merge_tmp(root)).unwrap();
     }
 
     /// #1563: the non-role `ab-guide` skill (with nested `references/`) is install output like
@@ -2100,7 +2271,7 @@ bare
         assert_dirty_refusal(root, &format!("M {live}"));
         git_ok(root, &["checkout", "--", &live]);
 
-        merge_branch_locally(root, "main-v2", "feat", "Merge feat").unwrap();
+        merge_branch_locally(root, "main-v2", "feat", "Merge feat", &merge_tmp(root)).unwrap();
     }
 
     #[test]
@@ -2134,7 +2305,14 @@ bare
         git_ok(&wt, &["commit", "-qm", "commit skills"]);
 
         let pre = head_sha(root).unwrap();
-        let err = merge_branch_locally(root, "main-v2", "collide", "Merge collide").unwrap_err();
+        let err = merge_branch_locally(
+            root,
+            "main-v2",
+            "collide",
+            "Merge collide",
+            &merge_tmp(root),
+        )
+        .unwrap_err();
         assert!(err.downcast_ref::<DirtyTargetWorktreeError>().is_none());
         let text = format!("{err:#}");
         assert!(text.contains("would be overwritten"), "{text}");
@@ -2176,7 +2354,7 @@ bare
         use tempfile::TempDir;
 
         use super::super::*;
-        use super::{git_ok, init_repo};
+        use super::{git_ok, init_repo, merge_tmp};
         use crate::worktree_lock::WorktreeLock;
 
         /// A lock held by this test (outside the repository), with its resolved path.
@@ -2273,7 +2451,8 @@ bare
             );
 
             // Control: the lock-free path neither shares the lock nor changes Git's config.
-            merge_branch_locally(root, "ab/parent", "ab/child-a", "Merge a").unwrap();
+            merge_branch_locally(root, "ab/parent", "ab/child-a", "Merge a", &merge_tmp(root))
+                .unwrap();
             assert_eq!(
                 fs::read_to_string(&report).unwrap().trim(),
                 "fd=no gc= maint= fsm="
@@ -2285,6 +2464,7 @@ bare
                 "ab/child-b",
                 "Merge b",
                 Some(&lock),
+                &|| Ok(merge_tmp(root)),
             )
             .unwrap();
             assert_eq!(head_sha(&repo.parent_wt).unwrap(), sha);
@@ -2325,6 +2505,7 @@ bare
                 "ab/child-a",
                 "Merge a",
                 Some(&lock),
+                &|| Ok(merge_tmp(root)),
             )
             .unwrap_err();
             assert!(
@@ -2353,8 +2534,15 @@ bare
                 stdout_limit: 4 * 1024,
                 ..LocalGit::new(Some(&lock))
             };
-            let err = merge_branch_locally_with(small, root, "ab/parent", "ab/child-a", "Merge a")
-                .unwrap_err();
+            let err = merge_branch_locally_with(
+                small,
+                root,
+                "ab/parent",
+                "ab/child-a",
+                "Merge a",
+                &|| Ok(merge_tmp(root)),
+            )
+            .unwrap_err();
             let text = format!("{err:#}");
             assert!(
                 text.contains("exceeded") && text.contains("refusing to parse truncated output"),
@@ -2371,6 +2559,7 @@ bare
                 "ab/child-a",
                 "Merge a",
                 Some(&lock),
+                &|| Ok(merge_tmp(root)),
             )
             .unwrap_err();
             let dirty = err
@@ -2401,14 +2590,19 @@ bare
             assert!(format!("{err:#}").contains("exceeded"), "{err:#}");
 
             let err =
-                merge_branch_locally_with(small, root, "release", "feature", "Merge").unwrap_err();
+                merge_branch_locally_with(small, root, "release", "feature", "Merge", &|| {
+                    Ok(merge_tmp(root))
+                })
+                .unwrap_err();
             assert!(format!("{err:#}").contains("exceeded"), "{err:#}");
             assert_eq!(list_worktrees(root).unwrap().len(), before);
-            let temp = fs::read_dir(root.join(".autobuild/worktrees"))
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_name().to_string_lossy().starts_with("_merge-"))
-                .count();
+            let temp = fs::read_dir(merge_tmp(root))
+                .map(|dir| {
+                    dir.filter_map(|e| e.ok())
+                        .filter(|e| e.file_name().to_string_lossy().starts_with("_merge-"))
+                        .count()
+                })
+                .unwrap_or(0);
             assert_eq!(temp, 0, "no temporary merge worktree was created");
         }
 
@@ -2430,7 +2624,10 @@ bare
                 ..LocalGit::new(Some(&lock))
             };
             let started = Instant::now();
-            let err = merge_branch_locally_with(git, root, "ab/parent", "ab/child-a", "Merge a")
+            let err =
+                merge_branch_locally_with(git, root, "ab/parent", "ab/child-a", "Merge a", &|| {
+                    Ok(merge_tmp(root))
+                })
                 .unwrap_err();
             assert!(
                 started.elapsed() < Duration::from_secs(20),
@@ -2475,7 +2672,10 @@ bare
                 program: Some(program.as_os_str()),
                 ..LocalGit::new(Some(&lock))
             };
-            let err = merge_branch_locally_with(git, root, "ab/parent", "ab/child-a", "Merge a")
+            let err =
+                merge_branch_locally_with(git, root, "ab/parent", "ab/child-a", "Merge a", &|| {
+                    Ok(merge_tmp(root))
+                })
                 .unwrap_err();
             let text = format!("{err:#}");
             assert!(
@@ -2509,9 +2709,15 @@ bare
                 },
             ] {
                 let _ = fs::remove_file(&log);
-                let err =
-                    merge_branch_locally_with(git, root, "ab/parent", "ab/child-a", "Merge a")
-                        .unwrap_err();
+                let err = merge_branch_locally_with(
+                    git,
+                    root,
+                    "ab/parent",
+                    "ab/child-a",
+                    "Merge a",
+                    &|| Ok(merge_tmp(root)),
+                )
+                .unwrap_err();
                 assert!(err.to_string().contains("could not determine"), "{err:#}");
                 assert!(
                     !log_text(&log).contains("merge --no-edit"),
@@ -2594,8 +2800,15 @@ bare
             };
             assert!(current_branch_opt_with(locked, root).is_err());
             let pre = head_sha(&repo.parent_wt).unwrap();
-            let err = merge_branch_locally_with(locked, root, "ab/parent", "ab/child-a", "Merge a")
-                .unwrap_err();
+            let err = merge_branch_locally_with(
+                locked,
+                root,
+                "ab/parent",
+                "ab/child-a",
+                "Merge a",
+                &|| Ok(merge_tmp(root)),
+            )
+            .unwrap_err();
             assert!(
                 format!("{err:#}").contains("rev-parse --abbrev-ref HEAD"),
                 "{err:#}"
@@ -2609,9 +2822,15 @@ bare
                 ..LocalGit::unlocked()
             };
             assert_eq!(current_branch_opt_with(unlocked, root).unwrap(), None);
-            let sha =
-                merge_branch_locally_with(unlocked, root, "ab/parent", "ab/child-b", "Merge b")
-                    .unwrap();
+            let sha = merge_branch_locally_with(
+                unlocked,
+                root,
+                "ab/parent",
+                "ab/child-b",
+                "Merge b",
+                &|| Ok(merge_tmp(root)),
+            )
+            .unwrap();
             assert_eq!(head_sha(&repo.parent_wt).unwrap(), sha);
         }
 
@@ -2675,7 +2894,10 @@ bare
                 program: Some(program.as_os_str()),
                 ..LocalGit::new(Some(&lock))
             };
-            let err = merge_branch_locally_with(git, root, "ab/parent", "ab/child-a", "Merge a")
+            let err =
+                merge_branch_locally_with(git, root, "ab/parent", "ab/child-a", "Merge a", &|| {
+                    Ok(merge_tmp(root))
+                })
                 .unwrap_err();
             let text = format!("{err:#}");
             assert!(

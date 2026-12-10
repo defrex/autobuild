@@ -14,6 +14,8 @@ use autobuild::config::{Config, board_db_path};
 use autobuild::service::Service;
 use autobuild::supervisor::Supervisor;
 
+mod support;
+
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
@@ -118,13 +120,8 @@ fn general_system_notices(board: &Board) -> Vec<String> {
 }
 
 fn isolated_ab_cmd(root: &Path, actor: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-    cmd.current_dir(root);
-    for (k, _) in std::env::vars() {
-        if k.starts_with("AB_") {
-            cmd.env_remove(k);
-        }
-    }
+    // Scrubs AB_*, pins AB_REPO_ROOT and keeps build worktrees in the test repo.
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
     cmd.env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -172,7 +169,7 @@ fn role_and_default_overrides_select_runners_wholesale_and_record_provenance() {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
     write_config(&root, BASE_CONFIG);
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
 
     director
@@ -255,7 +252,7 @@ fn expired_override_is_ignored_then_pruned_by_tick_with_one_wake_free_notice() {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
     write_config(&root, BASE_CONFIG);
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.init(false).unwrap();
     user.runner_override("coder", "codex", None, &[], Some("1s"), None)
         .unwrap();
@@ -392,7 +389,7 @@ fn runner_override_accepts_resume_shell_forms_and_rounds_countdowns_up() {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
     write_config(&root, BASE_CONFIG);
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.init(false).unwrap();
 
     user.runner_override("coder", "sh+resume:echo hi", None, &[], Some("30m"), None)
@@ -491,7 +488,7 @@ fn specialist_launch_capture_failure_finalizes_job_releases_write_lease_and_wake
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
     write_config(&root, BASE_CONFIG);
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director
         .ticket_create("Fault", "Spec", "ready", None)
@@ -549,7 +546,7 @@ fn lead_and_director_launch_capture_failure_requeue_wakes_and_release_turn_lease
         let tmp = init_temp_repo("main-v2");
         let root = tmp.path().to_path_buf();
         write_config(&root, BASE_CONFIG);
-        let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+        let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
         director.init(false).unwrap();
         let board = open_board(&root);
         install_launch_fault(&board, "lead:%");
@@ -589,7 +586,7 @@ fn lead_and_director_launch_capture_failure_requeue_wakes_and_release_turn_lease
                 "mode = \"reactive\"\nrunner = \"sh:cat >/dev/null\"",
             ),
         );
-        let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+        let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
         user.init(false).unwrap();
         let board = open_board(&root);
         install_launch_fault(&board, "director");
@@ -614,7 +611,7 @@ fn interactive_capture_failure_releases_interactive_lease_and_leaves_pending_row
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
     write_config(&root, BASE_CONFIG);
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.init(false).unwrap();
     let mut board = open_board(&root);
     board
@@ -650,7 +647,7 @@ fn interactive_repo_with_pending(runner: &str) -> (TempDir, Board, Config) {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
     write_config(&root, BASE_CONFIG);
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.init(false).unwrap();
     let board = open_board(&root);
     board
@@ -868,7 +865,7 @@ fn setup_repo(config: &str) -> (TempDir, std::path::PathBuf, Service) {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
     write_config(&root, config);
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.init(false).unwrap();
     (tmp, root, user)
 }
@@ -1888,7 +1885,7 @@ fn lead_failure_case(
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
     write_config(&root, &cfg);
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director
         .ticket_create("Lead", "Spec", "ready", None)
@@ -2003,7 +2000,7 @@ fn successful_lead_turn_never_escalates() {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
     write_config(&root, BASE_CONFIG);
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director.ticket_create("Ok", "Spec", "ready", None).unwrap();
     director.build_start(&t.id, Some("lok"), None).unwrap();
@@ -2068,7 +2065,7 @@ fn run_until_shutdown_terminates_live_turn_groups_and_empties_registry() {
             p = pid_file.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director.ticket_create("Sd", "Spec", "ready", None).unwrap();
     director.build_start(&t.id, Some("sd"), None).unwrap();
@@ -2168,7 +2165,7 @@ fn run_until_shutdown_cuts_pipe_drain_held_by_escaped_descendant() {
             late = late_done.display(),
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director
         .ticket_create("Esc", "Spec", "ready", None)
@@ -2697,7 +2694,7 @@ fn shutdown_during_lead_turn_requeues_without_escalation() {
             started.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director.ticket_create("Sl", "Spec", "ready", None).unwrap();
     director.build_start(&t.id, Some("sl"), None).unwrap();
@@ -2758,7 +2755,7 @@ fn lead_repo(lead_runner: &str, slug: &str) -> (TempDir, std::path::PathBuf) {
         &root,
         &format!("{BASE_CONFIG}[roles.lead]\nrunner = '{lead_runner}'\n"),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director.ticket_create("Sd", "Spec", "ready", None).unwrap();
     director.build_start(&t.id, Some(slug), None).unwrap();
@@ -2907,7 +2904,7 @@ fn sigterm_to_ab_up_tears_down_turn_groups_and_requeues_lead_turn() {
             p = pid_file.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director.ticket_create("St", "Spec", "ready", None).unwrap();
     director.build_start(&t.id, Some("st"), None).unwrap();

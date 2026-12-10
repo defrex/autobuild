@@ -18,7 +18,6 @@ use tempfile::TempDir;
 
 use autobuild::board::{Board, Message, build_channel_id};
 use autobuild::config::{Config, board_db_path};
-use autobuild::service::Service;
 use autobuild::supervisor::Supervisor;
 
 mod support;
@@ -435,9 +434,9 @@ runner = "cmd:{runner}"
         ),
     );
 
-    let director_svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director_svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director_svc.init(false).unwrap();
-    let user_svc = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user_svc = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
 
     let cfg = Config::load(&root).unwrap();
     let mut sup = Supervisor::new(root.clone(), cfg);
@@ -532,8 +531,9 @@ runner = "cmd:{runner}"
     }
 
     // ---- 2. Post while the turn is running -------------------------------------------------
-    let actor_svc = Service::for_repo(root.clone(), actor.clone(), slug.clone()).unwrap();
-    let foreign_svc = Service::for_repo(root.clone(), case.foreign_author.into(), None).unwrap();
+    let actor_svc = support::service_for_repo(root.clone(), actor.clone(), slug.clone()).unwrap();
+    let foreign_svc =
+        support::service_for_repo(root.clone(), case.foreign_author.into(), None).unwrap();
     let s1_tok = tok("S1", case.tag);
     let s2_tok = tok("S2", case.tag);
     let f_tok = tok("F", case.tag);

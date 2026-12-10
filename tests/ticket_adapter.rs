@@ -147,7 +147,7 @@ commands = ["true"]
 "#,
     );
 
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     let init = svc.init_with_options(false, true).unwrap();
     let val = init.ticket_validation.unwrap();
     assert!(val.ok);
@@ -273,7 +273,7 @@ fn handshake_capability_refusal_and_validate_degradation() {
         ),
     );
 
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
 
     // 1. Unsupported mutating capabilities fail cleanly naming adapter without mutating DB.
@@ -446,7 +446,7 @@ create_assignee = "default-dev"
         ),
     );
 
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
 
     // 1. Create parent node + child work ticket
@@ -590,7 +590,7 @@ fn external_build_lifecycle_sync_and_failure_modes() {
         ),
     );
 
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
 
     // Seed a leftover local ticket to test NB7 mixed-source error in build_start.
@@ -628,7 +628,7 @@ fn external_build_lifecycle_sync_and_failure_modes() {
             toml_string_array(&fail_update_cmd)
         ),
     );
-    let fail_svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let fail_svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     assert!(
         fail_svc
             .build_start("1", Some("rollback-rpc"), None)
@@ -650,7 +650,13 @@ fn external_build_lifecycle_sync_and_failure_modes() {
             .unwrap()
             .is_none()
     );
-    assert!(!root.join(".autobuild/worktrees/rollback-rpc").exists());
+    assert!(
+        !fail_svc
+            .build_worktrees_root()
+            .unwrap()
+            .join("rollback-rpc")
+            .exists()
+    );
 
     // 2. NB2: Ambiguous transport drop after upstream write triggers best-effort revert to
     // `pre_start_status` (`ready`) and rolls back worktree/branch/lease cleanly!
@@ -670,7 +676,7 @@ fn external_build_lifecycle_sync_and_failure_modes() {
             toml_string_array(&drop_cmd)
         ),
     );
-    let drop_svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let drop_svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     let drop_err = drop_svc
         .build_start("1", Some("rollback-drop"), None)
         .unwrap_err();
@@ -709,7 +715,7 @@ fn external_build_lifecycle_sync_and_failure_modes() {
             toml_string_array(&ok_cmd)
         ),
     );
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
 
     // 3. Normal build_start (ID normalization `1` -> `#1`) + merge_approve -> upstream `done`
     let b1 = svc.build_start("1", Some("ext-1"), None).unwrap();
@@ -761,7 +767,7 @@ fn external_build_lifecycle_sync_and_failure_modes() {
             toml_string_array(&ok_cmd)
         ),
     );
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     let intake_before_abort = svc.msg_read("intake", None, None, 50).unwrap().len();
     let b3 = svc.build_start("3", Some("ext-3"), None).unwrap();
     let abort3 = svc.build_abort(&b3.slug, Some("stop")).unwrap();
@@ -782,7 +788,7 @@ fn external_build_lifecycle_sync_and_failure_modes() {
             toml_string_array(&fail_update_cmd)
         ),
     );
-    let fail_svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let fail_svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     let abort_warn = fail_svc.build_abort(&b3_retry.slug, None).unwrap();
     assert!(abort_warn.ticket_reset);
     assert!(
@@ -806,7 +812,7 @@ fn build_start_refuses_blocked_external_ticket_using_fresh_fetch() {
             toml_string_array(&cmd)
         ),
     );
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
 
     let t1 = svc.ticket_create("Prereq", "Spec", "ready", None).unwrap();
@@ -848,7 +854,12 @@ fn build_start_refuses_blocked_external_ticket_using_fresh_fetch() {
     );
     // The mirror was refreshed from the fetch.
     assert!(!board.get_ticket(&t2.id).unwrap().unwrap().blockers_resolved);
-    assert!(!root.join(".autobuild/worktrees/ext-dependent").exists());
+    assert!(
+        !svc.build_worktrees_root()
+            .unwrap()
+            .join("ext-dependent")
+            .exists()
+    );
 }
 
 #[test]
@@ -869,7 +880,7 @@ fn stale_watch_event_protection_after_cli_write_through() {
         ),
     );
 
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
 
     // Create #1 (ready) and #2 (ready)
@@ -1151,7 +1162,7 @@ intake_wake = true
         ),
     );
 
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
 
     // Seed a leftover local `ready` ticket to verify NB7 prompt source filtering & snapshot preservation.
@@ -1457,7 +1468,7 @@ intake_wake = true
             toml_string_array(&nw_cmd)
         ),
     );
-    let nw_svc = Service::for_repo(nw_root.clone(), "director".into(), None).unwrap();
+    let nw_svc = support::service_for_repo(nw_root.clone(), "director".into(), None).unwrap();
     nw_svc.init(false).unwrap();
     let mut nw_sup = Supervisor::new(nw_root.clone(), nw_svc.config.clone());
     let _ = nw_sup.tick_once().unwrap();
@@ -1576,7 +1587,7 @@ fn hostile_parent_ab_env_never_reaches_live_board_or_adapter_children() {
     // `decoy` stands in for the live repository a specialist turn's environment points at.
     let decoy = init_temp_repo("main-v2");
     let decoy_root = decoy.path().to_path_buf();
-    Service::for_repo(decoy_root.clone(), "user".into(), None)
+    support::service_for_repo(decoy_root.clone(), "user".into(), None)
         .unwrap()
         .init(false)
         .unwrap();
@@ -1622,7 +1633,7 @@ fn hostile_parent_ab_env_never_reaches_live_board_or_adapter_children() {
     let created: Value = serde_json::from_slice(&create_out.stdout).unwrap();
     let created_id = created["id"].as_str().unwrap().to_string();
 
-    let temp_board = Service::for_repo(root.clone(), "user".into(), None)
+    let temp_board = support::service_for_repo(root.clone(), "user".into(), None)
         .unwrap()
         .open_board()
         .unwrap();
@@ -1666,7 +1677,7 @@ fn hostile_parent_ab_env_never_reaches_live_board_or_adapter_children() {
     }
 
     // 3. The decoy ("live") board was never touched.
-    let decoy_board = Service::for_repo(decoy_root.clone(), "user".into(), None)
+    let decoy_board = support::service_for_repo(decoy_root.clone(), "user".into(), None)
         .unwrap()
         .open_board()
         .unwrap();
@@ -1744,7 +1755,7 @@ fn cli_ticket_list_show_diagnostics_and_canonical_missing_ids() {
     };
 
     configure(&[]);
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
 
     // Empty list: human `(no tickets)`, JSON envelope with empty arrays.
@@ -1976,7 +1987,7 @@ fn supervisor_shutdown_during_hung_watch_initialize_is_bounded() {
         )
     };
     write_config(&root, &config_body(""));
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
 
     let cmd = adapter_cmd_args(
@@ -2150,7 +2161,7 @@ fn ready_assignee_me_resolves_identically_for_cli_and_watch() {
         ],
     );
     write_me_config(&root, &cmd, "me");
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
 
     // (a) CLI ready list: succeeds, passes the adapter's result through, posts nothing.
@@ -2248,7 +2259,7 @@ fn ready_assignee_me_resolved_to_login_me_is_announced() {
         ],
     );
     write_me_config(&root, &cmd, "me");
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
 
     // Snapshot: only #16 (assigned `me`) announces; #10 (alice) and #15 (bob) do not.
@@ -2310,7 +2321,7 @@ fn ready_assignee_me_without_authenticated_user_fails_initialize() {
     // No `--authenticated-user`: an older adapter that never fills the field.
     let cmd = adapter_cmd_args(&state_file, &["--trace-file", trace.to_str().unwrap()]);
     write_me_config(&root, &cmd, "me");
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
     let state_before = fs::read_to_string(&state_file).unwrap();
     let run = |args: &[&str]| ab_cmd(&ab_bin(), &root).args(args).output().unwrap();
@@ -2395,7 +2406,7 @@ fn literal_ready_assignee_ignores_authenticated_user() {
     // The fake only sends `authenticated_user` under `me`, so under a literal value it is absent.
     let cmd = adapter_cmd_args(&state_file, &["--authenticated-user", "bob"]);
     write_me_config(&root, &cmd, "alice");
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
 
     let mut sup = Supervisor::new(root.clone(), svc.config.clone());
@@ -2440,7 +2451,7 @@ fn cli_ticket_search_local_and_external() {
         &root,
         "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"local\"\n",
     );
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
     let labelled = |labels: &[&str]| CreateTicketOptions {
         labels: labels.iter().map(ToString::to_string).collect(),
@@ -2594,7 +2605,7 @@ fn cli_ticket_search_local_and_external() {
         )
     };
     configure(&[]);
-    let ext_svc = Service::for_repo(ext_root.clone(), "director".into(), None).unwrap();
+    let ext_svc = support::service_for_repo(ext_root.clone(), "director".into(), None).unwrap();
     ext_svc.init(false).unwrap();
     assert!(
         ext_svc
@@ -2712,7 +2723,7 @@ fn upgrade_ticket_filing_holds_lock_across_external_create() {
             toml_string_array(&cmd)
         ),
     );
-    Service::for_repo(root.clone(), "director".into(), None)
+    support::service_for_repo(root.clone(), "director".into(), None)
         .unwrap()
         .init(false)
         .unwrap();
@@ -2741,7 +2752,7 @@ fn upgrade_ticket_filing_holds_lock_across_external_create() {
     let (a_tx, a_rx) = mpsc::channel();
     let (a_root, a_update) = (root.clone(), update.clone());
     let a = thread::spawn(move || {
-        let svc = Service::for_repo(a_root.clone(), "user".into(), None).unwrap();
+        let svc = support::service_for_repo(a_root.clone(), "user".into(), None).unwrap();
         let refused = |_: u32| panic!("A must not be refused");
         let hooks = FilingHooks {
             on_lock_refused: &refused,
@@ -2763,7 +2774,7 @@ fn upgrade_ticket_filing_holds_lock_across_external_create() {
     let (b_tx, b_rx) = mpsc::channel();
     let (b_root, b_update) = (root.clone(), update.clone());
     let b = thread::spawn(move || {
-        let svc = Service::for_repo(b_root.clone(), "user".into(), None).unwrap();
+        let svc = support::service_for_repo(b_root.clone(), "user".into(), None).unwrap();
         let refused = |n: u32| {
             let _ = b_refused_tx.send(n);
         };
@@ -2810,7 +2821,7 @@ fn upgrade_ticket_filing_holds_lock_across_external_create() {
     assert_eq!(entered(), 1);
 
     // Exactly one upgrade ticket in the Board mirror, the adapter's list, and its state.
-    let svc = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     let is_upgrade = |title: &str| title == "Upgrade Autobuild to 2.0.1";
     let mirrored: Vec<String> = svc
         .open_board()

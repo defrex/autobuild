@@ -16,6 +16,8 @@ use autobuild::config::{Config, board_db_path};
 use autobuild::service::Service;
 use autobuild::supervisor::Supervisor;
 
+mod support;
+
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
@@ -116,7 +118,7 @@ args = ["--blk"]
 }
 
 fn director(env: &Env) -> Service {
-    Service::for_repo(env.root.clone(), "director".into(), None).unwrap()
+    support::service_for_repo(env.root.clone(), "director".into(), None).unwrap()
 }
 
 fn start_build(env: &Env, slug: &str) -> String {
@@ -151,13 +153,8 @@ fn wait_until_idle(sup: &mut Supervisor) {
 }
 
 fn ab(root: &Path, actor: &str, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-    cmd.current_dir(root);
-    for (k, _) in std::env::vars() {
-        if k.starts_with("AB_") {
-            cmd.env_remove(k);
-        }
-    }
+    // Scrubs AB_*, pins AB_REPO_ROOT and keeps build worktrees in the test repo.
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
     cmd.env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -810,7 +807,7 @@ fn respawn_inherits_or_replaces_the_previous_spawn_override() {
     .unwrap();
     run_git(&root, &["add", "."]);
     run_git(&root, &["commit", "-q", "-m", "init"]);
-    let d = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let d = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     d.init(false).unwrap();
     let t = d.ticket_create("r", "spec", "ready", None).unwrap();
     let build = d.build_start(&t.id, Some("r"), None).unwrap();

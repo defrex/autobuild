@@ -1,0 +1,650 @@
+//! Build worktrees outside the checkout (runtime.md §3, #1627).
+//!
+//! New builds land under `<XDG_STATE_HOME>/autobuild/worktrees/<name>-<hash12>/<slug>`, and every
+//! command keeps working from inside such a worktree. Covered here: placement, the `ab` commands
+//! and specialist turns run from inside an external worktree, Case-3 temporary merges, two
+//! checkouts with the same basename, legacy in-checkout builds, a missing state home, and lease
+//! release when the temporary-merge root cannot be resolved.
+//!
+//! Every `ab` spawn overrides `XDG_STATE_HOME` with a separate temp directory, so the worktree
+//! root is truly outside the checkout and the user's real state home is never touched.
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+use autobuild::board::Board;
+use autobuild::config::{Config, board_db_path, isolated_worktrees_root};
+use autobuild::supervisor::Supervisor;
+
+mod support;
+
+const LOCAL_TOML_WARNING: &str = "unknown role `roles.foo` in .autobuild/local.toml";
+
+fn ab_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ab"))
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[track_caller]
+fn assert_ok(out: &Output, context: &str) {
+    assert!(
+        out.status.success(),
+        "{context} failed ({:?}): stdout={} stderr={}",
+        out.status.code(),
+        stdout(out),
+        stderr(out)
+    );
+}
+
+fn canon(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap()
+}
+
+/// A checkout with `ab init` run and a private state home outside it.
+struct Repo {
+    _dirs: Vec<TempDir>,
+    root: PathBuf,
+    xdg: PathBuf,
+}
+
+impl Repo {
+    fn new() -> Self {
+        Self::with_config("")
+    }
+
+    /// A checkout whose `autobuild.toml` has `extra` appended to the base config.
+    fn with_config(extra: &str) -> Self {
+        let parent = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = canon(parent.path()).join("repo");
+        let xdg = canon(state.path());
+        let mut repo = Self::at(&root, &xdg, extra);
+        repo._dirs = vec![parent, state];
+        repo
+    }
+
+    /// A checkout at `root` (created) sharing the state home `xdg`; the caller owns both dirs.
+    fn at(root: &Path, xdg: &Path, extra: &str) -> Self {
+        fs::create_dir_all(root).unwrap();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.email", "t@example.com"]);
+        git(root, &["config", "user.name", "T"]);
+        fs::write(root.join("README.md"), "# t\n").unwrap();
+        fs::write(root.join(".gitignore"), ".autobuild/\n").unwrap();
+        fs::write(
+            root.join("autobuild.toml"),
+            format!(
+                "base_branch = \"main\"\n\n[director]\nmode = \"interactive\"\n\n[verify]\ncommands = [\"test -f hello.txt\"]\n{extra}"
+            ),
+        )
+        .unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "init"]);
+        let repo = Self {
+            _dirs: Vec::new(),
+            root: root.to_path_buf(),
+            xdg: xdg.to_path_buf(),
+        };
+        assert_ok(&repo.ab(root, &["init"]), "ab init");
+        repo
+    }
+
+    /// `ab` pinned to this checkout, run from `cwd`, with the private state home.
+    fn cmd(&self, cwd: &Path) -> Command {
+        let mut cmd = support::ab_command(&ab_bin(), &self.root);
+        cmd.current_dir(cwd).env("XDG_STATE_HOME", &self.xdg);
+        cmd
+    }
+
+    fn ab(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.cmd(cwd).args(args).output().unwrap()
+    }
+
+    /// The per-checkout worktree root `ab` must use.
+    fn worktrees_root(&self) -> PathBuf {
+        isolated_worktrees_root(&self.root, &self.xdg)
+    }
+
+    fn ticket(&self, title: &str) -> String {
+        let out = self.ab(&self.root, &["--json", "ticket", "create", title]);
+        assert_ok(&out, "ab ticket create");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["id"].as_str().expect("ticket id").to_string()
+    }
+
+    /// Starts a build for a fresh ticket and returns its recorded worktree path.
+    fn start(&self, slug: &str) -> PathBuf {
+        let id = self.ticket(slug);
+        let out = self.ab(&self.root, &["build", "start", &id, "--slug", slug]);
+        assert_ok(&out, "ab build start");
+        self.worktree_path(slug)
+    }
+
+    fn worktree_path(&self, slug: &str) -> PathBuf {
+        let out = self.ab(&self.root, &["--json", "build", "show", slug]);
+        assert_ok(&out, "ab build show");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        PathBuf::from(v["build"]["worktree_path"].as_str().expect("worktree_path"))
+    }
+
+    fn board(&self) -> Board {
+        Board::open_and_init(&board_db_path(&self.root)).unwrap()
+    }
+
+    fn branch_exists(&self, branch: &str) -> bool {
+        !git(&self.root, &["branch", "--list", branch]).is_empty()
+    }
+
+    fn write_local_toml(&self) {
+        fs::write(
+            self.root.join(".autobuild/local.toml"),
+            "[roles.foo]\nrunner = \"claude\"\n",
+        )
+        .unwrap();
+    }
+
+    fn temp_merge_entries(&self) -> Vec<String> {
+        fs::read_dir(self.worktrees_root())
+            .map(|dir| {
+                dir.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("_merge-"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Commits `hello.txt` so the configured verify command passes on a clean worktree.
+fn commit_hello(wt: &Path) {
+    fs::write(wt.join("hello.txt"), "hello\n").unwrap();
+    git(wt, &["add", "hello.txt"]);
+    git(wt, &["commit", "-q", "-m", "add hello"]);
+}
+
+#[test]
+fn new_builds_are_placed_under_the_state_home_not_the_checkout() {
+    let repo = Repo::new();
+    assert!(
+        !repo.root.join(".autobuild/worktrees").exists(),
+        "ab init no longer creates .autobuild/worktrees"
+    );
+
+    let wt = repo.start("place");
+    let iso = repo.worktrees_root();
+    assert_eq!(wt, iso.join("place"));
+    assert!(wt.is_dir());
+    assert!(wt.starts_with(&repo.xdg) && !wt.starts_with(&repo.root));
+    assert_eq!(
+        iso.parent().unwrap(),
+        repo.xdg.join("autobuild").join("worktrees")
+    );
+    let key = iso.file_name().unwrap().to_str().unwrap();
+    let hash = key.strip_prefix("repo-").expect("<name>-<hash12>");
+    assert_eq!(hash.len(), 12, "{key}");
+    assert!(hash.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+    assert!(!repo.root.join(".autobuild/worktrees").exists());
+    assert_eq!(git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]), "ab/place");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum From {
+    /// From inside the build's external worktree, with `AB_REPO_ROOT` pinned to the main root.
+    InsidePinned,
+    /// From inside the build's external worktree, with `AB_REPO_ROOT` unset.
+    InsideUnset,
+    /// From the main checkout.
+    MainCheckout,
+}
+
+/// `ab status`, `ab verify`, `ab build abort` and `ab merge approve` work from `from`, and read
+/// the main checkout's `.autobuild/local.toml`.
+fn exercise_commands(from: From) {
+    let repo = Repo::new();
+    repo.write_local_toml();
+    let wt = repo.start("work");
+    let cwd = |wt: &Path| match from {
+        From::InsidePinned | From::InsideUnset => wt.to_path_buf(),
+        From::MainCheckout => repo.root.clone(),
+    };
+    let run = |wt: &Path, args: &[&str]| {
+        let mut cmd = repo.cmd(&cwd(wt));
+        if matches!(from, From::InsideUnset) {
+            cmd.env_remove("AB_REPO_ROOT");
+        }
+        cmd.args(args).output().unwrap()
+    };
+
+    let status = run(&wt, &["status"]);
+    assert_ok(&status, &format!("ab status ({from:?})"));
+    assert!(
+        stderr(&status).contains(LOCAL_TOML_WARNING),
+        "{from:?}: {}",
+        stderr(&status)
+    );
+
+    commit_hello(&wt);
+    let verify = run(&wt, &["verify", "--build", "work"]);
+    assert_ok(&verify, &format!("ab verify ({from:?})"));
+    assert!(
+        stderr(&verify).contains(LOCAL_TOML_WARNING),
+        "{from:?}: {}",
+        stderr(&verify)
+    );
+    let receipt = run(&wt, &["--json", "verify", "--build", "work"]);
+    assert_ok(&receipt, &format!("ab --json verify ({from:?})"));
+    let receipt: Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    assert_eq!(receipt["passed"], Value::Bool(true));
+    assert_eq!(receipt["clean"], Value::Bool(true));
+
+    // An inherited AB_REPO_ROOT naming another repository is refused (ADR 012).
+    let other = TempDir::new().unwrap();
+    git(other.path(), &["init", "-q"]);
+    let refused = repo
+        .cmd(&cwd(&wt))
+        .env("AB_REPO_ROOT", other.path())
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{from:?}");
+    assert!(
+        stderr(&refused).contains("refusing to run: inherited AB_REPO_ROOT="),
+        "{from:?}: {}",
+        stderr(&refused)
+    );
+
+    // Abort a second build from inside its own worktree (or the main checkout).
+    let wt2 = repo.start("drop");
+    let abort = run(&wt2, &["build", "abort", "drop", "--reason", "test"]);
+    assert_ok(&abort, &format!("ab build abort ({from:?})"));
+    assert!(!wt2.exists(), "{from:?}: aborted worktree removed");
+    assert!(!repo.branch_exists("ab/drop"), "{from:?}: branch removed");
+
+    let merge = run(&wt, &["merge", "approve", "work"]);
+    assert_ok(&merge, &format!("ab merge approve ({from:?})"));
+    assert_eq!(
+        fs::read_to_string(repo.root.join("hello.txt")).unwrap(),
+        "hello\n",
+        "{from:?}: merged into the checked-out target"
+    );
+    assert!(!wt.exists(), "{from:?}: finalization removed the worktree");
+    assert!(!repo.branch_exists("ab/work"), "{from:?}: branch removed");
+    assert!(!repo.root.join(".autobuild/worktrees").exists());
+}
+
+#[test]
+fn commands_work_from_inside_an_external_worktree_with_ab_repo_root_pinned() {
+    exercise_commands(From::InsidePinned);
+}
+
+#[test]
+fn commands_work_from_inside_an_external_worktree_with_ab_repo_root_unset() {
+    exercise_commands(From::InsideUnset);
+}
+
+#[test]
+fn commands_work_from_the_main_checkout_for_external_worktrees() {
+    exercise_commands(From::MainCheckout);
+}
+
+/// Specialist turns run with their cwd at the recorded worktree, external or legacy, and `ab`
+/// commands inside the turn work.
+#[cfg(target_os = "linux")]
+#[test]
+fn specialist_turns_run_inside_external_and_legacy_worktrees() {
+    let side = TempDir::new().unwrap();
+    let side_dir = canon(side.path());
+    let script = side_dir.join("lead.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\nout=\"{dir}/$AB_BUILD\"\npwd -P > \"$out.pwd\"\n\
+             \"{ab}\" status >/dev/null 2>\"$out.status.err\"; s=$?\n\
+             \"{ab}\" verify >/dev/null 2>\"$out.verify.err\"; v=$?\n\
+             echo \"$s $v\" > \"$out.codes.tmp\" && mv \"$out.codes.tmp\" \"$out.codes\"\n",
+            dir = side_dir.display(),
+            ab = ab_bin().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let repo = Repo::with_config(&format!(
+        "\n[runtime]\nturn_timeout_seconds = 120\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd:{}\"\n",
+        script.display()
+    ));
+
+    let ext = repo.start("ext");
+    commit_hello(&ext);
+    let legacy = make_legacy(&repo, "leg");
+    commit_hello(&legacy);
+
+    let mut sup = Supervisor::new(repo.root.clone(), Config::load(&repo.root).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let codes = |slug: &str| side_dir.join(format!("{slug}.codes"));
+    while !(codes("ext").exists() && codes("leg").exists()) {
+        assert!(Instant::now() < deadline, "lead turns never ran");
+        sup.tick_once().unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+    let idle_deadline = Instant::now() + Duration::from_secs(30);
+    while sup.active_count() > 0 && Instant::now() < idle_deadline {
+        sup.tick_once().unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+    drop(sup);
+
+    for (slug, wt) in [("ext", &ext), ("leg", &legacy)] {
+        let pwd = fs::read_to_string(side_dir.join(format!("{slug}.pwd"))).unwrap();
+        assert_eq!(PathBuf::from(pwd.trim()), canon(wt), "{slug}: turn cwd");
+        let codes = fs::read_to_string(codes(slug)).unwrap();
+        assert_eq!(
+            codes.trim(),
+            "0 0",
+            "{slug}: ab status / ab verify inside the turn; status: {} verify: {}",
+            fs::read_to_string(side_dir.join(format!("{slug}.status.err"))).unwrap_or_default(),
+            fs::read_to_string(side_dir.join(format!("{slug}.verify.err"))).unwrap_or_default()
+        );
+    }
+}
+
+/// Merging into a target checked out nowhere (Case 3) uses a temporary worktree under the
+/// per-checkout state root, removes it, and never recreates `.autobuild/worktrees`.
+#[test]
+fn case3_temp_merge_worktree_lives_under_the_state_root() {
+    let repo = Repo::new();
+    let wt = repo.start("c3");
+    commit_hello(&wt);
+    assert_ok(
+        &repo.ab(&repo.root, &["verify", "--build", "c3"]),
+        "ab verify",
+    );
+    git(&repo.root, &["checkout", "-q", "-b", "side"]);
+
+    let merge = repo.ab(&repo.root, &["merge", "approve", "c3"]);
+    assert_ok(&merge, "ab merge approve (Case 3)");
+    assert_eq!(git(&repo.root, &["show", "main:hello.txt"]), "hello");
+    assert!(
+        !repo.root.join("hello.txt").exists(),
+        "side checkout untouched"
+    );
+    assert!(
+        repo.temp_merge_entries().is_empty(),
+        "temp worktree removed"
+    );
+    assert!(!wt.exists());
+    assert!(!repo.root.join(".autobuild/worktrees").exists());
+    assert!(
+        !git(&repo.root, &["worktree", "list"]).contains("_merge-"),
+        "temp worktree deregistered"
+    );
+}
+
+/// Two checkouts with the same basename sharing one state home get distinct roots.
+#[test]
+fn same_named_checkouts_get_isolated_worktree_roots() {
+    let parents = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let xdg = canon(state.path());
+    let base = canon(parents.path());
+    let a = Repo::at(&base.join("a/proj"), &xdg, "");
+    let b = Repo::at(&base.join("b/proj"), &xdg, "");
+
+    let wa = a.start("x");
+    let wb = b.start("x");
+    assert_ne!(wa, wb);
+    assert_ne!(a.worktrees_root(), b.worktrees_root());
+    for (repo, wt) in [(&a, &wa), (&b, &wb)] {
+        assert_eq!(*wt, repo.worktrees_root().join("x"));
+        let key = repo.worktrees_root();
+        let key = key.file_name().unwrap().to_str().unwrap();
+        assert!(key.starts_with("proj-"), "{key}");
+        assert!(wt.is_dir());
+    }
+    for repo in [&a, &b] {
+        assert_ok(
+            &repo.ab(&repo.root, &["build", "abort", "x"]),
+            "ab build abort",
+        );
+    }
+    assert!(!wa.exists() && !wb.exists());
+}
+
+/// Reproduces a build started before the move: its worktree sits at the in-checkout
+/// `.autobuild/worktrees/<slug>` and the Board records that path.
+fn make_legacy(repo: &Repo, slug: &str) -> PathBuf {
+    let ext = repo.start(slug);
+    let legacy = repo.root.join(".autobuild/worktrees").join(slug);
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    git(
+        &repo.root,
+        &[
+            "worktree",
+            "move",
+            ext.to_str().unwrap(),
+            legacy.to_str().unwrap(),
+        ],
+    );
+    let board = repo.board();
+    let updated = board
+        .conn()
+        .execute(
+            "UPDATE builds SET worktree_path = ?1 WHERE slug = ?2",
+            rusqlite::params![legacy.to_str().unwrap(), slug],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    assert_eq!(repo.worktree_path(slug), legacy);
+    legacy
+}
+
+#[test]
+fn legacy_in_checkout_builds_keep_working() {
+    let repo = Repo::new();
+    let legacy = make_legacy(&repo, "old");
+    commit_hello(&legacy);
+    assert_ok(
+        &repo.ab(&legacy, &["verify", "--build", "old"]),
+        "ab verify (legacy)",
+    );
+    assert_ok(&repo.ab(&legacy, &["status"]), "ab status (legacy)");
+    assert_ok(
+        &repo.ab(&repo.root, &["merge", "approve", "old"]),
+        "ab merge approve (legacy)",
+    );
+    assert!(!legacy.exists(), "finalization removed the legacy worktree");
+    assert!(!repo.branch_exists("ab/old"));
+    assert_eq!(
+        fs::read_to_string(repo.root.join("hello.txt")).unwrap(),
+        "hello\n"
+    );
+
+    let legacy2 = make_legacy(&repo, "old2");
+    assert_ok(
+        &repo.ab(&repo.root, &["build", "abort", "old2"]),
+        "ab build abort (legacy)",
+    );
+    assert!(!legacy2.exists(), "abort removed the legacy worktree");
+    assert!(!repo.branch_exists("ab/old2"));
+}
+
+#[test]
+fn build_start_without_a_state_home_fails_before_claiming_anything() {
+    let repo = Repo::new();
+    let id = repo.ticket("No home");
+    let out = repo
+        .cmd(&repo.root)
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("HOME")
+        .args(["build", "start", &id, "--slug", "nohome"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(
+            "cannot place build worktrees: set XDG_STATE_HOME to an absolute directory (or HOME)"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    let board = repo.board();
+    assert!(board.get_build_by_slug("nohome").unwrap().is_none());
+    assert!(
+        board
+            .get_active_lease(&format!("ticket:{id}"))
+            .unwrap()
+            .is_none(),
+        "no ticket lease is held"
+    );
+    assert!(!repo.branch_exists("ab/nohome"));
+    assert!(!repo.worktrees_root().exists());
+    assert!(!repo.root.join(".autobuild/worktrees").exists());
+
+    // Restoring the state home lets the same ticket start immediately.
+    let out = repo.ab(&repo.root, &["build", "start", &id, "--slug", "nohome"]);
+    assert_ok(&out, "ab build start (state home restored)");
+    assert_eq!(
+        repo.worktree_path("nohome"),
+        repo.worktrees_root().join("nohome")
+    );
+}
+
+/// The temporary-merge root is resolved lazily: a merge into a checked-out target (Case 1)
+/// needs no state home, and a Case 3 merge without one fails and releases every lease.
+#[test]
+fn merge_approve_resolves_the_temp_merge_root_only_when_needed() {
+    let repo = Repo::new();
+    let homeless = |args: &[&str]| {
+        repo.cmd(&repo.root)
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("HOME")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Case 1: `main` is checked out in the main checkout.
+    let wt = repo.start("one");
+    commit_hello(&wt);
+    assert_ok(
+        &repo.ab(&repo.root, &["verify", "--build", "one"]),
+        "ab verify",
+    );
+    assert_ok(
+        &homeless(&["merge", "approve", "one"]),
+        "Case 1 merge, no state home",
+    );
+    assert!(!wt.exists());
+
+    // Case 3: `main` is checked out nowhere.
+    let wt = repo.start("three");
+    fs::write(wt.join("three.txt"), "3\n").unwrap();
+    git(&wt, &["add", "three.txt"]);
+    git(&wt, &["commit", "-q", "-m", "three"]);
+    assert_ok(
+        &repo.ab(&repo.root, &["verify", "--build", "three"]),
+        "ab verify",
+    );
+    git(&repo.root, &["checkout", "-q", "-b", "side"]);
+    let main_before = git(&repo.root, &["rev-parse", "main"]);
+
+    let failed = homeless(&["merge", "approve", "three"]);
+    assert!(!failed.status.success());
+    assert!(
+        stderr(&failed).contains("cannot create temporary merge worktree"),
+        "{}",
+        stderr(&failed)
+    );
+    assert_eq!(git(&repo.root, &["rev-parse", "main"]), main_before);
+    assert!(
+        repo.board()
+            .get_active_lease("merge:main")
+            .unwrap()
+            .is_none(),
+        "merge lease released"
+    );
+    assert!(repo.temp_merge_entries().is_empty());
+
+    // An immediate retry with the state home restored succeeds: no lease was left behind.
+    assert_ok(
+        &repo.ab(&repo.root, &["merge", "approve", "three"]),
+        "Case 3 merge retry",
+    );
+    assert_eq!(git(&repo.root, &["show", "main:three.txt"]), "3");
+    assert!(repo.temp_merge_entries().is_empty());
+}
+
+/// B1 regression, in process: a Case 3 merge whose state home cannot hold the temporary
+/// worktree (a regular file stands in the way) fails before any Git write and releases the
+/// `merge:<target>` lease immediately.
+#[test]
+fn case3_merge_with_unusable_state_home_releases_the_merge_lease() {
+    let repo = Repo::new();
+    let wt = repo.start("blocked");
+    commit_hello(&wt);
+    assert_ok(
+        &repo.ab(&repo.root, &["verify", "--build", "blocked"]),
+        "ab verify",
+    );
+    git(&repo.root, &["checkout", "-q", "-b", "side"]);
+    let main_before = git(&repo.root, &["rev-parse", "main"]);
+    let worktrees_before = git(&repo.root, &["worktree", "list", "--porcelain"]);
+
+    let file_home = repo.xdg.join("not-a-dir");
+    fs::write(&file_home, "x").unwrap();
+    let svc = autobuild::service::Service::for_repo(repo.root.clone(), "director".into(), None)
+        .unwrap()
+        .with_state_home(file_home);
+    let err = svc.merge_approve("blocked", None, false).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("cannot create temporary merge worktree"),
+        "{err:#}"
+    );
+
+    let mut board = repo.board();
+    assert!(board.get_active_lease("merge:main").unwrap().is_none());
+    assert!(
+        board
+            .acquire_lease("merge:main", "someone-else", 60)
+            .unwrap(),
+        "another holder can take the merge lease at once"
+    );
+    board
+        .release_lease("merge:main", Some("someone-else"))
+        .unwrap();
+    assert_eq!(git(&repo.root, &["rev-parse", "main"]), main_before);
+    assert_eq!(
+        git(&repo.root, &["worktree", "list", "--porcelain"]),
+        worktrees_before
+    );
+    assert!(repo.temp_merge_entries().is_empty());
+}

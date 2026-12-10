@@ -1305,7 +1305,9 @@ impl Svc {
     }
 
     fn svc(&self) -> Service {
-        Service::for_repo(self.root.path().to_path_buf(), "director".into(), None).unwrap()
+        Service::for_repo(self.root.path().to_path_buf(), "director".into(), None)
+            .unwrap()
+            .with_state_home(self.root.path().join(".autobuild/test-state"))
     }
 
     fn row(&self, id: &str) -> autobuild::board::Ticket {

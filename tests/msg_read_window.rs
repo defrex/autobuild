@@ -9,7 +9,6 @@ use tempfile::TempDir;
 
 use autobuild::board::{Board, Message};
 use autobuild::config::board_db_path;
-use autobuild::service::Service;
 
 mod support;
 
@@ -116,7 +115,7 @@ fn cli_msg_read_returns_newest_window_and_since_pages_forward() {
 fn service_msg_read_windows_channels_and_threads() {
     let repo = Repo::new();
     let posted = repo.seed("merges", 30);
-    let svc = Service::for_repo(repo.root.clone(), "user".into(), None).unwrap();
+    let svc = support::service_for_repo(repo.root.clone(), "user".into(), None).unwrap();
 
     let recent = svc.msg_read("merges", None, None, 5).unwrap();
     assert_eq!(ids(&recent), posted[25..].to_vec());

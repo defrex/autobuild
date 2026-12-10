@@ -83,7 +83,7 @@ ab wait --ack --timeout 0
 ## Build Lifecycle
 
 1. The Director runs `ab build start <ticket>`.
-   Autobuild takes a ticket lease, creates branch `ab/<slug>` in a worktree under `.autobuild/worktrees/<slug>`, opens `#build-<slug>`, runs `[commands].setup` in the worktree, and wakes the Lead.
+   Autobuild takes a ticket lease, creates branch `ab/<slug>` in a worktree outside the checkout at `<XDG_STATE_HOME or ~/.local/state>/autobuild/worktrees/<repo>-<hash12>/<slug>` (the path is recorded on the build), opens `#build-<slug>`, runs `[commands].setup` in the worktree, and wakes the Lead.
 2. The Lead spawns `planner` and `plan-reviewer` until the plan is approved.
 3. The Lead spawns `coder`, which commits and runs `ab verify`.
    `ab verify` runs `[verify].commands` in the worktree and records a tamper-evident Verify Receipt bound to the exact commit.

@@ -13,9 +13,10 @@ use tempfile::TempDir;
 use autobuild::board::Board;
 use autobuild::config::{Config, board_db_path};
 use autobuild::runner::CancelReason;
-use autobuild::service::Service;
 use autobuild::supervisor::Supervisor;
 use autobuild::test_support::run_in_pid_namespace;
+
+mod support;
 
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -95,7 +96,7 @@ fn supervisor_shutdown_drains_running_turn_and_releases_lease() {
             script.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director
         .ticket_create("Drain", "drain test", "ready", None)
@@ -190,7 +191,7 @@ fn second_supervisor_refuses_while_first_is_live() {
     let repo = TempDir::new().unwrap();
     let root = repo.path().to_path_buf();
     init_repo(&root, "base_branch = \"main-v2\"\n");
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
 
     let mut first = Supervisor::new(root.clone(), Config::load(&root).unwrap());
@@ -237,7 +238,7 @@ fn shutdown_interrupts_specialist_with_successor_and_no_specialist_done() {
             script.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director
         .ticket_create("Drain2", "drain test", "ready", None)
@@ -343,7 +344,7 @@ fn interrupted_lead_resumes_native_session_on_next_startup() {
             script.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director
         .ticket_create("Resume", "resume test", "ready", None)
@@ -456,9 +457,9 @@ fn resumed_director_turn_gets_health_check_section() {
             script.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.msg_post("general", "hello director", None, &[])
         .unwrap();
 
@@ -572,7 +573,7 @@ fn interrupted_specialist_resume_successor_resumes_its_session() {
             script.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director
         .ticket_create("SpecResume", "resume test", "ready", None)
@@ -650,7 +651,7 @@ fn ab_spawn_continues_only_the_latest_interrupted_job() {
         &root,
         "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n",
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director.ticket_create("D2", "d2", "ready", None).unwrap();
     director
@@ -751,7 +752,7 @@ fn rejected_resume_gets_exactly_one_fresh_retry_then_one_wake() {
             script.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director
         .ticket_create("Reject", "reject test", "ready", None)
@@ -907,7 +908,7 @@ fn ab_spawn_cli_resumes_timed_out_specialist_with_updated_assignment() {
             script.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director.ticket_create("A", "a", "ready", None).unwrap();
     director.build_start(&ticket.id, Some("acc"), None).unwrap();
@@ -965,10 +966,8 @@ fn ab_spawn_cli_resumes_timed_out_specialist_with_updated_assignment() {
         .unwrap();
 
     // T-31: never inherit the caller's AB_* turn identity.
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
-        cmd.env_remove(k);
-    }
+    // Scrubs AB_*, pins AB_REPO_ROOT and keeps build worktrees in the test repo.
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root);
     let out = cmd
         .current_dir(&root)
         .env("AB_REPO_ROOT", &root)
@@ -1038,7 +1037,7 @@ fn ab_up_subprocess_sigterm_drains_and_exits() {
             script.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director.ticket_create("F", "f", "ready", None).unwrap();
     director
@@ -1064,10 +1063,8 @@ fn ab_up_subprocess_sigterm_drains_and_exits() {
     };
     let before = cursors(&db);
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
-        cmd.env_remove(k);
-    }
+    // Scrubs AB_*, pins AB_REPO_ROOT and keeps build worktrees in the test repo.
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root);
     let mut child = cmd
         .current_dir(&root)
         .env("AB_REPO_ROOT", &root)
@@ -1175,7 +1172,7 @@ fn renewal_failure_kills_active_writer_and_keeps_its_rows() {
             script.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director.ticket_create("W", "w", "ready", None).unwrap();
     director.build_start(&ticket.id, Some("wr"), None).unwrap();
@@ -1287,7 +1284,7 @@ fn ab_up_subprocess_never_leaks_stale_resume_env() {
             script.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director.ticket_create("E", "e", "ready", None).unwrap();
     director.build_start(&ticket.id, Some("env"), None).unwrap();
@@ -1295,10 +1292,8 @@ fn ab_up_subprocess_never_leaks_stale_resume_env() {
         .spawn_specialist("coder", "work", None, Some("env"), false)
         .unwrap();
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
-        cmd.env_remove(k);
-    }
+    // Scrubs AB_*, pins AB_REPO_ROOT and keeps build worktrees in the test repo.
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root);
     let mut child = cmd
         .current_dir(&root)
         .env("AB_REPO_ROOT", &root)
@@ -1361,7 +1356,7 @@ fn ab_up_drain_with_stuck_db_returns_by_the_deadline_keeping_the_lease() {
             script.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director.ticket_create("S", "s", "ready", None).unwrap();
     director
@@ -1372,10 +1367,8 @@ fn ab_up_drain_with_stuck_db_returns_by_the_deadline_keeping_the_lease() {
         .unwrap();
     let db = board_db_path(&root);
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
-        cmd.env_remove(k);
-    }
+    // Scrubs AB_*, pins AB_REPO_ROOT and keeps build worktrees in the test repo.
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root);
     let mut child = cmd
         .current_dir(&root)
         .env("AB_REPO_ROOT", &root)
@@ -1580,7 +1573,7 @@ fn crash_restart_no_overlapping_writer() {
             script.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director.ticket_create("K", "k", "ready", None).unwrap();
     director
@@ -1591,10 +1584,8 @@ fn crash_restart_no_overlapping_writer() {
         .unwrap();
     let db = board_db_path(&root);
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
-        cmd.env_remove(k);
-    }
+    // Scrubs AB_*, pins AB_REPO_ROOT and keeps build worktrees in the test repo.
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root);
     let mut child = cmd
         .current_dir(&root)
         .env("AB_REPO_ROOT", &root)
@@ -1733,7 +1724,7 @@ fn reconcile_repo() -> (TempDir, std::path::PathBuf, String) {
         &root,
         "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd:/bin/true\"\n",
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director.ticket_create("R", "r", "ready", None).unwrap();
     let build = director
@@ -1784,7 +1775,7 @@ fn table_counts(root: &Path) -> (i64, i64, i64) {
 fn assume_dead_cli_refuses_non_director_actors_and_is_a_noop_without_holds() {
     let (_repo, root, build_id) = reconcile_repo();
     // No hold: nothing to do, nothing written or posted.
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     let before = table_counts(&root);
     let res = director
         .build_reconcile_assume_dead(Some("held"), false, "why", Duration::from_secs(1))
@@ -1793,7 +1784,7 @@ fn assume_dead_cli_refuses_non_director_actors_and_is_a_noop_without_holds() {
     assert_eq!(table_counts(&root), before);
     seed_held_turn(&root, &build_id, "trn_h1", "other-host", 4242, Some(1));
     for actor in ["lead:held", "coder:held"] {
-        let svc = Service::for_repo(root.clone(), actor.into(), None).unwrap();
+        let svc = support::service_for_repo(root.clone(), actor.into(), None).unwrap();
         let err = svc
             .build_reconcile_assume_dead(Some("held"), false, "why", Duration::from_secs(1))
             .unwrap_err();
@@ -1807,7 +1798,7 @@ fn assume_dead_cli_queues_without_supervisor_and_next_startup_applies_it() {
     let (_repo, root, build_id) = reconcile_repo();
     // Recorded on another host: Unverifiable (never proven dead), so overridable.
     seed_held_turn(&root, &build_id, "trn_h2", "other-host", 4242, Some(1));
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     let res = user
         .build_reconcile_assume_dead(
             Some("held"),
@@ -1870,10 +1861,8 @@ fn assume_dead_cli_preflight_refuses_live_child_with_exit_3() {
     let host = autobuild::supervisor::lifecycle::SupervisorHolder::current().hostname;
     seed_held_turn(&root, &build_id, "trn_live", &host, pid as i64, start);
     let before = table_counts(&root);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
-        cmd.env_remove(k);
-    }
+    // Scrubs AB_*, pins AB_REPO_ROOT and keeps build worktrees in the test repo.
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root);
     let out = cmd
         .current_dir(&root)
         .env("AB_REPO_ROOT", &root)
@@ -1898,10 +1887,8 @@ fn assume_dead_cli_preflight_refuses_live_child_with_exit_3() {
     assert!(stdout.contains(&format!("live pid {pid}")), "{stdout}");
     assert_eq!(table_counts(&root), before, "no request row, no post");
     // A bare form does not exist.
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
-        cmd.env_remove(k);
-    }
+    // Scrubs AB_*, pins AB_REPO_ROOT and keeps build worktrees in the test repo.
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root);
     let out = cmd
         .current_dir(&root)
         .env("AB_REPO_ROOT", &root)
@@ -1914,10 +1901,8 @@ fn assume_dead_cli_preflight_refuses_live_child_with_exit_3() {
 
 /// Runs the real `ab` binary as `director` in `root` with a clean `AB_*` environment.
 fn ab_cli(root: &Path, args: &[&str]) -> String {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
-        cmd.env_remove(k);
-    }
+    // Scrubs AB_*, pins AB_REPO_ROOT and keeps build worktrees in the test repo.
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
     let out = cmd
         .current_dir(root)
         .env("AB_REPO_ROOT", root)
@@ -2048,7 +2033,7 @@ fn d2_interrupted_job_superseded_by_fresh_that_succeeds_is_never_revived() {
         &root,
         "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n",
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director.ticket_create("D2f", "d2f", "ready", None).unwrap();
     director.build_start(&ticket.id, Some("dfr"), None).unwrap();
@@ -2160,7 +2145,7 @@ fn ab_spawn_resume_precheck_honours_board_runner_overrides() {
             &root,
             "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n",
         );
-        let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+        let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
         director.init(false).unwrap();
         let slug = format!("ovr{i}");
         let ticket = director.ticket_create("Ovr", &slug, "ready", None).unwrap();
@@ -2270,7 +2255,7 @@ fn startup_posts_one_skill_upgrade_notice_and_dedupes_across_restarts() {
     let repo = TempDir::new().unwrap();
     let root = repo.path().to_path_buf();
     init_repo(&root, "base_branch = \"main-v2\"\n");
-    Service::for_repo(root.clone(), "director".into(), None)
+    support::service_for_repo(root.clone(), "director".into(), None)
         .unwrap()
         .init(false)
         .unwrap();
@@ -2409,9 +2394,9 @@ fn resumed_prompt_lists_then_drops_pending_timers(lead: bool) {
         )
     };
     init_repo(&root, &config);
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     let (actor, channel, note) = if lead {
         let ticket = director
             .ticket_create("Timers", "resume timers", "ready", None)
@@ -2489,7 +2474,7 @@ fn resumed_prompt_lists_then_drops_pending_timers(lead: bool) {
 
     // Offline: arm a timer; the next resumed turn hangs so it can be interrupted again.
     fs::write(side.path().join("hang"), "").unwrap();
-    let me = Service::for_repo(root.clone(), actor.into(), None).unwrap();
+    let me = support::service_for_repo(root.clone(), actor.into(), None).unwrap();
     let timer = me.timer_set(3600, note, Some(channel), None).unwrap();
     assert_eq!(timer.target, actor);
     // #1599: the Director's continuation also carries a fresh `## Display Timezone`.

@@ -11,6 +11,8 @@ use tempfile::TempDir;
 
 use autobuild::service::Service;
 
+mod support;
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
@@ -35,7 +37,7 @@ fn ref_exists(dir: &Path, r: &str) -> bool {
 }
 
 fn svc(root: &Path) -> Service {
-    Service::for_repo(root.to_path_buf(), "director".into(), None).unwrap()
+    support::service_for_repo(root.to_path_buf(), "director".into(), None).unwrap()
 }
 
 fn forge_toml(state_dir: &Path) -> String {

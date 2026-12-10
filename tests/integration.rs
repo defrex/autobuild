@@ -88,7 +88,7 @@ commands = ["test -f hello.txt"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     let init = director.init(false).unwrap();
     assert!(Path::new(&init.db_path).exists());
     assert!(init.skills_installed.contains(&"ab-director".to_string()));
@@ -121,7 +121,7 @@ commands = ["test -f hello.txt"]
     );
 
     // Non-director (`lead:add-hello`) cannot approve a merge.
-    let lead = Service::for_repo(
+    let lead = support::service_for_repo(
         root.clone(),
         "lead:add-hello".into(),
         Some("add-hello".into()),
@@ -233,7 +233,7 @@ runner = "cmd:{}"
         ),
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -287,7 +287,7 @@ fn init_skips_info_exclude_when_gitignore_covers_autobuild() {
     let exclude = root.join(".git/info/exclude");
     let before = fs::read_to_string(&exclude).unwrap_or_default();
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     let init = director.init(false).unwrap();
     assert!(
         init.git_excludes_added.is_empty(),
@@ -335,7 +335,7 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     let init = director.init(false).unwrap();
     assert_eq!(init.git_excludes_added, vec!["/.autobuild/".to_string()]);
     assert!(init.claude_skills_synced.contains(&"ab-coder".to_string()));
@@ -461,7 +461,7 @@ runner = "sh:cat >/dev/null"
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director
         .ticket_create("Budget test", "Spec", "ready", None)
@@ -549,7 +549,7 @@ fn review_mark_notifies_director_without_pausing_and_survives_restart() {
     let root = tmp.path().to_path_buf();
     write_config(&root, &review_notice_config(2));
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director
         .ticket_create("Review mark test", "Spec", "ready", None)
@@ -656,7 +656,7 @@ runner = "sh:cat >/dev/null"
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director
         .ticket_create("Timer test", "Spec", "ready", None)
@@ -665,7 +665,7 @@ runner = "sh:cat >/dev/null"
         .build_start(&t.id, Some("timer-check"), None)
         .unwrap();
 
-    let lead = Service::for_repo(
+    let lead = support::service_for_repo(
         root.clone(),
         "lead:timer-check".into(),
         Some("timer-check".into()),
@@ -701,7 +701,7 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -768,7 +768,7 @@ runner = "sh:cat >/dev/null"
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -804,20 +804,21 @@ runner = "sh:cat >/dev/null"
     fs::write(wt1.join("untracked.txt"), "dirty file\n").unwrap();
 
     // Seed queued & running specialist jobs, pending wakes, and timers.
-    let lead1 = Service::for_repo(
+    let lead1 = support::service_for_repo(
         root.clone(),
         "lead:abort-me".into(),
         Some("abort-me".into()),
     )
     .unwrap();
-    let coder1 = Service::for_repo(
+    let coder1 = support::service_for_repo(
         root.clone(),
         "coder:abort-me".into(),
         Some("abort-me".into()),
     )
     .unwrap();
     let lead2 =
-        Service::for_repo(root.clone(), "lead:keep-me".into(), Some("keep-me".into())).unwrap();
+        support::service_for_repo(root.clone(), "lead:keep-me".into(), Some("keep-me".into()))
+            .unwrap();
 
     let queued_job = lead1
         .spawn_specialist("planner", "Draft plan", None, None, false)
@@ -1008,7 +1009,7 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -1117,7 +1118,7 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -1296,8 +1297,8 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -1472,7 +1473,7 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director
         .ticket_create("Dup spawn guard", "Spec", "ready", None)
@@ -1582,7 +1583,7 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -1611,7 +1612,7 @@ commands = ["true"]
     assert!(board.mark_specialist_running(&job.id).unwrap());
 
     // Coder running `ab verify` while running -> 0 lead wakes.
-    let coder = Service::for_repo(
+    let coder = support::service_for_repo(
         root.clone(),
         "coder:verify-wake".into(),
         Some("verify-wake".into()),
@@ -1633,7 +1634,7 @@ commands = ["true"]
         .unwrap();
 
     // Lead itself running `ab verify` -> 0 lead wakes.
-    let lead = Service::for_repo(
+    let lead = support::service_for_repo(
         root.clone(),
         "lead:verify-wake".into(),
         Some("verify-wake".into()),
@@ -1671,9 +1672,9 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
 
     // Director posts alone -> inbox is empty and wait_for times out (does not return empty block).
     director
@@ -1806,7 +1807,7 @@ runner = "cmd:{}"
         ),
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -2026,7 +2027,7 @@ runner = "cmd:{}"
         ),
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let t = director
         .ticket_create("Immediate interrupt test", "Spec", "ready", None)
@@ -2102,7 +2103,7 @@ runner = "sh:cat >/dev/null; echo boom >&2; exit 42"
 "#,
         );
 
-        let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+        let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
         director.init(false).unwrap();
         let t = director
             .ticket_create("Nonzero exit test", "Spec", "ready", None)
@@ -2172,7 +2173,7 @@ runner = "cmd:/nonexistent/autobuild-missing-runner-binary"
 "#,
         );
 
-        let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+        let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
         director.init(false).unwrap();
         let t = director
             .ticket_create("Launch error test", "Spec", "ready", None)
@@ -2272,7 +2273,7 @@ runner = "cmd:{}"
         ),
     );
 
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.init(false).unwrap();
     // Only #intake has an initial unread message; #general starts completely empty.
     user.msg_post("intake", "@director New ticket ready", None, &[])
@@ -2298,7 +2299,7 @@ runner = "cmd:{}"
         intake_latest
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     let inbox = director.inbox(Some("director"), false).unwrap();
     assert!(inbox.unread.is_empty());
     assert!(inbox.pending_wakes.is_empty());
@@ -2420,7 +2421,7 @@ model = "model-v1"
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director
         .ticket_create("Hot reload test", "Verify live reload", "ready", None)
@@ -2531,7 +2532,7 @@ args = ["--lead-flag"]
     director
         .msg_post("build-reload-demo", "@lead run with v2 config", None, &[])
         .unwrap();
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.msg_post("general", "@director wake reactive director", None, &[])
         .unwrap();
     wait_until_idle(&mut sup, 80);
@@ -2630,7 +2631,7 @@ runner = "cmd:{}"
         ),
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director
         .ticket_create("Lease TTL test", "Spec", "ready", None)
@@ -2779,7 +2780,7 @@ runner = "cmd:{}"
 
     write_config(&root, &make_config(2));
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director
         .ticket_create("Concurrency cap test", "Spec", "ready", None)
@@ -2794,7 +2795,7 @@ runner = "cmd:{}"
     wait_until_idle(&mut sup, 60);
 
     // Queue 3 read-only planner jobs (using force=true to allow overlapping same-role jobs).
-    let lead = Service::for_repo(
+    let lead = support::service_for_repo(
         root.clone(),
         "lead:conc-cap".into(),
         Some("conc-cap".into()),
@@ -2890,7 +2891,7 @@ poll_interval_ms = 50
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
 
     let cfg = Config::load(&root).unwrap();
@@ -2904,7 +2905,7 @@ poll_interval_ms = 50
     };
 
     // Post a wake for @director while interactive mode is active; should remain pending.
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.msg_post("general", "@director please check inbox", None, &[])
         .unwrap();
     thread::sleep(Duration::from_millis(200));
@@ -2961,7 +2962,7 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director
         .ticket_create("Code-quoted mentions", "Spec", "ready", None)
@@ -2985,7 +2986,8 @@ commands = ["true"]
     // Self-authored `#build-<slug>` fixture: lead posting to its own build channel triggers
     // neither channel_activity wakes for lead nor default wakes for director.
     let lead =
-        Service::for_repo(root.clone(), lead_actor.clone(), Some(build.slug.clone())).unwrap();
+        support::service_for_repo(root.clone(), lead_actor.clone(), Some(build.slug.clone()))
+            .unwrap();
 
     let quoted_posts = [
         "Inline single ticks: `@director` and `@lead:other`.",
@@ -3152,7 +3154,7 @@ runner = "cmd:{}"
         ),
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director
         .ticket_create("Cross-channel lead test", "Spec", "ready", None)
@@ -3281,7 +3283,7 @@ runner = "cmd:{}"
         ),
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director
         .ticket_create("In-flight directive test", "Spec", "ready", None)
@@ -3443,7 +3445,7 @@ runner = "sh:cat >/dev/null"
 
     write_config(&root, &make_config("interactive"));
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     let ticket = director
         .ticket_create("Director cross-channel test", "Spec", "ready", None)
@@ -3454,7 +3456,8 @@ runner = "sh:cat >/dev/null"
     let build_ch = format!("build-{}", build.slug);
     let lead_actor = format!("lead:{}", build.slug);
     let lead =
-        Service::for_repo(root.clone(), lead_actor.clone(), Some(build.slug.clone())).unwrap();
+        support::service_for_repo(root.clone(), lead_actor.clone(), Some(build.slug.clone()))
+            .unwrap();
 
     // Acknowledge any initial repo-channel activity (e.g., #intake ticket ready notice) so
     // repo channels are completely quiet when testing cross-channel #build-<slug> mentions.
@@ -3553,7 +3556,7 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -3757,7 +3760,7 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -3857,7 +3860,7 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -4027,7 +4030,7 @@ commands = ["true"]
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -4420,9 +4423,9 @@ runner = "sh:cat >/dev/null"
         ),
     );
 
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.init(false).unwrap();
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
 
     let cfg = Config::load(&root).unwrap();
     let mut sup = Supervisor::new(root.clone(), cfg);
@@ -4513,7 +4516,7 @@ commands = [
         ),
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -4683,7 +4686,7 @@ runner = "cmd:{script}"
         ),
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
@@ -4708,7 +4711,8 @@ runner = "cmd:{script}"
         .build_start(&t_child.id, Some("child-1"), Some("ab/parent"))
         .unwrap();
     let child_lead =
-        Service::for_repo(root.clone(), "lead:child-1".into(), Some("child-1".into())).unwrap();
+        support::service_for_repo(root.clone(), "lead:child-1".into(), Some("child-1".into()))
+            .unwrap();
     child_lead
         .spawn_specialist(
             "coder",
@@ -4720,7 +4724,7 @@ runner = "cmd:{script}"
         .unwrap();
 
     // 3. Trigger a reactive `director` wake via a user post in `#general`.
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.msg_post("general", "check director turn environment", None, &[])
         .unwrap();
 
@@ -5491,7 +5495,7 @@ fn init_warns_on_leftover_1x_skills_without_deleting_or_breaking_json() {
 fn ticket_update_transition_to_ready_posts_intake_and_wakes_reactive_director() {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.init(false).unwrap();
 
     // 1. Creating a triage ticket must NOT post to #intake or wake director.
@@ -5562,7 +5566,7 @@ fn ticket_update_transition_to_ready_posts_intake_and_wakes_reactive_director() 
     assert_eq!(board.list_pending_wakes(Some("director")).unwrap().len(), 2);
 
     // 5. Director-authored triage -> ready posts to #intake for auditability without self-waking.
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     let t3 = director
         .ticket_create("Director groomed", "Spec 3", "triage", None)
         .unwrap();
@@ -5626,7 +5630,7 @@ fn non_local_ticket_source_fails_closed_on_writes_and_allows_reads() {
                 "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"{source}\"\ncommand = [\"{missing_bin_str}\"]\n"
             ),
         );
-        let svc = Service::for_repo(sub_root.clone(), "director".into(), None).unwrap();
+        let svc = support::service_for_repo(sub_root.clone(), "director".into(), None).unwrap();
         svc.init(false).unwrap();
 
         // Seed a mirrored ticket directly into the Board mirror table.
@@ -5710,7 +5714,7 @@ intake_wake = true
 commands = ["true"]
 "#,
     );
-    let svc = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     svc.init(false).unwrap();
 
     // 1. create_labels union preserves caller label casing first; create_assignee applies when omitted.
@@ -5857,7 +5861,7 @@ intake_wake = false
 commands = ["true"]
 "#,
     );
-    let svc_no_wake = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let svc_no_wake = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     let mut board = svc_no_wake.open_board().unwrap();
     let wake_ids: Vec<i64> = board
         .list_pending_wakes(Some("director"))
@@ -5905,7 +5909,7 @@ commands = ["true"]
     fs::write(root.join(".gitignore"), ".autobuild/\n.agents/\n.claude/\n").unwrap();
     run_git(&root, &["add", "autobuild.toml", ".gitignore"]);
     run_git(&root, &["commit", "-m", "Commit autobuild config"]);
-    let dir_svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let dir_svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     let t_up = dir_svc
         .ticket_create("Upstream task", "Spec", "ready", None)
         .unwrap();
@@ -6012,9 +6016,9 @@ commands = ["true"]
 fn build_start_warns_on_icebox_and_blocked_tickets_and_status_excludes_icebox() {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
-    let init_svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let init_svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     init_svc.init(false).unwrap();
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
 
     let blocker = svc
         .ticket_create("Open blocker", "Spec", "ready", None)
@@ -6079,7 +6083,7 @@ fn build_start_refuses_unresolved_blockers_without_side_effects() {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
     write_config(&root, "base_branch = \"main-v2\"\n");
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     svc.init(false).unwrap();
 
     let t1 = svc
@@ -6114,7 +6118,12 @@ fn build_start_refuses_unresolved_blockers_without_side_effects() {
     );
 
     // No worktree, branch, lease, build row or channel; the ticket stays `ready`.
-    assert!(!root.join(".autobuild/worktrees/dependent").exists());
+    assert!(
+        !svc.build_worktrees_root()
+            .unwrap()
+            .join("dependent")
+            .exists()
+    );
     let branches = Command::new("git")
         .current_dir(&root)
         .args(["branch", "--list", "ab/dependent"])
@@ -6540,7 +6549,9 @@ fn worktree_commands_read_main_checkout_local_toml() {
     run_git(&root, &["commit", "-m", "ab init"]);
     assert_eq!(git_porcelain(&root), "", "baseline must be clean");
 
-    let worktree = root.join(".autobuild/worktrees/x");
+    // Build worktrees live outside the checkout (runtime.md §3).
+    let outside = TempDir::new().unwrap();
+    let worktree = fs::canonicalize(outside.path()).unwrap().join("x");
     run_git(
         &root,
         &["worktree", "add", "-b", "ab/x", worktree.to_str().unwrap()],

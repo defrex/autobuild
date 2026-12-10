@@ -246,7 +246,9 @@ commands = ["true"]
         ),
     )
     .unwrap();
-    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let svc = Service::for_repo(root.clone(), "director".into(), None)
+        .unwrap()
+        .with_state_home(root.join(".autobuild/test-state"));
     svc.init(false).unwrap();
     let log = Arc::new(SupervisorLogBuffer::new(2000));
     let sink = SupervisorLogSink::buffered(log.clone(), root.join("supervisor-test.log"));

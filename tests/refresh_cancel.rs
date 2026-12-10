@@ -25,7 +25,8 @@ use autobuild::board::finalize::{
 };
 use autobuild::config::board_db_path;
 use autobuild::finalize::{CliGate, FinalizeCtx, FinalizeEnv, RunStatus, run_finalization};
-use autobuild::service::Service;
+
+mod support;
 
 const LOCAL_TOML: &str = "base_branch = \"main\"\n[verify]\ncommands = [\"true\"]\n";
 
@@ -192,7 +193,7 @@ fn fixture() -> Fx {
         &["clone", "-q", bare.to_str().unwrap(), "pusher"],
     );
     fs::write(root.join("autobuild.toml"), LOCAL_TOML).unwrap();
-    let d = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let d = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     d.init(false).unwrap();
     let t = d.ticket_create("Feature", "Body", "ready", None).unwrap();
     d.build_start(&t.id, Some("feat"), None).unwrap();

@@ -13,7 +13,6 @@ use autobuild::runner::{
     AGY_PROMPT_INLINE_MAX_BYTES, PROMPT_MESSAGES_MAX_BYTES, TurnRequest, compose_specialist_prompt,
     run_headless_turn,
 };
-use autobuild::service::Service;
 use autobuild::supervisor::Supervisor;
 
 mod support;
@@ -108,7 +107,7 @@ poll_interval_ms = 50
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit skills"]);
@@ -320,7 +319,7 @@ runner = "codex"
 "#,
     );
 
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit skills"]);
@@ -563,7 +562,7 @@ runner = "sh:cat > '{}'"
             capture.display()
         ),
     );
-    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
     stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit skills"]);

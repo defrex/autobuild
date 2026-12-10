@@ -11,7 +11,6 @@ use autobuild::board::Board;
 use autobuild::board::lifecycle::SUPERVISOR_LEASE;
 use autobuild::board::restart::{RESTART_REQUEST_KEY, SUPERVISOR_RUNTIME_KEY};
 use autobuild::config::{Config, board_db_path};
-use autobuild::service::Service;
 use autobuild::supervisor::Supervisor;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -234,7 +233,7 @@ fn fresh_director_prompt_carries_restart_ready() {
     )
     .unwrap();
     drop(b);
-    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.msg_post("general", "status?", None, &[]).unwrap();
     let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
     let deadline = Instant::now() + Duration::from_secs(20);

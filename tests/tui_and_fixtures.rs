@@ -91,6 +91,8 @@ where
     let canonical_dir = fs::canonicalize(workdir).expect("canonicalize workdir");
     let mut cmd = support::sanitized_command_from_env(ab_bin(), parent_env);
     cmd.env("AB_NO_UPDATE_CHECK", "1");
+    // Never resolves the user's real state home (build worktree root, runtime.md §3).
+    cmd.env("XDG_STATE_HOME", support::test_state_home(&canonical_dir));
     let parent_path: Option<OsString> = cmd
         .get_envs()
         .find(|(k, _)| *k == OsStr::new("PATH"))
