@@ -235,6 +235,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Download release tarballs
         uses: actions/download-artifact@v4
         with:
@@ -278,31 +288,13 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
-          NPM_TAG: ${{ needs.prepare.outputs.npm_tag }}
         run: |
           set -euo pipefail
+          git fetch --tags --force origin
           NOTES_FILE="$(mktemp)"
           trap 'rm -f "${NOTES_FILE}"' EXIT
-          cat > "${NOTES_FILE}" <<EOF
-          ## Autobuild ${TAG}
-
-          ### Install via npm / Bun / pnpm (zero postinstall scripts)
-          \`\`\`bash
-          bun add -D @defrex/autobuild@${NPM_TAG}
-          # or pin this exact release:
-          npm i -D @defrex/autobuild@${VERSION}
-          \`\`\`
-
-          ### Install via cargo-binstall
-          \`\`\`bash
-          cargo binstall --git https://github.com/defrex/autobuild autobuild@${VERSION}
-          \`\`\`
-
-          ### Verify standalone tarball checksums
-          \`\`\`bash
-          sha256sum -c SHA256SUMS.txt
-          \`\`\`
-          EOF
+          node scripts/release.mjs --render-notes "${TAG}" --repo "${GH_REPO}" > "${NOTES_FILE}"
+          cat "${NOTES_FILE}"
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists; uploading assets with --clobber..."

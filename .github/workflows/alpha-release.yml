@@ -400,7 +400,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
-          NPM_TAG: ${{ needs.prepare.outputs.npm_tag }}
           PREV_ALPHA_TAG: ${{ needs.prepare.outputs.prev_alpha_tag }}
           TARGET_SHA: ${{ github.sha }}
         run: |
@@ -409,43 +408,12 @@ jobs:
           NOTES_FILE="$(mktemp)"
           trap 'rm -f "${NOTES_FILE}"' EXIT
 
-          SHORT_SHA="$(git rev-parse --short "${TARGET_SHA}")"
+          RENDER_ARGS=(--render-notes "${TAG}" --target "${TARGET_SHA}" --repo "${GH_REPO}")
           if [[ -n "${PREV_ALPHA_TAG}" ]]; then
-            CHANGES="$(git log --first-parent --max-count=50 --pretty=format:'- %s (%h)' "${PREV_ALPHA_TAG}..${TARGET_SHA}")"
-            if [[ -z "${CHANGES}" ]]; then
-              CHANGES="- Manual alpha release (no new commits since ${PREV_ALPHA_TAG})"
-            fi
-            CHANGES_HEADING="### Changes since ${PREV_ALPHA_TAG}"
-          else
-            CHANGES="$(git log --first-parent --max-count=20 --pretty=format:'- %s (%h)' "${TARGET_SHA}")"
-            CHANGES_HEADING="### Recent commits"
+            RENDER_ARGS+=(--prev-tag "${PREV_ALPHA_TAG}")
           fi
-
-          cat > "${NOTES_FILE}" <<EOF
-          ## Autobuild ${TAG}
-
-          Automated alpha build from \`main\` (\`${SHORT_SHA}\`).
-
-          ${CHANGES_HEADING}
-          ${CHANGES}
-
-          ### Install via npm / Bun / pnpm (zero postinstall scripts)
-          \`\`\`bash
-          bun add -D @defrex/autobuild@${NPM_TAG}
-          # or pin this exact release:
-          npm i -D @defrex/autobuild@${VERSION}
-          \`\`\`
-
-          ### Install via cargo-binstall
-          \`\`\`bash
-          cargo binstall --git https://github.com/defrex/autobuild autobuild@${VERSION}
-          \`\`\`
-
-          ### Verify standalone tarball checksums
-          \`\`\`bash
-          sha256sum -c SHA256SUMS.txt
-          \`\`\`
-          EOF
+          node scripts/release.mjs "${RENDER_ARGS[@]}" > "${NOTES_FILE}"
+          cat "${NOTES_FILE}"
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists; uploading assets with --clobber..."

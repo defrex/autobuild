@@ -14,7 +14,7 @@ This repository ships Autobuild 2.0 as a single self-contained Rust binary (`ab`
 ### Key Files
 - `Cargo.toml` — Single version source of truth (`[package].version`), `[profile.release]` (`lto = "thin"`, `strip = true`, `codegen-units = 1`), and `[package.metadata.binstall]` metadata.
 - `npm/autobuild/` — Wrapper package template (`@defrex/autobuild`) containing `bin/ab.js` (Node/Bun launcher resolving the matching platform binary via `require.resolve`), `package.json`, and `README.md`.
-- `scripts/release.mjs` — Cuts a release locally: validates SemVer and clean branch (`main` by default), updates `Cargo.toml` + `Cargo.lock` + `npm/autobuild/package.json`, commits `release: v<version>` (skipped if manifests already match), creates annotated tag `v<version>`, and optionally runs `git push --atomic origin <branch> v<version>`. Also provides `--next-alpha-version [--check-npm]` and `--stamp-version <version>` for automated alpha CI builds.
+- `scripts/release.mjs` — Cuts a release locally: validates SemVer and clean branch (`main` by default), updates `Cargo.toml` + `Cargo.lock` + `npm/autobuild/package.json`, commits `release: v<version>` (skipped if manifests already match), creates annotated tag `v<version>` (storing curated release notes from `--notes-file`), and optionally runs `git push --atomic origin <branch> v<version>`. Also provides `--next-alpha-version [--check-npm]`, `--stamp-version <version>`, `--previous-tag <ver|tag>`, and `--render-notes <tag>` for CI release notes rendering.
 - `scripts/stage-npm-packages.mjs` — Stages publish-ready directories for the 4 platform packages + `@defrex/autobuild` wrapper with exact pinned versions and `0755` binary permissions.
 - `.github/workflows/release.yml` — Triggered on tag pushes matching `v2.*` (plus dry-run checks on `main` pushes/PRs touching release files and `workflow_dispatch`).
 - `.github/workflows/alpha-release.yml` — Automated `alpha` channel releases from `main` on product/packaging changes with a 5-minute trailing-edge debounce, single-flight concurrency coalescing, ephemeral version stamping (no bot commits to `main`), GitHub Release pruning (keeps latest 5 alpha releases while preserving git tags and immutable npm packages), and manual `workflow_dispatch`.
@@ -30,7 +30,7 @@ This repository ships Autobuild 2.0 as a single self-contained Rust binary (`ab`
    - `x86_64-apple-darwin` on `macos-15` (cross-compiled) → `@defrex/autobuild-darwin-x64`
    - `x86_64-unknown-linux-musl` on `ubuntu-24.04` (static musl) → `@defrex/autobuild-linux-x64`
    - `aarch64-unknown-linux-musl` on `ubuntu-24.04-arm` (static musl) → `@defrex/autobuild-linux-arm64`
-3. **`create-release`**: Packages `autobuild-v<version>-<target>.tar.gz` + `SHA256SUMS.txt` and publishes the GitHub Release.
+3. **`create-release`**: Packages `autobuild-v<version>-<target>.tar.gz` + `SHA256SUMS.txt`, renders human-readable release notes via `node scripts/release.mjs --render-notes <tag>` (preferring curated notes stored in the annotated git tag, with a concise fallback if omitted), and publishes the GitHub Release.
 4. **`publish-npm`**: Extracts binaries, runs `scripts/stage-npm-packages.mjs`, verifies `npm pack --dry-run` and runs a real `node bin/ab.js --version` smoke test, then publishes all 4 platform packages **first** and `@defrex/autobuild` **last** with `--access public --tag <next|latest> --provenance`. Each publish uses `publish_if_missing`, so retries after a partial publish are idempotent.
 
 ### Automated Alpha Channel (`.github/workflows/alpha-release.yml`)
@@ -91,34 +91,60 @@ npm restricts bypass-2FA publishing tokens starting **January 2027**. Now that `
   cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
   ```
 
-### 2. Dry-run the version bump & tag
-Pick the next SemVer version (e.g. `2.0.0-beta.4` for `beta`, `2.0.0-rc.1` for `next`, or `2.0.0` for `latest`; `alpha` releases are normally cut automatically by `alpha-release.yml`) and preview:
+### 2. Write human-usable release notes
+GitHub Release notes are rendered **directly inside Mission Control's `Autobuild Update` modal** right above the `[Upgrade]` button (as well as on GitHub Releases). Write them for someone deciding whether to click Upgrade, not as a commit dump.
+
+Find the previous release on the same track and review what changed since then:
 ```bash
-node scripts/release.mjs <version> --dry-run
+PREV_TAG="$(node scripts/release.mjs --previous-tag <version>)"
+git log --first-parent --no-merges "${PREV_TAG}..HEAD" --oneline
+```
+Read the relevant PR descriptions, commit bodies, or updated docs when commit titles aren't enough to explain the user-facing impact, then draft a short Markdown file (e.g. `/tmp/release-notes-v<version>.md`) following these rules:
+
+- **Focus on user experience:** Highlight what changes how someone uses Autobuild — Mission Control UI, CLI commands, agent/runner behavior, skill updates, config defaults, or migration steps. Skip internal refactors, `Repo:`-only config tweaks, test-only changes, and version bumps.
+- **High-level prose, not a long bulleted changelog:** Prefer 1–3 concise, scannable paragraphs grouped by theme. Avoid long commit-by-commit or PR-by-PR bullet lists.
+- **No install instructions or redundant version header:** Do not include `bun add`, `npm i`, `cargo binstall`, or `sha256sum` commands, and do not start with `## Autobuild v<version>` — the modal title and `[Upgrade]` button already handle both.
+- **Link to the full diff:** End with `[Full changelog](https://github.com/defrex/autobuild/compare/<prev-tag>...v<version>)` (or omit it and `release.yml`'s `--render-notes` step will append it automatically).
+
+Example tone and length:
+```markdown
+Mission Control now streams live `@agent` activity as it happens, including summarized tool calls for Claude runs so you can follow specialist progress without opening raw logs.
+
+Repository setup and workspace hygiene got a major cleanup: `ab init` is lighter and agent-driven, `ab doctor` replaces `ab init --validate` for diagnosing setup issues, and build worktrees now live outside your checkout under the XDG state directory.
+
+You can also move tickets across repositories with `ab ticket export` / `ab ticket import`, plug in custom agent runners via the new runner adapter contract, and rely on the simplified `"autobuild"` default GitHub label (with a warning if your repo still uses `autobuild:doing`).
+
+[Full changelog](https://github.com/defrex/autobuild/compare/v2.0.0-beta.4...v2.0.0-beta.5)
 ```
 
-### 3. Cut, tag, and push atomically
+### 3. Dry-run the version bump & tag
+Pick the next SemVer version (e.g. `2.0.0-beta.6` for `beta`, `2.0.0-rc.1` for `next`, or `2.0.0` for `latest`; `alpha` releases are normally cut automatically by `alpha-release.yml`) and preview:
 ```bash
-node scripts/release.mjs <version> --push
+node scripts/release.mjs <version> --notes-file /tmp/release-notes-v<version>.md --dry-run
 ```
-This updates `Cargo.toml`, `Cargo.lock`, and `npm/autobuild/package.json` (if changed), commits `release: v<version>`, creates annotated tag `v<version>`, and pushes `main` + `v<version>` atomically to `origin`.
 
-### 4. Watch the GitHub Actions Release workflow
+### 4. Cut, tag, and push atomically
+```bash
+node scripts/release.mjs <version> --notes-file /tmp/release-notes-v<version>.md --push
+```
+This updates `Cargo.toml`, `Cargo.lock`, and `npm/autobuild/package.json` (if changed), commits `release: v<version>`, creates an annotated tag `v<version>` carrying the release notes (no extra changelog file committed to `main`), and pushes `main` + `v<version>` atomically to `origin`.
+
+### 5. Watch the GitHub Actions Release workflow
 ```bash
 gh run list --repo defrex/autobuild --limit 3
 gh run watch <run-id> --repo defrex/autobuild --exit-status
 ```
 Wait until all jobs succeed (`Prepare release metadata`, all 4 `Build binary` jobs, `Create GitHub Release`, and `Stage and publish npm packages`).
 
-### 5. Verify published artifacts
+### 6. Verify published artifacts
 ```bash
 gh release view v<version> --repo defrex/autobuild
 npm dist-tag ls @defrex/autobuild
 npm view @defrex/autobuild@<version> version optionalDependencies
 ```
-*(Note: npm's CDN can take 1–2 minutes after `npm publish` returns before `npm dist-tag ls` reflects the new version.)*
+Confirm the GitHub Release body reads cleanly for the Mission Control Update modal (and if needed, tweak it directly via `gh release edit v<version> --notes-file ...`). *(Note: npm's CDN can take 1–2 minutes after `npm publish` returns before `npm dist-tag ls` reflects the new version.)*
 
-### 6. Updating consuming JavaScript projects
+### 7. Updating consuming JavaScript projects
 In any consuming JS/TS repo:
 ```bash
 bun add -D @defrex/autobuild@<version>   # or @defrex/autobuild@next

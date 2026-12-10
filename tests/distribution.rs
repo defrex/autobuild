@@ -557,15 +557,38 @@ fn static_manifests_adr_and_workflow_contract() {
         "release.yml must use explicit release notes rather than --generate-notes"
     );
     assert!(
-        wf.contains(
-            "cargo binstall --git https://github.com/defrex/autobuild autobuild@${VERSION}"
-        ),
-        "release.yml binstall command must pass --git https://github.com/defrex/autobuild"
+        wf.contains("node scripts/release.mjs --render-notes \"${TAG}\""),
+        "release.yml must render human-readable release notes via scripts/release.mjs --render-notes"
     );
+    for forbidden_boilerplate in [
+        "Install via npm",
+        "Install via cargo-binstall",
+        "Verify standalone tarball checksums",
+        "cargo binstall autobuild@",
+    ] {
+        assert!(
+            !wf.contains(forbidden_boilerplate),
+            "release.yml must not embed install boilerplate `{forbidden_boilerplate}` in release notes"
+        );
+    }
+
+    let alpha_wf = fs::read_to_string(root.join(".github/workflows/alpha-release.yml"))
+        .expect("read .github/workflows/alpha-release.yml");
     assert!(
-        !wf.contains("cargo binstall autobuild@"),
-        "release.yml must not use bare `cargo binstall autobuild@` (resolves to unrelated crates.io crate)"
+        alpha_wf.contains("node scripts/release.mjs \"${RENDER_ARGS[@]}\""),
+        "alpha-release.yml must render release notes via scripts/release.mjs --render-notes"
     );
+    for forbidden_boilerplate in [
+        "Install via npm",
+        "Install via cargo-binstall",
+        "Verify standalone tarball checksums",
+        "cargo binstall autobuild@",
+    ] {
+        assert!(
+            !alpha_wf.contains(forbidden_boilerplate),
+            "alpha-release.yml must not embed install boilerplate `{forbidden_boilerplate}` in release notes"
+        );
+    }
     assert!(wf.contains("registry-url: \"https://registry.npmjs.org\""));
     assert!(wf.contains("NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}"));
     assert!(wf.contains("npm view"));
@@ -1475,6 +1498,278 @@ fn release_script_dry_run_guards_and_full_cut() {
     .trim()
     .to_string();
     assert_eq!(nodiff_tag_type, "tag");
+}
+
+#[test]
+fn release_script_notes_file_previous_tag_and_render_notes() {
+    let release_script = repo_root().join("scripts/release.mjs");
+    let tmp = create_isolated_release_repo("2.0.0-beta.1");
+    let repo = tmp.path();
+
+    // Seed an earlier major tag (v1.24.0) and a beta.1 tag on the initial commit.
+    assert_ok(
+        &isolated_git(repo)
+            .args(["tag", "-a", "v1.24.0", "-m", "Release v1.24.0"])
+            .output()
+            .expect("tag v1.24.0"),
+        "tag v1.24.0",
+    );
+    assert_ok(
+        &isolated_git(repo)
+            .args(["tag", "-a", "v2.0.0-beta.1", "-m", "Release v2.0.0-beta.1"])
+            .output()
+            .expect("tag v2.0.0-beta.1"),
+        "tag v2.0.0-beta.1",
+    );
+
+    // Add an alpha commit + lightweight alpha tag (mimics GitHub Releases alpha tags),
+    // plus repo/docs commits and multiple product commits.
+    let commit_file = |name: &str, content: &str, msg: &str| {
+        fs::write(repo.join(name), content).expect("write commit file");
+        assert_ok(
+            &isolated_git(repo)
+                .args(["add", name])
+                .output()
+                .expect("git add"),
+            "git add",
+        );
+        assert_ok(
+            &isolated_git(repo)
+                .args(["commit", "-m", msg])
+                .output()
+                .expect("git commit"),
+            "git commit",
+        );
+    };
+
+    commit_file(
+        "a.txt",
+        "1\n",
+        "Product: live agent stream summaries (#101)",
+    );
+    assert_ok(
+        &isolated_git(repo)
+            .args(["tag", "v2.0.0-alpha.1"])
+            .output()
+            .expect("lightweight tag v2.0.0-alpha.1"),
+        "tag v2.0.0-alpha.1",
+    );
+    commit_file("b.txt", "2\n", "Repo: tweak internal runner config");
+    commit_file("c.txt", "3\n", "docs: update design notes");
+    commit_file("d.txt", "4\n", "Product: add ab doctor diagnostics (#102)");
+    commit_file(
+        "e.txt",
+        "5\n",
+        "Product: portable ab ticket export and import (#103)",
+    );
+    commit_file(
+        "f.txt",
+        "6\n",
+        "Product: custom runner adapter contract (#104)",
+    );
+
+    // 1. --previous-tag is track-aware and major-scoped
+    let prev_beta = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["--previous-tag", "2.0.0-beta.2", "--repo-dir"])
+        .arg(repo)
+        .output()
+        .expect("--previous-tag beta.2");
+    assert_ok(&prev_beta, "--previous-tag beta.2");
+    assert_eq!(
+        String::from_utf8_lossy(&prev_beta.stdout).trim(),
+        "v2.0.0-beta.1",
+        "beta track should compare against previous beta, skipping alpha tags"
+    );
+
+    let prev_alpha = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["--previous-tag", "2.0.0-alpha.2", "--repo-dir"])
+        .arg(repo)
+        .output()
+        .expect("--previous-tag alpha.2");
+    assert_ok(&prev_alpha, "--previous-tag alpha.2");
+    assert_eq!(
+        String::from_utf8_lossy(&prev_alpha.stdout).trim(),
+        "v2.0.0-alpha.1"
+    );
+
+    let prev_stable = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["--previous-tag", "2.0.0", "--repo-dir"])
+        .arg(repo)
+        .output()
+        .expect("--previous-tag 2.0.0");
+    assert_ok(&prev_stable, "--previous-tag 2.0.0");
+    assert_eq!(
+        String::from_utf8_lossy(&prev_stable.stdout).trim(),
+        "",
+        "first 2.0 stable release should not compare against v1.24.0"
+    );
+
+    // 2. Empty and missing --notes-file are rejected
+    let notes_dir = TempDir::new().expect("notes tempdir");
+    let empty_notes = notes_dir.path().join("empty.md");
+    fs::write(&empty_notes, "   \n\n").expect("write empty notes");
+    let empty_out = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["2.0.0-beta.2", "--dry-run", "--notes-file"])
+        .arg(&empty_notes)
+        .arg("--repo-dir")
+        .arg(repo)
+        .output()
+        .expect("empty --notes-file");
+    assert!(!empty_out.status.success(), "empty --notes-file must fail");
+
+    let missing_out = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["2.0.0-beta.2", "--dry-run", "--notes-file"])
+        .arg(notes_dir.path().join("missing.md"))
+        .arg("--repo-dir")
+        .arg(repo)
+        .output()
+        .expect("missing --notes-file");
+    assert!(
+        !missing_out.status.success(),
+        "missing --notes-file must fail"
+    );
+
+    // 3. Curated notes stored in annotated tag and rendered with compare footer
+    let curated_path = notes_dir.path().join("beta2.md");
+    let curated_text = "Mission Control now summarizes live agent tool calls as they happen.\n\nSetup is cleaner too: `ab doctor` diagnoses repo issues and tickets can move across repos with `ab ticket export` and `ab ticket import`.";
+    fs::write(&curated_path, format!("{curated_text}\n")).expect("write curated notes");
+
+    let dry_out = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["2.0.0-beta.2", "--dry-run", "--notes-file"])
+        .arg(&curated_path)
+        .arg("--repo-dir")
+        .arg(repo)
+        .output()
+        .expect("dry-run with --notes-file");
+    assert_ok(&dry_out, "dry-run with --notes-file");
+    let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(dry_stdout.contains("git tag -a v2.0.0-beta.2 -F "));
+    assert!(dry_stdout.contains("Mission Control now summarizes live agent tool calls"));
+
+    let cut_out = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["2.0.0-beta.2", "--notes-file"])
+        .arg(&curated_path)
+        .arg("--repo-dir")
+        .arg(repo)
+        .output()
+        .expect("cut 2.0.0-beta.2 with --notes-file");
+    assert_ok(&cut_out, "cut 2.0.0-beta.2 with --notes-file");
+
+    let rendered = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["--render-notes", "v2.0.0-beta.2", "--repo-dir"])
+        .arg(repo)
+        .output()
+        .expect("--render-notes v2.0.0-beta.2");
+    assert_ok(&rendered, "--render-notes v2.0.0-beta.2");
+    let rendered_str = String::from_utf8_lossy(&rendered.stdout);
+    assert_eq!(
+        rendered_str,
+        format!(
+            "{curated_text}\n\n[Full changelog](https://github.com/defrex/autobuild/compare/v2.0.0-beta.1...v2.0.0-beta.2)\n"
+        )
+    );
+
+    // 4. Curated notes that already include a compare link are not duplicated
+    let custom_link_path = notes_dir.path().join("beta3.md");
+    let custom_link_text = "Faster startup and cleaner status output.\n\nSee [every change](https://github.com/defrex/autobuild/compare/v2.0.0-beta.2...v2.0.0-beta.3).";
+    fs::write(&custom_link_path, format!("{custom_link_text}\n")).expect("write custom link notes");
+    let cut_beta3 = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["2.0.0-beta.3", "--notes-file"])
+        .arg(&custom_link_path)
+        .arg("--repo-dir")
+        .arg(repo)
+        .output()
+        .expect("cut 2.0.0-beta.3");
+    assert_ok(&cut_beta3, "cut 2.0.0-beta.3");
+    let rendered_beta3 = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["--render-notes", "v2.0.0-beta.3", "--repo-dir"])
+        .arg(repo)
+        .output()
+        .expect("--render-notes v2.0.0-beta.3");
+    assert_ok(&rendered_beta3, "--render-notes v2.0.0-beta.3");
+    assert_eq!(
+        String::from_utf8_lossy(&rendered_beta3.stdout),
+        format!("{custom_link_text}\n")
+    );
+
+    // 5. Fallback for automated alpha releases (untagged --target + --prev-tag):
+    // single product commit renders as clean prose without bullets or install commands,
+    // and multi-commit fallback caps highlights and excludes Repo:/docs: commits.
+    let single_alpha_commit = String::from_utf8_lossy(
+        &isolated_git(repo)
+            .args(["rev-parse", "v2.0.0-alpha.1"])
+            .output()
+            .expect("rev-parse alpha.1")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let rendered_single_alpha = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args([
+            "--render-notes",
+            "v2.0.0-alpha.1",
+            "--prev-tag",
+            "v2.0.0-beta.1",
+            "--target",
+            &single_alpha_commit,
+            "--repo-dir",
+        ])
+        .arg(repo)
+        .output()
+        .expect("--render-notes single alpha");
+    assert_ok(&rendered_single_alpha, "--render-notes single alpha");
+    assert_eq!(
+        String::from_utf8_lossy(&rendered_single_alpha.stdout),
+        "Live agent stream summaries.\n\n[Full changelog](https://github.com/defrex/autobuild/compare/v2.0.0-beta.1...v2.0.0-alpha.1)\n"
+    );
+
+    // Multi-commit fallback: 4 product commits since beta.1 (plus Repo:/docs: filtered out)
+    // should cap at 3 highlights + "plus 1 more change" and omit Repo:/docs: entries.
+    let rendered_multi_alpha = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args([
+            "--render-notes",
+            "v2.0.0-alpha.2",
+            "--prev-tag",
+            "v2.0.0-beta.1",
+            "--target",
+            "HEAD",
+            "--repo-dir",
+        ])
+        .arg(repo)
+        .output()
+        .expect("--render-notes multi alpha");
+    assert_ok(&rendered_multi_alpha, "--render-notes multi alpha");
+    let multi_str = String::from_utf8_lossy(&rendered_multi_alpha.stdout);
+    assert!(
+        multi_str.contains("plus 1 more change in the full changelog"),
+        "expected capped highlights summary: {multi_str}"
+    );
+    assert!(
+        !multi_str.contains("tweak internal runner config") && !multi_str.contains("design notes"),
+        "Repo:/docs: commits must be excluded from user-facing fallback notes: {multi_str}"
+    );
+    assert!(
+        multi_str.contains(
+            "[Full changelog](https://github.com/defrex/autobuild/compare/v2.0.0-beta.1...v2.0.0-alpha.2)"
+        ),
+        "missing compare link: {multi_str}"
+    );
+    assert!(
+        !multi_str.contains("Install via") && !multi_str.contains("SHA256SUMS"),
+        "fallback notes must not include install boilerplate: {multi_str}"
+    );
 }
 
 #[test]
