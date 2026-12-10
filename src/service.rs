@@ -20,9 +20,7 @@ use crate::board::{
     merge_labels_case_insensitive, normalize_channel_id, validate_ticket_kind,
     validate_ticket_priority, validate_ticket_status,
 };
-use crate::config::{
-    self, CONFIG_FILE, Config, artifacts_dir, board_db_path, config_warnings, validate_runner_spec,
-};
+use crate::config::{self, Config, board_db_path, config_warnings, validate_runner_spec};
 use crate::forge::parse_pr_number;
 use crate::git;
 use crate::runner_overrides::{
@@ -101,11 +99,20 @@ pub struct InitResponse {
     /// Patterns appended to the repository's local Git exclude file (`info/exclude`).
     pub git_excludes_added: Vec<String>,
     pub warnings: Vec<String>,
+    /// Why the effective config did not load. `ab init` never fails on it (ADR 022 §1): the
+    /// skills are installed first and the doctor report explains the problem.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
+    /// Repo-relative guide paths for the next step (`ab-guide`'s `SKILL.md`, plus the 1.x
+    /// migration checklist when the repository is `legacy_1x`). Set when the doctor ran.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub guide: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ticket_validation: Option<TicketValidateResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forge_validation: Option<ForgeValidateResponse>,
-    /// The `ab doctor` report (`ab init --validate`, deprecated alias of `ab doctor`).
+    /// The `ab doctor` report (the CLI's `ab init` always runs it; the library [`Service::init`]
+    /// does not).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doctor: Option<crate::doctor::DoctorReport>,
 }
@@ -569,10 +576,10 @@ pub const EXTERNAL_AGENT_ENV_DETECTORS: &[(&str, &str)] = &[
 ];
 
 /// Environment lookup that treats empty values as unset.
-type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+pub(crate) type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// The first detected external agent harness name, if any.
-fn detect_external_agent(env: EnvLookup<'_>) -> Option<&'static str> {
+pub(crate) fn detect_external_agent(env: EnvLookup<'_>) -> Option<&'static str> {
     EXTERNAL_AGENT_ENV_DETECTORS
         .iter()
         .find(|(var, _)| env(var).is_some_and(|v| !v.is_empty()))
@@ -810,107 +817,31 @@ impl Service {
 
     // --- Init ---
 
+    /// The mechanical phase of `ab init` only (no doctor, no network).
     pub fn init(&self, overwrite_skills: bool) -> Result<InitResponse> {
         self.init_with_options(overwrite_skills, false)
     }
 
+    /// [`Self::init`]; with `validate` (the deprecated `ab init --validate`), also runs
+    /// `ab doctor` and fills the legacy `ticket_validation` / `forge_validation` fields.
     pub fn init_with_options(
         &self,
         overwrite_skills: bool,
         validate: bool,
     ) -> Result<InitResponse> {
-        let db_path = board_db_path(&self.repo_root);
-        fs::create_dir_all(artifacts_dir(&self.repo_root))?;
-        let _board = Board::open_and_init(&db_path)?;
-
-        let cfg_path = self.repo_root.join(CONFIG_FILE);
-        let config_created = if !cfg_path.exists() {
-            let branch =
-                git::current_branch(&self.repo_root).unwrap_or_else(|_| "main".to_string());
-            let verify_cmds: Vec<&str> = if self.repo_root.join("Cargo.toml").exists() {
-                vec![
-                    "cargo fmt --check",
-                    "cargo clippy --all-targets -- -D warnings",
-                    "cargo test",
-                ]
-            } else {
-                vec![]
-            };
-            fs::write(&cfg_path, Config::default_toml(&branch, &verify_cmds))?;
-            true
-        } else {
-            false
-        };
-
-        let effective_config = Config::load(&self.repo_root)?;
-        let install = skills::install_skills(
-            &self.repo_root,
-            &skills::SkillDistribution::embedded(),
+        let opts = crate::init::InitOptions {
             overwrite_skills,
-        )?;
-        let skills_installed = install.installed;
-
-        let mut claude_skills_synced = Vec::new();
-        // Install warnings (skipped unsafe paths, unrecorded baselines) come first.
-        let mut warnings = install.warnings;
-        if skills::should_sync_claude_skills(&self.repo_root, &effective_config) {
-            let sync = skills::sync_claude_skills(&self.repo_root, overwrite_skills)?;
-            claude_skills_synced = sync.synced;
-            warnings.extend(sync.warnings);
-        }
-
-        // Keep reserved local state (`.autobuild/`) out of `git add -A` and `git status`. Skill
-        // artifacts are deliberately *not* excluded: ignored files are silently overwritten by
-        // merges, so the merge guard matches them by exact content instead (ADR 014). When Git
-        // already ignores it (e.g. a committed `.gitignore`), nothing is added; if that check
-        // cannot run, the exclude is added as before.
-        let mut git_excludes_added = Vec::new();
-        if git::is_inside_work_tree(&self.repo_root)
-            && git::is_ignored(&self.repo_root, ".autobuild/") != Some(true)
-        {
-            match git::ensure_info_exclude(&self.repo_root, AUTOBUILD_STATE_EXCLUDE) {
-                Ok(true) => git_excludes_added.push(AUTOBUILD_STATE_EXCLUDE.to_string()),
-                Ok(false) => {}
-                Err(err) => warnings.push(format!(
-                    "could not add `{AUTOBUILD_STATE_EXCLUDE}` to the local git exclude file: {err:#}"
-                )),
-            }
-        }
-
-        let legacy_skills_detected = skills::detect_legacy_1x_skills(&self.repo_root)?;
-        if let Some(warning) = skills::format_legacy_1x_skills_warning(&legacy_skills_detected) {
-            warnings.push(warning);
-        }
-
-        // `--validate` (deprecated) runs `ab doctor` after the mechanical steps, keeping the old
-        // `ticket_validation` / `forge_validation` fields for existing scripts.
-        let (ticket_validation, forge_validation, doctor) = if validate {
-            let run =
-                crate::doctor::run(&self.repo_root, &crate::doctor::DoctorEnv::from_process());
-            let ticket_validation = run.ticket_validation.map(|mut v| {
-                let mut warnings = config_warnings(&self.repo_root);
-                warnings.append(&mut v.warnings);
-                v.warnings = warnings;
-                v
-            });
-            (ticket_validation, run.forge_validation, Some(run.report))
-        } else {
-            (None, None, None)
+            validate,
         };
-
-        Ok(InitResponse {
-            repo_root: self.repo_root.display().to_string(),
-            db_path: db_path.display().to_string(),
-            config_created,
-            skills_installed,
-            claude_skills_synced,
-            legacy_skills_detected,
-            git_excludes_added,
-            warnings,
-            ticket_validation,
-            forge_validation,
-            doctor,
-        })
+        if validate {
+            crate::init::run_with_doctor(
+                &self.repo_root,
+                &opts,
+                &crate::doctor::DoctorEnv::from_process(),
+            )
+        } else {
+            crate::init::run_mechanical(&self.repo_root, &opts)
+        }
     }
 
     // --- Skills ---
@@ -930,7 +861,7 @@ impl Service {
             &skills::SkillDistribution::embedded(),
             &self.repo_root,
         )?;
-        if report.wrote_live() && skills::should_sync_claude_skills(&root, &self.config) {
+        if report.wrote_live() && skills::should_sync_claude_skills(&root, Some(&self.config)) {
             match skills::sync_claude_skills(&root, false) {
                 Ok(sync) => report.warnings.extend(sync.warnings),
                 Err(err) => report

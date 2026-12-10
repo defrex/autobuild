@@ -10,7 +10,7 @@ mod adapters;
 mod config;
 mod git;
 pub mod render;
-mod runners;
+pub(crate) mod runners;
 mod skills;
 
 use std::ffi::OsString;

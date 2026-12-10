@@ -887,7 +887,44 @@ An untracked, per-checkout layer for personal settings, merged over `autobuild.t
 
 ## 7. Initialization (`ab init`), Diagnostics (`ab doctor`) & Post-Bootstrap Extensions
 
-- **Agent-driven `ab init` & `ab doctor` (decided, [ADR 022](../decisions/022-agent-driven-init-and-doctor.md)):** `ab init` always runs its mechanical scaffolding first (board DB, starter config when absent, 2.0 skills + pristine baselines, `.claude/skills/ab-*` symlinks, `.git/info/exclude`) without failing on invalid or 1.x `autobuild.toml` / `.autobuild/local.toml`, then delegates health reporting to read-only `ab doctor [--json]` (replacing `ab init --validate`). In agent / non-TTY / `--no-agent` / `--json` mode it prints the structured doctor report so the calling agent can repair or migrate the repo; in an interactive human TTY it probes installed CLIs (`claude`, `codex`, `agy`) and launches a guided setup agent session.
+- **Agent-driven `ab init` & `ab doctor` (implemented, [ADR 022](../decisions/022-agent-driven-init-and-doctor.md)):** `ab init` always runs its mechanical scaffolding first (board DB, starter config when absent, 2.0 skills + pristine baselines, `.claude/skills/ab-*` symlinks, `.git/info/exclude`) without failing on invalid or 1.x `autobuild.toml` / `.autobuild/local.toml`, then delegates health reporting to read-only `ab doctor [--json]` (replacing `ab init --validate`). In agent / non-TTY / `--no-agent` / `--json` mode it prints the structured doctor report so the calling agent can repair or migrate the repo; in an interactive human TTY it probes installed CLIs (`claude`, `codex`, `agy`) and launches a guided setup agent session.
+
+### `ab init` (implemented)
+
+`ab init [--overwrite-skills] [--no-agent] [--validate]` is ADR 022 §1. The CLI handles it before `Service::from_env` (which loads the config), resolving the main checkout with the same inherited-`AB_REPO_ROOT` guard as every command (ADR 012).
+
+- **Mechanical phase** (`init::run_mechanical`), in order:
+  1. Creates `.autobuild/artifacts/` and initializes `.autobuild/board.db` (never `.autobuild/worktrees/`).
+  2. Writes the starter `autobuild.toml` only when no entry exists at that path (`symlink_metadata`, so a dangling symlink is never written through).
+  3. Installs the 9 embedded skills and their baselines (unchanged install rules).
+  4. Loads the effective config. An error is kept as `config_error` and never fails the command.
+  5. Syncs `.claude/skills/ab-*` when `.claude` exists, or when the config loaded and a role uses `claude`.
+  6. Adds `/.autobuild/` to `.git/info/exclude` unless Git already ignores it.
+  7. Scans for leftover 1.x skills (a warning).
+
+  Only I/O failures in steps 1-3 (and the `.claude` sync) are fatal. The library `Service::init` runs this phase only (no doctor, no network).
+- **Doctor:** the CLI then runs `ab doctor` and sets `doctor` plus `guide`: the repo-relative paths that exist among `.agents/skills/ab-guide/SKILL.md` and, for `legacy_1x`, `.agents/skills/ab-guide/references/migrate-1x.md`.
+- **Mode** (first match wins):
+
+  | Input | Mode |
+  |---|---|
+  | `--no-agent`, then `--json`, then `--validate` | agent |
+  | a non-empty external-agent harness variable (ADR 018 detectors, e.g. `CLAUDECODE`, `CODEX_THREAD_ID`) | agent |
+  | a non-empty turn-identity variable: `AB_TURN_ID`, `AB_ROLE`, `AB_ACTOR`, `AB_BUILD` (not `AB_REPO_ROOT`, `AB_NO_UPDATE_CHECK` or the npm wrapper's `AB_NPM_WRAPPER*`) | agent |
+  | stdin or stdout not a terminal | agent |
+  | otherwise | interactive |
+
+- **Agent mode:** human output prints the init lines (warnings on stderr), the doctor report, then `Next:` lines: the migration checklist first for `legacy_1x`, then the guide and "re-run `ab doctor` until it is healthy" (or `Autobuild is healthy; nothing to set up.`). `--json` prints exactly one `InitResponse`.
+- **Interactive mode:** the same output, then:
+  - `healthy`: prints `Autobuild is healthy; nothing to set up.` and launches nothing.
+  - Otherwise it picks a CLI. The configured `[director].runner` comes first when the config loads, it is `claude` / `codex` / `agy`, and it is on `PATH`; then `claude`, `codex`, `agy` in that order.
+  - It runs the CLI in the repository root with inherited stdio and waits for it: `claude <prompt>`, `codex <prompt>` or `agy -i <prompt>`, with no model or args forwarded.
+  - The prompt points at `ab-guide` (and `references/migrate-1x.md` first for `legacy_1x`, noting when `skills.ab_guide_1x` reports the installed guide is still 1.x). It states the goal (`ab doctor` reports `healthy`; explain and confirm each config change; re-run `ab doctor`, and `ab init` after config changes; ask before deleting anything) and carries the rendered report, truncated to 64 KiB.
+  - The session env sets `AB_REPO_ROOT` and a `PATH` with this `ab` first. It removes `AB_ACTOR`, `AB_ROLE`, `AB_TURN_ID`, `AB_BUILD`, `AB_BUILD_BRANCH`, `AB_TARGET_BRANCH`, `AB_RESUME_*`, `AB_MODEL`, `AB_RUNNER` and the `ab up` launch variables, so the setup agent is no role and its posts auto-detect as `external:<cli>` (ADR 018).
+  - While it runs, `ab init` ignores `SIGINT` (the child gets the default back, so Ctrl-C reaches the agent only); `SIGTERM` / `SIGHUP` are untouched.
+  - With no supported CLI on `PATH`, or when the launch fails (a warning), it prints the `Next:` lines and how to proceed.
+- **Exit:** `0` once the mechanical phase succeeds, whatever the doctor state or the session's exit code (the report is the input to setup, not a verdict). `--validate` exits `1` iff the report is not `ok`.
+- **`InitResponse`** (`--json`): `repo_root`, `db_path`, `config_created`, `skills_installed`, `claude_skills_synced`, `legacy_skills_detected`, `git_excludes_added`, `warnings`, plus `config_error` and `guide` (omitted when empty), `doctor`, and, under `--validate` only, `ticket_validation` / `forge_validation`. Config warnings appear once, in the report, never on stderr.
 
 ### `ab doctor` (implemented)
 
@@ -910,7 +947,7 @@ An untracked, per-checkout layer for personal settings, merged over `autobuild.t
 | `git` | `git.base_branch` (local branch, or only `origin/<b>`: `warn` with `git branch --track`, or missing: `error`); `git.state_ignored`; `git.legacy_worktrees` (entries under the legacy in-repo `.autobuild/worktrees/` only; state-home build worktrees are not inspected: active builds' are `info`, others `warn` with `git worktree remove` / `git worktree prune`); `git.stale_branches` (local `ab/*` branches no active build owns: `warn` with `git branch -d`, at most 20 listed) |
 
 - **Read-only:** doctor never opens the Board read-write, migrates, installs or links skills, edits `.git/info/exclude`, or creates directories. Active builds are read only when there are worktree entries or `ab/*` branches to match, through a read-only SQLite connection (`query_only`, a 1 s busy timeout, and `immutable=1` when no `-wal` file exists so no side files appear). Without `board.db` (an unmigrated repository) every leftover is unowned; an unreadable Board downgrades both checks to `info` with no cleanup commands. Adapters receive only `initialize` and `validate`, whose GitHub implementations issue GET requests only. Git commands are `show-ref`, `for-each-ref`, `check-ignore`, `rev-parse` and `worktree list`.
-- **`ab init --validate`** is a deprecated alias: it prints a deprecation notice on stderr, runs `ab init`, then `ab doctor`. `--json` emits one `InitResponse` whose `doctor` field holds the report, keeping `ticket_validation` (config warnings first, `local` for the local source) and `forge_validation` (absent for the local forge); human output prints the init lines, then the report. It exits `1` iff the report is not `ok`. Mechanical-first `ab init` is a follow-up, so `ab init` still fails on a config that does not load.
+- **`ab init --validate`** is a deprecated alias: it prints a deprecation notice on stderr and runs `ab init` in agent mode (which already ends with the doctor report). `--json` emits one `InitResponse` whose `doctor` field holds the report, also keeping `ticket_validation` (config warnings first, `local` for the local source) and `forge_validation` (absent for the local forge); human output prints the init lines, then the report. Like `ab init`, it never fails on a config that does not load; it exits `1` iff the report is not `ok`.
 - **Removed 1.x commands:** `ab upgrade` and `ab dispatch` are not subcommands; invoking them prints what replaces them (`ab skills upgrade` plus your package manager; `ab up`) and exits `2`.
 
 - **Out-of-process ticket adapters (decided):** Specified in [`design/tickets.md`](tickets.md) and [`decisions/008-ticket-adapters.md`](../decisions/008-ticket-adapters.md) (stdio JSON-RPC 2.0 NDJSON bridge with adapter-owned ingestion pushing events to the `ab up` supervisor, starting with `ab-tickets-github`).

@@ -1499,7 +1499,10 @@ pub struct InteractiveLaunchHooks<'a> {
 /// The interactive command line for `runner`. Only `claude`, `codex` and `agy` can host an
 /// interactive Director; the `sh:`/`cmd:` forms (and unparseable specs) are refused before any
 /// process is spawned.
-fn interactive_director_command(runner: &ResolvedRoleRunner, prompt: &str) -> Result<Command> {
+pub(crate) fn interactive_director_command(
+    runner: &ResolvedRoleRunner,
+    prompt: &str,
+) -> Result<Command> {
     let unsupported = || {
         anyhow!(
             "unsupported interactive director runner `{}` (expected `claude`, `codex`, or `agy`)",
@@ -1652,7 +1655,7 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     idx
 }
 
-fn truncate_utf8_with_notice(text: &str, max_bytes: usize, notice: &str) -> String {
+pub(crate) fn truncate_utf8_with_notice(text: &str, max_bytes: usize, notice: &str) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
     }

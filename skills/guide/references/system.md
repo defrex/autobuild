@@ -152,6 +152,7 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 ## Skills and Upgrades
 
 - `ab init` vendors every Autobuild skill into `.agents/skills/ab-<name>/`: the eight role skills and this non-role `ab-guide` skill (with its `references/`).
+  It does so before loading `autobuild.toml`, so a broken or 1.x config never keeps this guide from being installed; it then prints the `ab doctor` report and, in a human terminal, offers a setup agent (see `cli.md`).
 - It records the exact installed bytes as the pristine baseline in `.agents/skills/.ab-pristine/ab-<name>/`.
 - When `.claude` exists or any role uses the `claude` runner, it also links `.claude/skills/ab-<name>` to `../../.agents/skills/ab-<name>`.
 - An existing live file is never overwritten without `--overwrite-skills`, and its baseline is then not recorded.
