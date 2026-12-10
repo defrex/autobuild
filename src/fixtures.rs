@@ -919,11 +919,23 @@ fn populate_showcase(
         "gemini-2.5-pro",
         &[
             r#"{"event":"init","conversation_id":"conv_fix_102_live","init":{"model":"gemini-2.5-pro"}}"#,
-            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","state":"DONE","text":"Inspecting framing state transitions in src/stream.rs before updating tailer."}}"#,
+            // Streamed thinking fragments coalesce into one `[think]` block.
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","state":"ACTIVE","thinking_delta":"Inspecting framing state transitions in src/stream.rs "}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","state":"ACTIVE","thinking_delta":"before updating the tailer: partial `out+` chunks must stay buffered "}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","state":"ACTIVE","thinking_delta":"until their `out|` terminator arrives."}}"#,
             r#"{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"ACTIVE","tool_name":"read_file","tool_info":{"summary":"Read src/stream.rs","parameters":{"path":"src/stream.rs"}}}}"#,
             r#"{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"DONE","tool_name":"read_file","duration_ms":38,"tool_info":{"output":"Loaded 412 lines"}}}"#,
-            r#"{"event":"step_update","step_update":{"step_index":3,"step_type":"agent_response","state":"ACTIVE","text_delta":"Implementing incremental offset reader with partial-line deferral and ring-buffer cap..."}}"#,
-            r#"{"event":"step_update","step_update":{"step_index":3,"step_type":"agent_response","state":"DONE","usage":{"input_tokens":14800,"output_tokens":1120,"cached_tokens":9200,"total_tokens":15920}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":3,"step_type":"tool","state":"ACTIVE","tool_name":"replace_file_content","tool_info":{"parameters":{"TargetFile":"src/tui/data.rs","ReplacementChunks":[{"TargetContent":"for ev in events {\n    self.live_events.push_back(ev);\n}","ReplacementContent":"for ev in events {\n    while self.live_events.len() >= MAX_LIVE_EVENTS {\n        self.live_events.pop_front();\n    }\n    self.live_events.push_back(ev);\n}"},{"TargetContent":"const MAX_LIVE_EVENTS: usize = 100;","ReplacementContent":"const MAX_LIVE_EVENTS: usize = 300;"}]}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":3,"step_type":"tool","state":"DONE","tool_name":"replace_file_content","duration_ms":12,"tool_info":{"output":"Applied 2 chunks"}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":4,"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"cargo test tailer","Cwd":"/repo"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":4,"step_type":"tool","state":"ERROR","tool_name":"run_command","duration_ms":4210,"tool_info":{"error":"running 3 tests\ntest tailer::partial_line ... ok\ntest tailer::ring_cap ... FAILED\n\nfailures:\n---- tailer::ring_cap stdout ----\nassertion `left == right` failed\n  left: 301\n right: 300\n\ntest result: FAILED. 2 passed; 1 failed"}}}"#,
+            // Chunked `text_delta` frames coalesce into one `[text]` block.
+            r#"{"event":"step_update","step_update":{"step_index":5,"step_type":"agent_response","state":"ACTIVE","text_delta":"Implementing incremental offset reader "}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":5,"step_type":"agent_response","state":"ACTIVE","text_delta":"with partial-line deferral and ring-buffer cap. "}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":5,"step_type":"agent_response","state":"ACTIVE","text_delta":"The ring-cap test caught an off-by-one: "}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":5,"step_type":"agent_response","state":"ACTIVE","text_delta":"eviction must run before the push, "}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":5,"step_type":"agent_response","state":"ACTIVE","text_delta":"so the window never exceeds 300 events."}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":5,"step_type":"agent_response","state":"DONE","usage":{"input_tokens":14800,"output_tokens":1120,"cached_tokens":9200,"total_tokens":15920}}}"#,
         ],
         None,
     )?;
@@ -1988,6 +2000,57 @@ struct ExtraRunningSpec<'a> {
     active_note: &'a str,
 }
 
+/// The in-flight transcript of an extra running build, in its runner's own wire format.
+fn extra_live_transcript_lines(idx: usize, spec: &ExtraRunningSpec<'_>) -> Vec<String> {
+    let note = spec.active_note;
+    let model = spec.active_model;
+    match spec.active_runner {
+        // A `claude` `stream-json` turn still in flight (no `result` frame yet): thinking,
+        // text, and `Read` / `Bash` / `Edit` calls answered by `tool_result`s keyed only by
+        // `tool_use_id`, so the TUI recovers their names from the calls.
+        "claude" => vec![
+            format!(
+                r#"{{"type":"system","subtype":"init","session_id":"sess_ex_{idx}","model":"{model}","tools":["Read","Bash","Edit"]}}"#
+            ),
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"msg_1","content":[{{"type":"thinking","thinking":"{note}. Leases live in the Board, so the sweep must skip any worktree with a live lease."}}],"usage":{{"input_tokens":9100,"output_tokens":240,"cache_read_input_tokens":6100}}}}}}"#
+            ),
+            r#"{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"Reading the current worktree helpers first."}]}}"#.to_string(),
+            r#"{"type":"assistant","message":{"id":"msg_3","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"src/worktree.rs","offset":120,"limit":40}}]}}"#.to_string(),
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"120  pub fn prune_worktrees(repo: &Path) -> Result<()> {\n121      let out = git(repo, &[\"worktree\", \"prune\"])?;\n122      Ok(())\n123  }"}]}}"#.to_string(),
+            r#"{"type":"assistant","message":{"id":"msg_4","content":[{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"cargo test worktree::sweep","description":"Run sweep tests"}}]}}"#.to_string(),
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":"error[E0425]: cannot find function `active_leases` in this scope\n  --> src/worktree.rs:131:18\n   |\n131 |     let leased = active_leases(board)?;\n   |                  ^^^^^^^^^^^^^ not found in this scope\n\nerror: could not compile `autobuild` (lib) due to 1 previous error"}]}}"#.to_string(),
+            r#"{"type":"assistant","message":{"id":"msg_5","content":[{"type":"tool_use","id":"toolu_3","name":"Edit","input":{"file_path":"src/worktree.rs","old_string":"    let leased = active_leases(board)?;","new_string":"    let leased: HashSet<PathBuf> = board\n        .list_active_leases()?\n        .into_iter()\n        .map(|l| l.worktree)\n        .collect();"}}]}}"#.to_string(),
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_3","content":"The file src/worktree.rs has been updated."}]}}"#.to_string(),
+            r#"{"type":"assistant","message":{"id":"msg_6","content":[{"type":"text","text":"Fixed the missing helper; the sweep now skips leased worktrees. Re-running the sweep tests next."}],"usage":{"input_tokens":12400,"output_tokens":610,"cache_read_input_tokens":9800}}}"#.to_string(),
+        ],
+        // A `codex --json` turn: reasoning, a finished command, then the agent's message.
+        "codex" => vec![
+            format!(r#"{{"type":"thread.started","thread_id":"thr_ex_{idx}"}}"#),
+            r#"{"type":"turn.started"}"#.to_string(),
+            format!(
+                r#"{{"type":"item.completed","item":{{"id":"item_0","type":"reasoning","text":"{note}"}}}}"#
+            ),
+            r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"bash -lc 'cargo test --lib'","status":"in_progress"}}"#.to_string(),
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"bash -lc 'cargo test --lib'","aggregated_output":"test result: ok. 214 passed; 0 failed","exit_code":0,"status":"completed"}}"#.to_string(),
+            format!(
+                r#"{{"type":"item.completed","item":{{"id":"item_2","type":"agent_message","text":"In progress: {note}..."}}}}"#
+            ),
+        ],
+        _ => vec![
+            format!(
+                r#"{{"event":"init","conversation_id":"conv_ex_{idx}","init":{{"model":"{model}"}}}}"#
+            ),
+            format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":1,"step_type":"thinking","state":"DONE","text":"{note}"}}}}"#
+            ),
+            format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":2,"step_type":"agent_response","state":"ACTIVE","text_delta":"In progress: {note}..."}}}}"#
+            ),
+        ],
+    }
+}
+
 fn populate_extra_running_builds(
     board: &mut Board,
     now: DateTime<Utc>,
@@ -2059,8 +2122,8 @@ fn populate_extra_running_builds(
                 ("plan-reviewer", 6 * 60 + 55, 5 * 60 + 40),
             ],
             active_role: "coder",
-            active_runner: "agy",
-            active_model: "gemini-2.5-pro",
+            active_runner: "claude",
+            active_model: "claude-opus-5-5",
             active_started_ago_s: 4 * 60 + 50,
             active_note: "Writing lease-aware worktree pruning helper and git worktree prune tests",
         },
@@ -2194,18 +2257,8 @@ fn populate_extra_running_builds(
 
         let active_tid = format!("trn_fix_ex_{idx}_live");
         let active_rel = turn_transcript_rel_path(&active_tid);
-        let init_line = format!(
-            r#"{{"event":"init","conversation_id":"conv_ex_{idx}","init":{{"model":"{}"}}}}"#,
-            spec.active_model
-        );
-        let think_line = format!(
-            r#"{{"event":"step_update","step_update":{{"step_index":1,"step_type":"thinking","state":"DONE","text":"{}"}}}}"#,
-            spec.active_note
-        );
-        let text_line = format!(
-            r#"{{"event":"step_update","step_update":{{"step_index":2,"step_type":"agent_response","state":"ACTIVE","text_delta":"In progress: {}..."}}}}"#,
-            spec.active_note
-        );
+        let lines = extra_live_transcript_lines(idx, spec);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         write_v2_transcript(
             now,
             &art_dir.join(&active_rel),
@@ -2213,7 +2266,7 @@ fn populate_extra_running_builds(
             &format!("{}:{}", spec.active_role, spec.slug),
             spec.active_runner,
             spec.active_model,
-            &[&init_line, &think_line, &text_line],
+            &lines,
             None,
         )?;
         board.start_turn_run(
@@ -2652,10 +2705,45 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, TurnStreamEvent::ToolCall { .. }))
         );
+        // The agy coder streams chunked `text_delta` and `thinking_delta` frames.
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, TurnStreamEvent::Text { .. }))
+                .any(|e| matches!(e, TurnStreamEvent::Text { delta: true, .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TurnStreamEvent::Thinking { delta: true, .. }))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::ToolCall { name, .. } if name == "replace_file_content"
+        )));
+
+        // The t-109 coder is a `claude` `stream-json` turn whose `tool_result`s carry only
+        // their `tool_use_id`.
+        let claude = active_runs
+            .iter()
+            .find(|t| t.actor == "coder:t-109-worktree-gc-sweep")
+            .unwrap();
+        assert_eq!(
+            (claude.runner.as_str(), claude.model.as_deref()),
+            ("claude", Some("claude-opus-5-5"))
+        );
+        let claude_full =
+            artifacts_dir(fixture.repo_root()).join(claude.transcript_path.as_deref().unwrap());
+        let (claude_events, _) =
+            read_transcript_events_from_offset(&claude_full, &claude.runner, 0).unwrap();
+        assert!(claude_events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::ToolResult { name: None, call_id: Some(id), .. } if id == "toolu_1"
+        )));
+        assert!(
+            !claude_events
+                .iter()
+                .any(|e| matches!(e, TurnStreamEvent::Raw { .. })),
+            "{claude_events:?}"
         );
 
         // Realistic unread and @user mention counts exist.

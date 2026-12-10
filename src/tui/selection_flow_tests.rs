@@ -286,6 +286,123 @@ fn event_rows_roll_over_like_raw_rows() {
     assert!(f.app.text_selection.is_none(), "evicted anchor cancels");
 }
 
+/// An App showing the parsed event view of turn `t1`.
+fn event_app(events: Vec<TurnStreamEvent>) -> App {
+    let mut app = raw_app(Vec::new());
+    app.agent_raw_mode = false;
+    app.apply_agent_stream(Some(turn("t1")), events, Vec::new(), pos(0, 0));
+    app
+}
+
+fn delta(text: &str) -> TurnStreamEvent {
+    TurnStreamEvent::Text {
+        text: text.to_string(),
+        delta: true,
+    }
+}
+
+#[test]
+fn dragging_across_a_wrapped_event_copies_its_source_once() {
+    let words: String = (0..40).map(|i| format!("word{i} ")).collect();
+    let src = format!("{}\n  indented tail", words.trim_end());
+    let mut f = Flow::new(event_app(vec![delta(&src)]), 100, 30);
+    let w = f.feed_hit().text_rect.width;
+    // The block spans several rows: the wrapped first line plus the indented second line.
+    let rows = (0..10)
+        .take_while(|&l| !f.row_text(f.at(0, l).1).trim_matches(['│', ' ']).is_empty())
+        .count() as u16;
+    assert!(rows >= 3, "{rows}");
+    let text = copied(f.select((0, 0), (w - 1, rows - 1)));
+    assert_eq!(text, format!("[text] {src}"));
+    assert_eq!(text.matches("[text]").count(), 1);
+}
+
+#[test]
+fn dragging_across_an_indented_edit_preview_line_copies_marker_and_indent() {
+    let edit = TurnStreamEvent::ToolCall {
+        name: "Edit".to_string(),
+        call_id: Some("toolu_1".to_string()),
+        input: Some(serde_json::json!({
+            "file_path": "src/a.rs",
+            "old_string": "",
+            "new_string": "    let x = 1;"
+        })),
+        summary: None,
+    };
+    let mut f = Flow::new(event_app(vec![edit]), 100, 30);
+    let w = f.feed_hit().text_rect.width;
+    assert!(f.row_text(f.at(0, 1).1).contains("    +     let x = 1;"));
+    let text = copied(f.select((0, 1), (w - 1, 1)));
+    assert_eq!(text, "+     let x = 1;");
+    // Header and preview together: the gutter is never copied.
+    let text = copied(f.select((0, 0), (w - 1, 1)));
+    assert_eq!(text, "[tool] Edit: src/a.rs\n+     let x = 1;");
+}
+
+#[test]
+fn a_growing_coalesced_event_cancels_only_selections_anchored_in_it() {
+    let earlier = TurnStreamEvent::Text {
+        text: "earlier block".to_string(),
+        delta: false,
+    };
+    // Mid-drag inside the growing last event: the drag is cancelled with a warning.
+    let mut f = Flow::new(
+        event_app(vec![earlier.clone(), delta("streaming answer")]),
+        100,
+        30,
+    );
+    let (x1, y1) = f.at(0, 1);
+    let (x2, y2) = f.at(10, 1);
+    f.down(x1, y1);
+    f.drag_to(x2, y2);
+    assert!(f.app.text_selection.is_some());
+    f.app.apply_agent_stream(
+        Some(turn("t1")),
+        vec![earlier.clone(), delta("streaming answer grows")],
+        Vec::new(),
+        pos(0, 0),
+    );
+    f.draw();
+    assert!(f.app.text_selection.is_none());
+    assert_eq!(
+        f.app.toast.as_ref().map(|t| t.kind.clone()),
+        Some(ToastKind::Warn(SELECTION_LOST.to_string()))
+    );
+
+    // A selection on the earlier, unchanged event survives the growth.
+    let mut f = Flow::new(
+        event_app(vec![earlier.clone(), delta("streaming answer")]),
+        100,
+        30,
+    );
+    let text = copied(f.select((0, 0), (13, 0)));
+    assert_eq!(text, "[text] earlier");
+    f.app.apply_agent_stream(
+        Some(turn("t1")),
+        vec![earlier, delta("streaming answer grows more")],
+        Vec::new(),
+        pos(0, 0),
+    );
+    f.draw();
+    assert!(is_done(&f.app), "selection on an unchanged event survives");
+    assert_eq!(f.reversed_text(), vec!["[text] earlier"]);
+}
+
+#[test]
+fn raw_toggle_still_renders_raw_rows() {
+    let mut app = event_app(vec![delta("parsed answer")]);
+    app.loaded_agent_raw_lines = vec!["out| {\"raw\":true}".to_string()];
+    let mut f = Flow::new(app, 100, 30);
+    assert!(f.row_text(f.at(0, 0).1).contains("[text] parsed answer"));
+    f.key(KeyCode::Char('r'));
+    f.draw();
+    assert!(f.app.agent_raw_mode);
+    assert!(f.row_text(f.at(0, 0).1).contains("out| {\"raw\":true}"));
+    f.key(KeyCode::Char('r'));
+    f.draw();
+    assert!(f.row_text(f.at(0, 0).1).contains("[text] parsed answer"));
+}
+
 #[test]
 fn rewrites_growth_turn_changes_truncation_and_resize_cancel() {
     let setup = || {

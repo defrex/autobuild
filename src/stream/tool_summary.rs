@@ -92,7 +92,7 @@ pub(super) fn fill_tool_call_summaries(events: &mut [TurnStreamEvent]) {
 
 /// Derives a concise one-line summary from a tool's `name` and `input`, or `None` when the
 /// input carries nothing worth showing.
-fn derive_tool_summary(name: &str, input: Option<&Value>) -> Option<String> {
+pub(crate) fn derive_tool_summary(name: &str, input: Option<&Value>) -> Option<String> {
     let lname = name.to_ascii_lowercase();
     let obj = input.and_then(Value::as_object);
     let specific = if lname == "file_change" {

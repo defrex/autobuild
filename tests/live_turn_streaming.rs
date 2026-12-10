@@ -10,6 +10,7 @@ use tempfile::TempDir;
 
 use autobuild::board::{Board, TurnUsage};
 use autobuild::config::{Config, artifacts_dir, board_db_path};
+use autobuild::service::Service;
 use autobuild::stream::{TurnStreamEvent, read_transcript_events_from_offset};
 use autobuild::supervisor::Supervisor;
 
@@ -697,11 +698,9 @@ model = "claude-test"
         TurnStreamEvent::Init { runner, session_id: Some(sid), model }
             if runner == "claude" && *sid == session_id && model.as_deref() == Some("claude-test")
     )));
-    assert!(
-        mid.iter().any(
-            |e| matches!(e, TurnStreamEvent::Thinking { text } if text == "Planning the work")
-        )
-    );
+    assert!(mid.iter().any(
+        |e| matches!(e, TurnStreamEvent::Thinking { text, .. } if text == "Planning the work")
+    ));
     assert!(mid.iter().any(|e| matches!(
         e,
         TurnStreamEvent::ToolCall { name, summary, .. }

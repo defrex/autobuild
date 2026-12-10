@@ -68,6 +68,10 @@ pub enum TurnStreamEvent {
     },
     Thinking {
         text: String,
+        /// True for streamed thinking fragments (agy `thinking_delta`, or `text_delta` under a
+        /// `thinking` step) that continue the previous fragment; false for complete blocks.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delta: bool,
     },
     Text {
         text: String,
@@ -317,24 +321,32 @@ fn parse_agy_line(line: &str) -> Vec<TurnStreamEvent> {
                 .map(|idx| format!("step_{idx}"));
 
             // Thinking content can appear as `thinking_delta`, `thinking`, or `step_type == "thinking"`.
+            // Only the `*_delta` forms are fragments of a longer block (`delta: true`).
             let thinking_text = su
                 .get("thinking_delta")
                 .and_then(Value::as_str)
-                .or_else(|| su.get("thinking").and_then(Value::as_str))
+                .map(|t| (t, true))
+                .or_else(|| {
+                    su.get("thinking")
+                        .and_then(Value::as_str)
+                        .map(|t| (t, false))
+                })
                 .or_else(|| {
                     if step_type == "thinking" {
                         su.get("text_delta")
                             .and_then(Value::as_str)
-                            .or_else(|| su.get("text").and_then(Value::as_str))
+                            .map(|t| (t, true))
+                            .or_else(|| su.get("text").and_then(Value::as_str).map(|t| (t, false)))
                     } else {
                         None
                     }
                 });
-            if let Some(thinking) = thinking_text
+            if let Some((thinking, delta)) = thinking_text
                 && !thinking.is_empty()
             {
                 events.push(TurnStreamEvent::Thinking {
                     text: thinking.to_string(),
+                    delta,
                 });
             }
 
@@ -517,7 +529,10 @@ fn parse_codex_line(line: &str) -> Vec<TurnStreamEvent> {
                             })
                         });
                     match text {
-                        Some(t) if !t.is_empty() => vec![TurnStreamEvent::Thinking { text: t }],
+                        Some(t) if !t.is_empty() => vec![TurnStreamEvent::Thinking {
+                            text: t,
+                            delta: false,
+                        }],
                         _ => Vec::new(),
                     }
                 }
@@ -718,6 +733,7 @@ fn parse_claude_line(line: &str) -> Vec<TurnStreamEvent> {
                             {
                                 events.push(TurnStreamEvent::Thinking {
                                     text: t.to_string(),
+                                    delta: false,
                                 });
                             }
                         }
@@ -1853,6 +1869,7 @@ pub fn read_transcript_sessions(
 }
 
 mod tool_summary;
+pub(crate) use tool_summary::derive_tool_summary;
 
 #[cfg(test)]
 mod custom_runner_tests;
@@ -1867,6 +1884,61 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn agy_thinking_delta_flag_marks_only_streamed_fragments() {
+        let thinking = |line: &str| -> Vec<(String, bool)> {
+            parse_stdout_line("agy", line)
+                .into_iter()
+                .filter_map(|e| match e {
+                    TurnStreamEvent::Thinking { text, delta } => Some((text, delta)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let step = |fields: &str| {
+            format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":1,"state":"ACTIVE",{fields}}}}}"#
+            )
+        };
+        assert_eq!(
+            thinking(&step(r#""step_type":"thinking","thinking_delta":"a""#)),
+            vec![("a".to_string(), true)]
+        );
+        assert_eq!(
+            thinking(&step(r#""step_type":"thinking","text_delta":"b""#)),
+            vec![("b".to_string(), true)]
+        );
+        assert_eq!(
+            thinking(&step(r#""step_type":"thinking","thinking":"c""#)),
+            vec![("c".to_string(), false)]
+        );
+        assert_eq!(
+            thinking(&step(r#""step_type":"thinking","text":"d""#)),
+            vec![("d".to_string(), false)]
+        );
+        // Additive wire form: `delta` is omitted when false and defaults to false.
+        let full = TurnStreamEvent::Thinking {
+            text: "x".to_string(),
+            delta: false,
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        assert_eq!(json, r#"{"kind":"thinking","text":"x"}"#);
+        assert_eq!(
+            serde_json::from_str::<TurnStreamEvent>(&json).unwrap(),
+            full
+        );
+        let frag = TurnStreamEvent::Thinking {
+            text: "x".to_string(),
+            delta: true,
+        };
+        let json = serde_json::to_string(&frag).unwrap();
+        assert_eq!(json, r#"{"kind":"thinking","text":"x","delta":true}"#);
+        assert_eq!(
+            serde_json::from_str::<TurnStreamEvent>(&json).unwrap(),
+            frag
+        );
+    }
 
     #[test]
     fn parses_agy_stream_json_with_duration_seconds_and_non_double_counted_usage() {
@@ -1897,7 +1969,7 @@ mod tests {
         ));
         assert!(events.iter().any(|e| matches!(
             e,
-            TurnStreamEvent::Thinking { text } if text == "Checking files..."
+            TurnStreamEvent::Thinking { text, delta: true } if text == "Checking files..."
         )));
         assert!(events.iter().any(|e| matches!(
             e,
@@ -1982,7 +2054,7 @@ mod tests {
         ));
         assert!(events.iter().any(|e| matches!(
             e,
-            TurnStreamEvent::Thinking { text } if text == "Plan step 1\nPlan step 2"
+            TurnStreamEvent::Thinking { text, .. } if text == "Plan step 1\nPlan step 2"
         )));
         assert!(events.iter().any(|e| matches!(
             e,
@@ -2049,7 +2121,7 @@ mod tests {
         )));
         assert!(events.iter().any(|e| matches!(
             e,
-            TurnStreamEvent::Thinking { text } if text == "Let me check"
+            TurnStreamEvent::Thinking { text, .. } if text == "Let me check"
         )));
         assert!(events.iter().any(|e| matches!(
             e,
