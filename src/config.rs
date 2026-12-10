@@ -333,13 +333,20 @@ impl Default for UiConfig {
     }
 }
 
+/// The effective `[tickets].scope_label` when `source = "github"` omits the key (tickets.md §1),
+/// matching Autobuild 1.x's `readyLabels = ["autobuild"]`.
+pub const DEFAULT_GITHUB_SCOPE_LABEL: &str = "autobuild";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TicketsConfig {
     pub source: String,
     pub command: Option<Vec<String>>,
     /// Optional label marking the subset of an external tracker managed by this install
-    /// (tickets.md §1, Tracker Scope). Ignored, with a warning, for `source = "local"`.
+    /// (tickets.md §1, Tracker Scope). Resolved once at load time: omitted on `source = "github"`
+    /// means [`DEFAULT_GITHUB_SCOPE_LABEL`], omitted on any other source means `None`, and an
+    /// explicit `""` opts out (`None`, the whole tracker) on every source. Ignored, with a
+    /// warning, for `source = "local"`.
     pub scope_label: Option<String>,
     pub create_labels: Vec<String>,
     pub ready_labels: Vec<String>,
@@ -1510,15 +1517,22 @@ fn validate_scope_label_format(scope: &str) -> Result<()> {
     Ok(())
 }
 
-/// Advisory warnings for `[tickets].scope_label`, read from the raw `[tickets]` table.
+/// Advisory warnings for `[tickets].scope_label`, read from the raw `[tickets]` table against
+/// the **effective** scope (an omitted key on `source = "github"` is [`DEFAULT_GITHUB_SCOPE_LABEL`]).
 fn scope_label_warnings(section: &toml::map::Map<String, toml::Value>) -> Vec<String> {
-    let Some(scope) = section.get("scope_label").and_then(|v| v.as_str()) else {
-        return Vec::new();
-    };
     let source = section
         .get("source")
         .and_then(|v| v.as_str())
         .unwrap_or("local");
+    let (scope, implicit) = match section.get("scope_label") {
+        // A non-string value is a type error reported elsewhere, not an omitted key.
+        Some(value) => match value.as_str() {
+            Some(scope) if !scope.is_empty() => (scope, false),
+            _ => return Vec::new(),
+        },
+        None if source == "github" => (DEFAULT_GITHUB_SCOPE_LABEL, true),
+        None => return Vec::new(),
+    };
     if source == "local" {
         return vec![
             "tickets.scope_label is ignored with tickets.source = \"local\" (every local ticket is already Autobuild's)"
@@ -1535,8 +1549,13 @@ fn scope_label_warnings(section: &toml::map::Map<String, toml::Value>) -> Vec<St
                 .any(|l| l.to_lowercase() == scope.to_lowercase())
         });
     if listed {
+        let default_note = if implicit {
+            " (the default for tickets.source = \"github\")"
+        } else {
+            ""
+        };
         return vec![format!(
-            "tickets.scope_label `{scope}` is also listed in tickets.ready_labels; every in-scope ticket carries it, so that entry is always satisfied"
+            "tickets.scope_label `{scope}`{default_note} is also listed in tickets.ready_labels; every in-scope ticket carries it, so that entry is always satisfied"
         )];
     }
     Vec::new()
@@ -1594,7 +1613,7 @@ impl Config {
     pub(crate) fn from_toml_bytes(bytes: &[u8], path: &Path) -> Result<Self> {
         let raw = std::str::from_utf8(bytes)
             .with_context(|| format!("failed to read {} as UTF-8", path.display()))?;
-        let cfg: Self = match toml::from_str(raw) {
+        let mut cfg: Self = match toml::from_str(raw) {
             Ok(cfg) => cfg,
             Err(err) => {
                 // 1.x had a scalar `forge = "github" | "local-git"`; 2.0's `[forge]` is a table, so
@@ -1610,8 +1629,31 @@ impl Config {
         if let Ok(toml::Value::Table(t)) = raw.parse::<toml::Value>() {
             reject_unsupported_hook_keys(&t, &path.display().to_string())?;
         }
+        cfg.resolve_source_defaults();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Resolves per-source defaults that depend on whether a key was written (tickets.md §1):
+    /// an omitted `[tickets].scope_label` on `source = "github"` becomes
+    /// [`DEFAULT_GITHUB_SCOPE_LABEL`], and an explicit `scope_label = ""` opts out (`None`) on
+    /// every source. Only exact `""` opts out; whitespace-only values stay and fail validation.
+    ///
+    /// Runs **once, on freshly deserialized TOML** (before validation): it is not idempotent,
+    /// since an opted-out github config's `None` would flip back to the default. For the same
+    /// reason a `toml::to_string(&Config)` round-trip drops a github opt-out; no production path
+    /// serializes `Config`.
+    fn resolve_source_defaults(&mut self) {
+        match (
+            self.tickets.source.as_str(),
+            self.tickets.scope_label.as_deref(),
+        ) {
+            (_, Some("")) => self.tickets.scope_label = None,
+            ("github", None) => {
+                self.tickets.scope_label = Some(DEFAULT_GITHUB_SCOPE_LABEL.to_string());
+            }
+            _ => {}
+        }
     }
 
     /// Loads the effective config: `autobuild.toml` (or defaults) with `.autobuild/local.toml`
@@ -1654,12 +1696,13 @@ impl Config {
         // 6-8. Merge, then deserialize and validate the result. The base passed alone and the
         // overlay holds only `Local` keys, so any new failure comes from the local layer.
         merge_tables(&mut merged, overlay);
-        let cfg: Self = toml::Value::Table(merged).try_into().map_err(|err| {
+        let mut cfg: Self = toml::Value::Table(merged).try_into().map_err(|err| {
             anyhow!(
                 "{LOCAL_CONFIG_LABEL}: invalid value: {}",
                 toml_error_text(err)
             )
         })?;
+        cfg.resolve_source_defaults();
         cfg.validate_as(LOCAL_CONFIG_LABEL)?;
         Ok(cfg)
     }
@@ -2514,9 +2557,13 @@ draft = true
                 assert_eq!(cfg.tickets.scope_label.as_deref(), Some(ok));
             }
         }
+        // Exact `""` is the explicit opt-out (tickets.md §1), for every source.
+        for source in ["github", "local"] {
+            assert_eq!(parse("", source).unwrap().tickets.scope_label, None);
+        }
         let fifty_one = "é".repeat(51);
         for (bad, problem) in [
-            ("", "non-empty"),
+            ("   ", "trimmed"),
             (" ab", "trimmed"),
             ("ab ", "trimmed"),
             (fifty_one.as_str(), "at most 50"),
@@ -2530,6 +2577,79 @@ draft = true
                 assert!(err.contains(problem), "{bad:?}: {err}");
             }
         }
+    }
+
+    #[test]
+    fn scope_label_source_defaults() {
+        let scope = |raw: &str| parse_cfg(raw).unwrap().tickets.scope_label;
+        // github: omitted → the `autobuild` default; `""` → opt-out; explicit kept verbatim.
+        assert_eq!(
+            scope("[tickets]\nsource = \"github\"\n").as_deref(),
+            Some(DEFAULT_GITHUB_SCOPE_LABEL)
+        );
+        assert_eq!(DEFAULT_GITHUB_SCOPE_LABEL, "autobuild");
+        assert_eq!(
+            scope("[tickets]\nsource = \"github\"\nscope_label = \"\"\n"),
+            None
+        );
+        assert_eq!(
+            scope("[tickets]\nsource = \"github\"\nscope_label = \"autobuild-v2\"\n").as_deref(),
+            Some("autobuild-v2")
+        );
+        let err = format!(
+            "{:#}",
+            parse_cfg("[tickets]\nsource = \"github\"\nscope_label = \"   \"\n").unwrap_err()
+        );
+        assert!(err.contains("tickets.scope_label"), "{err}");
+        assert!(err.contains("must be trimmed"), "{err}");
+        // local / command (and the default source): omitted or `""` → unset.
+        for source in ["local", "command"] {
+            let command = if source == "command" {
+                "command = [\"bridge\"]\n"
+            } else {
+                ""
+            };
+            assert_eq!(
+                scope(&format!("[tickets]\nsource = \"{source}\"\n{command}")),
+                None
+            );
+            assert_eq!(
+                scope(&format!(
+                    "[tickets]\nsource = \"{source}\"\n{command}scope_label = \"\"\n"
+                )),
+                None
+            );
+        }
+        assert_eq!(scope("base_branch = \"main\"\n"), None);
+        assert_eq!(TicketsConfig::default().scope_label, None);
+        assert_eq!(Config::default().tickets.scope_label, None);
+    }
+
+    #[test]
+    fn scope_label_source_defaults_survive_local_layer() {
+        let local = "[director]\nmode = \"reactive\"\n";
+        let cfg = load_layers(Some("[tickets]\nsource = \"github\"\n"), Some(local)).unwrap();
+        assert_eq!(
+            cfg.tickets.scope_label.as_deref(),
+            Some(DEFAULT_GITHUB_SCOPE_LABEL)
+        );
+        let cfg = load_layers(
+            Some("[tickets]\nsource = \"github\"\nscope_label = \"\"\n"),
+            Some(local),
+        )
+        .unwrap();
+        assert_eq!(cfg.tickets.scope_label, None);
+        let cfg = load_layers(
+            Some("[tickets]\nsource = \"github\"\nscope_label = \"autobuild-v2\"\n"),
+            Some(local),
+        )
+        .unwrap();
+        assert_eq!(cfg.tickets.scope_label.as_deref(), Some("autobuild-v2"));
+        // No base: the default local source stays unscoped.
+        assert_eq!(
+            load_layers(None, Some(local)).unwrap().tickets.scope_label,
+            None
+        );
     }
 
     #[test]
@@ -2558,6 +2678,34 @@ draft = true
             vec![
                 "tickets.scope_label `AB` is also listed in tickets.ready_labels; every in-scope ticket carries it, so that entry is always satisfied"
             ]
+        );
+        // Explicit opt-out on local: nothing to ignore, so no warning.
+        assert!(warnings("[tickets]\nsource = \"local\"\nscope_label = \"\"\n").is_empty());
+        assert!(warnings("[tickets]\nscope_label = \"\"\n").is_empty());
+        // github's implicit default is the effective scope for the ready_labels check.
+        assert_eq!(
+            warnings("[tickets]\nsource = \"github\"\nready_labels = [\"autobuild\"]\n"),
+            vec![
+                "tickets.scope_label `autobuild` (the default for tickets.source = \"github\") is also listed in tickets.ready_labels; every in-scope ticket carries it, so that entry is always satisfied"
+            ]
+        );
+        // Opted out: no scope, so no overlap.
+        assert!(
+            warnings(
+                "[tickets]\nsource = \"github\"\nscope_label = \"\"\nready_labels = [\"autobuild\"]\n"
+            )
+            .is_empty()
+        );
+        // A non-string scope_label is a type error, not an omitted key.
+        assert!(
+            !warnings("[tickets]\nsource = \"github\"\nscope_label = 123\nready_labels = [\"autobuild\"]\n")
+                .iter()
+                .any(|w| w.contains("also listed in tickets.ready_labels")),
+        );
+        // A command source does not default.
+        assert!(
+            warnings("[tickets]\nsource = \"command\"\ncommand = [\"x\"]\nready_labels = [\"autobuild\"]\n")
+                .is_empty()
         );
         // Local + ready_labels overlap: only the local warning.
         assert_eq!(

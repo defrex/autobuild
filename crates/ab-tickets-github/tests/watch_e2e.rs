@@ -230,6 +230,7 @@ runner = "cmd:{}"
 [tickets]
 source = "github"
 command = {}
+scope_label = ""
 create_labels = ["autobuild"]
 ready_labels = ["groomed"]
 intake_wake = true

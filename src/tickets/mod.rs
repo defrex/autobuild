@@ -38,7 +38,7 @@ pub fn effective_tickets_config(
 ) -> Result<TicketsConfig> {
     if cfg.scope_label.is_some() && !init.capabilities.scope {
         bail!(
-            "ticket adapter `{}` does not support [tickets].scope_label (capabilities.scope = false); upgrade the adapter or remove scope_label from autobuild.toml",
+            "ticket adapter `{}` does not support [tickets].scope_label (capabilities.scope = false); upgrade the adapter, or set scope_label = \"\" in autobuild.toml to opt out (tickets.source = \"github\" defaults scope_label to \"autobuild\")",
             init.name
         );
     }
@@ -251,6 +251,7 @@ mod tests {
         assert!(err.contains("ticket adapter `fake`"), "{err}");
         assert!(err.contains("capabilities.scope = false"), "{err}");
         assert!(err.contains("scope_label"), "{err}");
+        assert!(err.contains("set scope_label = \"\""), "{err}");
 
         // With the capability: accepted, scope_label preserved, `me` still resolved.
         init.capabilities.scope = true;
@@ -273,6 +274,26 @@ mod tests {
         assert_eq!(init.scope_label.as_deref(), Some("ab-managed"));
         let wire = serde_json::to_value(&init).unwrap();
         assert_eq!(wire["scope_label"], "ab-managed");
+    }
+
+    /// tickets.md §1: `source = "github"` without `scope_label` forwards the `autobuild` default;
+    /// an explicit `scope_label = ""` opts out and omits the key.
+    #[test]
+    fn build_init_config_forwards_github_default_scope_and_opt_out() {
+        let parse = |raw: &str| {
+            crate::config::Config::from_toml_bytes(
+                raw.as_bytes(),
+                std::path::Path::new("autobuild.toml"),
+            )
+            .unwrap()
+        };
+        let config = parse("[tickets]\nsource = \"github\"\n");
+        let wire = serde_json::to_value(build_init_config(&config)).unwrap();
+        assert_eq!(wire["scope_label"], "autobuild", "{wire}");
+
+        let config = parse("[tickets]\nsource = \"github\"\nscope_label = \"\"\n");
+        let wire = serde_json::to_value(build_init_config(&config)).unwrap();
+        assert!(wire.get("scope_label").is_none(), "{wire}");
     }
 
     #[test]

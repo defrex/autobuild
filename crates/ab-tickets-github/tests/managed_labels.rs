@@ -120,7 +120,17 @@ gh label create 'priority:high' --repo octo/widgets --color ededed; \
 gh label create 'node' --repo octo/widgets --color 0e8a16 --description 'Autobuild integration node'"
         )
     );
-    assert_eq!(t.label_gets().len(), 7, "one GET per managed label");
+    let gets = t.label_gets();
+    assert_eq!(gets.len(), 8, "{gets:?}");
+    assert_eq!(
+        gets.iter().filter(|l| !l.contains("doing")).count(),
+        7,
+        "one GET per managed label: {gets:?}"
+    );
+    assert_eq!(
+        gets[7], "GET /labels/autobuild%3Adoing",
+        "plus the legacy check"
+    );
 }
 
 #[test]
@@ -217,13 +227,22 @@ fn first_lookup_failure_reports_only_the_failure() {
     m.force("GET", "/labels/", 0, 500);
     let mut t = harness(m, json!({}));
     let (_, _, warnings) = t.validate();
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    // The managed check reports only its failure; the legacy `autobuild:doing`
+    // lookup hits the same forced 500 and says so separately.
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert!(
         warnings[0].starts_with(
             "could not check remaining Autobuild-managed labels on octo/widgets (stopped at `autobuild:icebox`): "
         ),
         "{}",
         warnings[0]
+    );
+    assert!(
+        warnings[1].starts_with(
+            "could not check octo/widgets for Autobuild 1.x's `autobuild:doing` label: "
+        ),
+        "{}",
+        warnings[1]
     );
 }
 
@@ -246,5 +265,195 @@ fn missing_scope_label_warning_carries_a_create_command() {
         ),
         "{}",
         warnings[0]
+    );
+}
+
+// ---- Autobuild 1.x's legacy `autobuild:doing` label (tickets.md §5.1) ----
+
+fn legacy(warnings: &[String]) -> Vec<&String> {
+    warnings
+        .iter()
+        .filter(|w| w.contains("Autobuild 1.x's `autobuild:doing`"))
+        .collect()
+}
+
+fn issue_list_queries(t: &T) -> Vec<String> {
+    t.mock()
+        .requests("GET", "/issues")
+        .into_iter()
+        .filter(|l| l.path.ends_with("/issues"))
+        .map(|l| l.query)
+        .collect()
+}
+
+#[test]
+fn legacy_doing_label_warns_with_open_issues_and_both_fixes() {
+    let mut m = MockRepo::new();
+    m.seed_managed_labels();
+    let a = m.add_open("a", &["autobuild:doing"]);
+    let b = m.add_open("b", &["autobuild:doing", "bug"]);
+    m.add_closed("c", Some("completed"), &["autobuild:doing"]);
+    m.add_open("d", &["autobuild:ready"]);
+    let mut t = harness(m, json!({}));
+    let (ok, errors, warnings) = t.validate();
+    assert!(ok, "{errors:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(
+        warnings[0],
+        format!(
+            "octo/widgets has Autobuild 1.x's `autobuild:doing` label; 2 open issues carry it: #{a}, #{b}. \
+Autobuild 2.0 reads in-progress issues by `autobuild:in-progress` ([tickets.github].state_labels.in_progress), so `autobuild:doing` is ignored as a state. \
+Either keep 1.x's label: set `[tickets.github].state_labels.in_progress = \"doing\"`; \
+or relabel open issues to `autobuild:in-progress`, e.g. `gh issue edit <n> --repo octo/widgets --remove-label 'autobuild:doing' --add-label 'autobuild:in-progress'` \
+(then `gh label delete 'autobuild:doing' --repo octo/widgets` if unused)"
+        )
+    );
+    let queries = issue_list_queries(&t);
+    assert_eq!(queries.len(), 1, "one bounded listing: {queries:?}");
+    assert!(queries[0].contains("state=open"), "{}", queries[0]);
+    assert!(queries[0].contains("per_page=100"), "{}", queries[0]);
+    assert!(
+        queries[0].contains("sort=created&direction=asc"),
+        "{}",
+        queries[0]
+    );
+}
+
+#[test]
+fn legacy_doing_label_counts_only_in_scope_issues_when_scoped() {
+    let mut m = MockRepo::new();
+    m.seed_managed_labels();
+    m.add_open("human", &["autobuild:doing"]);
+    let scoped = m.add_open("ours", &["autobuild:doing", "autobuild"]);
+    let mut t = harness(m, json!({"scope_label": "autobuild"}));
+    let (ok, errors, warnings) = t.validate();
+    assert!(ok, "{errors:?}");
+    let w = legacy(&warnings);
+    assert_eq!(w.len(), 1, "{warnings:?}");
+    assert!(
+        w[0].contains(&format!("; 1 open in-scope issue carries it: #{scoped}. ")),
+        "{}",
+        w[0]
+    );
+    let queries = issue_list_queries(&t);
+    assert_eq!(queries.len(), 1, "{queries:?}");
+    assert!(
+        queries[0].contains("labels=autobuild%3Adoing,autobuild"),
+        "{}",
+        queries[0]
+    );
+}
+
+#[test]
+fn legacy_doing_label_configured_as_a_state_is_not_legacy() {
+    let mut m = MockRepo::new();
+    m.add_open("a", &["autobuild:doing"]);
+    let mut t = harness(
+        m,
+        json!({"adapter": {"state_labels": {"in_progress": "doing"}}}),
+    );
+    let (ok, errors, warnings) = t.validate();
+    assert!(ok, "{errors:?}");
+    assert!(legacy(&warnings).is_empty(), "{warnings:?}");
+    // Checked as a managed state label, never as a legacy one, and no listing.
+    assert_eq!(
+        t.label_gets()
+            .iter()
+            .filter(|l| l.contains("doing"))
+            .count(),
+        1,
+        "{:?}",
+        t.label_gets()
+    );
+    assert!(issue_list_queries(&t).is_empty());
+}
+
+#[test]
+fn legacy_doing_label_absent_warns_nothing() {
+    let mut m = MockRepo::new();
+    m.seed_managed_labels();
+    let mut t = harness(m, json!({}));
+    let (ok, _, warnings) = t.validate();
+    assert!(ok);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(
+        t.mock().logged("GET /labels/autobuild%3Adoing"),
+        "{:?}",
+        t.label_gets()
+    );
+    assert!(issue_list_queries(&t).is_empty(), "no listing when absent");
+}
+
+#[test]
+fn legacy_doing_label_without_open_issues_still_warns() {
+    let mut m = MockRepo::new();
+    m.seed_managed_labels();
+    m.add_closed("old", Some("completed"), &["autobuild:doing"]);
+    let mut t = harness(m, json!({}));
+    let (_, _, warnings) = t.validate();
+    let w = legacy(&warnings);
+    assert_eq!(w.len(), 1, "{warnings:?}");
+    assert!(
+        w[0].contains("`autobuild:doing` label; no open issues carry it. "),
+        "{}",
+        w[0]
+    );
+    assert!(
+        w[0].contains("gh label delete 'autobuild:doing'"),
+        "{}",
+        w[0]
+    );
+}
+
+#[test]
+fn legacy_doing_listing_failure_still_shows_the_remediation() {
+    let mut m = MockRepo::new();
+    m.seed_managed_labels();
+    m.add_open("a", &["autobuild:doing"]);
+    m.force("GET", "/issues", 0, 500);
+    let mut t = harness(m, json!({}));
+    let (_, _, warnings) = t.validate();
+    let w = legacy(&warnings);
+    assert_eq!(w.len(), 1, "{warnings:?}");
+    assert!(
+        w[0].contains("; could not list open issues carrying it: "),
+        "{}",
+        w[0]
+    );
+    assert!(
+        w[0].contains("state_labels.in_progress = \"doing\""),
+        "{}",
+        w[0]
+    );
+}
+
+#[test]
+fn legacy_doing_check_is_read_only() {
+    let mut m = MockRepo::new();
+    m.add_open("a", &["autobuild:doing"]);
+    let mut t = harness(m, json!({"scope_label": "autobuild"}));
+    let (_, _, warnings) = t.validate();
+    assert_eq!(legacy(&warnings).len(), 1, "{warnings:?}");
+    let writes: Vec<String> = t
+        .mock()
+        .request_log()
+        .into_iter()
+        .filter(|l| !l.starts_with("GET "))
+        .collect();
+    assert!(writes.is_empty(), "validate must not write: {writes:?}");
+}
+
+#[test]
+fn legacy_doing_check_is_skipped_on_configuration_errors() {
+    let mut m = MockRepo::new();
+    m.add_open("a", &["autobuild:doing"]);
+    let mut t = harness(m, json!({"create_labels": ["autobuild:mine"]}));
+    let (ok, _, warnings) = t.validate();
+    assert!(!ok);
+    assert!(legacy(&warnings).is_empty(), "{warnings:?}");
+    assert!(
+        !t.mock().logged("GET /labels/autobuild%3Adoing"),
+        "{:?}",
+        t.label_gets()
     );
 }

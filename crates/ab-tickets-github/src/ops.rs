@@ -53,6 +53,59 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Autobuild 1.x's default `claimedState` label (tickets.md §5.1).
+const LEGACY_IN_PROGRESS_LABEL: &str = "autobuild:doing";
+
+/// How many issue numbers the legacy-label warning lists before eliding.
+const LEGACY_LISTED_ISSUES: usize = 10;
+
+/// The issue clause of the legacy `autobuild:doing` warning, from one bounded
+/// listing (`more` = the page was full, so the count is a lower bound).
+fn legacy_issue_summary(listed: Result<(Vec<u64>, bool), AdapterError>, scoped: bool) -> String {
+    let kind = if scoped {
+        "open in-scope issue"
+    } else {
+        "open issue"
+    };
+    let (numbers, more) = match listed {
+        Ok(listed) => listed,
+        Err(e) => return format!("could not list open issues carrying it: {}", e.message),
+    };
+    if numbers.is_empty() {
+        return if more {
+            format!(
+                "its first page of open items holds only pull requests, so some {kind}s may carry it"
+            )
+        } else {
+            format!("no {kind}s carry it")
+        };
+    }
+    let plus = if more { "+" } else { "" };
+    let count = numbers.len();
+    let shown: Vec<String> = numbers
+        .iter()
+        .take(LEGACY_LISTED_ISSUES)
+        .map(|n| format!("#{n}"))
+        .collect();
+    let mut list = shown.join(", ");
+    if count > LEGACY_LISTED_ISSUES {
+        list.push_str(&format!(" and {}{plus} more", count - LEGACY_LISTED_ISSUES));
+    } else if more {
+        list.push_str(" and more");
+    }
+    let noun = if count == 1 && !more {
+        kind.to_string()
+    } else {
+        format!("{kind}s")
+    };
+    let verb = if count == 1 && !more {
+        "carries"
+    } else {
+        "carry"
+    };
+    format!("{count}{plus} {noun} {verb} it: {list}")
+}
+
 /// A ready-to-run `gh label create` matching what the adapter creates on
 /// demand (same color and description).
 fn gh_label_create(slug: &RepoSlug, name: &str, color: &str, description: &str) -> String {
@@ -824,6 +877,39 @@ impl Ctx {
         out
     }
 
+    /// A read-only warning about Autobuild 1.x's leftover `autobuild:doing`
+    /// label (tickets.md §5.1): 2.0 does not read it as a state unless it is
+    /// configured as one. At most one label GET and one bounded issue listing.
+    fn legacy_state_label_warning(&self, gh: &GitHubRepo<'_>, slug: &RepoSlug) -> Option<String> {
+        if self
+            .cfg
+            .state_labels
+            .is_state_label(LEGACY_IN_PROGRESS_LABEL)
+        {
+            return None;
+        }
+        match gh.label_name_raw(LEGACY_IN_PROGRESS_LABEL) {
+            Ok(None) => return None,
+            Ok(Some(_)) => {}
+            Err(e) => {
+                return Some(format!(
+                    "could not check {slug} for Autobuild 1.x's `{LEGACY_IN_PROGRESS_LABEL}` label: {e}"
+                ));
+            }
+        }
+        let scope = self.scope();
+        let mut labels = vec![LEGACY_IN_PROGRESS_LABEL];
+        labels.extend(scope);
+        let issues = legacy_issue_summary(gh.open_issue_numbers_labeled(&labels), scope.is_some());
+        let in_progress = &self.cfg.state_labels.in_progress;
+        Some(format!(
+            "{slug} has Autobuild 1.x's `{LEGACY_IN_PROGRESS_LABEL}` label; {issues}. Autobuild 2.0 reads in-progress issues by `{in_progress}` ([tickets.github].state_labels.in_progress), so `{LEGACY_IN_PROGRESS_LABEL}` is ignored as a state. Either keep 1.x's label: set `[tickets.github].state_labels.in_progress = \"doing\"`; or relabel open issues to `{in_progress}`, e.g. `gh issue edit <n> --repo {slug} --remove-label {} --add-label {}` (then `gh label delete {} --repo {slug}` if unused)",
+            shell_quote(LEGACY_IN_PROGRESS_LABEL),
+            shell_quote(in_progress),
+            shell_quote(LEGACY_IN_PROGRESS_LABEL),
+        ))
+    }
+
     /// Deep validation. Network checks are skipped once a prerequisite
     /// (repository, client, credential) fails.
     pub fn validate(&self) -> TicketValidateResult {
@@ -932,6 +1018,12 @@ impl Ctx {
             }
         }
 
+        if self.report.errors.is_empty()
+            && let Some(w) = self.legacy_state_label_warning(&gh, slug)
+        {
+            warnings.push(w);
+        }
+
         for (key, value) in [
             ("ready_assignee", &self.cfg.ready_assignee),
             ("create_assignee", &self.cfg.create_assignee),
@@ -971,6 +1063,45 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn legacy_issue_summary_counts_and_elides() {
+        let ok = |n: Vec<u64>, more| Ok((n, more));
+        assert_eq!(
+            legacy_issue_summary(ok(vec![], false), true),
+            "no open in-scope issues carry it"
+        );
+        assert_eq!(
+            legacy_issue_summary(ok(vec![], false), false),
+            "no open issues carry it"
+        );
+        assert_eq!(
+            legacy_issue_summary(ok((7..=7).collect(), false), false),
+            "1 open issue carries it: #7"
+        );
+        assert_eq!(
+            legacy_issue_summary(ok((1..=2).collect(), false), true),
+            "2 open in-scope issues carry it: #1, #2"
+        );
+        assert_eq!(
+            legacy_issue_summary(ok((1..=12).collect(), false), false),
+            "12 open issues carry it: #1, #2, #3, #4, #5, #6, #7, #8, #9, #10 and 2 more"
+        );
+        // A full page: the count is a lower bound.
+        assert_eq!(
+            legacy_issue_summary(ok((1..=100).collect(), true), false),
+            "100+ open issues carry it: #1, #2, #3, #4, #5, #6, #7, #8, #9, #10 and 90+ more"
+        );
+        assert_eq!(
+            legacy_issue_summary(ok((1..=3).collect(), true), false),
+            "3+ open issues carry it: #1, #2, #3 and more"
+        );
+        assert!(legacy_issue_summary(ok(vec![], true), false).contains("only pull requests"));
+        assert_eq!(
+            legacy_issue_summary(Err(AdapterError::upstream("boom")), false),
+            "could not list open issues carrying it: boom"
+        );
     }
 
     #[test]
