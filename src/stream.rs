@@ -132,6 +132,11 @@ pub fn parse_stdout_line(runner: &str, line: &str) -> Vec<TurnStreamEvent> {
         "claude" => parse_claude_line(line),
         _ => {
             if is_shell_runner(runner)
+                && let Some(events) = parse_custom_runner_event(runner, line)
+            {
+                return events;
+            }
+            if is_shell_runner(runner)
                 && let Some(id) = line.strip_prefix(SHELL_SESSION_ID_PREFIX)
                 && !id.trim().is_empty()
             {
@@ -148,15 +153,108 @@ pub fn parse_stdout_line(runner: &str, line: &str) -> Vec<TurnStreamEvent> {
     }
 }
 
-/// Stdout line prefix through which the fake `sh*:`/`cmd*:` test runners report a session ID
-/// (parsed as [`TurnStreamEvent::Init`]).
+/// Legacy stdout line prefix through which custom `sh*:`/`cmd*:` runners may report a session ID
+/// (parsed as [`TurnStreamEvent::Init`]); `{"ab_event":"init",...}` is the structured form.
 pub const SHELL_SESSION_ID_PREFIX: &str = "ab-session-id: ";
 
-/// Whether `runner` is one of the shell/test runners (`sh:`, `cmd:`, `sh+resume:`, `cmd+resume:`).
+/// Whether `runner` is a custom runner (`sh:`, `cmd:`, `sh+resume:`, `cmd+resume:`).
 pub fn is_shell_runner(runner: &str) -> bool {
     crate::config::SHELL_RUNNER_PREFIXES
         .iter()
         .any(|p| runner.starts_with(p))
+}
+
+/// Decodes one custom-runner `{"ab_event": ...}` NDJSON line (runtime.md §2 "Custom Runner
+/// Adapters").
+///
+/// Returns `None` when the line is not a well-formed envelope: not a JSON object, a missing,
+/// non-string or unknown `ab_event`, or a known event missing (or mistyping) a required field.
+/// The caller then keeps the line verbatim (legacy `ab-session-id:` marker, else `Raw`), so a
+/// malformed line is never dropped. JSON `null` optional fields count as absent.
+fn parse_custom_runner_event(runner: &str, line: &str) -> Option<Vec<TurnStreamEvent>> {
+    if !line.trim_start().starts_with('{') {
+        return None;
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+        return None;
+    };
+    let field = |key: &str| obj.get(key).filter(|v| !v.is_null());
+    let opt_str = |key: &str| -> Option<Option<String>> {
+        match field(key) {
+            None => Some(None),
+            Some(Value::String(s)) => Some(Some(s.clone())),
+            Some(_) => None,
+        }
+    };
+    let opt_bool = |key: &str| -> Option<bool> {
+        match field(key) {
+            None => Some(false),
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => None,
+        }
+    };
+    match obj.get("ab_event").and_then(Value::as_str)? {
+        "init" => {
+            let session_id = field("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            Some(vec![TurnStreamEvent::Init {
+                runner: runner.to_string(),
+                session_id: Some(session_id.to_string()),
+                model: opt_str("model")?,
+            }])
+        }
+        "text" => {
+            let text = field("text").and_then(Value::as_str)?;
+            let delta = opt_bool("delta")?;
+            if text.is_empty() {
+                return Some(Vec::new());
+            }
+            Some(vec![TurnStreamEvent::Text {
+                text: text.to_string(),
+                delta,
+            }])
+        }
+        "tool_use" => {
+            let name = field("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())?;
+            Some(vec![TurnStreamEvent::ToolCall {
+                name: name.to_string(),
+                call_id: opt_str("id")?,
+                input: field("input").cloned(),
+                summary: opt_str("summary")?,
+            }])
+        }
+        "tool_result" => {
+            let exit_code = match field("exit_code") {
+                None => None,
+                Some(v) => Some(v.as_i64().and_then(|c| i32::try_from(c).ok())?),
+            };
+            let duration_ms = match field("duration_ms") {
+                None => None,
+                Some(v) => Some(v.as_i64().filter(|ms| *ms >= 0)?),
+            };
+            Some(vec![TurnStreamEvent::ToolResult {
+                name: opt_str("name")?,
+                call_id: opt_str("id")?,
+                output: field("output").map(value_to_string_or_json),
+                exit_code,
+                is_error: opt_bool("is_error")?,
+                duration_ms,
+            }])
+        }
+        "usage" => {
+            let mut usage = parse_usage_value(&Value::Object(obj.clone()))?;
+            backfill_total_tokens(&mut usage);
+            Some(vec![TurnStreamEvent::Usage {
+                usage,
+                final_total: opt_bool("final")?,
+            }])
+        }
+        _ => None,
+    }
 }
 
 fn parse_agy_line(line: &str) -> Vec<TurnStreamEvent> {
@@ -1743,6 +1841,8 @@ pub fn read_transcript_sessions(
     Ok((observed, header_session.filter(|s| !s.is_empty())))
 }
 
+#[cfg(test)]
+mod custom_runner_tests;
 #[cfg(test)]
 mod footer_tests;
 

@@ -28,6 +28,8 @@ pub const STRIPPED_ENV: &[&str] = &[
     "AB_TURN_ID",
     "AB_RESUME_SESSION_ID",
     "AB_RESUME_FROM_TURN_ID",
+    "AB_MODEL",
+    "AB_RUNNER",
 ];
 
 /// The hook log is truncated at delivery start once it exceeds this size.

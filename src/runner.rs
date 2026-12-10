@@ -135,7 +135,7 @@ pub fn fresh_launch_mode(runner: &ResolvedRoleRunner) -> LaunchMode {
 /// Whether the runner adapter can natively resume a session with its configured args (D3).
 ///
 /// `claude`, `codex` and `agy` support resume unless the user-supplied args already select a
-/// session or disable persistence; the fake `sh+resume:`/`cmd+resume:` runners always do; plain
+/// session or disable persistence; the custom `sh+resume:`/`cmd+resume:` runners always do; plain
 /// `sh:`/`cmd:` never do.
 pub fn adapter_supports_resume(runner: &ResolvedRoleRunner) -> bool {
     let r = runner.runner.as_str();
@@ -513,6 +513,18 @@ fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) {
                 .env_remove("AB_RESUME_FROM_TURN_ID");
         }
     }
+    // Custom runners learn their effective runner spec and model from the environment (built-in
+    // adapters get the model as a flag); both are always removed elsewhere so a stale inherited
+    // value never leaks.
+    if crate::stream::is_shell_runner(&req.runner.runner) {
+        cmd.env("AB_RUNNER", &req.runner.runner);
+        match &req.runner.model {
+            Some(model) => cmd.env("AB_MODEL", model),
+            None => cmd.env_remove("AB_MODEL"),
+        };
+    } else {
+        cmd.env_remove("AB_RUNNER").env_remove("AB_MODEL");
+    }
 }
 
 fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) {
@@ -525,7 +537,9 @@ fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) {
         .env_remove("AB_TARGET_BRANCH")
         .env_remove("AB_TURN_ID")
         .env_remove("AB_RESUME_SESSION_ID")
-        .env_remove("AB_RESUME_FROM_TURN_ID");
+        .env_remove("AB_RESUME_FROM_TURN_ID")
+        .env_remove("AB_MODEL")
+        .env_remove("AB_RUNNER");
     for var in crate::restart::LAUNCH_ENV_VARS {
         cmd.env_remove(var);
     }
@@ -1375,8 +1389,9 @@ fn build_headless_command_for(
     };
     match RunnerSpec::parse(&runner.runner)? {
         RunnerSpec::Shell { cmd: shell_cmd, .. } => {
+            // `sh -lc <cmd> sh <args...>`: `sh` is `$0`, so configured args arrive as `$1..$N`.
             let mut c = Command::new("sh");
-            c.arg("-lc").arg(shell_cmd);
+            c.arg("-lc").arg(shell_cmd).arg("sh").args(&runner.args);
             Ok(c)
         }
         RunnerSpec::Exec {
@@ -2503,10 +2518,16 @@ mod tests {
             ("sh+resume:", "printf 'ab-session-id: x\\n'"),
         ] {
             assert_command(
-                &rr(&format!("{spec}{payload}"), &["--ignored"]),
+                &rr(&format!("{spec}{payload}"), &["--forwarded", "two words"]),
                 "prompt",
                 "sh",
-                &["-lc", payload],
+                &["-lc", payload, "sh", "--forwarded", "two words"],
+            );
+            assert_command(
+                &rr(&format!("{spec}{payload}"), &[]),
+                "prompt",
+                "sh",
+                &["-lc", payload, "sh"],
             );
         }
         for spec in ["cmd:", "cmd+resume:"] {
@@ -2605,7 +2626,12 @@ mod tests {
             model: Some("ignored".into()),
             args: vec!["--configured".into(), "two words".into()],
         };
-        assert_command(&runner, "prompt", "sh", &["-lc", "cat -- -"]);
+        assert_command(
+            &runner,
+            "prompt",
+            "sh",
+            &["-lc", "cat -- -", "sh", "--configured", "two words"],
+        );
         runner.runner = "cmd:/some/program".into();
         assert_command(
             &runner,

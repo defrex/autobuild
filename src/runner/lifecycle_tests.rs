@@ -174,11 +174,18 @@ fn resume_and_preassigned_argv_matrix() {
         ]
     );
 
-    // Fake resumable runners behave exactly like sh:/cmd:.
+    // Custom resumable runners behave exactly like sh:/cmd:.
     let sh = build_headless_command_for(&runner("sh+resume:echo hi", None, &[]), "", &resume("s"))
         .unwrap();
     assert_eq!(sh.get_program(), "sh");
-    assert_eq!(argv(&sh), ["-lc", "echo hi"]);
+    assert_eq!(argv(&sh), ["-lc", "echo hi", "sh"]);
+    let sh = build_headless_command_for(
+        &runner("sh+resume:echo hi", None, &["a", "b c"]),
+        "",
+        &resume("s"),
+    )
+    .unwrap();
+    assert_eq!(argv(&sh), ["-lc", "echo hi", "sh", "a", "b c"]);
     let cmd = build_headless_command_for(
         &runner("cmd+resume:/bin/echo", None, &["a"]),
         "",
@@ -330,6 +337,95 @@ fn resume_env_is_set_on_resume_and_removed_on_fresh_turns() {
     };
     let out = run_headless_turn_with(&req, &ctl).unwrap();
     assert_eq!(out.tail_excerpt, "resume=sess-42/trn_prev");
+}
+
+#[test]
+fn custom_runner_env_sets_model_and_runner_and_clears_elsewhere() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let envs_for = |spec: &str, model: Option<&str>| {
+        let mut req = request(tmp.path(), "trn_model_env", spec, 5);
+        req.runner = runner(spec, model, &[]);
+        let mut cmd = Command::new("true");
+        cmd.env("AB_MODEL", "stale-model")
+            .env("AB_RUNNER", "stale-runner");
+        apply_turn_env_for(&mut cmd, &req, &LaunchMode::fresh());
+        cmd.get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<BTreeMap<String, Option<String>>>()
+    };
+
+    let custom = envs_for("cmd+resume:/opt/pi-runner", Some("p/model-1"));
+    assert_eq!(custom["AB_MODEL"].as_deref(), Some("p/model-1"));
+    assert_eq!(
+        custom["AB_RUNNER"].as_deref(),
+        Some("cmd+resume:/opt/pi-runner")
+    );
+
+    let no_model = envs_for("sh:exec my-agent", None);
+    assert_eq!(no_model["AB_MODEL"], None);
+    assert_eq!(no_model["AB_RUNNER"].as_deref(), Some("sh:exec my-agent"));
+
+    for builtin in ["claude", "codex", "agy"] {
+        let envs = envs_for(builtin, Some("m"));
+        assert_eq!(envs["AB_MODEL"], None, "{builtin}");
+        assert_eq!(envs["AB_RUNNER"], None, "{builtin}");
+    }
+
+    let mut director = Command::new("true");
+    director
+        .env("AB_MODEL", "stale")
+        .env("AB_RUNNER", "stale");
+    apply_interactive_director_env(&mut director, tmp.path());
+    let envs: BTreeMap<&OsStr, Option<&OsStr>> = director.get_envs().collect();
+    assert_eq!(envs.get(OsStr::new("AB_MODEL")), Some(&None));
+    assert_eq!(envs.get(OsStr::new("AB_RUNNER")), Some(&None));
+}
+
+#[test]
+fn run_headless_turn_custom_runner_receives_model_runner_and_args() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let spec = concat!(
+        r#"sh:printf '%s\n' "${AB_MODEL-<unset>}|$AB_RUNNER|$1|$2"; "#,
+        r#"printf '%s\n' '{"ab_event":"init","session_id":"cust-1"}'; "#,
+        r#"printf '%s\n' '{"ab_event":"usage","input_tokens":7,"output_tokens":3,"cached_tokens":1}'"#,
+    );
+    let mut req = request(tmp.path(), "trn_custom_run", spec, 10);
+    req.runner = runner(spec, Some("p/m"), &["--flag", "two words"]);
+    let (tx, rx) = mpsc::channel::<String>();
+    let tx = Mutex::new(tx);
+    let ctl = TurnControl {
+        session_sink: Some(Arc::new(move |id: &str| {
+            let _ = tx.lock().unwrap().send(id.to_string());
+        })),
+        ..TurnControl::default()
+    };
+    let out = run_headless_turn_with(&req, &ctl).unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["cust-1"]);
+    assert_eq!(
+        out.usage,
+        TurnUsage {
+            input_tokens: Some(7),
+            output_tokens: Some(3),
+            cached_tokens: Some(1),
+            total_tokens: Some(10),
+        }
+    );
+    let text = transcript(tmp.path(), &out);
+    assert!(
+        text.contains(&format!("out| p/m|{spec}|--flag|two words\n")),
+        "{text}"
+    );
+    let path = artifacts_dir(tmp.path()).join(&out.transcript_rel_path);
+    assert_eq!(
+        read_transcript_session_id(&path, spec).unwrap().as_deref(),
+        Some("cust-1")
+    );
 }
 
 #[test]
