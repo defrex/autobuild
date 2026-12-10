@@ -2271,8 +2271,22 @@ mod tests {
             "`removed`",
             "`released`",
             "`conflicted`",
+            "ab ticket export",
+            "ab ticket import",
         ] {
             assert!(migrate.contains(phrase), "migrate-1x.md lacks `{phrase}`");
+        }
+
+        let cli = guide_text("references/cli.md");
+        for phrase in [
+            "ab ticket export",
+            "ab ticket import",
+            "id-map.json",
+            "--map-file",
+            "Imported from <origin>:<old id>",
+            "#intake",
+        ] {
+            assert!(cli.contains(phrase), "cli.md lacks `{phrase}`");
         }
         // The ten checklist steps, in order.
         let mut from = 0;

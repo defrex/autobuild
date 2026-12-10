@@ -26,7 +26,8 @@ use autobuild::runner_overrides::{
     format_hold_line, format_job_override_line, format_override_line,
 };
 use autobuild::service::{
-    BuildStartOptions, InboxChannel, InboxResponse, Service, WaitResponse, parse_duration_seconds,
+    BuildStartOptions, InboxChannel, InboxResponse, Service, TicketExportReport,
+    TicketImportOptions, TicketImportReport, WaitResponse, parse_duration_seconds,
 };
 use autobuild::supervisor::{
     DEFAULT_LOG_BUFFER_CAPACITY, ExitAction, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
@@ -341,6 +342,105 @@ fn parse_csv_list(raw: &str, flag: &str) -> Result<Vec<String>> {
         out.push(trimmed.to_string());
     }
     Ok(out)
+}
+
+/// Parses an `ab ticket export|import --status` list: comma-separated, at least one entry, each
+/// a canonical status.
+fn parse_status_filter(raw: Option<&str>) -> Result<Option<Vec<String>>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let list = parse_csv_list(raw, "--status")?;
+    if list.is_empty() {
+        bail!("--status must name at least one status");
+    }
+    for s in &list {
+        autobuild::board::validate_ticket_status(s)?;
+    }
+    Ok(Some(list))
+}
+
+fn format_export_summary(report: &TicketExportReport) -> String {
+    let counts: Vec<String> = report
+        .by_status
+        .iter()
+        .map(|(status, n)| format!("{status} {n}"))
+        .collect();
+    let counts = if counts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", counts.join(", "))
+    };
+    format!(
+        "Exported {} tickets{counts} to {}",
+        report.count,
+        report.dir.display()
+    )
+}
+
+/// Human `ab ticket import` output: one line per step and deferred blocker, then a counts line.
+fn format_import_lines(report: &TicketImportReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if report.errors.is_empty() && report.steps.is_empty() {
+        lines.push("nothing to import".to_string());
+        return lines;
+    }
+    for step in &report.steps {
+        let mut detail = format!("[{}", step.status);
+        if step.kind == "node" {
+            detail.push_str(" | node");
+        }
+        detail.push(']');
+        if let Some(from) = &step.from {
+            detail.push_str(&format!(" ({from})"));
+        }
+        let mut line = match (step.action.as_str(), &step.new_id, report.dry_run) {
+            ("skip", Some(new), _) => {
+                format!("skip {} → {new} (already imported)", step.old_id)
+            }
+            (_, _, true) => format!("would create {} {detail} {}", step.old_id, step.title),
+            (_, Some(new), false) => {
+                format!("created {} → {new} {detail} {}", step.old_id, step.title)
+            }
+            _ => format!("create {} {detail} {}", step.old_id, step.title),
+        };
+        if let Some(parent) = &step.parent {
+            line.push_str(&format!(" [parent: {parent}]"));
+        }
+        if !step.blocked_by.is_empty() {
+            line.push_str(&format!(" [blocked by: {}]", step.blocked_by.join(", ")));
+        }
+        lines.push(line);
+    }
+    for d in &report.deferred_blocks {
+        let verb = match (d.applied, report.dry_run) {
+            (true, _) => "blocked",
+            (false, true) => "would block",
+            (false, false) => "block",
+        };
+        lines.push(format!(
+            "{verb} {} by {} (deferred: parent/blocker cycle)",
+            d.id_old, d.by_old
+        ));
+    }
+    if report.errors.is_empty() {
+        let from = format!("{} {}", report.layout.as_str(), report.origin);
+        lines.push(if report.dry_run {
+            format!(
+                "Dry run: would create {} tickets, skip {} already imported ({from} → {}); nothing written",
+                report.would_create, report.skipped, report.source
+            )
+        } else {
+            format!(
+                "Imported {} tickets, skipped {} already imported ({from} → {}); id map: {}",
+                report.created,
+                report.skipped,
+                report.source,
+                report.map_file.display()
+            )
+        });
+    }
+    lines
 }
 
 fn format_ticket_list_line(t: &Ticket) -> String {
@@ -1043,6 +1143,53 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     print_json(&t)?;
                 } else {
                     println!("Unblocked ticket {}", format_ticket_list_line(&t));
+                }
+            }
+            TicketCmd::Export {
+                dir,
+                status,
+                all,
+                force,
+            } => {
+                let statuses = parse_status_filter(status.as_deref())?;
+                let report = svc.ticket_export(&dir, statuses, all, force)?;
+                warn_ticket_adapter_diagnostics(&report.diagnostics);
+                if cli_json {
+                    print_json(&report)?;
+                } else {
+                    println!("{}", format_export_summary(&report));
+                }
+            }
+            TicketCmd::Import {
+                dir,
+                status,
+                dry_run,
+                map_file,
+            } => {
+                let statuses = parse_status_filter(status.as_deref())?;
+                let report = svc.ticket_import(
+                    &dir,
+                    TicketImportOptions {
+                        statuses,
+                        dry_run,
+                        map_file,
+                    },
+                )?;
+                if cli_json {
+                    print_json(&report)?;
+                } else {
+                    for line in format_import_lines(&report) {
+                        println!("{line}");
+                    }
+                    for w in &report.warnings {
+                        eprintln!("warning: {w}");
+                    }
+                    for e in &report.errors {
+                        eprintln!("error: {e}");
+                    }
+                }
+                if !report.errors.is_empty() {
+                    std::process::exit(1);
                 }
             }
             TicketCmd::Validate => {

@@ -219,6 +219,14 @@ def main():
         "DIR/release (10 ms polls, at most 25 s, below the host's 30 s RPC timeout) before "
         "handling the request normally (repeatable).",
     )
+    parser.add_argument(
+        "--fail-create-after",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Fail every `ticket.create` once N creates have succeeded (counted in the state "
+        "file's `_create_successes`, so the count survives adapter restarts).",
+    )
     parser.add_argument("--timeout-after-write-method", default=None)
     parser.add_argument("--timeout-after-write-status", default=None)
     parser.add_argument("--validate-fail", action="store_true")
@@ -562,7 +570,16 @@ def main():
                     },
                 )
             elif method == "ticket.create":
+                if args.fail_create_after is not None:
+                    def create_budget_spent(data):
+                        return int(data.get("_create_successes", 0)) >= args.fail_create_after
+
+                    if store.with_state(create_budget_spent, write=False):
+                        send_error(req_id, ERR_UPSTREAM_ERROR, "injected ticket.create failure")
+                        continue
+
                 def do_create(data):
+                    data["_create_successes"] = int(data.get("_create_successes", 0)) + 1
                     nid = int(data.get("next_id", 1))
                     data["next_id"] = nid + 1
                     tid = f"#{nid}"

@@ -426,6 +426,42 @@ pub enum TicketCmd {
     },
     /// Validate the configured ticket source / external adapter
     Validate,
+    /// Export tickets to a portable bundle directory (`manifest.json` + `tickets/*.md`)
+    ///
+    /// Exports open tickets (triage, icebox, ready, in_progress) by default. Refuses a
+    /// non-empty directory unless `--force` is passed; `--force` replaces only `manifest.json`
+    /// and `tickets/`.
+    Export {
+        /// Destination directory (missing or empty unless `--force`)
+        dir: PathBuf,
+        /// Export exactly these statuses (comma-separated, e.g. `ready,triage`)
+        #[arg(long, value_name = "S,...")]
+        status: Option<String>,
+        /// Also export `done` and `closed` tickets
+        #[arg(long, conflicts_with = "status")]
+        all: bool,
+        /// Replace an existing bundle in a non-empty directory
+        #[arg(long)]
+        force: bool,
+    },
+    /// Import tickets from a 2.0 bundle, a 1.x `ab ticket export` archive, or a 1.x
+    /// `source = "file"` directory (e.g. `.autobuild/tickets`)
+    ///
+    /// Parents and blockers are created first and remapped to the new ids. `id-map.json`
+    /// records `old → new` so re-running the same command resumes an interrupted import.
+    Import {
+        /// Bundle or 1.x ticket directory
+        dir: PathBuf,
+        /// Import only tickets whose (mapped) status is listed (comma-separated)
+        #[arg(long, value_name = "S,...")]
+        status: Option<String>,
+        /// Show the plan and warnings without writing anything
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Where to read and write the id map (default `<dir>/id-map.json`)
+        #[arg(long = "map-file", value_name = "PATH")]
+        map_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1504,6 +1540,112 @@ mod tests {
             );
         }
         assert!(parse_cli(&["ab", "ticket", "search"]).is_err());
+
+        // Export / import flags (tickets.md §6.1), `--json` before or after.
+        for args in [
+            &[
+                "ab",
+                "--json",
+                "ticket",
+                "export",
+                "out",
+                "--status",
+                "ready,triage",
+                "--force",
+            ][..],
+            &[
+                "ab",
+                "ticket",
+                "export",
+                "out",
+                "--status",
+                "ready,triage",
+                "--force",
+                "--json",
+            ][..],
+        ] {
+            let cli = parse_cli(args).unwrap();
+            assert!(cli.json);
+            match cli.command {
+                Commands::Ticket {
+                    cmd:
+                        TicketCmd::Export {
+                            dir,
+                            status,
+                            all,
+                            force,
+                        },
+                } => {
+                    assert_eq!(dir, PathBuf::from("out"));
+                    assert_eq!(status.as_deref(), Some("ready,triage"));
+                    assert!(!all && force);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        match parse_cli(&["ab", "ticket", "export", "out", "--all"])
+            .unwrap()
+            .command
+        {
+            Commands::Ticket {
+                cmd:
+                    TicketCmd::Export {
+                        status, all, force, ..
+                    },
+            } => assert!(status.is_none() && all && !force),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            parse_cli(&[
+                "ab", "ticket", "export", "out", "--all", "--status", "ready"
+            ])
+            .is_err(),
+            "--all conflicts with --status"
+        );
+        assert!(parse_cli(&["ab", "ticket", "export"]).is_err());
+        let cli = parse_cli(&[
+            "ab",
+            "ticket",
+            "import",
+            ".autobuild/tickets",
+            "--status",
+            "triage,icebox",
+            "--dry-run",
+            "--map-file",
+            "map.json",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Commands::Ticket {
+                cmd:
+                    TicketCmd::Import {
+                        dir,
+                        status,
+                        dry_run,
+                        map_file,
+                    },
+            } => {
+                assert_eq!(dir, PathBuf::from(".autobuild/tickets"));
+                assert_eq!(status.as_deref(), Some("triage,icebox"));
+                assert!(dry_run);
+                assert_eq!(map_file, Some(PathBuf::from("map.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_cli(&["ab", "ticket", "import", "b"]).unwrap().command {
+            Commands::Ticket {
+                cmd:
+                    TicketCmd::Import {
+                        status,
+                        dry_run,
+                        map_file,
+                        ..
+                    },
+            } => assert!(status.is_none() && !dry_run && map_file.is_none()),
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         // List with --all and --status
         match parse_cli(&["ab", "ticket", "list", "--all"])

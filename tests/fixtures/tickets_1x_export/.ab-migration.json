@@ -1,0 +1,1 @@
+{"version":1,"identity":"fixture","source":"github:org/repo","keys":{"#1":"k1","#2":"k2","#3":"k3","#4":"k4","#5":"k5"},"states":{"Open":"open","Finished":"finished","Canceled":"canceled","Icebox":"icebox"},"roles":{"open":["ready"],"finished":["done"],"canceled":["rejected"],"icebox":["backlog"]}}
