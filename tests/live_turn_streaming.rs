@@ -529,3 +529,249 @@ runner = "codex"
     )));
     assert!(codex_events.iter().any(|e| matches!(e, TurnStreamEvent::Result { status, is_error: false, .. } if status.as_deref() == Some("completed"))));
 }
+
+#[test]
+fn ab_up_streams_claude_stream_json_live_and_persists_token_telemetry() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let fake_bin = TempDir::new().unwrap();
+    let argv_file = fake_bin.path().join("argv.txt");
+    let first_marker = fake_bin.path().join("first_turn.started");
+    let ready_flag = fake_bin.path().join("stage1.ready");
+    let proceed_flag = fake_bin.path().join("proceed.flag");
+    let _release_guard = FlagReleaseGuard(proceed_flag.clone());
+
+    // Fake `claude` speaking `stream-json --verbose`: the first invocation records its argv,
+    // echoes the preassigned `--session-id` in `system/init`, emits a few events interleaved
+    // with control frames, then blocks until released; any later (re-wake) turn ends at once.
+    let fake_claude = fake_bin.path().join("claude");
+    write_executable(
+        &fake_claude,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+cat >/dev/null
+if [ -f '{first}' ]; then
+    echo '{{"type":"result","subtype":"success","is_error":false,"result":"idle"}}'
+    exit 0
+fi
+: > '{first}'
+: > '{argv}'
+for a in "$@"; do printf '%s\n' "$a" >> '{argv}'; done
+sid=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--session-id" ]; then sid="$a"; fi
+    prev="$a"
+done
+echo '{{"type":"system","subtype":"hook_started","hook_name":"SessionStart"}}'
+echo '{{"type":"system","subtype":"init","session_id":"'"$sid"'","model":"claude-test","tools":["Bash"]}}'
+echo '{{"type":"assistant","message":{{"id":"msg_1","content":[{{"type":"thinking","thinking":"Planning the work"}}],"usage":{{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":800}}}}}}'
+echo '{{"type":"assistant","message":{{"id":"msg_1","content":[{{"type":"tool_use","id":"tu_1","name":"Bash","input":{{"command":"cargo test"}}}}],"usage":{{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":800}}}}}}'
+echo '{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed"}}}}'
+: > '{ready}'
+while [ ! -f '{proceed}' ]; do
+    sleep 0.02
+done
+echo '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"tu_1","content":"ok","is_error":false}}]}}}}'
+echo '{{"type":"assistant","message":{{"id":"msg_2","content":[{{"type":"text","text":"All green."}}],"usage":{{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":800}}}}}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"duration_ms":1234,"result":"All green.","session_id":"'"$sid"'","usage":{{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":800}}}}'
+"#,
+            first = first_marker.display(),
+            argv = argv_file.display(),
+            ready = ready_flag.display(),
+            proceed = proceed_flag.display(),
+        ),
+    );
+    // Failing `agy` / `codex` stubs so a host CLI can never be invoked.
+    for name in ["agy", "codex"] {
+        write_executable(
+            &fake_bin.path().join(name),
+            "#!/bin/sh\necho \"ERROR: real CLI runner '$0' invoked unexpectedly during isolated test\" >&2\nexit 97\n",
+        );
+    }
+
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+
+[director]
+mode = "interactive"
+
+[runtime]
+max_concurrent_turns = 2
+turn_timeout_seconds = 30
+poll_interval_ms = 50
+
+[roles.lead]
+runner = "claude"
+model = "claude-test"
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    stage_init_skills(&root);
+    run_git(&root, &["commit", "-m", "commit skills"]);
+
+    let ticket = director
+        .ticket_create(
+            "Claude stream-json",
+            "Verify live claude stream-json telemetry",
+            "ready",
+            None,
+        )
+        .unwrap();
+    let build = director
+        .build_start(&ticket.id, Some("claude-stream"), None)
+        .unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", fake_bin.path().display());
+    let ab_bin = env!("CARGO_BIN_EXE_ab");
+    let child = support::ab_command(Path::new(ab_bin), &root)
+        .arg("up")
+        .env("PATH", test_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ab up");
+    let up_guard = ChildGuard::new(child);
+
+    assert!(
+        wait_until(Duration::from_secs(15), || ready_flag.exists()),
+        "fake claude never reached stage1.ready"
+    );
+
+    // The fake recorded the headless argv: stream-json flags before the session/model flags.
+    let argv: Vec<String> = fs::read_to_string(&argv_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(argv.len(), 9, "{argv:?}");
+    assert_eq!(
+        argv[..5],
+        [
+            "-p",
+            "--dangerously-skip-permissions",
+            "--output-format",
+            "stream-json",
+            "--verbose"
+        ],
+        "{argv:?}"
+    );
+    assert_eq!(argv[5], "--session-id", "{argv:?}");
+    let session_id = argv[6].clone();
+    assert!(
+        uuid::Uuid::parse_str(&session_id).is_ok(),
+        "--session-id should be a UUID: {session_id}"
+    );
+    assert_eq!(argv[7..], ["--model", "claude-test"], "{argv:?}");
+
+    // Mid-flight: the turn is still running and its structured events are already on disk.
+    let db_path = board_db_path(&root);
+    let board = Board::open_and_init(&db_path).unwrap();
+    let active = board.list_active_turn_runs().unwrap();
+    assert_eq!(active.len(), 1, "{active:?}");
+    let turn = active[0].clone();
+    assert_eq!(turn.runner, "claude");
+    assert!(turn.ended_at.is_none());
+    assert_eq!(turn.runner_session_id.as_deref(), Some(session_id.as_str()));
+    assert_eq!(turn.session_source.as_deref(), Some("preassigned"));
+
+    let log = artifacts_dir(&root).join(turn.transcript_path.as_deref().unwrap());
+    let mut mid = Vec::new();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            mid = read_transcript_events_from_offset(&log, "claude", 0)
+                .map(|(events, _)| events)
+                .unwrap_or_default();
+            mid.iter()
+                .any(|e| matches!(e, TurnStreamEvent::ToolCall { .. }))
+        }),
+        "mid-flight transcript never showed the tool call: {mid:?}"
+    );
+    assert!(mid.iter().any(|e| matches!(
+        e,
+        TurnStreamEvent::Init { runner, session_id: Some(sid), model }
+            if runner == "claude" && *sid == session_id && model.as_deref() == Some("claude-test")
+    )));
+    assert!(
+        mid.iter().any(
+            |e| matches!(e, TurnStreamEvent::Thinking { text } if text == "Planning the work")
+        )
+    );
+    assert!(mid.iter().any(|e| matches!(
+        e,
+        TurnStreamEvent::ToolCall { name, summary, .. }
+            if name == "Bash" && summary.as_deref() == Some("cargo test")
+    )));
+    assert!(
+        !mid.iter().any(|e| matches!(e, TurnStreamEvent::Raw { .. })),
+        "control frames leaked as raw events: {mid:?}"
+    );
+    assert!(
+        board
+            .get_turn_run(&turn.id)
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_none()
+    );
+
+    // Release the turn and wait for it to finish.
+    fs::write(&proceed_flag, "go\n").unwrap();
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            board
+                .get_turn_run(&turn.id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.ended_at.is_some())
+        }),
+        "claude turn did not finish after release"
+    );
+    drop(up_guard);
+
+    let done = board.get_turn_run(&turn.id).unwrap().unwrap();
+    assert_eq!(done.build_id.as_deref(), Some(build.id.as_str()));
+    assert_eq!(done.exit_code, Some(0));
+    assert_eq!(done.input_tokens, Some(1200));
+    assert_eq!(done.output_tokens, Some(300));
+    assert_eq!(done.cached_tokens, Some(800));
+    assert_eq!(done.total_tokens, Some(1500));
+    assert_eq!(done.runner_session_id.as_deref(), Some(session_id.as_str()));
+
+    let (events, _) = read_transcript_events_from_offset(&log, "claude", 0).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, TurnStreamEvent::Raw { .. })),
+        "{events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        TurnStreamEvent::ToolResult { call_id, output, is_error: false, .. }
+            if call_id.as_deref() == Some("tu_1") && output.as_deref() == Some("ok")
+    )));
+    assert!(events.iter().any(
+        |e| matches!(e, TurnStreamEvent::Text { text, delta: false } if text == "All green.")
+    ));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        TurnStreamEvent::Usage {
+            final_total: true,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        TurnStreamEvent::Result {
+            is_error: false,
+            duration_ms: Some(1234),
+            ..
+        }
+    )));
+}

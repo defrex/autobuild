@@ -1369,6 +1369,22 @@ fn build_headless_command(runner: &ResolvedRoleRunner, prompt: &str) -> Result<C
     build_headless_command_for(runner, prompt, &LaunchMode::fresh())
 }
 
+/// The default live-streaming flags for headless `claude` (`--output-format stream-json
+/// --verbose`; `claude -p` rejects `stream-json` without `--verbose`), minus whatever the
+/// user's `runner.args` already set: an explicit `--output-format` (as its own token or
+/// `--output-format=...`) drops the pair entirely, and an existing `--verbose` is not duplicated.
+fn claude_output_format_args(args: &[String]) -> &'static [&'static str] {
+    let sets_format = args
+        .iter()
+        .any(|a| a == "--output-format" || a.starts_with("--output-format="));
+    let has_verbose = args.iter().any(|a| a == "--verbose");
+    match (sets_format, has_verbose) {
+        (true, _) => &[],
+        (false, true) => &["--output-format", "stream-json"],
+        (false, false) => &["--output-format", "stream-json", "--verbose"],
+    }
+}
+
 /// Builds the adapter argv for a fresh or resumed turn (see runtime.md "Resume invocation").
 fn build_headless_command_for(
     runner: &ResolvedRoleRunner,
@@ -1404,6 +1420,7 @@ fn build_headless_command_for(
         RunnerSpec::Claude => {
             let mut c = Command::new("claude");
             c.arg("-p").arg("--dangerously-skip-permissions");
+            c.args(claude_output_format_args(&runner.args));
             match (resume_id, mode) {
                 (Some(id), _) => {
                     c.arg("--resume").arg(id);
@@ -2386,7 +2403,13 @@ mod tests {
             (
                 None,
                 vec![],
-                vec!["-p", "--dangerously-skip-permissions"],
+                vec![
+                    "-p",
+                    "--dangerously-skip-permissions",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                ],
                 vec![
                     "exec",
                     "--dangerously-bypass-approvals-and-sandbox",
@@ -2405,6 +2428,9 @@ mod tests {
                 vec![
                     "-p",
                     "--dangerously-skip-permissions",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
                     "--model",
                     "test-model",
                 ],
@@ -2430,6 +2456,9 @@ mod tests {
                 vec![
                     "-p",
                     "--dangerously-skip-permissions",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
                     "--extra",
                     "two words",
                 ],
@@ -2455,6 +2484,9 @@ mod tests {
                 vec![
                     "-p",
                     "--dangerously-skip-permissions",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
                     "--model",
                     "test-model",
                     "--extra",
@@ -2501,6 +2533,61 @@ mod tests {
                     }
                     assert_command(&runner, prompt, adapter, &expected);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn claude_headless_argv_respects_output_format_overrides() {
+        const UUID: &str = "11111111-2222-4333-8444-555555555555";
+        let modes: [(LaunchMode, [&str; 2]); 2] = [
+            (
+                LaunchMode::Fresh {
+                    preassigned_session_id: Some(UUID.into()),
+                },
+                ["--session-id", UUID],
+            ),
+            (
+                LaunchMode::Resume {
+                    session_id: "sess-1".into(),
+                    from_turn_id: "trn_prev".into(),
+                },
+                ["--resume", "sess-1"],
+            ),
+        ];
+        // (runner.args, default flags expected after `-p --dangerously-skip-permissions`,
+        // expected `--verbose` occurrences)
+        let cases: [(&[&str], &[&str], usize); 5] = [
+            (&[], &["--output-format", "stream-json", "--verbose"], 1),
+            (&["--output-format", "text"], &[], 0),
+            (&["--output-format=json"], &[], 0),
+            (&["--verbose"], &["--output-format", "stream-json"], 1),
+            (&["--output-format", "stream-json", "--verbose"], &[], 1),
+        ];
+        for (mode, session) in &modes {
+            for (args, defaults, verbose_count) in cases {
+                let runner = ResolvedRoleRunner {
+                    runner: "claude".into(),
+                    model: Some("opus".into()),
+                    args: args.iter().map(|s| (*s).to_owned()).collect(),
+                };
+                let command = build_headless_command_for(&runner, "prompt", mode).unwrap();
+                assert_eq!(command.get_program(), "claude");
+                let got: Vec<String> = command
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                let mut expected = vec!["-p", "--dangerously-skip-permissions"];
+                expected.extend_from_slice(defaults);
+                expected.extend_from_slice(session);
+                expected.extend_from_slice(&["--model", "opus"]);
+                expected.extend_from_slice(args);
+                assert_eq!(got, expected, "args {args:?}, mode {session:?}");
+                assert_eq!(
+                    got.iter().filter(|a| *a == "--verbose").count(),
+                    verbose_count,
+                    "args {args:?}"
+                );
             }
         }
     }
@@ -2564,6 +2651,13 @@ mod tests {
         for (name, args) in cases {
             let (prog, got) = argv(&interactive_director_command(&rr(name), "hi").unwrap());
             assert_eq!(prog, name);
+            // The interactive Director never gets headless `-p` / stream-json flags.
+            for headless_only in ["-p", "--output-format", "stream-json"] {
+                assert!(
+                    !got.iter().any(|a| a == headless_only),
+                    "{name}: {got:?} has {headless_only}"
+                );
+            }
             assert_eq!(
                 got,
                 args.iter()

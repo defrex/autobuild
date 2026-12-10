@@ -110,6 +110,8 @@ fn resume_and_preassigned_argv_matrix() {
         [
             "-p",
             "--dangerously-skip-permissions",
+            "--output-format",
+            "stream-json",
             "--session-id",
             "11111111-2222-4333-8444-555555555555",
             "--model",
@@ -122,6 +124,8 @@ fn resume_and_preassigned_argv_matrix() {
         [
             "-p",
             "--dangerously-skip-permissions",
+            "--output-format",
+            "stream-json",
             "--resume",
             "sess-1",
             "--model",

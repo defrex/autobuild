@@ -120,7 +120,16 @@ pub enum TurnStreamEvent {
 
 /// Parses a single logical stdout line emitted by `runner` into zero or more
 /// structured [`TurnStreamEvent`]s.
+///
+/// Every [`TurnStreamEvent::ToolCall`] without a (non-blank) wire summary gets one derived from
+/// its `name` and `input` (runtime.md §2), whichever runner produced it.
 pub fn parse_stdout_line(runner: &str, line: &str) -> Vec<TurnStreamEvent> {
+    let mut events = parse_stdout_line_events(runner, line);
+    tool_summary::fill_tool_call_summaries(&mut events);
+    events
+}
+
+fn parse_stdout_line_events(runner: &str, line: &str) -> Vec<TurnStreamEvent> {
     let line = line.strip_suffix('\r').unwrap_or(line);
     if line.is_empty() {
         return Vec::new();
@@ -684,11 +693,13 @@ fn parse_claude_line(line: &str) -> Vec<TurnStreamEvent> {
                     model: obj.get("model").and_then(Value::as_str).map(str::to_string),
                 }]
             } else {
-                vec![TurnStreamEvent::Raw {
-                    text: line.to_string(),
-                }]
+                // Every other `system` subtype (`hook_started`, `hook_response`, `status`,
+                // `task_*`, ...) is control/status chatter, not turn content.
+                Vec::new()
             }
         }
+        // Benign rate-limit status; failures surface through `result` or stderr.
+        "rate_limit_event" => Vec::new(),
         "assistant" => {
             let mut events = Vec::new();
             let message = obj.get("message").and_then(Value::as_object);
@@ -1841,6 +1852,8 @@ pub fn read_transcript_sessions(
     Ok((observed, header_session.filter(|s| !s.is_empty())))
 }
 
+mod tool_summary;
+
 #[cfg(test)]
 mod custom_runner_tests;
 #[cfg(test)]
@@ -2044,8 +2057,10 @@ mod tests {
         )));
         assert!(events.iter().any(|e| matches!(
             e,
-            TurnStreamEvent::ToolCall { name, call_id, .. }
-                if name == "Bash" && call_id.as_deref() == Some("tu_1")
+            TurnStreamEvent::ToolCall { name, call_id, summary, .. }
+                if name == "Bash"
+                && call_id.as_deref() == Some("tu_1")
+                && summary.as_deref() == Some("ls")
         )));
         assert!(events.iter().any(|e| matches!(
             e,
@@ -2069,6 +2084,146 @@ mod tests {
                 cached_tokens: Some(200),
                 total_tokens: Some(580),
             }
+        );
+    }
+
+    #[test]
+    fn claude_control_frames_are_ignored() {
+        let ignored = [
+            r#"{"type":"system","subtype":"hook_started","hook_name":"SessionStart","session_id":"s"}"#,
+            r#"{"type":"system","subtype":"hook_response","hook_name":"SessionStart","output":"ok"}"#,
+            r#"{"type":"system","subtype":"status","status":"compacting"}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"t1"}"#,
+            r#"{"type":"system","subtype":"task_progress","task_id":"t1"}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"t1"}"#,
+            r#"{"type":"system"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"plain"}}"#,
+        ];
+        for line in ignored {
+            assert_eq!(parse_stdout_line("claude", line), Vec::new(), "{line}");
+        }
+
+        assert_eq!(
+            parse_stdout_line(
+                "claude",
+                r#"{"type":"system","subtype":"init","session_id":"s1","model":"m"}"#
+            ),
+            vec![TurnStreamEvent::Init {
+                runner: "claude".to_string(),
+                session_id: Some("s1".to_string()),
+                model: Some("m".to_string()),
+            }]
+        );
+        for raw in [
+            "plain text reply",
+            r#"{"no_type":1}"#,
+            r#"{"type":"brand_new_frame"}"#,
+        ] {
+            assert_eq!(
+                parse_stdout_line("claude", raw),
+                vec![TurnStreamEvent::Raw {
+                    text: raw.to_string()
+                }],
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_stream_json_realistic_turn_usage_not_double_counted() {
+        // `claude -p --output-format stream-json --verbose` emits one `assistant` frame per
+        // content block, each repeating the message's cumulative `usage`.
+        let usage = r#"{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":800}"#;
+        let lines = [
+            r#"{"type":"system","subtype":"hook_started","hook_name":"SessionStart"}"#.to_string(),
+            r#"{"type":"system","subtype":"init","session_id":"cl_9","model":"claude-x","tools":["Bash"]}"#.to_string(),
+            r#"{"type":"system","subtype":"hook_response","hook_name":"SessionStart","output":""}"#.to_string(),
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"msg_1","content":[{{"type":"thinking","thinking":"plan"}}],"usage":{usage}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"msg_1","content":[{{"type":"tool_use","id":"tu_1","name":"Bash","input":{{"command":"cargo test"}}}}],"usage":{usage}}}}}"#
+            ),
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#.to_string(),
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":[{"type":"text","text":"ok"}]}]}}"#.to_string(),
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"msg_2","content":[{{"type":"text","text":"Done."}}],"usage":{usage}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"result","subtype":"success","is_error":false,"duration_ms":42,"result":"Done.","session_id":"cl_9","usage":{usage}}}"#
+            ),
+        ];
+        let events: Vec<TurnStreamEvent> = lines
+            .iter()
+            .flat_map(|l| parse_stdout_line("claude", l))
+            .collect();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, TurnStreamEvent::Raw { .. })),
+            "{events:?}"
+        );
+        let kinds: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                TurnStreamEvent::Init { .. } => Some("init"),
+                TurnStreamEvent::Thinking { .. } => Some("thinking"),
+                TurnStreamEvent::ToolCall { .. } => Some("tool_call"),
+                TurnStreamEvent::ToolResult { .. } => Some("tool_result"),
+                TurnStreamEvent::Text { .. } => Some("text"),
+                TurnStreamEvent::Result { .. } => Some("result"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "init",
+                "thinking",
+                "tool_call",
+                "tool_result",
+                "text",
+                "result"
+            ]
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::ToolCall { summary, .. } if summary.as_deref() == Some("cargo test")
+        )));
+        let expected = TurnUsage {
+            input_tokens: Some(1200),
+            output_tokens: Some(300),
+            cached_tokens: Some(800),
+            total_tokens: Some(1500),
+        };
+        assert_eq!(
+            extract_usage_from_lines("claude", lines.iter().map(String::as_str)),
+            expected
+        );
+
+        // `--output-format json` override: a single `result` object.
+        let json_line = format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"result":"Done.","usage":{usage}}}"#
+        );
+        let events = parse_stdout_line("claude", &json_line);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                TurnStreamEvent::Usage {
+                    final_total: true,
+                    ..
+                },
+                TurnStreamEvent::Result {
+                    is_error: false,
+                    ..
+                }
+            ]
+        ));
+        assert_eq!(
+            extract_usage_from_lines("claude", [json_line.as_str()]),
+            expected
         );
     }
 
