@@ -90,6 +90,12 @@ case "$scenario" in
     printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Recovered."}}],"usage":{{"input":20,"output":2,"cacheRead":0,"totalTokens":22}},"stopReason":"stop"}}}}'
     printf '%s\n' '{{"type":"agent_settled","aborted":false}}'
     ;;
+  null-text)
+    header
+    printf '%s\n' '{{"type":"tool_execution_end","toolCallId":"call-1","toolName":"bash","result":{{"content":[{{"type":"text","text":null}},{{"type":"text","text":"out"}},{{"type":"text","text":7}}]}},"isError":false}}'
+    printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":null}},{{"type":"text"}},{{"type":"text","text":"Fine."}}],"usage":{{"input":5,"output":1,"cacheRead":0,"totalTokens":6}},"stopReason":"stop"}}}}'
+    printf '%s\n' '{{"type":"agent_settled","aborted":false}}'
+    ;;
   block)
     if [ -n "$resumed" ]; then ok; exit 0; fi
     trap 'exit 143' TERM
@@ -439,6 +445,29 @@ fn pi_adapter_auto_retried_error_then_stop_exits_zero() {
         fs::read_to_string(fx.side("call-1.stdin")).unwrap(),
         "hello"
     );
+}
+
+#[test]
+fn pi_adapter_skips_null_and_non_string_text_parts() {
+    let fx = Fixture::new("null-text");
+    let out = fx.run_adapter("hello");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let of = |kind: &str| {
+        events
+            .iter()
+            .filter(|e| e["ab_event"] == kind)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of("tool_result")[0]["output"], "out", "{stdout}");
+    let texts: Vec<_> = of("text").iter().map(|e| e["text"].clone()).collect();
+    assert_eq!(texts, ["Fine."], "{stdout}");
 }
 
 #[test]

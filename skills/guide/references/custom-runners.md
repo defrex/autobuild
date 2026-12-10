@@ -40,10 +40,12 @@ runner = "sh:exec my-agent --headless"
 Per role, per build or per job:
 
 ```sh
-ab runner override coder --runner cmd+resume:/usr/local/bin/ab-pi-runner --ttl 2h --reason "<text>"
-ab runner override --build <slug> lead --runner cmd+resume:/usr/local/bin/ab-pi-runner
-ab spawn coder --prompt "<assignment>" --runner cmd+resume:/usr/local/bin/ab-pi-runner --model <model>
+ab runner override coder --runner cmd+resume:/usr/local/bin/ab-pi-runner --model <provider>/<id> --ttl 2h --reason "<text>"
+ab runner override --build <slug> lead --runner cmd+resume:/usr/local/bin/ab-pi-runner --model <provider>/<id>
+ab spawn coder --prompt "<assignment>" --runner cmd+resume:/usr/local/bin/ab-pi-runner --model <provider>/<id>
 ```
+
+An override that switches the runner never inherits `model` or `args` (a repo-wide override never inherits them at all): pass `--model`, or the adapter runs Pi's default model with `AB_MODEL` unset.
 
 ### Paths
 
@@ -107,7 +109,7 @@ printf '%s\n' '{"ab_event":"usage","input_tokens":1200,"output_tokens":80,"cache
 
 - **Usage:** usage events are increments and are summed. A `"final": true` event is the authoritative cumulative total and replaces the sum. A missing `total_tokens` is filled in as input + output. Counts are non-negative integers.
 - **`null`** counts as absent.
-- **Fallback:** invalid JSON, an unknown `ab_event`, or a missing or wrong-typed required field keeps the line as plain text. Nothing is dropped and nothing fails the turn.
+- **Fallback:** invalid JSON, an unknown `ab_event`, a missing required field, or any wrong-typed field (including optional ones such as `delta` or `duration_ms`) keeps the whole line as plain text. Nothing is dropped and nothing fails the turn.
 - **Legacy marker:** a plain `ab-session-id: <id>` line still records the session ID.
 
 ## Resume
@@ -184,9 +186,11 @@ def text_parts(content):
     if not isinstance(content, list):
         return ""
     return "".join(
-        part.get("text", "")
+        part["text"]
         for part in content
-        if isinstance(part, dict) and part.get("type") == "text"
+        if isinstance(part, dict)
+        and part.get("type") == "text"
+        and isinstance(part.get("text"), str)
     )
 
 
