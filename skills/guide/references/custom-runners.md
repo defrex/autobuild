@@ -95,7 +95,7 @@ A stdout line that is a JSON object with a string `ab_event` is decoded into a s
 |---|---|---|---|
 | `init` | `session_id` (non-empty) | `model` | Records the native session ID mid-turn, for resume. |
 | `text` | `text` | `delta` (bool) | Assistant output. |
-| `tool_use` | `name` | `input` (any JSON), `id`, `summary` | Live tool call; Mission Control shows `summary`. |
+| `tool_use` | `name` | `input` (any JSON), `id`, `summary` | Live tool call; Mission Control shows `summary` (derived from `name` + `input` when omitted). |
 | `tool_result` | none | `name`, `id`, `output`, `is_error`, `exit_code`, `duration_ms` | Tool outcome; a non-string `output` is stored as JSON text. |
 | `usage` | one of `input_tokens`, `output_tokens`, `cached_tokens`, `total_tokens` | `final` (bool) | Token telemetry. |
 

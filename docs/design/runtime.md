@@ -234,7 +234,7 @@ Autobuild 2.0 supports third-party and customer-authored agent CLIs without comp
     |---|---|---|
     | `init` | `session_id` (string, non-empty after trimming) | `model` |
     | `text` | `text` (string; empty → no event) | `delta` (bool, default `false`) |
-    | `tool_use` | `name` (non-empty string) | `input` (any JSON), `id` (→ `call_id`), `summary` (string; shown on Mission Control's tool line) |
+    | `tool_use` | `name` (non-empty string) | `input` (any JSON), `id` (→ `call_id`), `summary` (string; shown on Mission Control's tool line; core derives one from `name` + `input` when omitted) |
     | `tool_result` | — | `name`, `id` (→ `call_id`), `output` (string, or other JSON stored as its JSON text), `is_error` (bool, default `false`), `exit_code` (i32), `duration_ms` (integer ≥ 0) |
     | `usage` | at least one of `input_tokens` / `output_tokens` / `cached_tokens` / `total_tokens` (integers) | `final` (bool, default `false`) |
 
