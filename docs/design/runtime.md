@@ -202,7 +202,7 @@ When no builds are active and no wakes are pending, `ab up` consumes negligible 
 Autobuild 2.0 invokes native local CLIs on the host machine so users leverage their existing subscriptions, toolchains, and logins.
 
 ### Initial Built-in Adapters (Bootstrap)
-- **`claude`** — Claude Code CLI (non-interactive headless turns via `claude -p ...` with stream/JSON output capture; interactive Director via `claude` with initial prompt/skill).
+- **`claude`** — Claude Code CLI (non-interactive headless turns via `claude -p --dangerously-skip-permissions --output-format stream-json --verbose [--session-id <uuid> | --resume <id>] [--model <model>] <args...>` with prompt on stdin; when user-supplied `args` already pass `--output-format` / `--output-format=...`, core omits the default `--output-format stream-json --verbose` pair so explicit overrides still work, and when `args` already include `--verbose`, core does not duplicate it; interactive Director via `claude` with initial prompt/skill).
 - **`codex`** — OpenAI Codex CLI (headless turns via `codex exec --json ...`; interactive Director via `codex`).
 - **`agy`** — Antigravity CLI (headless turns via `agy --dangerously-skip-permissions --output-format stream-json [--model <model>] <args...> -p=<prompt>`; interactive Director via `agy`).
 - **Fake / script runner (for tests)** — Deterministic local command adapter so unit/integration tests exercise the full Board + daemon + worktree loop with zero live LLM calls.
@@ -281,7 +281,9 @@ Every turn produces:
       2. Else `timed_out=true` → `timed_out`, with the `cancel:` value as cause (default `timeout`).
       3. Else `spawn_error:` present or `exit_code != 0` → `failed`.
       4. Else → `succeeded`.
-  - Runner-aware stream parsing (`src/stream.rs`) extracts structured `TurnStreamEvent`s and non-double-counted `TurnUsage` (`input_tokens`, `output_tokens`, `cached_tokens`, `total_tokens`) from `agy` `stream-json`, `codex` `--json`, `claude` stream JSON (with plain-text `Raw` fallback), and shell runners.
+  - Runner-aware stream parsing (`src/stream.rs`) extracts structured `TurnStreamEvent`s and non-double-counted `TurnUsage` (`input_tokens`, `output_tokens`, `cached_tokens`, `total_tokens`) from `claude` `stream-json` (with plain-text `Raw` fallback for legacy transcripts or explicit `--output-format text` overrides), `agy` `stream-json`, `codex` `--json`, and shell/custom runners (`ab_event`).
+    - **Tool-call summaries:** `parse_stdout_line` populates a concise human-readable `ToolCall.summary` across all built-in runners (and custom `ab_event` `tool_use` frames) whenever the wire event omits an explicit summary, derived deterministically from tool name and `input` parameters (e.g., command line for shell/bash tools, file path and optional line range for read/write/edit tools, pattern + path for grep/glob/search tools, target paths for `codex` `file_change`, or a compact key-value fallback for other tools).
+    - **Claude `stream-json` hygiene:** `parse_claude_line` decodes `system/init`, `assistant` (`thinking`, `text`, `tool_use`, `usage`), `user` (`tool_result`), and `result`, while silently ignoring benign Claude control/status frames (non-`init` `system` subtypes such as `hook_started`, `hook_response`, `status`, `task_started`, `task_progress`, `task_notification`; `rate_limit_event`; and `user` frames carrying no `tool_result` blocks) instead of emitting raw JSON blobs as `TurnStreamEvent::Raw`. Plain non-JSON lines still fall back to `TurnStreamEvent::Raw`.
   - Stateless offset tailing (`read_transcript_events_from_offset`) supports v2 framed transcripts, legacy v1 (`=== STDOUT ===` / `=== STDERR ===`) transcripts, and raw JSONL files across arbitrary poll boundaries without breaking on partial trailing lines. To keep its public offset API stateless and correctness-first in T-6, it performs a lightweight zero-JSON-parse `O(total transcript bytes)` sequential prefix scan of `0..offset` before streaming the newly appended suffix incrementally via `BufReader` (working I/O and logical-line buffers are bounded by `O(MAX_LINE_PARSE_BYTES)`, while the returned event vector scales with events emitted from the new suffix; future consumers (e.g. a Web UI) may layer a stateful cursor if large-transcript polling warrants it).
 - Recorded `turn_runs` row on the Board (with `transcript_path` populated immediately at turn start while `ended_at IS NULL`, and extracted token counts persisted on completion)
 
@@ -305,7 +307,7 @@ Reactive turns (`lead`, and `director` in reactive mode) and specialist turns th
 Turns that Autobuild **interrupts** resume their native CLI session instead, so a long `coder` turn killed at minute 35 keeps its context (see [`decisions/010-interrupted-turn-resume.md`](../decisions/010-interrupted-turn-resume.md)):
 
 - **Session capture (D3).**
-  - **Fresh `claude` turns** get a preassigned `--session-id <uuid v4>`. It is stored in `turn_runs.runner_session_id` at launch (`session_source = 'preassigned'`), so it survives a crash from the first instant, and headless `claude` keeps its plain-text output.
+  - **Fresh `claude` turns** get a preassigned `--session-id <uuid v4>`. It is stored in `turn_runs.runner_session_id` at launch (`session_source = 'preassigned'`), so it survives a crash from the first instant even before `claude` emits its `system/init` frame. If `system/init` later reports a different non-empty UUID, mid-stream capture overwrites it (`observed`) as below.
   - **Mid-stream capture.** As soon as the stream yields the runner's session identifier, the runner persists it to `turn_runs.runner_session_id` mid-turn through a guarded write. The identifier comes from `TurnStreamEvent::Init`: `claude` `session_id`, `codex` `thread.started` `thread_id`, or `agy` `init` `conversation_id`. A different non-empty observed ID overwrites a preassigned one (`observed`).
   - **Resumed turns** record the ID they resumed (`resumed`).
   - **Validation.** IDs must be non-empty; `claude` IDs must be UUIDs.
@@ -329,7 +331,7 @@ Turns that Autobuild **interrupts** resume their native CLI session instead, so 
   
   For coordinators, the candidate is the actor's latest finished turn. For specialists, it is the turn linked to the job being resumed (`specialist_jobs.turn_id`).
 - **Resume invocation.** Each adapter maps resume to its native form:
-  - `claude -p --dangerously-skip-permissions --resume <id> [--model m] <args>` (prompt on stdin);
+  - `claude -p --dangerously-skip-permissions --output-format stream-json --verbose --resume <id> [--model m] <args>` (omitting the default `--output-format stream-json --verbose` pair when `<args>` already specifies `--output-format`, and avoiding duplicate `--verbose`; prompt on stdin);
   - `codex exec resume --dangerously-bypass-approvals-and-sandbox --json [-m m] <args> <id> -`;
   - `agy --dangerously-skip-permissions --output-format stream-json [--model m] <args> --conversation=<id> -p=<prompt>`.
   
