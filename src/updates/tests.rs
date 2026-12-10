@@ -211,7 +211,7 @@ impl MockServer {
         Self {
             rt: Some(rt),
             inner,
-            url: format!("http://127.0.0.1:{port}/repos/defrex/autobuild/releases?per_page=20"),
+            url: format!("http://127.0.0.1:{port}/repos/defrex/autobuild/releases?per_page=100"),
         }
     }
 

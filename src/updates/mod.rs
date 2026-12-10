@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{CONFIG_FILE, Config, ConfigSources, UpdatesConfig};
 
 /// The release list the checker polls.
-pub const RELEASES_URL: &str = "https://api.github.com/repos/defrex/autobuild/releases?per_page=20";
+pub const RELEASES_URL: &str =
+    "https://api.github.com/repos/defrex/autobuild/releases?per_page=100";
 /// The running Autobuild version.
 pub const RUNNING_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Whole-request timeout of one release-list fetch.

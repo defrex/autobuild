@@ -20,7 +20,7 @@ All agent work during an upgrade must remain **native and visible on the Board**
 
 ### 1. Periodic, Track-Aware Update Check
 
-- **Release source:** Unauthenticated GitHub Releases API (`GET https://api.github.com/repos/defrex/autobuild/releases?per_page=20`, `Accept: application/vnd.github+json`, `User-Agent: autobuild/<version>`), using conditional `If-None-Match` (`ETag`) so unchanged checks return `304 Not Modified`. Transport uses `ureq` + `rustls` (already in the workspace via `crates/ab-github`) with a short total timeout (`5s`).
+- **Release source:** Unauthenticated GitHub Releases API (`GET https://api.github.com/repos/defrex/autobuild/releases?per_page=100`, `Accept: application/vnd.github+json`, `User-Agent: autobuild/<version>`), using conditional `If-None-Match` (`ETag`) so unchanged checks return `304 Not Modified`. Transport uses `ureq` + `rustls` (already in the workspace via `crates/ab-github`) with a short total timeout (`5s`).
 - **Track-aware semver matching:** Compare `CARGO_PKG_VERSION` against non-draft release tags (`v<semver>` or `<semver>`):
   - **Stable binary (`2.x.y`, no pre-release):** only alert on strictly newer stable releases (no pre-release suffix).
   - **Pre-release binary (e.g. `2.0.0-beta.3`):** alert on strictly newer stable releases *or* strictly newer pre-releases on the same pre-release track (`beta` matches `beta.*`, `alpha` matches `alpha.*`, `rc` matches `rc.*`).
