@@ -293,3 +293,6 @@ When an external agent's request needs a genuine human decision, surface it to t
 
 This section holds this repository's policy for this role.
 Where it conflicts with the defaults above, this section takes precedence.
+
+- **Backup provider (`codex` / `gpt-6.1-sol`):** When either primary provider — `agy` (`gemini-4-neon-high`, used for `director`, `plan-reviewer`, and `code-reviewer`) or `claude` (`claude-opus-5-5`, used for `default` / implementation and other build roles) — hits a quota limit or outage, switch the affected scope(s) to the backup provider with `ab runner override <scope> --runner codex --model gpt-6.1-sol --ttl <until reset> --reason "<why>"` (for example, `default` for Claude outages, or `plan-reviewer` and `code-reviewer` for Antigravity outages; add `--build <slug>` when only one build is affected).
+  When `[director.fallback]` activates during an Antigravity outage, leave the `director` failover override on `codex` / `gpt-6.1-sol` until the cooldown expires or `agy` recovers.

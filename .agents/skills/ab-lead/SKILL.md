@@ -187,3 +187,5 @@ When their request needs a Director or user decision, escalate it as usual.
 
 This section holds this repository's policy for this role.
 Where it conflicts with the defaults above, this section takes precedence.
+
+- **Backup provider (`codex` / `gpt-6.1-sol`):** When a specialist turn fails due to a provider quota limit or outage on either primary provider (`agy` / `gemini-4-neon-high` for `plan-reviewer` and `code-reviewer`, or `claude` / `claude-opus-5-5` for `planner`, `coder`, `tester`, and `reconciler`), re-spawn that specialist on the backup provider with `ab spawn <role> --runner codex --model gpt-6.1-sol --prompt "..."` (`--prompt` is optional when continuing an interrupted job; restate `--runner codex --model gpt-6.1-sol` if you pass override flags on a re-spawn) and notify `@director` in `#escalations` so the Director can apply a repo-wide or per-build override if needed.
