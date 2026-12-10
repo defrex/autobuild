@@ -237,8 +237,8 @@ impl Ctx {
         Ok(v)
     }
 
-    /// Reads every remaining label / relation page of `issue`.
-    pub fn complete(&self, api: &Api<'_>, issue: &mut Issue) -> Result<(), AdapterError> {
+    /// Reads every remaining label page of `issue`.
+    pub fn complete_labels(&self, api: &Api<'_>, issue: &mut Issue) -> Result<(), AdapterError> {
         if issue.labels.truncated() {
             let all: Vec<LabelRef> = self.follow(
                 api,
@@ -252,6 +252,26 @@ impl Ctx {
                 page_info: None,
             };
         }
+        Ok(())
+    }
+
+    /// Whether `issue` carries the scope label. The first label page can
+    /// miss it (more than 20 labels), so a truncated page that does not
+    /// show it is completed before deciding.
+    pub fn scoped(&self, api: &Api<'_>, issue: &mut Issue) -> Result<bool, AdapterError> {
+        if self.in_scope(issue) {
+            return Ok(true);
+        }
+        if !issue.labels.truncated() {
+            return Ok(false);
+        }
+        self.complete_labels(api, issue)?;
+        Ok(self.in_scope(issue))
+    }
+
+    /// Reads every remaining label / relation page of `issue`.
+    pub fn complete(&self, api: &Api<'_>, issue: &mut Issue) -> Result<(), AdapterError> {
+        self.complete_labels(api, issue)?;
         if issue.inverse_relations.truncated() {
             let all: Vec<Relation> = self.follow(
                 api,
@@ -480,25 +500,52 @@ impl Ctx {
         issues.sort_by_key(Issue::number);
         let mut tickets = Vec::new();
         let mut diags = Vec::new();
+        // Open ready issues the `ready_assignee` filter drops, kept only
+        // for the `ready but unassigned` diagnostic (tickets.md §6.5).
+        let mut ready_unassigned: Vec<WireTicket> = Vec::new();
         for mut issue in issues {
-            if classify(&issue).is_err()
-                || !issue.team.key.eq_ignore_ascii_case(&team.key)
-                || !self.in_scope(&issue)
-            {
+            if classify(&issue).is_err() || !issue.team.key.eq_ignore_ascii_case(&team.key) {
                 continue;
+            }
+            match self.scoped(&api, &mut issue) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) if e.is_fatal_for_reads() => return Err(e),
+                Err(e) => {
+                    diags.push(format!(
+                        "linear {}: could not read labels: {}; omitted",
+                        issue.canonical_id(),
+                        e.message
+                    ));
+                    continue;
+                }
             }
             let st = status_of(&issue, &team);
             let keep = match status {
                 Some(s) => st == s,
                 None => params.include_closed || !st.is_closed(),
             };
+            if !keep {
+                continue;
+            }
             let assigned = ready_name.as_ref().is_none_or(|n| {
                 issue
                     .assignee
                     .as_ref()
                     .is_some_and(|a| a.display_name.eq_ignore_ascii_case(n))
             });
-            if !keep || !assigned {
+            if !assigned {
+                if st == Status::Ready && issue.assignee.is_none() {
+                    // `ready_labels` matching needs every label.
+                    if !self.cfg.ready_labels.is_empty() {
+                        match self.complete_labels(&api, &mut issue) {
+                            Ok(()) => {}
+                            Err(e) if e.is_fatal_for_reads() => return Err(e),
+                            Err(_) => continue,
+                        }
+                    }
+                    ready_unassigned.push(to_wire(&issue, &team, self.scope()));
+                }
                 continue;
             }
             match self.complete(&api, &mut issue) {
@@ -514,7 +561,7 @@ impl Ctx {
         if matches!(status, None | Some(Status::Ready))
             && let Some(ra) = &self.cfg.ready_assignee
         {
-            let refs: Vec<&WireTicket> = tickets.iter().collect();
+            let refs: Vec<&WireTicket> = tickets.iter().chain(&ready_unassigned).collect();
             diags.extend(unassigned_ready_diagnostics(
                 ra,
                 &self.cfg.ready_labels,

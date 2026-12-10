@@ -565,6 +565,7 @@ Steps 1–3 run before any per-issue request, so a widened response never trigge
   | Our team, found | `{ ticket, resolved_id: "ENG-42" }` |
   | Our team, missing or trashed | `{ ticket: null, resolved_id: "ENG-42", diagnostics: [] }`, so `ab ticket show 42` prints `ticket not found: ENG-42` |
   | Our team, archived in an open state (§6.3) | `{ ticket: null, resolved_id: "ENG-42", diagnostics: ["ENG-42 is archived in Linear"] }` |
+  | Our team's identifier now resolving to an issue moved to another team | `{ ticket: null, resolved_id: "ENG-42", diagnostics: ["ENG-42 moved to another team (now OPS-n)"] }`; writes answer `-32001` |
   | Out of scope (`scope_label` set, label missing) | `-32001` |
   | Foreign team (`OPS-7`) | `-32001`, "OPS-7 belongs to team OPS; this install manages ENG" |
 
@@ -609,7 +610,7 @@ One shared classifier, `classify(issue) → Live(status) | Gone(reason)`, serves
 - **`create_labels`:** `ticket.create` applies `labels ∪ create_labels` (deduplicated case-insensitively), plus the `scope_label` when set.
 - **Reserved name:** raw label writes, `create_labels`, `ready_labels` and `scope_label` naming `node` in any case are refused (`-32002` on writes, "set --kind node (or work) instead"; configuration error in config). Linear label names are unique case-insensitively, so a user label `Node` would collide with the managed one.
 - **`node` is exact-spelling** (as on GitHub, §5.3). Before writing `kind: node`, the validation phase looks the label up case-insensitively; one spelled differently is refused with `-32002` ("rename it to exactly `node` in Linear"). A missing label is created in the write phase, and a duplicate-name race re-reads and again requires the exact spelling.
-- **Scope filter:** with `scope_label` set, listings filter server-side (`labels: {some: {name: {eqIgnoreCase: <scope>}}}`); `ticket.get`, writes and watch re-reads treat an issue without the label as out of scope (§1).
+- **Scope filter:** with `scope_label` set, listings filter server-side (`labels: {some: {name: {eqIgnoreCase: <scope>}}}`); `ticket.get`, writes and watch re-reads treat an issue without the label as out of scope (§1). Issue payloads carry only the first 20 labels, so when that page is truncated and does not show the scope label, the remaining label pages are read before deciding (in listings, search and both watch poll kinds); a transient failure of that read omits the issue with a diagnostic rather than treating it as out of scope.
 - **The scope label is managed:** applied on create, never in `removedLabelIds`, hidden from visible `labels`, and dropped as redundant when named in explicit `labels`.
 - **Scope during writes** follows §5.3's precedence. The target must be in scope before anything is written (`-32001`). After that, every issue payload a mutation returns is checked before any further write, hydration or result:
 
@@ -685,11 +686,11 @@ One shared classifier, `classify(issue) → Live(status) | Gone(reason)`, serves
     2. archived in an open state → removed `archived`;
     3. team changed → removed `transferred`;
     4. lost `scope_label` → removed `out_of_scope`;
-    5. `completed` / `canceled` → one terminal upsert as `done` / `closed`, then dropped from the projection;
+    5. `completed` / `canceled`, or a state `state_map` reads as `done` / `closed` → one terminal upsert as `done` / `closed`, then dropped from the projection (the same test `ticket.list` applies);
     6. still open (listing lag) → carried forward; a transient read failure → carried forward with an `omitted` diagnostic.
 
     Scope and team are checked before open/closed, as on GitHub (§5.5), so an issue that left the team or the scope before closing is removed rather than upserted as terminal.
-- **`hwm` seeding:** the `Date` header of the full poll's first response (server time, captured before the listing) minus 5 s. An empty listing still seeds it. A missing or unparseable header leaves it unseeded and the next poll is full again; the local clock is never used.
+- **`hwm` seeding:** the `Date` header of the full poll's first response (server time, captured before the listing). The 5 s overlap is applied only when building the delta query. An empty listing still seeds it. A missing or unparseable header leaves it unseeded and the next poll is full again; the local clock is never used.
 - **Delta polls** in between:
   - `issues(filter: {team, updatedAt: {gte: hwm − 5s}}, includeArchived: true, first: 25)`, paged, with **no** scope filter so label loss is seen.
   - Each hit goes through §6.3's classifier: live and in scope → upsert if changed; terminal → terminal upsert if projected; gone → removal if projected; out of scope → `out_of_scope` removal if projected.

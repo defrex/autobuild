@@ -552,3 +552,80 @@ fn listings_page_and_stay_within_budget() {
             .all(|l| l.cost <= ab_tickets_linear::complexity::BUDGET)
     );
 }
+
+/// 24 filler labels and then the scope label `ab`, past the first
+/// 20-label page.
+fn scope_label_last() -> Vec<String> {
+    let mut labels: Vec<String> = (0..24).map(|i| format!("l{i:02}")).collect();
+    labels.push("ab".into());
+    labels
+}
+
+#[test]
+fn scope_label_past_the_first_label_page_is_projected_and_kept() {
+    let h = H::new();
+    {
+        let mut m = h.mock.lock();
+        let labels = scope_label_last();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        m.add("ENG", "many", "Todo", &refs);
+    }
+    let ctx = h.ctx_with(scoped());
+    let mut e = WatchEngine::new();
+    // Full poll: projected, with every non-scope label.
+    let o = poll(&mut e, &ctx);
+    assert_eq!(snapshot(&o).unwrap(), ["ENG-1"]);
+    assert_eq!(e.last().values().next().unwrap().labels.len(), 24);
+    // Delta poll: a change upserts it instead of removing it as out of scope.
+    {
+        let mut m = h.mock.lock();
+        m.issue_mut("ENG-1").title = "renamed".into();
+        let labels = scope_label_last();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        m.add("ENG", "new many", "Todo", &refs);
+    }
+    let o = poll(&mut e, &ctx);
+    assert!(!o.full);
+    assert!(removed(&o).is_empty(), "{o:?}");
+    assert_eq!(upsert_ids(&o), ["ENG-1", "ENG-2"]);
+    assert_eq!(upserts(&o)[0].title, "renamed");
+    // Full reconcile: both stay listed, so neither is re-read as departed.
+    let rereads = h.mock.lock().count("AbIssue");
+    let o = loop {
+        let o = poll(&mut e, &ctx);
+        if o.full {
+            break o;
+        }
+    };
+    assert!(removed(&o).is_empty() && upserts(&o).is_empty(), "{o:?}");
+    assert_eq!(h.mock.lock().count("AbIssue"), rereads);
+    assert_eq!(e.last().len(), 2);
+}
+
+#[test]
+fn delta_polls_drop_issues_whose_state_map_reads_closed() {
+    let h = H::new();
+    h.mock.lock().add("ENG", "open", "Todo", &[]);
+    let cfg = AdapterInitConfig {
+        adapter: json!({ "team_key": "ENG", "state_map": { "done": "In Review" } }),
+        ..base_config()
+    };
+    let ctx = h.ctx_with(cfg);
+    let mut e = WatchEngine::new();
+    assert_eq!(snapshot(&poll(&mut e, &ctx)).unwrap(), ["ENG-1"]);
+    h.mock.lock().set_state("ENG-1", "In Review");
+    let o = poll(&mut e, &ctx);
+    assert!(!o.full);
+    assert_eq!(upsert_ids(&o), ["ENG-1"]);
+    assert_eq!(upserts(&o)[0].status, "done");
+    assert!(e.last().is_empty(), "a done ticket leaves the projection");
+    // The full reconcile lists it (non-terminal type) but does not re-add it.
+    let o = loop {
+        let o = poll(&mut e, &ctx);
+        if o.full {
+            break o;
+        }
+    };
+    assert!(upserts(&o).is_empty() && removed(&o).is_empty(), "{o:?}");
+    assert!(e.last().is_empty());
+}

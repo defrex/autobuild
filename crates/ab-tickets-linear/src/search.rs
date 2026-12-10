@@ -57,8 +57,8 @@ impl Ctx {
                 if seen.contains(&issue.id)
                     || classify(&issue).is_err()
                     || !issue.team.key.eq_ignore_ascii_case(&team.key)
-                    || !self.in_scope(&issue)
                     || status.is_some_and(|s| status_of(&issue, &team) != s)
+                    || !self.scoped(&api, &mut issue)?
                 {
                     continue;
                 }

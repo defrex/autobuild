@@ -201,6 +201,66 @@ fn list_follows_truncated_labels_and_relations() {
     assert_eq!(m.count("AbIssueRelations"), 1);
 }
 
+/// 24 filler labels and then the scope label `ab`, past the first
+/// 20-label page.
+fn scope_label_last() -> Vec<String> {
+    let mut labels: Vec<String> = (0..24).map(|i| format!("l{i:02}")).collect();
+    labels.push("ab".into());
+    labels
+}
+
+#[test]
+fn scope_label_past_the_first_label_page_stays_in_scope() {
+    let h = H::new();
+    {
+        let mut m = h.mock.lock();
+        let labels = scope_label_last();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        m.add("ENG", "needle many", "Todo", &refs);
+        m.add("ENG", "needle few", "Todo", &["ab"]);
+    }
+    assert_eq!(list(&h, scoped(), None, false), ["ENG-1", "ENG-2"]);
+    assert_eq!(list(&h, scoped(), Some("ready"), false), ["ENG-1", "ENG-2"]);
+    let r = h
+        .ctx_with(scoped())
+        .search(TicketSearchParams {
+            query: "needle".into(),
+            status: None,
+            limit: None,
+        })
+        .unwrap();
+    let mut ids: Vec<String> = r.tickets.iter().map(|t| t.id.clone()).collect();
+    ids.sort();
+    assert_eq!(ids, ["ENG-1", "ENG-2"]);
+    let many = r.tickets.iter().find(|t| t.id == "ENG-1").unwrap();
+    assert_eq!(many.labels.len(), 24, "every non-scope label is read");
+}
+
+#[test]
+fn unreadable_label_pages_omit_the_issue_from_scoped_listings() {
+    let h = H::new();
+    {
+        let mut m = h.mock.lock();
+        let labels = scope_label_last();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        m.add("ENG", "many", "Todo", &refs);
+        m.add("ENG", "few", "Todo", &["ab"]);
+        m.force("AbIssueLabels", 502, json!({}), &[]);
+    }
+    let r = h
+        .ctx_with(scoped())
+        .list(TicketListParams::default())
+        .unwrap();
+    let ids: Vec<&str> = r.tickets.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["ENG-2"]);
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.contains("ENG-1") && d.contains("could not read labels")),
+        "{r:?}"
+    );
+}
+
 #[test]
 fn get_follows_the_lookup_table() {
     let h = H::new();
@@ -262,6 +322,19 @@ fn ready_assignee_filters_ready_listings_and_diagnoses_unassigned() {
         ..base_config()
     };
     assert_eq!(list(&h, cfg.clone(), Some("ready"), false), ["ENG-1"]);
+    // Ready listings filter by assignee but still diagnose what they drop.
+    let r = h
+        .ctx_with(cfg.clone())
+        .list(TicketListParams {
+            status: Some("ready".into()),
+            include_closed: false,
+        })
+        .unwrap();
+    assert_eq!(r.tickets.len(), 1);
+    assert_eq!(r.diagnostics.len(), 1, "{:?}", r.diagnostics);
+    assert!(
+        r.diagnostics[0].contains("ENG-2") && r.diagnostics[0].contains("ready but unassigned")
+    );
     let r = h.ctx_with(cfg).list(TicketListParams::default()).unwrap();
     assert_eq!(r.tickets.len(), 3, "unfiltered listings stay complete");
     assert_eq!(r.diagnostics.len(), 1, "{:?}", r.diagnostics);

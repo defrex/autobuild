@@ -36,7 +36,7 @@ use serde_json::json;
 
 use crate::error::AdapterError;
 use crate::ids::cmp_ids;
-use crate::mapping::{classify, to_wire};
+use crate::mapping::{classify, status_of, to_wire};
 use crate::model::Issue;
 use crate::ops::{Api, Ctx, Diag, diag_code, unassigned_ready_diagnostics};
 use crate::queries;
@@ -156,6 +156,13 @@ impl Draft {
             message: format!("linear {id}: {why}; keeping its last-synced state"),
         });
     }
+}
+
+/// Closed for the projection: a terminal state type (which the full
+/// listing excludes server-side) or a state that reads as `done` / `closed`
+/// under `state_map`, matching `ticket.list`.
+fn closed(issue: &Issue, team: &Team) -> bool {
+    issue.is_terminal() || status_of(issue, team).is_closed()
 }
 
 fn epoch_secs(t: SystemTime) -> u64 {
@@ -384,7 +391,7 @@ impl WatchEngine {
         ctx: &Ctx,
         api: &Api<'_>,
         team: &Team,
-        issue: Issue,
+        mut issue: Issue,
         draft: &mut Draft,
         departed: bool,
     ) -> Result<(), AdapterError> {
@@ -402,13 +409,26 @@ impl WatchEngine {
             }
             return Ok(());
         }
-        if !ctx.in_scope(&issue) {
-            if let Some(old) = old {
-                draft.remove(&uuid, old, REMOVED_OUT_OF_SCOPE);
+        match ctx.scoped(api, &mut issue) {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Some(old) = old {
+                    draft.remove(&uuid, old, REMOVED_OUT_OF_SCOPE);
+                }
+                return Ok(());
             }
-            return Ok(());
+            Err(e) if e.is_fatal_for_reads() => return Err(e),
+            Err(e) => {
+                draft.omit(
+                    &uuid,
+                    old,
+                    &issue.canonical_id(),
+                    &format!("could not read labels: {}", e.message),
+                );
+                return Ok(());
+            }
         }
-        if issue.is_terminal() {
+        if closed(&issue, team) {
             if old.is_some() {
                 let mut issue = issue;
                 match ctx.complete(api, &mut issue) {
@@ -498,13 +518,28 @@ impl WatchEngine {
         let mut listed: Vec<Issue> = by_id.into_values().collect();
         listed.sort_by_key(Issue::number);
         let mut seen = HashSet::new();
-        for issue in listed {
+        for mut issue in listed {
             if classify(&issue).is_err()
-                || issue.is_terminal()
+                || closed(&issue, team)
                 || !issue.team.key.eq_ignore_ascii_case(&team.key)
-                || !ctx.in_scope(&issue)
             {
                 continue;
+            }
+            match ctx.scoped(api, &mut issue) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) if e.is_fatal_for_reads() => return Err(e),
+                Err(e) => {
+                    // Listed, so not a departure: keep its last state.
+                    seen.insert(issue.id.clone());
+                    draft.omit(
+                        &issue.id,
+                        self.last.get(&issue.id),
+                        &issue.canonical_id(),
+                        &format!("could not read labels: {}", e.message),
+                    );
+                    continue;
+                }
             }
             seen.insert(issue.id.clone());
             self.project_live(ctx, api, team, issue, &mut draft)?;
