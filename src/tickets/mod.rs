@@ -70,11 +70,12 @@ pub fn effective_tickets_config(
 
 /// Builds the `initialize.params.config` payload sent to an external ticket adapter.
 pub fn build_init_config(config: &Config) -> AdapterInitConfig {
-    let adapter = if config.tickets.source == "github" {
-        serde_json::to_value(&config.tickets.github).unwrap_or_else(|_| serde_json::json!({}))
-    } else {
-        serde_json::json!({})
-    };
+    let adapter = match config.tickets.source.as_str() {
+        "github" => serde_json::to_value(&config.tickets.github),
+        "linear" => serde_json::to_value(&config.tickets.linear),
+        _ => Ok(serde_json::json!({})),
+    }
+    .unwrap_or_else(|_| serde_json::json!({}));
     AdapterInitConfig {
         scope_label: config.tickets.scope_label.clone(),
         create_labels: config.tickets.create_labels.clone(),
@@ -295,6 +296,52 @@ mod tests {
         let config = parse("[tickets]\nsource = \"github\"\nscope_label = \"\"\n");
         let wire = serde_json::to_value(build_init_config(&config)).unwrap();
         assert!(wire.get("scope_label").is_none(), "{wire}");
+    }
+
+    /// tickets.md §2: `source = "linear"` forwards `[tickets.linear]` verbatim as the adapter
+    /// payload, and (unlike GitHub) leaves `scope_label` unset by default (§1: the team is the
+    /// tracker boundary).
+    #[test]
+    fn build_init_config_forwards_linear_payload_without_default_scope() {
+        let parse = |raw: &str| {
+            crate::config::Config::from_toml_bytes(
+                raw.as_bytes(),
+                std::path::Path::new("autobuild.toml"),
+            )
+            .unwrap()
+        };
+        let config = parse(
+            "[tickets]\nsource = \"linear\"\n[tickets.linear]\nteam_key = \"ENG\"\nstate_map = { ready = \"Todo\", icebox = \"backlog\" }\n",
+        );
+        assert_eq!(config.tickets.scope_label, None);
+        let init = build_init_config(&config);
+        assert_eq!(init.scope_label, None);
+        assert_eq!(
+            init.adapter,
+            serde_json::json!({
+                "team_key": "ENG",
+                "state_map": { "icebox": "backlog", "ready": "Todo" },
+            })
+        );
+        let wire = serde_json::to_value(&init).unwrap();
+        assert!(wire.get("scope_label").is_none(), "{wire}");
+
+        // Minimal config: an empty `state_map` still serializes, so the adapter sees both keys.
+        let config =
+            parse("[tickets]\nsource = \"linear\"\n[tickets.linear]\nteam_key = \"ENG\"\n");
+        assert_eq!(
+            build_init_config(&config).adapter,
+            serde_json::json!({ "team_key": "ENG", "state_map": {} })
+        );
+
+        // An explicit scope_label is forwarded as-is.
+        let config = parse(
+            "[tickets]\nsource = \"linear\"\nscope_label = \"ab-managed\"\n[tickets.linear]\nteam_key = \"ENG\"\n",
+        );
+        assert_eq!(
+            build_init_config(&config).scope_label.as_deref(),
+            Some("ab-managed")
+        );
     }
 
     #[test]

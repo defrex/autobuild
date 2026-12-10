@@ -44,8 +44,9 @@ const PLATFORM_TARGETS: [(&str, &str, &str, &str, &str); 4] = [
 ];
 
 /// The companion adapters shipped beside `ab`: the GitHub Issues ticket
-/// adapter and the GitHub forge (pull request) adapter.
-const COMPANIONS: [&str; 2] = ["ab-tickets-github", "ab-forge-github"];
+/// adapter, the Linear ticket adapter and the GitHub forge (pull request)
+/// adapter.
+const COMPANIONS: [&str; 3] = ["ab-tickets-github", "ab-tickets-linear", "ab-forge-github"];
 
 /// A stub companion named `name` that prints `<name> 0.0.0-stub` for `--version`.
 fn write_stub_companion(path: &Path, name: &str) {
@@ -515,29 +516,33 @@ fn static_manifests_adr_and_workflow_contract() {
         "release.yml must not override CARGO_TARGET_*_LINKER"
     );
     // `ab` and its companion adapters are verified, packaged and extracted together.
-    assert!(wf.contains("for BIN_NAME in ab ab-tickets-github ab-forge-github; do"));
     assert!(
-        wf.matches("for BIN_NAME in ab ab-tickets-github ab-forge-github; do")
+        wf.contains("for BIN_NAME in ab ab-tickets-github ab-tickets-linear ab-forge-github; do")
+    );
+    assert!(
+        wf.matches("for BIN_NAME in ab ab-tickets-github ab-tickets-linear ab-forge-github; do")
             .count()
             >= 2,
         "both the verify and package steps must loop over ab and every companion adapter"
     );
     assert!(
         workflow_run_block(&wf, "Verify built binary")
-            .contains("for BIN_NAME in ab ab-tickets-github ab-forge-github; do"),
+            .contains("for BIN_NAME in ab ab-tickets-github ab-tickets-linear ab-forge-github; do"),
         "the verify step must loop over ab and every companion adapter"
     );
     assert!(
         workflow_run_block(&wf, "Package release tarball")
-            .contains("for BIN_NAME in ab ab-tickets-github ab-forge-github; do"),
+            .contains("for BIN_NAME in ab ab-tickets-github ab-tickets-linear ab-forge-github; do"),
         "the package step must loop over ab and every companion adapter"
     );
     assert!(wf.contains(
-        "tar -C \"${STAGE_DIR}\" -czf \"dist/autobuild-v${VERSION}-${TARGET}.tar.gz\" ab ab-tickets-github ab-forge-github"
+        "tar -C \"${STAGE_DIR}\" -czf \"dist/autobuild-v${VERSION}-${TARGET}.tar.gz\" ab ab-tickets-github ab-tickets-linear ab-forge-github"
     ));
-    assert!(wf.contains("-C \"staged-binaries/${target}\" ab ab-tickets-github ab-forge-github"));
     assert!(wf.contains(
-        "chmod 0755 \"staged-binaries/${target}/ab\" \"staged-binaries/${target}/ab-tickets-github\" \"staged-binaries/${target}/ab-forge-github\""
+        "-C \"staged-binaries/${target}\" ab ab-tickets-github ab-tickets-linear ab-forge-github"
+    ));
+    assert!(wf.contains(
+        "chmod 0755 \"staged-binaries/${target}/ab\" \"staged-binaries/${target}/ab-tickets-github\" \"staged-binaries/${target}/ab-tickets-linear\" \"staged-binaries/${target}/ab-forge-github\""
     ));
     for companion in COMPANIONS {
         assert!(
@@ -574,6 +579,24 @@ fn static_manifests_adr_and_workflow_contract() {
 
     let alpha_wf = fs::read_to_string(root.join(".github/workflows/alpha-release.yml"))
         .expect("read .github/workflows/alpha-release.yml");
+    // The alpha workflow ships the same companion set, in the same order, as release.yml.
+    for companion_line in [
+        "for BIN_NAME in ab ab-tickets-github ab-tickets-linear ab-forge-github; do",
+        "-czf \"dist/autobuild-v${VERSION}-${TARGET}.tar.gz\" ab ab-tickets-github ab-tickets-linear ab-forge-github",
+        "-C \"staged-binaries/${target}\" ab ab-tickets-github ab-tickets-linear ab-forge-github",
+        "chmod 0755 \"staged-binaries/${target}/ab\" \"staged-binaries/${target}/ab-tickets-github\" \"staged-binaries/${target}/ab-tickets-linear\" \"staged-binaries/${target}/ab-forge-github\"",
+    ] {
+        assert!(
+            wf.contains(companion_line) && alpha_wf.contains(companion_line),
+            "release.yml and alpha-release.yml must both contain `{companion_line}`"
+        );
+    }
+    for companion in COMPANIONS {
+        assert!(
+            alpha_wf.contains(&format!("test -x \"${{dir}}/bin/{companion}\"")),
+            "alpha-release.yml must `test -x` the staged {companion} in every platform package"
+        );
+    }
     assert!(
         alpha_wf.contains("node scripts/release.mjs \"${RENDER_ARGS[@]}\""),
         "alpha-release.yml must render release notes via scripts/release.mjs --render-notes"
@@ -688,6 +711,7 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
             serde_json::json!([
                 "bin/ab",
                 "bin/ab-tickets-github",
+                "bin/ab-tickets-linear",
                 "bin/ab-forge-github",
                 "LICENSE",
                 "README.md"
@@ -700,6 +724,10 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
                 "{subdir} README missing {companion}"
             );
         }
+        assert!(
+            readme.contains("`bin/ab-tickets-linear` (Linear tickets)"),
+            "{subdir} README must describe the Linear adapter: {readme}"
+        );
 
         if target == host_target {
             for companion in COMPANIONS {
@@ -807,8 +835,9 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
 
     // Strict CI mode: fails when any companion is missing, naming each
     // missing (companion, target) pair. Each companion goes missing for a
-    // different target: ab-tickets-github for PLATFORM_TARGETS[1] and
-    // ab-forge-github for PLATFORM_TARGETS[2].
+    // different target: ab-tickets-github for PLATFORM_TARGETS[1],
+    // ab-tickets-linear for PLATFORM_TARGETS[2] and ab-forge-github for
+    // PLATFORM_TARGETS[3].
     let artifacts_dir = work_tmp.path().join("artifacts");
     for (target, _, _, _, _) in PLATFORM_TARGETS {
         let dir = artifacts_dir.join(target);
@@ -877,6 +906,12 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
             "strict mode must name the missing ({companion}, {missing_target}) pair; stderr: {stderr}"
         );
     }
+    assert!(
+        stderr.contains(
+            "Place ab-tickets-github, ab-tickets-linear, ab-forge-github in the same directory as each ab binary"
+        ),
+        "strict mode must list every companion to place; stderr: {stderr}"
+    );
 
     // Dry-run stages placeholder companions (and marks those packages private)
     let dry_no_companion = work_tmp.path().join("dry-no-companion");
@@ -987,6 +1022,7 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
                 vec![
                     "bin/ab",
                     "bin/ab-tickets-github",
+                    "bin/ab-tickets-linear",
                     "bin/ab-forge-github",
                     "LICENSE",
                     "README.md",
@@ -1780,7 +1816,7 @@ fn release_tarball_round_trip_includes_companion() {
         .expect("read release.yml");
     let script = workflow_run_block(&wf, "Package release tarball");
     assert!(
-        script.contains("ab ab-tickets-github ab-forge-github"),
+        script.contains("ab ab-tickets-github ab-tickets-linear ab-forge-github"),
         "{script}"
     );
 
@@ -1826,7 +1862,15 @@ fn release_tarball_round_trip_includes_companion() {
         .map(str::to_string)
         .collect();
     names.sort();
-    assert_eq!(names, vec!["ab", "ab-forge-github", "ab-tickets-github"]);
+    assert_eq!(
+        names,
+        vec![
+            "ab",
+            "ab-forge-github",
+            "ab-tickets-github",
+            "ab-tickets-linear"
+        ]
+    );
 
     // Extract the way the npm job does, into a fresh directory.
     let extract = work.path().join("extracted");

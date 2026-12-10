@@ -6,6 +6,7 @@ members = [
     "crates/ab-github",
     "crates/ab-ticket-protocol",
     "crates/ab-tickets-github",
+    "crates/ab-tickets-linear",
 ]
 default-members = [
     ".",
@@ -14,6 +15,7 @@ default-members = [
     "crates/ab-github",
     "crates/ab-ticket-protocol",
     "crates/ab-tickets-github",
+    "crates/ab-tickets-linear",
 ]
 
 [package]
