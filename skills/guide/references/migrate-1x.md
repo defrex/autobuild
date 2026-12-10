@@ -13,7 +13,7 @@ Never copy them into a 2.0 repository.
 
 1. **Export hosted tickets before upgrading the package.**
    A repository on the 1.x hosted ticket store (`source = "hosted"`) loses its ticket client as soon as the package is upgraded.
-   Export every ticket you want to keep (for example with the 1.x `ab ticket show <id> --json`) to a scratch file first.
+   With the 1.x install still in place, run its `ab ticket export <dir>` to write every ticket to a directory outside the repository's ticket store; after the upgrade, `ab ticket import <dir>` reads that archive.
    Local file tickets (`source = "file"`) stay on disk under `.autobuild/tickets/` and can be imported later.
 2. **Upgrade the package** (for example `npm i -D @defrex/autobuild@<2.0-version>`) and confirm `ab --version`.
 3. **Audit coupling before editing anything.**
@@ -142,14 +142,27 @@ A guide whose `SKILL.md` matches the 2.0 one apart from your `## Repository Cust
 
 - **Local file tickets (`source = "file"`).**
   Remove `source = "file"` first: validation rejects it before any `ab ticket` command can run.
-  Import each `.autobuild/tickets/<state>/*.md` file with `ab ticket create`, keeping the 1.x ID in the body.
-  In the 1.x file tracker, a rejected proposal stays in `triage/` with `"rejected"` in its `labels`; import it as `--status closed`, not `triage`.
+  Then run `ab ticket import .autobuild/tickets --dry-run`, check the planned statuses and warnings, and run it again without `--dry-run`.
+  Import maps the state directories onto 2.0 statuses (`backlog` → `icebox`, `doing` → `in_progress`, `rejected` → `closed`), creates node parents and blockers first, and keeps the 1.x ID in an `Imported from 1.x-file:<id>` footer.
+  Comments and issue links are appended to the body; attachments are not migrated (each one is warned about).
+  In the 1.x file tracker, a rejected proposal stays in `triage/` with `"rejected"` in its `labels`; import brings it in as `--status closed` automatically, not `triage`.
+  `ab ticket import` writes `.autobuild/tickets/id-map.json`, so an interrupted import resumes when re-run.
   Keep `.autobuild/tickets/` as a backup until the team trusts 2.0.
 - **GitHub Issues (`source = "github"`).**
   Pre-create the managed labels so they get tidy colors and descriptions: `autobuild:icebox`, `autobuild:ready`, `autobuild:in-progress`, `priority:urgent`, `priority:high`, `priority:low` and `node`.
   Relabel 1.x state labels, or point `[tickets.github].state_labels` at them.
   Right after a bulk import, allow GitHub a moment before trusting list counts.
-- **Hosted tickets.** Re-create the tickets you exported in step 1 with `ab ticket create`.
+- **Hosted tickets.** Import the archive you exported with the 1.x `ab ticket export <dir>` in step 1 with `ab ticket import <dir>`. The 1.x export manifest decides each state's 2.0 status.
+- **Switching ticket providers** (for example `local` to `github`). Export with the old `[tickets]` configuration, switch the configuration, then import.
+
+```sh
+ab ticket import .autobuild/tickets --dry-run
+ab ticket import ./tickets-1x-export
+ab ticket export ./tickets-export --all
+ab ticket import ./tickets-export
+```
+
+To file a ticket that never existed in 1.x, use `ab ticket create`:
 
 ```sh
 ab ticket create "<title>" --body "<body>" --status triage --label <label> --priority low

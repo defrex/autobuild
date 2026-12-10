@@ -2,6 +2,7 @@ pub use ab_ticket_protocol as protocol;
 
 pub mod adapter;
 pub mod intake;
+pub mod portable;
 
 use anyhow::{Result, bail};
 

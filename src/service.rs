@@ -309,6 +309,51 @@ pub struct MergeApproveOptions {
     pub auto: bool,
 }
 
+/// Rejects an empty status filter (`--status ""`) and validates every entry.
+fn validated_status_filter(statuses: Option<Vec<String>>) -> Result<Option<Vec<String>>> {
+    let Some(list) = statuses else {
+        return Ok(None);
+    };
+    if list.is_empty() {
+        bail!("--status must name at least one status");
+    }
+    for s in &list {
+        validate_ticket_status(s)?;
+    }
+    Ok(Some(list))
+}
+
+/// Import writes go through the ordinary ticket API, so every source behaves the same (and
+/// `create_labels`, `create_assignee` and `scope_label` still apply).
+struct ServiceTicketSink<'a> {
+    svc: &'a Service,
+}
+
+impl crate::tickets::portable::TicketSink for ServiceTicketSink<'_> {
+    fn create(&mut self, req: &crate::tickets::portable::ImportCreate) -> Result<String> {
+        let ticket = self.svc.ticket_create_with_options(
+            &req.title,
+            &req.body,
+            &req.status,
+            req.target_branch.as_deref(),
+            CreateTicketOptions {
+                labels: req.labels.clone(),
+                priority: req.priority.clone(),
+                assignees: req.assignees.clone(),
+                blocked_by: req.blocked_by.clone(),
+                kind: req.kind.clone(),
+                parent_id: req.parent_id.clone(),
+                external_url: None,
+            },
+        )?;
+        Ok(ticket.id)
+    }
+
+    fn block(&mut self, id: &str, blocker_id: &str) -> Result<()> {
+        self.svc.ticket_block(id, blocker_id).map(|_| ())
+    }
+}
+
 /// Timeout for the remote target fetch at `ab build start` and in the finalizer refresh step.
 pub const TARGET_SYNC_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -327,6 +372,75 @@ impl TicketListReport {
             diagnostics: Vec::new(),
         }
     }
+}
+
+/// `ab ticket export` result (tickets.md §6.1).
+#[derive(Debug, Clone, Serialize)]
+pub struct TicketExportReport {
+    pub dir: PathBuf,
+    /// The exporting `[tickets].source`.
+    pub source: String,
+    pub adapter: Option<String>,
+    pub count: usize,
+    pub by_status: std::collections::BTreeMap<String, usize>,
+    /// The ticket adapter's non-fatal `ticket.list` diagnostics.
+    pub diagnostics: Vec<String>,
+}
+
+/// `ab ticket import` options (tickets.md §6.1).
+#[derive(Debug, Clone, Default)]
+pub struct TicketImportOptions {
+    /// Only import tickets whose mapped 2.0 status is listed (`None` = every status).
+    pub statuses: Option<Vec<String>>,
+    pub dry_run: bool,
+    /// Where `id-map.json` lives (default `<dir>/id-map.json`).
+    pub map_file: Option<PathBuf>,
+}
+
+/// One planned or executed ticket of an import.
+#[derive(Debug, Clone, Serialize)]
+pub struct TicketImportStep {
+    pub old_id: String,
+    /// The target's id: assigned by this run, or from the id-map for a skip. `None` in dry-run.
+    pub new_id: Option<String>,
+    /// `create` or `skip`.
+    pub action: String,
+    pub status: String,
+    pub kind: String,
+    /// In-plan parent (old id) or id-map-resolved parent (new id).
+    pub parent: Option<String>,
+    /// In-plan blockers (old ids) and id-map-resolved blockers (new ids), deferred ones excluded.
+    pub blocked_by: Vec<String>,
+    pub title: String,
+    /// How a 1.x status was derived.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+/// A blocker edge attached after both tickets exist (mixed parent/blocker cycle).
+#[derive(Debug, Clone, Serialize)]
+pub struct TicketImportDeferredBlock {
+    pub id_old: String,
+    pub by_old: String,
+    pub applied: bool,
+}
+
+/// `ab ticket import` result (tickets.md §6.1). A non-empty `errors` means nothing was written.
+#[derive(Debug, Clone, Serialize)]
+pub struct TicketImportReport {
+    pub layout: crate::tickets::portable::Layout,
+    pub origin: String,
+    /// The target `[tickets].source`.
+    pub source: String,
+    pub dry_run: bool,
+    pub map_file: PathBuf,
+    pub steps: Vec<TicketImportStep>,
+    pub would_create: usize,
+    pub created: usize,
+    pub skipped: usize,
+    pub deferred_blocks: Vec<TicketImportDeferredBlock>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 /// [`Service::ticket_show_report`] result. `ticket` is `None` when the ticket does not
@@ -1662,6 +1776,154 @@ impl Service {
         )?;
         let _ = board.apply_mirrored_ticket_upsert(&ticket, &res.tickets, &self.actor)?;
         Ok(ticket)
+    }
+
+    /// `ab ticket export` (tickets.md §6.1): writes the configured source's tickets to a
+    /// portable bundle in `dir`.
+    ///
+    /// The destination is checked before any ticket source is read. `statuses` (non-empty)
+    /// selects exactly those statuses; otherwise open statuses, plus `done`/`closed` with `all`.
+    /// Closed tickets are only fetched when the selection needs them.
+    pub fn ticket_export(
+        &self,
+        dir: &Path,
+        statuses: Option<Vec<String>>,
+        all: bool,
+        force: bool,
+    ) -> Result<TicketExportReport> {
+        use crate::tickets::portable;
+        let statuses = validated_status_filter(statuses)?;
+        portable::preflight_export_dir(dir, force)?;
+        let selected: Vec<String> = match statuses {
+            Some(list) => list,
+            None if all => crate::board::TICKET_STATUSES
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            None => ["triage", "icebox", "ready", "in_progress"]
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        };
+        let include_closed = selected.iter().any(|s| s == "done" || s == "closed");
+        // `status: None`: a status argument would apply `ready_assignee` filtering on GitHub.
+        let report = self.ticket_list_report(None, include_closed)?;
+        let mut tickets: Vec<Ticket> = report
+            .tickets
+            .into_iter()
+            .filter(|t| selected.contains(&t.status))
+            .collect();
+        tickets.sort_by(|a, b| portable::natural_cmp(&a.id, &b.id));
+        let mut by_status = std::collections::BTreeMap::new();
+        for t in &tickets {
+            *by_status.entry(t.status.clone()).or_insert(0) += 1;
+        }
+        let manifest = portable::BundleManifest {
+            format: portable::BUNDLE_FORMAT.to_string(),
+            version: portable::BUNDLE_VERSION,
+            source: self.config.tickets.source.clone(),
+            adapter: None,
+            base_branch: self.config.base_branch.clone(),
+            exported_at: crate::board::now_rfc3339(),
+            autobuild_version: env!("CARGO_PKG_VERSION").to_string(),
+            statuses: selected,
+            ticket_count: tickets.len(),
+        };
+        portable::write_bundle(dir, &manifest, &tickets, force)?;
+        Ok(TicketExportReport {
+            dir: dir.to_path_buf(),
+            source: self.config.tickets.source.clone(),
+            adapter: None,
+            count: tickets.len(),
+            by_status,
+            diagnostics: report.diagnostics,
+        })
+    }
+
+    /// `ab ticket import` (tickets.md §6.1): reads a 2.0 bundle, a 1.x export or a 1.x file
+    /// tracker directory and creates its tickets through the configured source, parents and
+    /// blockers first, recording `old → new` in the id-map so an interrupted import resumes.
+    ///
+    /// Read and plan errors come back in [`TicketImportReport::errors`] with nothing written
+    /// (dry-run included); a failure part-way through creating is an `Err` with the resume hint.
+    pub fn ticket_import(
+        &self,
+        dir: &Path,
+        opts: TicketImportOptions,
+    ) -> Result<TicketImportReport> {
+        use crate::tickets::portable::{self, IdMap, StepAction};
+        let statuses = validated_status_filter(opts.statuses)?;
+        let input = portable::read_input(dir)?;
+        let map_file = opts
+            .map_file
+            .unwrap_or_else(|| dir.join(portable::ID_MAP_FILE));
+        let target = self.config.tickets.source.clone();
+        let mut report = TicketImportReport {
+            layout: input.layout,
+            origin: input.origin.clone(),
+            source: target.clone(),
+            dry_run: opts.dry_run,
+            map_file: map_file.clone(),
+            steps: Vec::new(),
+            would_create: 0,
+            created: 0,
+            skipped: 0,
+            deferred_blocks: Vec::new(),
+            warnings: input.warnings.clone(),
+            errors: input.errors.clone(),
+        };
+        if !report.errors.is_empty() {
+            return Ok(report);
+        }
+        let mut map = IdMap::load(&map_file, &input.origin, &target)?;
+        let plan = portable::plan_import(&input, statuses.as_deref(), &map);
+        report.warnings.extend(plan.warnings.iter().cloned());
+        report.errors.extend(plan.errors.iter().cloned());
+        if !report.errors.is_empty() {
+            return Ok(report);
+        }
+        report.would_create = plan.would_create();
+        let mut sink = ServiceTicketSink { svc: self };
+        let outcome = portable::execute_plan(&plan, &mut sink, &mut map, &map_file, opts.dry_run)?;
+        report.created = outcome.created;
+        report.skipped = outcome.skipped;
+        report.steps = plan
+            .steps
+            .iter()
+            .map(|s| {
+                let mut blocked_by = s.blocked_by_old.clone();
+                blocked_by.extend(s.blocked_by_mapped.iter().cloned());
+                TicketImportStep {
+                    old_id: s.old_id.clone(),
+                    new_id: outcome.new_ids.get(&s.old_id).cloned(),
+                    action: match s.action {
+                        StepAction::Create => "create",
+                        StepAction::Skip(_) => "skip",
+                    }
+                    .to_string(),
+                    status: s.status.clone(),
+                    kind: s.kind.clone(),
+                    parent: s.parent_old.clone().or_else(|| s.parent_mapped.clone()),
+                    blocked_by,
+                    title: s.title.clone(),
+                    from: s.from.clone(),
+                }
+            })
+            .collect();
+        report.deferred_blocks = plan
+            .deferred_blocks
+            .iter()
+            .map(|d| TicketImportDeferredBlock {
+                id_old: d.dependent.clone(),
+                by_old: d.blocker.clone(),
+                applied: d.applied
+                    || outcome
+                        .applied_blocks
+                        .iter()
+                        .any(|(dep, by)| *dep == d.dependent && *by == d.blocker),
+            })
+            .collect();
+        Ok(report)
     }
 
     // --- Builds ---

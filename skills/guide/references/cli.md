@@ -103,6 +103,25 @@ ab ticket validate
 - `ticket search` covers every status unless `--status` is given. Query syntax depends on the ticket source: local search matches every term against id, title, body and labels, while GitHub uses its issue search (labels need `label:<name>`).
 - `--body` is the body text itself, not a file path. To read a file, use `--body-file spec.md`. To read stdin, use `--body -` or `--body-file -`, e.g. `printf '%s\n' "<spec>" | ab ticket create "<title>" --body -`. A literal body of `-` therefore needs `--body-file`.
 
+### Export and Import
+
+Moves tickets between ticket sources (`local`, `github`, `command`) and from 1.x stores. A nominal upgrade that stays on the same provider needs neither.
+
+```sh
+ab ticket export ./tickets-export --all
+ab ticket export ./tickets-export --status triage,icebox,ready --force
+ab ticket import ./tickets-export --dry-run
+ab ticket import .autobuild/tickets --status triage,icebox,ready
+```
+
+- `ab ticket export <dir>` writes `manifest.json` plus `tickets/<id>.md` (TOML frontmatter between `+++` fences, then the body). It exports open tickets by default; `--all` adds `done` and `closed`; `--status` picks exactly a comma-separated set. A non-empty `<dir>` needs `--force`, which replaces only `manifest.json` and `tickets/`.
+- `ab ticket import <dir>` reads a 2.0 bundle, a 1.x `ab ticket export` archive, or a 1.x `source = "file"` directory. It creates parents and blockers first and remaps their IDs. Relations that point outside the import are warned about and recorded in the body.
+- Every imported ticket gets a footer, `Imported from <origin>:<old id>`, because new IDs are assigned by the target.
+- `id-map.json` (in `<dir>`, or `--map-file <path>`) records `old → new` after each create. Re-run the same command to resume an interrupted import; already-imported tickets are skipped.
+- `--dry-run` prints the plan and warnings and writes nothing. `--json` prints a report; a cycle or an invalid file exits 1 before anything is created.
+- Imported `ready` tickets are announced in `#intake` exactly like `ab ticket create`, so the Director may start on them. To hold them back, import the other statuses first with `--status` and the `ready` ones when you are ready.
+- Imported `in_progress` tickets have no 2.0 build; move them to `ready` to dispatch them.
+
 ## Builds
 
 ```sh
