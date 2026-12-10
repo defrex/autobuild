@@ -1,38 +1,36 @@
 import { HEADLINE, REPO_URL } from './constants'
-import { frameHtml, frameLines } from './frame'
 
 export const OG_WIDTH = 1200
 export const OG_HEIGHT = 630
-export const OG_IMAGE_ALT = `Autobuild: ${HEADLINE} Above the ab dispatch dashboard showing builds moving through the pipeline.`
+export const OG_IMAGE_ALT = `Autobuild: ${HEADLINE}. Above Autobuild's terminal dashboard with a live timeline of builds.`
 
 /**
  * The link-preview card: the wordmark, the display line, and the top of the
- * real dispatch frame running off the bottom and right edges. It is a page of its own,
- * drawn in the site's stylesheet and webfont. The tracked `og.png` is a frozen
- * 1.x screenshot of this page; the capture tooling was not ported.
+ * dashboard capture running off the bottom and right edges, on the landing
+ * page's ground, grain and halo. The tracked `og.png` is a screenshot of this
+ * page served from a built `dist/`; see the README for how to retake it.
  */
-export function renderOgCard(heroFrame: string): string {
-  const frame = frameHtml(frameLines(heroFrame))
+export function renderOgCard(): string {
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <title>Autobuild preview card</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&amp;display=swap">
-<link rel="stylesheet" href="site.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700;800&amp;display=swap">
+<link rel="stylesheet" href="/home.css">
 <style>
 html, body { width: ${OG_WIDTH}px; height: ${OG_HEIGHT}px; overflow: hidden; }
-/* The frame is wider than the card's text column, so its well runs off the
- * right edge the way it runs off the bottom: every cell stays visible, only
- * the well's trailing padding is cut. */
-.card { box-sizing: border-box; width: ${OG_WIDTH}px; height: ${OG_HEIGHT}px; padding: 56px 0 0 56px; display: flex; flex-direction: column; align-items: flex-start; gap: 40px; }
-.card .masthead { box-sizing: border-box; width: 100%; padding: 0 56px 0 0; }
-.card .frame { min-width: 0; width: max-content; }
+.card { position: relative; box-sizing: border-box; width: ${OG_WIDTH}px; height: ${OG_HEIGHT}px; padding: 52px 0 0 64px; display: flex; flex-direction: column; gap: 36px; }
+.card .halo-hero { width: 1800px; }
+.card-mast { position: relative; display: flex; justify-content: space-between; padding-right: 64px; font-size: 18px; }
+.card-mast span { color: var(--dim); }
+.card .display { position: relative; font-size: 72px; max-width: none; }
+.card .screen { position: relative; width: 1240px; }
 </style>
 </head>
 <body>
-<div class="card"><div class="masthead"><b class="title">Autobuild</b><span class="dim">${REPO_URL.replace('https://', '')}</span></div><h1 class="display">${HEADLINE.replace(', ', ',<br>')}</h1><pre class="frame">${frame}</pre></div>
+<div class="page card"><img class="halo halo-hero" src="/assets/halo-hero.png" alt=""><div class="card-mast"><b class="wordmark">Autobuild</b><span>${REPO_URL.replace('https://', '')}</span></div><h1 class="display">${HEADLINE}</h1><div class="screen"><img src="/assets/dashboard.png" width="2336" height="1298" alt=""></div></div>
 </body>
 </html>
 `

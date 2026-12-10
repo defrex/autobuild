@@ -1,4 +1,5 @@
 import { bindDocs } from './docs-client'
+import { bindCopyButtons } from './home-client'
 import { bindSiteHeader } from './site-header-client'
 import {
   SEAMS,
@@ -59,6 +60,7 @@ function bindSeams(root: HTMLElement): void {
 if (typeof document !== 'undefined') {
   bindSiteHeader()
   bindDocs()
+  bindCopyButtons()
   const selector = document.querySelector<HTMLElement>('.seam-selector')
   if (selector && SEAMS.length > 0) bindSeams(selector)
 }

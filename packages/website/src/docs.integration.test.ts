@@ -274,7 +274,7 @@ test('pager boundaries and synthetic additions derive from the same registry', (
 
 test('seam overview reuses the selector and links every seam guide', async () => {
   const files = defaultFiles
-  expect(files['index.html']).toContain('class="seam-selector"')
+  expect(files['index.html']).not.toContain('class="seam-selector"')
   for (const page of DOCS_PAGES) {
     const html = files[page.file]!
     expect(html.includes('class="seam-selector"')).toBe(page.path === '/docs/seams/')

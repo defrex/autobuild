@@ -28,19 +28,31 @@ Root Directory `packages/website`, Build Command `bun run build` and Output
 Directory `dist`. This repository's `ab verify` also runs the tests and a build
 from inside the package.
 
-## Frozen 1.x content
+## Landing page
 
-The site was ported unchanged from the 1.x `main` branch at
-`b01de2c27e17236a578961befc4be0c35c19c441`. Until the 2.0 content refresh:
+The landing page (`src/page.ts`, styled by `src/home.css`) implements the 2.0
+website design. Its copy lives in `src/page.ts` and `src/constants.ts`. Docs
+pages keep their own stylesheet, `src/styles.css`, served as `site.css`.
 
-- `src/hero-frame.txt`, the hero dashboard, is a frozen capture of a 1.x
-  `ab dispatch` frame. The frame parser it renders through is vendored in
-  `src/frame-parse.ts`. The 1.x capture and drift-check tooling was not ported.
-- `src/og.png`, the link-preview card, is a frozen 1.x screenshot of the card
-  page in `src/og.ts`. The screenshot tooling was not ported either, so the card
-  will not follow changes to the headline, frame or styles.
-- The landing copy in `src/constants.ts` and `src/page.ts`, and the docs in
-  `content/docs/`, are the 1.x text.
+`src/assets/` holds the images the page serves under `/assets/`:
+
+- `dashboard.png`, `channels.png` and their `-narrow` portrait forms are real
+  Mission Control captures of `ab ui --fixture` (2336x1298 at 2x, 780x926 for
+  phones). Retake them from a fixture when the TUI changes.
+- `grain.png` is the tiled background grain, and `halo-*.png` are the
+  amber halftone washes behind the hero, the body sections and the closing
+  call to action.
+
+`src/og.png`, the link-preview card, is a 1200x630 screenshot of the card page
+`renderOgCard` in `src/og.ts` renders. To retake it after changing the
+headline, styles or dashboard capture, run `bun run build`, write
+`renderOgCard()` to `dist/og-card.html`, serve `dist/` and screenshot that page
+at 1200x630 with a headless browser once the webfont has loaded.
+
+## Frozen 1.x docs
+
+The docs in `content/docs/` are still the 1.x text, ported unchanged from the
+1.x `main` branch at `b01de2c27e17236a578961befc4be0c35c19c441`.
 
 ## Docs content
 

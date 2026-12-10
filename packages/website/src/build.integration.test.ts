@@ -8,7 +8,7 @@ let defaultFiles: Awaited<ReturnType<typeof buildFiles>>
 beforeAll(async () => {
   defaultFiles = Object.freeze(await buildFiles())
 })
-import { HEADLINE, INSTALL_COMMAND, LEAD, REPO_URL, SITE_URL } from './constants'
+import { HEADLINE, LEAD, REPO_URL, SETUP_PROMPT, SETUP_URL, SITE_URL } from './constants'
 
 const tmp: string[] = []
 afterAll(async () => {
@@ -21,99 +21,101 @@ describe('static site', () => {
     tmp.push(dir)
     await buildSite(dir)
     expect((await readdir(dir)).sort()).toEqual([
+      'assets',
       'docs',
+      'home.css',
       'index.html',
       'og.png',
       'site.css',
       'site.js',
     ])
+    expect((await readdir(join(dir, 'assets'))).sort()).toEqual([
+      'channels-narrow.png',
+      'channels.png',
+      'dashboard-narrow.png',
+      'dashboard.png',
+      'grain.png',
+      'halo-body.png',
+      'halo-hero.png',
+      'halo-start.png',
+    ])
   })
 
-  test('four figures are static drawings with capture IDs and no motion', async () => {
-    const { 'index.html': html, 'site.js': js } = defaultFiles
-    for (const id of ['pipeline', 'dispatcher', 'intake', 'integration-tree']) {
-      expect(html.match(new RegExp(`data-capture-figure="${id}"`, 'g'))).toHaveLength(1)
-    }
-    expect(html).not.toContain('data-capture-animated')
-    expect(html).not.toContain('data-motion')
-    expect(js).not.toContain('__websiteCapture')
-    // Docs copy uses the canonical origin as a URL base, without a network service.
-    expect(js.replaceAll(SITE_URL, '')).not.toMatch(/https?:\/\//)
-  })
-
-  test('the hero leads into the getting-started commands, then Documentation and a ghost GitHub', async () => {
+  test('every image, stylesheet and script the page names is a built file', async () => {
     const { 'index.html': html } = defaultFiles
-    const first = html.slice(html.indexOf('<section'), html.indexOf('</section>'))
-    expect(first).toMatch(
-      /<\/div><\/div><div class="actions links"><a class="btn" href="\/docs\/">Documentation<\/a><a class="btn ghost" href="[^"]+">GitHub<\/a><\/div>$/,
+    const local = [...html.matchAll(/(?:src|srcset|href)="\/([^"/][^"]*\.(?:png|css|js))"/g)].map(
+      (m) => m[1] as string,
     )
-    expect(first).not.toContain('class="frame"')
-    expect(first).not.toContain('data-copy')
-    const terminal = (section: string): string =>
-      section.match(
-        /<div class="terminal">(?:<div class="cmd">[\s\S]*?<\/span><\/div>){4}<\/div>/,
-      )![0]
-    const last = html.slice(html.lastIndexOf('<section'))
-    expect(terminal(first)).toBe(terminal(last))
-    expect(terminal(first)).toContain(`<b>${INSTALL_COMMAND}</b>`)
+    expect(local.length).toBeGreaterThanOrEqual(9)
+    for (const path of local) expect(Object.hasOwn(defaultFiles, path)).toBe(true)
   })
 
-  test('sections carry no inline docs links', async () => {
+  test('the hero: headline, lead, the copyable setup prompt, the two links, then the dashboard', async () => {
     const { 'index.html': html } = defaultFiles
-    expect(html.slice(html.indexOf('<main'))).not.toMatch(/<p><a href="\/docs\//)
-    for (const path of ['builds', 'dispatcher', 'integration', 'seams', 'tickets']) {
-      expect(html).not.toContain(`href="/docs/${path}/"`)
-    }
+    const hero = html.slice(html.indexOf('<section id="top"'), html.indexOf('</section>'))
+    expect(hero).toContain(`<h1 class="display">${HEADLINE}</h1>`)
+    expect(hero).toContain(`<p class="hero-lead">${LEAD}</p>`)
+    expect(hero).toContain(`<a href="${SETUP_URL}">${SETUP_URL}</a>`)
+    expect(hero).toContain(`data-copy="${SETUP_PROMPT.replace(/'/g, '&#39;')}"`)
+    expect(hero).toMatch(
+      /<a class="btn primary" href="\/docs\/">Documentation<\/a><a class="btn ghost" href="[^"]+">GitHub<\/a>/,
+    )
+    expect(hero.indexOf('class="actions"')).toBeLessThan(hero.indexOf('class="screen"'))
+    expect(hero).toContain('srcset="/assets/dashboard-narrow.png"')
+    expect(hero).toContain('src="/assets/dashboard.png"')
   })
 
-  test('structure: one h1, h2 per section, initial seam state, links', async () => {
+  test('the page opens and closes on the same setup prompt', async () => {
+    const { 'index.html': html } = defaultFiles
+    const prompts = html.match(/<div class="prompt">[\s\S]*?<\/button><\/div><\/div>/g)
+    expect(prompts).toHaveLength(2)
+    expect(prompts![0]).toBe(prompts![1] as string)
+    expect(html.slice(html.lastIndexOf('<section'))).toContain('Start with one ticket')
+  })
+
+  test('structure: one h1, an eyebrow and h2 per body section, described figures', async () => {
     const { 'index.html': html } = defaultFiles
     expect(html.match(/<h1[ >]/g)).toHaveLength(1)
-    expect(html.match(/<h2[ >]/g)).toHaveLength(html.match(/<section[ >]/g)!.length - 1)
-    expect(html.match(/aria-pressed="true"/g)).toHaveLength(7)
-    expect(html.match(/aria-pressed="false"/g)).toHaveLength(9)
-    expect(html).toContain(`href="${REPO_URL}"`)
-    expect(html.match(/role="img" aria-label="[^"]+"/g)).toHaveLength(6)
-    expect(html).toContain('fully local')
-    expect(html).toContain('bun add -D @defrex/autobuild')
-    expect(html).toContain('bun ab init')
-    expect(html).toContain('bun ab dispatch')
-  })
-
-  test('sections are separated by space alone and the page closes on GitHub', async () => {
-    const { 'index.html': html, 'site.css': css } = defaultFiles
-    expect(html.slice(html.indexOf('<main'))).not.toContain('site-rule')
-    expect(html).not.toContain('inside one build-runner')
-    expect(html).not.toContain('setup.md')
-    const last = html.slice(html.lastIndexOf('<section'))
-    expect(last.match(/<a class="btn"/g)).toHaveLength(2)
-    expect(last).toContain(`<a class="btn" href="${REPO_URL}">View on GitHub</a>`)
-    expect(css).toContain('gap: 288px')
-    const phone = css.slice(css.indexOf('@media (max-width: 719px)'))
-    expect(phone).toContain('gap: 192px')
-    expect(phone).toContain('padding-block: 48px 192px')
-  })
-
-  test('each drawn figure has a desktop and a portrait form with one description', async () => {
-    // The integration figure is preformatted terminal text that scrolls instead.
-    const { 'index.html': html, 'site.css': css } = defaultFiles
-    expect(html.match(/class="scroll desk-only"/g)).toHaveLength(3)
-    expect(html.match(/class="phone-only"/g)).toHaveLength(3)
-    const desk = [...html.matchAll(/class="scroll desk-only"[^>]*aria-label="([^"]+)"/g)].map(
-      (m) => m[1],
-    )
-    const phone = [...html.matchAll(/class="phone-only" role="img" aria-label="([^"]+)"/g)].map(
-      (m) => m[1],
-    )
-    expect(phone).toEqual(desk)
-    // Every portrait drawing is capped to the page width, never a fixed desktop size.
-    expect(html.match(/width: 358px; max-width: 100%/g)).toHaveLength(3)
-    const small = css.slice(css.indexOf('@media (max-width: 719px)'))
-    expect(small).toMatch(/\.desk-only\s*{\s*display: none/)
-    expect(small).toMatch(/\.phone-only\s*{\s*display: block/)
-    expect(css).toMatch(/\.phone-only\s*{\s*display: none/)
+    expect(html.match(/<h2[ >]/g)).toHaveLength(6)
+    const eyebrows = [...html.matchAll(/<div class="eyebrow">([^<]+)<\/div>/g)].map((m) => m[1])
+    expect(eyebrows).toEqual([
+      'autobuild · org structure',
+      'autobuild · the board',
+      'autobuild · guardrails',
+      'autobuild · seams',
+      'autobuild · skills',
+      'autobuild · get started',
+    ])
+    expect(html.match(/role="img" aria-label="[^"]+"/g)).toHaveLength(1)
+    // Both captures carry alt text; decorative halos are hidden from assistive tech.
+    expect(html.match(/<img src="\/assets\/[a-z]+\.png"[^>]* alt="[^"]{40,}"/g)).toHaveLength(2)
+    expect(html.match(/<img class="halo [^"]+"[^>]* alt="" aria-hidden="true"/g)).toHaveLength(3)
     const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1])
     expect(new Set(ids).size).toBe(ids.length)
+  })
+
+  test('the org chart lines up as a tree', async () => {
+    const { 'index.html': html } = defaultFiles
+    const pre = html.match(/<div class="org"[^>]*><pre>([\s\S]*?)<\/pre>/)![1]!
+    const text = pre.replace(/<[^>]+>/g, '').split('\n')
+    expect(text.slice(0, 7)).toEqual([
+      'you                   vision and taste',
+      '└── director          tickets and merges',
+      '    ├── build lead    runs one build',
+      '    │   ├── planner   plans the change',
+      '    │   ├── coder     writes the code',
+      '    │   ├── reviewer  plan, then diff',
+      '    │   └── tester    checks criteria',
+    ])
+  })
+
+  test('seams show one selected built-in per seam and an open adapter slot', async () => {
+    const { 'index.html': html } = defaultFiles
+    expect(html.match(/class="seam-name"/g)).toHaveLength(3)
+    expect(html.match(/class="radio on"/g)).toHaveLength(3)
+    expect(html.match(/\[\+\] your adapter/g)).toHaveLength(3)
+    for (const adapter of ['Local files', 'GitHub Issues', 'Claude Code', 'Codex', 'Local git'])
+      expect(html).toContain(adapter)
   })
 
   test('a shared link previews with the headline, the lead, and the card image', async () => {
@@ -144,31 +146,23 @@ describe('static site', () => {
       (m) => new URL((m[1] ?? '').replace(/&amp;/g, '&')).host,
     )
     expect(new Set(hosts)).toEqual(
-      new Set(['fonts.googleapis.com', 'github.com', 'www.autobuild.run']),
+      new Set(['fonts.googleapis.com', 'github.com', 'www.autobuild.run', 'autobuild.run']),
     )
     expect(js).not.toContain('fetch(')
   })
 
-  test('styles keep to the flat grid', async () => {
+  test('the landing palette is the TUI captures\' own', async () => {
+    const { 'home.css': css } = defaultFiles
+    for (const hex of ['#101219', '#14171d', '#dcdfe5', '#72b8b6', '#d8aa5b', '#74b986'])
+      expect(css).toContain(hex)
+    expect(css).toContain('url(/assets/grain.png)')
+  })
+
+  test('docs styles keep to the flat grid', async () => {
     const { 'site.css': css } = defaultFiles
     expect(css).not.toMatch(/box-shadow|gradient|text-shadow|italic/)
     expect(css).not.toMatch(/border-radius\s*:\s*[^0;\s]/)
     for (const m of css.matchAll(/font-weight\s*:\s*(\d+)/g))
       expect(['400', '700']).toContain(m[1] as string)
-  })
-})
-
-describe('knob motion', () => {
-  test('the knob glides in 250ms or less and is still under reduced motion', async () => {
-    const { 'site.css': css, 'index.html': html } = defaultFiles
-    const rule = css.match(/\.knob\s*{([^}]*)}/)?.[1] ?? ''
-    const ms = Number(rule.match(/transition:\s*left\s+(\d+)ms/)?.[1])
-    expect(ms).toBeGreaterThan(0)
-    expect(ms).toBeLessThanOrEqual(250)
-    const reduced =
-      css.match(/@media \(prefers-reduced-motion: reduce\)\s*{([\s\S]*?})\s*}/)?.[1] ?? ''
-    expect(reduced).toMatch(/\.knob\s*{[^}]*transition:\s*none/)
-    expect(html).toMatch(/class="knob" style="left: [^"]*"/)
-    expect(html).not.toMatch(/class="knob"[^>]*(animation|transition)/)
   })
 })

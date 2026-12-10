@@ -1,4 +1,4 @@
-import { mkdir, rm } from 'node:fs/promises'
+import { mkdir, readdir, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { renderPage } from './page'
 import { renderDocsPage } from './docs'
@@ -10,15 +10,28 @@ export const DEFAULT_OUT = join(SRC, '..', 'dist')
 export interface SiteFiles {
   [path: `${string}.html`]: string
   'index.html': string
+  /** The docs stylesheet. */
   'site.css': string
+  /** The landing page stylesheet. */
+  'home.css': string
   'site.js': string
-  /** The link-preview card: a frozen 1.x screenshot of `renderOgCard`. */
+  /** The link-preview card: a screenshot of `renderOgCard`. */
   'og.png': Uint8Array<ArrayBuffer>
+  /** The landing page's TUI captures and background textures. */
+  [path: `assets/${string}.png`]: Uint8Array<ArrayBuffer>
 }
 
-/** The tracked `ab dispatch` frame the hero and the preview card both render. */
-export function heroFrameText(): Promise<string> {
-  return Bun.file(join(SRC, 'hero-frame.txt')).text()
+const bytes = async (path: string): Promise<Uint8Array<ArrayBuffer>> =>
+  new Uint8Array(await Bun.file(path).arrayBuffer())
+
+/** Every PNG under `src/assets/`, keyed by its served path. */
+export async function assetFiles(): Promise<Record<`assets/${string}.png`, Uint8Array<ArrayBuffer>>> {
+  const names = (await readdir(join(SRC, 'assets'))).filter((name) => name.endsWith('.png')).sort()
+  return Object.fromEntries(
+    await Promise.all(
+      names.map(async (name) => [`assets/${name}`, await bytes(join(SRC, 'assets', name))]),
+    ),
+  )
 }
 
 /** Everything the site is made of, as text. */
@@ -35,8 +48,10 @@ export async function buildFiles(docsRoot?: string): Promise<SiteFiles> {
     ...Object.fromEntries(pages.map((page) => [page.file, renderDocsPage(page, pages)])),
     'index.html': renderPage(),
     'site.css': await Bun.file(join(SRC, 'styles.css')).text(),
+    'home.css': await Bun.file(join(SRC, 'home.css')).text(),
     'site.js': await (output as Bun.BuildArtifact).text(),
-    'og.png': new Uint8Array(await Bun.file(join(SRC, 'og.png')).arrayBuffer()),
+    'og.png': await bytes(join(SRC, 'og.png')),
+    ...(await assetFiles()),
   }
 }
 
