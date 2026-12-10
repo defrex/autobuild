@@ -352,7 +352,7 @@ command = "./scripts/desktop-notify.sh"
 
 ## Validation
 
-- `ab init --validate` and `ab ticket validate` check the configured adapters.
+- `ab doctor` reports every config error, warning and 1.x key at once (it also checks skills, runners, adapters and Git); `ab ticket validate` checks the ticket adapter alone.
 - Most commands print config warnings in human mode; `ab up` logs them at startup and on reload.
 - A disallowed key in `.autobuild/local.toml` fails every command that loads config, naming the key and the file.
 - `tickets.source = "file"` and other non-2.0 sources are errors; see `migrate-1x.md`.

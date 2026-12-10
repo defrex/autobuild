@@ -82,7 +82,7 @@ impl Ctx {
         let mut out = self.report.warnings.clone();
         if !self.report.errors.is_empty() {
             out.push(format!(
-                "github forge configuration is invalid; pr.get/pr.merge are refused until fixed (run `ab init --validate`): {}",
+                "github forge configuration is invalid; pr.get/pr.merge are refused until fixed (run `ab doctor`): {}",
                 self.report.errors.join("; ")
             ));
         }
@@ -118,7 +118,7 @@ impl Ctx {
     pub fn gate(&self) -> Result<Repo<'_>, AdapterError> {
         if !self.report.errors.is_empty() {
             return Err(AdapterError::invalid_input(format!(
-                "github forge configuration is invalid (run `ab init --validate`): {}",
+                "github forge configuration is invalid (run `ab doctor`): {}",
                 self.report.errors.join("; ")
             )));
         }

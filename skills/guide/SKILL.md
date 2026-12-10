@@ -56,11 +56,13 @@ Read only the file your task needs.
 ## Quick Start
 
 ```sh
-ab init --validate
+ab init
+ab doctor
 ab up
 ```
 
 - `ab init` creates `.autobuild/board.db` and a starter `autobuild.toml`, vendors the Autobuild skills into `.agents/skills/ab-*`, records their pristine baseline, and links `.claude/skills/ab-*` when Claude is in use.
+- `ab doctor` is a read-only health report: fix what it flags (empty `[verify].commands`, missing runner CLIs, adapter credentials, 1.x leftovers) and re-run it until it exits `0`.
 - `ab up` starts the supervisor and the terminal UI; talk to the Director in `#general`.
 - Commit `autobuild.toml`; committing `.agents/skills/` and `.claude/skills/` is recommended so the team shares the same skills.
 
