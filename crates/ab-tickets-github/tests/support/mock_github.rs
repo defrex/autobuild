@@ -299,6 +299,23 @@ fn search_tokens(q: &str) -> Vec<String> {
     out
 }
 
+/// The names in a `label:` qualifier's value: `"a"` or `"a","b",…` (commas
+/// outside quotes separate alternatives).
+fn label_alternatives(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in value.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ',' if !quoted => out.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query
         .split('&')
@@ -1054,6 +1071,14 @@ impl MockRepo {
                 }
                 _ => not_found(),
             },
+            ("GET", ["labels"]) => {
+                let all: Vec<Value> = self
+                    .labels
+                    .iter()
+                    .map(|n| json!({"name": n, "color": "ededed"}))
+                    .collect();
+                self.page(base, path, query, all)
+            }
             ("GET", ["labels", name]) => {
                 let name = percent_decode(name);
                 match self.labels.iter().find(|l| l.eq_ignore_ascii_case(&name)) {
@@ -1120,8 +1145,9 @@ impl MockRepo {
 
     /// `GET /search/issues`: a functional subset of GitHub's issue search.
     /// Honours `is:issue`, `is:open`/`is:closed`, `repo:` (must be this
-    /// repository), `label:"x"`/`-label:"x"` (case-insensitive) and free-text
-    /// terms ANDed over title and body (case-insensitive). Items come back in
+    /// repository), `label:"x"`/`-label:"x"` (case-insensitive;
+    /// `label:"x","y"` matches either) and free-text terms ANDed over title
+    /// and body (case-insensitive). Items come back in
     /// descending issue-number order (unlike the listing), so callers that
     /// rely on rank are distinguishable from callers that sort by number.
     fn search(&self, query: &str) -> MockReply {
@@ -1150,7 +1176,10 @@ impl MockRepo {
                     } else if let Some(r) = t.strip_prefix("repo:") {
                         r.eq_ignore_ascii_case(&me)
                     } else if let Some(l) = t.strip_prefix("label:") {
-                        ci_contains(&i.labels, l.trim_matches('"'))
+                        // `label:"a","b"`: any of the names (an OR).
+                        label_alternatives(l)
+                            .iter()
+                            .any(|name| ci_contains(&i.labels, name))
                     } else {
                         let t = t.trim_matches('"').to_lowercase();
                         i.title.to_lowercase().contains(&t)

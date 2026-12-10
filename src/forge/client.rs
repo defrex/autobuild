@@ -1,4 +1,4 @@
-//! Short-lived forge adapter client (`ab merge approve/complete`, `ab init --validate`):
+//! Short-lived forge adapter client (`ab merge approve/complete`, `ab doctor`):
 //! spawn → `initialize` → protocol/capability check → one RPC → `shutdown`.
 
 use std::path::{Path, PathBuf};

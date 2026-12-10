@@ -74,7 +74,7 @@ pub struct TicketValidateResponse {
     pub warnings: Vec<String>,
 }
 
-/// Result of `forge.validate` for `ab init --validate` (absent when `[forge].provider = "local"`).
+/// Result of `forge.validate` for `ab doctor` / `ab init --validate` (absent when `[forge].provider = "local"`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ForgeValidateResponse {
     pub provider: String,
@@ -103,6 +103,9 @@ pub struct InitResponse {
     pub ticket_validation: Option<TicketValidateResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forge_validation: Option<ForgeValidateResponse>,
+    /// The `ab doctor` report (`ab init --validate`, deprecated alias of `ab doctor`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doctor: Option<crate::doctor::DoctorReport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -846,15 +849,20 @@ impl Service {
             warnings.push(warning);
         }
 
-        let ticket_validation = if validate {
-            Some(self.validate_tickets_for_config(&effective_config)?)
+        // `--validate` (deprecated) runs `ab doctor` after the mechanical steps, keeping the old
+        // `ticket_validation` / `forge_validation` fields for existing scripts.
+        let (ticket_validation, forge_validation, doctor) = if validate {
+            let run =
+                crate::doctor::run(&self.repo_root, &crate::doctor::DoctorEnv::from_process());
+            let ticket_validation = run.ticket_validation.map(|mut v| {
+                let mut warnings = config_warnings(&self.repo_root);
+                warnings.append(&mut v.warnings);
+                v.warnings = warnings;
+                v
+            });
+            (ticket_validation, run.forge_validation, Some(run.report))
         } else {
-            None
-        };
-        let forge_validation = if validate {
-            Self::validate_forge_for_config(&self.repo_root, &effective_config)
-        } else {
-            None
+            (None, None, None)
         };
 
         Ok(InitResponse {
@@ -868,6 +876,7 @@ impl Service {
             warnings,
             ticket_validation,
             forge_validation,
+            doctor,
         })
     }
 
@@ -1325,43 +1334,10 @@ impl Service {
             });
         }
 
-        let client = match TicketAdapterClient::for_config(&self.repo_root, config) {
-            Ok(c) => c,
-            Err(err) => {
-                return Ok(TicketValidateResponse {
-                    source: config.tickets.source.clone(),
-                    adapter_name: config.tickets.source.clone(),
-                    adapter_version: None,
-                    ok: false,
-                    errors: vec![format!("{err:#}")],
-                    warnings,
-                });
-            }
-        };
-
-        match client.validate() {
-            Ok((init, val)) => {
-                warnings.extend(init.warnings);
-                warnings.extend(val.warnings);
-                let ok = val.ok && val.errors.is_empty();
-                Ok(TicketValidateResponse {
-                    source: config.tickets.source.clone(),
-                    adapter_name: init.name,
-                    adapter_version: Some(init.version),
-                    ok,
-                    errors: val.errors,
-                    warnings,
-                })
-            }
-            Err(err) => Ok(TicketValidateResponse {
-                source: config.tickets.source.clone(),
-                adapter_name: config.tickets.source.clone(),
-                adapter_version: None,
-                ok: false,
-                errors: vec![format!("{err:#}")],
-                warnings,
-            }),
-        }
+        let mut res = ticket_adapter_validation(&self.repo_root, config);
+        warnings.append(&mut res.warnings);
+        res.warnings = warnings;
+        Ok(res)
     }
 
     /// Runs `forge.validate` against `[forge]`; `None` for `provider = "local"`.
@@ -1369,7 +1345,7 @@ impl Service {
         Self::validate_forge_for_config(&self.repo_root, &self.config)
     }
 
-    fn validate_forge_for_config(
+    pub(crate) fn validate_forge_for_config(
         repo_root: &std::path::Path,
         config: &Config,
     ) -> Option<ForgeValidateResponse> {
@@ -4272,6 +4248,42 @@ pub fn timer_list_target(actor: &str, target: Option<&str>) -> Option<String> {
         Some(t) => Some(t.strip_prefix('@').unwrap_or(t).to_string()),
         None if actor == "user" => None,
         None => Some(actor.to_string()),
+    }
+}
+
+/// Runs the configured external ticket adapter's `initialize` + `ticket.validate` (read-only) and
+/// returns adapter warnings only (no config warnings). For `github` / `command` sources; shared by
+/// `ab ticket validate` and `ab doctor`.
+pub(crate) fn ticket_adapter_validation(
+    repo_root: &std::path::Path,
+    config: &Config,
+) -> TicketValidateResponse {
+    let failed = |err: anyhow::Error| TicketValidateResponse {
+        source: config.tickets.source.clone(),
+        adapter_name: config.tickets.source.clone(),
+        adapter_version: None,
+        ok: false,
+        errors: vec![format!("{err:#}")],
+        warnings: Vec::new(),
+    };
+    let client = match TicketAdapterClient::for_config(repo_root, config) {
+        Ok(c) => c,
+        Err(err) => return failed(err),
+    };
+    match client.validate() {
+        Ok((init, val)) => {
+            let mut warnings = init.warnings;
+            warnings.extend(val.warnings);
+            TicketValidateResponse {
+                source: config.tickets.source.clone(),
+                adapter_name: init.name,
+                adapter_version: Some(init.version),
+                ok: val.ok && val.errors.is_empty(),
+                errors: val.errors,
+                warnings,
+            }
+        }
+        Err(err) => failed(err),
     }
 }
 

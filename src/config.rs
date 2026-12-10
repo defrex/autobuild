@@ -549,6 +549,7 @@ const KNOWN_ROLE_FIELD_KEYS: &[&str] = &["runner", "model", "args"];
 /// `.autobuild/local.toml` rejections.
 const ROLE_RUNTIME_1X_HINT: &str = "use `runner` (and \"agy\" instead of \"antigravity\")";
 const ROLE_ALTERNATES_1X_HINT: &str = "2.0 has no alternates chain — use `ab runner override <scope>` for temporary swaps and `[director.fallback]` for Director failover (ADR 009)";
+const ROLE_SESSION_BUDGET_1X_HINT: &str = "use `[runtime].turn_timeout_seconds` (per turn) and `[runtime].default_turns_budget` (per build)";
 const ROLE_ACCOUNT_1X_HINT: &str =
     "unused in 2.0 (runners use the installed CLI's own login or environment credentials)";
 
@@ -559,9 +560,44 @@ fn sorted_table_entries(table: &toml::map::Map<String, toml::Value>) -> Vec<(&st
     entries
 }
 
-fn push_unique_warning(warnings: &mut Vec<String>, seen: &mut HashSet<String>, warning: String) {
-    if seen.insert(warning.clone()) {
-        warnings.push(warning);
+/// One structured config warning: the file it came from, the TOML key path it concerns, the
+/// rendered message, and whether it is an Autobuild 1.x migration finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigWarning {
+    pub file: String,
+    pub key: String,
+    pub message: String,
+    /// Every 1.x migration hint is tagged `(1.x…)` in its text; the flag is derived from that
+    /// tag so the two cannot drift.
+    pub legacy_1x: bool,
+}
+
+/// Deduplicating (by message) warning accumulator for one file.
+struct WarningAcc<'f> {
+    file: &'f str,
+    out: Vec<ConfigWarning>,
+    seen: HashSet<String>,
+}
+
+impl<'f> WarningAcc<'f> {
+    fn new(file: &'f str) -> Self {
+        Self {
+            file,
+            out: Vec::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    fn push(&mut self, key: impl Into<String>, message: String) {
+        if self.seen.insert(message.clone()) {
+            let legacy_1x = message.contains("(1.x");
+            self.out.push(ConfigWarning {
+                file: self.file.to_string(),
+                key: key.into(),
+                message,
+                legacy_1x,
+            });
+        }
     }
 }
 
@@ -572,13 +608,17 @@ fn push_unique_warning(warnings: &mut Vec<String>, seen: &mut HashSet<String>, w
 /// Returns an empty list if the bytes are not valid UTF-8 or valid TOML (parse errors are reported
 /// separately by [`Config::load`] / [`Config::from_toml_bytes`]).
 pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
-    config_warnings_from_bytes_as(bytes, CONFIG_FILE)
+    messages(structured_warnings_from_bytes(bytes, CONFIG_FILE))
+}
+
+fn messages(warnings: Vec<ConfigWarning>) -> Vec<String> {
+    warnings.into_iter().map(|w| w.message).collect()
 }
 
 /// [`config_warnings_from_bytes`] attributed to `file`. With [`LOCAL_CONFIG_LABEL`] the bytes are
 /// read as a `.autobuild/local.toml` layer: committed-only checks (such as `[tickets].scope_label` advisories) are skipped because those
 /// keys are hard errors there.
-fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
+fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning> {
     let local = file == LOCAL_CONFIG_LABEL;
     let Ok(raw) = std::str::from_utf8(bytes) else {
         return Vec::new();
@@ -590,8 +630,7 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
         return Vec::new();
     };
 
-    let mut warnings = Vec::new();
-    let mut seen = HashSet::new();
+    let mut acc = WarningAcc::new(file);
 
     for (key, value) in sorted_table_entries(root) {
         if !KNOWN_TOP_LEVEL_KEYS.contains(&key) {
@@ -604,6 +643,9 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                         "unknown key `capacity` in {file} (1.x); use `[runtime].max_concurrent_turns`"
                     )
                 }
+                "ticketScanIntervalSeconds" => format!(
+                    "unknown key `ticketScanIntervalSeconds` in {file} (1.x); use `[tickets].poll_interval_seconds`"
+                ),
                 "policy" => {
                     format!(
                         "unknown section `[policy]` in {file} (1.x); unused in 2.0 (see `[runtime].default_turns_budget`)"
@@ -614,6 +656,9 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                         "unknown section `[[merge]]` in {file} (1.x); unused in 2.0 (merge authority belongs to the Director)"
                     )
                 }
+                "landing" => format!(
+                    "unknown section `[[landing]]` in {file} (1.x); unused in 2.0 (landing is the Director's call: put landing policy in the `ab-director` skill's `## Repository Customizations` and set `[forge].merge_policy`)"
+                ),
                 "finalize" => {
                     format!("unknown section `[finalize]` in {file} (1.x); unused in 2.0")
                 }
@@ -642,9 +687,24 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                         "unknown section `[pr]` in {file} (1.x); unused in 2.0 (agents open PRs with `gh pr create`; put PR conventions in your agent instructions, e.g. AGENTS.md)"
                     )
                 }
+                "profiles" => format!(
+                    "unknown section `[profiles]` in {file} (1.x); unused in 2.0 (choose runners per spawn with `ab spawn --runner/--model`, per build with `ab runner override --build`, or put routing policy in the `ab-lead` / `ab-director` skills' `## Repository Customizations`)"
+                ),
+                "plugins" => format!(
+                    "unknown key `plugins` in {file} (1.x); unused in 2.0 (use `[hooks.<name>]` commands, `cmd:` runners, or `[tickets]` / `[forge]` `command` adapters)"
+                ),
+                "orchestrator" => format!(
+                    "unknown section `[orchestrator]` in {file} (1.x); unused in 2.0 (the Director role replaces it; see `[director]`)"
+                ),
+                "upgrade" => format!(
+                    "unknown section `[upgrade]` in {file} (1.x); unused in 2.0 (run `ab skills upgrade`, and upgrade the `ab` package with your package manager)"
+                ),
+                "operator" => {
+                    format!("unknown section `[operator]` in {file} (1.x); unused in 2.0")
+                }
                 other => format!("unknown key `{other}` in {file}"),
             };
-            push_unique_warning(&mut warnings, &mut seen, msg);
+            acc.push(key, msg);
             continue;
         }
 
@@ -659,9 +719,8 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                         if let Some(fb_table) = subval.as_table() {
                             for (fb_key, _) in sorted_table_entries(fb_table) {
                                 if !KNOWN_DIRECTOR_FALLBACK_KEYS.contains(&fb_key) {
-                                    push_unique_warning(
-                                        &mut warnings,
-                                        &mut seen,
+                                    acc.push(
+                                        format!("director.fallback.{fb_key}"),
                                         format!(
                                             "unknown key `director.fallback.{fb_key}` in {file}"
                                         ),
@@ -672,9 +731,8 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                         continue;
                     }
                     if !KNOWN_DIRECTOR_KEYS.contains(&subkey) {
-                        push_unique_warning(
-                            &mut warnings,
-                            &mut seen,
+                        acc.push(
+                            format!("director.{subkey}"),
                             format!("unknown key `director.{subkey}` in {file}"),
                         );
                     }
@@ -683,9 +741,8 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
             "runtime" => {
                 for (subkey, _) in sorted_table_entries(section) {
                     if !KNOWN_RUNTIME_KEYS.contains(&subkey) {
-                        push_unique_warning(
-                            &mut warnings,
-                            &mut seen,
+                        acc.push(
+                            format!("runtime.{subkey}"),
                             format!("unknown key `runtime.{subkey}` in {file}"),
                         );
                     }
@@ -694,9 +751,8 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
             "ui" => {
                 for (subkey, _) in sorted_table_entries(section) {
                     if subkey == "enabled" {
-                        push_unique_warning(
-                            &mut warnings,
-                            &mut seen,
+                        acc.push(
+                            "ui.enabled",
                             if local {
                                 format!("{DEPRECATED_UI_ENABLED_NOTICE} (in {file})")
                             } else {
@@ -704,15 +760,13 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                             },
                         );
                     } else if REMOVED_WEB_UI_KEYS.contains(&subkey) {
-                        push_unique_warning(
-                            &mut warnings,
-                            &mut seen,
+                        acc.push(
+                            format!("ui.{subkey}"),
                             removed_web_ui_key_notice_in(subkey, file),
                         );
                     } else if !KNOWN_UI_KEYS.contains(&subkey) {
-                        push_unique_warning(
-                            &mut warnings,
-                            &mut seen,
+                        acc.push(
+                            format!("ui.{subkey}"),
                             format!("unknown key `ui.{subkey}` in {file}"),
                         );
                     }
@@ -721,7 +775,7 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
             "tickets" => {
                 if !local {
                     for msg in scope_label_warnings(section) {
-                        push_unique_warning(&mut warnings, &mut seen, msg);
+                        acc.push("tickets.scope_label", msg);
                     }
                 }
                 for (subkey, subval) in sorted_table_entries(section) {
@@ -729,9 +783,8 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                         if let Some(gh_table) = subval.as_table() {
                             for (gh_key, _) in sorted_table_entries(gh_table) {
                                 if !KNOWN_TICKETS_GITHUB_KEYS.contains(&gh_key) {
-                                    push_unique_warning(
-                                        &mut warnings,
-                                        &mut seen,
+                                    acc.push(
+                                        format!("tickets.github.{gh_key}"),
                                         format!("unknown key `tickets.github.{gh_key}` in {file}"),
                                     );
                                 }
@@ -763,7 +816,8 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                                 "unknown key `tickets.readyAssignee` in {file} (1.x); use `tickets.ready_assignee`"
                             )
                         }
-                        "readyState" | "claimedState" | "doneState" => format!(
+                        "readyState" | "claimedState" | "doneState" | "triageState"
+                        | "proposalState" => format!(
                             "unknown key `tickets.{subkey}` in {file} (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`"
                         ),
                         "teamKey" => {
@@ -786,9 +840,15 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                                 "unknown key `tickets.rejectedState` in {file} (1.x); use the canonical `closed` status (a GitHub issue closed as not planned)"
                             )
                         }
+                        "url" => format!(
+                            "unknown key `tickets.url` in {file} (1.x hosted store); unused in 2.0"
+                        ),
+                        "dir" => format!(
+                            "unknown key `tickets.dir` in {file} (1.x); unused in 2.0 (local tickets live in `.autobuild/board.db`; re-create `.autobuild/tickets/*.md` entries with `ab ticket create`)"
+                        ),
                         other => format!("unknown key `tickets.{other}` in {file}"),
                     };
-                    push_unique_warning(&mut warnings, &mut seen, msg);
+                    acc.push(format!("tickets.{subkey}"), msg);
                 }
             }
             "forge" => {
@@ -797,9 +857,8 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                         if let Some(gh_table) = subval.as_table() {
                             for (gh_key, _) in sorted_table_entries(gh_table) {
                                 if !KNOWN_FORGE_GITHUB_KEYS.contains(&gh_key) {
-                                    push_unique_warning(
-                                        &mut warnings,
-                                        &mut seen,
+                                    acc.push(
+                                        format!("forge.github.{gh_key}"),
                                         format!("unknown key `forge.github.{gh_key}` in {file}"),
                                     );
                                 }
@@ -817,15 +876,14 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                     } else {
                         format!("unknown key `forge.{subkey}` in {file}")
                     };
-                    push_unique_warning(&mut warnings, &mut seen, msg);
+                    acc.push(format!("forge.{subkey}"), msg);
                 }
             }
             "updates" => {
                 for (subkey, _) in sorted_table_entries(section) {
                     if !KNOWN_UPDATES_KEYS.contains(&subkey) {
-                        push_unique_warning(
-                            &mut warnings,
-                            &mut seen,
+                        acc.push(
+                            format!("updates.{subkey}"),
                             format!("unknown key `updates.{subkey}` in {file}"),
                         );
                     }
@@ -834,9 +892,8 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
             "commands" => {
                 for (subkey, _) in sorted_table_entries(section) {
                     if !KNOWN_COMMANDS_KEYS.contains(&subkey) {
-                        push_unique_warning(
-                            &mut warnings,
-                            &mut seen,
+                        acc.push(
+                            format!("commands.{subkey}"),
                             format!(
                                 "unknown key `commands.{subkey}` in {file} (only `commands.setup` is supported in 2.0; move check commands to `[verify].commands`)"
                             ),
@@ -860,7 +917,7 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                     } else {
                         format!("unknown key `verify.{subkey}` in {file}")
                     };
-                    push_unique_warning(&mut warnings, &mut seen, msg);
+                    acc.push(format!("verify.{subkey}"), msg);
                 }
             }
             "hooks" => {
@@ -872,7 +929,8 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                         if KNOWN_HOOK_KEYS.contains(&field) {
                             continue;
                         }
-                        // `url` / `secret_env` are hard errors (see `Config::from_toml_bytes`).
+                        // `url` / `secret_env` are hard errors (see `Config::from_toml_bytes` and
+                        // [`legacy_1x_errors_from_bytes`]).
                         let msg = match field {
                             "url" | "secret_env" => continue,
                             "timeoutSeconds" => format!(
@@ -883,27 +941,20 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                             ),
                             other => format!("unknown key `hooks.{name}.{other}` in {file}"),
                         };
-                        push_unique_warning(&mut warnings, &mut seen, msg);
+                        acc.push(format!("hooks.{name}.{field}"), msg);
                     }
                 }
             }
             "roles" => {
                 for (role, role_val) in sorted_table_entries(section) {
                     if !KNOWN_ROLE_KEYS.contains(&role) {
-                        let role_msg = match role {
-                            "plan-review" => {
-                                format!(
-                                    "unknown role `roles.plan-review` in {file} (1.x); use `[roles.plan-reviewer]`"
-                                )
+                        let role_msg = match legacy_1x_role_hint(role) {
+                            Some(hint) => {
+                                format!("unknown role `roles.{role}` in {file} (1.x); {hint}")
                             }
-                            "code-review" => {
-                                format!(
-                                    "unknown role `roles.code-review` in {file} (1.x); use `[roles.code-reviewer]`"
-                                )
-                            }
-                            other => format!("unknown role `roles.{other}` in {file}"),
+                            None => format!("unknown role `roles.{role}` in {file}"),
                         };
-                        push_unique_warning(&mut warnings, &mut seen, role_msg);
+                        acc.push(format!("roles.{role}"), role_msg);
                     }
 
                     if let Some(role_table) = role_val.as_table() {
@@ -921,11 +972,14 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
                                 "account" => format!(
                                     "unknown key `roles.{role}.account` in {file} (1.x); {ROLE_ACCOUNT_1X_HINT}"
                                 ),
+                                "sessionBudgetSeconds" => format!(
+                                    "unknown key `roles.{role}.sessionBudgetSeconds` in {file} (1.x); {ROLE_SESSION_BUDGET_1X_HINT}"
+                                ),
                                 other => {
                                     format!("unknown key `roles.{role}.{other}` in {file}")
                                 }
                             };
-                            push_unique_warning(&mut warnings, &mut seen, field_msg);
+                            acc.push(format!("roles.{role}.{field}"), field_msg);
                         }
                     }
                 }
@@ -934,7 +988,150 @@ fn config_warnings_from_bytes_as(bytes: &[u8], file: &str) -> Vec<String> {
         }
     }
 
-    warnings
+    acc.out
+}
+
+/// Migration hint for a 1.x role name (`None` for any other unknown role).
+fn legacy_1x_role_hint(role: &str) -> Option<&'static str> {
+    Some(match role {
+        "plan" => "use `[roles.planner]`",
+        "plan-review" => "use `[roles.plan-reviewer]`",
+        "implement" => "use `[roles.coder]`",
+        "code-review" => "use `[roles.code-reviewer]`",
+        "reconcile" => "use `[roles.reconciler]`",
+        "finalize" => {
+            "2.0 has no finalize role (put PR conventions in the `ab-coder` / `ab-lead` skills' `## Repository Customizations`)"
+        }
+        "propose" | "harvest" | "harvest-review" | "judge" => {
+            "2.0 dropped this role (see the ab-guide cookbook, \"Out-of-Scope Observations and Follow-Up Harvesting\")"
+        }
+        "slug" => "2.0 dropped this role (build slugs come from `ab build start --slug`)",
+        "upgrade" => {
+            "2.0 dropped this role (`ab skills upgrade` runs as a normal build; see the ab-guide `references/system.md`)"
+        }
+        _ => return None,
+    })
+}
+
+/// Blocking 1.x settings found by a raw TOML scan of one layer, reported even when the layer
+/// fails to parse into [`Config`] so a single pass names every one: `tickets.source = "file" |
+/// "hosted" | "linear"`, scalar `forge = "…"`, and `[hooks.<name>].url` / `secret_env`.
+fn legacy_1x_errors_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning> {
+    let Ok(raw) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let Ok(toml::Value::Table(root)) = raw.parse::<toml::Value>() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut push = |key: String, message: String| {
+        out.push(ConfigWarning {
+            file: file.to_string(),
+            key,
+            message,
+            legacy_1x: true,
+        })
+    };
+    if let Some(source) = root
+        .get("tickets")
+        .and_then(toml::Value::as_table)
+        .and_then(|t| t.get("source"))
+        .and_then(toml::Value::as_str)
+        && let Some(msg) = legacy_1x_ticket_source_error(source, file)
+    {
+        push("tickets.source".to_string(), msg);
+    }
+    if let Some(toml::Value::String(v)) = root.get("forge") {
+        push(
+            "forge".to_string(),
+            format!("{file}: {}", scalar_forge_hint(v)),
+        );
+    }
+    if let Some(hooks) = root.get("hooks").and_then(toml::Value::as_table) {
+        for (name, hook) in sorted_table_entries(hooks) {
+            let Some(hook) = hook.as_table() else {
+                continue;
+            };
+            for key in ["url", "secret_env"] {
+                if hook.contains_key(key) {
+                    push(
+                        format!("hooks.{name}.{key}"),
+                        format!(
+                            "{file}: `hooks.{name}.{key}` (1.x): {URL_HOOKS_UNSUPPORTED}; {URL_HOOKS_HINT}"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The hard error for a 1.x `tickets.source` value (`None` for any other value).
+fn legacy_1x_ticket_source_error(source: &str, file: &str) -> Option<String> {
+    Some(match source {
+        "file" => format!(
+            "{file}: tickets.source = \"file\" is a 1.x setting and is no longer supported in 2.0; remove `source = \"file\"` (or set `source = \"local\"`). 2.0 keeps local tickets in `.autobuild/board.db`; re-create `.autobuild/tickets/*.md` entries with `ab ticket create` (see the `ab-guide` skill's `references/migrate-1x.md`, installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
+        ),
+        "hosted" => format!(
+            "{file}: tickets.source = \"hosted\" is a 1.x setting (the hosted ticket store) and is not supported in 2.0; set `source = \"local\"` (or omit it) or `source = \"github\"`. 2.0 cannot read the hosted store: to keep its tickets, export them with your 1.x `ab ticket show <id> --json` (reinstall 1.x temporarily if needed) and re-create them with `ab ticket create`; see the `ab-guide` skill's `references/migrate-1x.md` (installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
+        ),
+        "linear" => format!(
+            "{file}: tickets.source = \"linear\" is a 1.x setting; 2.0 has no built-in Linear adapter: use `source = \"command\"` with a custom ticket adapter (see docs/design/tickets.md), or `source = \"local\"` / `\"github\"`; see the `ab-guide` skill's `references/migrate-1x.md` (installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
+        ),
+        _ => return None,
+    })
+}
+
+/// Severity of a [`ConfigDiagnostic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticSeverity {
+    Warn,
+    Error,
+}
+
+/// One structured config finding for `ab doctor`: a warning from [`config_warnings`] or a blocking
+/// 1.x setting from the raw scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigDiagnostic {
+    pub file: String,
+    pub key: String,
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+    pub legacy_1x: bool,
+}
+
+/// Every structured config finding across both layers, in order: `autobuild.toml` blocking 1.x
+/// settings, its warnings, then the same for `.autobuild/local.toml`. Never fails; an unreadable
+/// or unparsable layer contributes only what the raw scan can still see.
+pub fn config_diagnostics(src: &ConfigSources) -> Vec<ConfigDiagnostic> {
+    let mut out: Vec<ConfigDiagnostic> = Vec::new();
+    let layers = [
+        (src.base.as_deref(), CONFIG_FILE),
+        (src.local.as_deref(), LOCAL_CONFIG_LABEL),
+    ];
+    for (bytes, file) in layers {
+        let Some(bytes) = bytes else { continue };
+        let errors = legacy_1x_errors_from_bytes(bytes, file)
+            .into_iter()
+            .map(|w| (w, DiagnosticSeverity::Error));
+        let warnings = structured_warnings_from_bytes(bytes, file)
+            .into_iter()
+            .map(|w| (w, DiagnosticSeverity::Warn));
+        for (w, severity) in errors.chain(warnings) {
+            if out.iter().any(|d| d.message == w.message) {
+                continue;
+            }
+            out.push(ConfigDiagnostic {
+                file: w.file,
+                key: w.key,
+                severity,
+                message: w.message,
+                legacy_1x: w.legacy_1x,
+            });
+        }
+    }
+    out
 }
 
 /// Warnings for both config layers: `autobuild.toml` first, then `.autobuild/local.toml`
@@ -946,7 +1143,7 @@ pub fn config_warnings_from_sources(src: &ConfigSources) -> Vec<String> {
         .map(config_warnings_from_bytes)
         .unwrap_or_default();
     if let Some(local) = &src.local {
-        for warning in config_warnings_from_bytes_as(local, LOCAL_CONFIG_LABEL) {
+        for warning in messages(structured_warnings_from_bytes(local, LOCAL_CONFIG_LABEL)) {
             if !warnings.contains(&warning) {
                 warnings.push(warning);
             }
@@ -1166,6 +1363,30 @@ const LOCAL_1X_HINTS: &[(&[Seg], &str, &str)] = &[
         &[Seg::Key("roles"), Seg::AnyKey, Seg::Key("account")],
         "1.x",
         ROLE_ACCOUNT_1X_HINT,
+    ),
+    (
+        &[
+            Seg::Key("roles"),
+            Seg::AnyKey,
+            Seg::Key("sessionBudgetSeconds"),
+        ],
+        "1.x",
+        ROLE_SESSION_BUDGET_1X_HINT,
+    ),
+    (
+        &[Seg::Key("profiles")],
+        "1.x `[profiles]`",
+        "unused in 2.0; use `ab spawn --runner/--model` or `ab runner override --build`",
+    ),
+    (
+        &[Seg::Key("plugins")],
+        "1.x `plugins`",
+        "unused in 2.0, remove it",
+    ),
+    (
+        &[Seg::Key("orchestrator")],
+        "1.x `[orchestrator]`",
+        "unused in 2.0 (the Director role replaces it), remove it",
     ),
     (
         &[Seg::Key("hooks"), Seg::AnyKey, Seg::Key("url")],
@@ -1417,6 +1638,12 @@ fn type_check_local_overlay(overlay: &toml::Table) -> Result<()> {
         "{LOCAL_CONFIG_LABEL}: invalid value: {}",
         toml_error_text(err)
     )
+}
+
+/// Validates `.autobuild/local.toml` bytes on their own (parse, allowlist, types), independently
+/// of `autobuild.toml`, reporting every disallowed key at once. Used by `ab doctor`.
+pub(crate) fn check_local_layer(bytes: &[u8]) -> Result<()> {
+    local_overlay(bytes).map(drop)
 }
 
 /// Parses `.autobuild/local.toml` bytes into the overlay to merge (parse → allowlist → types).
@@ -1742,15 +1969,8 @@ impl Config {
             bail!("{file}: runtime.lease_ttl_seconds must be <= {MAX_LEASE_TTL_SECONDS}");
         }
 
-        if self.tickets.source == "file" {
-            bail!(
-                "{file}: tickets.source = \"file\" is a 1.x setting and is no longer supported in 2.0; remove `source = \"file\"` (or set `source = \"local\"`). 2.0 keeps local tickets in `.autobuild/board.db`; re-create `.autobuild/tickets/*.md` entries with `ab ticket create` (see the `ab-guide` skill's `references/migrate-1x.md`, installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
-            );
-        }
-        if self.tickets.source == "hosted" {
-            bail!(
-                "{file}: tickets.source = \"hosted\" is a 1.x setting (the hosted ticket store) and is not supported in 2.0; set `source = \"local\"` (or omit it) or `source = \"github\"`. 2.0 cannot read the hosted store: to keep its tickets, export them with your 1.x `ab ticket show <id> --json` (reinstall 1.x temporarily if needed) and re-create them with `ab ticket create`; see the `ab-guide` skill's `references/migrate-1x.md` (installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
-            );
+        if let Some(msg) = legacy_1x_ticket_source_error(&self.tickets.source, file) {
+            bail!("{msg}");
         }
         if !matches!(self.tickets.source.as_str(), "local" | "github" | "command") {
             bail!(
@@ -2418,6 +2638,202 @@ mod tests {
             config_warnings_from_bytes(serialized.as_bytes()),
             Vec::<String>::new(),
             "serialized full Config produced unexpected warnings:\n{serialized}"
+        );
+    }
+
+    #[test]
+    fn expanded_1x_hints_in_autobuild_toml() {
+        let raw = r#"
+ticketScanIntervalSeconds = 30
+plugins = ["x"]
+
+[profiles.fast]
+model = "m"
+
+[orchestrator]
+x = 1
+
+[upgrade]
+x = 1
+
+[[landing]]
+when = "x"
+
+[operator]
+x = 1
+
+[tickets]
+triageState = "Triage"
+proposalState = "Proposal"
+url = "https://hosted"
+dir = ".autobuild/tickets"
+
+[roles.plan]
+runner = "claude"
+[roles.implement]
+runner = "claude"
+sessionBudgetSeconds = 600
+[roles.reconcile]
+runner = "claude"
+[roles.finalize]
+runner = "claude"
+[roles.propose]
+runner = "claude"
+[roles.harvest]
+runner = "claude"
+[roles.harvest-review]
+runner = "claude"
+[roles.judge]
+runner = "claude"
+[roles.slug]
+runner = "claude"
+[roles.upgrade]
+runner = "claude"
+[roles.mystery]
+runner = "claude"
+"#;
+        let warnings = config_warnings_from_bytes(raw.as_bytes());
+        let expect = [
+            "unknown key `ticketScanIntervalSeconds` in autobuild.toml (1.x); use `[tickets].poll_interval_seconds`",
+            "unknown key `plugins` in autobuild.toml (1.x); unused in 2.0 (use `[hooks.<name>]` commands",
+            "unknown section `[profiles]` in autobuild.toml (1.x); unused in 2.0 (choose runners per spawn with `ab spawn --runner/--model`",
+            "unknown section `[orchestrator]` in autobuild.toml (1.x); unused in 2.0 (the Director role replaces it",
+            "unknown section `[upgrade]` in autobuild.toml (1.x); unused in 2.0 (run `ab skills upgrade`",
+            "unknown section `[[landing]]` in autobuild.toml (1.x); unused in 2.0 (landing is the Director's call",
+            "unknown section `[operator]` in autobuild.toml (1.x); unused in 2.0",
+            "unknown key `tickets.triageState` in autobuild.toml (1.x); use canonical 2.0 statuses",
+            "unknown key `tickets.proposalState` in autobuild.toml (1.x); use canonical 2.0 statuses",
+            "unknown key `tickets.url` in autobuild.toml (1.x hosted store); unused in 2.0",
+            "unknown key `tickets.dir` in autobuild.toml (1.x); unused in 2.0 (local tickets live in `.autobuild/board.db`",
+            "unknown role `roles.plan` in autobuild.toml (1.x); use `[roles.planner]`",
+            "unknown role `roles.implement` in autobuild.toml (1.x); use `[roles.coder]`",
+            "unknown role `roles.reconcile` in autobuild.toml (1.x); use `[roles.reconciler]`",
+            "unknown role `roles.finalize` in autobuild.toml (1.x); 2.0 has no finalize role",
+            "unknown role `roles.propose` in autobuild.toml (1.x); 2.0 dropped this role (see the ab-guide cookbook",
+            "unknown role `roles.harvest` in autobuild.toml (1.x); 2.0 dropped this role",
+            "unknown role `roles.harvest-review` in autobuild.toml (1.x); 2.0 dropped this role",
+            "unknown role `roles.judge` in autobuild.toml (1.x); 2.0 dropped this role",
+            "unknown role `roles.slug` in autobuild.toml (1.x); 2.0 dropped this role (build slugs come from `ab build start --slug`)",
+            "unknown role `roles.upgrade` in autobuild.toml (1.x); 2.0 dropped this role (`ab skills upgrade`",
+            "unknown key `roles.implement.sessionBudgetSeconds` in autobuild.toml (1.x); use `[runtime].turn_timeout_seconds`",
+        ];
+        for want in expect {
+            assert!(
+                warnings.iter().any(|w| w.starts_with(want)),
+                "missing `{want}` in {warnings:#?}"
+            );
+        }
+        assert!(warnings.contains(&"unknown role `roles.mystery` in autobuild.toml".to_string()));
+
+        // Structured: every `(1.x…)` warning carries the flag and its key path; others do not.
+        let diags = config_diagnostics(&layers(Some(raw), None));
+        let find = |key: &str| diags.iter().find(|d| d.key == key).unwrap();
+        assert!(find("roles.implement.sessionBudgetSeconds").legacy_1x);
+        assert!(find("tickets.url").legacy_1x);
+        assert!(find("landing").legacy_1x);
+        assert!(!find("roles.mystery").legacy_1x);
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.severity == DiagnosticSeverity::Warn && d.file == CONFIG_FILE)
+        );
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.legacy_1x == d.message.contains("(1.x"))
+        );
+    }
+
+    #[test]
+    fn expanded_1x_hints_in_local_toml() {
+        for (local, want) in [
+            (
+                "[roles.coder]\nsessionBudgetSeconds = 60\n",
+                "`roles.coder.sessionBudgetSeconds` is not a setting .autobuild/local.toml accepts (1.x; use `[runtime].turn_timeout_seconds`",
+            ),
+            (
+                "[profiles.fast]\nmodel = \"m\"\n",
+                "`profiles.fast.model` is not a setting .autobuild/local.toml accepts (1.x `[profiles]`;",
+            ),
+            (
+                "plugins = []\n",
+                "`plugins` is not a setting .autobuild/local.toml accepts (1.x `plugins`;",
+            ),
+            (
+                "[orchestrator]\nx = 1\n",
+                "`orchestrator.x` is not a setting .autobuild/local.toml accepts (1.x `[orchestrator]`;",
+            ),
+        ] {
+            let err = local_err(Some(""), local);
+            assert!(err.contains(want), "{local}: {err}");
+            check_local_layer(local.as_bytes()).expect_err("local layer alone is rejected too");
+        }
+        check_local_layer(b"[runtime]\nmax_concurrent_turns = 2\n").unwrap();
+    }
+
+    #[test]
+    fn linear_ticket_source_has_a_1x_error() {
+        let err = format!(
+            "{:#}",
+            parse_cfg("base_branch = \"main\"\n[tickets]\nsource = \"linear\"\n").unwrap_err()
+        );
+        assert!(
+            err.contains("tickets.source = \"linear\" is a 1.x setting"),
+            "{err}"
+        );
+        assert!(err.contains("source = \"command\""), "{err}");
+    }
+
+    #[test]
+    fn config_diagnostics_report_every_blocking_1x_setting_in_one_pass() {
+        let base = r#"
+forge = "github"
+baseBranch = "main"
+
+[tickets]
+source = "file"
+
+[hooks.n]
+url = "https://x"
+secret_env = "S"
+"#;
+        let local = "capacity = 2\n[hooks.m]\nurl = \"https://y\"\n";
+        // The loader stops at the first one...
+        assert!(load_layers(Some(base), Some(local)).is_err());
+        // ...the diagnostics name all of them, per file.
+        let diags = config_diagnostics(&layers(Some(base), Some(local)));
+        let errors: Vec<(&str, &str)> = diags
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .map(|d| (d.file.as_str(), d.key.as_str()))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (CONFIG_FILE, "tickets.source"),
+                (CONFIG_FILE, "forge"),
+                (CONFIG_FILE, "hooks.n.url"),
+                (CONFIG_FILE, "hooks.n.secret_env"),
+                (LOCAL_CONFIG_LABEL, "hooks.m.url"),
+            ]
+        );
+        assert!(diags.iter().all(|d| d.legacy_1x));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.file == LOCAL_CONFIG_LABEL && d.key == "capacity")
+        );
+        assert!(diags.iter().any(|d| d.key == "baseBranch"));
+        // Hosted and linear sources are blocking too; an unparsable file yields nothing.
+        for source in ["hosted", "linear"] {
+            let raw = format!("[tickets]\nsource = \"{source}\"\n");
+            let diags = config_diagnostics(&layers(Some(&raw), None));
+            assert_eq!(diags.len(), 1, "{diags:?}");
+            assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+        }
+        assert!(config_diagnostics(&layers(Some("not = [toml"), None)).is_empty());
+        assert!(
+            config_diagnostics(&layers(Some("[tickets]\nsource = \"local\"\n"), None)).is_empty()
         );
     }
 

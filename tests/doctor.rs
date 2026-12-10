@@ -1,0 +1,604 @@
+//! `ab doctor [--json]` end to end (ADR 022 §2, docs/design/runtime.md §7).
+//!
+//! Every `ab` subprocess is hermetic: inherited `AB_*` removed, `PATH` limited to a temp bin dir
+//! (symlinks to the real `git`, `sh`, `python3` plus any fakes a test adds), `HOME` a temp dir, and
+//! `GITHUB_TOKEN` / `GH_TOKEN` removed, so host CLIs and credentials never change the result.
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn ab_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ab"))
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name)
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Locates `name` on the host `PATH` (test setup only).
+fn host_which(name: &str) -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| panic!("`{name}` must be on the test host's PATH"))
+}
+
+/// A hermetic environment: a temp repo, a temp bin dir and a temp `HOME`.
+struct Env {
+    repo: TempDir,
+    bin: TempDir,
+    home: TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        let repo = TempDir::new().unwrap();
+        let root = repo.path();
+        run_git(root, &["init", "-q", "-b", "main"]);
+        run_git(root, &["config", "user.name", "Test User"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        fs::write(root.join("README.md"), "# test\n").unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "initial"]);
+        let bin = TempDir::new().unwrap();
+        for tool in ["git", "sh", "python3"] {
+            std::os::unix::fs::symlink(host_which(tool), bin.path().join(tool)).unwrap();
+        }
+        Self {
+            repo,
+            bin,
+            home: TempDir::new().unwrap(),
+        }
+    }
+
+    fn root(&self) -> &Path {
+        self.repo.path()
+    }
+
+    /// Adds an executable script `name` to the bin dir.
+    fn fake_bin(&self, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let p = self.bin.path().join(name);
+        fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn ab(&self, args: &[&str]) -> Output {
+        support::ab_command(&ab_bin(), self.root())
+            .env("PATH", self.bin.path())
+            .env("HOME", self.home.path())
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .env_remove("XDG_CONFIG_HOME")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn doctor_json(&self) -> (Option<i32>, Value, Output) {
+        let out = self.ab(&["--json", "doctor"]);
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "doctor stdout is not JSON ({e}):\n{}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code(), json, out)
+    }
+
+    fn write_config(&self, body: &str) {
+        fs::write(self.root().join("autobuild.toml"), body).unwrap();
+    }
+
+    /// `ab init`, then a config whose every runner resolves to fakes on the bin dir.
+    fn init_healthy(&self) {
+        self.fake_bin("claude", "exit 0");
+        self.fake_bin("codex", "exit 0");
+        let out = self.ab(&["init"]);
+        assert!(
+            out.status.success(),
+            "ab init: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        self.write_config(HEALTHY);
+    }
+}
+
+const HEALTHY: &str = r#"
+base_branch = "main"
+
+[director]
+runner = "claude"
+
+[verify]
+commands = ["true"]
+
+[roles.default]
+runner = "claude"
+
+[roles.plan-reviewer]
+runner = "codex"
+"#;
+
+fn checks(json: &Value) -> &Vec<Value> {
+    json["checks"].as_array().expect("checks array")
+}
+
+fn check<'a>(json: &'a Value, id: &str) -> &'a Value {
+    checks(json)
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| panic!("no check `{id}` in {json:#}"))
+}
+
+fn status<'a>(json: &'a Value, id: &str) -> &'a str {
+    check(json, id)["status"].as_str().unwrap()
+}
+
+fn has_check(json: &Value, id: &str) -> bool {
+    checks(json).iter().any(|c| c["id"] == id)
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn uninitialized_repo_reports_without_writing_anything() {
+    let env = Env::new();
+    let before = support::snapshot_tree(env.root());
+    let (code, json, _) = env.doctor_json();
+    assert_eq!(code, Some(1));
+    assert_eq!(json["state"], "uninitialized");
+    assert_eq!(json["ok"], false);
+    assert_eq!(status(&json, "setup.board"), "error");
+    assert_eq!(status(&json, "config.autobuild_toml"), "error");
+    assert_eq!(status(&json, "skills.installed"), "error");
+    for id in [
+        "config.effective",
+        "config.verify_commands",
+        "runners.cli",
+        "tickets.validate",
+        "forge.validate",
+        "git.base_branch",
+    ] {
+        assert_eq!(status(&json, id), "skipped", "{id}");
+        assert!(!check(&json, id)["summary"].as_str().unwrap().is_empty());
+    }
+    // Categories come out in a fixed order.
+    let cats: Vec<&str> = checks(&json)
+        .iter()
+        .map(|c| c["category"].as_str().unwrap())
+        .collect();
+    let mut sorted = cats.clone();
+    let order = [
+        "setup", "config", "skills", "runners", "tickets", "forge", "git",
+    ];
+    sorted.sort_by_key(|c| order.iter().position(|o| o == c).unwrap());
+    assert_eq!(cats, sorted);
+
+    support::assert_tree_unchanged(env.root(), &before, "ab doctor (uninitialized)");
+    assert!(!env.root().join(".autobuild").exists());
+
+    let human = env.ab(&["doctor"]);
+    assert_eq!(human.status.code(), Some(1));
+    let text = stdout(&human);
+    assert!(
+        text.starts_with("Autobuild doctor: uninitialized ("),
+        "{text}"
+    );
+    assert!(text.contains("[error] setup.board"), "{text}");
+    support::assert_tree_unchanged(env.root(), &before, "ab doctor (human)");
+}
+
+#[test]
+fn legacy_1x_repo_reports_every_finding_in_one_pass() {
+    let env = Env::new();
+    let root = env.root();
+    env.write_config(
+        r#"
+baseBranch = "main"
+forge = "github"
+
+[tickets]
+source = "file"
+
+[[landing]]
+when = "always"
+
+[roles.implement]
+runner = "claude"
+sessionBudgetSeconds = 900
+"#,
+    );
+    fs::create_dir_all(root.join(".autobuild/tickets/ready")).unwrap();
+    fs::write(root.join(".autobuild/tickets/ready/x.md"), "# x\n").unwrap();
+    fs::write(
+        root.join(".autobuild/local.toml"),
+        "capacity = 3\nticketScanIntervalSeconds = 20\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".agents/skills/ab-plan")).unwrap();
+    fs::write(root.join(".agents/skills/ab-plan/SKILL.md"), "# plan\n").unwrap();
+    fs::create_dir_all(root.join(".agents/skills/ab-guide/references")).unwrap();
+    fs::write(
+        root.join(".agents/skills/ab-guide/SKILL.md"),
+        "---\nname: ab-guide\ndescription: how `ab init` and `ab upgrade` treat skills\n---\n\n# Autobuild system guide\n",
+    )
+    .unwrap();
+    fs::write(root.join(".autobuild/autobuild.sqlite"), "").unwrap();
+
+    let before = support::snapshot_tree(root);
+    let (code, json, _) = env.doctor_json();
+    assert_eq!(code, Some(1), "{json:#}");
+    assert_eq!(json["state"], "legacy_1x");
+    assert_eq!(json["ok"], false);
+
+    assert_eq!(status(&json, "config.autobuild_toml"), "error");
+    // Both blocking 1.x settings at once, not just the first loader error.
+    assert_eq!(
+        status(&json, "config.legacy_1x:autobuild.toml:tickets.source"),
+        "error"
+    );
+    assert_eq!(
+        status(&json, "config.legacy_1x:autobuild.toml:forge"),
+        "error"
+    );
+    for id in [
+        "config.legacy_1x:autobuild.toml:baseBranch",
+        "config.legacy_1x:autobuild.toml:landing",
+        "config.legacy_1x:autobuild.toml:roles.implement",
+        "config.legacy_1x:autobuild.toml:roles.implement.sessionBudgetSeconds",
+        "config.legacy_1x:.autobuild/local.toml:capacity",
+        "config.legacy_1x:.autobuild/local.toml:ticketScanIntervalSeconds",
+    ] {
+        assert_eq!(status(&json, id), "warn", "{id}");
+    }
+    let local = check(&json, "config.local_toml");
+    assert_eq!(local["status"], "error");
+    assert!(local["detail"].as_str().unwrap().contains("capacity"));
+    assert_eq!(status(&json, "skills.legacy_1x"), "warn");
+    assert!(
+        check(&json, "skills.legacy_1x")["detail"]
+            .as_str()
+            .unwrap()
+            .contains(".agents/skills/ab-plan")
+    );
+    assert_eq!(status(&json, "skills.ab_guide_1x"), "error");
+    assert_eq!(status(&json, "tickets.legacy_dir"), "warn");
+    assert_eq!(status(&json, "setup.legacy_1x_store"), "warn");
+    for id in [
+        "runners.cli",
+        "tickets.validate",
+        "forge.validate",
+        "git.base_branch",
+    ] {
+        assert_eq!(status(&json, id), "skipped", "{id}");
+    }
+    // A multi-line hint (the `[forge]` snippet) keeps the summary on one line.
+    let forge = check(&json, "config.legacy_1x:autobuild.toml:forge");
+    assert!(!forge["summary"].as_str().unwrap().contains('\n'));
+    assert!(forge["detail"].as_str().unwrap().contains("[forge]"));
+
+    support::assert_tree_unchanged(root, &before, "ab doctor (legacy_1x)");
+
+    let human = stdout(&env.ab(&["doctor"]));
+    assert!(
+        human.starts_with("Autobuild doctor: legacy_1x ("),
+        "{human}"
+    );
+    assert!(human.contains("references/migrate-1x.md"), "{human}");
+}
+
+#[test]
+fn healthy_repo_exits_zero_and_stays_untouched() {
+    let env = Env::new();
+    env.init_healthy();
+    let before = support::snapshot_tree(env.root());
+    let (code, json, out) = env.doctor_json();
+    assert_eq!(code, Some(0), "{json:#}\nstderr: {}", stderr(&out));
+    assert_eq!(json["state"], "healthy");
+    assert_eq!(json["ok"], true);
+    for id in [
+        "setup.board",
+        "config.autobuild_toml",
+        "config.local_toml",
+        "config.effective",
+        "config.verify_commands",
+        "skills.installed",
+        "skills.drift",
+        "skills.check",
+        "skills.claude_links",
+        "runners.cli:claude",
+        "runners.cli:codex",
+        "tickets.validate",
+        "forge.validate",
+        "git.base_branch",
+        "git.state_ignored",
+    ] {
+        assert_eq!(status(&json, id), "ok", "{id}: {json:#}");
+    }
+    assert!(!has_check(&json, "git.legacy_worktrees"));
+    assert!(!has_check(&json, "git.stale_branches"));
+
+    let human = env.ab(&["doctor"]);
+    assert_eq!(human.status.code(), Some(0));
+    assert!(stdout(&human).starts_with("Autobuild doctor: healthy (0 errors, 0 warnings)"));
+
+    // Read-only, including `.autobuild/board.db` (no `-wal` / `-shm` side files appear).
+    support::assert_tree_unchanged(env.root(), &before, "ab doctor (healthy)");
+}
+
+#[test]
+fn partial_repo_names_the_blocking_gap() {
+    // A: empty `[verify].commands`.
+    let env = Env::new();
+    env.init_healthy();
+    env.write_config(&HEALTHY.replace("commands = [\"true\"]", "commands = []"));
+    let (code, json, _) = env.doctor_json();
+    assert_eq!(code, Some(1));
+    assert_eq!(json["state"], "partial");
+    assert_eq!(status(&json, "config.verify_commands"), "error");
+
+    // B: a role runner whose CLI is missing.
+    env.write_config(&format!("{HEALTHY}\n[roles.coder]\nrunner = \"agy\"\n"));
+    let (code, json, _) = env.doctor_json();
+    assert_eq!(code, Some(1));
+    assert_eq!(json["state"], "partial");
+    let agy = check(&json, "runners.cli:agy");
+    assert_eq!(agy["status"], "error");
+    assert!(agy["hint"].as_str().unwrap().contains("`agy`"), "{agy}");
+    assert!(agy["detail"].as_str().unwrap().contains("coder"), "{agy}");
+
+    // C: an invalid runner spec is an error check, not a crash.
+    env.write_config(&format!(
+        "{HEALTHY}\n[roles.tester]\nrunner = \"antigravity\"\n"
+    ));
+    let (code, json, _) = env.doctor_json();
+    assert_eq!(code, Some(1));
+    let spec = check(&json, "runners.spec:antigravity");
+    assert_eq!(spec["status"], "error");
+    assert!(spec["hint"].as_str().unwrap().contains("agy"));
+}
+
+#[test]
+fn dotenv_token_is_flagged_without_leaking_its_value() {
+    let env = Env::new();
+    env.init_healthy();
+    // A GitHub ticket source; no `gh` on PATH and no token in the environment.
+    env.write_config(&format!("{HEALTHY}\n[tickets]\nsource = \"github\"\n"));
+    fs::write(env.root().join(".env"), "GITHUB_TOKEN=s3cr3t-value\n").unwrap();
+
+    let (_, json, out) = env.doctor_json();
+    assert_eq!(status(&json, "runners.dotenv"), "warn", "{json:#}");
+    assert_eq!(status(&json, "runners.gh"), "warn");
+    // (Which adapter binary answers depends on the build layout; only the env checks matter.)
+    assert!(has_check(&json, "tickets.validate"));
+    let human = env.ab(&["doctor"]);
+    for text in [stdout(&out), stderr(&out), stdout(&human), stderr(&human)] {
+        assert!(!text.contains("s3cr3t"), "token value leaked:\n{text}");
+    }
+}
+
+#[test]
+fn failing_adapters_are_error_checks() {
+    let env = Env::new();
+    env.init_healthy();
+    let ticket_state = env.root().join("ticket-state.json");
+    let forge_state = env.root().join("forge-state.json");
+    let toml_array = |items: &[String]| {
+        format!(
+            "[{}]",
+            items
+                .iter()
+                .map(|s| serde_json::to_string(s).unwrap())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let ticket_cmd = vec![
+        "python3".to_string(),
+        fixture("fake_ticket_adapter.py").display().to_string(),
+        "--state-file".to_string(),
+        ticket_state.display().to_string(),
+        "--validate-fail".to_string(),
+    ];
+    let forge_cmd = vec![
+        "python3".to_string(),
+        fixture("fake_forge_adapter.py").display().to_string(),
+        "--state-file".to_string(),
+        forge_state.display().to_string(),
+        "--validate-fail".to_string(),
+    ];
+    env.write_config(&format!(
+        "{HEALTHY}\n[tickets]\nsource = \"command\"\ncommand = {}\n\n[forge]\nprovider = \"command\"\ncommand = {}\n",
+        toml_array(&ticket_cmd),
+        toml_array(&forge_cmd)
+    ));
+    let (code, json, _) = env.doctor_json();
+    assert_eq!(code, Some(1));
+    assert_eq!(json["state"], "partial");
+    let tickets = check(&json, "tickets.validate");
+    assert_eq!(tickets["status"], "error", "{json:#}");
+    assert!(
+        tickets["detail"]
+            .as_str()
+            .unwrap()
+            .contains("token missing repo scope")
+    );
+    let forge = check(&json, "forge.validate");
+    assert_eq!(forge["status"], "error", "{json:#}");
+    assert!(
+        forge["detail"]
+            .as_str()
+            .unwrap()
+            .contains("token lacks repo scope")
+    );
+}
+
+#[test]
+fn git_checks_distinguish_active_builds_from_leftovers() {
+    let env = Env::new();
+    env.init_healthy();
+    let root = env.root();
+
+    // Missing base branch.
+    env.write_config(&HEALTHY.replace("base_branch = \"main\"", "base_branch = \"trunk\""));
+    let (_, json, _) = env.doctor_json();
+    assert_eq!(status(&json, "git.base_branch"), "error");
+    env.write_config(HEALTHY);
+
+    // An active build owns its worktree and branch.
+    let svc =
+        autobuild::service::Service::for_repo(root.to_path_buf(), "director".into(), None).unwrap();
+    let ticket = svc.ticket_create("Live", "Body", "ready", None).unwrap();
+    let build = svc.build_start(&ticket.id, Some("live"), None).unwrap();
+    drop(svc);
+    let (_, json, _) = env.doctor_json();
+    let wt = check(&json, "git.legacy_worktrees");
+    assert_eq!(wt["status"], "info", "{json:#}");
+    assert!(wt.get("commands").is_none());
+    assert!(!has_check(&json, "git.stale_branches"), "{json:#}");
+    assert!(
+        wt["detail"]
+            .as_str()
+            .unwrap()
+            .contains(".autobuild/worktrees/live")
+    );
+    assert_eq!(build.branch, "ab/live");
+
+    // A leftover branch and a leftover registered worktree that no build owns.
+    run_git(root, &["branch", "ab/old"]);
+    run_git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            ".autobuild/worktrees/old",
+            "-b",
+            "ab/old-wt",
+        ],
+    );
+    let before = support::snapshot_tree(root);
+    let (_, json, _) = env.doctor_json();
+    let wt = check(&json, "git.legacy_worktrees");
+    assert_eq!(wt["status"], "warn", "{json:#}");
+    assert_eq!(
+        wt["commands"],
+        serde_json::json!([
+            "git worktree remove .autobuild/worktrees/old",
+            "git worktree prune"
+        ])
+    );
+    assert!(
+        wt["detail"]
+            .as_str()
+            .unwrap()
+            .contains("live (active build: keep)")
+    );
+    let branches = check(&json, "git.stale_branches");
+    assert_eq!(branches["status"], "warn");
+    assert_eq!(
+        branches["commands"],
+        serde_json::json!(["git branch -d ab/old", "git branch -d ab/old-wt"])
+    );
+    support::assert_tree_unchanged(root, &before, "ab doctor (git leftovers)");
+
+    // No Board at all (an unmigrated repo): leftovers are warnings.
+    fs::remove_file(root.join(".autobuild/board.db")).unwrap();
+    let (_, json, _) = env.doctor_json();
+    assert_eq!(status(&json, "git.legacy_worktrees"), "warn");
+    assert_eq!(status(&json, "git.stale_branches"), "warn");
+
+    // An unreadable Board: downgraded to info, no cleanup commands.
+    fs::write(root.join(".autobuild/board.db"), "not a database").unwrap();
+    let (_, json, _) = env.doctor_json();
+    for id in ["git.legacy_worktrees", "git.stale_branches"] {
+        assert_eq!(status(&json, id), "info", "{id}: {json:#}");
+        assert!(check(&json, id).get("commands").is_none());
+    }
+}
+
+#[test]
+fn init_validate_is_a_deprecated_doctor_alias() {
+    let env = Env::new();
+    env.init_healthy();
+
+    let out = env.ab(&["--json", "init", "--validate"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("`ab init --validate` is deprecated; use `ab doctor`"));
+    let json: Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert_eq!(json["doctor"]["state"], "healthy");
+    assert_eq!(json["ticket_validation"]["source"], "local");
+    assert_eq!(json["ticket_validation"]["ok"], true);
+    assert!(json.get("forge_validation").is_none());
+
+    let out = env.ab(&["init", "--validate"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = stdout(&out);
+    assert!(text.contains("Initialized Autobuild 2.0"), "{text}");
+    assert!(text.contains("Autobuild doctor: healthy"), "{text}");
+
+    // Exit status follows `doctor.ok`.
+    env.write_config(&HEALTHY.replace("commands = [\"true\"]", "commands = []"));
+    let out = env.ab(&["--json", "init", "--validate"]);
+    assert_eq!(out.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["doctor"]["ok"], false);
+    // Config warnings are reported once (in the report), not also on stderr.
+    env.write_config(&format!("mystery = 1\n{HEALTHY}"));
+    let out = env.ab(&["init", "--validate"]);
+    assert!(
+        !stderr(&out).contains("unknown key `mystery`"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("unknown key `mystery`"));
+}
+
+#[test]
+fn removed_1x_commands_print_their_replacement() {
+    let env = Env::new();
+    let out = env.ab(&["upgrade"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("`ab skills upgrade`"),
+        "{}",
+        stderr(&out)
+    );
+    let out = env.ab(&["--json", "dispatch"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("use `ab up`"), "{}", stderr(&out));
+    // Unknown commands keep clap's own error.
+    let out = env.ab(&["frobnicate"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("unrecognized subcommand"));
+}

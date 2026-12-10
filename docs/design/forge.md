@@ -45,7 +45,7 @@ poll_interval_seconds = 30         # hint passed to polling adapters (e.g. githu
 - `merge_policy` must be `"director"` or `"human"` (default `"director"`). It is an **advisory SOP hint** surfaced in Director and Lead prompt context — never a hard lock preventing a human or Director from adapting.
 - `poll_interval_seconds` must be `>= 5` (validated in `Config::validate`). It is the only `[forge]` key that may be overridden per checkout in `.autobuild/local.toml`; `provider`, `command`, `merge_policy` and `[forge.github]` are committed policy ([`runtime.md`](runtime.md) §6 "Local Overrides").
 - `[forge.github].merge_method` must be one of `"auto"`, `"merge"`, `"squash"`, `"rebase"`.
-- `[forge.github].repo` must match `owner/name` (owner `[A-Za-z0-9-]+`, name `[A-Za-z0-9._-]+`, not `.`/`..`, optional `.git`). It is checked in `Config::validate` (so `ab up`, hot reload, `ab init --validate` and short-lived clients refuse it before any adapter is spawned). Errors name the key and the problem (e.g. `forge.github.repo is not a valid `owner/name` (more than one `/`)`) but never echo the value.
+- `[forge.github].repo` must match `owner/name` (owner `[A-Za-z0-9-]+`, name `[A-Za-z0-9._-]+`, not `.`/`..`, optional `.git`). It is checked in `Config::validate` (so `ab up`, hot reload, `ab doctor` and short-lived clients refuse it before any adapter is spawned). Errors name the key and the problem (e.g. `forge.github.repo is not a valid `owner/name` (more than one `/`)`) but never echo the value.
 - `provider = "github"` and `[tickets] source = "github"` share one companion-binary lookup (`AdapterCommand::companion`) and one argv-override check (`AdapterCommand::from_argv`).
 - Unknown-key warnings (`config_warnings_from_bytes`) recognize `[forge]` and `[forge.github]` and emit clear hints for unrecognized keys.
 
@@ -232,7 +232,7 @@ While watching (`watch.start` active), the adapter pushes factual JSON-RPC notif
 1. **Daemon watch mode (`ab up` Supervisor):**
    - When `[forge].provider != "local"`, `Supervisor` runs a dedicated background thread supervising the forge adapter: `initialize` → `watch.start` → continuously read notifications and send `watch.set_tracked` whenever the active build set or any active build's `pr_url`/`pr_number` changes.
    - Restarts with exponential backoff (`2s`, `4s`, `8s`, …, capped at `60s`) on unexpected exit; restarts cleanly on `[forge]` hot-reload in `autobuild.toml`; shuts down via bounded `watch.stop` + `shutdown` + process-group kill (never delaying `ab up` exit).
-2. **Short-lived CLI mode (`ab merge approve`, `ab merge complete`, `ab init --validate`):**
+2. **Short-lived CLI mode (`ab merge approve`, `ab merge complete`, `ab doctor`):**
    - Spawns `initialize` → single RPC (`pr.get`, `pr.merge`, or `forge.validate`) → `shutdown` with a bounded timeout (§4.5).
 
 ### 4.5 Timeouts

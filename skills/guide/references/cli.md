@@ -13,7 +13,9 @@ Placeholders are written `<like-this>`.
 ## Setup and Supervision
 
 ```sh
-ab init --validate                  # board, starter config, skills, adapter checks
+ab init                             # board, starter config, vendored skills, .claude links
+ab doctor                           # read-only health report (config, skills, runners, adapters, Git)
+ab --json doctor                    # the same as { state, ok, checks[] }; exits 1 on any error
 ab init --overwrite-skills          # replace vendored skills and reset their baseline (discards local edits)
 ab up                               # supervisor plus terminal UI
 ab up --no-tui                      # headless supervisor, logs on stderr
@@ -27,6 +29,10 @@ ab restart --now                    # restart now through the graceful drain
 ab restart --cancel                 # drop a pending restart request
 ```
 
+- `ab doctor` never writes and never stops at the first problem: every check reports `ok`, `info`, `warn`, `error` or `skipped` (with the reason), many with a `hint` and ready-to-run `commands`.
+  The state is `uninitialized`, `legacy_1x`, `partial` or `healthy`; fix the errors and re-run until it exits `0`.
+- `ab init --validate` is a deprecated alias that runs `ab init`, then `ab doctor`.
+- `ab upgrade` and `ab dispatch` are 1.x commands; 2.0 uses `ab skills upgrade` (plus your package manager) and `ab up`.
 - `ab restart` refuses when no `ab up` supervisor is running (except `--cancel`), and `--json` prints the request it recorded.
 - The default `when_idle` mode stops new wakes, specialist jobs and health checks, then waits for every turn `ab up` runs (the caller's own included) and any unsent Mission Control draft before restarting.
   `--now` supersedes it.

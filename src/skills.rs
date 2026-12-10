@@ -430,7 +430,7 @@ pub fn should_sync_claude_skills(repo_root: &Path, config: &crate::config::Confi
     claude_present || config.uses_claude_runner()
 }
 
-fn claude_skills_aliases_agents_skills(repo_root: &Path) -> bool {
+pub(crate) fn claude_skills_aliases_agents_skills(repo_root: &Path) -> bool {
     let agents_skills = repo_root.join(".agents").join("skills");
     let claude_skills = repo_root.join(".claude").join("skills");
     match (
@@ -704,6 +704,133 @@ pub fn detect_legacy_1x_skills(repo_root: &Path) -> Result<Vec<String>> {
         }
     }
 
+    Ok(found)
+}
+
+/// Reference files only the Autobuild 1.x `ab-guide` shipped (every 1.x revision on `main-v1`);
+/// the 2.0 guide never ships any of them.
+pub const LEGACY_1X_GUIDE_REFERENCES: &[&str] = &[
+    "accounts.md",
+    "integration-tree.md",
+    "merge-policy.md",
+    "migration-1.0.md",
+    "operator-api.md",
+    "optimization-nodes.md",
+    "plugin-authoring.md",
+    "process-ownership.md",
+    "remote-store-protocol.md",
+    "remote-ticket-protocol.md",
+    "restacking.md",
+    "setup.md",
+    "spec-standard.md",
+    "ticket-dependencies.md",
+    "ticket-migration.md",
+];
+
+/// Why an `ab-guide` directory's content is the Autobuild 1.x guide (`None` for 2.0 content,
+/// including a 2.0 guide with `## Repository Customizations`).
+///
+/// 1.x content is recognized by any of: the first H1 of `SKILL.md` is `# Autobuild system guide`
+/// (or `# Auto-build system guide`, any case); the frontmatter `description:` mentions
+/// `` `ab upgrade` `` (a 1.x-only command); or a 1.x-only reference file is present
+/// ([`LEGACY_1X_GUIDE_REFERENCES`]).
+fn legacy_1x_guide_reason(dir: &Path) -> Result<Option<String>> {
+    let skill_md = dir.join("SKILL.md");
+    match fs::read(&skill_md) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(original) = text.lines().find_map(|l| l.strip_prefix("# ")) {
+                let original = original.trim();
+                let h1 = original.to_ascii_lowercase();
+                if h1 == "autobuild system guide" || h1 == "auto-build system guide" {
+                    return Ok(Some(format!("SKILL.md heading `# {original}`")));
+                }
+            }
+            if let Some(desc) = frontmatter_description(&text)
+                && desc.contains("`ab upgrade`")
+            {
+                return Ok(Some(
+                    "SKILL.md description mentions the 1.x `ab upgrade` command".to_string(),
+                ));
+            }
+        }
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {}", skill_md.display()));
+        }
+    }
+    for name in LEGACY_1X_GUIDE_REFERENCES {
+        if path_entry_exists(&dir.join("references").join(name))? {
+            return Ok(Some(format!("1.x-only reference `references/{name}`")));
+        }
+    }
+    Ok(None)
+}
+
+/// The `description:` value of a SKILL.md YAML frontmatter block (single line), if any.
+fn frontmatter_description(text: &str) -> Option<&str> {
+    let mut lines = text.lines();
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    for line in lines {
+        if line.trim_end() == "---" {
+            return None;
+        }
+        if let Some(desc) = line.strip_prefix("description:") {
+            return Some(desc.trim());
+        }
+    }
+    None
+}
+
+/// Detects Autobuild 1.x `ab-guide` content, which shares its name with the 2.0 guide (so it is
+/// invisible to [`detect_legacy_1x_skills`]) and would misguide agents. Checks
+/// `.agents/skills/ab-guide/`, its pristine baseline `.agents/skills/.ab-pristine/ab-guide/`, and
+/// `.claude/skills/ab-guide/` when that is neither the managed symlink nor reached through a
+/// `.claude/skills` that aliases `.agents/skills`. Returns `<repo-relative path> (<reason>)`
+/// entries in a fixed order. Read-only.
+pub fn detect_legacy_1x_guide(repo_root: &Path) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut candidates = vec![
+        format!("{LIVE_SKILLS_DIR}/ab-guide"),
+        format!("{LIVE_SKILLS_DIR}/{PRISTINE_DIR}/ab-guide"),
+    ];
+    let claude_guide = repo_root.join(".claude").join("skills").join("ab-guide");
+    let claude_is_managed_link = fs::symlink_metadata(&claude_guide)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+        && fs::read_link(&claude_guide).ok() == Some(claude_skill_link_target("ab-guide"));
+    // A link (or aliased directory) that resolves to the `.agents` guide is already covered.
+    let resolves_to_agents_guide = matches!(
+        (
+            fs::canonicalize(&claude_guide),
+            fs::canonicalize(repo_root.join(LIVE_SKILLS_DIR).join("ab-guide")),
+        ),
+        (Ok(a), Ok(b)) if a == b
+    );
+    if !claude_is_managed_link
+        && !resolves_to_agents_guide
+        && !claude_skills_aliases_agents_skills(repo_root)
+    {
+        candidates.push(".claude/skills/ab-guide".to_string());
+    }
+    for rel in candidates {
+        let dir = repo_root.join(&rel);
+        match fs::metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                continue;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", dir.display()));
+            }
+        }
+        if let Some(reason) = legacy_1x_guide_reason(&dir)? {
+            found.push(format!("{rel} ({reason})"));
+        }
+    }
     Ok(found)
 }
 
@@ -2705,5 +2832,86 @@ mod tests {
                 kind: crate::skill_upgrade::DriftKind::Differs,
             }]
         );
+    }
+
+    #[test]
+    fn detect_legacy_1x_guide_flags_1x_content_only() {
+        let guide_1x = "---\nname: ab-guide\ndescription: Authoritative reference.\n---\n\n# Autobuild system guide\n";
+        let write = |root: &Path, rel: &str, body: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+
+        // The embedded 2.0 guide (installed by `ab init`) is never flagged, also with
+        // customizations, and the managed `.claude` symlink does not double-report.
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        install_skills(root, &SkillDistribution::embedded(), false).unwrap();
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        sync_claude_skills(root, false).unwrap();
+        assert!(detect_legacy_1x_guide(root).unwrap().is_empty());
+        let live = root.join(".agents/skills/ab-guide/SKILL.md");
+        let mut text = fs::read_to_string(&live).unwrap();
+        text.push_str("\n## Repository Customizations\n\nWe used `ab upgrade` in 1.x.\n");
+        fs::write(&live, text).unwrap();
+        assert!(detect_legacy_1x_guide(root).unwrap().is_empty());
+
+        // Each 1.x signal, in the live guide.
+        for (rel, body, reason) in [
+            ("SKILL.md", guide_1x, "heading `# Autobuild system guide`"),
+            (
+                "SKILL.md",
+                "---\nname: ab-guide\n---\n\n# Auto-Build System Guide\n",
+                "heading `# Auto-Build System Guide`",
+            ),
+            (
+                "SKILL.md",
+                "---\nname: ab-guide\ndescription: how `ab init` and `ab upgrade` treat skills\n---\n\n# Guide\n",
+                "`ab upgrade`",
+            ),
+            (
+                "references/operator-api.md",
+                "x",
+                "references/operator-api.md",
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            write(tmp.path(), &format!(".agents/skills/ab-guide/{rel}"), body);
+            let found = detect_legacy_1x_guide(tmp.path()).unwrap();
+            assert_eq!(found.len(), 1, "{rel}: {found:?}");
+            assert!(
+                found[0].starts_with(".agents/skills/ab-guide ("),
+                "{found:?}"
+            );
+            assert!(found[0].contains(reason), "{found:?}");
+        }
+
+        // A 1.x pristine baseline and a non-symlink 1.x `.claude/skills/ab-guide`.
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            ".agents/skills/.ab-pristine/ab-guide/SKILL.md",
+            guide_1x,
+        );
+        write(tmp.path(), ".claude/skills/ab-guide/SKILL.md", guide_1x);
+        assert_eq!(
+            detect_legacy_1x_guide(tmp.path())
+                .unwrap()
+                .iter()
+                .map(|f| f.split(' ').next().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                ".agents/skills/.ab-pristine/ab-guide",
+                ".claude/skills/ab-guide"
+            ]
+        );
+
+        // A 1.x live guide reached through the managed symlink is reported once.
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), ".agents/skills/ab-guide/SKILL.md", guide_1x);
+        fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        sync_claude_skills(tmp.path(), false).unwrap();
+        assert_eq!(detect_legacy_1x_guide(tmp.path()).unwrap().len(), 1);
     }
 }

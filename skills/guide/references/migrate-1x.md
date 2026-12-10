@@ -22,8 +22,10 @@ Never copy them into a 2.0 repository.
    - Check scripts for `AB_CONTEXT_DIR`, which 2.0 no longer sets; `AB_BUILD` still works.
 4. **Rewrite `autobuild.toml`** with the 2.0 schema (see "Config Mapping" below and `config.md`).
    Replace the file rather than patching it key by key.
-5. **Run `ab init --validate`.**
-   It creates `.autobuild/board.db`, installs the 2.0 skills and their baseline, links `.claude/skills/ab-*` when Claude is in use, validates the ticket and forge adapters, and warns about leftover 1.x skills without deleting anything.
+5. **Run `ab init`, then `ab doctor`.**
+   `ab init` creates `.autobuild/board.db`, installs the 2.0 skills and their baseline, links `.claude/skills/ab-*` when Claude is in use, and warns about leftover 1.x skills without deleting anything.
+   `ab doctor` (read-only) then lists every remaining 1.x key, leftover 1.x skill, 1.x `ab-guide`, `.autobuild/tickets/` directory and legacy GitHub label in one pass, plus missing runner CLIs, adapter problems and Git leftovers, with hints and ready-to-run commands.
+   Its state reads `legacy_1x` until every 1.x artifact is gone.
 6. **Migrate the skills** (see "Skills" below), including `ab-guide` in both `.agents/skills/` and `.claude/skills/`.
 7. **Migrate the tickets** (see "Tickets" below).
 8. **Set up the forge** if you land through pull requests (see "Forge" below).
@@ -32,7 +34,7 @@ Never copy them into a 2.0 repository.
    Never wipe `.ab/` blindly: repositories keep their own artifacts there.
    Keep `.ab/.gitignore`.
 10. **Verify end-to-end.**
-    Run `ab status`, `ab ticket validate`, `ab init --validate` (expect no warnings), `ab skills upgrade --check`, and every `[verify].commands` entry by hand.
+    Run `ab status`, `ab doctor` (expect `healthy` with no warnings), `ab skills upgrade --check`, and every `[verify].commands` entry by hand.
     Then start `ab up` and dispatch one small ticket through to merge.
 
 ## Config Mapping
@@ -48,19 +50,28 @@ Never copy them into a 2.0 repository.
 | `[verify.acceptance]` (agent verify step) | The `tester` role | Move custom acceptance instructions into `ab-tester` customizations. |
 | `[roles.*].runtime` | `[roles.*].runner` | `"antigravity"` becomes `"agy"`. |
 | `[roles.plan-review]`, `[roles.code-review]` | `[roles.plan-reviewer]`, `[roles.code-reviewer]` | |
+| `[roles.plan]`, `[roles.implement]`, `[roles.reconcile]` | `[roles.planner]`, `[roles.coder]`, `[roles.reconciler]` | |
+| `[roles.finalize]` | Dropped | PR conventions go in `ab-coder` or `ab-lead` customizations. |
+| `[roles.propose]`, `[roles.harvest]`, `[roles.harvest-review]`, `[roles.judge]`, `[roles.slug]`, `[roles.upgrade]` | Dropped | See "Out-of-Scope Observations" in `cookbook.md`; build slugs come from `ab build start --slug`; `ab skills upgrade` runs as a normal build. |
+| `[roles.*].sessionBudgetSeconds` | `[runtime].turn_timeout_seconds`, `[runtime].default_turns_budget` | Per turn and per build. |
 | `[roles.*].alternates` | `ab runner override`, `[director.fallback]` | |
 | `[profiles.<name>]` (per-ticket model routing) | `ab spawn --runner/--model/--arg`, `ab runner override --build <slug>` | Routing policy goes in `ab-lead` / `ab-director` customizations. See "Per-Ticket Model Routing" in `cookbook.md`. |
 | `[policy]` | `[runtime].default_turns_budget`, `review_turns_interval`, `ab-lead` customizations | See "Tighter Review and Stall Caps" in `cookbook.md`. |
-| `[[merge]]` | `ab-director` customizations, `[forge].merge_policy` | See "Conditional Merge Consent" in `cookbook.md`. |
+| `[[merge]]`, `[[landing]]` | `ab-director` customizations, `[forge].merge_policy` | See "Conditional Merge Consent" in `cookbook.md`. |
+| `[orchestrator]` | `[director]` | The Director role replaces it. |
+| `plugins` | `[hooks.<name>]` commands, `cmd:` runners, `[tickets]` / `[forge]` `command` adapters | |
+| `[upgrade]`, `[operator]` | Dropped | Run `ab skills upgrade`; upgrade the `ab` package with your package manager. |
+| `ticketScanIntervalSeconds` | `[tickets].poll_interval_seconds` | |
 | `[[generated]]` | `ab-reconciler` and `ab-coder` customizations | See "Generated File Regeneration" in `cookbook.md`. |
 | `[finalize]`, `[pr]` | Dropped | PR conventions go in `ab-coder` or `ab-lead` customizations. |
 | `[hooks.<name>]` (`url`, `secretEnv`, `timeoutSeconds`) | `[hooks.<name>]` with `command`, `events`, `timeout_seconds` | `timeoutSeconds` becomes `timeout_seconds`. `url` / `secret_env` are not supported yet (an error): wrap delivery in a `command`, e.g. `curl`; see "Notify Slack" in `cookbook.md`. Event names differ: the 2.0 default filter is `message.escalations`, `briefing.needs_input`, `build.merged`, `build.aborted`, `director.failover`, `director.gave_up`, `build.orphaned`. |
 | `forge = "github"` | `[forge] provider = "github"` | A scalar `forge` fails to parse in 2.0. |
 | `forge = "local-git"` | Omit `[forge]` | `local` is the default. |
-| `[tickets] source = "file"` / `"hosted"` | `source = "local"` (or omit) / `"github"` / `"command"` | `file` and `hosted` are rejected by validation. |
+| `[tickets] source = "file"` / `"hosted"` / `"linear"` | `source = "local"` (or omit) / `"github"` / `"command"` | `file`, `hosted` and `linear` are rejected by validation; Linear needs a custom `command` adapter. |
+| `[tickets].url`, `[tickets].dir` | Dropped | Local tickets live in `.autobuild/board.db`. |
 | `createLabels`, `readyLabels`, `createAssignee`, `readyAssignee` | `create_labels`, `ready_labels`, `create_assignee`, `ready_assignee` | On `github`, 1.x's default `readyLabels = ["autobuild"]` is 2.0's default `scope_label = "autobuild"`, so it needs no `ready_labels` entry. |
-| `readyState`, `claimedState`, `doneState`, other state keys | Canonical statuses, or `[tickets.github].state_labels` | 1.x's `claimedState = "autobuild:doing"` maps to `state_labels = { in_progress = "doing" }`, or relabel those issues to `autobuild:in-progress`. |
-| `.autobuild/local.toml` | `.autobuild/local.toml` with 2.0 keys only | Only the personal keys in `config.md` "Local Overrides" are allowed; `capacity`, `ticketScanIntervalSeconds`, `[accounts]`, `[operator]` and `[upgrade]` are rejected with hints. |
+| `readyState`, `claimedState`, `doneState`, `triageState`, `proposalState`, other state keys | Canonical statuses, or `[tickets.github].state_labels` | 1.x's `claimedState = "autobuild:doing"` maps to `state_labels = { in_progress = "doing" }`, or relabel those issues to `autobuild:in-progress`. |
+| `.autobuild/local.toml` | `.autobuild/local.toml` with 2.0 keys only | Only the personal keys in `config.md` "Local Overrides" are allowed; `capacity`, `ticketScanIntervalSeconds`, `[accounts]`, `[operator]`, `[upgrade]`, `[profiles]`, `plugins` and `[orchestrator]` are rejected with hints. |
 
 A 1.x file (rejected or warned by 2.0):
 
@@ -117,7 +128,7 @@ ready_labels = ["groomed"]
 
 ### Replace a 1.x `ab-guide`
 
-`ab-guide` exists in both versions, so `ab init` never reports it as a leftover.
+`ab-guide` exists in both versions, so `ab init` never reports it as a leftover; `ab doctor` does (`skills.ab_guide_1x`), recognizing the 1.x `# Autobuild system guide` heading, an `` `ab upgrade` `` mention in its description, or a 1.x-only reference file.
 Check **both** discovery roots, `.agents/skills/ab-guide` and `.claude/skills/ab-guide`, and treat what you find as follows.
 A guide whose `SKILL.md` matches the 2.0 one apart from your `## Repository Customizations` is current: keep it.
 
@@ -151,9 +162,9 @@ A guide whose `SKILL.md` matches the 2.0 one apart from your `## Repository Cust
 - **GitHub Issues (`source = "github"`).**
   2.0 manages only `autobuild`-labelled issues by default (`scope_label = "autobuild"`), like 1.x, so a 1.x repository upgrades in place; set `scope_label = ""` only to manage every issue.
   1.x claimed issues with `autobuild:doing`, while 2.0 reads in-progress issues by `autobuild:in-progress`: keep 1.x's label with `[tickets.github] state_labels = { in_progress = "doing" }`, or relabel open issues.
-  `ab ticket validate` flags a leftover `autobuild:doing` label and lists the open issues carrying it.
+  `ab doctor` (and `ab ticket validate`) flags a leftover `autobuild:doing` label and lists the open issues carrying it.
   Pre-create the managed labels so they get tidy colors and descriptions: `autobuild:icebox`, `autobuild:ready`, `autobuild:in-progress`, `priority:urgent`, `priority:high`, `priority:low` and `node`.
-  Relabel 1.x state labels, or point `[tickets.github].state_labels` at them.
+  Relabel 1.x state labels, or point `[tickets.github].state_labels` at them; `ab doctor` also warns while open in-scope issues still carry other 1.x labels such as `autobuild:aborted` or `autobuild-link:*`.
   Right after a bulk import, allow GitHub a moment before trusting list counts.
 - **Hosted tickets.** Import the archive you exported with the 1.x `ab ticket export <dir>` in step 1 with `ab ticket import <dir>`. The 1.x export manifest decides each state's 2.0 status.
 - **Switching ticket providers** (for example `local` to `github`). Export with the old `[tickets]` configuration, switch the configuration, then import.
@@ -176,7 +187,8 @@ ab ticket create "<title>" --body "<body>" --status closed
 
 - Replace `forge = "github"` with a `[forge]` table and pick a `merge_policy`.
 - The GitHub adapters ship next to `ab` in the npm package and release archives; a build from source needs them built separately (or `[forge].command` / `[tickets].command` pointed at them).
-- Authenticate with `gh auth login` or `GITHUB_TOKEN`, then run `ab init --validate`.
+- Authenticate with `gh auth login` or `GITHUB_TOKEN`, then run `ab doctor`.
+  2.0 does not load `.env`: export the token in your shell (or a direnv `.envrc`); `ab doctor` flags a `.env` token the environment lacks.
 
 ```toml
 [forge]
@@ -198,7 +210,9 @@ merge_policy = "director"
 | `ab observe` | `ab ticket create "<title>" --status triage` |
 | `ab escalate` | `ab msg post escalations "<problem>"` |
 | `ab hold`, `ab wait-on`, `pause` | Director policy, ticket blockers and `ab build update --blocked` |
-| `ab upgrade` | `ab skills upgrade` |
+| `ab upgrade` | `ab skills upgrade` (upgrade the package with your package manager) |
+| `ab dispatch` | `ab up` |
+| `ab init --validate` | `ab doctor` (`--validate` still works, deprecated) |
 
 Removed 1.x commands (each fails in 2.0):
 
