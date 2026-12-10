@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Autobuild custom runner adapter for the Pi coding agent (`pi --mode json`).
+
+Configure it as `runner = "cmd+resume:/abs/path/pi-runner"` (or through `sh+resume:`).
+Autobuild writes the turn prompt to stdin and sets AB_MODEL and, on a resumed
+turn, AB_RESUME_SESSION_ID. This script runs pi, translates its JSONL stream into
+`ab_event` lines on stdout, and exits non-zero when the turn did not succeed.
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+# Stop reasons that mean the final assistant response failed.
+FAILED_STOPS = ("error", "aborted")
+
+
+def emit(event, **fields):
+    record = {"ab_event": event}
+    record.update({k: v for k, v in fields.items() if v is not None})
+    print(json.dumps(record), flush=True)
+
+
+def text_parts(content):
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        part.get("text", "")
+        for part in content
+        if isinstance(part, dict) and part.get("type") == "text"
+    )
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def tool_summary(args):
+    if isinstance(args, dict):
+        for key in ("command", "path", "file_path"):
+            if isinstance(args.get(key), str):
+                return args[key]
+    return None
+
+
+def main():
+    cmd = ["pi", "--mode", "json"]
+    if os.environ.get("AB_MODEL"):
+        cmd += ["--model", os.environ["AB_MODEL"]]
+    if os.environ.get("AB_RESUME_SESSION_ID"):
+        cmd += ["--session", os.environ["AB_RESUME_SESSION_ID"]]
+    cmd += sys.argv[1:]  # the role's configured `args`
+
+    try:
+        # stdin is inherited: pi reads the prompt straight from Autobuild.
+        proc = subprocess.Popen(cmd, stdin=None, stdout=subprocess.PIPE)
+    except FileNotFoundError:
+        print("pi-runner: `pi` was not found on PATH", file=sys.stderr)
+        return 127
+
+    last_stop = None  # stopReason of the latest assistant message
+    last_error = None
+    settled_aborted = False
+
+    # Pi frames records with LF only; split on bytes, not on Unicode line breaks.
+    for raw in proc.stdout:
+        line = raw.rstrip(b"\n").rstrip(b"\r").decode("utf-8", "replace")
+        try:
+            record = json.loads(line)
+        except ValueError:
+            print(line, flush=True)  # not JSON: Autobuild keeps it as raw output
+            continue
+        if not isinstance(record, dict):
+            continue
+        kind = record.get("type")
+
+        if kind == "session" and isinstance(record.get("id"), str):
+            emit("init", session_id=record["id"])
+        elif kind == "tool_execution_start":
+            args = record.get("args")
+            emit(
+                "tool_use",
+                name=record.get("toolName") or "tool",
+                id=record.get("toolCallId"),
+                input=args,
+                summary=tool_summary(args),
+            )
+        elif kind == "tool_execution_end":
+            result = record.get("result")
+            content = result.get("content") if isinstance(result, dict) else None
+            duration = record.get("durationMs")
+            emit(
+                "tool_result",
+                name=record.get("toolName"),
+                id=record.get("toolCallId"),
+                output=text_parts(content),
+                is_error=bool(record.get("isError")),
+                duration_ms=round(duration) if is_number(duration) else None,
+            )
+        elif kind == "message_end":
+            message = record.get("message")
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            text = text_parts(message.get("content"))
+            if text:
+                emit("text", text=text)
+            usage = message.get("usage")
+            if isinstance(usage, dict):
+                counts = {
+                    "input_tokens": usage.get("input"),
+                    "output_tokens": usage.get("output"),
+                    "cached_tokens": usage.get("cacheRead"),
+                    "total_tokens": usage.get("totalTokens"),
+                }
+                counts = {k: round(v) for k, v in counts.items() if is_number(v)}
+                if counts:
+                    emit("usage", **counts)
+            last_stop = message.get("stopReason")
+            last_error = message.get("errorMessage")
+        elif kind == "agent_settled":
+            settled_aborted = bool(record.get("aborted"))
+
+    rc = proc.wait()
+    if rc < 0:  # killed by a signal
+        return 128 - rc
+    if rc != 0:
+        return rc
+
+    # `pi --mode json` exits 0 even when the final response errored or was aborted,
+    # and Autobuild treats exit 0 as success, so report those turns as failed. Only
+    # the latest assistant message counts: an error that auto-retry recovered is fine.
+    if last_stop in FAILED_STOPS:
+        reason = f"stopReason={last_stop}"
+        if last_error:
+            reason += f": {last_error}"
+    elif settled_aborted:
+        reason = "aborted"
+    elif last_stop is None:
+        reason = "no assistant response"
+    else:
+        return 0
+    print(f"pi-runner: pi turn failed ({reason})", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
