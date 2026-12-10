@@ -1,6 +1,6 @@
 //! ADR 015 boundary: `crates/ab-github` and the `ab-tickets-github` /
-//! `ab-forge-github` companions are built and tested with the workspace, but
-//! core `ab` never links any of them. The only HTTP client core links is
+//! `ab-tickets-linear` / `ab-forge-github` companions are built and tested with
+//! the workspace, but core `ab` never links any of them. The only HTTP client core links is
 //! `ureq`, for the update checker alone (ADR 021), confined to `src/updates/`.
 
 use toml::Value;
@@ -43,6 +43,58 @@ fn ab_tickets_github_is_a_default_workspace_member() {
 }
 
 #[test]
+fn ab_tickets_linear_is_a_default_workspace_member() {
+    let manifest = root_manifest();
+    let workspace = &manifest["workspace"];
+    assert!(has_member(
+        &workspace["members"],
+        "crates/ab-tickets-linear"
+    ));
+    assert!(has_member(
+        &workspace["default-members"],
+        "crates/ab-tickets-linear"
+    ));
+}
+
+/// The Linear adapter has its own small transport: `ab-github` is GitHub-specific
+/// (repo resolution, `gh` auth, ETags, GitHub rate limits), so it is never linked.
+#[test]
+fn ab_tickets_linear_does_not_depend_on_ab_github() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/crates/ab-tickets-linear/Cargo.toml"
+    );
+    let manifest: Value = std::fs::read_to_string(path).unwrap().parse().unwrap();
+    let mut tables: Vec<(String, &Value)> =
+        ["dependencies", "dev-dependencies", "build-dependencies"]
+            .into_iter()
+            .filter_map(|k| manifest.get(k).map(|t| (k.to_owned(), t)))
+            .collect();
+    if let Some(targets) = manifest.get("target").and_then(Value::as_table) {
+        for (cfg, target) in targets {
+            for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(t) = target.get(k) {
+                    tables.push((format!("target.{cfg}.{k}"), t));
+                }
+            }
+        }
+    }
+    assert!(tables.iter().any(|(k, _)| k == "dependencies"));
+    for (name, table) in tables {
+        for (dep, spec) in table.as_table().unwrap() {
+            let path = spec.get("path").and_then(Value::as_str).unwrap_or("");
+            let package = spec.get("package").and_then(Value::as_str).unwrap_or("");
+            assert!(
+                dep != "ab-github"
+                    && package != "ab-github"
+                    && !path.trim_end_matches('/').ends_with("ab-github"),
+                "ab-tickets-linear `{name}`.{dep} must not resolve to ab-github"
+            );
+        }
+    }
+}
+
+#[test]
 fn ab_forge_github_is_a_default_workspace_member() {
     let manifest = root_manifest();
     let workspace = &manifest["workspace"];
@@ -74,7 +126,12 @@ fn ab_forge_github_does_not_depend_on_core() {
     }
 }
 
-const FORBIDDEN_CORE_DEPS: &[&str] = &["ab-github", "ab-tickets-github", "ab-forge-github"];
+const FORBIDDEN_CORE_DEPS: &[&str] = &[
+    "ab-github",
+    "ab-tickets-github",
+    "ab-tickets-linear",
+    "ab-forge-github",
+];
 
 /// The one core module allowed to use the `ureq` HTTP client (ADR 021 update checker).
 const UREQ_ALLOWED_DIR: &str = "src/updates";
