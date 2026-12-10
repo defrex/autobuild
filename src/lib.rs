@@ -10,6 +10,7 @@ pub(crate) mod fnv;
 pub mod forge;
 pub mod git;
 pub mod hooks;
+pub mod init;
 pub mod managed_paths;
 pub(crate) mod proc_group;
 pub mod process;

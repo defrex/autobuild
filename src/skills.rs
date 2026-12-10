@@ -421,13 +421,15 @@ pub fn install_skills(
 
 /// Returns `true` if `.claude` exists in `repo_root` (detected via `symlink_metadata`,
 /// including dangling symlinks) or if any canonical role in `config` uses `runner = "claude"`.
-pub fn should_sync_claude_skills(repo_root: &Path, config: &crate::config::Config) -> bool {
+/// `config` is `None` when the effective config did not load (`ab init` on a broken or 1.x
+/// config): only an existing `.claude` then triggers the sync.
+pub fn should_sync_claude_skills(repo_root: &Path, config: Option<&crate::config::Config>) -> bool {
     let claude_present = match fs::symlink_metadata(repo_root.join(".claude")) {
         Ok(_) => true,
         Err(err) if err.kind() == ErrorKind::NotFound => false,
         Err(_) => true, // surface unexpected I/O errors in sync_claude_skills
     };
-    claude_present || config.uses_claude_runner()
+    claude_present || config.is_some_and(|c| c.uses_claude_runner())
 }
 
 pub(crate) fn claude_skills_aliases_agents_skills(repo_root: &Path) -> bool {
@@ -1774,7 +1776,7 @@ mod tests {
             install_default_skills(root, false).unwrap();
             create_dir_symlink(ext.path(), &root.join(".claude")).unwrap();
 
-            assert!(should_sync_claude_skills(root, &non_claude_cfg));
+            assert!(should_sync_claude_skills(root, Some(&non_claude_cfg)));
             let res = sync_claude_skills(root, true).unwrap();
             assert!(res.synced.is_empty());
             assert_eq!(res.warnings.len(), 1);
@@ -1792,7 +1794,7 @@ mod tests {
             install_default_skills(root, false).unwrap();
             create_dir_symlink(Path::new("does-not-exist"), &root.join(".claude")).unwrap();
 
-            assert!(should_sync_claude_skills(root, &non_claude_cfg));
+            assert!(should_sync_claude_skills(root, Some(&non_claude_cfg)));
             let res = sync_claude_skills(root, false).unwrap();
             assert!(res.synced.is_empty());
             assert_eq!(res.warnings.len(), 1);
@@ -2412,7 +2414,19 @@ mod tests {
 
         let migrate = guide_text("references/migrate-1x.md");
         for phrase in [
-            "Export hosted tickets before upgrading the package.",
+            "Export tickets before upgrading the package.",
+            "export hosted tickets before upgrading the package",
+            "Drain 1.x before upgrading.",
+            "ab pause --all",
+            "ab abort <build>",
+            "ab ticket import .autobuild/tickets",
+            "ab init --no-agent",
+            "does not load `.env`",
+            "$XDG_STATE_HOME/autobuild/worktrees/",
+            "git worktree prune",
+            "never `rm -rf` that directory",
+            "~/.config/autobuild/credentials",
+            ".autobuild/accounts/",
             ".agents/skills/ab-guide",
             ".claude/skills/ab-guide",
             "preserved existing non-symlink .claude/skills/ab-guide",
@@ -2441,18 +2455,26 @@ mod tests {
             "--map-file",
             "Imported from <origin>:<old id>",
             "#intake",
+            "ab init --no-agent",
+            "**Agent mode**",
+            "**Interactive mode**",
+            "`config_error`",
         ] {
             assert!(cli.contains(phrase), "cli.md lacks `{phrase}`");
         }
-        // The ten checklist steps, in order.
+        // The thirteen checklist steps, in order, and no fourteenth.
         let mut from = 0;
-        for step in 1..=10 {
+        for step in 1..=13 {
             let needle = format!("\n{step}. **");
             let at = migrate[from..]
                 .find(&needle)
                 .unwrap_or_else(|| panic!("checklist step {step} missing or out of order"));
             from += at + needle.len();
         }
+        assert!(
+            !migrate.contains("\n14. **"),
+            "unexpected checklist step 14"
+        );
     }
 
     /// Fenced code blocks in `text` as `(info string, body)`.

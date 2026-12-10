@@ -13,7 +13,9 @@ Placeholders are written `<like-this>`.
 ## Setup and Supervision
 
 ```sh
-ab init                             # board, starter config, vendored skills, .claude links
+ab init                             # board, starter config, skills, .claude links, then the doctor report
+ab init --no-agent                  # the same, never launching a setup agent
+ab --json init                      # one InitResponse document with the doctor report in `doctor`
 ab doctor                           # read-only health report (config, skills, runners, adapters, Git)
 ab --json doctor                    # the same as { state, ok, checks[] }; exits 1 on any error
 ab init --overwrite-skills          # replace vendored skills and reset their baseline (discards local edits)
@@ -31,7 +33,11 @@ ab restart --cancel                 # drop a pending restart request
 
 - `ab doctor` never writes and never stops at the first problem: every check reports `ok`, `info`, `warn`, `error` or `skipped` (with the reason), many with a `hint` and ready-to-run `commands`.
   The state is `uninitialized`, `legacy_1x`, `partial` or `healthy`; fix the errors and re-run until it exits `0`.
-- `ab init --validate` is a deprecated alias that runs `ab init`, then `ab doctor`.
+- `ab init` installs the board, starter `autobuild.toml` (only when absent) and every skill *before* it loads the config, so it never fails on a broken or 1.x `autobuild.toml` / `.autobuild/local.toml`; it then prints the `ab doctor` report and a pointer to this guide (plus `references/migrate-1x.md` for a 1.x repository).
+  - **Agent mode** (a coding-agent harness, an Autobuild turn's `AB_TURN_ID` / `AB_ROLE` / `AB_ACTOR` / `AB_BUILD`, stdin or stdout not a terminal, `--no-agent`, `--json` or `--validate`): it stops there, so the calling agent drives the setup.
+  - **Interactive mode** (a human terminal): unless the report is already `healthy`, it launches a setup agent in `claude`, `codex` or `agy` (the configured `[director].runner` first, when installed) seeded with the report and this guide, and waits for it; with none on `PATH` it prints the next steps.
+  - It exits `0` once that mechanical phase succeeds, whatever the report says; `--json` adds `config_error` (when the config did not load) and `guide` (the paths to read next).
+- `ab init --validate` is a deprecated alias that runs `ab init` in agent mode, then exits `1` when the report has an `error`.
 - `ab upgrade` and `ab dispatch` are 1.x commands; 2.0 uses `ab skills upgrade` (plus your package manager) and `ab up`.
 - `ab restart` refuses when no `ab up` supervisor is running (except `--cancel`), and `--json` prints the request it recorded.
 - The default `when_idle` mode stops new wakes, specialist jobs and health checks, then waits for every turn `ab up` runs (the caller's own included) and any unsent Mission Control draft before restarting.

@@ -653,12 +653,141 @@ fn run_doctor(cwd: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+struct InitFlags {
+    overwrite_skills: bool,
+    validate: bool,
+    no_agent: bool,
+}
+
+/// `ab init` (ADR 022 §1, runtime.md §7): handled before `Service::from_env` because that loads
+/// the config, and a broken or 1.x config must never stop the mechanical phase. Exits `0` once the
+/// mechanical phase succeeds, whatever the doctor state; `--validate` exits `1` iff the report is
+/// not `ok`.
+fn run_init(cwd: &Path, json: bool, flags: InitFlags) -> Result<()> {
+    use autobuild::init::{self, InitMode, InitOptions, ModeInputs};
+
+    let root = autobuild::git::resolve_main_repo_root(cwd)?;
+    if flags.validate {
+        eprintln!("warning: `ab init --validate` is deprecated; use `ab doctor` (running it now)");
+    }
+    let env_lookup = |key: &str| std::env::var(key).ok();
+    let mode = init::resolve_mode(&ModeInputs {
+        no_agent: flags.no_agent,
+        json,
+        validate: flags.validate,
+        stdin_tty: std::io::stdin().is_terminal(),
+        stdout_tty: std::io::stdout().is_terminal(),
+        env: &env_lookup,
+    });
+    let res = init::run_with_doctor(
+        &root,
+        &InitOptions {
+            overwrite_skills: flags.overwrite_skills,
+            validate: flags.validate,
+        },
+        &autobuild::doctor::DoctorEnv::from_process(),
+    )?;
+    let report = res
+        .doctor
+        .clone()
+        .expect("run_with_doctor always sets the report");
+
+    if json {
+        print_json(&res)?;
+    } else {
+        println!("Initialized Autobuild 2.0 in {}", res.repo_root);
+        println!("  board: {}", res.db_path);
+        if res.config_created {
+            println!("  created: autobuild.toml");
+        }
+        if !res.skills_installed.is_empty() {
+            println!("  skills: {}", res.skills_installed.join(", "));
+        }
+        if !res.claude_skills_synced.is_empty() {
+            println!("  claude skills: {}", res.claude_skills_synced.join(", "));
+        }
+        for pattern in &res.git_excludes_added {
+            println!("  git exclude: {pattern}");
+        }
+        for warning in &res.warnings {
+            eprintln!("warning: {warning}");
+        }
+        println!();
+        print!("{}", autobuild::doctor::render_human(&report));
+        println!();
+        match mode {
+            InitMode::Interactive if report.state != autobuild::doctor::RepoState::Healthy => {
+                run_setup_agent(&root, &report)?;
+            }
+            _ => {
+                for line in init::next_steps(&report) {
+                    println!("{line}");
+                }
+            }
+        }
+    }
+    std::io::stdout().flush()?;
+    if flags.validate && !report.ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Interactive `ab init`: launches the preferred coding CLI as a setup agent, or prints the next
+/// steps when none is on `PATH` (or it fails to start).
+fn run_setup_agent(root: &Path, report: &autobuild::doctor::DoctorReport) -> Result<()> {
+    use autobuild::init;
+
+    let preferred = Config::load(root).ok().map(|c| c.director.runner);
+    let path = std::env::var_os("PATH");
+    let Some((cli, exe)) = init::select_setup_cli(preferred.as_deref(), path.as_deref()) else {
+        for line in init::next_steps(report) {
+            println!("{line}");
+        }
+        println!(
+            "No supported coding CLI (`claude`, `codex`, `agy`) was found on PATH: install one and re-run `ab init`, or ask your coding agent to read {} and get `ab doctor` healthy.",
+            init::GUIDE_POINTER
+        );
+        return Ok(());
+    };
+    println!("Launching {} to finish setup...", cli.as_str());
+    std::io::stdout().flush()?;
+    let prompt = init::setup_prompt(root, report);
+    match init::launch_setup_agent(root, cli, &exe, &prompt, None) {
+        Ok(_) => {
+            println!("Setup session ended; run `ab doctor` to check the repository.");
+        }
+        Err(err) => {
+            eprintln!("warning: {err:#}");
+            for line in init::next_steps(report) {
+                println!("{line}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = parse_cli();
     let cwd = std::env::current_dir()?;
 
     match cli.command {
         Commands::Doctor => return run_doctor(&cwd, cli.json),
+        Commands::Init {
+            overwrite_skills,
+            validate,
+            no_agent,
+        } => {
+            return run_init(
+                &cwd,
+                cli.json,
+                InitFlags {
+                    overwrite_skills,
+                    validate,
+                    no_agent,
+                },
+            );
+        }
         Commands::Ui {
             tui: _,
             fixture,
@@ -762,50 +891,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         Commands::Ui { .. } => unreachable!("Commands::Ui handled before Service::from_env"),
         Commands::Doctor => unreachable!("Commands::Doctor handled before Service::from_env"),
 
-        Commands::Init {
-            overwrite_skills,
-            validate,
-        } => {
-            if validate {
-                eprintln!(
-                    "warning: `ab init --validate` is deprecated; use `ab doctor` (running it now)"
-                );
-            }
-            let res = svc.init_with_options(overwrite_skills, validate)?;
-            // The doctor report already lists every config warning.
-            if !validate {
-                emit_config_warnings(&svc.repo_root, cli_json);
-            }
-            if cli_json {
-                print_json(&res)?;
-            } else {
-                println!("Initialized Autobuild 2.0 in {}", res.repo_root);
-                println!("  board: {}", res.db_path);
-                if res.config_created {
-                    println!("  created: autobuild.toml");
-                }
-                if !res.skills_installed.is_empty() {
-                    println!("  skills: {}", res.skills_installed.join(", "));
-                }
-                if !res.claude_skills_synced.is_empty() {
-                    println!("  claude skills: {}", res.claude_skills_synced.join(", "));
-                }
-                for pattern in &res.git_excludes_added {
-                    println!("  git exclude: {pattern}");
-                }
-                for warning in &res.warnings {
-                    eprintln!("warning: {warning}");
-                }
-                if let Some(report) = &res.doctor {
-                    println!();
-                    print!("{}", autobuild::doctor::render_human(report));
-                }
-            }
-            if res.doctor.as_ref().is_some_and(|d| !d.ok) {
-                std::io::stdout().flush()?;
-                std::process::exit(1);
-            }
-        }
+        Commands::Init { .. } => unreachable!("Commands::Init handled before Service::from_env"),
 
         Commands::Up { tui, no_tui, no_ui } => {
             // Before anything can replace the binary on disk (ADR 021 §4).

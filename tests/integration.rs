@@ -4851,38 +4851,48 @@ mode = "auto"
 "#;
     write_config(&root, legacy_1x);
 
-    // 1. `ab init` (human): succeeds, emits migration hints to stderr, [ui].enabled appears once.
+    // 1. `ab init` (human, non-TTY): succeeds; the migration hints are in the doctor report on
+    // stdout (never repeated on stderr), and the [ui].enabled notice appears once.
     let init_human = run_ab(&["init"], None);
     let init_stderr = String::from_utf8_lossy(&init_human.stderr);
+    let init_stdout = String::from_utf8_lossy(&init_human.stdout);
     assert!(init_human.status.success(), "ab init failed: {init_stderr}");
-    assert!(init_stderr.contains("`baseBranch`") && init_stderr.contains("`base_branch`"));
     assert!(
-        init_stderr.contains("`capacity`")
-            && init_stderr.contains("`[runtime].max_concurrent_turns`")
+        init_stdout.contains("Autobuild doctor: legacy_1x"),
+        "{init_stdout}"
+    );
+    assert!(init_stdout.contains("`baseBranch`") && init_stdout.contains("`base_branch`"));
+    assert!(
+        init_stdout.contains("`capacity`")
+            && init_stdout.contains("`[runtime].max_concurrent_turns`")
     );
     assert!(
-        init_stderr.contains("`roles.default.runtime`")
-            && init_stderr.contains("\"agy\" instead of \"antigravity\"")
+        init_stdout.contains("`roles.default.runtime`")
+            && init_stdout.contains("\"agy\" instead of \"antigravity\"")
     );
-    assert!(init_stderr.contains("`roles.default.alternates`"));
+    assert!(init_stdout.contains("`roles.default.alternates`"));
     assert!(
-        init_stderr.contains("`roles.plan-review`")
-            && init_stderr.contains("`[roles.plan-reviewer]`")
+        init_stdout.contains("`roles.plan-review`")
+            && init_stdout.contains("`[roles.plan-reviewer]`")
     );
-    assert!(init_stderr.contains("`verify.steps`") && init_stderr.contains("`[verify].commands`"));
-    assert!(init_stderr.contains("`[verify.unit]`"));
-    assert!(init_stderr.contains("`[policy]`"));
-    assert!(init_stderr.contains("`[[merge]]`"));
+    assert!(init_stdout.contains("`verify.steps`") && init_stdout.contains("`[verify].commands`"));
+    assert!(init_stdout.contains("`[verify.unit]`"));
+    assert!(init_stdout.contains("`[policy]`"));
+    assert!(init_stdout.contains("`[[merge]]`"));
     assert_eq!(
-        init_stderr
+        init_stdout
             .matches(autobuild::config::DEPRECATED_UI_ENABLED_NOTICE)
             .count(),
         1,
-        "expected [ui].enabled notice exactly once, got:\n{init_stderr}"
+        "expected [ui].enabled notice exactly once, got:\n{init_stdout}"
     );
     assert!(
-        !init_stderr.contains("unknown key `ui.enabled`"),
-        "must not duplicate [ui].enabled as generic unknown key:\n{init_stderr}"
+        !init_stdout.contains("unknown key `ui.enabled`"),
+        "must not duplicate [ui].enabled as generic unknown key:\n{init_stdout}"
+    );
+    assert!(
+        !init_stderr.contains("`baseBranch`"),
+        "config warnings must not be repeated on stderr:\n{init_stderr}"
     );
 
     // 2. `ab init --json`: stdout is strictly valid JSON and stderr has no config warnings.
