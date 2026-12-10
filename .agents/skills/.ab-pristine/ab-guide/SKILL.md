@@ -47,7 +47,7 @@ Read only the file your task needs.
 
 | File | Read when |
 |---|---|
-| `references/system.md` | You need the 2.0 model: roles and authority, the Board and channels, the build lifecycle, turn budgets, integration branches, ticket and forge adapters, skills and upgrades. |
+| `references/system.md` | You need the 2.0 model: roles and authority, the Board and channels, the build lifecycle, turn budgets, integration branches, ticket and forge adapters, skills and upgrades, and update alerts, upgrade builds and restart. |
 | `references/config.md` | You are reading or editing `autobuild.toml`. |
 | `references/cli.md` | You need an `ab` command or flag. |
 | `references/cookbook.md` | You want a 1.x feature, or a policy that is not a config key, in 2.0. |

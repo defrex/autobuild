@@ -166,6 +166,27 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 - `ab-guide` is distributed, baselined, upgraded and linked like a role skill, but it is not a role.
 - Never edit `.agents/skills/.ab-pristine/` by hand.
 
+## Updates, Upgrade Builds and Restart
+
+- Mission Control checks GitHub Releases in the background (`[updates]` in `config.md`) and shows at most one top-bar badge beside the title:
+  - `↑ <version>`: a newer release on your track; click it (or press `u`) for the release notes and **Upgrade**.
+  - `↑ Upgrading <version>`: an upgrade ticket or build is open; click it to jump there.
+  - `↻ Restart <version>`: the installed `ab` is newer than the one `ab up` runs; click it to restart now.
+- **Upgrade** files a bare `ready` ticket, `Upgrade Autobuild to <version>`, and the Director starts its build like any other.
+- The build is fast-tracked (no `planner`, `plan-reviewer` or `tester` unless the upgrade breaks something).
+  `coder` detects how `ab` is installed (pinned in `package.json`, global npm or bun, Homebrew, standalone, ...), upgrades it the same way, and runs the new binary's `ab skills upgrade`.
+- Conflicts go to a visible `reconciler`; no hidden agent runs anywhere.
+- The build verifies with the newly installed binary, because `ab verify` checks upgraded skills against the defaults embedded in the binary that runs it.
+- A global upgrade with no skill changes needs no PR: the Director closes the ticket and ends the build.
+- After landing a repo-pinned upgrade, the Director runs the package-manager install in the main checkout if its `node_modules` is stale.
+- `ab up` probes the installed binary every 30 s and right after builds land; when it is newer, `ab status`, the health check and the Director's prompt report that a restart is ready.
+- The Director then runs `ab restart` in a quiet window.
+  The default `when_idle` mode stops new launches, waits for running turns and any unsent composer draft (the badge reads `↻ Restart pending`), then restarts.
+- `ab restart --now` and the `↻ Restart` badge use the normal graceful shutdown; interrupted turns resume after the restart.
+- Restarts happen in place: a native binary re-execs itself (same PID and terminal), and under the npm launcher `ab up` exits with code 75 so the launcher re-resolves the package and respawns it.
+  Three rapid restarts in a row stop with a diagnostic instead of looping.
+- Upgrading `ab` by hand still works: the next `ab up` notices the skill drift and posts `Autobuild skill upgrade available` (see Skills and Upgrades).
+
 ## Runners
 
 - Each role runs through a local CLI runner: `claude`, `codex`, `agy`, or a shell or executable form (`sh:<cmd>`, `cmd:<path>` and their `+resume` variants).
