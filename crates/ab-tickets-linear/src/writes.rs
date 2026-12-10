@@ -439,13 +439,18 @@ impl Ctx {
                 .map_err(|e| fail(&format!("attaching blocker {} failed", b.canonical_id()), e))?;
         }
         if staged {
+            // The move's response is read after every relation, so it is
+            // already the final state: no re-read.
             latest = self
                 .update_issue(&api, &created.id, json!({ "stateId": target.id }))
                 .map_err(|e| fail(&format!("moving it to {} failed", target.name), e))?;
-            self.verify_response(&latest, None)
-                .map_err(|e| fail("moving it", e))?;
-        }
-        if !blockers.is_empty() {
+            self.verify_response(&latest, None).map_err(|e| {
+                e.context(format!(
+                    "{cid} ({}) was created and moved to {}, but verifying it: ",
+                    created.url, target.name
+                ))
+            })?;
+        } else if !blockers.is_empty() {
             latest = self
                 .read_issue(&api, &created.id)
                 .and_then(|i| i.ok_or_else(|| AdapterError::not_found("it is gone")))

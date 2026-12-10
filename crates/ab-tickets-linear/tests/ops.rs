@@ -580,6 +580,8 @@ fn create_ready_with_blockers_is_staged() {
     assert_eq!(rel["type"], "blocks");
     assert_eq!(rel["issueId"], m.issue("ENG-1").id);
     assert_eq!(rel["relatedIssueId"], m.issue("ENG-2").id);
+    // The move's response already carries the relations: no re-read.
+    assert_eq!(m.log.last().unwrap().op, "AbIssueUpdate");
 }
 
 #[test]
