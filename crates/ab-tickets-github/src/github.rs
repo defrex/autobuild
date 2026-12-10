@@ -137,8 +137,19 @@ pub struct SearchPage {
     /// GitHub timed out part of the search; `items` may be missing matches.
     #[serde(default)]
     pub incomplete_results: bool,
+    /// Every match, not just this page's `items`.
+    #[serde(default)]
+    pub total_count: u64,
     #[serde(default)]
     pub items: Vec<Issue>,
+}
+
+/// Pages [`GitHubRepo::list_label_names`] reads at most.
+pub const MAX_LABEL_LIST_PAGES: u32 = 5;
+
+#[derive(Deserialize)]
+struct LabelName {
+    name: String,
 }
 
 /// One repository on one client. `known_labels` memoizes (lowercased) labels
@@ -518,6 +529,23 @@ impl<'a> GitHubRepo<'a> {
             self.seed_known([name]);
         }
         Ok(())
+    }
+
+    /// The repository's label names, in GitHub's order: `GET /labels`, at
+    /// most [`MAX_LABEL_LIST_PAGES`] pages of 100 (bounded; a repository
+    /// with more labels is listed only partially).
+    pub fn list_label_names(&self) -> Result<Vec<String>, GitHubApiError> {
+        let mut names = Vec::new();
+        for page in 1..=MAX_LABEL_LIST_PAGES {
+            let path = format!("{}/labels?per_page=100&page={page}", self.base());
+            let labels: Vec<LabelName> = self.api().get_json(&path)?;
+            let full = labels.len() >= 100;
+            names.extend(labels.into_iter().map(|l| l.name));
+            if !full {
+                break;
+            }
+        }
+        Ok(names)
     }
 
     /// `GET /repos/{o}/{r}` (raw error for validate to classify).

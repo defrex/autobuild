@@ -136,6 +136,82 @@ fn missing_managed_warning(slug: &RepoSlug, missing: &[ManagedLabel], partial: b
     )
 }
 
+/// Longest search query (in characters) the legacy-label check sends;
+/// GitHub refuses queries over 256.
+const LEGACY_QUERY_MAX_CHARS: usize = 200;
+/// Searches the legacy-label check runs at most (the `search` scope allows
+/// 30 requests a minute).
+const LEGACY_MAX_SEARCHES: usize = 5;
+/// Legacy label names a warning lists before eliding the rest.
+const LEGACY_LIST_MAX: usize = 8;
+
+/// Autobuild 1.x label names among `names` that 2.0 never reads: any
+/// `autobuild:` label that is not a configured state label (except
+/// `autobuild:doing`, which has its own warning with a specific fix; see
+/// `Ctx::legacy_state_label_warning`), then every `autobuild-link:` label
+/// (prefixes ASCII case-insensitive). Labels that
+/// cannot be quoted in a search `label:"…"` qualifier (`"`, `,`, control
+/// characters) are skipped. Deduplicated case-insensitively and sorted by
+/// lowercased name within each group.
+fn legacy_labels(names: &[String], state_labels: &[&str]) -> Vec<String> {
+    fn has_prefix(name: &str, prefix: &str) -> bool {
+        name.get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    }
+    let mut seen = HashSet::new();
+    let mut found: Vec<(u8, String, String)> = names
+        .iter()
+        .filter(|n| !n.contains(['"', ',']) && !n.chars().any(char::is_control))
+        .filter_map(|n| {
+            let group = if has_prefix(n, "autobuild:") {
+                if n.eq_ignore_ascii_case(LEGACY_IN_PROGRESS_LABEL)
+                    || state_labels.iter().any(|s| s.eq_ignore_ascii_case(n))
+                {
+                    return None;
+                }
+                0
+            } else if has_prefix(n, "autobuild-link:") {
+                1
+            } else {
+                return None;
+            };
+            Some((group, n.to_lowercase(), n.clone()))
+        })
+        .filter(|(_, lower, _)| seen.insert(lower.clone()))
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, _, n)| n).collect()
+}
+
+/// Search queries covering `labels` in order: `{prefix} label:"a","b"…{suffix}`
+/// (a comma inside one `label:` qualifier ORs the names), each kept within
+/// [`LEGACY_QUERY_MAX_CHARS`] unless a single label alone exceeds it. Each
+/// query comes with the number of labels it covers.
+fn legacy_label_queries(prefix: &str, suffix: &str, labels: &[String]) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut n = 0;
+    for label in labels {
+        let base = prefix.chars().count() + suffix.chars().count();
+        let len = label.chars().count();
+        if n > 0 && base + cur.chars().count() + len + 3 > LEGACY_QUERY_MAX_CHARS {
+            out.push((format!("{prefix}{cur}{suffix}"), n));
+            cur.clear();
+            n = 0;
+        }
+        if n == 0 {
+            cur.push_str(&format!(" label:\"{label}\""));
+        } else {
+            cur.push_str(&format!(",\"{label}\""));
+        }
+        n += 1;
+    }
+    if n > 0 {
+        out.push((format!("{prefix}{cur}{suffix}"), n));
+    }
+    out
+}
+
 /// One issue per number, the **later-read** copy winning, in number order.
 /// A listing should never repeat an issue, but if one does (e.g. a cursor
 /// page boundary moving under a concurrent edit) the projection must see a
@@ -910,6 +986,95 @@ impl Ctx {
         ))
     }
 
+    /// Every Autobuild 1.x leftover-label warning `ticket.validate` emits, in
+    /// one place: the `autobuild:doing` warning (with its specific
+    /// `state_labels.in_progress = "doing"` fix), then the broader scan over
+    /// the repository's other unread `autobuild:*` / `autobuild-link:*`
+    /// labels, which excludes `autobuild:doing` so no label is reported twice.
+    fn legacy_label_warnings(
+        &self,
+        gh: &GitHubRepo<'_>,
+        slug: &RepoSlug,
+        has_issues: bool,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .legacy_state_label_warning(gh, slug)
+            .into_iter()
+            .collect();
+        if has_issues {
+            out.extend(self.legacy_label_warning(gh, slug));
+        }
+        out
+    }
+
+    /// A warning when open in-scope issues carry Autobuild 1.x labels that
+    /// 2.0 never reads (see [`legacy_labels`]; `autobuild:doing` is left to
+    /// [`Self::legacy_state_label_warning`]): one bounded label listing,
+    /// then at most [`LEGACY_MAX_SEARCHES`] `per_page=1` searches, none when
+    /// the repository has no such labels. Failures become one warning.
+    fn legacy_label_warning(&self, gh: &GitHubRepo<'_>, slug: &RepoSlug) -> Option<String> {
+        self.legacy_label_check(gh, slug).unwrap_or_else(|e| {
+            Some(format!(
+                "could not check legacy Autobuild 1.x labels on {slug}: {e}"
+            ))
+        })
+    }
+
+    fn legacy_label_check(
+        &self,
+        gh: &GitHubRepo<'_>,
+        slug: &RepoSlug,
+    ) -> Result<Option<String>, String> {
+        let scope = self.scope();
+        if scope.is_some_and(|sc| sc.contains('"')) {
+            return Ok(None); // not expressible as a search qualifier
+        }
+        let names = gh.list_label_names().map_err(|e| e.to_string())?;
+        let legacy = legacy_labels(&names, &self.cfg.state_labels.all());
+        if legacy.is_empty() {
+            return Ok(None);
+        }
+        let prefix = format!("repo:{}/{} is:issue is:open", slug.owner(), slug.name());
+        let suffix = scope
+            .map(|sc| format!(" label:\"{sc}\""))
+            .unwrap_or_default();
+        let queries = legacy_label_queries(&prefix, &suffix, &legacy);
+        let ran = queries.len().min(LEGACY_MAX_SEARCHES);
+        let mut count = 0;
+        let mut checked = 0;
+        for (q, n) in queries.iter().take(ran) {
+            let page = gh.search_issues(q, 1).map_err(|e| e.message)?;
+            count = count.max(page.total_count);
+            checked += n;
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        let mut shown: Vec<String> = legacy
+            .iter()
+            .take(LEGACY_LIST_MAX)
+            .map(|l| format!("`{l}`"))
+            .collect();
+        if legacy.len() > LEGACY_LIST_MAX {
+            shown.push("…".to_string());
+        }
+        let unchecked = legacy.len() - checked;
+        let sl = &self.cfg.state_labels;
+        Ok(Some(format!(
+            "{}{count} open in-scope issue(s) on {slug} carry Autobuild 1.x labels ({}){}; 2.0 reads only [tickets.github].state_labels (`{}`, `{}`, `{}`); relabel those issues or map state_labels to them (see the ab-guide skill's references/migrate-1x.md)",
+            if ran > 1 { "at least " } else { "" },
+            shown.join(", "),
+            if unchecked > 0 {
+                format!(" (+{unchecked} more legacy labels not checked)")
+            } else {
+                String::new()
+            },
+            sl.ready,
+            sl.icebox,
+            sl.in_progress,
+        )))
+    }
+
     /// Deep validation. Network checks are skipped once a prerequisite
     /// (repository, client, credential) fails.
     pub fn validate(&self) -> TicketValidateResult {
@@ -952,7 +1117,7 @@ impl Ctx {
             proceed: None,
         };
 
-        match gh.get_repo() {
+        let has_issues = match gh.get_repo() {
             Err(e) => {
                 errors.push(match e.status() {
                     Some(401) if !e.is_rate_limited() => format!(
@@ -980,8 +1145,9 @@ impl Ctx {
                     )),
                     Some(_) => {}
                 }
+                info.has_issues
             }
-        }
+        };
 
         for label in &self.cfg.ready_labels {
             if crate::mapping::is_reserved(label) {
@@ -1018,10 +1184,8 @@ impl Ctx {
             }
         }
 
-        if self.report.errors.is_empty()
-            && let Some(w) = self.legacy_state_label_warning(&gh, slug)
-        {
-            warnings.push(w);
+        if self.report.errors.is_empty() {
+            warnings.extend(self.legacy_label_warnings(&gh, slug, has_issues));
         }
 
         for (key, value) in [
