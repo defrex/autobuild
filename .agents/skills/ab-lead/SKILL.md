@@ -49,8 +49,51 @@ When your build serves as an **Integration Branch** (child builds target your `a
   Update your build summary (`ab build update`) and pinned summary (`ab msg pin-summary`), and treat any in-flight or prior review, verification, or acceptance run as stale.
 - **Re-verify the integrated tree before final merge:** Once all non-aborted child builds have landed (or been aborted), run `ab verify` on the integrated `HEAD` (or spawn `coder` to fix any integration issues and verify), run integration `code-reviewer` and `tester` acceptance checks on the combined change, and only then request final merge from `@director` in `#merges`.
 
-## Skill Upgrade Builds
+## Autobuild Upgrade Builds
 
+Two ticket titles start an upgrade build:
+
+- `Upgrade Autobuild to <version>` upgrades the installed `ab` itself, then merges its new skill defaults.
+  Mission Control's **Upgrade** button files it.
+- `Upgrade Autobuild skills to <version>` merges new skill defaults after someone already upgraded `ab` by hand.
+  The Director files it after an `Autobuild skill upgrade available` notice.
+
+Both are fast-tracked: skip `planner`, `plan-reviewer` and `tester` unless the upgrade breaks repository tests or needs changes outside Autobuild's own files, and use the Default Build Lifecycle for that part.
+`ab skills upgrade` is a deterministic merge that never runs an agent, so every agent in the build is a visible specialist.
+
+### `Upgrade Autobuild to <version>`
+
+The ticket body is deliberately minimal (current and target version, release notes link); the procedure is here.
+Your turns' `PATH` prefers the directory of the running `ab up` binary, so bare `ab` usually still runs the old version until `ab up` restarts.
+Call the new binary by an explicit path, written `<new-ab>` below, and check `<new-ab> --version` before relying on it.
+
+1. Run `ab build update --stage coding`, then spawn `coder` (with the usual `Forge:` line) to:
+   - detect how `ab` is installed here: the Autobuild npm package pinned in `package.json` (with bun, npm or pnpm), a global npm or bun install, Homebrew, a Rust-toolchain binary install, a standalone tarball, or something else;
+   - upgrade it to `<version>` with that same method, never switching methods;
+   - resolve `<new-ab>` (e.g. `./node_modules/.bin/ab` in the worktree for a pinned install, or the global install's own path) and confirm `<new-ab> --version` prints `<version>`;
+   - run `<new-ab> skills upgrade --json` in the worktree and keep its JSON, even though it exits non-zero for `conflicted` or `blocked` files;
+   - stage the changed manifest, lockfile and skill paths, and commit only if anything is staged, as `Upgrade Autobuild to <version>: <outcome counts>`;
+   - report the install method, `<new-ab>`, the outcome counts and `report_path`;
+   - escalate to you with a recommendation instead of guessing when the install method is unclear.
+
+   Installing a binary and editing lockfiles is environment work, not a mechanical merge, so the skills-only **Workflow exception** below does not apply: `coder` runs the skill merge in the same assignment.
+2. Read `coder`'s report.
+   Any `conflicted`: spawn `reconciler` with the `## Reconciler handoff` section of `<new-ab> skills upgrade --ticket-body` pasted verbatim, plus the report's paths, and tell it to run every `ab skills upgrade` and `ab verify` command as `<new-ab>`.
+   (`--ticket-body` only prints; it never touches the Board.)
+   Any `blocked`: escalate to `@director` in `#escalations` and never delete evidence.
+3. Require a clean, passing `<new-ab> verify` receipt for `HEAD`, never one from bare `ab verify`: verification checks upgraded skills against the defaults embedded in the binary that runs it.
+   Give every specialist that verifies the same version-checked `<new-ab>` path.
+4. **Zero-diff global upgrade:** when `ab` is not pinned in the repository, every skill is `current` and `git status` is clean, there is nothing to merge.
+   Confirm `<new-ab> --version` prints `<version>`, run the newer-messages check, then ask `@director` in `#merges` to close the ticket and end the build without opening an empty PR.
+5. Otherwise run `ab build update --stage code_review` and spawn `code-reviewer` with the `## Code review` section of `<new-ab> skills upgrade --ticket-body` pasted verbatim.
+   Also ask it to check the dependency diff: only the Autobuild package and its lockfile entries change, to `<version>`.
+   Skip acceptance testing unless you judge a specific change risky.
+6. Request merge as usual, adding the install method, the `<new-ab> --version` output, the outcome counts, and whether `reconciler` resolved conflicts (and for which roles).
+   After it lands, the Director syncs the main checkout and restarts `ab up`; take no further action.
+
+### `Upgrade Autobuild skills to <version>`
+
+Here `ab up` already runs the new binary (its startup posted the notice), so bare `ab` commands are correct.
 For a ticket titled `Upgrade Autobuild skills to …`, follow the ticket body's `## Lead procedure` (regenerate it with `ab skills upgrade --ticket-body` if the body is missing or stale).
 In short:
 
@@ -109,7 +152,7 @@ The `## Forge` section also shows the build's `Linked PR` (or `none yet`) and th
 
 Format every ticket reference as an internal ticket link: `[<id>](ticket:<id>)`, or `[<id>: <short title>](ticket:<id>)` when a title helps (e.g. `[PROJ-123](ticket:PROJ-123)`, `[#42](ticket:#42)`, `[PROJ-123: Fix login](ticket:PROJ-123)`).
 Use it in channel messages, `#general` Briefing items (`NEEDS YOUR INPUT` / `FYI`), and ticket bodies.
-Mission Control renders these links as clickable and opens the ticket in its Issues view; a bare `PROJ-123` or `#42` is not linked.
+Mission Control renders these links as clickable and opens the ticket in its Tickets view; a bare `PROJ-123` or `#42` is not linked.
 
 ## Check for Newer Messages Before Irreversible Actions
 

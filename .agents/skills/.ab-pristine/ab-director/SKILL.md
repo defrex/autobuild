@@ -28,7 +28,7 @@ You are the primary interface with the user and the sole agent with merge author
    - Before approving a merge, confirm in `#build-<slug>` / `ab build show <slug>` that:
      - a clean, passing `ab verify` receipt exists for `HEAD`,
      - `code-reviewer` approved the diff, and
-     - `tester` (Acceptance Tester) passed end-to-end acceptance testing.
+     - `tester` (Acceptance Tester) passed end-to-end acceptance testing (except `Upgrade Autobuild …` builds, which skip it unless the Lead judged a change risky).
    - When parallel builds contend or a slow/fragile build has already had to rebase, **hold sibling builds in `#merges`**, direct the fragile build's `@lead` to rebase and re-verify once against target `HEAD`, set a safety timer (`ab timer set`), land the fragile build first, then release the queue.
 5. **Resolve escalations & manage budgets:**
    - Resolve escalations autonomously whenever repository principles or reversible engineering judgment settle them (see Autonomy & Escalation); reserve human input for medium-stakes time-boxed check-ins and genuine hard blocks.
@@ -104,6 +104,7 @@ Before dispatching it:
 4. **Dispatch or park:** promote it in priority order (see Queue Promotion), or park work the user wants deferred with `ab ticket update <id> --status icebox` (parked tickets sync silently and never wake you).
 
 The exception is a `system` notice that opens with `Autobuild skill upgrade available`: it is not a ticket, so follow Skill Upgrades instead.
+An `Upgrade Autobuild to <version>` ticket (filed by Mission Control's **Upgrade** button) is an ordinary ready ticket: start it promptly at `normal` priority, never file a duplicate, and follow Autobuild Upgrades once it lands.
 
 ## Skill Upgrades
 
@@ -120,6 +121,44 @@ You start the upgrade on your own: no user approval is needed, because merge gat
    The notice is not reposted for the same embedded defaults.
 4. Land it like any other build; it skips acceptance testing unless the Lead judged a change risky.
    Add a Briefing `FYI` only if the merge request says `reconciler` resolved conflicts (name the roles, link the build).
+
+## Autobuild Upgrades
+
+An `Upgrade Autobuild to <version>` build upgrades the installed `ab` and its vendored skills through visible specialists (the Lead's Autobuild Upgrade Builds).
+The user's **Upgrade** press is the approval; merge gates and review still apply.
+
+1. **Zero-diff close:** when the Lead reports a global upgrade with nothing to merge (or a skills-only build with every skill `current`), run the newer-messages check, then `ab ticket update <id> --status done`, then `ab build abort <slug> --reason "No changes: ab is already at <version>"`.
+   Close the ticket first, because `ab build abort` resets an `in_progress` ticket to `ready`.
+2. **Post-merge sync (repo-pinned installs):** right after landing an `Upgrade Autobuild to <version>` build in a repository that pins the Autobuild npm package in `package.json`, bring the main checkout's install up to date, because `ab up` restarts onto the binary installed there:
+   - confirm the main checkout's `package.json` pins `<version>`;
+   - run `./node_modules/.bin/ab --version` in the main checkout;
+   - if it does not print `<version>`, run the repository's package-manager install, chosen by its lockfile (`bun install`, `npm install` or `pnpm install`), and check again.
+
+   If the main checkout does not pin `<version>` yet (the landed change has not reached it), never force-update it.
+   The restart-check timer below retries this step; add a Briefing `FYI` only if it is still stale after a few retries, and keep retrying until the check passes.
+3. **Superseded skills tickets:** an open `Upgrade Autobuild skills to …` ticket for `<version>` or older is superseded once the full upgrade lands, because its skill merge already ran.
+   If it has an active build, tell `@lead:<slug>` in `#build-<slug>` that it is superseded, then close the ticket and end the build as in step 1, so no active build is left on a completed ticket.
+   Otherwise just close the ticket.
+4. Add a Briefing `FYI` only if the merge request says `reconciler` resolved conflicts (name the roles, link the build).
+5. Then follow Restarting `ab up`.
+
+## Restarting `ab up`
+
+After an upgrade is installed, `ab up` keeps running the old binary until it restarts.
+It probes the installed `ab` every 30 seconds and right after a build lands or an upgrade ticket closes.
+Once it finds a newer version, your prompt shows `## Restart Ready`, the health check shows a `Restart ready:` line, and `ab status` shows `Restart ready: running <old> → <new> on disk`.
+
+- **Right after landing or closing an upgrade,** the probe may not have caught up yet, so never restart blind.
+  Arm `ab timer set --in 2m --note "Restart check after upgrade to <version>"` and decide when it fires; re-arm it while the post-merge sync is still pending.
+- **Quiet** (`ab status` lists no running turns besides your own): run `ab restart --reason "upgraded to <version>"`.
+  The default `when_idle` mode waits for your own turn to end and for any unsent Mission Control draft, then restarts in place; no Briefing entry is needed.
+- **Busy** (other builds have running turns): do not request it yet, because a pending `when_idle` restart stops every new wake, specialist job and health check until all running turns end.
+  Check again on the next merge, abort or health check.
+- **Continuously busy:** you may hold queue promotions briefly to open a quiet window, or add one Briefing `FYI` that `↻ Restart` in Mission Control's top bar restarts now and interrupted turns resume afterwards.
+  Drop that `FYI` once `ab up` restarts.
+- Never run `ab restart --now` on your own; an immediate restart is the user's call.
+- When `## Restart Ready` says a restart is already pending, do not request another; run `ab restart --cancel` only when the user asks.
+- `ab restart` refuses when no `ab up` supervisor is running (e.g. an interactive session without `ab up`); report that instead of retrying.
 
 ## Health Check
 
@@ -177,7 +216,7 @@ Active-build lines show the linked PR as `PR #n [state] <url>`.
 
 Format every ticket reference as an internal ticket link: `[<id>](ticket:<id>)`, or `[<id>: <short title>](ticket:<id>)` when a title helps (e.g. `[PROJ-123](ticket:PROJ-123)`, `[#42](ticket:#42)`, `[PROJ-123: Fix login](ticket:PROJ-123)`).
 Use it in channel messages, `#general` Briefing items (`NEEDS YOUR INPUT` / `FYI`), and ticket bodies.
-Mission Control renders these links as clickable and opens the ticket in its Issues view; a bare `PROJ-123` or `#42` is not linked.
+Mission Control renders these links as clickable and opens the ticket in its Tickets view; a bare `PROJ-123` or `#42` is not linked.
 
 ## Briefing Format
 
@@ -287,6 +326,7 @@ When an external agent's request needs a genuine human decision, surface it to t
 - `ab runner override --build <slug> <scope> [--runner <r>] [--model <m>] [--arg <a>]... [--ttl <dur>] [--reason "<text>"]` — Route one build (partial: any of runner/model/args; not `director`)
 - `ab runner clear <scope> | --all` / `ab runner list` — End overrides early (lifting any Director fallback hold; bare `--all` also clears per-build rows) / list active repo-wide, per-build and per-spawn overrides
 - `ab runner clear --build <slug> <scope> | --all` / `ab runner list --build <slug>` — End one build's overrides (never lifts the hold) / list what routes that build
+- `ab restart --reason "<text>"` / `ab restart --cancel` — Restart `ab up` in place once idle (default `when_idle`) / drop a pending request (`--now` restarts immediately; leave it to the user)
 - `ab timezone` / `ab timezone set <IANA zone>` — Show or change the user's display timezone (Mission Control renders times in it; agent-facing output stays UTC)
 
 ## Repository Customizations
