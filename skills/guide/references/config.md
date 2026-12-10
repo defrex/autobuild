@@ -249,7 +249,7 @@ A full envelope:
 ### Execution
 
 - `sh -lc <command>` in its own process group, with the main checkout as the working directory.
-- Environment: inherited from `ab up`, plus `AB_HOOK` (hook name), `AB_REPO_ROOT` and `AB_EVENT`; agent-turn variables (`AB_ACTOR`, `AB_ROLE`, `AB_BUILD`, `AB_BUILD_BRANCH`, `AB_TARGET_BRANCH`, `AB_TURN_ID`, `AB_RESUME_SESSION_ID`, `AB_RESUME_FROM_TURN_ID`) are removed.
+- Environment: inherited from `ab up`, plus `AB_HOOK` (hook name), `AB_REPO_ROOT` and `AB_EVENT`; agent-turn variables (`AB_ACTOR`, `AB_ROLE`, `AB_BUILD`, `AB_BUILD_BRANCH`, `AB_TARGET_BRANCH`, `AB_TURN_ID`, `AB_RESUME_SESSION_ID`, `AB_RESUME_FROM_TURN_ID`, `AB_MODEL`, `AB_RUNNER`) are removed.
 - stdout and stderr append to `.autobuild/hooks/<name>.log`, which is truncated at the start of a delivery once it exceeds 1 MiB. The last 1 KiB of a failed run becomes its error.
 - Success is exit 0 within `timeout_seconds`. Non-zero exit, a signal, a timeout or a spawn error is a failure.
 - Processes left in the group after the command exits 0 are killed. A command that daemonizes (`setsid`, double fork) escapes the group and is not supervised.
@@ -346,9 +346,13 @@ command = "./scripts/desktop-notify.sh"
 | Runner | Meaning |
 |---|---|
 | `claude`, `codex`, `agy` | The installed CLI of that name. |
-| `sh:<cmd>` | Runs `sh -lc <cmd>` for each turn. |
+| `sh:<cmd>` | Runs `sh -lc <cmd> sh <args...>` for each turn (the configured args are `$1..$N`). |
 | `cmd:<path>` | Executes `<path>` with the configured args. |
 | `sh+resume:<cmd>`, `cmd+resume:<path>` | As above, and able to resume an interrupted session. |
+
+- `sh:` and `cmd:` runners get the prompt on stdin, plus `AB_MODEL` (the configured `model`, unset when none) and `AB_RUNNER` (the effective runner spec).
+- Give `cmd:` an absolute path or a bare name on `PATH`; a relative path containing `/` resolves differently by platform. For a script in the repository, use `sh:exec "$AB_REPO_ROOT/scripts/<name>" "$@"`.
+- Writing an adapter for another agent CLI (stream events, token usage, resume, exit codes): see `custom-runners.md`.
 
 ## Validation
 

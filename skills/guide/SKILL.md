@@ -1,6 +1,6 @@
 ---
 name: ab-guide
-description: Reference guide for Autobuild 2.0 as installed in this repository. Covers roles and authority, the Board and its channels, the build lifecycle, the `autobuild.toml` configuration surface, the `ab` CLI, skills and `## Repository Customizations`, integration branches, ticket and forge adapters, a cookbook of idiomatic patterns for features that 1.x hard-coded, and the 1.x to 2.0 migration checklist. Use when configuring, operating, customizing, or migrating Autobuild, when editing `autobuild.toml` or an installed `ab-*` skill, or when a question mentions Autobuild or the `ab` CLI.
+description: Reference guide for Autobuild 2.0 as installed in this repository. Covers roles and authority, the Board and its channels, the build lifecycle, the `autobuild.toml` configuration surface, the `ab` CLI, skills and `## Repository Customizations`, integration branches, ticket and forge adapters, custom runner adapters for other agent CLIs, a cookbook of idiomatic patterns for features that 1.x hard-coded, and the 1.x to 2.0 migration checklist. Use when configuring, operating, customizing, or migrating Autobuild, when editing `autobuild.toml` or an installed `ab-*` skill, or when a question mentions Autobuild or the `ab` CLI.
 ---
 <!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of this file; change the text above it only to deliberately change a default. -->
 
@@ -51,6 +51,7 @@ Read only the file your task needs.
 | `references/config.md` | You are reading or editing `autobuild.toml`. |
 | `references/cli.md` | You need an `ab` command or flag. |
 | `references/cookbook.md` | You want a 1.x feature, or a policy that is not a config key, in 2.0. |
+| `references/custom-runners.md` | You are wiring another agent CLI (Pi, OpenCode, Gemini CLI, a wrapper) in as a runner with `cmd:` / `sh:`. |
 | `references/migrate-1x.md` | You are upgrading a repository from Autobuild 1.x. |
 
 ## Quick Start

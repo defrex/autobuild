@@ -73,6 +73,10 @@ fn non_role_skill_files(name: &str) -> &'static [(&'static str, &'static str)] {
                 include_str!("../skills/guide/references/cookbook.md"),
             ),
             (
+                "references/custom-runners.md",
+                include_str!("../skills/guide/references/custom-runners.md"),
+            ),
+            (
                 "references/migrate-1x.md",
                 include_str!("../skills/guide/references/migrate-1x.md"),
             ),
@@ -2254,6 +2258,31 @@ mod tests {
             assert!(cookbook.contains(phrase), "cookbook lacks `{phrase}`");
         }
 
+        let custom = guide_text("references/custom-runners.md");
+        for phrase in [
+            "ab_event",
+            "`AB_MODEL`",
+            "`AB_RUNNER`",
+            "`AB_RESUME_SESSION_ID`",
+            "cmd+resume:",
+            "sh -lc <cmd> sh <args...>",
+            "`init`",
+            "`text`",
+            "`tool_use`",
+            "`tool_result`",
+            "`usage`",
+            "`\"final\": true`",
+            "ab-session-id: <id>",
+            "stopReason",
+            "## Reference Adapter: Pi",
+            "$AB_REPO_ROOT/scripts/ab-pi-runner",
+        ] {
+            assert!(
+                custom.contains(phrase),
+                "custom-runners.md lacks `{phrase}`"
+            );
+        }
+
         let migrate = guide_text("references/migrate-1x.md");
         for phrase in [
             "Export hosted tickets before upgrading the package.",
@@ -2326,8 +2355,18 @@ mod tests {
     }
 
     /// Every fence language the guide may use. Anything else fails, so a new example cannot
-    /// silently dodge the grounding tests below.
-    const GUIDE_FENCES: &[&str] = &["toml", "toml-local", "toml-1x", "sh", "sh-1x", "markdown"];
+    /// silently dodge the grounding tests below. The one ```python block (the reference Pi
+    /// adapter in `custom-runners.md`) is grounded by `tests/custom_runner_pi.rs`, which checks
+    /// it byte for byte against the tested `examples/runners/pi-runner`.
+    const GUIDE_FENCES: &[&str] = &[
+        "toml",
+        "toml-local",
+        "toml-1x",
+        "sh",
+        "sh-1x",
+        "markdown",
+        "python",
+    ];
 
     fn guide_blocks(lang: &str) -> Vec<(String, String)> {
         let mut out = Vec::new();

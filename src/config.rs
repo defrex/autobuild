@@ -204,12 +204,15 @@ pub enum RunnerSpec<'a> {
     Claude,
     Codex,
     Agy,
-    /// `sh:<cmd>` / `sh+resume:<cmd>`: runs `sh -lc <cmd>`.
+    /// `sh:<cmd>` / `sh+resume:<cmd>`: runs `sh -lc <cmd> sh <args...>` (`$0` is `sh`, so the
+    /// configured args arrive as `$1..$N`).
     Shell {
         cmd: &'a str,
         resume: bool,
     },
-    /// `cmd:<path>` / `cmd+resume:<path>`: execs `<path>` with the configured args.
+    /// `cmd:<path>` / `cmd+resume:<path>`: execs `<path>` with the configured args. Use an
+    /// absolute path or a bare name found on `PATH`: a relative path containing `/` is resolved
+    /// platform-dependently (against the build worktree on Linux, `ab up`'s cwd on macOS).
     Exec {
         path: &'a str,
         resume: bool,
