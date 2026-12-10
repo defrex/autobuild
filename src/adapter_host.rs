@@ -67,8 +67,9 @@ pub struct AdapterCommand {
 }
 
 impl AdapterCommand {
-    /// A companion binary (`ab-forge-github`, `ab-tickets-github`): `<stem><EXE_SUFFIX>` beside
-    /// `current_exe` when that is a file, else the bare name for a `PATH` lookup.
+    /// A companion binary (`ab-forge-github`, `ab-tickets-github`, `ab-tickets-linear`):
+    /// `<stem><EXE_SUFFIX>` beside `current_exe` when that is a file, else the bare name for a
+    /// `PATH` lookup.
     pub(crate) fn companion(stem: &str, current_exe: Option<&Path>) -> Self {
         let bin_name = format!("{stem}{}", std::env::consts::EXE_SUFFIX);
         let program = current_exe

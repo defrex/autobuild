@@ -1,4 +1,4 @@
-//! Portable ticket export and import (`ab ticket export` / `ab ticket import`, tickets.md §6.1).
+//! Portable ticket export and import (`ab ticket export` / `ab ticket import`, tickets.md §7.1).
 //!
 //! Everything here is pure and filesystem-only: it reads and writes bundles and plans an import,
 //! but never talks to a ticket source. [`crate::service::Service`] supplies the tickets to export
@@ -91,7 +91,7 @@ pub struct ImportInput {
     pub errors: Vec<String>,
 }
 
-/// Detects the layout of `dir` and reads every ticket in it (tickets.md §6.1).
+/// Detects the layout of `dir` and reads every ticket in it (tickets.md §7.1).
 ///
 /// Detection is fail-closed and ordered: a present `manifest.json` must be a valid 2.0 manifest;
 /// then `.ab-migration.json` means a 1.x export; a `tickets/` directory without either manifest is

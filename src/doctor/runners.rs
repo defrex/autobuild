@@ -1,5 +1,6 @@
-//! `runners` checks: every configured runner executable, `gh` for GitHub adapters, and a repo-root
-//! `.env` that 2.0 does not auto-load.
+//! `runners` checks: every configured runner executable, `gh` for GitHub adapters,
+//! `LINEAR_API_KEY` for the Linear ticket adapter, and a repo-root `.env` that 2.0 does not
+//! auto-load.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -77,6 +78,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
     };
     let mut checks = runner_checks(ctx.root, config, ctx.env);
     checks.extend(github_env_checks(ctx.root, config, ctx.env));
+    checks.extend(linear_env_checks(ctx.root, config, ctx.env));
     checks
 }
 
@@ -273,4 +275,42 @@ pub(super) fn github_env_checks(root: &Path, config: &Config, env: &DoctorEnv) -
         });
     }
     checks
+}
+
+/// Where to create the key `ab-tickets-linear` reads.
+const LINEAR_API_KEY_HINT: &str =
+    "export LINEAR_API_KEY (Linear → Settings → Security & access → Personal API keys)";
+
+/// `LINEAR_API_KEY` presence for `tickets.source = "linear"`. Only presence: the key's validity
+/// is the adapter's `ticket.validate` (the `adapters` checks).
+pub(super) fn linear_env_checks(root: &Path, config: &Config, env: &DoctorEnv) -> Vec<Check> {
+    if config.tickets.source != "linear" {
+        return Vec::new();
+    }
+    const ID: &str = "runners.linear_api_key";
+    if env.var_set("LINEAR_API_KEY") {
+        return vec![Check::new(CAT, ID, Status::Ok, "LINEAR_API_KEY is set")];
+    }
+    let in_dotenv = fs::read(root.join(".env"))
+        .map(|b| dotenv_keys(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default()
+        .iter()
+        .any(|key| key == "LINEAR_API_KEY");
+    vec![if in_dotenv {
+        Check::new(
+            CAT,
+            ID,
+            Status::Warn,
+            "`.env` defines LINEAR_API_KEY but it is not set in this environment; 2.0 does not load `.env`",
+        )
+        .hint("2.0 does not auto-load `.env`; export LINEAR_API_KEY in your shell (or a direnv `.envrc`)")
+    } else {
+        Check::new(
+            CAT,
+            ID,
+            Status::Warn,
+            "LINEAR_API_KEY is not set (the Linear ticket adapter authenticates with it)",
+        )
+        .hint(LINEAR_API_KEY_HINT)
+    }]
 }

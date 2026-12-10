@@ -1121,7 +1121,7 @@ impl Board {
         Ok(out)
     }
 
-    /// Searches tickets for `query` (tickets.md §6, `ab ticket search`).
+    /// Searches tickets for `query` (tickets.md §7, `ab ticket search`).
     ///
     /// `query` is split on whitespace; every term must match at least one of
     /// the ticket's id, title, body or labels (terms are ANDed, fields ORed).

@@ -365,6 +365,7 @@ pub struct TicketsConfig {
     pub intake_wake: bool,
     pub poll_interval_seconds: u64,
     pub github: GitHubTicketsConfig,
+    pub linear: LinearTicketsConfig,
 }
 
 impl Default for TicketsConfig {
@@ -381,6 +382,7 @@ impl Default for TicketsConfig {
             intake_wake: true,
             poll_interval_seconds: 30,
             github: GitHubTicketsConfig::default(),
+            linear: LinearTicketsConfig::default(),
         }
     }
 }
@@ -390,6 +392,17 @@ impl Default for TicketsConfig {
 pub struct GitHubTicketsConfig {
     pub repo: Option<String>,
     pub state_labels: BTreeMap<String, String>,
+}
+
+/// `[tickets.linear]`: settings for the first-party `ab-tickets-linear` companion
+/// (tickets.md §2, §6). Forwarded verbatim as the adapter's `initialize` payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinearTicketsConfig {
+    /// The Linear team key (`ENG`) this install manages; required when `source = "linear"`.
+    pub team_key: Option<String>,
+    /// Canonical status → Linear workflow state name (or state type) overrides.
+    pub state_map: BTreeMap<String, String>,
 }
 
 /// `[forge]`: out-of-process forge adapter (PR linkage, events, landing) — `docs/design/forge.md`.
@@ -514,8 +527,10 @@ const KNOWN_TICKETS_KEYS: &[&str] = &[
     "intake_wake",
     "poll_interval_seconds",
     "github",
+    "linear",
 ];
 const KNOWN_TICKETS_GITHUB_KEYS: &[&str] = &["repo", "state_labels"];
+const KNOWN_TICKETS_LINEAR_KEYS: &[&str] = &["team_key", "state_map"];
 const KNOWN_FORGE_KEYS: &[&str] = &[
     "provider",
     "command",
@@ -792,6 +807,21 @@ fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning
                         }
                         continue;
                     }
+                    if subkey == "linear" {
+                        if let Some(linear_table) = subval.as_table() {
+                            for (linear_key, _) in sorted_table_entries(linear_table) {
+                                if !KNOWN_TICKETS_LINEAR_KEYS.contains(&linear_key) {
+                                    acc.push(
+                                        format!("tickets.linear.{linear_key}"),
+                                        format!(
+                                            "unknown key `tickets.linear.{linear_key}` in {file}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if KNOWN_TICKETS_KEYS.contains(&subkey) {
                         continue;
                     }
@@ -818,11 +848,11 @@ fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning
                         }
                         "readyState" | "claimedState" | "doneState" | "triageState"
                         | "proposalState" => format!(
-                            "unknown key `tickets.{subkey}` in {file} (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`"
+                            "unknown key `tickets.{subkey}` in {file} (1.x); use canonical 2.0 statuses, `[tickets.github].state_labels` or `[tickets.linear].state_map`"
                         ),
                         "teamKey" => {
                             format!(
-                                "unknown key `tickets.teamKey` in {file} (1.x); unused in 2.0 (ticket IDs come from the ticket source)"
+                                "unknown key `tickets.teamKey` in {file} (1.x); use `[tickets.linear].team_key`"
                             )
                         }
                         "createState" => {
@@ -832,12 +862,12 @@ fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning
                         }
                         "backlogState" => {
                             format!(
-                                "unknown key `tickets.backlogState` in {file} (1.x); use the canonical `icebox` status (`[tickets.github].state_labels.icebox` on GitHub)"
+                                "unknown key `tickets.backlogState` in {file} (1.x); use the canonical `icebox` status (`[tickets.github].state_labels.icebox` on GitHub, `[tickets.linear].state_map.icebox` on Linear)"
                             )
                         }
                         "rejectedState" => {
                             format!(
-                                "unknown key `tickets.rejectedState` in {file} (1.x); use the canonical `closed` status (a GitHub issue closed as not planned)"
+                                "unknown key `tickets.rejectedState` in {file} (1.x); use the canonical `closed` status (a GitHub issue closed as not planned, `[tickets.linear].state_map.closed` on Linear)"
                             )
                         }
                         "url" => format!(
@@ -1015,7 +1045,7 @@ fn legacy_1x_role_hint(role: &str) -> Option<&'static str> {
 
 /// Blocking 1.x settings found by a raw TOML scan of one layer, reported even when the layer
 /// fails to parse into [`Config`] so a single pass names every one: `tickets.source = "file" |
-/// "hosted" | "linear"`, scalar `forge = "…"`, and `[hooks.<name>].url` / `secret_env`.
+/// "hosted"`, scalar `forge = "…"`, and `[hooks.<name>].url` / `secret_env`.
 fn legacy_1x_errors_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning> {
     let Ok(raw) = std::str::from_utf8(bytes) else {
         return Vec::new();
@@ -1074,10 +1104,7 @@ fn legacy_1x_ticket_source_error(source: &str, file: &str) -> Option<String> {
             "{file}: tickets.source = \"file\" is a 1.x setting and is no longer supported in 2.0; remove `source = \"file\"` (or set `source = \"local\"`). 2.0 keeps local tickets in `.autobuild/board.db`; re-create `.autobuild/tickets/*.md` entries with `ab ticket create` (see the `ab-guide` skill's `references/migrate-1x.md`, installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
         ),
         "hosted" => format!(
-            "{file}: tickets.source = \"hosted\" is a 1.x setting (the hosted ticket store) and is not supported in 2.0; set `source = \"local\"` (or omit it) or `source = \"github\"`. 2.0 cannot read the hosted store: to keep its tickets, export them with your 1.x `ab ticket show <id> --json` (reinstall 1.x temporarily if needed) and re-create them with `ab ticket create`; see the `ab-guide` skill's `references/migrate-1x.md` (installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
-        ),
-        "linear" => format!(
-            "{file}: tickets.source = \"linear\" is a 1.x setting; 2.0 has no built-in Linear adapter: use `source = \"command\"` with a custom ticket adapter (see docs/design/tickets.md), or `source = \"local\"` / `\"github\"`; see the `ab-guide` skill's `references/migrate-1x.md` (installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
+            "{file}: tickets.source = \"hosted\" is a 1.x setting (the hosted ticket store) and is not supported in 2.0; set `source = \"local\"` (or omit it), `source = \"github\"` or `source = \"linear\"`. 2.0 cannot read the hosted store: to keep its tickets, export them with your 1.x `ab ticket show <id> --json` (reinstall 1.x temporarily if needed) and re-create them with `ab ticket create`; see the `ab-guide` skill's `references/migrate-1x.md` (installed by `ab init` at `{MIGRATE_1X_GUIDE}`)"
         ),
         _ => return None,
     })
@@ -1298,6 +1325,8 @@ const CONFIG_KEY_RULES: &[KeyRule] = &[
     key_rule!(Local, "tickets", "poll_interval_seconds"),
     key_rule!(Committed, "tickets", "github", "repo"),
     key_rule!(Committed, "tickets", "github", "state_labels", *),
+    key_rule!(Committed, "tickets", "linear", "team_key"),
+    key_rule!(Committed, "tickets", "linear", "state_map", *),
     key_rule!(Committed, "forge", "provider"),
     key_rule!(Committed, "forge", "command"),
     key_rule!(Committed, "forge", "merge_policy"),
@@ -1941,6 +1970,55 @@ impl Config {
         self.validate_as(CONFIG_FILE)
     }
 
+    /// `[tickets.linear]` checks (tickets.md §2): `team_key` is required on `source = "linear"`
+    /// and, when present, a short ASCII-alphanumeric key; `state_map` keys are canonical statuses
+    /// with non-empty trimmed values (deep resolution against the team's workflow states happens in
+    /// the adapter). On Linear, `ready_assignee` is matched against display names, so an email is
+    /// refused here, before any adapter runs.
+    fn validate_linear_tickets(&self, file: &str) -> Result<()> {
+        let linear = &self.tickets.linear;
+        let on_linear = self.tickets.source == "linear";
+        match &linear.team_key {
+            None if on_linear => bail!(
+                "{file}: tickets.linear.team_key is required when tickets.source = \"linear\" (1.x `tickets.teamKey` moved to `[tickets.linear].team_key`)"
+            ),
+            Some(key)
+                if key.is_empty()
+                    || key.len() > 10
+                    || !key.chars().all(|c| c.is_ascii_alphanumeric()) =>
+            {
+                bail!(
+                    "{file}: tickets.linear.team_key must be 1-10 ASCII letters or digits, the Linear team key such as `ENG` (got `{}`)",
+                    key.escape_debug()
+                );
+            }
+            _ => {}
+        }
+        for (status, state) in &linear.state_map {
+            if !crate::board::TICKET_STATUSES.contains(&status.as_str()) {
+                bail!(
+                    "{file}: tickets.linear.state_map key `{}` is not a ticket status (expected one of: {})",
+                    status.escape_debug(),
+                    crate::board::TICKET_STATUSES.join(", ")
+                );
+            }
+            if state.is_empty() || state != state.trim() {
+                bail!(
+                    "{file}: tickets.linear.state_map.{status} must be non-empty and trimmed (got `{state}`)"
+                );
+            }
+        }
+        if on_linear
+            && let Some(assignee) = &self.tickets.ready_assignee
+            && assignee.contains('@')
+        {
+            bail!(
+                "{file}: tickets.ready_assignee = `{assignee}`: Linear matches `ready_assignee` against display names; use `me` or the user's Linear display name (1.x `readyAssignee` emails no longer apply)"
+            );
+        }
+        Ok(())
+    }
+
     /// [`Config::validate`] with errors attributed to `file` (`autobuild.toml`, or
     /// `.autobuild/local.toml` when validating the merged layered config).
     fn validate_as(&self, file: &str) -> Result<()> {
@@ -1972,9 +2050,12 @@ impl Config {
         if let Some(msg) = legacy_1x_ticket_source_error(&self.tickets.source, file) {
             bail!("{msg}");
         }
-        if !matches!(self.tickets.source.as_str(), "local" | "github" | "command") {
+        if !matches!(
+            self.tickets.source.as_str(),
+            "local" | "github" | "linear" | "command"
+        ) {
             bail!(
-                "{file}: invalid tickets.source `{}` (expected \"local\", \"github\", or \"command\")",
+                "{file}: invalid tickets.source `{}` (expected \"local\", \"github\", \"linear\", or \"command\")",
                 self.tickets.source
             );
         }
@@ -2023,6 +2104,7 @@ impl Config {
                 );
             }
         }
+        self.validate_linear_tickets(file)?;
         if self.director.fallback_after_seconds == 0
             || self.director.fallback_after_seconds > MAX_TURN_TIMEOUT_SECONDS
         {
@@ -2795,6 +2877,10 @@ mod tests {
                     repo: Some("owner/name".to_string()),
                     state_labels,
                 },
+                linear: LinearTicketsConfig {
+                    team_key: Some("ENG".to_string()),
+                    state_map: BTreeMap::from([("ready".to_string(), "Todo".to_string())]),
+                },
             },
             forge: ForgeConfig {
                 provider: "github".to_string(),
@@ -2970,16 +3056,148 @@ runner = "claude"
     }
 
     #[test]
-    fn linear_ticket_source_has_a_1x_error() {
+    fn linear_ticket_source_is_accepted() {
+        let cfg = parse_cfg(
+            "base_branch = \"main\"\n[tickets]\nsource = \"linear\"\nready_assignee = \"me\"\n[tickets.linear]\nteam_key = \"ENG\"\nstate_map = { ready = \"Todo\", icebox = \"backlog\" }\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.tickets.source, "linear");
+        assert_eq!(cfg.tickets.linear.team_key.as_deref(), Some("ENG"));
+        assert_eq!(
+            cfg.tickets.linear.state_map,
+            BTreeMap::from([
+                ("icebox".to_string(), "backlog".to_string()),
+                ("ready".to_string(), "Todo".to_string()),
+            ])
+        );
+        // Unlike GitHub, Linear has no default scope label (the team is the boundary).
+        assert_eq!(cfg.tickets.scope_label, None);
+        let raw = "base_branch = \"main\"\n[tickets]\nsource = \"linear\"\n[tickets.linear]\nteam_key = \"ENG\"\n";
+        assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn linear_requires_team_key() {
+        for raw in [
+            "base_branch = \"main\"\n[tickets]\nsource = \"linear\"\n",
+            // A 1.x config: `teamKey` is an unknown key, so the 2.0 key is still missing.
+            "base_branch = \"main\"\n[tickets]\nsource = \"linear\"\nteamKey = \"ENG\"\n",
+        ] {
+            let err = format!("{:#}", parse_cfg(raw).unwrap_err());
+            assert!(
+                err.contains(
+                    "tickets.linear.team_key is required when tickets.source = \"linear\" (1.x `tickets.teamKey` moved to `[tickets.linear].team_key`)"
+                ),
+                "{err}"
+            );
+        }
+        // Only `source = "linear"` requires it.
+        parse_cfg("base_branch = \"main\"\n[tickets]\nsource = \"github\"\n").unwrap();
+    }
+
+    #[test]
+    fn linear_team_key_format() {
+        let with_key = |key: &str| {
+            format!(
+                "base_branch = \"main\"\n[tickets]\nsource = \"linear\"\n[tickets.linear]\nteam_key = \"{key}\"\n"
+            )
+        };
+        for good in ["ENG", "eng", "E2", "ABCDEFGHIJ"] {
+            parse_cfg(&with_key(good)).unwrap_or_else(|e| panic!("`{good}`: {e:#}"));
+        }
+        for bad in ["", " ENG", "ENG ", "EN-G", "ENG_1", "ABCDEFGHIJK", "ÉNG"] {
+            let err = format!("{:#}", parse_cfg(&with_key(bad)).unwrap_err());
+            assert!(
+                err.contains("tickets.linear.team_key must be"),
+                "`{bad}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn linear_state_map_keys_validated() {
+        let with_map = |map: &str| {
+            format!(
+                "base_branch = \"main\"\n[tickets]\nsource = \"linear\"\n[tickets.linear]\nteam_key = \"ENG\"\nstate_map = {{ {map} }}\n"
+            )
+        };
+        parse_cfg(&with_map(
+            "triage = \"Triage\", icebox = \"backlog\", ready = \"Todo\", in_progress = \"In Progress\", done = \"Done\", closed = \"Canceled\"",
+        ))
+        .unwrap();
+        for (bad, needle) in [
+            (
+                "backlog = \"Backlog\"",
+                "state_map key `backlog` is not a ticket status",
+            ),
+            (
+                "Ready = \"Todo\"",
+                "state_map key `Ready` is not a ticket status",
+            ),
+            (
+                "ready = \"\"",
+                "tickets.linear.state_map.ready must be non-empty and trimmed",
+            ),
+            (
+                "done = \" Done\"",
+                "tickets.linear.state_map.done must be non-empty and trimmed",
+            ),
+        ] {
+            let err = format!("{:#}", parse_cfg(&with_map(bad)).unwrap_err());
+            assert!(err.contains(needle), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn linear_ready_assignee_email_rejected() {
+        let with = |extra: &str| {
+            format!(
+                "base_branch = \"main\"\n[tickets]\nsource = \"linear\"\n{extra}\n[tickets.linear]\nteam_key = \"ENG\"\n"
+            )
+        };
         let err = format!(
             "{:#}",
-            parse_cfg("base_branch = \"main\"\n[tickets]\nsource = \"linear\"\n").unwrap_err()
+            parse_cfg(&with("ready_assignee = \"alice@example.com\"")).unwrap_err()
         );
         assert!(
-            err.contains("tickets.source = \"linear\" is a 1.x setting"),
+            err.contains(
+                "Linear matches `ready_assignee` against display names; use `me` or the user's Linear display name (1.x `readyAssignee` emails no longer apply)"
+            ),
             "{err}"
         );
-        assert!(err.contains("source = \"command\""), "{err}");
+        // `me` and a display name are fine; an email `create_assignee` resolves in the adapter.
+        for ok in [
+            "ready_assignee = \"me\"",
+            "ready_assignee = \"alice\"",
+            "create_assignee = \"alice@example.com\"",
+        ] {
+            parse_cfg(&with(ok)).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
+        }
+        // The rule is Linear-only: GitHub logins never contain `@`, but nothing else checks it.
+        parse_cfg(
+            "base_branch = \"main\"\n[tickets]\nsource = \"command\"\ncommand = [\"x\"]\nready_assignee = \"a@b.co\"\n",
+        )
+        .unwrap();
+        // A local-layer email is caught on the merged config too.
+        let err = format!(
+            "{:#}",
+            load_layers(
+                Some(&with("")),
+                Some("[tickets]\nready_assignee = \"alice@example.com\"\n")
+            )
+            .unwrap_err()
+        );
+        assert!(err.contains("against display names"), "{err}");
+    }
+
+    #[test]
+    fn unknown_tickets_linear_key_warns() {
+        let raw = "base_branch = \"main\"\n[tickets]\nsource = \"linear\"\n[tickets.linear]\nteam_key = \"ENG\"\ntypo = 1\n";
+        parse_cfg(raw).unwrap();
+        assert_eq!(
+            config_warnings_from_bytes(raw.as_bytes()),
+            ["unknown key `tickets.linear.typo` in autobuild.toml"]
+        );
     }
 
     #[test]
@@ -3022,13 +3240,22 @@ secret_env = "S"
                 .any(|d| d.file == LOCAL_CONFIG_LABEL && d.key == "capacity")
         );
         assert!(diags.iter().any(|d| d.key == "baseBranch"));
-        // Hosted and linear sources are blocking too; an unparsable file yields nothing.
-        for source in ["hosted", "linear"] {
-            let raw = format!("[tickets]\nsource = \"{source}\"\n");
-            let diags = config_diagnostics(&layers(Some(&raw), None));
-            assert_eq!(diags.len(), 1, "{diags:?}");
-            assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
-        }
+        // The hosted source is blocking too; an unparsable file yields nothing.
+        let diags = config_diagnostics(&layers(Some("[tickets]\nsource = \"hosted\"\n"), None));
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+        assert!(
+            diags[0].message.contains("`source = \"linear\"`"),
+            "{diags:?}"
+        );
+        // `linear` is a 2.0 source (the first-party `ab-tickets-linear`): no blocking diagnostic.
+        let raw = "[tickets]\nsource = \"linear\"\n[tickets.linear]\nteam_key = \"ENG\"\n";
+        assert!(config_diagnostics(&layers(Some(raw), None)).is_empty());
+        assert!(
+            config_diagnostics(&layers(Some("[tickets]\nsource = \"linear\"\n"), None))
+                .iter()
+                .all(|d| d.severity != DiagnosticSeverity::Error)
+        );
         assert!(config_diagnostics(&layers(Some("not = [toml"), None)).is_empty());
         assert!(
             config_diagnostics(&layers(Some("[tickets]\nsource = \"local\"\n"), None)).is_empty()
@@ -3134,17 +3361,17 @@ draft = true
                 "unknown role `roles.plan-review` in autobuild.toml (1.x); use `[roles.plan-reviewer]`",
                 "unknown key `roles.plan-review.runtime` in autobuild.toml (1.x); use `runner` (and \"agy\" instead of \"antigravity\")",
                 "unknown section `[store]` in autobuild.toml (1.x hosted store); unused in 2.0 (state lives in the local `.autobuild/board.db`)",
-                "unknown key `tickets.backlogState` in autobuild.toml (1.x); use the canonical `icebox` status (`[tickets.github].state_labels.icebox` on GitHub)",
-                "unknown key `tickets.claimedState` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`",
+                "unknown key `tickets.backlogState` in autobuild.toml (1.x); use the canonical `icebox` status (`[tickets.github].state_labels.icebox` on GitHub, `[tickets.linear].state_map.icebox` on Linear)",
+                "unknown key `tickets.claimedState` in autobuild.toml (1.x); use canonical 2.0 statuses, `[tickets.github].state_labels` or `[tickets.linear].state_map`",
                 "unknown key `tickets.createAssignee` in autobuild.toml (1.x); use `tickets.create_assignee`",
                 "unknown key `tickets.createLabels` in autobuild.toml (1.x); use `tickets.create_labels`",
                 "unknown key `tickets.createState` in autobuild.toml (1.x); pass `ab ticket create --status <triage|icebox|ready>` (default `ready`)",
-                "unknown key `tickets.doneState` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`",
+                "unknown key `tickets.doneState` in autobuild.toml (1.x); use canonical 2.0 statuses, `[tickets.github].state_labels` or `[tickets.linear].state_map`",
                 "unknown key `tickets.readyAssignee` in autobuild.toml (1.x); use `tickets.ready_assignee`",
                 "unknown key `tickets.readyLabels` in autobuild.toml (1.x); use `tickets.ready_labels`",
-                "unknown key `tickets.readyState` in autobuild.toml (1.x); use canonical 2.0 statuses or `[tickets.github].state_labels`",
-                "unknown key `tickets.rejectedState` in autobuild.toml (1.x); use the canonical `closed` status (a GitHub issue closed as not planned)",
-                "unknown key `tickets.teamKey` in autobuild.toml (1.x); unused in 2.0 (ticket IDs come from the ticket source)",
+                "unknown key `tickets.readyState` in autobuild.toml (1.x); use canonical 2.0 statuses, `[tickets.github].state_labels` or `[tickets.linear].state_map`",
+                "unknown key `tickets.rejectedState` in autobuild.toml (1.x); use the canonical `closed` status (a GitHub issue closed as not planned, `[tickets.linear].state_map.closed` on Linear)",
+                "unknown key `tickets.teamKey` in autobuild.toml (1.x); use `[tickets.linear].team_key`",
                 "unknown section `[verify.acceptance]` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)",
                 "unknown key `verify.steps` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)",
                 "unknown section `[verify.unit]` in autobuild.toml (1.x); use `[verify].commands` (and `ab-tester` for acceptance testing)",
@@ -4051,6 +4278,10 @@ health_check_interval_seconds = 60
                         "status:ready".to_string(),
                     )]),
                 },
+                linear: LinearTicketsConfig {
+                    team_key: Some("ENG".to_string()),
+                    state_map: BTreeMap::from([("ready".to_string(), "Todo".to_string())]),
+                },
             },
             forge: ForgeConfig {
                 provider: "github".to_string(),
@@ -4100,6 +4331,7 @@ health_check_interval_seconds = 60
     const MAP_KEY_SLOTS: &[&[&str]] = &[
         &["roles"],
         &["tickets", "github", "state_labels"],
+        &["tickets", "linear", "state_map"],
         &["hooks"],
     ];
 
@@ -4716,6 +4948,7 @@ enabled = true
             (&["ui"], &["enabled"]),
             (&["tickets"], KNOWN_TICKETS_KEYS),
             (&["tickets", "github"], KNOWN_TICKETS_GITHUB_KEYS),
+            (&["tickets", "linear"], KNOWN_TICKETS_LINEAR_KEYS),
             (&["forge"], KNOWN_FORGE_KEYS),
             (&["forge", "github"], KNOWN_FORGE_GITHUB_KEYS),
             (&["commands"], KNOWN_COMMANDS_KEYS),
