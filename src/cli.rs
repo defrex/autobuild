@@ -45,6 +45,30 @@ pub fn resolve_up_ui(cfg: &UiConfig, flags: &UpUiFlags, is_tty: bool) -> Result<
     })
 }
 
+/// Autobuild 1.x top-level commands removed in 2.0, with what to use instead.
+const REMOVED_1X_COMMANDS: &[(&str, &str)] = &[
+    (
+        "upgrade",
+        "use `ab skills upgrade` to merge new skill defaults; upgrade the `ab` package itself with your package manager",
+    ),
+    ("dispatch", "use `ab up`"),
+];
+
+/// For an unknown subcommand: the error line naming a removed 1.x command and its 2.0
+/// replacement, or `None`. `args` excludes the program name; global `--json` is skipped.
+pub fn removed_1x_command_hint<S: AsRef<str>>(args: &[S]) -> Option<String> {
+    let cmd = args
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|a| !a.starts_with('-'))?;
+    REMOVED_1X_COMMANDS
+        .iter()
+        .find(|(name, _)| *name == cmd)
+        .map(|(name, hint)| {
+            format!("error: `ab {name}` is an Autobuild 1.x command removed in 2.0; {hint}")
+        })
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "ab",
@@ -68,10 +92,13 @@ pub enum Commands {
         #[arg(long)]
         overwrite_skills: bool,
 
-        /// Validate the configured ticket source / external adapter after initialization
+        /// Deprecated: use `ab doctor` (runs it after initialization)
         #[arg(long)]
         validate: bool,
     },
+
+    /// Read-only health report: config, skills, runners, ticket/forge adapters, Git (ADR 022)
+    Doctor,
 
     /// Start the local reactive supervisor daemon (with foreground TUI by default)
     Up {
@@ -1607,5 +1634,30 @@ mod tests {
         }
         assert!(parse_cli(&["ab", "ticket", "block", "T-2"]).is_err());
         assert!(parse_cli(&["ab", "ticket", "unblock", "T-2"]).is_err());
+    }
+
+    #[test]
+    fn doctor_parses_and_removed_1x_commands_hint() {
+        assert!(matches!(
+            parse_cli(&["ab", "doctor"]).unwrap().command,
+            Commands::Doctor
+        ));
+        assert!(parse_cli(&["ab", "--json", "doctor"]).unwrap().json);
+
+        let upgrade = removed_1x_command_hint(&["upgrade"]).unwrap();
+        assert!(upgrade.contains("`ab upgrade` is an Autobuild 1.x command removed in 2.0"));
+        assert!(upgrade.contains("`ab skills upgrade`"));
+        let dispatch = removed_1x_command_hint(&["--json", "dispatch", "--x"]).unwrap();
+        assert!(dispatch.contains("use `ab up`"), "{dispatch}");
+        assert_eq!(removed_1x_command_hint(&["skills", "upgrade"]), None);
+        assert_eq!(removed_1x_command_hint(&["frobnicate"]), None);
+        assert_eq!(removed_1x_command_hint::<&str>(&[]), None);
+        // Neither is a (hidden) subcommand: both still fail to parse.
+        for cmd in ["upgrade", "dispatch"] {
+            assert_eq!(
+                parse_cli(&["ab", cmd]).unwrap_err().kind(),
+                clap::error::ErrorKind::InvalidSubcommand
+            );
+        }
     }
 }

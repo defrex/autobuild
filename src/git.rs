@@ -296,6 +296,29 @@ pub fn branch_exists(repo_root: &Path, branch: &str) -> Result<bool> {
     Ok(out.status.success())
 }
 
+/// Whether the fully qualified `refname` (e.g. `refs/remotes/origin/main`) exists. Read-only.
+pub fn ref_exists(repo_root: &Path, refname: &str) -> Result<bool> {
+    let out = run_git(repo_root, &["show-ref", "--verify", "--quiet", refname])?;
+    Ok(out.status.success())
+}
+
+/// Short names of local branches under `refs/heads/<prefix>` (e.g. `ab/`), sorted. Read-only.
+pub fn list_local_branches(repo_root: &Path, prefix: &str) -> Result<Vec<String>> {
+    let pattern = format!("refs/heads/{}", prefix.trim_end_matches('/'));
+    let raw = git_stdout(
+        repo_root,
+        &["for-each-ref", "--format=%(refname:short)", &pattern],
+    )?;
+    let mut branches: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with(prefix))
+        .map(str::to_string)
+        .collect();
+    branches.sort();
+    Ok(branches)
+}
+
 pub fn is_clean(dir: &Path) -> Result<bool> {
     let porcelain = git_stdout(dir, &["status", "--porcelain"])?;
     Ok(porcelain.is_empty())

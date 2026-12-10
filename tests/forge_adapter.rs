@@ -278,6 +278,16 @@ fn forge_cmd(state: &Path, trace: &Path, extra: &[&str]) -> Vec<String> {
     v
 }
 
+/// `sh:` runners, so `ab init --validate` (now an `ab doctor` alias that fails on any error) does
+/// not depend on which agent CLIs the host has on `PATH`.
+const HERMETIC_RUNNERS: &str =
+    "[director]\nrunner = \"sh:true\"\n\n[roles.default]\nrunner = \"sh:true\"\n";
+
+/// [`forge_config`] plus [`HERMETIC_RUNNERS`].
+fn hermetic_forge_config(cmd: &[String]) -> String {
+    format!("{}\n{HERMETIC_RUNNERS}", forge_config(cmd))
+}
+
 fn forge_config(cmd: &[String]) -> String {
     format!(
         "base_branch = \"main\"\n[verify]\ncommands = [\"true\"]\n\n[forge]\nprovider = \"command\"\ncommand = {}\n",
@@ -354,7 +364,7 @@ fn init_validate_includes_forge_validation() {
     // ok
     write_config(
         root,
-        &forge_config(&forge_cmd(&state, &trace, &["--name", "fake-gh"])),
+        &hermetic_forge_config(&forge_cmd(&state, &trace, &["--name", "fake-gh"])),
     );
     let (code, json, stderr) = run_init_validate(root);
     assert_eq!(code, Some(0), "stderr: {stderr}");
@@ -372,7 +382,7 @@ fn init_validate_includes_forge_validation() {
     // --validate-fail ⇒ errors, exit 1
     write_config(
         root,
-        &forge_config(&forge_cmd(&state, &trace, &["--validate-fail"])),
+        &hermetic_forge_config(&forge_cmd(&state, &trace, &["--validate-fail"])),
     );
     let (code, json, _) = run_init_validate(root);
     assert_eq!(code, Some(1));
@@ -386,7 +396,7 @@ fn init_validate_includes_forge_validation() {
     // validate capability disabled ⇒ ok + warning
     write_config(
         root,
-        &forge_config(&forge_cmd(&state, &trace, &["--disable-caps", "validate"])),
+        &hermetic_forge_config(&forge_cmd(&state, &trace, &["--disable-caps", "validate"])),
     );
     let (code, json, stderr) = run_init_validate(root);
     assert_eq!(code, Some(0), "stderr: {stderr}");
@@ -400,7 +410,7 @@ fn init_validate_includes_forge_validation() {
     // missing executable ⇒ error mentioning `[forge].command`
     write_config(
         root,
-        &forge_config(&["/nonexistent/ab-forge-missing".to_string()]),
+        &hermetic_forge_config(&["/nonexistent/ab-forge-missing".to_string()]),
     );
     let (code, json, _) = run_init_validate(root);
     assert_eq!(code, Some(1));
@@ -415,7 +425,7 @@ fn init_validate_includes_forge_validation() {
     // provider = local ⇒ absent
     write_config(
         root,
-        "base_branch = \"main\"\n[verify]\ncommands = [\"true\"]\n",
+        &format!("base_branch = \"main\"\n[verify]\ncommands = [\"true\"]\n\n{HERMETIC_RUNNERS}"),
     );
     let (code, json, stderr) = run_init_validate(root);
     assert_eq!(code, Some(0), "stderr: {stderr}");

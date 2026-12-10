@@ -505,25 +505,6 @@ fn print_ticket_validation(res: &autobuild::service::TicketValidateResponse) {
     }
 }
 
-fn print_forge_validation(res: &autobuild::service::ForgeValidateResponse) {
-    let status = if res.ok { "OK" } else { "FAILED" };
-    let version = res
-        .adapter_version
-        .as_deref()
-        .map(|v| format!(" v{v}"))
-        .unwrap_or_default();
-    println!(
-        "Forge validation {status} (provider={}, adapter={}{version})",
-        res.provider, res.adapter_name
-    );
-    for warning in &res.warnings {
-        eprintln!("warning: {warning}");
-    }
-    for err in &res.errors {
-        eprintln!("error: {err}");
-    }
-}
-
 fn parse_attachments(raw: &[String]) -> Result<Vec<Attachment>> {
     let mut out = Vec::new();
     for item in raw {
@@ -538,11 +519,46 @@ fn parse_attachments(raw: &[String]) -> Result<Vec<Attachment>> {
     Ok(out)
 }
 
+/// Parses the command line; an unknown subcommand that 1.x had prints its 2.0 replacement.
+fn parse_cli() -> Cli {
+    match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if err.kind() == clap::error::ErrorKind::InvalidSubcommand {
+                let args: Vec<String> = std::env::args().skip(1).collect();
+                if let Some(msg) = autobuild::cli::removed_1x_command_hint(&args) {
+                    eprintln!("{msg}");
+                    std::process::exit(2);
+                }
+            }
+            err.exit()
+        }
+    }
+}
+
+/// `ab doctor`: resolves the main checkout without loading config (a broken or 1.x config is
+/// exactly what it reports on), prints the full report, and exits non-zero on any `error`.
+fn run_doctor(cwd: &Path, json: bool) -> Result<()> {
+    let root = autobuild::git::resolve_main_repo_root(cwd)?;
+    let run = autobuild::doctor::run(&root, &autobuild::doctor::DoctorEnv::from_process());
+    if json {
+        print_json(&run.report)?;
+    } else {
+        print!("{}", autobuild::doctor::render_human(&run.report));
+    }
+    std::io::stdout().flush()?;
+    if !run.report.ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = parse_cli();
     let cwd = std::env::current_dir()?;
 
     match cli.command {
+        Commands::Doctor => return run_doctor(&cwd, cli.json),
         Commands::Ui {
             tui: _,
             fixture,
@@ -644,13 +660,22 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
     let cli_json = json;
     match command {
         Commands::Ui { .. } => unreachable!("Commands::Ui handled before Service::from_env"),
+        Commands::Doctor => unreachable!("Commands::Doctor handled before Service::from_env"),
 
         Commands::Init {
             overwrite_skills,
             validate,
         } => {
+            if validate {
+                eprintln!(
+                    "warning: `ab init --validate` is deprecated; use `ab doctor` (running it now)"
+                );
+            }
             let res = svc.init_with_options(overwrite_skills, validate)?;
-            emit_config_warnings(&svc.repo_root, cli_json);
+            // The doctor report already lists every config warning.
+            if !validate {
+                emit_config_warnings(&svc.repo_root, cli_json);
+            }
             if cli_json {
                 print_json(&res)?;
             } else {
@@ -671,16 +696,13 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 for warning in &res.warnings {
                     eprintln!("warning: {warning}");
                 }
-                if let Some(val) = &res.ticket_validation {
-                    print_ticket_validation(val);
-                }
-                if let Some(val) = &res.forge_validation {
-                    print_forge_validation(val);
+                if let Some(report) = &res.doctor {
+                    println!();
+                    print!("{}", autobuild::doctor::render_human(report));
                 }
             }
-            if res.ticket_validation.as_ref().is_some_and(|v| !v.ok)
-                || res.forge_validation.as_ref().is_some_and(|v| !v.ok)
-            {
+            if res.doctor.as_ref().is_some_and(|d| !d.ok) {
+                std::io::stdout().flush()?;
                 std::process::exit(1);
             }
         }

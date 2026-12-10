@@ -27,6 +27,10 @@ fn fake_adapter_script() -> PathBuf {
         .join("fake_ticket_adapter.py")
 }
 
+/// `[verify].commands` and `sh:` runners, so `ab init --validate` (now an `ab doctor` alias that
+/// fails on any error) does not depend on which agent CLIs the host has on `PATH`.
+const DOCTOR_READY: &str = "[verify]\ncommands = [\"true\"]\n\n[director]\nrunner = \"sh:true\"\n\n[roles.default]\nrunner = \"sh:true\"\n";
+
 fn ab_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ab"))
 }
@@ -264,7 +268,7 @@ fn handshake_capability_refusal_and_validate_degradation() {
     write_config(
         &root,
         &format!(
-            "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"command\"\ncommand = {}\n",
+            "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"command\"\ncommand = {}\n\n{DOCTOR_READY}",
             toml_string_array(&cmd)
         ),
     );
@@ -395,7 +399,7 @@ fn handshake_capability_refusal_and_validate_degradation() {
     write_config(
         &root,
         &format!(
-            "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"command\"\ncommand = {}\n",
+            "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"command\"\ncommand = {}\n\n{DOCTOR_READY}",
             toml_string_array(&fail_cmd)
         ),
     );
@@ -1482,7 +1486,9 @@ fn github_source_path_discovery_with_isolated_binary() {
     // advertise capabilities.scope, so opt out with `scope_label = ""` (covered below too).
     write_config(
         &repo_root,
-        "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"github\"\nscope_label = \"\"\n",
+        &format!(
+            "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"github\"\nscope_label = \"\"\n\n{DOCTOR_READY}"
+        ),
     );
 
     let ab_dir = TempDir::new().unwrap();

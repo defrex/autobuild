@@ -1,0 +1,429 @@
+use std::ffi::OsString;
+use std::fs;
+use std::path::Path;
+
+use tempfile::TempDir;
+
+use super::adapters::gh_label_create_commands;
+use super::runners::{dotenv_keys, find_on_path, github_env_checks, runner_checks};
+use super::skills::claude_links;
+use super::*;
+
+fn check(id: &str, status: Status) -> Check {
+    Check::new(Category::Config, id, status, "s")
+}
+
+fn env_with(path: Option<&Path>, vars: &[(&str, &str)]) -> DoctorEnv {
+    let vars: Vec<(String, String)> = vars
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    DoctorEnv {
+        path: path.map(|p| OsString::from(p.as_os_str())),
+        var: Box::new(move |key| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())),
+    }
+}
+
+fn config(toml: &str) -> Config {
+    Config::from_toml_bytes(toml.as_bytes(), Path::new("autobuild.toml")).unwrap()
+}
+
+#[cfg(unix)]
+fn write_exe(dir: &Path, name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join(name);
+    fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+fn find<'a>(checks: &'a [Check], id: &str) -> &'a Check {
+    checks
+        .iter()
+        .find(|c| c.id == id)
+        .unwrap_or_else(|| panic!("no check `{id}` in {checks:#?}"))
+}
+
+#[test]
+fn repo_state_serializes_to_exact_adr_strings() {
+    for (state, want) in [
+        (RepoState::Uninitialized, "\"uninitialized\""),
+        (RepoState::Legacy1x, "\"legacy_1x\""),
+        (RepoState::Partial, "\"partial\""),
+        (RepoState::Healthy, "\"healthy\""),
+    ] {
+        assert_eq!(serde_json::to_string(&state).unwrap(), want);
+        assert_eq!(format!("\"{}\"", state.as_str()), want);
+    }
+    for (status, want) in [
+        (Status::Ok, "\"ok\""),
+        (Status::Info, "\"info\""),
+        (Status::Warn, "\"warn\""),
+        (Status::Error, "\"error\""),
+        (Status::Skipped, "\"skipped\""),
+    ] {
+        assert_eq!(serde_json::to_string(&status).unwrap(), want);
+    }
+}
+
+#[test]
+fn check_json_omits_empty_optional_fields_and_internal_flags() {
+    let c = Check::new(Category::Git, "git.x", Status::Ok, "fine").legacy();
+    let v = serde_json::to_value(&c).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"id": "git.x", "category": "git", "status": "ok", "summary": "fine"})
+    );
+    let c = Check::new(Category::Git, "git.y", Status::Warn, "w")
+        .detail("d")
+        .hint("h")
+        .commands(vec!["c".into()]);
+    let v = serde_json::to_value(&c).unwrap();
+    assert_eq!(v["detail"], "d");
+    assert_eq!(v["hint"], "h");
+    assert_eq!(v["commands"], serde_json::json!(["c"]));
+    // An empty detail is not emitted.
+    assert!(
+        serde_json::to_value(Check::new(Category::Git, "g", Status::Ok, "s").detail(""))
+            .unwrap()
+            .get("detail")
+            .is_none()
+    );
+}
+
+#[test]
+fn classify_precedence_and_ok_semantics() {
+    // Legacy beats everything, even an uninitialized board.
+    let checks = vec![
+        check("setup.board", Status::Error).uninitialized(),
+        check("config.legacy_1x:a:b", Status::Warn).legacy(),
+    ];
+    assert_eq!(classify(&checks), RepoState::Legacy1x);
+
+    // A legacy repo with only warn-level findings is `ok` but not healthy.
+    let report = DoctorReport::from_checks(vec![
+        check("config.legacy_1x:a:b", Status::Warn).legacy(),
+        check("x", Status::Ok),
+    ]);
+    assert_eq!(report.state, RepoState::Legacy1x);
+    assert!(report.ok);
+
+    let checks = vec![
+        check("setup.board", Status::Error).uninitialized(),
+        check("config.x", Status::Error),
+    ];
+    assert_eq!(classify(&checks), RepoState::Uninitialized);
+
+    let report = DoctorReport::from_checks(vec![
+        check("config.verify_commands", Status::Error),
+        check("y", Status::Warn),
+    ]);
+    assert_eq!(report.state, RepoState::Partial);
+    assert!(!report.ok);
+
+    let report = DoctorReport::from_checks(vec![
+        check("a", Status::Ok),
+        check("b", Status::Warn),
+        check("c", Status::Info),
+        check("d", Status::Skipped),
+    ]);
+    assert_eq!(report.state, RepoState::Healthy);
+    assert!(report.ok);
+}
+
+#[test]
+fn report_orders_checks_by_category_then_emission() {
+    let report = DoctorReport::from_checks(vec![
+        Check::new(Category::Git, "git.a", Status::Ok, "s"),
+        Check::new(Category::Setup, "setup.b", Status::Ok, "s"),
+        Check::new(Category::Config, "config.c", Status::Ok, "s"),
+        Check::new(Category::Setup, "setup.a", Status::Ok, "s"),
+    ]);
+    let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["setup.b", "setup.a", "config.c", "git.a"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_resolution_with_temp_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = TempDir::new().unwrap();
+    let bin = TempDir::new().unwrap();
+    write_exe(bin.path(), "claude");
+    write_exe(bin.path(), "sh");
+    write_exe(bin.path(), "my-runner");
+    fs::create_dir_all(repo.path().join("tools")).unwrap();
+    write_exe(repo.path(), "tools/run.sh");
+    let abs = write_exe(bin.path(), "abs-runner");
+    // Present but not executable.
+    fs::write(repo.path().join("tools/noexec.sh"), "x").unwrap();
+    fs::set_permissions(
+        repo.path().join("tools/noexec.sh"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    let cfg = config(&format!(
+        r#"
+base_branch = "main"
+[director]
+runner = "claude"
+[director.fallback]
+runner = "codex"
+[roles.default]
+runner = "sh:echo hi"
+[roles.planner]
+runner = "cmd:my-runner"
+[roles.coder]
+runner = "cmd:./tools/run.sh"
+[roles.tester]
+runner = "cmd+resume:{}"
+[roles.reconciler]
+runner = "cmd:tools/noexec.sh"
+[roles.lead]
+runner = "cmd:tools/missing.sh"
+"#,
+        abs.display()
+    ));
+    let env = env_with(Some(bin.path()), &[]);
+    let checks = runner_checks(repo.path(), &cfg, &env);
+
+    assert_eq!(find(&checks, "runners.cli:claude").status, Status::Ok);
+    let codex = find(&checks, "runners.cli:codex");
+    assert_eq!(codex.status, Status::Error);
+    assert!(
+        codex
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("director.fallback")
+    );
+    assert!(
+        codex
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("install the `codex` CLI")
+    );
+    assert_eq!(find(&checks, "runners.cli:my-runner").status, Status::Ok);
+    assert_eq!(
+        find(&checks, "runners.cli:./tools/run.sh").status,
+        Status::Ok
+    );
+    assert_eq!(
+        find(&checks, &format!("runners.cli:{}", abs.display())).status,
+        Status::Ok
+    );
+    let noexec = find(&checks, "runners.cli:tools/noexec.sh");
+    assert_eq!(noexec.status, Status::Error);
+    assert!(noexec.summary.contains("not an executable"));
+    assert_eq!(
+        find(&checks, "runners.cli:tools/missing.sh").status,
+        Status::Error
+    );
+    // `sh:` roles collapse to one `sh` check naming every user.
+    let sh = find(&checks, "runners.cli:sh");
+    assert_eq!(sh.status, Status::Info);
+    let used = sh.detail.as_deref().unwrap();
+    assert!(used.contains("plan-reviewer") && used.contains("code-reviewer"));
+    assert_eq!(
+        checks.iter().filter(|c| c.id == "runners.cli:sh").count(),
+        1
+    );
+
+    // No PATH at all: every PATH lookup fails, nothing panics.
+    let checks = runner_checks(repo.path(), &cfg, &env_with(None, &[]));
+    assert_eq!(find(&checks, "runners.cli:claude").status, Status::Error);
+    assert_eq!(find(&checks, "runners.cli:sh").status, Status::Error);
+}
+
+#[test]
+fn invalid_runner_specs_are_error_checks_not_panics() {
+    let mut cfg = config("base_branch = \"main\"\n");
+    cfg.director.runner = "antigravity".to_string();
+    cfg.roles.insert(
+        "coder".to_string(),
+        crate::config::RoleConfig {
+            runner: Some("cmd:".to_string()),
+            ..Default::default()
+        },
+    );
+    let checks = runner_checks(Path::new("/nonexistent"), &cfg, &env_with(None, &[]));
+    let agy = find(&checks, "runners.spec:antigravity");
+    assert_eq!(agy.status, Status::Error);
+    assert!(agy.hint.as_deref().unwrap().contains("`agy`"));
+    assert!(agy.detail.as_deref().unwrap().contains("director"));
+    let empty = find(&checks, "runners.spec:cmd:");
+    assert_eq!(empty.status, Status::Error);
+    assert!(empty.detail.as_deref().unwrap().contains("coder"));
+}
+
+#[test]
+fn find_on_path_skips_empty_and_missing_entries() {
+    let bin = TempDir::new().unwrap();
+    #[cfg(unix)]
+    write_exe(bin.path(), "tool");
+    let path = std::env::join_paths([Path::new("/nonexistent-dir"), bin.path()]).unwrap();
+    #[cfg(unix)]
+    assert!(find_on_path("tool", Some(&path)).is_some());
+    assert!(find_on_path("absent", Some(&path)).is_none());
+    assert!(find_on_path("tool", None).is_none());
+}
+
+#[test]
+fn dotenv_keys_reads_names_only() {
+    let keys = dotenv_keys(
+        "# comment\nGITHUB_TOKEN=s3cr3t\nexport GH_TOKEN = abc\nFOO_BAR=1\nnot a line\n=x\n bad key=1\n",
+    );
+    assert_eq!(keys, ["GITHUB_TOKEN", "GH_TOKEN", "FOO_BAR"]);
+}
+
+#[test]
+fn dotenv_matrix() {
+    let repo = TempDir::new().unwrap();
+    let github = config("base_branch = \"main\"\n[tickets]\nsource = \"github\"\n");
+    let local = config("base_branch = \"main\"\n");
+    let none = env_with(None, &[]);
+
+    // No `.env`: only the `gh` check.
+    let checks = github_env_checks(repo.path(), &github, &none);
+    assert_eq!(find(&checks, "runners.gh").status, Status::Warn);
+    assert!(checks.iter().all(|c| c.id != "runners.dotenv"));
+
+    fs::write(repo.path().join(".env"), "GITHUB_TOKEN=s3cr3t\n").unwrap();
+    // No GitHub adapter: nothing at all.
+    assert!(github_env_checks(repo.path(), &local, &none).is_empty());
+    // Token exported: no `.env` notice.
+    let set = env_with(None, &[("GH_TOKEN", "x")]);
+    assert!(
+        github_env_checks(repo.path(), &github, &set)
+            .iter()
+            .all(|c| c.id != "runners.dotenv")
+    );
+    // Token only in `.env`: warn, and the value never appears.
+    let checks = github_env_checks(repo.path(), &github, &none);
+    let dotenv = find(&checks, "runners.dotenv");
+    assert_eq!(dotenv.status, Status::Warn);
+    assert!(dotenv.summary.contains("GITHUB_TOKEN"));
+    let json = serde_json::to_string(&checks).unwrap();
+    assert!(!json.contains("s3cr3t"), "{json}");
+    // An empty exported token counts as unset.
+    let empty = env_with(None, &[("GITHUB_TOKEN", " ")]);
+    assert!(
+        github_env_checks(repo.path(), &github, &empty)
+            .iter()
+            .any(|c| c.id == "runners.dotenv")
+    );
+
+    // `.env` without a token key: info.
+    fs::write(repo.path().join(".env"), "OTHER=1\n").unwrap();
+    let checks = github_env_checks(repo.path(), &github, &none);
+    assert_eq!(find(&checks, "runners.dotenv").status, Status::Info);
+}
+
+#[test]
+fn gh_label_create_extraction() {
+    let warnings = vec![
+        "Autobuild-managed labels missing on o/r: `status: ready`, `b`. Each is created automatically on first use; create them now so they can be applied from GitHub's UI: gh label create 'status: ready' --repo o/r --color 0052cc; gh label create 'b' --repo o/r --color ededed --description 'x; y'".to_string(),
+        "[tickets].scope_label `ab` does not exist on o/r; no issue is in scope until it is created; create it: gh label create 'ab' --repo o/r --color ededed".to_string(),
+        "unrelated warning".to_string(),
+    ];
+    assert_eq!(
+        gh_label_create_commands(&warnings),
+        [
+            "gh label create 'status: ready' --repo o/r --color 0052cc",
+            "gh label create 'b' --repo o/r --color ededed --description 'x; y'",
+            "gh label create 'ab' --repo o/r --color ededed",
+        ]
+    );
+    assert!(gh_label_create_commands(&["nothing".to_string()]).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_links_cases() {
+    use crate::skills::{claude_skill_link_target, distributed_skill_names};
+    use std::os::unix::fs::symlink;
+
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    let skills = root.join(".claude/skills");
+    fs::create_dir_all(&skills).unwrap();
+    for name in distributed_skill_names() {
+        fs::create_dir_all(root.join(".agents/skills").join(&name)).unwrap();
+    }
+
+    // Nothing linked yet: warn, one line per skill.
+    let c = claude_links(root);
+    assert_eq!(c.status, Status::Warn);
+    assert_eq!(c.detail.as_deref().unwrap().lines().count(), 9);
+    assert_eq!(c.commands, ["ab init"]);
+
+    // All managed links: ok.
+    for name in distributed_skill_names() {
+        symlink(claude_skill_link_target(&name), skills.join(&name)).unwrap();
+    }
+    let c = claude_links(root);
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+
+    // A preserved non-symlink directory: info.
+    fs::remove_file(skills.join("ab-coder")).unwrap();
+    fs::create_dir(skills.join("ab-coder")).unwrap();
+    let c = claude_links(root);
+    assert_eq!(c.status, Status::Info);
+    assert!(c.detail.as_deref().unwrap().contains("ab-coder"));
+
+    // A wrong target: warn.
+    fs::remove_file(skills.join("ab-lead")).unwrap();
+    symlink("/somewhere/else", skills.join("ab-lead")).unwrap();
+    let c = claude_links(root);
+    assert_eq!(c.status, Status::Warn);
+    assert!(c.detail.as_deref().unwrap().contains("ab-lead: points to"));
+
+    // Dangling managed link: warn.
+    fs::remove_file(skills.join("ab-lead")).unwrap();
+    symlink(claude_skill_link_target("ab-lead"), skills.join("ab-lead")).unwrap();
+    fs::remove_dir(root.join(".agents/skills/ab-lead")).unwrap();
+    let c = claude_links(root);
+    assert!(c.detail.as_deref().unwrap().contains("ab-lead: dangling"));
+
+    // `.claude/skills` aliasing `.agents/skills`: ok.
+    let alias = TempDir::new().unwrap();
+    fs::create_dir_all(alias.path().join(".agents/skills")).unwrap();
+    fs::create_dir_all(alias.path().join(".claude")).unwrap();
+    symlink("../.agents/skills", alias.path().join(".claude/skills")).unwrap();
+    assert_eq!(claude_links(alias.path()).status, Status::Ok);
+
+    // `.claude` a symlink elsewhere: warn.
+    let other = TempDir::new().unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    symlink(elsewhere.path(), other.path().join(".claude")).unwrap();
+    assert_eq!(claude_links(other.path()).status, Status::Warn);
+}
+
+#[test]
+fn render_human_lists_every_check_and_legacy_pointer() {
+    let report = DoctorReport::from_checks(vec![
+        Check::new(Category::Config, "config.x", Status::Error, "bad")
+            .detail("line1\n\nline2")
+            .hint("fix it")
+            .commands(vec!["do it".into()])
+            .legacy(),
+        Check::new(Category::Setup, "setup.board", Status::Ok, "fine"),
+    ]);
+    let out = render_human(&report);
+    assert!(out.starts_with("Autobuild doctor: legacy_1x (1 errors, 0 warnings)\n"));
+    assert!(out.contains("  [error] config.x  bad\n      line1\n\n      line2\n"));
+    assert!(out.contains("      hint: fix it\n      $ do it\n"));
+    assert!(out.contains("migrate-1x.md"));
+    assert!(out.is_ascii());
+    assert!(out.find("setup.board").unwrap() < out.find("config.x").unwrap());
+}
+
+#[test]
+fn shell_quote_cases() {
+    assert_eq!(shell_quote("ab/feat-1"), "ab/feat-1");
+    assert_eq!(shell_quote("a b"), "'a b'");
+    assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    assert_eq!(shell_quote(""), "''");
+}
