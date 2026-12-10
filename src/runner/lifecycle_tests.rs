@@ -377,9 +377,7 @@ fn custom_runner_env_sets_model_and_runner_and_clears_elsewhere() {
     }
 
     let mut director = Command::new("true");
-    director
-        .env("AB_MODEL", "stale")
-        .env("AB_RUNNER", "stale");
+    director.env("AB_MODEL", "stale").env("AB_RUNNER", "stale");
     apply_interactive_director_env(&mut director, tmp.path());
     let envs: BTreeMap<&OsStr, Option<&OsStr>> = director.get_envs().collect();
     assert_eq!(envs.get(OsStr::new("AB_MODEL")), Some(&None));

@@ -160,7 +160,11 @@ fn custom_runner_ab_event_malformed_or_unknown_falls_back_to_raw() {
     ];
     for runner in PREFIXES {
         for line in malformed {
-            assert_eq!(parse_stdout_line(runner, line), raw(line), "{runner}: {line}");
+            assert_eq!(
+                parse_stdout_line(runner, line),
+                raw(line),
+                "{runner}: {line}"
+            );
         }
         // Plain text and the legacy marker are unchanged.
         assert_eq!(parse_stdout_line(runner, "hello"), raw("hello"));

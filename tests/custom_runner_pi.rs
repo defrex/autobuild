@@ -487,7 +487,11 @@ fn pi_adapter_interrupted_turn_resumes_native_pi_session() {
     assert!(stdin.contains(&first.id), "{stdin}");
 
     assert_eq!(resumed.session_source.as_deref(), Some("resumed"));
-    assert_eq!(resumed.outcome.as_deref(), Some("succeeded"), "{resumed:#?}");
+    assert_eq!(
+        resumed.outcome.as_deref(),
+        Some("succeeded"),
+        "{resumed:#?}"
+    );
     assert_eq!(resumed.runner_session_id.as_deref(), Some("pi-sess-1"));
     assert_eq!(resumed.total_tokens, Some(1560));
 }
