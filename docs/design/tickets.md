@@ -1,4 +1,4 @@
-# Design: Ticket Primitives, Stdio Adapter Protocol & GitHub Issues Adapter
+# Design: Ticket Primitives, Stdio Adapter Protocol, GitHub Issues & Linear Adapters
 
 Autobuild 2.0 treats **Ticket** concepts (lifecycle states, labels, priority, assignees, blockers, and integration trees) as first-class, storage-agnostic primitives in core, while delegating external tracker persistence and ingestion to out-of-process adapters over a line-delimited JSON-RPC 2.0 (`stdin`/`stdout`) bridge (see [ADR 008](../decisions/008-ticket-adapters.md) and [ADR 004](../decisions/004-implementation-stack.md)).
 
@@ -6,11 +6,11 @@ Autobuild 2.0 treats **Ticket** concepts (lifecycle states, labels, priority, as
 
 ## 1. Canonical Ticket Primitives
 
-Every ticket in Autobuild — whether stored locally in `.autobuild/board.db` (`source = "local"`) or backed by an external adapter (`source = "github"` or `source = "command"`) — uses the same canonical model:
+Every ticket in Autobuild — whether stored locally in `.autobuild/board.db` (`source = "local"`) or backed by an external adapter (`source = "github"`, `source = "linear"` or `source = "command"`) — uses the same canonical model:
 
 | Field | Type | Default / Semantics |
 |---|---|---|
-| `id` | `string` | Source-assigned canonical ID (e.g. `T-1` for `local`, `#42` for `github`). Adapters normalize user inputs (e.g. `42`, `#42`, `gh#42` → `#42`). |
+| `id` | `string` | Source-assigned canonical ID (e.g. `T-1` for `local`, `#42` for `github`, `ENG-42` for `linear`). Adapters normalize user inputs (e.g. `42`, `#42`, `gh#42` → `#42`; `42`, `eng-42` → `ENG-42`). |
 | `title` | `string` | Short human-readable summary. |
 | `body` | `string` | Markdown spec (context, requirements, acceptance criteria, out of scope). |
 | `status` | `enum` | One of `triage`, `icebox`, `ready`, `in_progress`, `done`, `closed`. |
@@ -23,7 +23,7 @@ Every ticket in Autobuild — whether stored locally in `.autobuild/board.db` (`
 | `unresolved_blockers` | `string[]` | Subset of `blocked_by` not yet resolved (may include foreign/cross-repo IDs on adapters that support them). |
 | `kind` | `enum` | `work` (default — individual deliverable ticket) or `node` (integration-branch parent ticket). |
 | `parent_id` | `string \| null` | Optional canonical ID of the `node` ticket this ticket targets for integration. |
-| `external_url` | `string \| null` | Optional canonical web URL for external tracker tickets (e.g. GitHub issue HTML URL). |
+| `external_url` | `string \| null` | Optional canonical web URL for external tracker tickets (e.g. GitHub issue HTML URL, Linear issue URL). |
 | `created_at` | `string` (RFC 3339) | Creation timestamp. |
 | `updated_at` | `string` (RFC 3339) | Last modification timestamp. |
 
@@ -43,7 +43,7 @@ Repositories sharing a tracker between human-filed reports and Autobuild-filed t
 - **Where applied:** Every ticket created through Autobuild (`ab ticket create` / `Service::ticket_create`).
 - **Union semantics:** Explicit `--labels` passed to `ab ticket create` are preserved and unioned with `create_labels` (deduplicated case-insensitively); neither replaces the other.
 - **Not a ready gate by itself:** `create_labels` are ordinary labels and only satisfy `ready_labels` if listed in both. When pairing `create_labels = ["autobuild"]` with `github`, teams should set `ready_labels` explicitly (`[]` to remove the label gate, or a distinct readiness label such as `["autobuild-ready"]`) if they do not want every Autobuild-created ticket to pass `ready_labels` automatically.
-- **Validation:** Blank or whitespace-padded entries fail config validation. Adapters additionally refuse reserved managed label names (e.g., `autobuild:*`, `priority:*`, `node` on `github`).
+- **Validation:** Blank or whitespace-padded entries fail config validation. Adapters additionally refuse reserved managed label names (e.g., `autobuild:*`, `priority:*`, `node` on `github`; `node` on `linear`).
 
 ### Tracker Scope (`scope_label`)
 
@@ -51,14 +51,15 @@ A tracker can hold more issues than Autobuild should manage: human-filed reports
 
 - **Defaults & opt-out:**
   - With `source = "github"`, `scope_label` **defaults to `"autobuild"`** when omitted, matching Autobuild 1.x's convention that Autobuild-managed GitHub issues carry the `autobuild` label so unrelated human issues do not flood `triage` and nominal 1.x → 2.0 GitHub upgrades work seamlessly. Set `scope_label = ""` explicitly to opt out to unscoped (whole-repository) mode.
+  - With `source = "linear"`, `scope_label` defaults to unset (`None`): `[tickets.linear].team_key` already bounds the tracker, and 1.x's Linear source managed the whole team, so a nominal 1.x → 2.0 Linear upgrade keeps seeing every team issue. An explicit non-empty value is honoured fully (§6.4).
   - With `source = "local"`, `scope_label` defaults to unset (`None`) and is ignored with a warning if set (every local ticket is already Autobuild's).
   - With `source = "command"`, `scope_label` defaults to unset (`None`) and is forwarded only when explicitly configured to a non-empty string.
-- **Visibility:** External adapters list, mirror, watch and announce only issues carrying the scope label. An out-of-scope issue does not exist for Autobuild: `ticket.get` / `ab ticket show` answer `-32001` (`not_found`), and it never reaches `#intake`. The GitHub adapter filters server-side (§5.2).
+- **Visibility:** External adapters list, mirror, watch and announce only issues carrying the scope label. An out-of-scope issue does not exist for Autobuild: `ticket.get` / `ab ticket show` answer `-32001` (`not_found`), and it never reaches `#intake`. The GitHub and Linear adapters filter server-side (§5.2, §6.4).
 - **Entering and leaving scope:** A human adds the label on the tracker to bring an issue in; the next poll upserts it. An issue that loses the label is removed with reason `out_of_scope`, handled like a transfer. Autobuild never adds the scope label to existing issues on its own (there is no bulk adoption).
 - **Applied on create, preserved on update:** Every ticket created through Autobuild gets the scope label in addition to `create_labels`, so Autobuild-filed tickets are always in scope. It is a managed label: hidden from visible `labels`, kept across every write (including closes and heals), and dropped as redundant if named in explicit `--labels`.
-- **Relations may cross scope:** A blocker or parent outside the scope still counts by its own state (an open out-of-scope blocker keeps its dependent blocked; a closed-completed one resolves it). Such issues are read for that purpose only and are never mirrored, listed, healed or promoted. "Read for that purpose only" governs relation *resolution*: an in-scope ticket may still be given, or lose, an out-of-scope blocker or parent (`--blocked-by`, `ab ticket block` / `unblock`, `--parent`), since those writes go through the in-scope child's `dependencies` endpoint or the parent's `sub_issues` endpoint and change neither the out-of-scope issue's labels nor its state.
+- **Relations may cross scope:** A blocker or parent outside the scope still counts by its own state (an open out-of-scope blocker keeps its dependent blocked; a closed-completed one resolves it). Such issues are read for that purpose only and are never mirrored, listed, healed or promoted. "Read for that purpose only" governs relation *resolution*: an in-scope ticket may still be given, or lose, an out-of-scope blocker or parent (`--blocked-by`, `ab ticket block` / `unblock`, `--parent`), since those writes go through the in-scope child's `dependencies` endpoint or the parent's `sub_issues` endpoint (on Linear, a `blocks` relation or the child's `parentId`) and change neither the out-of-scope issue's labels nor its state.
 - **State labels are unaffected:** Two installs with disjoint scope labels can share the same `autobuild:<state>` labels, since each only sees its own issues.
-- **Validation:** When non-empty, `scope_label` must be trimmed, at most 50 characters, with no `,` or control characters. An explicit empty string `""` opts out of scoping (resolves to `None`). A whitespace-only string (e.g. `"  "`) is a validation error. With `source = "github"`, a non-empty `scope_label` follows the same reserved-name rules as `create_labels` (no `autobuild:` or `priority:` prefix, not `node`). Listing the effective `scope_label` in `ready_labels` is a warning (always satisfied). With `source = "local"` a non-empty `scope_label` is ignored with a warning. `ticket.validate` warns when the label does not exist on the repository yet; the first create makes it.
+- **Validation:** When non-empty, `scope_label` must be trimmed, at most 50 characters, with no `,` or control characters. An explicit empty string `""` opts out of scoping (resolves to `None`). A whitespace-only string (e.g. `"  "`) is a validation error. With `source = "github"`, a non-empty `scope_label` follows the same reserved-name rules as `create_labels` (no `autobuild:` or `priority:` prefix, not `node`); with `source = "linear"` it must not be `node` in any case. Listing the effective `scope_label` in `ready_labels` is a warning (always satisfied). With `source = "local"` a non-empty `scope_label` is ignored with a warning. `ticket.validate` warns when the label does not exist on the repository yet; the first create makes it.
 - **Adapter contract:** Core passes the effective `scope_label` in the `initialize` config (omitted when unset or opted out via `""`) and requires the adapter to advertise `capabilities.scope: true`. If a non-empty `scope_label` is active and the adapter does not advertise it (e.g. an older third-party adapter that ignores the unknown key), core refuses to use the adapter with an error naming the missing capability, rather than letting it manage the whole tracker.
 
 ---
@@ -67,29 +68,34 @@ A tracker can hold more issues than Autobuild should manage: human-filed reports
 
 ```toml
 [tickets]
-source = "local"                 # "local" (default) | "github" | "command"
-# command = ["my-adapter"]       # required when source = "command"; optional override for "github"
-# scope_label = "autobuild"      # default "autobuild" on github ("" opts out to whole repo); unset on local/command
+source = "local"                 # "local" (default) | "github" | "linear" | "command"
+# command = ["my-adapter"]       # required when source = "command"; optional override for "github" / "linear"
+# scope_label = "autobuild"      # default "autobuild" on github ("" opts out to whole repo); unset on local/linear/command
 create_labels = []               # labels auto-applied to every ticket created by Autobuild
 ready_labels = []                # optional readiness gate (all listed labels required for intake)
 # create_assignee = "me"         # optional default assignee on Autobuild-created tickets
 # ready_assignee = "me"          # optional assignee filter for ready intake
 intake_wake = true               # whether newly ready intake events auto-wake reactive Director
-poll_interval_seconds = 30       # hint passed to polling adapters (e.g. github)
+poll_interval_seconds = 30       # hint passed to polling adapters (github, linear)
 
 [tickets.github]
 # repo = "owner/name"            # optional; defaults to parsing git remote `origin`
 # state_labels = { icebox = "icebox", ready = "ready", in_progress = "in-progress" }
+
+[tickets.linear]
+# team_key = "ENG"               # required when source = "linear"; ids read ENG-42
+# state_map = { in_progress = "Doing", icebox = "backlog" }  # optional; a state name or a state type per status
 ```
 
 ### Configuration Rules & Validation
 - Omitting `[tickets]` defaults to `source = "local"`, zero subprocesses, and exact backward compatibility with existing 2.0 repos.
 - `source = "command"` requires a non-empty `command` array (`command[0]` executable + args).
-- `source = "github"` resolves the companion `ab-tickets-github` binary in the same directory as the running `ab` binary first, then on `PATH` (unless `command` overrides it).
+- `source = "github"` / `source = "linear"` resolve the companion `ab-tickets-github` / `ab-tickets-linear` binary in the same directory as the running `ab` binary first, then on `PATH` (unless `command` overrides it).
+- `source = "linear"` reads its credential from `LINEAR_API_KEY` in the adapter's environment (a Linear personal API key, §6.1). It is never stored in `autobuild.toml`; `ab doctor` warns (`runners.linear_api_key`) when it is unset.
 - `poll_interval_seconds` must be `>= 5` (validated in `Config::validate`).
 - Personal keys `ready_assignee`, `create_assignee`, `intake_wake` and `poll_interval_seconds` may be overridden per checkout in `.autobuild/local.toml`; every other `[tickets]` key is committed policy ([`runtime.md`](runtime.md) §6 "Local Overrides").
 - `create_labels` and `ready_labels` entries must be non-empty and trimmed (`entry == entry.trim()`).
-- `scope_label` (§1, Tracker Scope) defaults to `"autobuild"` when `source = "github"` and is unset (`None`) on `local` / `command`. Setting `scope_label = ""` explicitly disables scoping (`None`). Any non-empty value must be trimmed, at most 50 characters and free of `,` and control characters (whitespace-only strings fail validation). Core checks this format for every source (`Config::validate`); the adapter checks it again together with its reserved names (`ab-tickets-github`: no `autobuild:` / `priority:` prefix, not `node`), and a violation there is a configuration error that blocks every operation (§5), so a bad scope never falls back to managing the whole tracker. Config warnings (shown by `ab doctor`, the CLI, `ab up`, and `ab ticket validate`): non-empty `scope_label` with `source = "local"` is ignored; effective `scope_label` also listed in `ready_labels` (case-insensitive) is always satisfied.
+- `scope_label` (§1, Tracker Scope) defaults to `"autobuild"` when `source = "github"` and is unset (`None`) on `local` / `linear` / `command`. Setting `scope_label = ""` explicitly disables scoping (`None`). Any non-empty value must be trimmed, at most 50 characters and free of `,` and control characters (whitespace-only strings fail validation). Core checks this format for every source (`Config::validate`); the adapter checks it again together with its reserved names (`ab-tickets-github`: no `autobuild:` / `priority:` prefix, not `node`; `ab-tickets-linear`: not `node`), and a violation there is a configuration error that blocks every operation (§5, §6), so a bad scope never falls back to managing the whole tracker. Config warnings (shown by `ab doctor`, the CLI, `ab up`, and `ab ticket validate`): non-empty `scope_label` with `source = "local"` is ignored; effective `scope_label` also listed in `ready_labels` (case-insensitive) is always satisfied.
 - `[tickets.github].repo` must match `owner/name` (owner `[A-Za-z0-9-]+`, name `[A-Za-z0-9._-]+`, not `.`/`..`, optional `.git`); errors name the key and the problem but never echo the value. The grammar is shared with `ab-github` via `ab_ticket_protocol::repo_slug`.
 - `[tickets.github].state_labels` (validated by `ab-tickets-github`, surfaced through `initialize` warnings and `ticket.validate`):
   - Keys must be `icebox`, `ready` or `in_progress`; any other key is an error.
@@ -98,8 +104,16 @@ poll_interval_seconds = 30       # hint passed to polling adapters (e.g. github)
   - Defaults: `autobuild:icebox`, `autobuild:ready`, `autobuild:in-progress`.
 - With `source = "github"`, `create_labels` / `ready_labels` entries carrying the reserved `autobuild:` prefix or a `priority:` prefix (both case-insensitive), or naming `node` in any case, are configuration errors.
 - With `source = "github"`, `create_assignee` / `ready_assignee` must be `me` or a syntactically valid GitHub login (1–39 ASCII letters, digits or hyphens, not starting with a hyphen); anything else is a configuration error.
+- `[tickets.linear].team_key` is required when `source = "linear"`: non-empty, trimmed, ASCII alphanumeric, at most 10 characters (permissive; Linear owns the real rule). The adapter uppercases it. A missing key names the 1.x move: "tickets.linear.team_key is required when tickets.source = "linear" (1.x `tickets.teamKey` moved to `[tickets.linear].team_key`)".
+- `[tickets.linear].state_map`:
+  - Keys must be the six canonical statuses (`triage`, `icebox`, `ready`, `in_progress`, `done`, `closed`); any other key is an error.
+  - Values must be non-empty and trimmed (checked by core).
+  - The adapter resolves each value against the team's workflow states (§6.2): a state **name** (case-insensitive), or else one of the six Linear state types (`triage`, `backlog`, `unstarted`, `started`, `completed`, `canceled`). A value naming no state, or two statuses resolving to one state, is a configuration error.
+- With `source = "linear"`, `scope_label`, `create_labels` and `ready_labels` entries naming `node` in any case are configuration errors. There are no `autobuild:` / `priority:` reservations: state and priority are native Linear fields.
+- With `source = "linear"`, a `ready_assignee` containing `@` is a configuration error (core): "Linear matches `ready_assignee` against display names; use `me` or the user's Linear display name (1.x `readyAssignee` emails no longer apply)". `create_assignee` only needs to be non-empty and trimmed (a display name or an email, §6.5).
 - `ready_assignee` is compared case-insensitively against mirrored `assignees` handles during core ready-eligibility checks. `ready_assignee = "me"` is resolved to the adapter's `InitializeResult.authenticated_user` (§3.1) into a single **effective `TicketsConfig`** that both the Service adapter path (CLI `ticket list` / `show`) and the Supervisor watch loop (`#intake` eligibility) use, so the CLI and the watch always agree on what is ready. A literal handle is used as-is. With `source = "local"` there is no adapter identity: `ready_assignee` (including `me`) is matched literally against local assignee handles.
-- Unknown-key warnings (`config_warnings_from_bytes`) recognize `[tickets]` and `[tickets.github]` and emit targeted 1.x → 2.0 migration hints for camelCase 1.x keys (`createLabels` → `create_labels`, `readyLabels` → `ready_labels`, `readyAssignee` → `ready_assignee`, `createAssignee` → `create_assignee`, `readyState` / `claimedState` / `doneState` → canonical 2.0 statuses or `[tickets.github].state_labels`).
+- Unknown-key warnings (`config_warnings_from_bytes`) recognize `[tickets]`, `[tickets.github]` and `[tickets.linear]` and emit targeted 1.x → 2.0 migration hints for camelCase 1.x keys (`createLabels` → `create_labels`, `readyLabels` → `ready_labels`, `readyAssignee` → `ready_assignee`, `createAssignee` → `create_assignee`, `teamKey` → `[tickets.linear].team_key`, `readyState` / `claimedState` / `doneState` / `triageState` / `proposalState` → canonical 2.0 statuses, `[tickets.github].state_labels` or `[tickets.linear].state_map`, `backlogState` → `[tickets.linear].state_map.icebox`, `rejectedState` → `[tickets.linear].state_map.closed`).
+- 1.x ticket sources: `tickets.source = "file"` and `"hosted"` are errors with migration hints; `"linear"` is a supported 2.0 source.
 
 ---
 
@@ -170,7 +184,7 @@ The adapter validates its config and replies:
 - **Capability enforcement:** If a caller requests a mutating operation requiring an unsupported capability (e.g., setting `--assignees` or `--parent` on an adapter that declares `assignees: false` or `integration_tree: false`), Autobuild core rejects the request cleanly with an error naming the adapter before mutating anything.
 - **Search capability (`search`):** `ab ticket search` requires `capabilities.search`. Core checks it right after `initialize`, before any `ticket.search` RPC, and refuses with an actionable error naming the adapter (`ticket adapter `<name>` does not support capability `search` …; upgrade the adapter, or use `ab ticket list --all` and filter`). An adapter that advertises `search` but answers `-32601` gets the same error instead of a raw method-not-found. Older adapters that omit the field decode as `search: false`.
 - **Graceful validation degradation (`validate: false`):** If an adapter declares `capabilities.validate = false`, `ab ticket validate` and `ab doctor` (and its deprecated alias `ab init --validate`) skip the `ticket.validate` RPC after a successful `initialize` handshake and return `ok: true` alongside an actionable warning noting that deep validation is unsupported.
-- **Handshake identity resolution (external adapters):** `InitializeResult` carries an optional, additive `authenticated_user: Option<String>` (absent decodes as `None` under lenient additive decoding, so older adapters stay compatible). An adapter fills it only when `ready_assignee` is `"me"`, with the login it resolved for its credential (the GitHub adapter uses its memoized `GET /user`). Core substitutes it for `"me"` in the effective `TicketsConfig` (§2). If `ready_assignee = "me"` and the adapter returns no `authenticated_user`, `initialize` fails with an actionable error asking for a literal login. Core never compares the unresolved `"me"` sentinel against assignees: the effective config records that it was resolved, so an authenticated login that is itself `me` is matched like any other login. The check runs right after `initialize`, before any operation RPC (so an unresolved `me` never reaches a write) and before `watch.start` (the watch logs the failure and retries with backoff). With `source = "local"` there is no adapter identity; `ready_assignee` (including `me`) is matched literally.
+- **Handshake identity resolution (external adapters):** `InitializeResult` carries an optional, additive `authenticated_user: Option<String>` (absent decodes as `None` under lenient additive decoding, so older adapters stay compatible). An adapter fills it only when `ready_assignee` is `"me"`, with the login it resolved for its credential (the GitHub adapter uses its memoized `GET /user`; the Linear adapter its memoized `viewer.displayName`). Core substitutes it for `"me"` in the effective `TicketsConfig` (§2). If `ready_assignee = "me"` and the adapter returns no `authenticated_user`, `initialize` fails with an actionable error asking for a literal login. Core never compares the unresolved `"me"` sentinel against assignees: the effective config records that it was resolved, so an authenticated login that is itself `me` is matched like any other login. The check runs right after `initialize`, before any operation RPC (so an unresolved `me` never reaches a write) and before `watch.start` (the watch logs the failure and retries with backoff). With `source = "local"` there is no adapter identity; `ready_assignee` (including `me`) is matched literally.
 
 ### 3.2 Request / Response RPC Methods (Core → Adapter)
 
@@ -197,9 +211,9 @@ The adapter validates its config and replies:
 - `-32005`: `rate_limited` (includes `data.retry_after_seconds` when known)
 - `-32006`: `upstream_error` (transient network / 5xx error)
 
-**`ticket.search` semantics:** query semantics are adapter-defined. Each adapter passes `query` to its backend's native search, so which fields match, how terms combine, and whether qualifiers or negation are supported vary by adapter. For example, the GitHub adapter uses GitHub Issue Search syntax (§5.7). The id/title/body/labels AND-substring contract belongs only to the local source, which core searches directly in the Board without this RPC (§6). Callers that need portable results should use plain words. The rest of the contract is shared by every adapter. An absent `status` means every status, including `done` and `closed` (finding closed duplicates is the point). An absent `limit` means 30; adapters clamp `limit` to 1–100. Result order is adapter-defined: most relevant or most recently updated first. Core sends `ticket.search` only to adapters that advertise `capabilities.search` (§3.1). There are no pagination cursors.
+**`ticket.search` semantics:** query semantics are adapter-defined. Each adapter passes `query` to its backend's native search, so which fields match, how terms combine, and whether qualifiers or negation are supported vary by adapter. For example, the GitHub adapter uses GitHub Issue Search syntax (§5.7) and the Linear adapter Linear's full-text `searchIssues` (§6.9). The id/title/body/labels AND-substring contract belongs only to the local source, which core searches directly in the Board without this RPC (§7). Callers that need portable results should use plain words. The rest of the contract is shared by every adapter. An absent `status` means every status, including `done` and `closed` (finding closed duplicates is the point). An absent `limit` means 30; adapters clamp `limit` to 1–100. Result order is adapter-defined: most relevant or most recently updated first. Core sends `ticket.search` only to adapters that advertise `capabilities.search` (§3.1). There are no pagination cursors.
 
-**`ticket.add_blocker` idempotency:** adding an edge that already exists must be a no-op that returns the ticket, not an error. The local source and the GitHub adapter (§5.4) already behave this way, and `ab ticket import` relies on it to resume an import that stopped between attaching a deferred blocker and recording it (§6.1).
+**`ticket.add_blocker` idempotency:** adding an edge that already exists must be a no-op that returns the ticket, not an error. The local source and the GitHub and Linear adapters (§5.4, §6.5) already behave this way, and `ab ticket import` relies on it to resume an import that stopped between attaching a deferred blocker and recording it (§7.1).
 
 **`ticket.get` `resolved_id`:** optional and adapter-owned: the canonical ID the adapter parsed the requested `id` to (for example `5` → `#5`). It may be present when `ticket` is `null` (missing issue, pull request) so core can name the canonical ID in not-found messages. Core treats it as opaque display text and never normalizes IDs itself; when it is absent, or the adapter answers `-32001`, core shows the ID as typed.
 
@@ -214,11 +228,11 @@ While watching (`watch.start` active), the adapter pushes JSON-RPC notifications
 - **`event.ticket_removed`**: `{ id: string, reason?: string }`
   - Emitted when a ticket is deleted, transferred, moved out of the tracker scope (reason `out_of_scope`, §1), or quarantined (e.g., malformed multi-state labels). Core handles every reason the same way. Applies the same `source = 'local'` protection and FK-pinned `closed` handling (preserving `updated_at`) as snapshot pruning.
 - **`event.diagnostic`**: `{ level: "info" | "warn" | "error", code: string, message: string }`
-  - Emitted for operational issues (malformed labels, stale reopen past timeline window, unassigned ready issues under `ready_assignee`, rate-limit cooldown entered/cleared). `ab-tickets-github` uses these codes (§5.5): `quarantined`, `reopen_undecidable`, `omitted`, `ready_unassigned`, `closed_state`, `poll_failed`, `snapshot_too_large` (warn; `poll_failed` is `error` for auth/configuration failures), `rate_limited` (warn) and `rate_limit_cleared` (info).
+  - Emitted for operational issues (malformed labels, stale reopen past timeline window, unassigned ready issues under `ready_assignee`, rate-limit cooldown entered/cleared). `ab-tickets-github` uses these codes (§5.5): `quarantined`, `reopen_undecidable`, `omitted`, `ready_unassigned`, `closed_state`, `poll_failed`, `snapshot_too_large` (warn; `poll_failed` is `error` for auth/configuration failures), `rate_limited` (warn) and `rate_limit_cleared` (info). `ab-tickets-linear` uses (§6.6): `poll_failed` (warn; `error` for auth/configuration failures), `omitted`, `ready_unassigned`, `snapshot_too_large` (warn), `rate_limited` (warn) and `rate_limit_cleared` (info).
 
 A notification that fails protocol decoding is logged as a watch protocol error and skipped; the session continues. The error names the event method and, when available, the ticket ID (`event.ticket_upserted` / `event.ticket_removed`) or the failing entry index and ID (`event.snapshot`; any undecodable entry rejects the whole snapshot). The quoted ID has control characters stripped and is capped at 120 characters; the rest of the message is the decoder's text and may quote other adapter-supplied strings. This decode step is separate from the mirror's semantic validation above (unknown `status`/`priority`/`kind`), which skips individual entries.
 
-Because push delivery is strictly decoupled from how events are discovered, a polling adapter (GitHub Issues today) and a future webhook/server-pushed adapter use the exact same protocol.
+Because push delivery is strictly decoupled from how events are discovered, a polling adapter (GitHub Issues and Linear today) and a future webhook/server-pushed adapter use the exact same protocol.
 
 ### 3.4 Process Lifecycle Modes
 
@@ -465,7 +479,7 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 
 The adapter advertises `capabilities.search = true` and searches with GitHub's Issue Search API (`GET /search/issues`). It makes one unconditional request per search, with no `sort`, so results come back in best-match order.
 
-**Query semantics.** The user's terms use [GitHub Issue Search syntax](https://docs.github.com/en/search-github/searching-on-github/searching-issues-and-pull-requests), not the local Board's literal-substring contract (§6). Plain words match the issue title, body and comments by default (GitHub's ranking and word matching, not substrings); they do **not** match labels, so use `label:needs-design` to find a labelled issue. Narrowing qualifiers (`label:`, `in:title`, `author:`, …) and negation (`-label:bug`) pass through, subject to the refusals below.
+**Query semantics.** The user's terms use [GitHub Issue Search syntax](https://docs.github.com/en/search-github/searching-on-github/searching-issues-and-pull-requests), not the local Board's literal-substring contract (§7). Plain words match the issue title, body and comments by default (GitHub's ranking and word matching, not substrings); they do **not** match labels, so use `label:needs-design` to find a labelled issue. Narrowing qualifiers (`label:`, `in:title`, `author:`, …) and negation (`-label:bug`) pass through, subject to the refusals below.
 
 **Query construction.** `is:issue repo:<owner>/<name>`, then `label:"<scope_label>"` when `scope_label` is set, then a status prefilter, then the user's terms verbatim. The status prefilter is only a coarse candidate superset:
 
@@ -499,7 +513,224 @@ Steps 1–3 run before any per-issue request, so a widened response never trigge
 
 ---
 
-## 6. CLI & TUI Surface
+## 6. First-Party Linear Adapter (`ab-tickets-linear`)
+
+`ab-tickets-linear` is a standalone Rust binary in this workspace (`crates/ab-tickets-linear`) implementing the §3 stdio NDJSON protocol against Linear's GraphQL API (`https://api.linear.app/graphql`), adapting proven semantics from Autobuild 1.x's Linear ticket source. It depends only on `ab-ticket-protocol` and a small GraphQL client of its own: it does **not** use `crates/ab-github` ([ADR 008](../decisions/008-ticket-adapters.md) §5). Its stdio server is a port of `ab-tickets-github`'s, so §5.5 "Generations, stop and shutdown" applies verbatim (one output lock, no event line after the `watch.stop` response, lost stdout exits `3`, `shutdown` / EOF waits at most 1 s, an oversized input line answers `-32700` and the session continues).
+
+**Capability set:** `initialize` advertises `watch`, `validate`, `priority`, `assignees`, `blockers`, `integration_tree`, `scope` and `search` as `true`. Not supported:
+- A `target_branch` other than `base_branch` is refused with `-32003` before any request; tickets project `target_branch: null`.
+
+**Configuration errors block operations.** Any configuration error (§2: bad `team_key` or `state_map` keys, a reserved `node` in `scope_label` / `create_labels` / `ready_labels`; §6.2: a `state_map` value naming no state, or two statuses on one state) makes every operation except `ticket.validate` fail with `-32002` before any write (static errors before any request). `ticket.validate` reports them.
+
+**Native states, no label machinery.** State, priority and assignee are native Linear fields, so none of §5.2's label mechanisms exist here: no state labels, no multi-state quarantine, no reopen timeline check, no heals, no `autobuild:` / `priority:` reservations.
+
+### 6.1 Team Resolution & Authentication
+- **Team:** `[tickets.linear].team_key` (§2), uppercased. Resolved once per process (`AbTeam`: `teams(filter: {key: {eq}})`) to the team id and its workflow states (`id`, `name`, `type`, `position`), then memoized.
+- **Credential:** `LINEAR_API_KEY` from the environment, sent as `Authorization: <key>` (Linear's personal-key convention; no `Bearer`). There is no OAuth and no fallback.
+- **Secrecy:** the key is never logged, echoed, or included in errors, diagnostics, stderr or `--help`. Error text carries only the sanitized GraphQL `message` and `extensions.code`, never a raw response body.
+- **`initialize` never fails on configuration or credential problems.** It records them: configuration errors are summarized in `InitializeResult.warnings` and answer `-32002` on every later call; a missing key answers `-32004`. `ticket.validate` reports all of them.
+- **Push sync** works as on GitHub (§5.1): the watch (§6.6) feeds the mirror under `ab up`; every returned ticket (list, get, search, create, update, block, unblock) is fully hydrated.
+- **Pointing at a mock:** `AB_LINEAR_API_URL` overrides the endpoint. Core strips `AB_*` from adapter children (§3), so inject it through the command: `command = ["env", "AB_LINEAR_API_URL=http://127.0.0.1:8080/graphql", "ab-tickets-linear"]`.
+- **`ticket.validate`** returns `{ok, errors, warnings}` (`ok = errors.is_empty()`), checking in order and skipping network checks once a prerequisite fails:
+  1. Configuration (§2) — errors.
+  2. `LINEAR_API_KEY` present — "export LINEAR_API_KEY (Linear → Settings → Security & access → Personal API keys)".
+  3. `viewer` — an invalid or revoked key is an error.
+  4. Team by key — not found or not accessible is an error.
+  5. `state_map` resolution (§6.2) — an unknown name or two statuses on one state is an error; an unresolvable `triage` is an error (create needs it); any other unresolvable status is a warning.
+  6. `scope_label` missing in the team or workspace — warning: no issue is in scope until the first `ab ticket create` creates it or it is added in Linear.
+  7. Each `ready_labels` entry missing — warning (ready labels are never auto-created).
+  8. The `node` label — spelled differently (`Node`) is an error ("rename it to exactly `node` in Linear"); missing is a warning ("created automatically on first use").
+  9. `ready_assignee` — `me` resolves to the viewer; a literal resolves by display name only. A literal that matches only a user's email is an error naming the fix ("`ready_assignee = "alice@example.com"` is an email; set it to the display name `alice`"); no match is an error. Then `create_assignee` (display name or email); no match is an error.
+- **Error codes:**
+
+  | Condition | Code |
+  |---|---|
+  | Missing key, HTTP `401`, `AUTHENTICATION_ERROR`, `FORBIDDEN` | `-32004` |
+  | Labels missing from a write's response (§6.4) | `-32004` |
+  | GraphQL `RATELIMITED` (HTTP `400`) or HTTP `429` | `-32005` with `retry_after_seconds` (rounded up) |
+  | Entity not found | `ticket.get`: `ticket: null` + `resolved_id`; writes: `-32001` |
+  | Other `INPUT_ERROR` / `BAD_USER_INPUT` on writes | `-32002` |
+  | Transport, `5xx`, decode, stalled cursor, page cap, `QUERY_COMPLEXITY` | `-32006` |
+
+### 6.2 IDs, Not-Found Semantics & State Mapping
+- **IDs:** canonical form is the Linear identifier `TEAM-n` with the key uppercased (e.g. `ENG-42`).
+  - `eng-42`, `ENG-42`, `42`, `042` and `ENG-042` all normalize to `ENG-42` (leading zeros stripped; a bare number takes the configured team).
+  - `0`, `ENG-0`, empty input, non-digit numbers and anything not `<alnum key>-<digits>` or `<digits>` answer `-32002`.
+  - Another team's identifier (`OPS-7`) parses as **foreign**: valid only as a relation reference (§6.5).
+  - Issues are read with `issue(id:)`: by identifier for user input, by UUID for watch re-reads (stable across team moves). Linear's `INPUT_ERROR` "Entity not found" means not found.
+- **`ticket.get`:**
+
+  | Case | Answer |
+  |---|---|
+  | Our team, found | `{ ticket, resolved_id: "ENG-42" }` |
+  | Our team, missing or trashed | `{ ticket: null, resolved_id: "ENG-42", diagnostics: [] }`, so `ab ticket show 42` prints `ticket not found: ENG-42` |
+  | Our team, archived in an open state (§6.3) | `{ ticket: null, resolved_id: "ENG-42", diagnostics: ["ENG-42 is archived in Linear"] }` |
+  | Out of scope (`scope_label` set, label missing) | `-32001` |
+  | Foreign team (`OPS-7`) | `-32001`, "OPS-7 belongs to team OPS; this install manages ENG" |
+
+- **Writes** (`ticket.update`, `add_blocker`, `remove_blocker`) on a target that is missing, trashed, archived-open, out of scope or foreign answer `-32001` before anything is written.
+- **State mapping:** every Linear workflow state has a `type`. By default each canonical status maps to one type:
+
+  | Canonical | Linear state type |
+  |---|---|
+  | `triage` | `triage` |
+  | `icebox` | `backlog` |
+  | `ready` | `unstarted` |
+  | `in_progress` | `started` |
+  | `done` | `completed` |
+  | `closed` | `canceled` |
+
+  - **Writes** go to the lowest-`position` state of the target type.
+  - **Reads** map every state by its type, so `In Review` (started) reads `in_progress` and `Duplicate` (canceled) reads `closed`.
+  - **`[tickets.linear].state_map`** overrides per status: the value is a state name (case-insensitive) or, when no state has that name, a type name (its lowest-position state). An entry sets the write target and claims that state for reads; every other state still reads by type. A value naming no state, or two statuses resolving to one state, is a configuration error.
+  - **Triage-less team** (no `triage`-type state and no `state_map.triage`): `triage` uses the `backlog` type in both directions, and `icebox` has no default.
+  - **Unresolvable statuses never panic.** Resolution is a pure function over the team's states yielding at most one state per status. A write to an unresolvable status is refused in the validation phase with `-32002` ("map `[tickets.linear].state_map.<status>` to a state"); `ticket.validate` reports it (§6.1 step 5). Reads always succeed, since every state has a type. This also covers a team with neither triage nor backlog states.
+- **Listing:** `ticket.list` pages `issues(filter: {team, …}, first: 25, after)` (`AbIssueList`), with the scope filter (§6.4) and the archive rule (§6.3). More than 200 pages (5,000 issues) or a cursor that does not advance is `-32006`, never a partial list. An issue whose labels or relations were truncated (`hasNextPage`) is completed with follow-up reads before it is projected.
+
+### 6.3 Archived & Trashed Issues
+One shared classifier, `classify(issue) → Live(status) | Gone(reason)`, serves get, list, search, writes and both watch poll kinds, so they never disagree or flip-flop.
+
+| Issue | get | list / search | watch | writes |
+|---|---|---|---|---|
+| `trashed: true` | not found | dropped | removed `deleted` | `-32001` |
+| Archived (`archivedAt` set, not trashed) in an open type (`triage` / `backlog` / `unstarted` / `started`) | not found + "archived in Linear" diagnostic | dropped | removed `archived` | `-32001` |
+| Archived in `completed` / `canceled` | `done` / `closed` | projected | projected | normal |
+
+- Archived-open issues stay unresolved as blockers. Unarchiving one in Linear brings it back on the next poll.
+- Linear auto-archives closed issues, so archived `done` / `closed` issues stay visible as history.
+- **`ticket.list` source:** open listings (no `status`, or an open status, without `include_closed`) send `includeArchived: false`. `include_closed: true`, or `status` `done` / `closed`, send `includeArchived: true` and drop trashed and archived-open issues client-side, so `ab ticket list --all`, `--status done|closed` and `ab ticket export --all` include auto-archived closed issues.
+
+### 6.4 Labels, Exact `node` & Scope
+- **Visible `labels`** exclude the exact `node` label and the `scope_label` (case-insensitive). A `Node` / `NODE` label is visible and never means `kind: node`.
+- **Lookup** (`AbLabels`) is case-insensitive and restricted to **our team's labels plus workspace labels** (`or: [{team: {id: {eq: <team>}}}, {team: {null: true}}]`), so other teams' labels never match. A team label wins over a workspace label. Label groups are never applied.
+- **Missing labels** (user labels, `create_labels`, the scope label, `node`) are created on demand as **team** labels (`issueLabelCreate({name, teamId})`). A duplicate-name failure counts as success only if a re-read finds the label.
+- **Label writes are incremental:** `issueUpdate(input: {addedLabelIds, removedLabelIds})`, never a full `labelIds` replacement, so concurrent label writers and the scope label are never clobbered. Labels are sent only when they must change; a title-only edit sends none.
+- **Verification:** every write that sends labels checks the returned issue carries every added label and no removed one; a dropped label is `-32004`.
+- **`create_labels`:** `ticket.create` applies `labels ∪ create_labels` (deduplicated case-insensitively), plus the `scope_label` when set.
+- **Reserved name:** raw label writes, `create_labels`, `ready_labels` and `scope_label` naming `node` in any case are refused (`-32002` on writes, "set --kind node (or work) instead"; configuration error in config). Linear label names are unique case-insensitively, so a user label `Node` would collide with the managed one.
+- **`node` is exact-spelling** (as on GitHub, §5.3). Before writing `kind: node`, the validation phase looks the label up case-insensitively; one spelled differently is refused with `-32002` ("rename it to exactly `node` in Linear"). A missing label is created in the write phase, and a duplicate-name race re-reads and again requires the exact spelling.
+- **Scope filter:** with `scope_label` set, listings filter server-side (`labels: {some: {name: {eqIgnoreCase: <scope>}}}`); `ticket.get`, writes and watch re-reads treat an issue without the label as out of scope (§1).
+- **The scope label is managed:** applied on create, never in `removedLabelIds`, hidden from visible `labels`, and dropped as redundant when named in explicit `labels`.
+- **Scope during writes** follows §5.3's precedence. The target must be in scope before anything is written (`-32001`). After that, every issue payload a mutation returns is checked before any further write, hydration or result:
+
+  | Response labels | Verdict |
+  |---|---|
+  | Every added label present, no removed label present, scope label present | pass |
+  | **Empty**, when the write expected labels | dropped labels, `-32004` |
+  | **Non-empty**, and only the scope label is missing | observed scope loss, `-32001` |
+  | The scope label was the only expected label | indistinguishable; reported as dropped labels `-32004` (a permissions problem is never misreported as a scope change; the watch converges) |
+
+  - Writes that send no labels (title, body, state, assignee, parent) still check the scope label on their response.
+  - A scope loss after the first write is an execution failure whose message names what was done (§6.5).
+
+### 6.5 Priority, Assignees, Blockers & Integration Tree
+- **Priority (`priority: true`)**, native field:
+
+  | Linear | Canonical (read) | Write |
+  |---|---|---|
+  | `1` Urgent | `urgent` | `urgent` → `1` |
+  | `2` High | `high` | `high` → `2` |
+  | `3` Medium, `0` No priority | `normal` | `normal` → `3`, unless the issue is already `0` or `3` (no churn) |
+  | `4` Low | `low` | `low` → `4` |
+
+  A create without `priority` sends none, so Linear's default applies.
+- **Assignees (`assignees: true`):** the handle is the Linear user's **display name** (unique per workspace), compared case-insensitively.
+  - Read: `assignees = [assignee.displayName]`, or `[]`.
+  - Write inputs (`--assignee`, `create_assignee`) accept a display name or an email, resolved with `users(filter: {or: [{displayName: {eqIgnoreCase}}, {email: {eqIgnoreCase}}]})`. An unknown user is `-32002`.
+  - Linear issues have **one** assignee: more than one in a write is `-32002` ("Linear issues have a single assignee"); `[]` clears it.
+  - `me` resolves to `viewer.displayName`, memoized per process. `InitializeResult.authenticated_user` carries it only when `ready_assignee = "me"` (§3.1).
+  - `ready_assignee` is `me` or a display name, never an email (§2): core matches it literally against `assignees`.
+  - On `ticket.create`, `create_assignee` applies when no `assignees` are given.
+  - When `ready_assignee` is configured, `ticket.list` with `status: ready` returns only issues assigned to that user (client-side, case-insensitive); unfiltered listings stay complete for the mirror. Listings that cover `ready` add the bounded `ready but unassigned` diagnostic as on GitHub (§5.4).
+- **Blockers (`blockers: true`):** native `blocks` relations.
+  - B blocks X ⇔ X has an `inverseRelations` node with `type == "blocks"` whose `issue` is B. Other relation types are ignored.
+  - Add: `issueRelationCreate({issueId: B, relatedIssueId: X, type: blocks})`. An existing edge is a no-op.
+  - Remove: find the relation id, then `issueRelationDelete(id)`. An absent edge, or a not-found delete, is a no-op.
+  - Resolved ⇔ the blocker's state type is `completed` (archived or not). `canceled` never resolves (§1); neither does an archived-open blocker.
+  - Cross-team (`OPS-7`) and out-of-scope blockers can be read **and** written: one workspace is one tracker, and the relation lives on our issue. They resolve by their own state type; `state_map` applies only to our team.
+  - Canonical order: our team by number, then others by `(team key, number)`; `unresolved_blockers` keeps the same relative order.
+  - Truncated relations (`hasNextPage`) are fetched in full (`AbIssueRelations`) before projecting. Blockers are never partial.
+- **Integration Tree (`integration_tree: true`):**
+  - `kind = "node"` ⇔ the issue carries a label named exactly `node` (§6.4).
+  - `parent_id` = the Linear `parent` when it is in **our team** and carries the exact `node` label, whether or not it carries `scope_label` (§1, "Relations may cross scope"). A cross-team parent reads `null` with no extra request; a same-team non-node parent is plain Linear grouping and reads `null`.
+  - Write with `issueUpdate(parentId)`; clear with `parentId: null`. An out-of-scope same-team node parent can be set and cleared.
+  - Writes validate before mutating:
+    - the target parent exists, is in our team and has exact `node` ("promote it first"); a cross-team `--parent` is `-32002` ("cross-team parents must be set in Linear");
+    - no self-parenting and no cycle: an ancestor walk of at most 10 hops with a visited set; a cross-team ancestor ends the walk;
+    - an issue already under a cross-team or non-node parent is refused ("remove it there first"); re-setting the current parent is a no-op;
+    - a `node` with children cannot be demoted to `work` (the only place children are queried, `AbIssueChildren`).
+  - Clearing the parent removes only a same-team node parent; anything else already reads `null` and is a no-op.
+- **Relation reference policy:**
+
+  | Reference | Create relation | Read | Remove |
+  |---|---|---|---|
+  | Our team (`ENG-n`, `n`) | allowed | `ENG-n` | allowed |
+  | Other team (`OPS-n`) | blockers: allowed; parents: `-32002` | `OPS-n` blocker (resolved by its own state type); parent → `null` | blockers: allowed; parents: no-op |
+
+- **Write phases and failure semantics** follow §5.4:
+  - A **validation phase** of pure checks and reads (state resolution, label inspection, assignee lookup, blocker and parent targets, tree walks) makes every refusal (`-32001` / `-32002` / `-32003`) before any write.
+  - The **write phase** creates any missing labels first, then runs the issue mutations (`issueCreate` / `issueUpdate`, relation writes, the staged ready move) in a fixed order. Updates send only changed fields.
+  - **Staged create** is needed only for a `ready` create with `blocked_by`: `issueCreate` in the triage-equivalent state (already carrying `parentId`, which `IssueCreateInput` accepts), then attach the blockers, then move to the ready state, so no watcher sees it ready and unblocked. A `ready` create with only a parent is a single `issueCreate`.
+  - Failures after the first write are **execution failures**: earlier writes stay applied, the error keeps its mapped code, and the message names what was done (`ENG-42 (url) was created and left in triage, but attaching blocker ENG-7 failed: …`). After relation writes the issue is re-read, and a hydration failure fails the whole call, so core never mirrors a partially hydrated ticket.
+
+### 6.6 Polling & Rate Limits (`watch.start`)
+
+`watch.start` runs the same configuration/credential gate as every request (failures return `-32002` / `-32004`, and core retries with backoff), then starts a worker thread polling every `poll_interval_seconds`. Linear has no conditional requests, so re-reading the full listing every poll would spend rate limit for nothing; the watch is a **hybrid**:
+
+- **Full reconcile poll:** the first poll, every 10th poll, **and** every poll until a clean `event.snapshot` has been sent and the high-water mark (`hwm`) is seeded.
+  - Lists open in-scope team issues (state type not `completed` / `canceled`, `includeArchived: false`), hydrates them like `ticket.list` (shared code) and diffs against the last committed projection.
+  - The first poll with no transient omissions sends `event.snapshot`; over 64 MiB it falls back to per-ticket upserts plus `snapshot_too_large` (§5.5).
+  - **Departures:** a projected ticket missing from the listing is re-read with `issue(id: <uuid>)` and classified in this order:
+    1. not found or trashed → removed `deleted`;
+    2. archived in an open state → removed `archived`;
+    3. team changed → removed `transferred`;
+    4. lost `scope_label` → removed `out_of_scope`;
+    5. `completed` / `canceled` → one terminal upsert as `done` / `closed`, then dropped from the projection;
+    6. still open (listing lag) → carried forward; a transient read failure → carried forward with an `omitted` diagnostic.
+
+    Scope and team are checked before open/closed, as on GitHub (§5.5), so an issue that left the team or the scope before closing is removed rather than upserted as terminal.
+- **`hwm` seeding:** the `Date` header of the full poll's first response (server time, captured before the listing) minus 5 s. An empty listing still seeds it. A missing or unparseable header leaves it unseeded and the next poll is full again; the local clock is never used.
+- **Delta polls** in between:
+  - `issues(filter: {team, updatedAt: {gte: hwm − 5s}}, includeArchived: true, first: 25)`, paged, with **no** scope filter so label loss is seen.
+  - Each hit goes through §6.3's classifier: live and in scope → upsert if changed; terminal → terminal upsert if projected; gone → removal if projected; out of scope → `out_of_scope` removal if projected.
+  - Projected tickets whose `blocked_by` or `parent_id` name a changed issue are re-hydrated, so `blockers_resolved` flips within one delta poll.
+  - `hwm = max(hwm, max updatedAt seen)`, all server time. Cross-team blocker changes converge by the next full reconcile.
+- **`ready_unassigned`** is computed over the watch's full draft projection on both poll kinds, so it stays stable and edge-triggered.
+- **Transactional, per generation, deduplicated** exactly as §5.5: a poll builds a draft and commits it at the end; a rate limit, auth failure or cancellation discards it. Diagnostics are deduplicated by `(code, message)` against the previous committed poll. Projection, `hwm`, poll counter and snapshot flag live in process memory per watch generation, so each `watch.start` begins with a full poll.
+- **Rate limits:** GraphQL `extensions.code == "RATELIMITED"` (HTTP `400`) or HTTP `429`. The cooldown ends at the max of `X-RateLimit-Requests-Reset` / `X-RateLimit-Complexity-Reset` (epoch ms) present, else after 60 s. While it is active a poll sends nothing. Diagnostics are edge-detected: `rate_limited` (warn, `paused until <epoch seconds>`) when the cooldown opens or extends, `rate_limit_cleared` (info) when it ends.
+- **Bounded backoff:** after `n` consecutive transient `poll_failed` polls the next delay is `min(interval × 2^n, max(interval, 300 s))`; a successful poll resets it. Auth and configuration failures are `poll_failed` at `error` level.
+- **Diagnostic codes:** `poll_failed`, `omitted`, `ready_unassigned`, `snapshot_too_large`, `rate_limited`, `rate_limit_cleared`.
+- **Testing seams** (not user settings; core strips `AB_*`, so inject through an `env` wrapper in `[tickets].command`):
+  - `AB_LINEAR_API_URL` overrides `https://api.linear.app/graphql`.
+  - `AB_LINEAR_POLL_INTERVAL_MS` overrides the interval (milliseconds, at least 50).
+
+### 6.7 Query Complexity Budget
+Linear rejects any query scoring over **10,000** complexity points. Every `ab-tickets-linear` query stays within **8,000**.
+- **Cost model** (Linear's): 0.1 per scalar, 1 per object, `1 + first × node cost` per connection; an omitted `first` counts as 50, so every connection passes it explicitly.
+- **Shapes:**
+  - Outer pages are `first: 25`; nested `labels(first: 20)` and `inverseRelations(first: 20)`, with `hasNextPage` follow-ups (`AbIssueLabels`, `AbIssueRelations`, `first: 100`).
+  - `parent` is narrowed to `parent { id identifier team { key } labels(filter: {name: {eq: "node"}}, first: 1) { nodes { name } } }`; the exact name is re-checked client-side.
+  - `children` appears only in the demotion check (`AbIssueChildren`, `children(first: 1)`).
+  - One shared `IssueFields` fragment (≈ 131 points per issue). `searchIssues` returns `IssueSearchPayload { nodes: [IssueSearchResult!]! }`, a distinct type, so search uses a matching `IssueSearchFields` fragment decoded into the same model.
+- **Worst cases:** a listing, delta or search page ≈ 3,280 points (25 × fragment); a single issue read or mutation ≈ 131–133; `AbIssueRelations` ≈ 463; `AbTeam` ≈ 144; `AbLabels` ≈ 101.
+- **Enforcement:** a unit test estimates every query constant at maximum variables and asserts ≤ 8,000, and both mock servers refuse an over-budget query with a Linear-shaped `QUERY_COMPLEXITY` error. A real `QUERY_COMPLEXITY` from Linear is `-32006` with a sanitized message, so a miss is loud, not silent.
+
+### 6.8 Distribution
+- `ab-tickets-linear` is built, packaged and resolved exactly like `ab-tickets-github` (§5.6): a `default-members` entry, shipped in every release archive and every `@defrex/autobuild-<platform>` npm package (`bin/ab-tickets-linear`, mode `0755`), found next to `ab` first, then on `PATH`.
+- `cargo install --git` and `cargo binstall` deliver only `ab` ([ADR 007](../decisions/007-distribution.md) known gap).
+- `ab-tickets-linear --version` (or `-V`) prints `ab-tickets-linear <version>` and `--help` (or `-h`) prints usage to stdout, both exiting `0`; any other argument (or more than one) prints usage to stderr and exits `2`. With no arguments it serves the protocol on stdio.
+
+### 6.9 Search (`ticket.search`)
+The adapter advertises `capabilities.search = true` and uses Linear's native full-text search, `searchIssues(term:, filter:, first: 25, after:, includeArchived: true)`. Query semantics are Linear's (§3.2).
+- **Filter:** our team, the scope label when set, and the exact state ids for `status` when set (native states mean no over-fetch).
+- **Paging:** pages of 25 until `limit` survivors are collected, results run out, or `ceil(limit / 25) + 1` pages have been read (at most 5 for `limit = 100`). Each page stays within the complexity budget (§6.7).
+- **Post-filters** (correctness never depends on Linear's filter): drop other teams, out-of-scope, trashed and archived-open issues (§6.3), and any whose canonical status does not match `status`.
+- Linear's rank order is kept; results are truncated to `limit` (clamped to 1–100).
+- An empty query is `-32002`. A rate limit is `-32005` with `retry_after_seconds`.
+
+---
+
+## 7. CLI & TUI Surface
 
 - **CLI (`ab ticket`):**
   - `ab ticket create <title> [--body <text> | --body-file <path>] [--status triage|icebox|ready|...] [--target <branch>] [--label <l>...] [--priority urgent|high|normal|low] [--assignee <u>...] [--kind work|node] [--parent <id>] [--blocked-by <id>...]` (`--priority` and `--kind` are optional and omitted on the wire unless explicitly provided, defaulting locally to `normal` / `work` so plain creation succeeds against adapters declaring `priority: false` or `integration_tree: false`)
@@ -507,8 +738,8 @@ Steps 1–3 run before any per-issue request, so a widened response never trigge
   - `ab ticket search <query> [--status <status>] [--limit 1..100]` searches tickets for duplicates or related work across **every status** (including `done`/`closed`) unless `--status` is passed; `--limit` defaults to 30. Human output uses the `ab ticket list` line format, and `--json` prints the same `{"tickets": [...], "diagnostics": [...]}` envelope.
     - **Query semantics are adapter-defined** (§3.2); plain words work everywhere.
     - **Local source:** every whitespace-separated term must match the ticket's id, title, body or one of its labels (terms ANDed, fields ORed) as a case-insensitive substring. SQLite folds ASCII case only, and `%` / `_` / `\` match literally. Results are most recently updated first.
-    - **External sources:** `ticket.search` (§3.2), in the adapter's order. Results are mirrored like `ab ticket list` (a read write-through that never posts to `#intake`). An adapter without `capabilities.search` gets the actionable error in §3.1. The GitHub adapter takes GitHub Issue Search syntax, where plain words match title, body and comments and labels need `label:<name>` (§5.7).
-  - `ab ticket show <id>` (displays status, priority, labels, assignees, blockers, kind/parent, external URL, and body). A missing ticket exits nonzero with `ticket not found: <id>`, naming the adapter's `resolved_id` when it supplies one (e.g. `#999` for `ab ticket show 999`).
+    - **External sources:** `ticket.search` (§3.2), in the adapter's order. Results are mirrored like `ab ticket list` (a read write-through that never posts to `#intake`). An adapter without `capabilities.search` gets the actionable error in §3.1. The GitHub adapter takes GitHub Issue Search syntax, where plain words match title, body and comments and labels need `label:<name>` (§5.7); the Linear adapter uses Linear's full-text search (§6.9).
+  - `ab ticket show <id>` (displays status, priority, labels, assignees, blockers, kind/parent, external URL, and body). A missing ticket exits nonzero with `ticket not found: <id>`, naming the adapter's `resolved_id` when it supplies one (e.g. `#999` for `ab ticket show 999`, `ENG-999` on Linear).
   - **Adapter diagnostics:** `ticket.list` / `ticket.search` / `ticket.get` `diagnostics` are always printed to stderr, one `warning: ticket adapter: <text>` line each, before any stdout, in both human and `--json` modes. Control characters are stripped for the terminal; text is not truncated. (Diagnostics from create/update/block/unblock and `ab build start` are not yet surfaced.)
   - **`--json` shapes:** these commands print an envelope that carries the raw diagnostics:
     - `ab ticket list --json` / `ab ticket search <query> --json` → `{"tickets": [Ticket, ...], "diagnostics": [string, ...]}`
@@ -519,13 +750,13 @@ Steps 1–3 run before any per-issue request, so a widened response never trigge
   - `ab ticket update <id> [--title ...] [--body ... | --body-file <path>] [--status ...] [--target ...] [--labels <csv>] [--priority ...] [--assignees <csv>] [--kind work|node] [--parent <id> | --clear-parent]`
   - `ab ticket block <id> --by <blocker_id>` / `ab ticket unblock <id> --by <blocker_id>`
   - `ab ticket validate` (and `ab doctor`, [ADR 022](../decisions/022-agent-driven-init-and-doctor.md)): invokes `ticket.validate` on the configured adapter and prints actionable errors/warnings.
-  - **Portable export & import (§6.1):** `ab ticket export <dir> [--status <s,...> | --all] [--force]` and `ab ticket import <dir> [--status <s,...>] [--dry-run] [--map-file <path>]`; both take the global `--json`.
+  - **Portable export & import (§7.1):** `ab ticket export <dir> [--status <s,...> | --all] [--force]` and `ab ticket import <dir> [--status <s,...>] [--dry-run] [--map-file <path>]`; both take the global `--json`.
 - **Native TUI (`src/tui/`):**
   - Top header pipeline counts remain `<N> active · <M> queued · <K> triage` (excluding `icebox` from `triage` and `queued` so parked work never looks urgent).
 
-### 6.1 Portable Export & Import (`ab ticket export` / `ab ticket import`)
+### 7.1 Portable Export & Import (`ab ticket export` / `ab ticket import`)
 
-Nominal upgrades that stay on the same ticket provider (e.g. Autobuild 1.x GitHub Issues → 2.0 GitHub Issues, using the aligned default `scope_label = "autobuild"`) require **no** ticket export or import: Autobuild 2.0 reads the existing tracker directly. Export and import exist for switching ticket providers (e.g. `local` ↔ `github` ↔ `command`) and for migrating off retired 1.x stores (`source = "file"`, `source = "hosted"`, or 1.x `ab ticket export` archives):
+Nominal upgrades that stay on the same ticket provider (e.g. Autobuild 1.x GitHub Issues → 2.0 GitHub Issues, using the aligned default `scope_label = "autobuild"`, or 1.x Linear → 2.0 Linear, which reads the same team) require **no** ticket export or import: Autobuild 2.0 reads the existing tracker directly. Export and import exist for switching ticket providers (e.g. `local` ↔ `github` ↔ `linear` ↔ `command`) and for migrating off retired 1.x stores (`source = "file"`, `source = "hosted"`, or 1.x `ab ticket export` archives):
 
 - **`ab ticket export <dir> [--status <s,...> | --all] [--force]`:**
   - Reads tickets from the configured `[tickets].source` and writes a portable, human-readable bundle into `<dir>`.
