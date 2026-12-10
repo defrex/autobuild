@@ -953,11 +953,14 @@ impl Gate {
     }
 }
 
+/// An operation name and its gate.
+type GateEntry = (String, Arc<Gate>);
+
 /// A shared mock.
 #[derive(Clone, Default)]
 pub struct MockLinear {
     pub state: Arc<Mutex<State>>,
-    gates: Arc<Mutex<Vec<(String, Arc<Gate>)>>>,
+    gates: Arc<Mutex<Vec<GateEntry>>>,
     /// (requesting thread name, operation), in arrival order.
     pub threads: Arc<Mutex<Vec<(String, String)>>>,
 }
