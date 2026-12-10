@@ -97,6 +97,8 @@ jobs:
             IS_PRERELEASE="true"
             if [[ "${VERSION}" == *-beta || "${VERSION}" == *-beta.* ]]; then
               NPM_TAG="beta"
+            elif [[ "${VERSION}" == *-alpha || "${VERSION}" == *-alpha.* ]]; then
+              NPM_TAG="alpha"
             else
               NPM_TAG="next"
             fi

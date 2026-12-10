@@ -1,0 +1,625 @@
+name: Alpha Release
+
+on:
+  push:
+    branches:
+      - "main"
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "skills/**"
+      - "npm/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "LICENSE"
+      - "scripts/release.mjs"
+      - "scripts/stage-npm-packages.mjs"
+      - ".github/workflows/alpha-release.yml"
+  workflow_dispatch:
+    inputs:
+      skip_debounce:
+        description: "Skip the 5-minute debounce wait and release immediately"
+        type: boolean
+        default: true
+        required: true
+      dry_run:
+        description: "Build and package without creating a GitHub Release or publishing to npm"
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+# At most one alpha release runs at a time, and at most one newer run sits queued
+# behind it (GitHub automatically replaces older queued runs on subsequent pushes).
+# Never cancel mid-build or mid-publish; instead, the debounce step in `prepare`
+# yields cleanly whenever a newer run is queued behind it.
+concurrency:
+  group: alpha-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Debounce and prepare alpha metadata
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      npm_tag: ${{ steps.meta.outputs.npm_tag }}
+      prev_alpha_tag: ${{ steps.meta.outputs.prev_alpha_tag }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - name: Debounce rapid pushes to main
+        id: debounce
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          SKIP_DEBOUNCE: ${{ inputs.skip_debounce }}
+          DEBOUNCE_SECONDS: "300"
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${SKIP_DEBOUNCE}" == "true" ]]; then
+            echo "Manual dispatch with skip_debounce=true; skipping debounce wait."
+            echo "yielded=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          has_newer_run() {
+            local newer_id
+            newer_id="$(gh api \
+              "/repos/${GH_REPO}/actions/workflows/alpha-release.yml/runs?branch=main&per_page=10" \
+              --jq "[.workflow_runs[] | select(.id > (${RUN_ID} | tonumber) and (.status == \"queued\" or .status == \"waiting\" or .status == \"pending\" or .status == \"in_progress\"))][0].id // empty" \
+              2>/dev/null || true)"
+            if [[ -n "${newer_id}" ]]; then
+              echo "${newer_id}"
+              return 0
+            fi
+            return 1
+          }
+
+          CREATED_AT="$(gh api "/repos/${GH_REPO}/actions/runs/${RUN_ID}" --jq '.created_at' 2>/dev/null || true)"
+          NOW_EPOCH="$(date -u +%s)"
+          if [[ -n "${CREATED_AT}" ]]; then
+            CREATED_EPOCH="$(date -u -d "${CREATED_AT}" +%s 2>/dev/null || echo "${NOW_EPOCH}")"
+          else
+            CREATED_EPOCH="${NOW_EPOCH}"
+          fi
+          DEADLINE=$((CREATED_EPOCH + DEBOUNCE_SECONDS))
+
+          echo "Run ${RUN_ID} created at ${CREATED_AT:-now}; waiting until quiet through $(date -u -d "@${DEADLINE}" +%Y-%m-%dT%H:%M:%SZ)..."
+
+          while true; do
+            if NEWER_ID="$(has_newer_run)"; then
+              echo "Newer alpha release run ${NEWER_ID} is already queued; yielding so it builds the newer commit."
+              echo "yielded=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+
+            NOW_EPOCH="$(date -u +%s)"
+            REMAINING=$((DEADLINE - NOW_EPOCH))
+            if (( REMAINING <= 0 )); then
+              break
+            fi
+            SLEEP_FOR=$((REMAINING < 20 ? REMAINING : 20))
+            sleep "${SLEEP_FOR}"
+          done
+
+          if NEWER_ID="$(has_newer_run)"; then
+            echo "Newer alpha release run ${NEWER_ID} arrived at end of debounce window; yielding."
+            echo "yielded=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "Debounce window elapsed with no newer queued run; proceeding."
+          echo "yielded=false" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout repository
+        if: ${{ steps.debounce.outputs.yielded != 'true' }}
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        if: ${{ steps.debounce.outputs.yielded != 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve alpha version and release eligibility
+        id: meta
+        env:
+          YIELDED: ${{ steps.debounce.outputs.yielded }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${YIELDED}" == "true" ]]; then
+            {
+              echo "should_release=false"
+              echo "version="
+              echo "tag="
+              echo "npm_tag=alpha"
+              echo "prev_alpha_tag="
+              echo "dry_run=true"
+            } >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          DRY_RUN="false"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${INPUT_DRY_RUN}" == "true" ]]; then
+            DRY_RUN="true"
+          fi
+
+          git fetch --tags --force origin
+
+          PREV_ALPHA_TAG="$(git tag --merged HEAD -l 'v*-alpha.*' --sort=-v:refname | head -n 1 || true)"
+
+          if [[ "${DRY_RUN}" != "true" && -n "$(git tag --points-at HEAD 'v*-alpha.*')" ]]; then
+            echo "HEAD already has an alpha tag ($(git tag --points-at HEAD 'v*-alpha.*' | tr '\n' ' ')); skipping."
+            {
+              echo "should_release=false"
+              echo "version="
+              echo "tag="
+              echo "npm_tag=alpha"
+              echo "prev_alpha_tag=${PREV_ALPHA_TAG}"
+              echo "dry_run=${DRY_RUN}"
+            } >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [[ "${EVENT_NAME}" == "push" && -n "${PREV_ALPHA_TAG}" ]]; then
+            CHANGED_FILES="$(git log --first-parent --invert-grep --grep='^release: ' --name-only --pretty=format: "${PREV_ALPHA_TAG}..HEAD" -- \
+              src crates skills npm Cargo.toml Cargo.lock LICENSE scripts/release.mjs scripts/stage-npm-packages.mjs .github/workflows/alpha-release.yml \
+              | sed '/^$/d' | sort -u || true)"
+            if [[ -z "${CHANGED_FILES}" ]]; then
+              echo "No releasable non-release commits since ${PREV_ALPHA_TAG}; skipping alpha release."
+              {
+                echo "should_release=false"
+                echo "version="
+                echo "tag="
+                echo "npm_tag=alpha"
+                echo "prev_alpha_tag=${PREV_ALPHA_TAG}"
+                echo "dry_run=${DRY_RUN}"
+              } >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+
+          VERSION="$(node scripts/release.mjs --next-alpha-version --check-npm)"
+          TAG="v${VERSION}"
+
+          {
+            echo "should_release=true"
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "npm_tag=alpha"
+            echo "prev_alpha_tag=${PREV_ALPHA_TAG}"
+            echo "dry_run=${DRY_RUN}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved alpha release metadata: version=${VERSION}, tag=${TAG}, prev_alpha_tag=${PREV_ALPHA_TAG:-<none>}, dry_run=${DRY_RUN}"
+
+  build-binary:
+    name: Build alpha binary (${{ matrix.target }})
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+            kind: darwin-arm64
+          - target: x86_64-apple-darwin
+            os: macos-15
+            kind: darwin-x64
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            kind: linux-musl
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            kind: linux-musl
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Stamp ephemeral alpha version
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          node scripts/release.mjs --stamp-version "${VERSION}"
+          node scripts/release.mjs --verify-tag "${TAG}"
+
+      - name: Install musl-tools
+        if: ${{ matrix.kind == 'linux-musl' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          case "${TARGET}" in
+            aarch64-apple-darwin|x86_64-apple-darwin)
+              export MACOSX_DEPLOYMENT_TARGET=11.0
+              ;;
+            x86_64-unknown-linux-musl)
+              export CC_x86_64_unknown_linux_musl=musl-gcc
+              ;;
+            aarch64-unknown-linux-musl)
+              export CC_aarch64_unknown_linux_musl=musl-gcc
+              ;;
+          esac
+          cargo build --release --locked --target "${TARGET}"
+
+      - name: Verify built binary
+        env:
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          READELF_OUT="$(mktemp)"
+          trap 'rm -f "${READELF_OUT}"' EXIT
+          for BIN_NAME in ab ab-tickets-github ab-forge-github; do
+            BIN="target/${TARGET}/release/${BIN_NAME}"
+            test -x "${BIN}"
+
+            if [[ "${KIND}" == "darwin-arm64" ]]; then
+              OUT="$("${BIN}" --version)"
+              echo "${OUT}"
+              if [[ "${BIN_NAME}" == "ab" ]]; then
+                test "${OUT}" = "ab ${VERSION}"
+              fi
+            elif [[ "${KIND}" == "darwin-x64" ]]; then
+              ARCHS="$(lipo -archs "${BIN}")"
+              echo "Built macOS architectures for ${BIN_NAME}: ${ARCHS}"
+              printf '%s\n' "${ARCHS}" | grep -qw x86_64
+            elif [[ "${KIND}" == "linux-musl" ]]; then
+              readelf -l "${BIN}" > "${READELF_OUT}"
+              if grep -q INTERP "${READELF_OUT}"; then
+                echo "Error: expected static musl ${BIN_NAME} without PT_INTERP" >&2
+                cat "${READELF_OUT}" >&2
+                exit 1
+              fi
+              OUT="$("${BIN}" --version)"
+              echo "${OUT}"
+              if [[ "${BIN_NAME}" == "ab" ]]; then
+                test "${OUT}" = "ab ${VERSION}"
+              fi
+            fi
+          done
+
+      - name: Package release tarball
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${STAGE_DIR}"' EXIT
+          mkdir -p dist
+          for BIN_NAME in ab ab-tickets-github ab-forge-github; do
+            cp "target/${TARGET}/release/${BIN_NAME}" "${STAGE_DIR}/${BIN_NAME}"
+            chmod 0755 "${STAGE_DIR}/${BIN_NAME}"
+          done
+          tar -C "${STAGE_DIR}" -czf "dist/autobuild-v${VERSION}-${TARGET}.tar.gz" ab ab-tickets-github ab-forge-github
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tarball-${{ matrix.target }}
+          path: dist/autobuild-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Create Alpha GitHub Release
+    needs: [prepare, build-binary]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-tarball-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify tarballs and generate SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for target in \
+            aarch64-apple-darwin \
+            x86_64-apple-darwin \
+            x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-musl; do
+            tarball="autobuild-v${VERSION}-${target}.tar.gz"
+            if [[ ! -f "${tarball}" ]]; then
+              echo "Error: missing expected tarball ${tarball}" >&2
+              exit 1
+            fi
+          done
+          LC_ALL=C sha256sum autobuild-v"${VERSION}"-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload release-assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+          if-no-files-found: error
+
+      - name: Publish Alpha GitHub Release
+        if: ${{ needs.prepare.outputs.dry_run == 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NPM_TAG: ${{ needs.prepare.outputs.npm_tag }}
+          PREV_ALPHA_TAG: ${{ needs.prepare.outputs.prev_alpha_tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${NOTES_FILE}"' EXIT
+
+          SHORT_SHA="$(git rev-parse --short "${TARGET_SHA}")"
+          if [[ -n "${PREV_ALPHA_TAG}" ]]; then
+            CHANGES="$(git log --first-parent --max-count=50 --pretty=format:'- %s (%h)' "${PREV_ALPHA_TAG}..${TARGET_SHA}")"
+            if [[ -z "${CHANGES}" ]]; then
+              CHANGES="- Manual alpha release (no new commits since ${PREV_ALPHA_TAG})"
+            fi
+            CHANGES_HEADING="### Changes since ${PREV_ALPHA_TAG}"
+          else
+            CHANGES="$(git log --first-parent --max-count=20 --pretty=format:'- %s (%h)' "${TARGET_SHA}")"
+            CHANGES_HEADING="### Recent commits"
+          fi
+
+          cat > "${NOTES_FILE}" <<EOF
+          ## Autobuild ${TAG}
+
+          Automated alpha build from \`main\` (\`${SHORT_SHA}\`).
+
+          ${CHANGES_HEADING}
+          ${CHANGES}
+
+          ### Install via npm / Bun / pnpm (zero postinstall scripts)
+          \`\`\`bash
+          bun add -D @defrex/autobuild@${NPM_TAG}
+          # or pin this exact release:
+          npm i -D @defrex/autobuild@${VERSION}
+          \`\`\`
+
+          ### Install via cargo-binstall
+          \`\`\`bash
+          cargo binstall --git https://github.com/defrex/autobuild autobuild@${VERSION}
+          \`\`\`
+
+          ### Verify standalone tarball checksums
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt
+          \`\`\`
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading assets with --clobber..."
+            gh release upload "${TAG}" --clobber \
+              release-assets/autobuild-v"${VERSION}"-*.tar.gz \
+              release-assets/SHA256SUMS.txt
+          else
+            gh release create "${TAG}" \
+              release-assets/autobuild-v"${VERSION}"-*.tar.gz \
+              release-assets/SHA256SUMS.txt \
+              --target "${TARGET_SHA}" \
+              --title "${TAG}" \
+              --prerelease \
+              --notes-file "${NOTES_FILE}"
+          fi
+
+      - name: Prune older alpha GitHub Releases (keep latest 5)
+        if: ${{ needs.prepare.outputs.dry_run == 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KEEP_COUNT: "5"
+        run: |
+          set -euo pipefail
+          TO_DELETE="$(gh api --paginate "/repos/${GH_REPO}/releases?per_page=100" --slurp | node -e '
+            const fs = require("node:fs");
+            const keep = Number.parseInt(process.env.KEEP_COUNT || "", 10);
+            if (!Number.isInteger(keep) || keep < 1) {
+              throw new Error(`Invalid KEEP_COUNT: ${process.env.KEEP_COUNT}`);
+            }
+            const pages = JSON.parse(fs.readFileSync(0, "utf8"));
+            const releases = pages.flat();
+            const re = /^v(\d+)\.(\d+)\.(\d+)-alpha\.(\d+)$/;
+            const alphas = [];
+            for (const r of releases) {
+              if (r.draft || typeof r.tag_name !== "string") continue;
+              const m = r.tag_name.match(re);
+              if (!m) continue;
+              alphas.push({
+                tag: r.tag_name,
+                key: [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])],
+              });
+            }
+            alphas.sort((a, b) => {
+              for (let i = 0; i < 4; i++) {
+                if (b.key[i] !== a.key[i]) return b.key[i] - a.key[i];
+              }
+              return 0;
+            });
+            for (const entry of alphas.slice(keep)) {
+              process.stdout.write(`${entry.tag}\n`);
+            }
+          ')"
+
+          if [[ -z "${TO_DELETE}" ]]; then
+            echo "No older alpha GitHub Releases to prune (keeping latest ${KEEP_COUNT})."
+            exit 0
+          fi
+
+          while IFS= read -r OLD_TAG; do
+            [[ -z "${OLD_TAG}" ]] && continue
+            echo "Pruning old alpha GitHub Release ${OLD_TAG} (keeping git tag and npm package)..."
+            gh release delete "${OLD_TAG}" --yes || echo "Warning: failed to delete release ${OLD_TAG}" >&2
+          done <<< "${TO_DELETE}"
+
+  publish-npm:
+    name: Stage and publish alpha npm packages
+    needs: [prepare, build-binary, release]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-tarball-*
+          path: release-tarballs
+          merge-multiple: true
+
+      - name: Extract binaries and stage npm packages
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p staged-binaries
+          for target in \
+            aarch64-apple-darwin \
+            x86_64-apple-darwin \
+            x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-musl; do
+            mkdir -p "staged-binaries/${target}"
+            tar -xzf "release-tarballs/autobuild-v${VERSION}-${target}.tar.gz" -C "staged-binaries/${target}" ab ab-tickets-github ab-forge-github
+            chmod 0755 "staged-binaries/${target}/ab" "staged-binaries/${target}/ab-tickets-github" "staged-binaries/${target}/ab-forge-github"
+          done
+
+          node scripts/stage-npm-packages.mjs \
+            --version "${VERSION}" \
+            --artifacts-dir staged-binaries \
+            --out-dir dist/npm
+
+      - name: Verify staged npm packages
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          for dir in \
+            dist/npm/autobuild-darwin-arm64 \
+            dist/npm/autobuild-darwin-x64 \
+            dist/npm/autobuild-linux-x64 \
+            dist/npm/autobuild-linux-arm64 \
+            dist/npm/autobuild; do
+            echo "Checking npm pack --dry-run for ${dir}..."
+            npm pack --dry-run "${dir}"
+          done
+          for dir in \
+            dist/npm/autobuild-darwin-arm64 \
+            dist/npm/autobuild-darwin-x64 \
+            dist/npm/autobuild-linux-x64 \
+            dist/npm/autobuild-linux-arm64; do
+            test -x "${dir}/bin/ab"
+            test -x "${dir}/bin/ab-tickets-github"
+            test -x "${dir}/bin/ab-forge-github"
+          done
+
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+          mkdir -p "${SMOKE_DIR}/node_modules/@defrex"
+          cp -R dist/npm/autobuild "${SMOKE_DIR}/node_modules/@defrex/autobuild"
+          cp -R dist/npm/autobuild-linux-x64 "${SMOKE_DIR}/node_modules/@defrex/autobuild-linux-x64"
+          OUTPUT="$(NODE_PATH="" node "${SMOKE_DIR}/node_modules/@defrex/autobuild/bin/ab.js" --version)"
+          echo "Smoke test output: ${OUTPUT}"
+          test "${OUTPUT}" = "ab ${VERSION}"
+
+      - name: Publish npm packages
+        if: ${{ needs.prepare.outputs.dry_run == 'false' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NPM_TAG: ${{ needs.prepare.outputs.npm_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+            echo "Error: NPM_TOKEN secret is not configured." >&2
+            exit 1
+          fi
+
+          publish_if_missing() {
+            local dir="$1"
+            local pkg="$2"
+            if npm view "${pkg}@${VERSION}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+              echo "Skipping ${pkg}@${VERSION}: already published on npm."
+              return 0
+            fi
+            echo "Publishing ${pkg}@${VERSION} (dist-tag: ${NPM_TAG})..."
+            npm publish "${dir}" --access public --tag "${NPM_TAG}" --provenance
+          }
+
+          # Publish the 4 platform binary packages first so @defrex/autobuild
+          # never points at unpublished optionalDependencies.
+          publish_if_missing "dist/npm/autobuild-darwin-arm64" "@defrex/autobuild-darwin-arm64"
+          publish_if_missing "dist/npm/autobuild-darwin-x64" "@defrex/autobuild-darwin-x64"
+          publish_if_missing "dist/npm/autobuild-linux-x64" "@defrex/autobuild-linux-x64"
+          publish_if_missing "dist/npm/autobuild-linux-arm64" "@defrex/autobuild-linux-arm64"
+
+          # Publish wrapper package last.
+          publish_if_missing "dist/npm/autobuild" "@defrex/autobuild"

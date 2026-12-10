@@ -14,14 +14,16 @@ This repository ships Autobuild 2.0 as a single self-contained Rust binary (`ab`
 ### Key Files
 - `Cargo.toml` — Single version source of truth (`[package].version`), `[profile.release]` (`lto = "thin"`, `strip = true`, `codegen-units = 1`), and `[package.metadata.binstall]` metadata.
 - `npm/autobuild/` — Wrapper package template (`@defrex/autobuild`) containing `bin/ab.js` (Node/Bun launcher resolving the matching platform binary via `require.resolve`), `package.json`, and `README.md`.
-- `scripts/release.mjs` — Cuts a release locally: validates SemVer and clean branch (`main` by default), updates `Cargo.toml` + `Cargo.lock` + `npm/autobuild/package.json`, commits `release: v<version>` (skipped if manifests already match), creates annotated tag `v<version>`, and optionally runs `git push --atomic origin <branch> v<version>`.
+- `scripts/release.mjs` — Cuts a release locally: validates SemVer and clean branch (`main` by default), updates `Cargo.toml` + `Cargo.lock` + `npm/autobuild/package.json`, commits `release: v<version>` (skipped if manifests already match), creates annotated tag `v<version>`, and optionally runs `git push --atomic origin <branch> v<version>`. Also provides `--next-alpha-version [--check-npm]` and `--stamp-version <version>` for automated alpha CI builds.
 - `scripts/stage-npm-packages.mjs` — Stages publish-ready directories for the 4 platform packages + `@defrex/autobuild` wrapper with exact pinned versions and `0755` binary permissions.
 - `.github/workflows/release.yml` — Triggered on tag pushes matching `v2.*` (plus dry-run checks on `main` pushes/PRs touching release files and `workflow_dispatch`).
+- `.github/workflows/alpha-release.yml` — Automated `alpha` channel releases from `main` on product/packaging changes with a 5-minute trailing-edge debounce, single-flight concurrency coalescing, ephemeral version stamping (no bot commits to `main`), GitHub Release pruning (keeps latest 5 alpha releases while preserving git tags and immutable npm packages), and manual `workflow_dispatch`.
 
 ### Build & Publish Flow in CI
 1. **`prepare`**: Verifies tag `v<version>` matches `Cargo.toml` and `npm/autobuild/package.json` via `node scripts/release.mjs --verify-tag`. Determines dist-tag:
+   - Alpha pre-releases (`-alpha` / `-alpha.*`, e.g. `2.0.0-alpha.3`) → GitHub **prerelease**, npm dist-tag **`alpha`**.
    - Beta pre-releases (`-beta` / `-beta.*`, e.g. `2.0.0-beta.1`) → GitHub **prerelease**, npm dist-tag **`beta`**.
-   - Other versions containing `-` (e.g. `2.0.0-alpha.2`, `2.0.0-rc.1`) → GitHub **prerelease**, npm dist-tag **`next`**.
+   - Other versions containing `-` (e.g. `2.0.0-rc.1`) → GitHub **prerelease**, npm dist-tag **`next`**.
    - Stable versions (e.g. `2.0.0`, `2.1.0`) → GitHub release, npm dist-tag **`latest`**.
 2. **`build-binary`** (4-target matrix):
    - `aarch64-apple-darwin` on `macos-15` → `@defrex/autobuild-darwin-arm64`
@@ -30,6 +32,18 @@ This repository ships Autobuild 2.0 as a single self-contained Rust binary (`ab`
    - `aarch64-unknown-linux-musl` on `ubuntu-24.04-arm` (static musl) → `@defrex/autobuild-linux-arm64`
 3. **`create-release`**: Packages `autobuild-v<version>-<target>.tar.gz` + `SHA256SUMS.txt` and publishes the GitHub Release.
 4. **`publish-npm`**: Extracts binaries, runs `scripts/stage-npm-packages.mjs`, verifies `npm pack --dry-run` and runs a real `node bin/ab.js --version` smoke test, then publishes all 4 platform packages **first** and `@defrex/autobuild` **last** with `--access public --tag <next|latest> --provenance`. Each publish uses `publish_if_missing`, so retries after a partial publish are idempotent.
+
+### Automated Alpha Channel (`.github/workflows/alpha-release.yml`)
+Every push to `main` touching releasable paths (`src/**`, `crates/**`, `skills/**`, `npm/**`, `Cargo.toml`, `Cargo.lock`, `LICENSE`, `scripts/release.mjs`, `scripts/stage-npm-packages.mjs`, `.github/workflows/alpha-release.yml`) automatically publishes a prerelease on the **`alpha`** channel:
+- **Debounce & coalescing:** Runs under `concurrency: { group: alpha-release, cancel-in-progress: false }` with a 5-minute trailing-edge debounce in `prepare`. If another push queues a newer run during the wait, the older run yields cleanly without building; publishes are never cancelled mid-flight.
+- **No commits back to `main`:** CI computes the next sequential `<base>-alpha.<N>` (`2.0.0-alpha.N` while `Cargo.toml` is `2.0.0-*`, or `<major>.<minor>.<patch+1>-alpha.N` once `Cargo.toml` is stable) via `node scripts/release.mjs --next-alpha-version --check-npm`, stamps `Cargo.toml` + `Cargo.lock` + `npm/autobuild/package.json` ephemerally in each build runner (`--stamp-version`), creates tag `v<version>` directly on the `main` commit via `gh release create --target <sha>`, and publishes to `@defrex/autobuild@alpha`.
+- **No double-release on beta/stable cuts:** Skips `push` runs when the only changes since the previous `v*-alpha.*` tag are `release: ` version-bump commits.
+- **GitHub Release pruning:** Keeps the latest **5** alpha GitHub Releases (deleting older alpha Release entries while preserving git tags and immutable npm packages) so alpha churn never crowds the Releases page or the update checker.
+- **Manual trigger / dry-run:**
+  ```bash
+  gh workflow run alpha-release.yml --repo defrex/autobuild --ref main -f skip_debounce=true -f dry_run=false
+  gh workflow run alpha-release.yml --repo defrex/autobuild --ref main -f skip_debounce=true -f dry_run=true
+  ```
 
 ---
 
@@ -48,7 +62,7 @@ This repository ships Autobuild 2.0 as a single self-contained Rust binary (`ab`
 
 ### Planned Migration: npm OIDC Trusted Publishing
 npm restricts bypass-2FA publishing tokens starting **January 2027**. Now that `v2.0.0-alpha.1` has established all 5 package names on npm, migrate off `NPM_TOKEN` by:
-1. Configuring GitHub Actions Trusted Publishing (`defrex/autobuild`, workflow `release.yml`) on each of the 5 packages on `npmjs.com`:
+1. Configuring GitHub Actions Trusted Publishing (`defrex/autobuild`, workflows `release.yml` and `alpha-release.yml`) on each of the 5 packages on `npmjs.com`:
    - `@defrex/autobuild`
    - `@defrex/autobuild-darwin-arm64`
    - `@defrex/autobuild-darwin-x64`
@@ -78,7 +92,7 @@ npm restricts bypass-2FA publishing tokens starting **January 2027**. Now that `
   ```
 
 ### 2. Dry-run the version bump & tag
-Pick the next SemVer version (e.g. `2.0.0-beta.1` for `beta`, `2.0.0-alpha.2` for `next`, or `2.0.0` for `latest`) and preview:
+Pick the next SemVer version (e.g. `2.0.0-beta.4` for `beta`, `2.0.0-rc.1` for `next`, or `2.0.0` for `latest`; `alpha` releases are normally cut automatically by `alpha-release.yml`) and preview:
 ```bash
 node scripts/release.mjs <version> --dry-run
 ```

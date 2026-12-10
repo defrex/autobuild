@@ -19,15 +19,20 @@ function printUsage() {
     `Usage:\n` +
       `  release.mjs <version> [--dry-run] [--push] [--branch <name>] [--repo-dir <dir>]\n` +
       `  release.mjs --verify-tag <tag> [--repo-dir <dir>]\n` +
-      `  release.mjs --print-version [--repo-dir <dir>]\n\n` +
+      `  release.mjs --print-version [--repo-dir <dir>]\n` +
+      `  release.mjs --next-alpha-version [--check-npm] [--repo-dir <dir>]\n` +
+      `  release.mjs --stamp-version <version> [--repo-dir <dir>]\n\n` +
       `Options:\n` +
-      `  --dry-run             Preview release changes without modifying files, commits, or tags\n` +
-      `  --push                Execute "git push --atomic origin <branch> v<version>" after tagging\n` +
-      `  --branch <name>       Expected release branch (default: main)\n` +
-      `  --verify-tag <tag>    Verify <tag> matches Cargo.toml and npm/autobuild/package.json\n` +
-      `  --print-version       Print [package].version from Cargo.toml\n` +
-      `  --repo-dir <dir>      Repository directory (default: current working directory)\n` +
-      `  -h, --help            Show this help text\n`
+      `  --dry-run                  Preview release changes without modifying files, commits, or tags\n` +
+      `  --push                     Execute "git push --atomic origin <branch> v<version>" after tagging\n` +
+      `  --branch <name>            Expected release branch (default: main)\n` +
+      `  --verify-tag <tag>         Verify <tag> matches Cargo.toml and npm/autobuild/package.json\n` +
+      `  --print-version            Print [package].version from Cargo.toml\n` +
+      `  --next-alpha-version       Compute next sequential <base>-alpha.<N> version from Cargo.toml and tags\n` +
+      `  --check-npm                With --next-alpha-version, also check published npm versions as a floor\n` +
+      `  --stamp-version <version>  Update Cargo.toml, Cargo.lock, and npm/autobuild/package.json without committing\n` +
+      `  --repo-dir <dir>           Repository directory (default: current working directory)\n` +
+      `  -h, --help                 Show this help text\n`
   );
 }
 
@@ -44,6 +49,9 @@ function parseArgs(argv) {
     branch: "main",
     verifyTag: null,
     printVersion: false,
+    nextAlphaVersion: false,
+    checkNpm: false,
+    stampVersion: null,
     repoDir: process.cwd(),
   };
 
@@ -71,6 +79,16 @@ function parseArgs(argv) {
         break;
       case "--print-version":
         opts.printVersion = true;
+        break;
+      case "--next-alpha-version":
+        opts.nextAlphaVersion = true;
+        break;
+      case "--check-npm":
+        opts.checkNpm = true;
+        break;
+      case "--stamp-version":
+        if (i + 1 >= argv.length) fail("--stamp-version requires a version value");
+        opts.stampVersion = argv[++i];
         break;
       case "--repo-dir":
         if (i + 1 >= argv.length) fail("--repo-dir requires a directory path");
@@ -244,6 +262,98 @@ function handlePrintVersion(repoDir) {
   process.stdout.write(`${version}\n`);
 }
 
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function computeAlphaBase(cargoVersion) {
+  const match = cargoVersion.match(SEMVER_RE);
+  if (!match) {
+    fail(`Cargo.toml [package].version "${cargoVersion}" is not valid SemVer 2.0.0`);
+  }
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  const patch = Number.parseInt(match[3], 10);
+  const prerelease = match[4];
+  // Pre-release Cargo.toml (e.g. 2.0.0-beta.3) targets that same core version (2.0.0-alpha.N).
+  // Stable Cargo.toml (e.g. 2.0.0) advances to the next patch (2.0.1-alpha.N) so subsequent
+  // alphas sort strictly greater than the already-shipped stable release in SemVer.
+  return prerelease ? `${major}.${minor}.${patch}` : `${major}.${minor}.${patch + 1}`;
+}
+
+function handleNextAlphaVersion(repoDir, checkNpm) {
+  const cargoTomlPath = path.join(repoDir, "Cargo.toml");
+  const cargoVersion = readCargoPackageVersion(cargoTomlPath);
+  const targetBase = computeAlphaBase(cargoVersion);
+  const alphaTagRe = new RegExp(`^v${escapeRegExp(targetBase)}-alpha\\.(\\d+)$`);
+  const alphaVerRe = new RegExp(`^${escapeRegExp(targetBase)}-alpha\\.(\\d+)$`);
+
+  let maxNum = 0;
+
+  const tagResult = runGit(repoDir, ["tag", "-l", `v${targetBase}-alpha.*`]);
+  for (const line of tagResult.stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    const m = trimmed.match(alphaTagRe);
+    if (m) {
+      const n = Number.parseInt(m[1], 10);
+      if (Number.isSafeInteger(n) && n > maxNum) {
+        maxNum = n;
+      }
+    }
+  }
+
+  if (checkNpm) {
+    try {
+      const out = execFileSync(
+        "npm",
+        ["view", "@defrex/autobuild", "versions", "--json", "--registry=https://registry.npmjs.org"],
+        {
+          cwd: repoDir,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        }
+      ).trim();
+      if (out) {
+        const parsed = JSON.parse(out);
+        const versions = Array.isArray(parsed) ? parsed : [parsed];
+        for (const ver of versions) {
+          if (typeof ver !== "string") continue;
+          const m = ver.match(alphaVerRe);
+          if (m) {
+            const n = Number.parseInt(m[1], 10);
+            if (Number.isSafeInteger(n) && n > maxNum) {
+              maxNum = n;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      const detail = (err.stderr || err.message || "").toString().trim();
+      process.stderr.write(
+        `Warning: could not query npm versions for @defrex/autobuild (falling back to git tags): ${detail}\n`
+      );
+    }
+  }
+
+  process.stdout.write(`${targetBase}-alpha.${maxNum + 1}\n`);
+}
+
+function handleStampVersion(repoDir, version) {
+  if (!SEMVER_RE.test(version)) {
+    fail(
+      `Invalid SemVer 2.0.0 version "${version}" (expected MAJOR.MINOR.PATCH[-PRERELEASE], without leading 'v' or '+build')`
+    );
+  }
+  const cargoTomlPath = path.join(repoDir, "Cargo.toml");
+  const pkgJsonPath = path.join(repoDir, "npm", "autobuild", "package.json");
+  updateCargoPackageVersion(cargoTomlPath, version);
+  runCargoUpdateWorkspace(repoDir);
+  updateWrapperManifest(pkgJsonPath, version);
+  process.stdout.write(
+    `Stamped Cargo.toml, Cargo.lock, and npm/autobuild/package.json to ${version}\n`
+  );
+}
+
 function handleVerifyTag(repoDir, tag) {
   if (!tag.startsWith("v")) {
     fail(`Invalid release tag "${tag}": tag must start with "v" (e.g. v2.0.0-alpha.1)`);
@@ -397,20 +507,30 @@ function main() {
   const opts = parseArgs(process.argv.slice(2));
 
   const modeCount =
-    (opts.printVersion ? 1 : 0) + (opts.verifyTag !== null ? 1 : 0) + (opts.version !== null ? 1 : 0);
+    (opts.printVersion ? 1 : 0) +
+    (opts.verifyTag !== null ? 1 : 0) +
+    (opts.nextAlphaVersion ? 1 : 0) +
+    (opts.stampVersion !== null ? 1 : 0) +
+    (opts.version !== null ? 1 : 0);
 
   if (modeCount === 0) {
     printUsage();
     process.exit(1);
   }
   if (modeCount > 1) {
-    fail("Specify only one mode: <version>, --verify-tag <tag>, or --print-version");
+    fail(
+      "Specify only one mode: <version>, --verify-tag <tag>, --print-version, --next-alpha-version, or --stamp-version <version>"
+    );
   }
 
   if (opts.printVersion) {
     handlePrintVersion(opts.repoDir);
   } else if (opts.verifyTag !== null) {
     handleVerifyTag(opts.repoDir, opts.verifyTag);
+  } else if (opts.nextAlphaVersion) {
+    handleNextAlphaVersion(opts.repoDir, opts.checkNpm);
+  } else if (opts.stampVersion !== null) {
+    handleStampVersion(opts.repoDir, opts.stampVersion);
   } else {
     handleCutRelease(opts);
   }
