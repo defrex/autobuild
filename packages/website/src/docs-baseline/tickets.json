@@ -1,25 +1,14 @@
 {
   "path": "/docs/tickets/",
-  "label": "Tickets and specs",
-  "title": "Tickets and specs",
-  "group": "concepts",
-  "description": "How your operator agent writes buildable specs, chooses ticket kinds, and grooms work for the ready gate.",
-  "textHash": "d98185a4a17c74ad3e8d8fc059e97e46158cd7c1ec6934fc852fcf4bc4cffa3d",
+  "label": "Your first ticket",
+  "title": "Your first ticket",
+  "group": "start",
+  "description": "Give the director a small change, agree on how to check it and follow it through the dashboard.",
+  "textHash": "b4bc1349e1e88cca3031a2748a3449e0c2c0905ab87a834263bdb3aee9d7438e",
   "headings": [
-    "Choose a source",
-    "Groom a buildable spec",
-    "Backlog and rejected",
-    "Ready is a gate, not a guarantee",
-    "Work and node tickets"
+    "Describe a small change",
+    "Give the go-ahead",
+    "Follow the work"
   ],
-  "code": [
-    "[tickets]\nsource = \"file\"\nreadyState = \"ready\"",
-    "bun ab ticket search \"close stale sandboxes\"",
-    "bun ab ticket create \"Close stale sandboxes\" --body spec.md --issues 824,820:refs",
-    "bun ab ticket update AUT-12 --priority urgent",
-    "bun ab ticket update 412 --assignees octocat",
-    "bun ab ticket move AUT-12 --role backlog",
-    "bun ab answer <slug> --revise-spec-from-ticket",
-    "bun ab reopen <slug> --revise-spec-from-ticket"
-  ]
+  "code": []
 }

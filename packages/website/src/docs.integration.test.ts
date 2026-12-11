@@ -24,36 +24,16 @@ import {
 } from './docs-baseline'
 const DOCS_PAGES = await loadDocsPages()
 
-import { CONTENT_SOURCE_URL, LEGACY_SOURCE_URL, REPO_URL, SITE_URL } from './constants'
+import { CONTENT_SOURCE_URL, REPO_SOURCE_URL, REPO_URL, SITE_URL } from './constants'
 
 test('docs emit complete shared navigation and distinct metadata with rooted assets', async () => {
   const files = defaultFiles
   expect(DOCS_PAGES.map((p) => p.path)).toEqual([
     '/docs/',
     '/docs/getting-started/',
-    '/docs/builds/',
-    '/docs/dispatcher/',
-    '/docs/integration/',
-    '/docs/optimization-nodes/',
     '/docs/tickets/',
-    '/docs/intake/',
-    '/docs/skills/',
-    '/docs/verification/',
     '/docs/operating/',
-    '/docs/plugin-authoring/',
-    '/docs/seams/',
     '/docs/configuration/',
-    '/docs/forges/',
-    '/docs/build-store/',
-    '/docs/dispatcher-hosting/',
-    '/docs/operator-surfaces/',
-    '/docs/ticket-sources/',
-    '/docs/agent-runtimes/',
-    '/docs/workspaces/',
-    '/docs/cli/',
-    '/docs/upgrading/',
-    '/docs/troubleshooting/',
-    '/docs/glossary/',
   ])
   expect(new Set(DOCS_PAGES.map((p) => p.title)).size).toBe(DOCS_PAGES.length)
   expect(new Set(DOCS_PAGES.map((p) => p.description)).size).toBe(DOCS_PAGES.length)
@@ -113,72 +93,19 @@ test('all generated local hrefs and fragments resolve to emitted files and IDs',
   }
 })
 
-test('published pages keep navigation on-site and link only declared repository references', () => {
-  const references = new Map([
-    [
-      'docs/builds.md',
-      [
-        'docs/spec-standard.md#fit-one-implement-session',
-        'docs/restacking.md#generated-file-conflicts',
-      ],
-    ],
-    ['docs/configuration.md', ['docs/architecture.md#key-boundaries']],
-    [
-      'docs/cli.md',
-      ['docs/accounts.md#dispatcher-admission', 'docs/operator-api.md#permanent-project-deletion'],
-    ],
-    [
-      'docs/dispatcher-hosting.md',
-      [
-        'docs/accounts.md#dispatcher-admission',
-        'docs/setup.md#running-the-dispatcher-without-a-checkout-origin-mode',
-        'docs/configuration.md#hooks',
-        'packages/hosted-dispatcher/README.md#shipped-git',
-      ],
-    ],
-    [
-      'docs/configuration-overview.md',
-      ['docs/configuration.md#local-overrides-autobuildlocaltoml'],
-    ],
-    ['docs/dispatcher.md', ['docs/configuration.md#policy', 'docs/operator-api.md#agent-context']],
-    [
-      'docs/operating.md',
-      ['docs/operator-api.md', 'docs/operator-api.md#agent-context', 'docs/configuration.md#hooks'],
-    ],
-    [
-      'docs/optimization-nodes.md',
-      [
-        'docs/operator-api.md#optimization-objective-revision',
-        'docs/spec-standard.md',
-        'docs/operator-api.md#optimization-stop',
-        'docs/integration-tree.md',
-      ],
-    ],
-    ['docs/tickets.md', ['docs/configuration.md#policy']],
-    ['docs/workspaces.md', ['docs/architecture.md#key-boundaries']],
-    [
-      'docs/troubleshooting.md',
-      [
-        'docs/accounts.md#dispatcher-admission',
-        'docs/configuration.md#vercel-sandbox',
-        'docs/remote-store-protocol.md#1-transport-and-conventions',
-        'docs/remote-store-protocol.md#7-authentication-and-project-authority',
-      ],
-    ],
-  ])
+test('articles use on-site navigation and current GitHub references', () => {
   for (const page of DOCS_PAGES) {
-    const expected = (references.get(page.source) ?? []).map(
-      (path) => `${LEGACY_SOURCE_URL}/${path}`,
-    )
-    const actual = [...page.content.matchAll(/href="([^"]+)"/g)]
-      .map((match) => match[1]!)
-      .filter(
-        (href) => href.startsWith(`${REPO_URL}/blob/`) || href.startsWith(`${REPO_URL}/tree/`),
-      )
-    expect(actual, page.source).toEqual(expected)
+    for (const [, href] of page.content.matchAll(/href="([^"]+)"/g)) {
+      const url = new URL(href!, SITE_URL + page.path).href
+      expect(
+        url.startsWith(`${SITE_URL}/docs/`) ||
+          url.startsWith(`${REPO_SOURCE_URL}/`) ||
+          url === `${REPO_URL}/releases`,
+        `${page.source} links to ${url}`,
+      ).toBe(true)
+    }
+    expect(page.content).not.toContain('<script')
   }
-  for (const page of DOCS_PAGES.slice(2))
-    expect(page.content).not.toMatch(/<figure|<svg|<img|<script/)
 })
 
 test('docs pages match the committed per-page baseline', async () => {
@@ -246,14 +173,12 @@ test('every discovered article preserves rendering, headings, and shared navigat
     expect(html).toContain(`${CONTENT_SOURCE_URL}/${page.source}`)
     const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1])
     expect(new Set(ids).size).toBe(ids.length)
-    for (const [path] of REPO_REFERENCES) expect(html).toContain(`${LEGACY_SOURCE_URL}/${path}`)
+    for (const [path] of REPO_REFERENCES) expect(html).toContain(`${REPO_SOURCE_URL}/${path}`)
     const nav = renderDocsNavigation(page, DOCS_PAGES)
     expect(html.split(nav)).toHaveLength(3)
     expect([...nav.matchAll(/docs-group-label">([^<]+)/g)].map((m) => m[1])).toEqual([
       'start/',
-      'concepts/',
       'guides/',
-      'reference/',
       'repo/',
     ])
   }
@@ -264,7 +189,7 @@ test('pager boundaries and synthetic additions derive from the same registry', (
   expect(renderPager(DOCS_PAGES.at(-1)!, DOCS_PAGES)).not.toContain('next →')
   const middle = renderPager(DOCS_PAGES[2]!, DOCS_PAGES)
   expect(middle).toContain('Getting started')
-  expect(middle).toContain('Dispatcher')
+  expect(middle).toContain('Follow a build')
   const extra = { ...DOCS_PAGES.at(-1)!, path: '/docs/new/', label: 'New page' }
   const pages = [...DOCS_PAGES, extra]
   expect(renderDocsNavigation(extra, pages)).toContain('New page')
@@ -272,33 +197,28 @@ test('pager boundaries and synthetic additions derive from the same registry', (
   expect(renderPager(extra, pages)).toContain(DOCS_PAGES.at(-1)!.label)
 })
 
-test('seam overview reuses the selector and links every seam guide', async () => {
-  const files = defaultFiles
-  expect(files['index.html']).not.toContain('class="seam-selector"')
-  for (const page of DOCS_PAGES) {
-    const html = files[page.file]!
-    expect(html.includes('class="seam-selector"')).toBe(page.path === '/docs/seams/')
-    expect(page.content).not.toContain('class="seam-selector"')
-  }
-  const overview = DOCS_PAGES.find((p) => p.path === '/docs/seams/')!
-  for (const slug of [
-    'ticket-sources',
-    'agent-runtimes',
-    'workspaces',
-    'forges',
-    'build-store',
-    'dispatcher-hosting',
-    'operator-surfaces',
-  ]) {
-    expect(overview.content).toContain(`href="/docs/${slug}/"`)
-  }
-  for (const slug of ['ticket-sources', 'agent-runtimes', 'workspaces']) {
-    expect(DOCS_PAGES.find((p) => p.path === `/docs/${slug}/`)!.content).toContain(
-      'href="/docs/plugin-authoring/',
-    )
-  }
-  const seams = files[overview.file]!
-  expect(seams.indexOf('</article>')).toBeLessThan(seams.indexOf('class="seam-selector"'))
+test('guided setup ends with the user opening the dashboard', () => {
+  const [human, agent] = DOCS_PAGES.find((p) => p.path === '/docs/getting-started/')!
+    .content.split('<h2>For coding agents</h2>')
+  expect(human).toBeDefined()
+  expect(agent).toBeDefined()
+  expect(human!.match(/<pre[^>]*><code[^>]*>[^<]+/g)?.map((s) => s.split('>').pop()!.trim())).toEqual([
+    'npm install -D @defrex/autobuild',
+    'npx ab init',
+    'npx ab up',
+  ])
+  expect(human).not.toContain('autobuild.toml')
+  expect(agent).toContain('npx ab --json init')
+})
+
+test('the overview sends agents to a non-interactive setup path before starting work', () => {
+  const overview = defaultFiles['docs/index.html']!
+  const setup = defaultFiles['docs/getting-started/index.html']!
+  expect(overview).toContain('href="/docs/getting-started/#for-coding-agents"')
+  expect(setup).toContain('id="for-coding-agents"')
+  expect(setup).toContain('ab init --no-agent')
+  expect(setup).toContain('ab --json doctor')
+  expect(setup).toContain('<blockquote>')
 })
 
 test('retired server documentation has no source, route or link in the site', async () => {

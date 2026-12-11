@@ -1,4 +1,4 @@
-import { HEADLINE, LEAD, RELEASE_SERIES, SETUP_PROMPT, SETUP_TEXT, SITE_URL } from './constants'
+import { HEADLINE, LEAD, RELEASE_SERIES, REPO_URL, SETUP_PROMPT, SETUP_TEXT, SITE_URL } from './constants'
 import { OG_HEIGHT, OG_IMAGE_ALT, OG_WIDTH } from './og'
 import { SCREEN_VARIANTS, type ScreenVariant, screenAsset } from './screens'
 
@@ -166,7 +166,7 @@ export function renderPage(): string {
 <body>
 <div class="page">
 <img class="halo halo-hero" src="/assets/halo-hero.png" alt="" aria-hidden="true">
-<header class="wrap masthead"><a class="wordmark" href="/">Autobuild <span class="version">${RELEASE_SERIES}</span></a><nav aria-label="Site"><a href="/docs/">Docs</a></nav></header>
+<header class="wrap masthead"><a class="wordmark" href="/">Autobuild <span class="version">${RELEASE_SERIES}</span></a><nav aria-label="Site"><a href="/docs/">Docs</a><a href="${REPO_URL}">GitHub</a></nav></header>
 ${hero}
 <main class="wrap sections">
 <img class="halo halo-body" src="/assets/halo-body.png" alt="" aria-hidden="true">

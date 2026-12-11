@@ -1,30 +1,20 @@
 {
   "path": "/docs/operating/",
-  "label": "Working with your operator agent",
-  "title": "Working with your operator agent",
+  "label": "Follow a build",
+  "title": "Follow a build",
   "group": "guides",
-  "description": "Delegate specs, tickets, monitoring, and merge to your agent while keeping product decisions and authority with you.",
-  "textHash": "4298be205bdef773d65c589f197a3f64d4e375c9dee1b4d119104f73f97384e0",
+  "description": "Read the dashboard, answer a blocked build and inspect verification from a second terminal.",
+  "textHash": "db2bfe7d949baa6008927bc084c3307936c7b6d97ad17afc458bd144629dc7ce",
   "headings": [
-    "Choose a harness",
-    "Give the agent memory",
-    "Give steering that sticks",
-    "Watch for attention",
-    "Answer and pause",
-    "Authorize merge",
-    "Send a finished build back",
-    "Choose an operator surface",
-    "An example session"
+    "Read the briefing",
+    "Check from another terminal",
+    "If work stops",
+    "Step away"
   ],
   "code": [
-    "bun ab repository status --json\nbun ab watch --operator --json",
-    "bun ab wait my-build --for attention --json --timeout 5m",
-    "[hooks.notify]\ncommand = \"jq -r '.id + \\\"  \\\" + (.event.type // .observation.type)' >> attention.log\"",
-    "bun ab answer my-build \"Keep the public API compatible\"",
-    "bun ab pause my-build\nbun ab resume my-build",
-    "bun ab priority my-build urgent",
-    "bun ab start AUT-12\nbun ab start AUT-13 --priority urgent",
-    "bun ab merge my-build\nbun ab hold my-build --reason \"waiting on AUT-12 to merge\"",
-    "bun ab reopen my-build --feedback \"rename the flag and update the docs\"\nbun ab reopen my-build --revise-spec-from-ticket"
+    "NEEDS YOUR INPUT\n1. Keep webhooks for existing free teams?\n\nFYI\n• 01-15 11:58  Switched reviewers after\n  Claude reached its weekly limit.",
+    "npx ab msg post general \"On #1, yes. Only new teams need Pro.\"",
+    "npx ab status\nnpx ab briefing show\nnpx ab build list --all",
+    "npx ab build show webhook-pricing\nnpx ab msg read build-webhook-pricing --limit 10"
   ]
 }

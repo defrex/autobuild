@@ -3,17 +3,19 @@
   "label": "Getting started",
   "title": "Getting started",
   "group": "start",
-  "description": "Install Autobuild in your repository, configure it with ab init, validate setup, start the dispatcher, and ask your operator agent for the first change.",
-  "textHash": "f5adb658e9df90126fe89cc7863bde73fcc31f43d4df61d7edbf99faba92b584",
+  "description": "Install Autobuild, set up your repository with a coding agent and open the dashboard in your terminal.",
+  "textHash": "1df0df0fa1ea0c38748a68831e1e32373c5316fd1929b0cd9b0a55a115fb49f4",
   "headings": [
-    "1. Install in the repository",
-    "2. Initialize and configure",
-    "3. Start dispatch",
-    "4. Ask your operator agent for the first change"
+    "Install the CLI",
+    "Set up with an agent",
+    "Start Autobuild",
+    "For coding agents"
   ],
   "code": [
-    "bun add -D @defrex/autobuild",
-    "bun ab init",
-    "bun ab dispatch"
+    "npm install -D @defrex/autobuild",
+    "npx ab init",
+    "npx ab up",
+    "[commands]\nsetup = \"npm ci\"\n\n[verify]\ncommands = [\"npm test\"]",
+    "npx ab init --no-agent\nnpx ab --json doctor"
   ]
 }

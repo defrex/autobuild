@@ -68,16 +68,13 @@ headline, styles or `dashboard-desktop.png`, run `bun run build`, write
 `renderOgCard()` to `dist/og-card.html`, serve `dist/` and screenshot that page
 at 1200x630 with a headless browser once the webfont has loaded.
 
-## Frozen 1.x docs
-
-The docs in `content/docs/` are still the 1.x text, ported unchanged from the
-1.x `main` branch at `b01de2c27e17236a578961befc4be0c35c19c441`.
-
 ## Docs content
 
-`content/` mirrors the 1.x repository layout, so link resolution and repo paths
-behave as they did there. Published pages are `content/docs/*.md` files with
-opt-in YAML frontmatter:
+The five short guides cover the mental model, setup and first build.
+Detailed references live in the repository under `skills/guide/`. The previous
+site content is preserved in Git at `6fdc2151`.
+
+Published pages are `content/docs/*.md` files with opt-in YAML frontmatter:
 
 ```yaml
 ---
@@ -99,16 +96,13 @@ and filename. The filename stem is the default slug; `slug: ""` selects `/docs/`
 Routes use `/docs/<slug>/` and emit directory indexes. Slugs contain lowercase
 letters, digits and single hyphens. Metadata and route collisions fail the build.
 
-Files without frontmatter are reference-only and never published. The ones in
-`content/docs/`, and `content/packages/hosted-dispatcher/README.md`, are kept
-only because published pages link to them and link checking needs the targets
-to exist.
+Files without frontmatter are reference-only and never published.
 
 Use relative Markdown links such as `[Builds](builds.md#one-build)` so GitHub
 resolves them. The generator maps links to published files to their site routes,
-preserving queries and fragments. Reference-only Markdown targets, and the
-`repo/` links in the docs navigation, point at the frozen 1.x snapshot on GitHub,
-since those paths do not exist on 2.0. Missing Markdown targets fail the build.
+preserving queries and fragments. Reference-only Markdown targets link to their sources
+on GitHub. The `repo/` links in the navigation point to the current 2.0 guide
+on `main`. Missing Markdown targets fail the build.
 External links and same-page anchors stay as written. Keep article text in
 Markdown, not in website TypeScript.
 

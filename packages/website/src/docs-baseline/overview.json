@@ -3,12 +3,15 @@
   "label": "Overview",
   "title": "How Autobuild works",
   "group": "start",
-  "description": "The ticket-driven development lifecycle, its review and verification gates, and the repositories it fits.",
-  "textHash": "f8fb45bc0e29543239ed728dc31119177216a185643a0b419604b973bc08484f",
+  "description": "Follow a ticket from the backlog to a verified merge and see where your decisions matter.",
+  "textHash": "63146460a7b0f550d8074a23e6db5c4bdf1a124f27f7194fbe301f71749d3c89",
   "headings": [
-    "From a ticket to a change",
-    "Where it fits",
-    "Using these docs"
+    "One ticket, one build",
+    "Where you come in",
+    "What gets merged"
   ],
-  "code": []
+  "code": [
+    "You        #general\n└─ Director\n   ├─ Lead  →  Webhooks on Pro\n   └─ Lead  →  Faster search",
+    "npx ab ui --fixture"
+  ]
 }

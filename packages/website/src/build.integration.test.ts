@@ -3,7 +3,7 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildFiles, buildSite } from './build'
-import { HEADLINE, LEAD, RELEASE_SERIES, SETUP_PROMPT, SITE_URL } from './constants'
+import { HEADLINE, LEAD, RELEASE_SERIES, REPO_URL, SETUP_PROMPT, SITE_URL } from './constants'
 
 let defaultFiles: Awaited<ReturnType<typeof buildFiles>>
 beforeAll(async () => {
@@ -47,6 +47,12 @@ describe('static site', () => {
     )
     expect(local.length).toBeGreaterThanOrEqual(9)
     for (const path of local) expect(Object.hasOwn(defaultFiles, path)).toBe(true)
+  })
+
+  test('the landing page header links to Docs and GitHub side by side', () => {
+    expect(defaultFiles['index.html']).toContain(
+      `<nav aria-label="Site"><a href="/docs/">Docs</a><a href="${REPO_URL}">GitHub</a></nav>`,
+    )
   })
 
   test('the hero: headline, lead, the copyable setup prompt, then the dashboard', async () => {
@@ -152,7 +158,7 @@ describe('static site', () => {
       (m) => new URL((m[1] ?? '').replace(/&amp;/g, '&')).host,
     )
     expect(new Set(hosts)).toEqual(
-      new Set(['fonts.googleapis.com', 'www.autobuild.run']),
+      new Set(['fonts.googleapis.com', 'github.com', 'www.autobuild.run']),
     )
     expect(js).not.toContain('fetch(')
   })

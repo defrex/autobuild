@@ -109,6 +109,8 @@ code {
   color: var(--dim);
 }
 .masthead nav {
+  display: flex;
+  gap: 24px;
   font-size: 14px;
   padding-block: 8px;
 }
@@ -580,6 +582,7 @@ code {
     padding-block: 18px;
   }
   .masthead nav {
+    gap: 14px;
     font-size: 13px;
   }
   .prompt-caret, .skill-link {

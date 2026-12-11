@@ -17,6 +17,17 @@ export function bindDocs(): void {
   if (!root) return
   const copy = root.querySelector<HTMLButtonElement>('[data-docs-copy]')
   const article = root.querySelector('article')
+  // Keep buttons outside <code> so Markdown export only sees the snippet.
+  for (const code of article?.querySelectorAll('pre > code.language-sh, pre > code.language-toml') ?? []) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'snippet-copy'
+    button.textContent = 'Copy'
+    button.dataset.copy = (code.textContent ?? '').trimEnd()
+    button.setAttribute('aria-live', 'polite')
+    button.setAttribute('data-markdown-exclude', '')
+    code.after(button)
+  }
   const status = root.querySelector<HTMLElement>('[data-copy-status]')
   if (copy && article && status) {
     let reset: ReturnType<typeof setTimeout> | undefined

@@ -73,6 +73,9 @@ export function articleMarkdown(article: Element, canonicalPageUrl: string): str
       if (/^H[1-6]$/.test(tag)) {
         flush()
         output.push(`${'#'.repeat(Number(tag[1]))} ${children(node).trim()}`)
+      } else if (tag === 'BLOCKQUOTE') {
+        flush()
+        output.push(blocks([...node.childNodes]).replace(/^/gm, '> '))
       } else if (tag === 'PRE') {
         flush()
         const code = node.querySelector('code') ?? node

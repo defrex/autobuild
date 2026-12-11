@@ -1,60 +1,73 @@
 ---
-title: "Getting started"
-group: "start"
-description: "Install Autobuild in your repository, configure it with ab init, validate setup, start the dispatcher, and ask your operator agent for the first change."
-label: "Getting started"
-order: 1
+title: Getting started
+group: start
+order: 2
+description: Install Autobuild, set up your repository with a coding agent and open the dashboard in your terminal.
 ---
 
 # Getting started
 
-Start in the repository you want Autobuild to build. You need:
+Start in a Git repository you trust, with at least one commit. Have Claude Code, Codex or Antigravity installed and signed in on macOS or Linux.
 
-- [Bun](https://bun.sh) and git
-- your agent runtime's local prerequisites: Claude Code, Codex CLI, Pi, or Antigravity CLI
-- for the GitHub forge, an authenticated [gh CLI](https://cli.github.com) or an exported `GITHUB_TOKEN` or `GH_TOKEN`; the local-git forge needs no account or remote
+> **Coming from 1.x?** [Follow the migration checklist](https://github.com/defrex/autobuild/blob/main/skills/guide/references/migrate-1x.md) before upgrading. Finish active builds and export tickets with the old CLI first.
 
+## Install the CLI
 
-## 1. Install in the repository
+From the root of your npm project, install Autobuild locally.
 
-```
-bun add -D @defrex/autobuild
-```
-
-Run the CLI as `bun ab`. If installation creates `package.json` and `bun.lock`, commit them and ignore `node_modules/`.
-
-
-## 2. Initialize and configure
-
-```
-bun ab init
+```sh
+npm install -D @defrex/autobuild
 ```
 
-Initialization vendors the editable `ab-*` skills, writes a stack-neutral `autobuild.toml`, and hands repository-aware setup to a coding agent. Follow that handoff to choose a runtime and model, ticket tracker, forge, workspace, and meaningful verification commands for your stack.
+## Set up with an agent
 
-An **acceptance check** is a repository-owned agent verify step that runs the built software, exercises each acceptance criterion in the spec, attaches evidence, and returns a typed verdict. See the [verification guide](verification.md).
-
-
-## 3. Start dispatch
-
-```
-bun ab dispatch
+```sh
+npx ab init
 ```
 
-Run this yourself and leave it running. The dispatcher shows a live dashboard and claims tickets as they enter the tracker's configured ready state; a draft or triage ticket isn't ready.
+Autobuild creates a local message board, installs the team’s skills and checks your repository. On a fresh setup, it opens a coding agent to help you finish.
 
+Tell the agent which tools you use, how you test changes and who should merge them.
 
-## 4. Ask your operator agent for the first change
+> Use Codex for every role. Start with local tickets and local merges. Use the same checks as our CI and let me know when the repository is ready.
 
-Open your coding agent at the repository root, then ask in plain language:
+Let the agent configure the repository and check its work. Review the changes together, then return to your terminal.
 
-> Help me specify a small retry-budget change. Ask me about the behavior and limits, file and groom the ticket when we agree, and watch it through merge. Ask me before granting merge consent.
+## Start Autobuild
 
-The agent works out acceptance criteria, scope, and evidence with you.
+Run this yourself in the terminal where you want the dashboard.
 
-- Keep the first change small, with checks that demonstrate success. The [spec standard](tickets.md#groom-a-buildable-spec) defines a buildable ticket.
-- With dispatch running, a ticket moved to ready is eligible for claim immediately.
-- Your agent watches progress and answers build questions within your instructions, bringing unresolved decisions back to you.
-- Merge follows the configured policy and gates; a green build doesn't guarantee immediate merge.
+```sh
+npx ab up
+```
 
-Continue with [Working with your operator agent](operating.md) and the [configuration reference](configuration-overview.md).
+This opens the terminal UI and runs the team in the same process. **Leave it running** while the agents work. Quitting the dashboard stops the team too.
+
+[Give the director your first ticket →](tickets.md)
+
+## For coding agents
+
+If a user sent you here, handle setup and leave the dashboard launch to them.
+
+1. **Inspect the repository.** Check the package manager, base branch, CI and available coding CLIs. If you find Autobuild 1.x, follow the [migration checklist](https://github.com/defrex/autobuild/blob/main/skills/guide/references/migrate-1x.md) before upgrading.
+2. **Initialize.** After [installing the CLI](#install-the-cli), run `npx ab --json init`. This returns the health report and guide paths without launching another agent. Read `.agents/skills/ab-guide/SKILL.md` for instructions matching the installed version.
+3. **Configure.** Preserve existing settings in `autobuild.toml`. Confirm the base branch, ticket source and merge policy. Check the director, default runner and both reviewer overrides. Set verification commands from CI and add worktree setup if needed.
+
+For example, an npm project with a lockfile and a test script might use these settings.
+
+```toml
+[commands]
+setup = "npm ci"
+
+[verify]
+commands = ["npm test"]
+```
+
+Refresh the skill links after runner changes and resolve errors until `ok` is true.
+
+```sh
+npx ab init --no-agent
+npx ab --json doctor
+```
+
+Summarize the changes to review and commit on the base branch, including the configuration, skills and generated links. Keep `.autobuild/` local. Prompt the user to run `npx ab up` in their own terminal.
