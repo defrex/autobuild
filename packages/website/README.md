@@ -34,6 +34,9 @@ The landing page (`src/page.ts`, styled by `src/home.css`) implements the 2.0
 website design. Its copy lives in `src/page.ts` and `src/constants.ts`. Docs
 pages keep their own stylesheet, `src/styles.css`, served as `site.css`.
 
+The header shows the major and minor version from this package’s `package.json`.
+The repo release script stamps it with the CLI version so the site can build independently.
+
 `src/assets/` holds the images the page serves under `/assets/`:
 
 - `<scene>-<size>.png` are real captures of `ab ui --fixture`: the `dashboard`
@@ -46,8 +49,10 @@ pages keep their own stylesheet, `src/styles.css`, served as `site.css`.
   amber halftone washes behind the hero, the body sections and the closing
   call to action.
 
-To regenerate the captures after the TUI or a scene changes, build `ab` and run
-`scripts/tui-screens.sh path/to/ab`. Each `scenes/<scene>-<size>.json` is a
+To regenerate the captures after the TUI or a scene changes, run
+`scripts/tui-screens.sh`. It builds a temporary copy of `ab` with the website’s
+pricing scenario, nine builds and reviewer overrides from `scripts/website-fixture.patch`.
+The product fixture is unchanged. This needs Cargo and `patch`. Each `scenes/<scene>-<size>.json` is a
 recording script for `ab ui --fixture --record` (see "Headless recording" in
 `docs/design/interface.md`); the capture is its final screen. That lets a scene
 type a message or have agents post before the capture.

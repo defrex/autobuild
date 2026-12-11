@@ -4,7 +4,7 @@ import { COPIED_MS, bindCopyButtons } from './home-client'
 type Listener = () => Promise<void>
 
 function fakeButton(text: string) {
-  const button = { dataset: { copy: text }, textContent: 'Copy', listener: undefined as Listener | undefined,
+  const button = { dataset: { copy: text }, textContent: 'Copy prompt', listener: undefined as Listener | undefined,
     addEventListener: (_: string, fn: Listener) => { button.listener = fn } }
   return button
 }
@@ -26,7 +26,7 @@ test('a copy button writes its data-copy text, says Copied, then resets', async 
   expect(written).toEqual(["Let's use Autobuild"])
   expect(button.textContent).toBe('Copied')
   await Bun.sleep(COPIED_MS + 50)
-  expect(button.textContent).toBe('Copy')
+  expect(button.textContent).toBe('Copy prompt')
 })
 
 test('a refused clipboard says so instead of claiming a copy', async () => {

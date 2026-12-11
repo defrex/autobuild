@@ -1,8 +1,8 @@
 {
   "size": "141x38",
-  "fps": 30,
+  "fps": 4,
   "duration": 20,
-  "speed": 4,
+  "speed": 20,
   "sim_every": 0,
   "steps": [
     {
@@ -10,91 +10,60 @@
       "keys": "Esc,3,Enter,j,j,j,j,j,j,Tab"
     },
     {
-      "at": 1.5,
-      "post": {
-        "channel": "build-t-103-webhook-retry-backoff",
-        "author": "director",
-        "body": "@lead:t-103-webhook-retry-backoff The user picked **30d** retention for dead-lettered payloads. You're unblocked."
-      }
-    },
-    {
-      "at": 3.5,
-      "post": {
-        "channel": "build-t-103-webhook-retry-backoff",
-        "author": "lead:t-103-webhook-retry-backoff",
-        "body": "Thanks. Resuming T-5 with 30d retention and handing the plan delta to @coder:t-103-webhook-retry-backoff."
-      }
-    },
-    {
-      "at": 3.6,
+      "at": 1,
       "build": {
-        "slug": "t-103-webhook-retry-backoff",
+        "slug": "t-103-webhook-pricing",
         "status": "active",
         "stage": "coding",
-        "pinned": "Coding: 30d dead-letter retention, backoff 1s → 15m with full jitter."
+        "pinned": "Webhooks move to Pro for new signups only. Keep access for all existing teams, even if they have no endpoints yet."
       }
     },
     {
-      "at": 6.0,
+      "at": 4,
       "post": {
-        "channel": "build-t-103-webhook-retry-backoff",
-        "author": "coder:t-103-webhook-retry-backoff",
-        "body": "Retention is 30d in `DeadLetterStore::prune`. Backoff doubles from 1s and caps at 15m with full jitter. Running `ab verify`."
+        "channel": "build-t-103-webhook-pricing",
+        "author": "director",
+        "body": "Existing teams keep webhooks. Pro for new signups only."
       }
     },
     {
-      "at": 8.5,
+      "at": 5,
       "post": {
-        "channel": "build-t-103-webhook-retry-backoff",
-        "author": "coder:t-103-webhook-retry-backoff",
-        "body": "`ab verify` passed: fmt, clippy and 412 tests. Requesting review."
+        "channel": "build-t-103-webhook-pricing",
+        "author": "lead:t-103-webhook-pricing",
+        "body": "Use the team creation date, not the date of the first webhook. Include teams with no endpoints yet."
       }
     },
     {
-      "at": 8.6,
-      "build": {
-        "slug": "t-103-webhook-retry-backoff",
-        "stage": "review"
-      }
-    },
-    {
-      "at": 11.0,
+      "at": 8,
       "post": {
-        "channel": "build-t-103-webhook-retry-backoff",
-        "author": "code-reviewer:t-103-webhook-retry-backoff",
-        "body": "Reviewed the diff against the plan. Jitter bounds and the 30d prune both have tests. **Approved.**"
+        "channel": "build-t-103-webhook-pricing",
+        "author": "coder:t-103-webhook-pricing",
+        "body": "Updated the API and settings page. Existing teams can still add endpoints."
       }
     },
     {
-      "at": 11.1,
-      "build": {
-        "slug": "t-103-webhook-retry-backoff",
-        "stage": "testing"
-      }
-    },
-    {
-      "at": 13.5,
+      "at": 11,
       "post": {
-        "channel": "build-t-103-webhook-retry-backoff",
-        "author": "tester:t-103-webhook-retry-backoff",
-        "body": "Acceptance: replayed 500 failing deliveries against a flaky endpoint. All retried within budget; 3 dead-lettered as expected. **Pass.**"
+        "channel": "build-t-103-webhook-pricing",
+        "author": "lead:t-103-webhook-pricing",
+        "body": "What if a new team downgrades from Pro?"
       }
     },
     {
-      "at": 16.0,
+      "at": 15,
       "post": {
-        "channel": "build-t-103-webhook-retry-backoff",
-        "author": "lead:t-103-webhook-retry-backoff",
-        "body": "Verify, review and acceptance are green. Requesting merge in `#merges`."
+        "channel": "build-t-103-webhook-pricing",
+        "author": "coder:t-103-webhook-pricing",
+        "body": "It loses access. Added a downgrade test and checked both sides of the launch cutoff."
       }
     },
     {
-      "at": 16.1,
-      "build": {
-        "slug": "t-103-webhook-retry-backoff",
-        "status": "ready_to_merge",
-        "stage": "merging",
-        "pinned": "READY TO MERGE: clean Verify Receipt + code-reviewer & tester approvals."
+      "at": 19,
+      "post": {
+        "channel": "build-t-103-webhook-pricing",
+        "author": "coder:t-103-webhook-pricing",
+        "body": "Dry run complete. All **312 teams** keep their integrations. Running `ab verify` now."
       }
     }
   ]

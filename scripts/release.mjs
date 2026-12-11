@@ -35,7 +35,7 @@ function printUsage() {
       `  --print-version            Print [package].version from Cargo.toml\n` +
       `  --next-alpha-version       Compute next sequential <base>-alpha.<N> version from Cargo.toml and tags\n` +
       `  --check-npm                With --next-alpha-version, also check published npm versions as a floor\n` +
-      `  --stamp-version <version>  Update Cargo.toml, Cargo.lock, and npm/autobuild/package.json without committing\n` +
+      `  --stamp-version <version>  Update Cargo, npm and website versions without committing\n` +
       `  --previous-tag <ver|tag>   Print the previous release tag on the same track (if any)\n` +
       `  --render-notes <tag>       Render human-readable GitHub Release Markdown notes for <tag>\n` +
       `  --prev-tag <tag>           With --render-notes, override the previous comparison tag\n` +
@@ -233,6 +233,27 @@ function updateWrapperManifest(pkgJsonPath, newVersion) {
     pkg.optionalDependencies[dep] = newVersion;
   }
   fs.writeFileSync(pkgJsonPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+}
+
+// The standalone website builds without access to the root Cargo manifest.
+const websiteManifest = "packages/website/package.json";
+
+function releaseFiles(repoDir) {
+  const files = ["Cargo.toml", "Cargo.lock", "npm/autobuild/package.json"];
+  if (fs.existsSync(path.join(repoDir, websiteManifest))) files.push(websiteManifest);
+  return files;
+}
+
+function stampReleaseFiles(repoDir, version, files) {
+  updateCargoPackageVersion(path.join(repoDir, "Cargo.toml"), version);
+  runCargoUpdateWorkspace(repoDir);
+  updateWrapperManifest(path.join(repoDir, "npm/autobuild/package.json"), version);
+  if (files.includes(websiteManifest)) {
+    const file = path.join(repoDir, websiteManifest);
+    const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+    pkg.version = version;
+    fs.writeFileSync(file, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+  }
 }
 
 function runGit(repoDir, args, { allowFailure = false } = {}) {
@@ -643,14 +664,9 @@ function handleStampVersion(repoDir, version) {
       `Invalid SemVer 2.0.0 version "${version}" (expected MAJOR.MINOR.PATCH[-PRERELEASE], without leading 'v' or '+build')`
     );
   }
-  const cargoTomlPath = path.join(repoDir, "Cargo.toml");
-  const pkgJsonPath = path.join(repoDir, "npm", "autobuild", "package.json");
-  updateCargoPackageVersion(cargoTomlPath, version);
-  runCargoUpdateWorkspace(repoDir);
-  updateWrapperManifest(pkgJsonPath, version);
-  process.stdout.write(
-    `Stamped Cargo.toml, Cargo.lock, and npm/autobuild/package.json to ${version}\n`
-  );
+  const files = releaseFiles(repoDir);
+  stampReleaseFiles(repoDir, version, files);
+  process.stdout.write(`Stamped ${files.join(", ")} to ${version}\n`);
 }
 
 function handleVerifyTag(repoDir, tag) {
@@ -730,7 +746,7 @@ function handleCutRelease(opts) {
 
   const tag = `v${version}`;
   const cargoTomlPath = path.join(repoDir, "Cargo.toml");
-  const pkgJsonPath = path.join(repoDir, "npm", "autobuild", "package.json");
+  const files = releaseFiles(repoDir);
 
   const statusResult = runGit(repoDir, ["status", "--porcelain"]);
   if (statusResult.stdout.trim().length > 0) {
@@ -765,7 +781,7 @@ function handleCutRelease(opts) {
         `  Current version: ${currentVersion}\n` +
         `  Target version:  ${version}\n` +
         `  Branch:          ${branch}\n` +
-        `  Files to update: Cargo.toml, Cargo.lock, npm/autobuild/package.json\n` +
+        `  Files to update: ${files.join(", ")}\n` +
         `  Commit action:   ${
           currentVersion === version
             ? "skip empty commit if manifests already match"
@@ -784,11 +800,8 @@ function handleCutRelease(opts) {
     return;
   }
 
-  updateCargoPackageVersion(cargoTomlPath, version);
-  runCargoUpdateWorkspace(repoDir);
-  updateWrapperManifest(pkgJsonPath, version);
-
-  runGit(repoDir, ["add", "--", "Cargo.toml", "Cargo.lock", "npm/autobuild/package.json"]);
+  stampReleaseFiles(repoDir, version, files);
+  runGit(repoDir, ["add", "--", ...files]);
 
   const diffCheck = runGit(repoDir, ["diff", "--cached", "--quiet"], { allowFailure: true });
   if (diffCheck.status === 1) {

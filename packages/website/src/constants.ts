@@ -1,3 +1,7 @@
+import { version } from '../package.json'
+
+/** The release script stamps the site manifest alongside the CLI. */
+export const RELEASE_SERIES = version.split('.').slice(0, 2).join('.')
 export const REPO_URL = 'https://github.com/defrex/autobuild'
 /** The 1.x snapshot the frozen site content was ported from. Repo paths the
  * docs reference (other than the published pages) only exist there. */
@@ -8,8 +12,8 @@ export const CONTENT_SOURCE_URL = `${REPO_URL}/blob/main/packages/website/conten
 export const SITE_URL = 'https://www.autobuild.run'
 export const HEADLINE = 'Engineering team in a box'
 export const LEAD =
-  'Autobuild is a team of coding agents that turn tickets into product. You provide the vision, they bring it to life at engineering quality.'
+  'Give Autobuild a backlog. A team of coding agents plans, implements, reviews, tests and merges your tickets in parallel. You make the calls that need a human.'
 /** Where the setup prompt sends a coding agent. */
-export const SETUP_URL = 'https://autobuild.run/docs'
-/** The one-line setup prompt the hero and the closing section copy. */
-export const SETUP_PROMPT = `Let's use Autobuild in this repo. Start here: ${SETUP_URL}`
+export const SETUP_URL = `${SITE_URL}/docs/`
+export const SETUP_TEXT = "Let's use Autobuild. Check out the Docs."
+export const SETUP_PROMPT = `${SETUP_TEXT} ${SETUP_URL}`

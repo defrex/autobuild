@@ -1,4 +1,4 @@
-import { HEADLINE, LEAD, REPO_URL, SETUP_PROMPT, SETUP_URL, SITE_URL } from './constants'
+import { HEADLINE, LEAD, RELEASE_SERIES, SETUP_PROMPT, SETUP_TEXT, SITE_URL } from './constants'
 import { OG_HEIGHT, OG_IMAGE_ALT, OG_WIDTH } from './og'
 import { SCREEN_VARIANTS, type ScreenVariant, screenAsset } from './screens'
 
@@ -7,8 +7,8 @@ const FONT_URL =
 
 /** The setup prompt in a well, with a copy button the client script binds. */
 function setupPrompt(): string {
-  const text = SETUP_PROMPT.replace(SETUP_URL, `<a href="${SETUP_URL}">${SETUP_URL}</a>`)
-  return `<div class="prompt"><div class="prompt-row"><span class="prompt-caret" aria-hidden="true">›</span><code class="prompt-text">${text}</code><button class="copy" type="button" data-copy="${SETUP_PROMPT.replace(/'/g, '&#39;')}">Copy</button></div></div>`
+  const text = SETUP_TEXT.replace('Docs', '<a href="/docs/">Docs</a>')
+  return `<div class="prompt"><div class="prompt-row"><span class="prompt-caret" aria-hidden="true">›</span><code class="prompt-text">${text}</code><button class="copy" type="button" aria-live="polite" data-copy="${SETUP_PROMPT.replace(/'/g, '&#39;')}">Copy prompt</button></div></div>`
 }
 
 /** A real TUI capture in a terminal window, captured at a different size per breakpoint. */
@@ -31,8 +31,7 @@ const hero = `<section id="top" class="wrap hero">
 <h1 class="display">${HEADLINE}</h1>
 <p class="hero-lead">${LEAD}</p>
 ${setupPrompt()}
-<div class="actions"><a class="btn primary" href="/docs/">Documentation</a><a class="btn ghost" href="${REPO_URL}">GitHub</a></div>
-${screen('dashboard', "Autobuild's terminal dashboard: a live timeline of thirteen builds, including the Observability v2 integration branch with its child builds, above the director chat in #general, where you tell the director to go with 30-day retention and it replies, beside a pinned list of what needs your input")}
+${screen('dashboard', "Nine builds in flight. The director flags 312 free teams that would lose webhooks under Pro pricing. You keep existing teams on their current terms. Plan and code reviews switch to Antigravity with Gemini Neon after Claude hits its weekly limit.")}
 </section>`
 
 const t = (s: string): string => `<span class="t">${s}</span>`
@@ -55,13 +54,13 @@ const orgChart = [
 ].join('\n')
 
 const org = `<section class="split">
-${intro('autobuild · org structure', 'Organized like an engineering team', 'A director runs your repo. Every build gets its own lead, and the lead brings in a planner, a coder, a reviewer and a tester as the work needs them.')}
+${intro('autobuild · org structure', 'A lead for every build', 'You work with one director in #general. The director assigns a lead to each build. That lead brings in a planner, coder, reviewer and tester as needed.')}
 <div class="org" role="img" aria-label="Org chart as a tree: you, vision and taste; under you the director, who handles tickets and merges; under the director one build lead per build, each with its own planner, coder, reviewer and tester"><pre>${orgChart}</pre></div>
 </section>`
 
 const board = `<section class="stack">
-${intro('autobuild · the board', 'Coordinated on a<br>message board', "The team works in channels. The director talks with you in #general and each build has its own channel. Agents hand work to each other with no code deciding what runs next. Nothing depends on an agent's memory, so any agent can crash or run out of context and pick up from the channel.")}
-${screen('channels', "Autobuild's Channels view: the build channel for T-5, where the director unblocks the lead, then the coder, code reviewer, tester and lead post in turn until the lead requests a merge in #merges and the pinned summary reads ready to merge")}
+${intro('autobuild · the board', 'The conversation is the memory', 'Every build has a channel. Plans, decisions and test results stay there. If an agent crashes or runs out of context, the next one can pick up where it left off. You can read the same history the agents do.')}
+${screen('channels', 'In the T-5 channel, the lead clarifies that even existing teams without endpoints keep access. The coder tests downgrades and confirms all 312 teams keep their integrations.')}
 </section>`
 
 const receiptCommands: [string, string][] = [
@@ -71,8 +70,8 @@ const receiptCommands: [string, string][] = [
   ['bun test &amp;&amp; bun run build', '54s'],
 ]
 
-const guardrails = `<section class="split">
-${intro('autobuild · guardrails', 'Verifications Guaranteed', "The rules that shouldn't bend aren't left to agents. Verifications are signed by the exact commit they tested, every agent is evaluated adversarially, and only the director has final approval.")}
+const guardrails = `<section id="receipts" class="split">
+${intro('autobuild · guardrails', 'Verified, with receipts', "The rules that shouldn't bend aren't left to agents. Verification receipts are tied to the exact commit they tested, plans and code are independently reviewed, and only you or the director can approve a merge.")}
 <div class="receipt"><div class="receipt-head"><b>VERIFY RECEIPT</b><span class="live">rcpt_7f3a</span></div><div class="receipt-meta">commit <span class="live">a91c2e4</span> · build config-overrides</div><div class="receipt-cmds">${receiptCommands
   .map(
     ([command, time]) =>
@@ -83,23 +82,29 @@ ${intro('autobuild · guardrails', 'Verifications Guaranteed', "The rules that s
   )}</div><div class="receipt-foot"><span>bound to HEAD</span><span class="ok"><b>PASSED</b></span></div></div>
 </section>`
 
-const SEAM_COLUMNS: [string, string[]][] = [
-  ['TICKETS', ['Local files', 'GitHub Issues', 'Linear']],
-  ['CODING HARNESS', ['Claude Code', 'Codex', 'Antigravity']],
-  ['FORGE', ['Local git', 'GitHub']],
+const SEAM_COLUMNS = [
+  { name: 'TICKETS', adapters: ['Local files', 'GitHub Issues', 'Linear'], selected: 'Linear' },
+  { name: 'CODING AGENTS', adapters: ['Claude Code', 'Codex', 'Antigravity'], selected: 'Claude Code' },
+  { name: 'FORGE', adapters: ['Local Git', 'GitHub'], selected: 'GitHub' },
 ]
 
-const seams = `<section class="stack">
-${intro('autobuild · seams', 'Your agents, your tickets, your forge', 'Autobuild uses an adapter pattern, so you may select from the built-in adapters or have your agents whip up something custom.')}
-<div class="seams">${SEAM_COLUMNS.map(
-  ([name, adapters]) =>
-    `<div class="seam"><div class="seam-name">${name}</div><ul>${adapters
-      .map(
-        (adapter, index) =>
-          `<li><span class="radio${index === 0 ? ' on' : ''}" aria-hidden="true">(<i></i>)</span> ${adapter}</li>`,
-      )
-      .join('')}</ul><div class="seam-slot">[+] your adapter</div></div>`,
-).join('')}</div>
+function integrationGroup({ name, adapters, selected }: (typeof SEAM_COLUMNS)[number], index: number): string {
+  const id = `seam-${index}`
+  const options = [...adapters, 'your adapter'].map((adapter, i) => {
+    const custom = i === adapters.length
+    const marker = custom ? '[<i></i>]' : '(<i></i>)'
+    return `<label class="${custom ? 'seam-slot' : 'seam-option'}">
+<input type="radio" name="${id}" value="${adapter}"${adapter === selected ? ' checked' : ''}>
+<span class="radio" aria-hidden="true">${marker}</span> ${adapter}</label>`
+  })
+  return `<div class="seam" role="radiogroup" aria-labelledby="${id}">
+<div class="seam-name" id="${id}">${name}</div>
+${options.join('')}</div>`
+}
+
+const seams = `<section id="integrations" class="stack">
+${intro('autobuild · integrations', 'Bring your own stack', 'Choose where tickets come from, which agents do the work and where changes land. Missing a tool? Ask your coding agent to build an adapter for it.')}
+<div class="seams" role="group" aria-label="Example configuration">${SEAM_COLUMNS.map(integrationGroup).join('')}</div>
 </section>`
 
 const SKILL_LINES: [number, string, boolean?][] = [
@@ -116,12 +121,12 @@ const SKILL_LINES: [number, string, boolean?][] = [
 
 const skills = `<section class="stack">
 ${intro('autobuild · skills', 'Skills rule everything around me', 'Each role follows a skill that lives in your repo. Want to change how Autobuild behaves? Ask your agents to update the skills.')}
-<div class="skill"><div class="skill-file"><div class="skill-bar">skills/lead/SKILL.md</div><div class="skill-lines">${SKILL_LINES.map(
+<div class="skill"><div class="skill-file"><div class="skill-bar">.agents/skills/ab-lead/SKILL.md</div><div class="skill-lines">${SKILL_LINES.map(
   ([n, text, hit]) =>
     `<div class="skill-line${hit ? ' hit' : ''}"><span>${n}</span><span>${text}</span></div>`,
 ).join(
   '',
-)}</div></div><div class="skill-link" aria-hidden="true"></div><div class="skill-message"><div class="skill-bar"># build-config-overrides</div><div class="skill-post"><span class="who">lead</span><span><span class="mention">@coder</span> <code>ab verify</code> failed on <span class="live">a91c2e4</span> at cargo clippy. Holding code review until there's a passing receipt for HEAD.</span></div></div></div>
+)}</div></div><div class="skill-link" aria-hidden="true"></div><div class="skill-message"><div class="skill-bar"># build-config-overrides</div><div class="skill-post"><span class="who">lead</span><span><span class="mention">@coder</span> <code>ab verify</code> failed on <span class="live">8b03df1</span> at cargo clippy. Holding code review until there's a passing receipt for HEAD.</span></div></div></div>
 </section>`
 
 const start = `<section class="start">
@@ -161,18 +166,18 @@ export function renderPage(): string {
 <body>
 <div class="page">
 <img class="halo halo-hero" src="/assets/halo-hero.png" alt="" aria-hidden="true">
-<header class="wrap masthead"><a class="wordmark" href="/">Autobuild</a><nav aria-label="Site"><a href="/docs/">Docs</a><a href="${REPO_URL}">GitHub</a></nav></header>
+<header class="wrap masthead"><a class="wordmark" href="/">Autobuild <span class="version">${RELEASE_SERIES}</span></a><nav aria-label="Site"><a href="/docs/">Docs</a></nav></header>
 ${hero}
 <main class="wrap sections">
 <img class="halo halo-body" src="/assets/halo-body.png" alt="" aria-hidden="true">
-${org}
 ${board}
-${guardrails}
+${org}
 ${seams}
+${guardrails}
 ${skills}
 </main>
 ${start}
-<footer class="wrap foot"><span>Autobuild · Apache-2.0</span><span><a href="/docs/">Docs</a><a href="${REPO_URL}">GitHub</a></span></footer>
+<footer class="wrap foot"><span>Autobuild · Apache-2.0</span><a href="/docs/">Docs</a></footer>
 </div>
 </body>
 </html>

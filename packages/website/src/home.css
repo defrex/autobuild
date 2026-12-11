@@ -48,14 +48,14 @@ code {
 
 .page {
   position: relative;
-  background: var(--ground) url(/assets/grain.png) 0 0 / 512px 512px repeat;
+  background: linear-gradient(#10121966, #10121966), var(--ground) url(/assets/grain.png) 0 0 / 512px 512px repeat;
   overflow: hidden;
 }
 .halo {
   position: absolute;
   pointer-events: none;
   user-select: none;
-  opacity: 0.4;
+  opacity: 0.28;
 }
 .halo-hero,
 .halo-body {
@@ -103,9 +103,12 @@ code {
   font-weight: 800;
   letter-spacing: -0.01em;
 }
+.version {
+  font-size: 16px;
+  font-weight: 400;
+  color: var(--dim);
+}
 .masthead nav {
-  display: flex;
-  gap: 24px;
   font-size: 14px;
   padding-block: 8px;
 }
@@ -141,20 +144,12 @@ code {
 .prompt {
   position: relative;
   max-width: 760px;
-  background: var(--well);
-  border: 1px solid var(--rule);
   text-align: left;
 }
-.prompt::before {
-  content: "";
-  position: absolute;
-  left: -1px;
-  right: -1px;
-  top: -1px;
-  height: 2px;
-  background: var(--live);
-}
 .prompt-row {
+  background: var(--well);
+  border: 1px solid var(--edge);
+  border-top: 2px solid var(--live);
   display: flex;
   align-items: center;
   gap: 16px;
@@ -167,65 +162,32 @@ code {
 .prompt-text {
   flex: 1;
   min-width: 0;
-  font-size: 16px;
+  overflow-wrap: anywhere;
+  font-size: 15px;
   line-height: 24px;
   color: var(--ink);
+}
+.prompt-text a {
+  white-space: nowrap;
 }
 .copy {
   font-family: var(--mono);
   font-size: 14px;
   font-weight: 700;
   height: 44px;
-  min-width: 84px;
+  min-width: 130px;
   padding: 0 14px;
-  background: transparent;
-  color: var(--ink);
-  border: 1.5px solid var(--line);
-  border-radius: 0;
+  background: var(--live);
+  color: var(--ground);
+  border: none;
   cursor: pointer;
 }
 .copy:hover {
-  border-color: var(--live);
-  color: var(--live);
+  background: var(--bright);
 }
 .hero .prompt {
   margin-top: 36px;
 }
-
-.actions {
-  margin-top: 28px;
-  display: flex;
-  gap: 14px;
-  flex-wrap: wrap;
-}
-.btn {
-  display: inline-flex;
-  align-items: center;
-  height: 48px;
-  padding: 0 22px;
-  box-sizing: border-box;
-  font-weight: 700;
-  font-size: 15px;
-  border: 1.5px solid var(--ink);
-  transition: all 120ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-.btn.primary {
-  background: var(--ink);
-  color: var(--ground);
-}
-.btn.primary:hover {
-  background: var(--live);
-  border-color: var(--live);
-  color: var(--ground);
-}
-.btn.ghost {
-  color: var(--ink);
-}
-.btn.ghost:hover {
-  color: var(--live);
-  border-color: var(--live);
-}
-
 /* A real TUI capture in a terminal window. */
 .screen {
   position: relative;
@@ -251,13 +213,17 @@ code {
 }
 
 /* Body sections */
+#receipts,
+#integrations {
+  scroll-margin-top: 64px;
+}
 .sections {
   position: relative;
   isolation: isolate;
-  padding-top: 200px;
+  padding-top: clamp(84px, 11vw, 160px);
   display: flex;
   flex-direction: column;
-  gap: 200px;
+  gap: clamp(84px, 11vw, 160px);
 }
 .split {
   display: flex;
@@ -289,6 +255,7 @@ code {
   letter-spacing: -0.03em;
   color: var(--ink);
   max-width: 24ch;
+  text-wrap: balance;
 }
 .lead {
   margin: 0;
@@ -305,7 +272,7 @@ code {
   flex-basis: 440px;
 }
 
-/* 1. The org chart */
+/* The org chart */
 .org {
   flex: 0 1 560px;
   min-width: 0;
@@ -336,7 +303,7 @@ code {
   color: #5c6270;
 }
 
-/* 3. The verify receipt */
+/* The verify receipt */
 .receipt {
   flex: 0 1 520px;
   min-width: 0;
@@ -400,13 +367,13 @@ code {
   font-weight: 700;
 }
 
-/* 4. Seams */
+/* Integrations */
 .seams {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 24px;
   font-size: 15px;
-  line-height: 44px;
+  line-height: 38px;
 }
 .seam {
   border-top: 1.5px solid var(--live);
@@ -414,16 +381,33 @@ code {
 }
 .seam-name {
   font-size: 12px;
-  line-height: 44px;
+  line-height: 38px;
   letter-spacing: 0.1em;
   color: var(--dim);
 }
-.seam ul {
-  margin: 0;
-  padding: 0;
-  list-style: none;
+.seam label {
+  display: block;
+  position: relative;
+  cursor: pointer;
 }
-.seam li {
+.seam input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.seam label:hover {
+  background: var(--well);
+  color: var(--bright);
+}
+.seam label:has(:focus-visible) {
+  outline: 2px solid var(--live);
+  outline-offset: 2px;
+}
+.seam-option {
   border-bottom: 1px solid var(--rule);
 }
 .radio {
@@ -432,28 +416,32 @@ code {
   color: var(--dim);
 }
 .radio i {
+  font-style: normal;
   display: inline-flex;
   justify-content: center;
   width: 1ch;
 }
-.radio.on {
+.seam input:checked + .radio {
   color: var(--live);
 }
-.radio.on i::before {
-  content: "";
-  width: 0.46em;
-  height: 0.46em;
-  border-radius: 50%;
-  background: currentColor;
+.seam input:checked + .radio i::before {
+  content: "•";
+  -webkit-text-stroke: 0.17em;
 }
 .seam-slot {
   margin-top: 10px;
   border: 1px dashed var(--faint);
   padding: 0 14px;
-  color: var(--dim);
+  color: var(--lead);
+}
+.seam-slot input:not(:checked) + .radio i::before {
+  content: "+";
+}
+.seam-slot .radio {
+  color: var(--live);
 }
 
-/* 5. Skills */
+/* Skills */
 .skill {
   display: flex;
   flex-wrap: wrap;
@@ -540,8 +528,8 @@ code {
 /* Get started */
 .start {
   position: relative;
-  margin-top: 220px;
-  padding: 140px 0 160px;
+  margin-top: 100px;
+  padding: 100px 0 140px;
 }
 .start .wrap {
   display: flex;
@@ -570,10 +558,6 @@ code {
   font-size: 14px;
   color: var(--dim);
 }
-.foot span:last-child {
-  display: flex;
-  gap: 24px;
-}
 .foot a {
   color: var(--dim);
 }
@@ -588,9 +572,52 @@ code {
   .headline {
     font-size: 30px;
   }
-}
-@media (prefers-reduced-motion: reduce) {
-  .btn {
-    transition: none;
+  .display {
+    font-size: clamp(36px, 9vw, 56px);
+  }
+  .masthead {
+    gap: 12px;
+    padding-block: 18px;
+  }
+  .masthead nav {
+    font-size: 13px;
+  }
+  .prompt-caret, .skill-link {
+    display: none;
+  }
+  .hero {
+    padding-top: 64px;
+  }
+  .hero-lead, .lead {
+    font-size: 16px;
+  }
+  .prompt-row {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 14px;
+  }
+  .prompt-text {
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .hero .screen {
+    margin-top: 64px;
+  }
+  .stack, .split {
+    gap: 28px;
+  }
+  .org pre {
+    padding: 18px 12px;
+    font-size: clamp(11px, 2.75vw, 15px);
+  }
+  .receipt-cmd {
+    gap: 8px;
+  }
+  .receipt {
+    font-size: 12px;
+  }
+  .start {
+    margin-top: 34px;
+    padding: 64px 0 90px;
   }
 }

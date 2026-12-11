@@ -4,6 +4,7 @@ export const COPIED_MS = 1600
 /** Wire each `[data-copy]` button to put its text on the clipboard. */
 export function bindCopyButtons(root: ParentNode = document): void {
   for (const button of root.querySelectorAll<HTMLButtonElement>('button[data-copy]')) {
+    const label = button.textContent
     let reset: ReturnType<typeof setTimeout> | undefined
     button.addEventListener('click', async () => {
       const text = button.dataset.copy ?? ''
@@ -15,7 +16,7 @@ export function bindCopyButtons(root: ParentNode = document): void {
       }
       clearTimeout(reset)
       reset = setTimeout(() => {
-        button.textContent = 'Copy'
+        button.textContent = label
       }, COPIED_MS)
     })
   }

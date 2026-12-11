@@ -3,12 +3,12 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildFiles, buildSite } from './build'
+import { HEADLINE, LEAD, RELEASE_SERIES, SETUP_PROMPT, SITE_URL } from './constants'
 
 let defaultFiles: Awaited<ReturnType<typeof buildFiles>>
 beforeAll(async () => {
   defaultFiles = Object.freeze(await buildFiles())
 })
-import { HEADLINE, LEAD, REPO_URL, SETUP_PROMPT, SETUP_URL, SITE_URL } from './constants'
 
 const tmp: string[] = []
 afterAll(async () => {
@@ -49,17 +49,18 @@ describe('static site', () => {
     for (const path of local) expect(Object.hasOwn(defaultFiles, path)).toBe(true)
   })
 
-  test('the hero: headline, lead, the copyable setup prompt, the two links, then the dashboard', async () => {
+  test('the hero: headline, lead, the copyable setup prompt, then the dashboard', async () => {
     const { 'index.html': html } = defaultFiles
     const hero = html.slice(html.indexOf('<section id="top"'), html.indexOf('</section>'))
     expect(hero).toContain(`<h1 class="display">${HEADLINE}</h1>`)
     expect(hero).toContain(`<p class="hero-lead">${LEAD}</p>`)
-    expect(hero).toContain(`<a href="${SETUP_URL}">${SETUP_URL}</a>`)
+    expect(hero).toContain(`Let's use Autobuild. Check out the <a href="/docs/">Docs</a>.`)
+    expect(SETUP_PROMPT).toBe(`Let's use Autobuild. Check out the Docs. ${SITE_URL}/docs/`)
     expect(hero).toContain(`data-copy="${SETUP_PROMPT.replace(/'/g, '&#39;')}"`)
-    expect(hero).toMatch(
-      /<a class="btn primary" href="\/docs\/">Documentation<\/a><a class="btn ghost" href="[^"]+">GitHub<\/a>/,
-    )
-    expect(hero.indexOf('class="actions"')).toBeLessThan(hero.indexOf('class="screen"'))
+    expect(hero).toContain('>Copy prompt</button>')
+    expect(hero.indexOf('class="prompt"')).toBeLessThan(hero.indexOf('class="screen"'))
+    expect(html).toContain(`Autobuild <span class="version">${RELEASE_SERIES}</span>`)
+    expect(RELEASE_SERIES).toMatch(/^\d+\.\d+$/)
     expect(hero).toContain('data-tui="dashboard"')
     expect(hero).toContain('<source media="(max-width: 760px)" srcset="/assets/dashboard-phone.png" width="784" height="1488">')
     expect(hero).toContain('<source media="(max-width: 1100px)" srcset="/assets/dashboard-tablet.png" width="1616" height="1488">')
@@ -80,10 +81,10 @@ describe('static site', () => {
     expect(html.match(/<h2[ >]/g)).toHaveLength(6)
     const eyebrows = [...html.matchAll(/<div class="eyebrow">([^<]+)<\/div>/g)].map((m) => m[1])
     expect(eyebrows).toEqual([
-      'autobuild · org structure',
       'autobuild · the board',
+      'autobuild · org structure',
+      'autobuild · integrations',
       'autobuild · guardrails',
-      'autobuild · seams',
       'autobuild · skills',
       'autobuild · get started',
     ])
@@ -110,12 +111,16 @@ describe('static site', () => {
     ])
   })
 
-  test('seams show one selected built-in per seam and an open adapter slot', async () => {
+  test('each integration group shows an example selection and room for a custom adapter', async () => {
     const { 'index.html': html } = defaultFiles
     expect(html.match(/class="seam-name"/g)).toHaveLength(3)
-    expect(html.match(/class="radio on"/g)).toHaveLength(3)
-    expect(html.match(/\[\+\] your adapter/g)).toHaveLength(3)
-    for (const adapter of ['Local files', 'GitHub Issues', 'Claude Code', 'Codex', 'Local git'])
+    expect(html.match(/role="radiogroup"/g)).toHaveLength(3)
+    for (const [i, selected] of ['Linear', 'Claude Code', 'GitHub'].entries()) {
+      expect(html).toContain(`type="radio" name="seam-${i}" value="${selected}" checked`)
+      expect(html).toContain(`type="radio" name="seam-${i}" value="your adapter"`)
+    }
+    expect(html.match(/class="seam-slot"/g)).toHaveLength(3)
+    for (const adapter of ['Local files', 'GitHub Issues', 'Claude Code', 'Codex', 'Local Git'])
       expect(html).toContain(adapter)
   })
 
@@ -147,7 +152,7 @@ describe('static site', () => {
       (m) => new URL((m[1] ?? '').replace(/&amp;/g, '&')).host,
     )
     expect(new Set(hosts)).toEqual(
-      new Set(['fonts.googleapis.com', 'github.com', 'www.autobuild.run', 'autobuild.run']),
+      new Set(['fonts.googleapis.com', 'www.autobuild.run']),
     )
     expect(js).not.toContain('fetch(')
   })

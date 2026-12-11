@@ -1,29 +1,53 @@
 {
   "size": "96x44",
-  "fps": 30,
-  "duration": 16,
-  "speed": 20,
-  "sim_every": 1.0,
-  "type_cps": 16,
+  "fps": 4,
+  "duration": 12,
+  "speed": 6,
+  "sim_every": 0,
   "steps": [
     {
       "at": 0,
-      "reply": {
-        "channel": "general",
-        "body": "On it. Telling @lead:t-103-webhook-retry-backoff to go with 30d, and holding T-6 for the deploy window."
-      }
-    },
-    {
-      "at": 2.0,
       "keys": "Tab"
     },
     {
-      "at": 2.6,
-      "type": "Go with 30d for T-5, and keep T-6 staged until after the deploy window."
+      "at": 0.5,
+      "post": {
+        "channel": "general",
+        "author": "user",
+        "body": "Before we launch the new plans, check whether any existing teams would lose access to a feature they use today."
+      }
     },
     {
-      "at": 8.0,
-      "keys": "Enter"
+      "at": 1,
+      "post": {
+        "channel": "general",
+        "author": "director",
+        "body": "Moving webhooks to Pro would cut off **312 free teams** with live integrations. Should the new pricing apply to existing teams?"
+      }
+    },
+    {
+      "at": 3,
+      "post": {
+        "channel": "general",
+        "author": "user",
+        "body": "How many of them depend on webhooks every day?"
+      }
+    },
+    {
+      "at": 5,
+      "post": {
+        "channel": "general",
+        "author": "director",
+        "body": "**86 of the 312** send events daily. I recommend keeping access for existing teams and applying Pro pricing to new signups."
+      }
+    },
+    {
+      "at": 10,
+      "post": {
+        "channel": "general",
+        "author": "user",
+        "body": "On #1, yes. Pro for new signups only. Keep existing teams on their current terms."
+      }
     }
   ]
 }
