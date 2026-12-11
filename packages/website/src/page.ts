@@ -1,5 +1,6 @@
 import { HEADLINE, LEAD, REPO_URL, SETUP_PROMPT, SETUP_URL, SITE_URL } from './constants'
 import { OG_HEIGHT, OG_IMAGE_ALT, OG_WIDTH } from './og'
+import { SCREEN_VARIANTS, type ScreenVariant, screenAsset } from './screens'
 
 const FONT_URL =
   'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700;800&amp;display=swap'
@@ -10,9 +11,20 @@ function setupPrompt(): string {
   return `<div class="prompt"><div class="prompt-row"><span class="prompt-caret" aria-hidden="true">›</span><code class="prompt-text">${text}</code><button class="copy" type="button" data-copy="${SETUP_PROMPT.replace(/'/g, '&#39;')}">Copy</button></div></div>`
 }
 
-/** A real Mission Control capture, with a portrait capture for phones. */
-function screen(name: string, alt: string): string {
-  return `<div class="screen"><div class="screen-bar"><span>ab up</span><span>~/code/your-repo</span></div><picture><source media="(max-width: 760px)" srcset="/assets/${name}-narrow.png" width="780" height="926"><img src="/assets/${name}.png" width="2336" height="1298" alt="${alt}"></picture></div>`
+/**
+ * A real TUI recording in a terminal window. The markup is a responsive still (one per
+ * terminal size); the client script swaps in the matching video unless the visitor prefers
+ * reduced motion.
+ */
+function screen(scene: string, alt: string): string {
+  const sources = SCREEN_VARIANTS.filter((v) => v.media)
+    .map(
+      (v) =>
+        `<source media="${v.media}" srcset="${screenAsset(scene, v.size, 'png')}" width="${v.width}" height="${v.height}">`,
+    )
+    .join('')
+  const desktop = SCREEN_VARIANTS[SCREEN_VARIANTS.length - 1] as ScreenVariant
+  return `<div class="screen" data-tui="${scene}"><div class="screen-bar"><span>ab up</span><span>~/code/your-repo</span></div><picture>${sources}<img src="${screenAsset(scene, desktop.size, 'png')}" width="${desktop.width}" height="${desktop.height}" alt="${alt}"></picture></div>`
 }
 
 function intro(eyebrow: string, title: string, lead: string): string {
@@ -24,7 +36,7 @@ const hero = `<section id="top" class="wrap hero">
 <p class="hero-lead">${LEAD}</p>
 ${setupPrompt()}
 <div class="actions"><a class="btn primary" href="/docs/">Documentation</a><a class="btn ghost" href="${REPO_URL}">GitHub</a></div>
-${screen('dashboard', "Autobuild's terminal dashboard: a live timeline of nine builds, including the Billing v2 integration branch with its child builds, above the director chat in #general and a pinned list of what needs your input")}
+${screen('dashboard', "Autobuild's terminal dashboard: a live timeline of thirteen builds, including the Observability v2 integration branch with its child builds, above the director chat in #general, where you tell the director to go with 30-day retention and it replies, beside a pinned list of what needs your input")}
 </section>`
 
 const t = (s: string): string => `<span class="t">${s}</span>`
@@ -53,7 +65,7 @@ ${intro('autobuild · org structure', 'Organized like an engineering team', 'A d
 
 const board = `<section class="stack">
 ${intro('autobuild · the board', 'Coordinated on a<br>message board', "The team works in channels. The director talks with you in #general and each build has its own channel. Agents hand work to each other with no code deciding what runs next. Nothing depends on an agent's memory, so any agent can crash or run out of context and pick up from the channel.")}
-${screen('channels', "Autobuild's Channels view: the build channel for T-49, where the planner, reviewers, coder, tester and lead post in turn until the lead requests a merge in #merges, beside a pinned ready-to-merge summary")}
+${screen('channels', "Autobuild's Channels view: the build channel for T-5, where the director unblocks the lead, then the coder, code reviewer, tester and lead post in turn until the lead requests a merge in #merges and the pinned summary reads ready to merge")}
 </section>`
 
 const receiptCommands: [string, string][] = [

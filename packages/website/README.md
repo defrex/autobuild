@@ -36,16 +36,33 @@ pages keep their own stylesheet, `src/styles.css`, served as `site.css`.
 
 `src/assets/` holds the images the page serves under `/assets/`:
 
-- `dashboard.png`, `channels.png` and their `-narrow` portrait forms are real
-  Mission Control captures of `ab ui --fixture` (2336x1298 at 2x, 780x926 for
-  phones). Retake them from a fixture when the TUI changes.
+- `<scene>-<size>.mp4` and `.png` are real recordings of `ab ui --fixture`,
+  with the poster frame as the still. There are two scenes, `dashboard` and
+  `channels`, each recorded at three terminal sizes: `desktop` (141x38),
+  `tablet` (96x44) and `phone` (44x44). Phones and tablets therefore get a
+  layout the TUI itself drew for their shape. The page serves the stills in a
+  responsive `<picture>`. `bindTuiVideos` (in `src/home-client.ts`) swaps in
+  the video for the current breakpoint, re-picks it when the breakpoint
+  changes, plays it only while it is on screen, and leaves the stills in place
+  for visitors who prefer reduced motion. `src/screens.ts` holds the sizes and
+  breakpoints.
 - `grain.png` is the tiled background grain, and `halo-*.png` are the
   amber halftone washes behind the hero, the body sections and the closing
   call to action.
 
+To regenerate the recordings after the TUI or a scene changes, build `ab` and
+run `scripts/tui-videos.sh path/to/ab`. Each `scenes/<scene>-<size>.json` is a
+recording script for `ab ui --fixture --record` (see the "Headless recording"
+section of `docs/design/interface.md`). `scripts/tui_video.py` then
+rasterizes each asciicast with Pillow into an H.264 MP4 and a poster, using
+JetBrains Mono, the screenshot palette and 8x16 CSS px cells at 2x. It needs
+`ffmpeg` and JetBrains Mono; set `JETBRAINS_MONO_DIR` if the font is not
+installed system-wide. To add a size, add a `SCREEN_VARIANTS` entry and its
+scene scripts. Its pixel size is `((cols*8+40)*2) x ((rows*16+40)*2)`.
+
 `src/og.png`, the link-preview card, is a 1200x630 screenshot of the card page
 `renderOgCard` in `src/og.ts` renders. To retake it after changing the
-headline, styles or dashboard capture, run `bun run build`, write
+headline, styles or `dashboard-desktop.png`, run `bun run build`, write
 `renderOgCard()` to `dist/og-card.html`, serve `dist/` and screenshot that page
 at 1200x630 with a headless browser once the webfont has loaded.
 

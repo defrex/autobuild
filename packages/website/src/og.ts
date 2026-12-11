@@ -30,7 +30,7 @@ html, body { width: ${OG_WIDTH}px; height: ${OG_HEIGHT}px; overflow: hidden; }
 </style>
 </head>
 <body>
-<div class="page card"><img class="halo halo-hero" src="/assets/halo-hero.png" alt=""><div class="card-mast"><b class="wordmark">Autobuild</b><span>${REPO_URL.replace('https://', '')}</span></div><h1 class="display">${HEADLINE}</h1><div class="screen"><img src="/assets/dashboard.png" width="2336" height="1298" alt=""></div></div>
+<div class="page card"><img class="halo halo-hero" src="/assets/halo-hero.png" alt=""><div class="card-mast"><b class="wordmark">Autobuild</b><span>${REPO_URL.replace('https://', '')}</span></div><h1 class="display">${HEADLINE}</h1><div class="screen"><img src="/assets/dashboard-desktop.png" width="2336" height="1296" alt=""></div></div>
 </body>
 </html>
 `

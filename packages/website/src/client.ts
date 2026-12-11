@@ -1,5 +1,5 @@
 import { bindDocs } from './docs-client'
-import { bindCopyButtons } from './home-client'
+import { bindCopyButtons, bindTuiVideos } from './home-client'
 import { bindSiteHeader } from './site-header-client'
 import {
   SEAMS,
@@ -61,6 +61,7 @@ if (typeof document !== 'undefined') {
   bindSiteHeader()
   bindDocs()
   bindCopyButtons()
+  bindTuiVideos()
   const selector = document.querySelector<HTMLElement>('.seam-selector')
   if (selector && SEAMS.length > 0) bindSeams(selector)
 }

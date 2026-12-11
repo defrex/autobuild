@@ -1,0 +1,29 @@
+{
+  "size": "96x44",
+  "fps": 30,
+  "duration": 16,
+  "speed": 20,
+  "sim_every": 1.0,
+  "type_cps": 16,
+  "steps": [
+    {
+      "at": 0,
+      "reply": {
+        "channel": "general",
+        "body": "On it. Telling @lead:t-103-webhook-retry-backoff to go with 30d, and holding T-6 for the deploy window."
+      }
+    },
+    {
+      "at": 2.0,
+      "keys": "Tab"
+    },
+    {
+      "at": 2.6,
+      "type": "Go with 30d for T-5, and keep T-6 staged until after the deploy window."
+    },
+    {
+      "at": 8.0,
+      "keys": "Enter"
+    }
+  ]
+}

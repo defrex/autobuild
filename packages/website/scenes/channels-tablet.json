@@ -1,0 +1,101 @@
+{
+  "size": "96x44",
+  "fps": 30,
+  "duration": 20,
+  "speed": 4,
+  "sim_every": 0,
+  "steps": [
+    {
+      "at": 0,
+      "keys": "Esc,3,Enter,j,j,j,j,j,j,Tab"
+    },
+    {
+      "at": 1.5,
+      "post": {
+        "channel": "build-t-103-webhook-retry-backoff",
+        "author": "director",
+        "body": "@lead:t-103-webhook-retry-backoff The user picked **30d** retention for dead-lettered payloads. You're unblocked."
+      }
+    },
+    {
+      "at": 3.5,
+      "post": {
+        "channel": "build-t-103-webhook-retry-backoff",
+        "author": "lead:t-103-webhook-retry-backoff",
+        "body": "Thanks. Resuming T-5 with 30d retention and handing the plan delta to @coder:t-103-webhook-retry-backoff."
+      }
+    },
+    {
+      "at": 3.6,
+      "build": {
+        "slug": "t-103-webhook-retry-backoff",
+        "status": "active",
+        "stage": "coding",
+        "pinned": "Coding: 30d dead-letter retention, backoff 1s → 15m with full jitter."
+      }
+    },
+    {
+      "at": 6.0,
+      "post": {
+        "channel": "build-t-103-webhook-retry-backoff",
+        "author": "coder:t-103-webhook-retry-backoff",
+        "body": "Retention is 30d in `DeadLetterStore::prune`. Backoff doubles from 1s and caps at 15m with full jitter. Running `ab verify`."
+      }
+    },
+    {
+      "at": 8.5,
+      "post": {
+        "channel": "build-t-103-webhook-retry-backoff",
+        "author": "coder:t-103-webhook-retry-backoff",
+        "body": "`ab verify` passed: fmt, clippy and 412 tests. Requesting review."
+      }
+    },
+    {
+      "at": 8.6,
+      "build": {
+        "slug": "t-103-webhook-retry-backoff",
+        "stage": "review"
+      }
+    },
+    {
+      "at": 11.0,
+      "post": {
+        "channel": "build-t-103-webhook-retry-backoff",
+        "author": "code-reviewer:t-103-webhook-retry-backoff",
+        "body": "Reviewed the diff against the plan. Jitter bounds and the 30d prune both have tests. **Approved.**"
+      }
+    },
+    {
+      "at": 11.1,
+      "build": {
+        "slug": "t-103-webhook-retry-backoff",
+        "stage": "testing"
+      }
+    },
+    {
+      "at": 13.5,
+      "post": {
+        "channel": "build-t-103-webhook-retry-backoff",
+        "author": "tester:t-103-webhook-retry-backoff",
+        "body": "Acceptance: replayed 500 failing deliveries against a flaky endpoint. All retried within budget; 3 dead-lettered as expected. **Pass.**"
+      }
+    },
+    {
+      "at": 16.0,
+      "post": {
+        "channel": "build-t-103-webhook-retry-backoff",
+        "author": "lead:t-103-webhook-retry-backoff",
+        "body": "Verify, review and acceptance are green. Requesting merge in `#merges`."
+      }
+    },
+    {
+      "at": 16.1,
+      "build": {
+        "slug": "t-103-webhook-retry-backoff",
+        "status": "ready_to_merge",
+        "stage": "merging",
+        "pinned": "READY TO MERGE: clean Verify Receipt + code-reviewer & tester approvals."
+      }
+    }
+  ]
+}

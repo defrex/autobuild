@@ -30,10 +30,12 @@ describe('static site', () => {
       'site.js',
     ])
     expect((await readdir(join(dir, 'assets'))).sort()).toEqual([
-      'channels-narrow.png',
-      'channels.png',
-      'dashboard-narrow.png',
-      'dashboard.png',
+      ...['channels', 'dashboard'].flatMap((scene) =>
+        ['desktop', 'phone', 'tablet'].flatMap((size) => [
+          `${scene}-${size}.mp4`,
+          `${scene}-${size}.png`,
+        ]),
+      ),
       'grain.png',
       'halo-body.png',
       'halo-hero.png',
@@ -61,8 +63,10 @@ describe('static site', () => {
       /<a class="btn primary" href="\/docs\/">Documentation<\/a><a class="btn ghost" href="[^"]+">GitHub<\/a>/,
     )
     expect(hero.indexOf('class="actions"')).toBeLessThan(hero.indexOf('class="screen"'))
-    expect(hero).toContain('srcset="/assets/dashboard-narrow.png"')
-    expect(hero).toContain('src="/assets/dashboard.png"')
+    expect(hero).toContain('data-tui="dashboard"')
+    expect(hero).toContain('<source media="(max-width: 760px)" srcset="/assets/dashboard-phone.png" width="784" height="1488">')
+    expect(hero).toContain('<source media="(max-width: 1100px)" srcset="/assets/dashboard-tablet.png" width="1616" height="1488">')
+    expect(hero).toContain('src="/assets/dashboard-desktop.png" width="2336" height="1296"')
   })
 
   test('the page opens and closes on the same setup prompt', async () => {
@@ -88,7 +92,7 @@ describe('static site', () => {
     ])
     expect(html.match(/role="img" aria-label="[^"]+"/g)).toHaveLength(1)
     // Both captures carry alt text; decorative halos are hidden from assistive tech.
-    expect(html.match(/<img src="\/assets\/[a-z]+\.png"[^>]* alt="[^"]{40,}"/g)).toHaveLength(2)
+    expect(html.match(/<img src="\/assets\/[a-z]+-desktop\.png"[^>]* alt="[^"]{40,}"/g)).toHaveLength(2)
     expect(html.match(/<img class="halo [^"]+"[^>]* alt="" aria-hidden="true"/g)).toHaveLength(3)
     const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1])
     expect(new Set(ids).size).toBe(ids.length)

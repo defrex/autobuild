@@ -24,7 +24,9 @@ export async function handleRequest(request: Request): Promise<Response> {
         ? 'text/html; charset=utf-8'
         : name.endsWith('.png')
           ? 'image/png'
-          : (TYPES[name] ?? 'text/plain'),
+          : name.endsWith('.mp4')
+            ? 'video/mp4'
+            : (TYPES[name] ?? 'text/plain'),
     },
   })
 }

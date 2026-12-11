@@ -241,7 +241,8 @@ code {
   color: var(--dim);
   border-bottom: 1px solid var(--rule);
 }
-.screen img {
+.screen img,
+.screen video {
   display: block;
   width: 100%;
   height: auto;
