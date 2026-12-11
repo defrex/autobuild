@@ -8,17 +8,19 @@ Binaries are distributed via platform-specific `optionalDependencies` with **zer
 
 ## Install
 
-During the 2.0 beta cycle, install from the `beta` dist-tag:
+**Upgrading from 1.x?** Finish active builds and export your tickets with the old CLI before upgrading. Follow the [migration checklist](https://github.com/defrex/autobuild/blob/main/skills/guide/references/migrate-1x.md).
+
+For a new project, choose your package manager.
 
 ```bash
 # Bun
-bun add -D @defrex/autobuild@beta
+bun add -D @defrex/autobuild
 
 # npm
-npm i -D @defrex/autobuild@beta
+npm i -D @defrex/autobuild
 
 # pnpm
-pnpm add -D @defrex/autobuild@beta
+pnpm add -D @defrex/autobuild
 ```
 
 ### Pinning an exact version
@@ -28,24 +30,21 @@ Because all platform packages under `optionalDependencies` are pinned to the exa
 ```json
 {
   "devDependencies": {
-    "@defrex/autobuild": "2.0.0-alpha.1"
+    "@defrex/autobuild": "2.0.0"
   }
 }
 ```
 
 ## Repo setup and skill upgrades
 
-Initialize Autobuild in your repository:
+Run these commands from your repository root. Work with the setup agent to finish configuration, then start the dashboard in your terminal.
 
 ```bash
-ab init
+npx ab init
+npx ab up
 ```
 
-When upgrading `@defrex/autobuild` to a newer version that updates bundled role skills, refresh your vendored skills with:
-
-```bash
-ab init --overwrite-skills
-```
+See [Getting started](https://www.autobuild.run/docs/getting-started/) for the walkthrough. After upgrading within 2.x, use `npx ab skills upgrade` to merge new defaults into your installed skills. Review the changes before committing.
 
 ## Supported platforms
 
@@ -58,8 +57,6 @@ ab init --overwrite-skills
 
 Make sure optional dependencies are enabled when installing (do not pass `--no-optional` or `--omit=optional`). Standalone release tarballs and checksums are also published on [GitHub Releases](https://github.com/defrex/autobuild/releases).
 
-## Dist-tags (`beta`, `next`, `latest`)
+## Dist-tags
 
-- Beta pre-releases (`-beta` / `-beta.*`, such as `2.0.0-beta.1`) are published under the **`beta`** dist-tag so 1.x users on `latest` are unaffected.
-- Other pre-release versions containing a `-` suffix (such as `2.0.0-alpha.1` or `2.0.0-rc.1`) are published under the **`next`** dist-tag.
-- Stable `2.x.y` releases are published under the **`latest`** dist-tag.
+Stable releases use `latest`. Alpha and beta releases use `alpha` and `beta` respectively. Other prereleases use `next`.
