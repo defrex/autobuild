@@ -149,6 +149,20 @@ pub enum Commands {
         /// 0-based terminal cells
         #[arg(long, value_name = "SEQ", requires = "dump_frame")]
         keys: Option<String>,
+
+        /// Record a scripted fixture session headlessly to an asciicast v2 file, from a JSON
+        /// recording script (requires `--fixture`; see docs/design/interface.md)
+        #[arg(
+            long,
+            value_name = "SCRIPT",
+            requires = "fixture",
+            conflicts_with = "dump_frame"
+        )]
+        record: Option<PathBuf>,
+
+        /// Where `--record` writes the cast (default: stdout)
+        #[arg(long, value_name = "FILE", requires = "record")]
+        out: Option<PathBuf>,
     },
 
     /// Launch an interactive native CLI session in the Director role

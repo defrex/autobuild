@@ -1,0 +1,126 @@
+//! Portrait and narrow terminal layouts (interface.md §2, "Narrow terminals").
+
+use crate::fixtures::{FixtureScenario, FixtureWorkspace, fixture_fixed_now};
+
+use super::{parse_input_script, render_script_to_string_at};
+
+fn workspace() -> FixtureWorkspace {
+    FixtureWorkspace::create_at(FixtureScenario::Showcase, false, fixture_fixed_now()).unwrap()
+}
+
+fn dump(ws: &FixtureWorkspace, w: u16, h: u16, script: &str) -> Vec<String> {
+    let events = parse_input_script(script).unwrap();
+    render_script_to_string_at(
+        ws.repo_root(),
+        w,
+        h,
+        &events,
+        Some("showcase"),
+        Some(ws.now()),
+    )
+    .unwrap()
+    .lines()
+    .map(str::to_string)
+    .collect()
+}
+
+/// Keys that open the Channels tab with its list focused, then select `#build-t-103-…`.
+const OPEN_BUILD_CHANNEL_LIST: &str = "Esc,3,Enter,j,j,j,j,j,j";
+
+#[test]
+fn narrow_builds_pane_collapses_status_and_keeps_half_the_width_for_the_timeline() {
+    let ws = workspace();
+    let frame = dump(&ws, 46, 20, "");
+    let ruler = &frame[2];
+    assert!(!ruler.contains("STATUS"), "{ruler}");
+    // The axis starts at `-10m` (the auto window zooms in when narrow; see below) and ends
+    // at `NOW` on the right border.
+    let axis_start = ruler.find("-10m").expect("axis label");
+    let axis_cols = ruler[axis_start..].chars().count() - 1;
+    assert!(
+        axis_cols >= 21,
+        "timeline is only {axis_cols} columns: {ruler}"
+    );
+    assert!(ruler.trim_end().ends_with("NOW│"), "{ruler}");
+    // Each build row carries a one-cell status light right before its timeline.
+    assert!(frame[4].contains("… ●"), "{}", frame[4]);
+
+    // At 72 columns and wider the full STATUS column comes back.
+    let wide = dump(&ws, 74, 20, "");
+    assert!(wide[2].contains("STATUS"), "{}", wide[2]);
+    assert!(wide[3].contains("COLLECTING"), "{}", wide[3]);
+}
+
+#[test]
+fn narrow_channels_tab_shows_the_list_or_the_channel_never_both() {
+    let ws = workspace();
+    let list = dump(&ws, 46, 30, OPEN_BUILD_CHANNEL_LIST);
+    assert!(list[1].starts_with("┌ Channels "), "{}", list[1]);
+    assert!(
+        list.iter()
+            .any(|l| l.contains("▸ #build-t-103-webhook-retry-backoff"))
+    );
+    assert!(
+        !list.iter().any(|l| l.contains("┐┌")),
+        "two panes side by side"
+    );
+
+    let channel = dump(&ws, 46, 30, &format!("{OPEN_BUILD_CHANNEL_LIST},Enter"));
+    assert!(
+        channel[1].starts_with("┌ #build-t-103-webhook-retry-backoff "),
+        "{}",
+        channel[1]
+    );
+    assert!(!channel.iter().any(|l| l.contains("CHANNELS")));
+
+    // Tab returns to the list.
+    let back = dump(&ws, 46, 30, &format!("{OPEN_BUILD_CHANNEL_LIST},Enter,Tab"));
+    assert!(back[1].starts_with("┌ Channels "), "{}", back[1]);
+
+    // Wide enough, both panes share the row again.
+    let wide = dump(&ws, 100, 30, &format!("{OPEN_BUILD_CHANNEL_LIST},Enter"));
+    assert!(wide[1].contains("┐┌ #build-t-103"), "{}", wide[1]);
+}
+
+#[test]
+fn stacked_pinned_pane_is_only_as_tall_as_its_content() {
+    let ws = workspace();
+    let frame = dump(&ws, 46, 40, &format!("{OPEN_BUILD_CHANNEL_LIST},Enter"));
+    let pinned = frame.iter().position(|l| l.contains("│ Pinned ")).unwrap();
+    let divider = frame[pinned..]
+        .iter()
+        .position(|l| l.starts_with('├'))
+        .unwrap();
+    // `Pinned`, a blank row, then the two-line BLOCKED summary.
+    assert_eq!(divider, 4, "{}", frame.join("\n"));
+}
+
+#[test]
+fn narrow_footer_drops_whole_hints_instead_of_cutting_one() {
+    let ws = workspace();
+    let full = "←/→: switch tab  Tab/Enter: focus pane  1-3: jump  q: quit";
+    let frame = dump(&ws, 46, 20, "Esc");
+    let footer = frame.last().unwrap().trim_end();
+    assert_eq!(footer, "←/→: switch tab  Tab/Enter: focus pane");
+    assert!(full.starts_with(footer));
+}
+
+#[test]
+fn auto_gantt_window_zooms_in_on_narrow_timelines_and_keeps_fixed_windows() {
+    let ws = workspace();
+    // Wide: the auto window fits the whole showcase history.
+    let wide = dump(&ws, 141, 20, "");
+    assert!(wide[2].contains("-15m"), "{}", wide[2]);
+    assert!(!wide[3].contains('◀'), "{}", wide[3]);
+    // Phone width: at most 30s per column, so 10m; clipped history is marked.
+    let narrow = dump(&ws, 44, 20, "");
+    assert!(narrow[2].contains("-10m"), "{}", narrow[2]);
+    assert!(
+        narrow.iter().any(|l| l.contains('◀')),
+        "{}",
+        narrow.join("\n")
+    );
+    // An explicit window from `]` is kept, even when narrow: auto(10m) → 15m.
+    let zoomed_out = dump(&ws, 44, 20, "]");
+    assert!(zoomed_out[2].contains("-15m"), "{}", zoomed_out[2]);
+}

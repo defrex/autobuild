@@ -45,6 +45,8 @@ use super::update::{UPDATE_MODAL_HINTS, UpdateBadge, UpdateButton, UpdateModalHi
 const SIDE_BY_SIDE_MIN_WIDTH: u16 = 96;
 /// Minimum channel pane width to render channel feed and Pinned side-by-side in Channels.
 const FEED_SIDE_BY_SIDE_MIN_WIDTH: u16 = 72;
+/// Below this width the Channels tab shows the list or the channel, not both.
+const CHANNELS_SPLIT_MIN_WIDTH: u16 = 72;
 
 pub fn render(frame: &mut Frame, app: &App) -> HitRegions {
     let mut hits = HitRegions::default();
@@ -184,8 +186,41 @@ fn update_badge_style(badge: &UpdateBadge) -> Style {
 /// Gap between `Autobuild 2.0` and the update badge.
 const UPDATE_BADGE_GAP: &str = "  ";
 
+/// The top-right navigation tabs, in order (`1`/`2`/`3` jump to them).
+const HEADER_TABS: [(ScreenTab, &str); 3] = [
+    (ScreenTab::Dashboard, "Dashboard"),
+    (ScreenTab::Tickets, "Tickets"),
+    (ScreenTab::Channels, "Channels"),
+];
+
+/// Width of the tabs (` Dashboard   Tickets   Channels `), whatever their state: each label
+/// is padded by a cell on both sides and the tabs are one cell apart.
+fn header_tabs_width() -> usize {
+    HEADER_TABS
+        .iter()
+        .map(|(_, label)| display_width(label) + 2)
+        .sum::<usize>()
+        + HEADER_TABS.len()
+        - 1
+}
+
+/// The header's left side under width pressure: the `[FIXTURE: …]` badge goes first, then
+/// `Autobuild 2.0` shortens to `Autobuild`, so the navigation tabs stay whole.
+fn header_left_parts(fixture: Option<&str>, total_w: usize) -> (&'static str, Option<String>) {
+    let fits = |left: usize| total_w >= left + header_tabs_width() + 2;
+    let badge = fixture.map(|f| format!(" [FIXTURE: {f}]"));
+    match badge {
+        Some(badge) if fits(display_width("Autobuild 2.0") + display_width(&badge)) => {
+            ("Autobuild 2.0", Some(badge))
+        }
+        _ if fits(display_width("Autobuild 2.0")) => ("Autobuild 2.0", None),
+        _ => ("Autobuild", None),
+    }
+}
+
 fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    let product = "Autobuild 2.0";
+    let (product, fixture_badge) =
+        header_left_parts(app.fixture_label.as_deref(), area.width as usize);
     let mut left_spans = vec![Span::styled(
         product,
         Style::default()
@@ -193,9 +228,9 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
             .add_modifier(Modifier::BOLD),
     )];
 
-    if let Some(fixture) = &app.fixture_label {
+    if let Some(badge) = fixture_badge {
         left_spans.push(Span::styled(
-            format!(" [FIXTURE: {fixture}]"),
+            badge,
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -204,11 +239,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
 
     // Top-right navigation tabs: `Dashboard` | `Tickets` | `Channels` (1/2/3 still jump)
     let active_tab = app.active_tab();
-    let tab_defs: [(ScreenTab, &str); 3] = [
-        (ScreenTab::Dashboard, "Dashboard"),
-        (ScreenTab::Tickets, "Tickets"),
-        (ScreenTab::Channels, "Channels"),
-    ];
+    let tab_defs = HEADER_TABS;
 
     let mut right_spans: Vec<Span> = Vec::new();
     let mut tab_offsets: Vec<(usize, usize, ScreenTab)> = Vec::new();
@@ -586,13 +617,29 @@ fn format_axis_duration(secs: i64) -> String {
     }
 }
 
+/// `"▸ "` (2) + slug + `" "` + status + `" "`.
+fn gantt_prefix_width(slug_w: usize, status_w: usize) -> usize {
+    2 + slug_w + 1 + status_w + 1
+}
+
+/// Timeline columns in a Builds pane whose inner width is `inner_w`.
+fn gantt_bar_cols(inner_w: usize) -> usize {
+    let (slug_w, status_w) = gantt_label_columns(inner_w);
+    inner_w
+        .saturating_sub(gantt_prefix_width(slug_w, status_w))
+        .max(8)
+}
+
 fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.builds_pane = Some(area);
     let focused = !app.tabs_focused && !app.channels_open && app.focus == FocusPane::Builds;
     let rows = app.visible_build_rows();
     let now = app.now();
-    let window_secs = app.gantt_window_secs(&rows, now);
-    let offset_secs = app.gantt_effective_offset_secs(&rows, now);
+    // The bar width is fixed by the pane, so the window can fit it before anything is drawn.
+    let bar_cols = gantt_bar_cols(area.width.saturating_sub(2) as usize);
+    let window_secs = app.gantt_window_secs_for(&rows, now, bar_cols);
+    let offset_secs = app.gantt_effective_offset_secs_for(&rows, now, bar_cols);
+    hits.gantt_bar_cols = bar_cols;
 
     let active_tickets = app
         .tickets
@@ -659,20 +706,9 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     }
 
     // Adaptive column geometry: strictly BUILD + STATUS + full-width Gantt bar.
-    let total_w = inner.width as usize;
-    let slug_w: usize = if total_w >= 150 {
-        40
-    } else if total_w >= 115 {
-        32
-    } else if total_w >= 90 {
-        26
-    } else {
-        20
-    };
-    let status_w: usize = 11;
-    // prefix = "▸ " (2) + slug + " " + status + " "
-    let prefix_w = 2 + slug_w + 1 + status_w + 1;
-    let bar_w = total_w.saturating_sub(prefix_w).max(8);
+    let (slug_w, status_w) = gantt_label_columns(inner.width as usize);
+    let prefix_w = gantt_prefix_width(slug_w, status_w);
+    let bar_w = bar_cols;
 
     let mut lines: Vec<Line> = Vec::with_capacity(inner.height as usize);
 
@@ -747,6 +783,29 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     }
 }
 
+/// Width of the STATUS column at comfortable widths.
+const GANTT_STATUS_W: usize = 11;
+/// Below this inner width the STATUS column collapses to a one-cell status light.
+const GANTT_COMPACT_BELOW: usize = 70;
+
+/// `(BUILD, STATUS)` column widths for a Builds pane `total_w` cells wide. Wide panes get
+/// fixed steps; narrow (portrait) panes collapse STATUS to a colored `●` and give the title
+/// about two fifths of the width, so the timeline keeps roughly half the pane instead of a
+/// sliver.
+fn gantt_label_columns(total_w: usize) -> (usize, usize) {
+    if total_w >= 150 {
+        (40, GANTT_STATUS_W)
+    } else if total_w >= 115 {
+        (32, GANTT_STATUS_W)
+    } else if total_w >= 90 {
+        (26, GANTT_STATUS_W)
+    } else if total_w >= GANTT_COMPACT_BELOW {
+        (20, GANTT_STATUS_W)
+    } else {
+        ((total_w * 2 / 5).clamp(12, 24), 1)
+    }
+}
+
 fn build_ruler_line(
     prefix_w: usize,
     bar_w: usize,
@@ -755,7 +814,12 @@ fn build_ruler_line(
     slug_w: usize,
     status_w: usize,
 ) -> Line<'static> {
-    let mut header = format!("  {:<slug_w$} {:<status_w$} ", "BUILD", "STATUS");
+    let status_head = if status_w < "STATUS".len() {
+        ""
+    } else {
+        "STATUS"
+    };
+    let mut header = format!("  {:<slug_w$} {:<status_w$} ", "BUILD", status_head);
     let cur_len = header.chars().count();
     if cur_len < prefix_w {
         header.push_str(&" ".repeat(prefix_w - cur_len));
@@ -938,7 +1002,14 @@ fn build_gantt_row(
         Span::styled(" ", apply_bg(Style::default())),
     ]);
 
-    if let Some(actor) = &status.active_actor {
+    if status_w < 2 {
+        // Compact: a status light in the agent's phase color, else the tone's color.
+        let light = match &status.active_actor {
+            Some(actor) => Style::default().fg(GanttPhase::from_actor(actor).color()),
+            None => status_style,
+        };
+        spans.push(Span::styled("●", apply_bg(light)));
+    } else if let Some(actor) = &status.active_actor {
         let dot_color = GanttPhase::from_actor(actor).color();
         let text_w = status_w.saturating_sub(2);
         let role_text = format!("{:<text_w$}", truncate_ellipsis(&status.label, text_w));
@@ -1337,10 +1408,14 @@ fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
             pinned_metrics.lines_below,
         );
     } else {
+        let pinned_w = inner.width.saturating_sub(2) as usize;
+        let pinned_rows = prewrap_rows(build_general_pinned_lines(app, true, pinned_w), pinned_w)
+            .lines
+            .len();
         let split = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Percentage(38),
+                Constraint::Length(stacked_pinned_height(pinned_rows, inner.height, 38)),
                 Constraint::Length(1),
                 Constraint::Min(4),
             ])
@@ -2468,6 +2543,17 @@ fn render_channels_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut H
         return;
     }
 
+    // Too narrow for the list beside a readable channel: show one pane at a time, the list
+    // while it has focus and the selected channel otherwise (Tab, ←/→ and Enter switch).
+    if area.width < CHANNELS_SPLIT_MIN_WIDTH {
+        if !app.tabs_focused && app.channels_focus == ChannelsFocus::List {
+            render_channels_sidebar(frame, area, app, hits);
+        } else {
+            render_feed_view(frame, area, app, hits);
+        }
+        return;
+    }
+
     let sidebar_w = ((area.width as u32 * 26) / 100).clamp(24, 36) as u16;
     let sidebar_w = sidebar_w.min(area.width.saturating_sub(20).max(16));
 
@@ -2929,10 +3015,25 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     )
                     .map(|r| (r, cid.clone()));
                 } else if has_pinned && content_area.height >= 7 {
+                    let pinned_rows = prewrap_rows(
+                        feed_channel_pinned_lines(
+                            app,
+                            is_general,
+                            pinned_text,
+                            content_area.width.saturating_sub(2) as usize,
+                        ),
+                        content_area.width.saturating_sub(2) as usize,
+                    )
+                    .lines
+                    .len();
                     let split = Layout::default()
                         .direction(Direction::Vertical)
                         .constraints([
-                            Constraint::Percentage(36),
+                            Constraint::Length(stacked_pinned_height(
+                                pinned_rows,
+                                content_area.height,
+                                36,
+                            )),
                             Constraint::Length(1),
                             Constraint::Min(4),
                         ])
@@ -3490,30 +3591,16 @@ fn render_feed_channel_column(
     metrics
 }
 
-fn render_feed_channel_pinned(
-    frame: &mut Frame,
-    area: Rect,
+/// The Channels-tab `Pinned` pane's lines at `width`: the briefing for `#general`, else a
+/// `Pinned` heading, any runner overrides, and the channel's pinned summary.
+fn feed_channel_pinned_lines(
     app: &App,
-    hits: &mut HitRegions,
     is_general: bool,
     pinned_text: Option<&str>,
-) -> ScrollRenderMetrics {
-    hits.modal_pinned_pane = Some(area);
-    if area.width < 4 || area.height < 1 {
-        return ScrollRenderMetrics::default();
-    }
-    let inner = Rect::new(
-        area.x.saturating_add(1),
-        area.y,
-        area.width.saturating_sub(2),
-        area.height,
-    );
-    if inner.width < 2 || inner.height < 1 {
-        return ScrollRenderMetrics::default();
-    }
-
-    let mut lines = if is_general {
-        build_general_pinned_lines(app, true, inner.width as usize)
+    width: usize,
+) -> LinkedLines {
+    if is_general {
+        build_general_pinned_lines(app, true, width)
     } else {
         let mut out = LinkedLines::from_lines(vec![
             Line::from(Span::styled(
@@ -3541,7 +3628,7 @@ fn render_feed_channel_pinned(
             out.append(markdown::render_markdown_linked(
                 text,
                 "",
-                inner.width as usize,
+                width,
                 MarkdownOptions {
                     base_style: Style::default().fg(Color::Gray),
                     allowed_mentions: None,
@@ -3550,7 +3637,39 @@ fn render_feed_channel_pinned(
             ));
         }
         out
-    };
+    }
+}
+
+/// Height for a `Pinned` pane stacked above a channel's messages: its wrapped content, at
+/// most `max_pct` percent of `total` rows, so a short summary leaves the rest to messages.
+fn stacked_pinned_height(content_rows: usize, total: u16, max_pct: u16) -> u16 {
+    let cap = ((u32::from(total) * u32::from(max_pct)) / 100) as u16;
+    (content_rows.min(usize::from(u16::MAX)) as u16).clamp(1, cap.max(1))
+}
+
+fn render_feed_channel_pinned(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut HitRegions,
+    is_general: bool,
+    pinned_text: Option<&str>,
+) -> ScrollRenderMetrics {
+    hits.modal_pinned_pane = Some(area);
+    if area.width < 4 || area.height < 1 {
+        return ScrollRenderMetrics::default();
+    }
+    let inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y,
+        area.width.saturating_sub(2),
+        area.height,
+    );
+    if inner.width < 2 || inner.height < 1 {
+        return ScrollRenderMetrics::default();
+    }
+
+    let mut lines = feed_channel_pinned_lines(app, is_general, pinned_text, inner.width as usize);
     let owner = match &app.selected_feed {
         FeedLoadTarget::Channel(cid) => Some(LinkOwner::Channel(cid.clone())),
         FeedLoadTarget::Agent(_) => None,
@@ -4045,6 +4164,8 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     let width = area.width as usize;
+    let hints = fit_footer_hints(hints, width);
+    let hints = hints.as_str();
     let hint_style = Style::default().fg(Color::DarkGray);
     let mut spans = Vec::new();
     match status {
@@ -4073,6 +4194,27 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The leading footer hints (`key: action` entries two spaces apart) that fit in `width`, so a
+/// narrow terminal drops whole hints from the end instead of cutting one mid-word.
+fn fit_footer_hints(hints: &str, width: usize) -> String {
+    if display_width(hints) <= width {
+        return hints.to_string();
+    }
+    let mut out = String::new();
+    for entry in hints.split("  ") {
+        let candidate = if out.is_empty() {
+            entry.to_string()
+        } else {
+            format!("{out}  {entry}")
+        };
+        if display_width(&candidate) > width {
+            break;
+        }
+        out = candidate;
+    }
+    out
 }
 
 /// Message-header spans for `author`. External agents (ADR 018 §5) render as a bold sanitized
@@ -6571,9 +6713,10 @@ mod tests {
         let frame = buffer_to_string(buf);
         let (status_x, header_y) =
             find_substring_pos(buf, "STATUS").unwrap_or_else(|| panic!("no STATUS:\n{frame}"));
-        let (ruler_x, ruler_y) =
-            find_substring_pos(buf, "-1h").unwrap_or_else(|| panic!("no ruler:\n{frame}"));
-        assert_eq!(ruler_y, header_y);
+        // The ruler's first label (`-<window>`) on the header row, whatever the window.
+        let ruler_x = (status_x + "STATUS".len() as u16..buf.area.width)
+            .find(|&x| buf.cell((x, header_y)).unwrap().symbol() == "-")
+            .unwrap_or_else(|| panic!("no ruler:\n{frame}"));
         // status_w (11) + one separator space.
         assert_eq!(ruler_x, status_x + 12, "ruler misaligned:\n{frame}");
         for label in row_labels {
