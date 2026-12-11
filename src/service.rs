@@ -370,7 +370,7 @@ impl crate::tickets::portable::TicketSink for ServiceTicketSink<'_> {
 pub const TARGET_SYNC_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// [`Service::ticket_list_report`] result: the listing plus the ticket adapter's non-fatal
-/// diagnostics. Serialized as the `ab ticket list --json` envelope (tickets.md §6).
+/// diagnostics. Serialized as the `ab ticket list --json` envelope (tickets.md §7).
 #[derive(Debug, Clone, Serialize)]
 pub struct TicketListReport {
     pub tickets: Vec<Ticket>,
@@ -386,7 +386,7 @@ impl TicketListReport {
     }
 }
 
-/// `ab ticket export` result (tickets.md §6.1).
+/// `ab ticket export` result (tickets.md §7.1).
 #[derive(Debug, Clone, Serialize)]
 pub struct TicketExportReport {
     pub dir: PathBuf,
@@ -399,7 +399,7 @@ pub struct TicketExportReport {
     pub diagnostics: Vec<String>,
 }
 
-/// `ab ticket import` options (tickets.md §6.1).
+/// `ab ticket import` options (tickets.md §7.1).
 #[derive(Debug, Clone, Default)]
 pub struct TicketImportOptions {
     /// Only import tickets whose mapped 2.0 status is listed (`None` = every status).
@@ -437,7 +437,7 @@ pub struct TicketImportDeferredBlock {
     pub applied: bool,
 }
 
-/// `ab ticket import` result (tickets.md §6.1). A non-empty `errors` means nothing was written.
+/// `ab ticket import` result (tickets.md §7.1). A non-empty `errors` means nothing was written.
 #[derive(Debug, Clone, Serialize)]
 pub struct TicketImportReport {
     pub layout: crate::tickets::portable::Layout,
@@ -456,7 +456,7 @@ pub struct TicketImportReport {
 }
 
 /// [`Service::ticket_show_report`] result. `ticket` is `None` when the ticket does not
-/// exist; serialized as the `ab ticket show --json` envelope (tickets.md §6).
+/// exist; serialized as the `ab ticket show --json` envelope (tickets.md §7).
 #[derive(Debug, Clone, Serialize)]
 pub struct TicketShowReport {
     pub ticket: Option<Ticket>,
@@ -1476,7 +1476,7 @@ impl Service {
         })
     }
 
-    /// `ab ticket search` (tickets.md §6): tickets matching `query` across every status unless
+    /// `ab ticket search` (tickets.md §7): tickets matching `query` across every status unless
     /// `status` is set, capped at `limit` (default [`DEFAULT_SEARCH_LIMIT`], at most
     /// [`MAX_SEARCH_LIMIT`]). The local source searches the Board; an external source calls
     /// `ticket.search` (refused with an actionable error when the adapter lacks the capability)
@@ -1718,7 +1718,7 @@ impl Service {
         Ok(ticket)
     }
 
-    /// `ab ticket export` (tickets.md §6.1): writes the configured source's tickets to a
+    /// `ab ticket export` (tickets.md §7.1): writes the configured source's tickets to a
     /// portable bundle in `dir`.
     ///
     /// The destination is checked before any ticket source is read. `statuses` (non-empty)
@@ -1780,7 +1780,7 @@ impl Service {
         })
     }
 
-    /// `ab ticket import` (tickets.md §6.1): reads a 2.0 bundle, a 1.x export or a 1.x file
+    /// `ab ticket import` (tickets.md §7.1): reads a 2.0 bundle, a 1.x export or a 1.x file
     /// tracker directory and creates its tickets through the configured source, parents and
     /// blockers first, recording `old → new` in the id-map so an interrupted import resumes.
     ///

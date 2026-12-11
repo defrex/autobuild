@@ -1580,7 +1580,7 @@ mod tests {
         }
         assert!(parse_cli(&["ab", "ticket", "search"]).is_err());
 
-        // Export / import flags (tickets.md §6.1), `--json` before or after.
+        // Export / import flags (tickets.md §7.1), `--json` before or after.
         for args in [
             &[
                 "ab",

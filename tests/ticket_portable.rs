@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! `ab ticket export` / `ab ticket import` end to end (tickets.md §6.1).
+//! `ab ticket export` / `ab ticket import` end to end (tickets.md §7.1).
 
 use std::collections::BTreeMap;
 use std::fs;

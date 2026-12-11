@@ -84,10 +84,11 @@ pub(crate) fn resolve_adapter_command_with_exe(
 ) -> Result<Option<AdapterCommand>> {
     match cfg.source.as_str() {
         "local" => Ok(None),
-        "github" => match &cfg.command {
+        "github" | "linear" => match &cfg.command {
             Some(cmd) => AdapterCommand::from_argv(cmd, "tickets.command").map(Some),
+            // First-party companions: `ab-tickets-github` / `ab-tickets-linear`.
             None => Ok(Some(AdapterCommand::companion(
-                "ab-tickets-github",
+                &format!("ab-tickets-{}", cfg.source),
                 current_exe,
             ))),
         },
@@ -100,7 +101,7 @@ pub(crate) fn resolve_adapter_command_with_exe(
             AdapterCommand::from_argv(cmd, "tickets.command").map(Some)
         }
         other => bail!(
-            "invalid tickets.source `{other}` (expected \"local\", \"github\", or \"command\")"
+            "invalid tickets.source `{other}` (expected \"local\", \"github\", \"linear\", or \"command\")"
         ),
     }
 }
@@ -640,6 +641,64 @@ mod tests {
                 )),
                 args: Vec::new(),
             })
+        );
+
+        // 7. linear with explicit command override -> uses override even if sibling exists
+        let linear_sibling = tmp
+            .path()
+            .join(format!("ab-tickets-linear{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&linear_sibling, "").unwrap();
+        let linear_override = TicketsConfig {
+            source: "linear".to_string(),
+            command: Some(vec!["env".to_string(), "custom-linear".to_string()]),
+            ..TicketsConfig::default()
+        };
+        assert_eq!(
+            resolve_adapter_command_with_exe(&linear_override, Some(&fake_ab)).unwrap(),
+            Some(AdapterCommand {
+                program: PathBuf::from("env"),
+                args: vec!["custom-linear".to_string()],
+            })
+        );
+
+        // 8. linear without override + sibling present -> uses the linear sibling
+        let linear_default = TicketsConfig {
+            source: "linear".to_string(),
+            command: None,
+            ..TicketsConfig::default()
+        };
+        assert_eq!(
+            resolve_adapter_command_with_exe(&linear_default, Some(&fake_ab)).unwrap(),
+            Some(AdapterCommand {
+                program: linear_sibling.clone(),
+                args: Vec::new(),
+            })
+        );
+
+        // 9. linear without override + sibling absent -> falls back to PATH binary name
+        fs::remove_file(&linear_sibling).unwrap();
+        assert_eq!(
+            resolve_adapter_command_with_exe(&linear_default, Some(&fake_ab)).unwrap(),
+            Some(AdapterCommand {
+                program: PathBuf::from(format!(
+                    "ab-tickets-linear{}",
+                    std::env::consts::EXE_SUFFIX
+                )),
+                args: Vec::new(),
+            })
+        );
+
+        // 10. unknown source -> error naming every accepted value
+        let unknown = TicketsConfig {
+            source: "jira".to_string(),
+            ..TicketsConfig::default()
+        };
+        let err = resolve_adapter_command_with_exe(&unknown, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("expected \"local\", \"github\", \"linear\", or \"command\""),
+            "{err}"
         );
     }
 

@@ -48,8 +48,9 @@ const TARGETS = [
 // Companion adapters ship beside `ab` in every platform package; `ab`
 // resolves each as a sibling of its own executable.
 //   - ab-tickets-github: GitHub Issues ticket adapter
+//   - ab-tickets-linear: Linear ticket adapter
 //   - ab-forge-github:   GitHub forge (pull request) adapter
-const COMPANION_BINS = ["ab-tickets-github", "ab-forge-github"];
+const COMPANION_BINS = ["ab-tickets-github", "ab-tickets-linear", "ab-forge-github"];
 
 const TARGET_BY_TRIPLE = new Map(TARGETS.map((entry) => [entry.target, entry]));
 
@@ -230,8 +231,8 @@ function makePlatformReadme(entry) {
   return (
     `# \`${entry.pkgName}\`\n\n` +
     `Prebuilt Autobuild 2.0 native binaries for ${entry.label} (\`${entry.target}\`): ` +
-    `\`bin/ab\` and its companion adapters \`bin/ab-tickets-github\` (GitHub Issues tickets) ` +
-    `and \`bin/ab-forge-github\` (GitHub forge / pull requests).\n\n` +
+    `\`bin/ab\` and its companion adapters \`bin/ab-tickets-github\` (GitHub Issues tickets), ` +
+    `\`bin/ab-tickets-linear\` (Linear tickets) and \`bin/ab-forge-github\` (GitHub forge / pull requests).\n\n` +
     `This package is an internal optional dependency of [\`@defrex/autobuild\`](https://github.com/defrex/autobuild). ` +
     `Install \`@defrex/autobuild\` instead of installing this package directly.\n`
   );
@@ -293,7 +294,7 @@ function main() {
   if (!opts.dryRun && missingCompanions.length > 0) {
     fail(
       `Missing companion binaries next to ab in strict mode: ${describeMissing(missingCompanions)}. ` +
-        `Place ${COMPANION_BINS.join(" and ")} in the same directory as each ab binary, or pass --dry-run for local verification.`
+        `Place ${COMPANION_BINS.join(", ")} in the same directory as each ab binary, or pass --dry-run for local verification.`
     );
   }
 

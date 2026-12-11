@@ -165,7 +165,7 @@ impl ImportPlan {
     }
 }
 
-/// Plans an import of `input` (tickets.md §6.1).
+/// Plans an import of `input` (tickets.md §7.1).
 ///
 /// - **Selection:** `status_filter` applies to the mapped 2.0 statuses; the selected set is the
 ///   only universe for relations (a filtered-out ticket counts as not in the bundle).

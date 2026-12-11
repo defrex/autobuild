@@ -5,7 +5,9 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use super::adapters::gh_label_create_commands;
-use super::runners::{dotenv_keys, find_on_path, github_env_checks, runner_checks};
+use super::runners::{
+    dotenv_keys, find_on_path, github_env_checks, linear_env_checks, runner_checks,
+};
 use super::skills::claude_links;
 use super::*;
 
@@ -319,6 +321,80 @@ fn dotenv_matrix() {
     fs::write(repo.path().join(".env"), "OTHER=1\n").unwrap();
     let checks = github_env_checks(repo.path(), &github, &none);
     assert_eq!(find(&checks, "runners.dotenv").status, Status::Info);
+}
+
+#[test]
+fn linear_api_key_matrix() {
+    let repo = TempDir::new().unwrap();
+    let linear = config(
+        "base_branch = \"main\"\n[tickets]\nsource = \"linear\"\n[tickets.linear]\nteam_key = \"ENG\"\n",
+    );
+    let github = config("base_branch = \"main\"\n[tickets]\nsource = \"github\"\n");
+    let local = config("base_branch = \"main\"\n");
+    let none = env_with(None, &[]);
+
+    // Not on Linear: nothing at all, even with the key set; GitHub checks never mention it.
+    let set = env_with(None, &[("LINEAR_API_KEY", "lin_api_s3cr3t")]);
+    assert!(linear_env_checks(repo.path(), &local, &set).is_empty());
+    assert!(linear_env_checks(repo.path(), &github, &none).is_empty());
+    assert!(github_env_checks(repo.path(), &linear, &none).is_empty());
+
+    // Unset, no `.env`: warn with where to create a key.
+    let checks = linear_env_checks(repo.path(), &linear, &none);
+    assert_eq!(checks.len(), 1);
+    let key = find(&checks, "runners.linear_api_key");
+    assert_eq!(key.status, Status::Warn);
+    assert!(
+        key.hint.as_deref().unwrap().contains(
+            "export LINEAR_API_KEY (Linear → Settings → Security & access → Personal API keys)"
+        ),
+        "{key:?}"
+    );
+
+    // Set: ok, and the value never appears.
+    let checks = linear_env_checks(repo.path(), &linear, &set);
+    assert_eq!(find(&checks, "runners.linear_api_key").status, Status::Ok);
+    let json = serde_json::to_string(&checks).unwrap();
+    assert!(!json.contains("s3cr3t"), "{json}");
+
+    // An empty exported key counts as unset.
+    let empty = env_with(None, &[("LINEAR_API_KEY", " ")]);
+    assert_eq!(
+        find(
+            &linear_env_checks(repo.path(), &linear, &empty),
+            "runners.linear_api_key"
+        )
+        .status,
+        Status::Warn
+    );
+
+    // Only in `.env`: warn with the "2.0 does not load `.env`" hint; the value never appears.
+    fs::write(repo.path().join(".env"), "LINEAR_API_KEY=lin_api_s3cr3t\n").unwrap();
+    let checks = linear_env_checks(repo.path(), &linear, &none);
+    let key = find(&checks, "runners.linear_api_key");
+    assert_eq!(key.status, Status::Warn);
+    assert!(
+        key.summary.contains("`.env` defines LINEAR_API_KEY"),
+        "{key:?}"
+    );
+    assert!(
+        key.hint
+            .as_deref()
+            .unwrap()
+            .contains("2.0 does not auto-load `.env`"),
+        "{key:?}"
+    );
+    let json = serde_json::to_string(&checks).unwrap();
+    assert!(!json.contains("s3cr3t"), "{json}");
+
+    // `.env` without the key: the plain "not set" warning.
+    fs::write(repo.path().join(".env"), "OTHER=1\n").unwrap();
+    let checks = linear_env_checks(repo.path(), &linear, &none);
+    assert!(
+        find(&checks, "runners.linear_api_key")
+            .summary
+            .contains("LINEAR_API_KEY is not set")
+    );
 }
 
 #[test]

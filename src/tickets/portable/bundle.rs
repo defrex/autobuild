@@ -28,7 +28,7 @@ const MANIFEST_TMP_PREFIX: &str = "manifest.json.tmp-";
 pub struct BundleManifest {
     pub format: String,
     pub version: u32,
-    /// The exporter's `[tickets].source` (`local`, `github`, `command`).
+    /// The exporter's `[tickets].source` (`local`, `github`, `linear`, `command`).
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
