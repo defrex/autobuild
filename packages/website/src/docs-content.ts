@@ -1,7 +1,7 @@
 import { readdir, readFile, access } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import type { DocsPage } from './docs'
-import { LEGACY_SOURCE_URL } from './constants'
+import { CONTENT_SOURCE_URL } from './constants'
 
 export const DEFAULT_DOCS_ROOT = resolve(import.meta.dir, '../content/docs')
 const GROUPS = ['start', 'concepts', 'guides', 'reference'] as const
@@ -80,7 +80,7 @@ export async function loadDocsPages(docsRoot = DEFAULT_DOCS_ROOT): Promise<DocsP
       }
       const route = routes.get(absolute)
       const repoPath = relative(dirname(docsRoot), absolute).split('\\').join('/')
-      replacements.set(href, `${route ?? `${LEGACY_SOURCE_URL}/${repoPath}`}${suffix}`)
+      replacements.set(href, `${route ?? `${CONTENT_SOURCE_URL}/${repoPath}`}${suffix}`)
     }
     html = html.replace(
       /(<a\b[^>]*\bhref=")([^"]*)(")/g,

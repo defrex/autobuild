@@ -15,6 +15,7 @@ pub mod palette;
 pub(crate) mod probe;
 #[cfg(test)]
 mod probe_loop_tests;
+pub mod record;
 pub mod selection;
 pub mod terminal;
 pub mod ui;
@@ -769,6 +770,15 @@ pub fn render_frame_to_buffer_at(
 
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend)?;
+    // Like the live loop, draw before reading input, so keys that depend on the layout
+    // (Gantt zoom and pan at this width, composer wrapping) see it.
+    if !events.is_empty() {
+        let mut hits = HitRegions::default();
+        terminal.draw(|frame| {
+            hits = ui::render(frame, &app);
+        })?;
+        app.sync_layout_metrics(&hits);
+    }
     for ev in events {
         let action = match *ev {
             ScriptEvent::Key(key) => app.handle_key(key),
@@ -806,6 +816,10 @@ mod selection_flow_tests;
 #[cfg(test)]
 #[path = "update_frame_tests.rs"]
 mod update_frame_tests;
+
+#[cfg(test)]
+#[path = "narrow_layout_tests.rs"]
+mod narrow_layout_tests;
 
 #[cfg(test)]
 mod tests {

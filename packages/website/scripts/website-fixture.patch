@@ -1,0 +1,82 @@
+--- a/src/fixtures.rs
++++ b/src/fixtures.rs
+@@ -961,28 +961,14 @@
+         Some("gemini-2.5-pro"),
+         Some(&active_rel),
+     )?;
+-    // ADR 009 amendment: the coder job was spawned with `--model gemini-2.5-pro`, and the
+-    // Director routed this build's reviewer with `ab runner override --build ... code-reviewer
+-    // --runner codex --model gpt-5.5`. Raw rows keep the fixture's message log unchanged.
+-    board.conn().execute(
+-        "UPDATE specialist_jobs SET spawn_override = ?2 WHERE id = ?1",
+-        rusqlite::params![coder_job.id, r#"{"model":"gemini-2.5-pro"}"#],
+-    )?;
+-    board.conn().execute(
+-        "UPDATE turn_runs SET runner_args = ?2, override_layers = ?3 WHERE id = ?1",
+-        rusqlite::params![
+-            active_turn_id,
+-            r#"["--yolo"]"#,
+-            r#"{"v":1,"build":[],"spawn":{"model":"gemini-2.5-pro"}}"#
+-        ],
+-    )?;
+-    board.conn().execute(
+-        "INSERT INTO build_runner_overrides
+-             (build_id, scope, runner, model, args_json, expires_at, set_by, reason, created_at)
+-         VALUES (?1, 'code-reviewer', 'codex', 'gpt-5.5', NULL, NULL, 'director',
+-                 'second opinion from another vendor', ?2)",
+-        rusqlite::params![b_code.id, crate::board::now_rfc3339()],
+-    )?;
++    for scope in ["plan-reviewer", "code-reviewer"] {
++        board.conn().execute(
++            "INSERT INTO runner_overrides
++                (scope, runner, model, set_by, reason, created_at, activated_at)
++             VALUES (?1, 'agy', 'gemini-neon', 'director', 'Claude weekly limit', ?2, ?2)",
++            rusqlite::params![scope, now.to_rfc3339()],
++        )?;
++    }
+
+     let code_m1 = board.post_message(
+         &ch_code,
+@@ -1008,7 +994,7 @@
+
+     // --- 4. Blocked build: t-103-webhook-retry-backoff ---
+     let t103 = svc.ticket_create_with_options(
+-        "Exponential backoff for outbound webhook retries",
++        "Pro plan for outbound webhooks",
+         "Add durable jittered exponential backoff and a dead-letter queue for outbound webhook deliveries so transient 5xx/network failures never drop build lifecycle events.\n\n\
+          ## Requirements\n\n\
+          1. **Delivery state machine & schedule (`webhook_deliveries` table):**\n\
+@@ -1075,7 +1061,7 @@
+         None,
+         &format!("lead:{slug_blocked}"),
+         &format!(
+-            "Escalated the dead-letter retention question for [{id}: {title}](ticket:{id}) to `#escalations` and paused coding.",
++            "Escalated the pricing decision for [{id}: {title}](ticket:{id}) to `#escalations` and paused coding.",
+             id = t103.id,
+             title = t103.title
+         ),
+@@ -1414,6 +1400,15 @@
+     // Created last so the ids of the tickets above stay stable.
+     populate_ticket_links(board, svc, now, &t_integ, &t100, &t102, &t103, &t104, &t105)?;
+
++    board.set_pinned_summary(
++        "general",
++        "NEEDS YOUR INPUT\n\
++         1. [T-5](ticket:T-5) Moving webhooks to Pro would cut off 312 free teams. Apply the change to new signups only?\n\n\
++         FYI\n\
++         - [01-15 11:58Z](time:2026-01-15T11:58Z) Hit the Claude weekly limit. Moved plan and code reviews to Antigravity with `Gemini Neon` until reset.\n\
++         - [01-15 11:52Z](time:2026-01-15T11:52Z) Held [T-6](ticket:T-6) until after the deploy window to avoid running the first checkpoint during the migration.",
++    )?;
++
+     // Calibrate `user` read cursors so `#general` and `#intake` are caught up while
+     // `#escalations` (with @user mention), `#merges` (ready build), `#build-t-102` (live coding),
+     // `#build-t-101` (1 unread), and `#build-t-103` (1 unread) surface realistic unread & attention badges.
+@@ -2193,7 +2188,7 @@
+         },
+     ];
+
+-    for (idx, spec) in specs.iter().enumerate() {
++    for (idx, spec) in specs.iter().take(3).enumerate() {
+         let ticket = svc.ticket_create(spec.title, spec.summary, "ready", Some("main-v2"))?;
+         let build = board.create_build(
+             spec.slug,

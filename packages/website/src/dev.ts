@@ -2,8 +2,8 @@ import { buildFiles } from './build'
 
 const TYPES: Record<string, string> = {
   'site.css': 'text/css; charset=utf-8',
+  'home.css': 'text/css; charset=utf-8',
   'site.js': 'text/javascript; charset=utf-8',
-  'og.png': 'image/png',
 }
 
 /** Shared directory-index semantics for the development server and route tests. */
@@ -22,7 +22,9 @@ export async function handleRequest(request: Request): Promise<Response> {
     headers: {
       'content-type': name.endsWith('.html')
         ? 'text/html; charset=utf-8'
-        : (TYPES[name] ?? 'text/plain'),
+        : name.endsWith('.png')
+          ? 'image/png'
+          : (TYPES[name] ?? 'text/plain'),
     },
   })
 }

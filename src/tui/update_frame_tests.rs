@@ -97,10 +97,22 @@ fn update_fixture_header_shows_the_badge_and_showcase_does_not() {
     assert!(!h.contains('↑') && !h.contains('↻'), "{h}");
 
     // Narrow frames drop the badge and keep the badge-less layout.
-    let frame = dump(&ws, 60, 20, "");
+    let frame = dump(&ws, 65, 20, "");
     let h = header(&frame);
     assert!(h.starts_with("Autobuild 2.0 [FIXTURE: update]"), "{h}");
     assert!(!h.contains('↑'), "{h}");
+
+    // Narrower still, the fixture label goes, then the version, and the tabs stay whole.
+    let frame = dump(&ws, 64, 20, "");
+    let h = header(&frame);
+    assert!(
+        h.starts_with("Autobuild 2.0 ") && !h.contains("FIXTURE"),
+        "{h}"
+    );
+    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
+    let frame = dump(&ws, 44, 20, "");
+    let h = header(&frame);
+    assert_eq!(h, "Autobuild    Dashboard   Tickets   Channels");
 
     // The badge needs `Autobuild 2.0 [FIXTURE: update]` (31) + gap and badge (16) + the
     // `Dashboard`/`Tickets`/`Channels` tabs (32) + a 2-cell gap = 81 columns.

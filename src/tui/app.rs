@@ -60,6 +60,10 @@ pub enum ChannelsFocus {
     View,
 }
 
+/// The most time one Gantt column covers in the `Auto` window (see
+/// [`App::gantt_window_secs_for`]).
+pub const GANTT_AUTO_MAX_SECS_PER_COL: i64 = 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GanttWindow {
     Auto,
@@ -219,6 +223,8 @@ pub struct TicketLinkHit {
 #[derive(Debug, Clone, Default)]
 pub struct HitRegions {
     pub builds_pane: Option<Rect>,
+    /// Timeline columns of the Builds Gantt (`0` when it was not drawn).
+    pub gantt_bar_cols: usize,
     pub build_rows: Vec<(u16, String)>,
     pub briefing_pane: Option<Rect>,
     pub briefing_max_scroll: u16,
@@ -456,6 +462,9 @@ pub struct App {
     pub focus: FocusPane,
     pub gantt_window: GanttWindow,
     pub gantt_scroll_offset_secs: i64,
+    /// Timeline columns of the last rendered Gantt (`0` before the first frame), so keyboard
+    /// zoom and scroll use the window the user sees.
+    pub gantt_bar_cols: usize,
     pub collapsed_branches: HashSet<String>,
     pub selected_build_slug: Option<String>,
 
@@ -614,6 +623,7 @@ impl App {
             tabs_focused: false,
             focus: FocusPane::Builds,
             gantt_window: GanttWindow::Auto,
+            gantt_bar_cols: 0,
             gantt_scroll_offset_secs: 0,
             collapsed_branches: HashSet::new(),
             selected_build_slug: None,
@@ -932,6 +942,9 @@ impl App {
             self.last_feed_composer_width = geom.text_width;
         }
         self.sync_update_modal_metrics(hits);
+        if hits.gantt_bar_cols > 0 {
+            self.gantt_bar_cols = hits.gantt_bar_cols;
+        }
         self.briefing_max_scroll = hits.briefing_max_scroll;
         self.briefing_scroll = self.briefing_scroll.min(self.briefing_max_scroll);
         self.feed_pinned_max_scroll = hits.modal_pinned_max_scroll;
@@ -982,22 +995,56 @@ impl App {
         max_age
     }
 
+    /// The Gantt window at the timeline width of the last rendered frame.
     pub fn gantt_window_secs(&self, rows: &[BuildTreeRow<'_>], now: DateTime<Utc>) -> i64 {
+        self.gantt_window_secs_for(rows, now, self.gantt_bar_cols)
+    }
+
+    /// The Gantt window for a timeline `bar_cols` wide (`0`: unknown). `Auto` picks the
+    /// smallest bucket that holds every visible build's history, but never more than
+    /// [`GANTT_AUTO_MAX_SECS_PER_COL`] per column, so a narrow timeline zooms in on recent
+    /// work (older history scrolls) instead of squeezing phases into slivers.
+    pub fn gantt_window_secs_for(
+        &self,
+        rows: &[BuildTreeRow<'_>],
+        now: DateTime<Utc>,
+        bar_cols: usize,
+    ) -> i64 {
         if let GanttWindow::Minutes(m) = self.gantt_window {
             return (m.max(1)) * 60;
         }
         let max_age = self.gantt_max_age_secs(rows, now);
-        const BUCKETS: &[i64] = &[10 * 60, 15 * 60, 20 * 60, 30 * 60, 45 * 60, 60 * 60];
-        for &b in BUCKETS {
-            if max_age <= b {
-                return b;
-            }
+        const BUCKETS: &[i64] = &[5 * 60, 10 * 60, 15 * 60, 20 * 60, 30 * 60, 45 * 60, 60 * 60];
+        let fit = BUCKETS[1..]
+            .iter()
+            .copied()
+            .find(|&b| max_age <= b)
+            .unwrap_or(60 * 60);
+        if bar_cols == 0 {
+            return fit;
         }
-        60 * 60
+        let cap = bar_cols as i64 * GANTT_AUTO_MAX_SECS_PER_COL;
+        let capped = BUCKETS
+            .iter()
+            .copied()
+            .rev()
+            .find(|&b| b <= cap)
+            .unwrap_or(BUCKETS[0]);
+        fit.min(capped)
     }
 
     pub fn gantt_max_scroll_secs(&self, rows: &[BuildTreeRow<'_>], now: DateTime<Utc>) -> i64 {
-        (self.gantt_max_age_secs(rows, now) - self.gantt_window_secs(rows, now)).max(0)
+        self.gantt_max_scroll_secs_for(rows, now, self.gantt_bar_cols)
+    }
+
+    fn gantt_max_scroll_secs_for(
+        &self,
+        rows: &[BuildTreeRow<'_>],
+        now: DateTime<Utc>,
+        bar_cols: usize,
+    ) -> i64 {
+        (self.gantt_max_age_secs(rows, now) - self.gantt_window_secs_for(rows, now, bar_cols))
+            .max(0)
     }
 
     pub fn gantt_effective_offset_secs(
@@ -1005,8 +1052,17 @@ impl App {
         rows: &[BuildTreeRow<'_>],
         now: DateTime<Utc>,
     ) -> i64 {
+        self.gantt_effective_offset_secs_for(rows, now, self.gantt_bar_cols)
+    }
+
+    pub fn gantt_effective_offset_secs_for(
+        &self,
+        rows: &[BuildTreeRow<'_>],
+        now: DateTime<Utc>,
+        bar_cols: usize,
+    ) -> i64 {
         self.gantt_scroll_offset_secs
-            .clamp(0, self.gantt_max_scroll_secs(rows, now))
+            .clamp(0, self.gantt_max_scroll_secs_for(rows, now, bar_cols))
     }
 
     fn gantt_scroll_step_secs(window_secs: i64) -> i64 {

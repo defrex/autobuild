@@ -20,7 +20,7 @@ use clap::ValueEnum;
 use rusqlite::params;
 use tempfile::TempDir;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::board::{
     Attachment, Board, CommandResultRecord, CreateTicketOptions, PostOptions, Ticket, TurnRun,
@@ -172,6 +172,7 @@ pub struct FixtureWorkspace {
     repo_root: PathBuf,
     scenario: FixtureScenario,
     now: DateTime<Utc>,
+    sim_target: Option<SimulatorTarget>,
     sim_stop: Option<Arc<(Mutex<bool>, Condvar)>>,
     sim_handle: Option<JoinHandle<()>>,
 }
@@ -264,15 +265,9 @@ runner = "codex"
         drop(board);
 
         let (sim_stop, sim_handle) = if enable_sim {
-            if let Some(target) = sim_target {
+            if let Some(target) = &sim_target {
                 let stop = Arc::new((Mutex::new(false), Condvar::new()));
-                let handle = spawn_simulator(
-                    db_path,
-                    target.transcript_path,
-                    target.channel_id,
-                    Arc::clone(&stop),
-                    sim_interval,
-                )?;
+                let handle = spawn_simulator(db_path, target, Arc::clone(&stop), sim_interval)?;
                 (Some(stop), Some(handle))
             } else {
                 (None, None)
@@ -286,9 +281,28 @@ runner = "codex"
             repo_root,
             scenario,
             now,
+            sim_target,
             sim_stop,
             sim_handle,
         })
+    }
+
+    /// A simulator for this workspace's live activity, to step synchronously (a recording).
+    /// `None` for scenarios without live activity. Create the workspace with the background
+    /// simulator disabled, or both run.
+    pub fn simulator(&self) -> Option<FixtureSimulator> {
+        let target = self.sim_target.as_ref()?;
+        Some(FixtureSimulator::new(
+            board_db_path(&self.repo_root),
+            target,
+        ))
+    }
+
+    /// Pins every Board timestamp written after `now` (rows stamped by the real wall clock
+    /// during a recording) to just before `now`, as at generation time.
+    pub fn pin_timestamps(&self, now: DateTime<Utc>) -> Result<()> {
+        let board = Board::open(&board_db_path(&self.repo_root))?;
+        normalize_generated_timestamps(&board, now)
     }
 
     pub fn repo_root(&self) -> &Path {
@@ -2345,6 +2359,8 @@ struct ReplySimulator {
     min_wake_id: i64,
     in_flight: BTreeMap<String, InFlightReply>,
     lead_turn_seq: usize,
+    /// Reply bodies queued per channel by a recording script, used before the generic ones.
+    scripted: BTreeMap<String, VecDeque<String>>,
 }
 
 impl ReplySimulator {
@@ -2357,6 +2373,7 @@ impl ReplySimulator {
             min_wake_id,
             in_flight: BTreeMap::new(),
             lead_turn_seq: 0,
+            scripted: BTreeMap::new(),
         })
     }
 
@@ -2369,12 +2386,18 @@ impl ReplySimulator {
             .map(|(ch, _)| ch.clone())
             .collect();
         for channel in due {
+            let scripted = self
+                .scripted
+                .get_mut(&channel)
+                .and_then(VecDeque::pop_front);
             let reply = &self.in_flight[&channel];
-            let body = if reply.responder == "director" {
-                "Got it — noted and routing that now *(fixture reply)*."
-            } else {
-                "Ack — folding that into the build plan *(fixture reply)*."
-            };
+            let body = scripted
+                .as_deref()
+                .unwrap_or(if reply.responder == "director" {
+                    "Got it — noted and routing that now *(fixture reply)*."
+                } else {
+                    "Ack — folding that into the build plan *(fixture reply)*."
+                });
             // Director posts in repo channels and a lead's posts in its own build channel
             // wake no one, so the reply does not re-trigger the simulator.
             board.post_message(&channel, None, &reply.responder, body, &[])?;
@@ -2447,24 +2470,161 @@ impl ReplySimulator {
     }
 }
 
-fn spawn_simulator(
+/// The fixture's live activity, one tick at a time: transcript lines for the streaming coder,
+/// a phase change every five ticks, a progress message every four, and each channel's
+/// responder answering messages posted during the session (see [`ReplySimulator`]).
+///
+/// The interactive session steps it on a background thread every [`DEFAULT_SIM_INTERVAL`];
+/// a recording steps it synchronously between frames ([`FixtureWorkspace::simulator`]).
+pub struct FixtureSimulator {
     db_path: PathBuf,
     transcript_path: PathBuf,
     channel_id: String,
+    tick: usize,
+    step_index: i64,
+    posted_msgs: usize,
+    phase_switches: usize,
+    reply_sim: Option<ReplySimulator>,
+}
+
+impl FixtureSimulator {
+    fn new(db_path: PathBuf, target: &SimulatorTarget) -> Self {
+        let reply_sim = Board::open(&db_path)
+            .and_then(|board| ReplySimulator::new(&board))
+            .ok();
+        Self {
+            db_path,
+            transcript_path: target.transcript_path.clone(),
+            channel_id: target.channel_id.clone(),
+            tick: 0,
+            step_index: 10,
+            posted_msgs: 0,
+            phase_switches: 0,
+            reply_sim,
+        }
+    }
+
+    /// Queues `body` as the next simulated reply on `channel_id`, in place of the generic
+    /// fixture acknowledgement.
+    pub fn script_reply(&mut self, channel_id: &str, body: &str) {
+        if let Some(sim) = self.reply_sim.as_mut() {
+            sim.scripted
+                .entry(channel_id.to_string())
+                .or_default()
+                .push_back(body.to_string());
+        }
+    }
+
+    /// Advances the simulation by one tick. Failures are ignored: the fixture is best-effort.
+    pub fn step(&mut self) {
+        self.tick = self.tick.saturating_add(1);
+        self.step_index = self.step_index.saturating_add(1);
+        let tick = self.tick;
+        let step_index = self.step_index;
+
+        let json_line = match tick % 4 {
+            1 => format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":{step_index},"step_type":"thinking","state":"DONE","text":"Checking chunk framing edge case #{tick} for trailing incomplete UTF-8 bytes."}}}}"#
+            ),
+            2 => format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":{step_index},"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{{"summary":"cargo test stream::tests (tick {tick})"}}}}}}"#
+            ),
+            3 => format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":{step_index},"step_type":"tool","state":"DONE","tool_name":"run_command","duration_ms":310,"tool_info":{{"output":"18 passed; 0 failed (tick {tick})"}}}}}}"#
+            ),
+            _ => format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":{step_index},"step_type":"agent_response","state":"ACTIVE","text_delta":"Verified poll boundary case #{tick}; zero duplicate events emitted."}}}}"#
+            ),
+        };
+
+        // Write each framed transcript record with a single write_all including trailing '\n'.
+        if let Ok(mut file) = OpenOptions::new().append(true).open(&self.transcript_path) {
+            let record = format!("{STDOUT_LINE_PREFIX}{json_line}\n");
+            let _ = file.write_all(record.as_bytes());
+            let _ = file.flush();
+        }
+
+        // Periodically transition one active build to the next phase so live
+        // Gantt phase transitions are easy to observe in the fixture UI.
+        if tick >= 3
+            && (tick - 3).is_multiple_of(5)
+            && let Ok(mut board) = Board::open(&self.db_path)
+            && let Ok(active) = board.list_active_turn_runs()
+        {
+            let build_runs = phase_switch_candidates(active);
+            if !build_runs.is_empty() {
+                let chosen = &build_runs[self.phase_switches % build_runs.len()];
+                self.phase_switches = self.phase_switches.saturating_add(1);
+                let phase_switches = self.phase_switches;
+                let (cur_role, slug) = chosen
+                    .actor
+                    .split_once(':')
+                    .unwrap_or((chosen.actor.as_str(), ""));
+                let (next_role, next_stage, next_runner, next_model) = match cur_role {
+                    "planner" => ("plan-reviewer", "review", "codex", "gpt-5.4"),
+                    "plan-reviewer" => ("coder", "coding", "agy", "gemini-2.5-pro"),
+                    "coder" => ("code-reviewer", "review", "codex", "gpt-5.4"),
+                    "code-reviewer" => ("tester", "testing", "agy", "gemini-2.5-pro"),
+                    "tester" => ("coder", "coding", "agy", "gemini-2.5-pro"),
+                    _ => ("coder", "coding", "agy", "gemini-2.5-pro"),
+                };
+                let _ = board.finish_turn_run(&chosen.id, Some(0), 30_000, None, None);
+                let new_tid = format!("trn_fix_sim_{phase_switches}");
+                let new_actor = format!("{next_role}:{slug}");
+                let _ = board.start_turn_run(
+                    Some(&new_tid),
+                    &new_actor,
+                    chosen.build_id.as_deref(),
+                    next_runner,
+                    Some(next_model),
+                    None,
+                );
+                if !slug.is_empty() {
+                    let _ =
+                        board.update_build_fields(slug, None, Some(next_stage), None, None, None);
+                }
+            }
+        }
+
+        if tick.is_multiple_of(4) && self.posted_msgs < MAX_SIM_MESSAGES {
+            self.posted_msgs += 1;
+            let posted_msgs = self.posted_msgs;
+            if let Ok(mut board) = Board::open(&self.db_path) {
+                let _ = board.post_message_with_options(
+                    &self.channel_id,
+                    None,
+                    "coder:t-102-streaming-log-tailer",
+                    &format!(
+                        "Live progress update #{posted_msgs}: stream tailer checkpoint passed."
+                    ),
+                    &[],
+                    PostOptions {
+                        suppress_lead_wake: true,
+                        ..PostOptions::default()
+                    },
+                );
+            }
+        }
+
+        // Simulate each channel's responder answering messages posted interactively.
+        if let Some(sim) = self.reply_sim.as_mut()
+            && let Ok(mut board) = Board::open(&self.db_path)
+        {
+            let _ = sim.step(&mut board, tick);
+        }
+    }
+}
+
+fn spawn_simulator(
+    db_path: PathBuf,
+    target: &SimulatorTarget,
     stop: Arc<(Mutex<bool>, Condvar)>,
     interval: Duration,
 ) -> Result<JoinHandle<()>> {
+    let mut sim = FixtureSimulator::new(db_path, target);
     thread::Builder::new()
         .name("ab-fixture-sim".to_string())
         .spawn(move || {
-            let mut tick: usize = 0;
-            let mut step_index: i64 = 10;
-            let mut posted_msgs: usize = 0;
-            let mut phase_switches: usize = 0;
-            let mut reply_sim = Board::open(&db_path)
-                .and_then(|board| ReplySimulator::new(&board))
-                .ok();
-
             loop {
                 let (lock, cvar) = &*stop;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2478,104 +2638,7 @@ fn spawn_simulator(
                     break;
                 }
                 drop(guard);
-
-                tick = tick.saturating_add(1);
-                step_index = step_index.saturating_add(1);
-
-                let json_line = match tick % 4 {
-                    1 => format!(
-                        r#"{{"event":"step_update","step_update":{{"step_index":{step_index},"step_type":"thinking","state":"DONE","text":"Checking chunk framing edge case #{tick} for trailing incomplete UTF-8 bytes."}}}}"#
-                    ),
-                    2 => format!(
-                        r#"{{"event":"step_update","step_update":{{"step_index":{step_index},"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{{"summary":"cargo test stream::tests (tick {tick})"}}}}}}"#
-                    ),
-                    3 => format!(
-                        r#"{{"event":"step_update","step_update":{{"step_index":{step_index},"step_type":"tool","state":"DONE","tool_name":"run_command","duration_ms":310,"tool_info":{{"output":"18 passed; 0 failed (tick {tick})"}}}}}}"#
-                    ),
-                    _ => format!(
-                        r#"{{"event":"step_update","step_update":{{"step_index":{step_index},"step_type":"agent_response","state":"ACTIVE","text_delta":"Verified poll boundary case #{tick}; zero duplicate events emitted."}}}}"#
-                    ),
-                };
-
-                // Write each framed transcript record with a single write_all including trailing '\n'.
-                if let Ok(mut file) = OpenOptions::new().append(true).open(&transcript_path) {
-                    let record = format!("{STDOUT_LINE_PREFIX}{json_line}\n");
-                    let _ = file.write_all(record.as_bytes());
-                    let _ = file.flush();
-                }
-
-                // Periodically transition one active build to the next phase so live
-                // Gantt phase transitions are easy to observe in the fixture UI.
-                if tick >= 3
-                    && (tick - 3).is_multiple_of(5)
-                    && let Ok(mut board) = Board::open(&db_path)
-                    && let Ok(active) = board.list_active_turn_runs()
-                {
-                    let build_runs = phase_switch_candidates(active);
-                    if !build_runs.is_empty() {
-                        let chosen = &build_runs[phase_switches % build_runs.len()];
-                        phase_switches = phase_switches.saturating_add(1);
-                        let (cur_role, slug) = chosen
-                            .actor
-                            .split_once(':')
-                            .unwrap_or((chosen.actor.as_str(), ""));
-                        let (next_role, next_stage, next_runner, next_model) = match cur_role {
-                            "planner" => ("plan-reviewer", "review", "codex", "gpt-5.4"),
-                            "plan-reviewer" => ("coder", "coding", "agy", "gemini-2.5-pro"),
-                            "coder" => ("code-reviewer", "review", "codex", "gpt-5.4"),
-                            "code-reviewer" => ("tester", "testing", "agy", "gemini-2.5-pro"),
-                            "tester" => ("coder", "coding", "agy", "gemini-2.5-pro"),
-                            _ => ("coder", "coding", "agy", "gemini-2.5-pro"),
-                        };
-                        let _ = board.finish_turn_run(&chosen.id, Some(0), 30_000, None, None);
-                        let new_tid = format!("trn_fix_sim_{phase_switches}");
-                        let new_actor = format!("{next_role}:{slug}");
-                        let _ = board.start_turn_run(
-                            Some(&new_tid),
-                            &new_actor,
-                            chosen.build_id.as_deref(),
-                            next_runner,
-                            Some(next_model),
-                            None,
-                        );
-                        if !slug.is_empty() {
-                            let _ = board.update_build_fields(
-                                slug,
-                                None,
-                                Some(next_stage),
-                                None,
-                                None,
-                                None,
-                            );
-                        }
-                    }
-                }
-
-                if tick.is_multiple_of(4) && posted_msgs < MAX_SIM_MESSAGES {
-                    posted_msgs += 1;
-                    if let Ok(mut board) = Board::open(&db_path) {
-                        let _ = board.post_message_with_options(
-                            &channel_id,
-                            None,
-                            "coder:t-102-streaming-log-tailer",
-                            &format!(
-                                "Live progress update #{posted_msgs}: stream tailer checkpoint passed."
-                            ),
-                            &[],
-                            PostOptions {
-                                suppress_lead_wake: true,
-                                ..PostOptions::default()
-                            },
-                        );
-                    }
-                }
-
-                // Simulate each channel's responder answering messages posted interactively.
-                if let Some(sim) = reply_sim.as_mut()
-                    && let Ok(mut board) = Board::open(&db_path)
-                {
-                    let _ = sim.step(&mut board, tick);
-                }
+                sim.step();
             }
         })
         .context("failed to spawn fixture simulator thread")

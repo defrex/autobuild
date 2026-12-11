@@ -794,7 +794,28 @@ fn main() -> Result<()> {
             no_sim,
             dump_frame,
             keys,
+            record,
+            out,
         } => {
+            if let (Some(script_path), Some(scenario)) = (record, fixture) {
+                let script = autobuild::tui::record::RecordScript::load(&script_path)?;
+                let ws = FixtureWorkspace::create_at(scenario, false, fixture_fixed_now())?;
+                Config::load(ws.repo_root())?;
+                match out {
+                    Some(path) => {
+                        let file = std::fs::File::create(&path)
+                            .with_context(|| format!("failed to create {}", path.display()))?;
+                        let mut w = std::io::BufWriter::new(file);
+                        autobuild::tui::record::record_cast(&ws, &script, &mut w)?;
+                    }
+                    None => {
+                        let stdout = std::io::stdout();
+                        let mut w = stdout.lock();
+                        autobuild::tui::record::record_cast(&ws, &script, &mut w)?;
+                    }
+                }
+                return Ok(());
+            }
             // Keep `_fixture` bound for the entire command lifetime (never `let _ = ...`
             // and never `std::process::exit`) so Drop stops the simulator and deletes TempDir.
             //

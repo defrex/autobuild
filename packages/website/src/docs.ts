@@ -1,6 +1,5 @@
-import { seamSelector } from './seams-view'
 import { renderSiteHeader } from './site-header'
-import { CONTENT_SOURCE_URL, LEGACY_SOURCE_URL, REPO_URL, SITE_URL } from './constants'
+import { CONTENT_SOURCE_URL, REPO_SOURCE_URL, REPO_URL, SITE_URL } from './constants'
 import { OG_HEIGHT, OG_IMAGE_ALT, OG_WIDTH } from './og'
 
 export interface DocsPage {
@@ -63,7 +62,7 @@ ${renderSiteHeader('docs', nav)}
 <div class="docs-inline-toc"><button type="button" data-toc-toggle aria-expanded="true" aria-controls="docs-sections">On this page <span aria-hidden="true">▾</span></button><div id="docs-sections">${toc}</div>${docsRule()}</div>
 <div class="docs-shell">
 <nav class="docs-nav docs-sidebar" aria-label="Documentation">${nav}</nav>
-<main id="content" tabindex="-1"><article><div class="docs-eyebrow">${page.group} · ${escapeHtml(page.label.toLowerCase())}</div><div class="docs-title-row"><h1 class="headline">${escapeHtml(page.title)}</h1><button type="button" class="docs-copy" data-docs-copy data-markdown-exclude>Copy as Markdown</button></div><span class="docs-copy-status" data-copy-status data-markdown-exclude role="status" aria-live="polite" aria-atomic="true"></span>${prepared.html}</article>${page.path === '/docs/seams/' ? `<div data-markdown-exclude>${seamSelector()}</div>` : ''}${docsRule()}${renderPager(page, pages)}</main>
+<main id="content" tabindex="-1"><article><div class="docs-eyebrow">${page.group} · ${escapeHtml(page.label.toLowerCase())}</div><div class="docs-title-row"><h1 class="headline">${escapeHtml(page.title)}</h1><button type="button" class="docs-copy" data-docs-copy data-markdown-exclude>Copy as Markdown</button></div><span class="docs-copy-status" data-copy-status data-markdown-exclude role="status" aria-live="polite" aria-atomic="true"></span>${prepared.html}</article>${docsRule()}${renderPager(page, pages)}</main>
 <aside class="docs-toc docs-sidebar" aria-label="Page sections"><b>On this page</b>${toc}${docsRule()}<a href="${CONTENT_SOURCE_URL}/${page.source}">Edit this page ↗</a><a href="#top">Back to top ↑</a></aside>
 </div>
 <footer class="docs-footer">${docsRule()}<div><span>Autobuild · Apache-2.0</span><span><a href="/">Home</a> <a href="${REPO_URL}">GitHub ↗</a></span></div></footer>
@@ -75,10 +74,11 @@ ${renderSiteHeader('docs', nav)}
 }
 
 export const REPO_REFERENCES = [
-  ['SPEC.md', 'Design spec'],
-  ['docs/architecture.md', 'Architecture map'],
-  ['docs/configuration.md', 'Configuration reference'],
-  ['skills/guide/references/spec-standard.md', 'Spec standard'],
+  ['skills/guide/SKILL.md', 'Agent guide'],
+  ['skills/guide/references/cli.md', 'CLI reference'],
+  ['skills/guide/references/config.md', 'Configuration'],
+  ['skills/guide/references/system.md', 'Roles and workflow'],
+  ['skills/guide/references/migrate-1x.md', 'Migrate from 1.x'],
 ] as const
 
 export function docsRule(): string {
@@ -100,7 +100,7 @@ export function renderDocsNavigation(page: DocsPage, pages: readonly DocsPage[])
             .join('')}</div>`,
       )
       .join('') +
-    `<div class="docs-group"><div class="docs-group-label">repo/</div>${REPO_REFERENCES.map(([path, label]) => `<a href="${LEGACY_SOURCE_URL}/${path}"><span class="docs-marker" aria-hidden="true"> </span><span>${label} ↗</span></a>`).join('')}</div>`
+    `<div class="docs-group"><div class="docs-group-label">repo/</div>${REPO_REFERENCES.map(([path, label]) => `<a href="${REPO_SOURCE_URL}/${path}"><span class="docs-marker" aria-hidden="true"> </span><span>${label} ↗</span></a>`).join('')}</div>`
   )
 }
 

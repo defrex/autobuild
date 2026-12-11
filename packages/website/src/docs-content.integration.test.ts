@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadDocsPages } from './docs-content'
 import { buildFiles } from './build'
-import { LEGACY_SOURCE_URL } from './constants'
+import { CONTENT_SOURCE_URL } from './constants'
 
 const article = (extra = '', body = '## Section\n\nWords **bold** and *emphasis*.') =>
   `---\ntitle: Example\ngroup: guides\norder: 1\ndescription: Example description\n${extra}\n---\n\n# Example\n\n${body}\n`
@@ -63,7 +63,7 @@ test('Markdown links resolve public routes, queries and fragments, and repositor
     const pages = await loadDocsPages(root)
     const content = pages.find((p) => p.path === '/docs/example/')!.content
     expect(content).toContain('href="/docs/other/?x=1&amp;y=2#section"')
-    expect(content).toContain(`${LEGACY_SOURCE_URL}/${root.split('/').at(-1)}/reference.md#ref`)
+    expect(content).toContain(`${CONTENT_SOURCE_URL}/${root.split('/').at(-1)}/reference.md#ref`)
     expect(content).toContain('href="https://example.com"')
     expect(content).toContain('href="#section"')
     expect(content).toContain(

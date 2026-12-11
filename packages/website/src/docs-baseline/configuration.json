@@ -1,0 +1,15 @@
+{
+  "path": "/docs/configuration/",
+  "label": "Adapt your setup",
+  "title": "Adapt your setup",
+  "group": "guides",
+  "description": "Ask your coding agent to connect a tracker, change reviewers or reserve merges for a human.",
+  "textHash": "528daeaff9c13cce8ecfa1ac26e14bfc79ed8c007bfcbaf484ea0e115fe4f112",
+  "headings": [
+    "Coding agents",
+    "Ticket sources",
+    "Merge policy",
+    "Teach a role a new habit"
+  ],
+  "code": []
+}
