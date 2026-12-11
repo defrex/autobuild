@@ -11,20 +11,16 @@ function setupPrompt(): string {
   return `<div class="prompt"><div class="prompt-row"><span class="prompt-caret" aria-hidden="true">›</span><code class="prompt-text">${text}</code><button class="copy" type="button" data-copy="${SETUP_PROMPT.replace(/'/g, '&#39;')}">Copy</button></div></div>`
 }
 
-/**
- * A real TUI recording in a terminal window. The markup is a responsive still (one per
- * terminal size); the client script swaps in the matching video unless the visitor prefers
- * reduced motion.
- */
+/** A real TUI capture in a terminal window, captured at a different size per breakpoint. */
 function screen(scene: string, alt: string): string {
   const sources = SCREEN_VARIANTS.filter((v) => v.media)
     .map(
       (v) =>
-        `<source media="${v.media}" srcset="${screenAsset(scene, v.size, 'png')}" width="${v.width}" height="${v.height}">`,
+        `<source media="${v.media}" srcset="${screenAsset(scene, v.size)}" width="${v.width}" height="${v.height}">`,
     )
     .join('')
   const desktop = SCREEN_VARIANTS[SCREEN_VARIANTS.length - 1] as ScreenVariant
-  return `<div class="screen" data-tui="${scene}"><div class="screen-bar"><span>ab up</span><span>~/code/your-repo</span></div><picture>${sources}<img src="${screenAsset(scene, desktop.size, 'png')}" width="${desktop.width}" height="${desktop.height}" alt="${alt}"></picture></div>`
+  return `<div class="screen" data-tui="${scene}"><div class="screen-bar"><span>ab up</span><span>~/code/your-repo</span></div><picture>${sources}<img src="${screenAsset(scene, desktop.size)}" width="${desktop.width}" height="${desktop.height}" alt="${alt}"></picture></div>`
 }
 
 function intro(eyebrow: string, title: string, lead: string): string {

@@ -17,20 +17,16 @@ export interface SiteFiles {
   'site.js': string
   /** The link-preview card: a screenshot of `renderOgCard`. */
   'og.png': Uint8Array<ArrayBuffer>
-  /** The landing page's TUI recordings, their stills, and background textures. */
-  [path: `assets/${string}.png` | `assets/${string}.mp4`]: Uint8Array<ArrayBuffer>
+  /** The landing page's TUI captures and background textures. */
+  [path: `assets/${string}.png`]: Uint8Array<ArrayBuffer>
 }
 
 const bytes = async (path: string): Promise<Uint8Array<ArrayBuffer>> =>
   new Uint8Array(await Bun.file(path).arrayBuffer())
 
-/** Every PNG and MP4 under `src/assets/`, keyed by its served path. */
-export async function assetFiles(): Promise<
-  Record<`assets/${string}.png` | `assets/${string}.mp4`, Uint8Array<ArrayBuffer>>
-> {
-  const names = (await readdir(join(SRC, 'assets')))
-    .filter((name) => name.endsWith('.png') || name.endsWith('.mp4'))
-    .sort()
+/** Every PNG under `src/assets/`, keyed by its served path. */
+export async function assetFiles(): Promise<Record<`assets/${string}.png`, Uint8Array<ArrayBuffer>>> {
+  const names = (await readdir(join(SRC, 'assets'))).filter((name) => name.endsWith('.png')).sort()
   return Object.fromEntries(
     await Promise.all(
       names.map(async (name) => [`assets/${name}`, await bytes(join(SRC, 'assets', name))]),

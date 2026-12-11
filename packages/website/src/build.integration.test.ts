@@ -31,10 +31,7 @@ describe('static site', () => {
     ])
     expect((await readdir(join(dir, 'assets'))).sort()).toEqual([
       ...['channels', 'dashboard'].flatMap((scene) =>
-        ['desktop', 'phone', 'tablet'].flatMap((size) => [
-          `${scene}-${size}.mp4`,
-          `${scene}-${size}.png`,
-        ]),
+        ['desktop', 'phone', 'tablet'].map((size) => `${scene}-${size}.png`),
       ),
       'grain.png',
       'halo-body.png',

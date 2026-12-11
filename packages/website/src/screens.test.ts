@@ -9,13 +9,12 @@ test('the narrowest matching variant wins, desktop by default', () => {
   expect(pickVariant(() => true).size).toBe('phone')
 })
 
-test('every scene has a still and a video at every size, at the declared pixel size', async () => {
+test('every scene has a capture at every size, at the declared pixel size', async () => {
   for (const scene of ['dashboard', 'channels']) {
     for (const v of SCREEN_VARIANTS) {
-      for (const ext of ['png', 'mp4'] as const) {
-        expect(existsSync(join(import.meta.dir, screenAsset(scene, v.size, ext)))).toBe(true)
-      }
-      const png = new Uint8Array(await Bun.file(join(import.meta.dir, screenAsset(scene, v.size, 'png'))).arrayBuffer())
+      const path = join(import.meta.dir, screenAsset(scene, v.size))
+      expect(existsSync(path)).toBe(true)
+      const png = new Uint8Array(await Bun.file(path).arrayBuffer())
       const view = new DataView(png.buffer)
       expect([view.getUint32(16), view.getUint32(20)]).toEqual([v.width, v.height])
     }

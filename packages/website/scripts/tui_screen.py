@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Rasterize an `ab ui --record` asciicast into the landing page's TUI video and poster.
+"""Rasterize an `ab ui --record` asciicast into one of the landing page's TUI captures.
 
-    python3 scripts/tui_video.py CAST OUT_BASENAME [--scale 2] [--fps 30] [--poster-at S]
+    python3 scripts/tui_screen.py CAST OUT.png [--scale 2] [--at SECONDS]
 
-Writes OUT_BASENAME.mp4 (H.264, no audio) and OUT_BASENAME.png (the poster frame, also
-the reduced-motion still). Cells are 8x16 CSS px with 20 CSS px of padding, drawn at
-`--scale` device px per CSS px in JetBrains Mono, with the screenshot palette and
-box-drawing and block characters drawn as geometry so lines join across cells.
+Replays the cast up to `--at` (default: its end) and writes the screen as a PNG. Cells are
+8x16 CSS px with 20 CSS px of padding, drawn at `--scale` device px per CSS px in
+JetBrains Mono, with the screenshot palette and box-drawing and block characters drawn as
+geometry so lines join across cells.
 
-Needs Pillow, ffmpeg, and JetBrains Mono (set JETBRAINS_MONO_DIR to the folder holding
+Needs Pillow and JetBrains Mono (set JETBRAINS_MONO_DIR to the folder holding
 JetBrainsMono-Regular.ttf if it is not installed system-wide).
 """
 
@@ -18,7 +18,6 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -263,77 +262,41 @@ class Glyphs:
 
 # --- Rendering ----------------------------------------------------------------------------
 
-def render(cast: Path, out: Path, scale: float, fps: int, poster_at: float | None) -> None:
+def render(cast: Path, out: Path, scale: float, at: float | None) -> None:
     lines = cast.read_text().splitlines()
     header = json.loads(lines[0])
     events = [json.loads(l) for l in lines[1:] if l.strip()]
     cols, rows = header["width"], header["height"]
-    duration = events[-1][0] if events else 0
+
+    screen = Screen(cols, rows)
+    for t, kind, data in events:
+        if at is not None and t > at + 1e-9:
+            break
+        if kind == "o" and data:
+            screen.feed(data)
 
     g = Glyphs(scale)
     pad = round(PAD * scale)
     width = cols * g.w + 2 * pad
     height = rows * g.h + 2 * pad
-    width += width % 2
-    height += height % 2
-    canvas = Image.new("RGB", (width, height), BG)
-    screen = Screen(cols, rows)
-    drawn: list[list] = [[None] * cols for _ in range(rows)]
-
-    def paint():
-        cur = (screen.y, screen.x) if screen.cursor_visible else None
-        for y in range(rows):
-            for x in range(cols):
-                ch, fg, bg, attrs = screen.cells[y][x]
-                key = (ch, fg, bg, attrs, cur == (y, x))
-                if drawn[y][x] != key:
-                    drawn[y][x] = key
-                    canvas.paste(g.cell(*key), (pad + x * g.w, pad + y * g.h))
-
-    ffmpeg = subprocess.Popen(
-        [
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps),
-            "-i", "-",
-            "-an", "-c:v", "libx264", "-preset", "veryslow", "-tune", "animation", "-crf", "20",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-            str(out.with_suffix(".mp4")),
-        ],
-        stdin=subprocess.PIPE,
-    )
-    frames = max(1, round(duration * fps))
-    poster_frame = frames - 1 if poster_at is None else min(frames - 1, round(poster_at * fps))
-    ei = 0
-    for k in range(frames):
-        t = k / fps
-        dirty = False
-        while ei < len(events) and events[ei][0] <= t + 1e-9:
-            if events[ei][1] == "o" and events[ei][2]:
-                screen.feed(events[ei][2])
-                dirty = True
-            ei += 1
-        if dirty:
-            paint()
-        assert ffmpeg.stdin is not None
-        ffmpeg.stdin.write(canvas.tobytes())
-        if k == poster_frame:
-            canvas.save(out.with_suffix(".png"), optimize=True)
-    assert ffmpeg.stdin is not None
-    ffmpeg.stdin.close()
-    if ffmpeg.wait() != 0:
-        sys.exit("ffmpeg failed")
-    print(f"{out.with_suffix('.mp4')}: {width}x{height}, {frames} frames")
+    canvas = Image.new("RGB", (width + width % 2, height + height % 2), BG)
+    cur = (screen.y, screen.x) if screen.cursor_visible else None
+    for y in range(rows):
+        for x in range(cols):
+            ch, fg, bg, attrs = screen.cells[y][x]
+            canvas.paste(g.cell(ch, fg, bg, attrs, cur == (y, x)), (pad + x * g.w, pad + y * g.h))
+    canvas.save(out, optimize=True)
+    print(f"{out}: {canvas.width}x{canvas.height}")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cast", type=Path)
-    ap.add_argument("out", type=Path, help="output path without extension")
+    ap.add_argument("out", type=Path, help="output PNG")
     ap.add_argument("--scale", type=float, default=2.0)
-    ap.add_argument("--fps", type=int, default=30)
-    ap.add_argument("--poster-at", type=float, default=None, help="poster time in seconds (default: last frame)")
+    ap.add_argument("--at", type=float, default=None, help="capture time in seconds (default: the end)")
     a = ap.parse_args()
-    render(a.cast, a.out, a.scale, a.fps, a.poster_at)
+    render(a.cast, a.out, a.scale, a.at)
 
 
 if __name__ == "__main__":

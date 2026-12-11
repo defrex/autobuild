@@ -1,6 +1,6 @@
 /**
- * The landing page's TUI recordings: each scene is recorded at three terminal sizes
- * (`scenes/<scene>-<size>.json`, rendered by `scripts/tui-videos.sh`) so phones and
+ * The landing page's TUI captures: each scene is captured at three terminal sizes
+ * (`scenes/<scene>-<size>.json`, rendered by `scripts/tui-screens.sh`) so phones and
  * tablets get a layout the TUI drew for their shape rather than a squeezed desktop one.
  */
 export type ScreenSize = 'phone' | 'tablet' | 'desktop'
@@ -9,7 +9,7 @@ export interface ScreenVariant {
   size: ScreenSize
   /** The media query that picks this variant; the last variant has none and is the default. */
   media?: string
-  /** Pixel size of the poster and video (2x device pixels). */
+  /** Pixel size of the capture (2x device pixels). */
   width: number
   height: number
 }
@@ -21,8 +21,8 @@ export const SCREEN_VARIANTS: readonly ScreenVariant[] = [
   { size: 'desktop', width: 2336, height: 1296 },
 ]
 
-export const screenAsset = (scene: string, size: ScreenSize, ext: 'png' | 'mp4'): string =>
-  `/assets/${scene}-${size}.${ext}`
+export const screenAsset = (scene: string, size: ScreenSize): string =>
+  `/assets/${scene}-${size}.png`
 
 /** The variant for the current viewport, given a `matchMedia`-like predicate. */
 export function pickVariant(matches: (media: string) => boolean): ScreenVariant {
