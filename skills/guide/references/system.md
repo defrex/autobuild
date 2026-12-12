@@ -166,10 +166,49 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 - `ab skills upgrade` three-way merges new defaults into the installed skills (base = baseline, local = live, incoming = the new default).
   Clean outcomes are applied; conflicts are reported with their inputs for the `reconciler` to resolve.
 - `ab skills upgrade --check` validates the result (no conflict markers, intact frontmatter `name`, baseline equal to the shipped defaults).
-- `ab skills upgrade --ticket-body` prints the full upgrade procedure as a ticket body.
+- `ab skills upgrade --ticket-body` prints the full upgrade procedure as a ticket body (shared setups only).
 - When a new `ab` ships different defaults, `ab up` posts an `Autobuild skill upgrade available` notice to `#intake` and the Director runs the upgrade as an ordinary build.
 - `ab-guide` is distributed, baselined, upgraded and linked like a role skill, but it is not a role.
 - Never edit the skills directory's `.ab-pristine/` by hand.
+
+### Personal setup: upgrade locally
+
+Personal skills in `.autobuild/skills/` are Git-ignored, so they cannot ship through a build.
+Autobuild makes no automatic edit and files no ticket, build, commit or PR for them.
+
+- When a new `ab` ships different defaults, `ab up` posts `Local skill upgrade available` to `#general` (once per release's defaults) and wakes no one.
+- Run `ab skills upgrade` from the main checkout or any build worktree: it always targets the main checkout's `.autobuild/skills/`.
+  Resolve each `conflicted` file from its `conflict` view (text only inside the hunks, or after an intact `## Repository Customizations` heading), then rerun it.
+- Run `ab skills upgrade --check` until it passes.
+- `ab skills upgrade --ticket-body` prints the full local procedure to stderr and exits 1.
+- Ask the Director (or any agent) for help with conflicts; it works in the main checkout and never opens a build for them.
+- Pending personal merge evidence lives in `.autobuild/skills-upgrade/personal/`, separate from shared evidence.
+
+### Personal setup: back up and recover
+
+Git cannot restore a personal setup.
+Back these up before deleting `.autobuild/` (or the checkout):
+
+| Path | What it is |
+|---|---|
+| `.autobuild/autobuild.toml` | the personal primary config |
+| `.autobuild/local.toml` | local overrides |
+| `.autobuild/skills/` (with `.ab-pristine/`) | your edited skills and their baseline |
+| `.autobuild/skills-upgrade/` | pending personal merge evidence |
+
+```sh
+tar czf ~/ab-personal.tgz -C <repo> .autobuild/autobuild.toml .autobuild/local.toml .autobuild/skills .autobuild/skills-upgrade
+```
+
+(`tar` fails on a missing path: drop `local.toml` or `skills-upgrade` from the list if they do not exist.)
+
+- Disposable: `.autobuild/board.db*`, `.autobuild/artifacts/` (except shared `artifacts/skills-upgrade/` while shared evidence is pending) and hook logs.
+- Runtime cleanup (build worktree teardown, evidence pruning) never deletes the backed-up paths.
+- **Recover** by restoring the files.
+  - A lost baseline (`.ab-pristine/`): `ab skills upgrade` treats your skills as two-way `conflicted` against the defaults; resolve them as usual.
+  - Lost evidence while a conflict was pending: finish resolving, then rerun `ab skills upgrade`.
+    Delete a broken evidence record only as a deliberate operator decision.
+  - `ab init --overwrite-skills` resets every skill to the defaults and discards your edits.
 
 ## Updates, Upgrade Builds and Restart
 
@@ -191,6 +230,7 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 - Restarts happen in place: a native binary re-execs itself (same PID and terminal), and under the npm launcher `ab up` exits with code 75 so the launcher re-resolves the package and respawns it.
   Three rapid restarts in a row stop with a diagnostic instead of looping.
 - Upgrading `ab` by hand still works: the next `ab up` notices the skill drift and posts `Autobuild skill upgrade available` (see Skills and Upgrades).
+- In a personal setup the upgrade build upgrades only `ab` and never merges skills; after the restart, `ab up` posts the local notice (see "Personal setup: upgrade locally").
 
 ## Runners
 

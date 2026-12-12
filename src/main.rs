@@ -62,8 +62,16 @@ fn warn_ticket_adapter_diagnostics(diagnostics: &[String]) {
     }
 }
 
+/// The human-output header for a personal tree (shared output is unchanged).
+fn print_skills_layout_header(layout: autobuild::config::LayoutKind, skills_dir: &std::path::Path) {
+    if layout == autobuild::config::LayoutKind::Personal {
+        println!("layout: personal (skills: {})", skills_dir.display());
+    }
+}
+
 fn print_skills_upgrade(report: &autobuild::skill_upgrade::UpgradeReport) {
     use autobuild::skill_upgrade::Outcome;
+    print_skills_layout_header(report.layout, &report.skills_dir);
     let mut shown = 0;
     for f in &report.files {
         if f.outcome == Outcome::Current && f.evidence.is_none() {
@@ -123,6 +131,7 @@ fn print_skills_upgrade(report: &autobuild::skill_upgrade::UpgradeReport) {
 }
 
 fn print_skills_check(report: &autobuild::skill_upgrade::CheckReport) {
+    print_skills_layout_header(report.layout, &report.skills_dir);
     for v in &report.violations {
         println!("{} [{}] {}", v.path, v.rule, v.problem);
     }

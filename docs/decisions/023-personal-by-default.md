@@ -21,3 +21,7 @@ Select one primary configuration and its corresponding skills together. Keep the
 Personal skills can evolve independently of the team. Autobuild supplies them to its agents directly. Other tools may need an explicit path to the guide. Personal upgrades happen locally because a build cannot deliver ignored files through a merge. Treat the personal setup as durable user data, including when clearing runtime state.
 
 The [setup contract](../design/setup.md) separates finding a project's files from running it. A future desktop client can reuse that boundary. External storage, desktop UI and coordinating several repositories are separate decisions.
+
+## Implementation Notes
+
+**2026-12-12 (local upgrades; ticket #1667).** Personal skill upgrades follow [ADR 017](017-skill-upgrades.md)'s merge and evidence rules against the main checkout's `.autobuild/skills/`, with evidence in `.autobuild/skills-upgrade/personal/` (separate from shared evidence). `ab up` posts a local `#general` notice (`Local skill upgrade available`, deduped as `personal:<fingerprint>`) that wakes no one. The Director and Lead skills never turn personal skills into a ticket, build, commit or PR, and in a personal layout the `Upgrade Autobuild to <version>` build upgrades only `ab`. The guide's "Personal setup: back up and recover" lists what Git cannot restore. See [runtime §4](../design/runtime.md) and [setup §3](../design/setup.md).

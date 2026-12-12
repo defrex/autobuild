@@ -35,6 +35,7 @@ It is never a Board actor and is never spawned: `ab spawn guide`, `[roles.guide]
    Autobuild deliberately keeps opinions out of core code; see `references/cookbook.md` before asking for a new config key.
 5. **Never hand-edit Autobuild's own state.**
    Do not edit `.ab-pristine/` in the skills directory (the pristine skill baseline), `.autobuild/board.db`, or anything under `.autobuild/skills-upgrade/`.
+   A personal setup's `.autobuild/` holds files Git cannot restore; see "Personal setup: back up and recover" in `references/system.md` before deleting it.
 6. **Scratch experiments with `ab` run in an isolated directory.**
    Use a fresh temporary directory outside any repository (or `git init` it first), unset every inherited `AB_*` variable, then set `AB_REPO_ROOT` to the scratch directory.
    `ab` refuses to run when an inherited `AB_REPO_ROOT` does not match the current repository.

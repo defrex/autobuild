@@ -1,12 +1,20 @@
 //! `ab skills upgrade` and `ab skills upgrade --check` (ADR 017 §2, §4.5; `docs/design/runtime.md`
 //! "Skill upgrades").
 //!
-//! Per distributed file: base = pristine (`.agents/skills/.ab-pristine/ab-<role>/<file>`),
-//! local = live (`.agents/skills/ab-<role>/<file>`), incoming = the distribution. Outcomes are
+//! Operates on one [`SkillTree`]: the shared `.agents/skills` of a checkout or worktree, or the
+//! personal `.autobuild/skills` of the main checkout (docs/design/setup.md §3).
+//!
+//! Per distributed file: base = pristine (`<live>/.ab-pristine/ab-<role>/<file>`),
+//! local = live (`<live>/ab-<role>/<file>`), incoming = the distribution. Outcomes are
 //! decided for every file first, then applied live-first. Conflicts never touch either tree;
-//! their inputs go to `<state_root>/.autobuild/artifacts/skills-upgrade/<run_id>/`, and the
-//! merge evidence that `--check` validates resolutions against is retained under
-//! `<state_root>/.autobuild/skills-upgrade/pending/`. Never invokes an agent.
+//! their inputs go to the tree kind's [`EvidenceStore`] under `<state_root>` (the main checkout):
+//!
+//! - shared: artifacts in `.autobuild/artifacts/skills-upgrade/<run_id>/`, records in
+//!   `.autobuild/skills-upgrade/pending/`;
+//! - personal: artifacts in `.autobuild/skills-upgrade/personal/artifacts/<run_id>/`, records in
+//!   `.autobuild/skills-upgrade/personal/pending/`.
+//!
+//! Never invokes an agent.
 
 mod evidence;
 mod merge;
@@ -23,12 +31,13 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use self::evidence::{
-    Artifacts, Entry, Failure, Obligation, PendingWrite, Record, Via, artifacts_dir, delete_record,
+    Artifacts, Entry, EvidenceStore, Failure, Obligation, PendingWrite, Record, Via, delete_record,
     is_unresolved, load_all, validate, validate_artifacts, write_record,
 };
 use self::merge::{Style, choose_marker_size, git_merge_file, parse_merged};
+use crate::config::LayoutKind;
 use crate::skill_fs::{self, DirNode, Expect, Node, PathFault};
-use crate::skills::{LIVE_SKILLS_DIR, SkillDistribution, pristine_root_rel};
+use crate::skills::{SkillDistribution, SkillTree};
 
 pub use self::evidence::EvidenceFault;
 
@@ -155,6 +164,10 @@ pub struct FileReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpgradeReport {
     pub ok: bool,
+    /// The upgraded tree's layout (`personal` / `shared`).
+    pub layout: LayoutKind,
+    /// The live skills directory that was upgraded (absolute).
+    pub skills_dir: PathBuf,
     pub root: PathBuf,
     pub state_root: PathBuf,
     pub run_id: String,
@@ -186,6 +199,10 @@ pub struct Violation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckReport {
     pub ok: bool,
+    /// The checked tree's layout (`personal` / `shared`).
+    pub layout: LayoutKind,
+    /// The live skills directory that was checked (absolute).
+    pub skills_dir: PathBuf,
     pub root: PathBuf,
     pub violations: Vec<Violation>,
     pub notes: Vec<String>,
@@ -253,10 +270,37 @@ impl Faults<'_> {
 // Upgrade
 // ---------------------------------------------------------------------------------------------
 
-/// Runs `ab skills upgrade` on `root` (a repository or worktree toplevel). `state_root` is the
-/// main checkout whose `.autobuild/` holds artifacts and retained evidence.
-pub fn upgrade(root: &Path, dist: &SkillDistribution, state_root: &Path) -> Result<UpgradeReport> {
-    upgrade_with(root, dist, state_root, &mut Faults::none())
+/// The directories that must be real (never links) before anything in `tree` is read or written:
+/// the live tree's parent, the live tree and its `.ab-pristine` baseline.
+fn parent_dirs(tree: &SkillTree) -> [String; 3] {
+    let [parent, live] = tree.parent_rels();
+    [parent.to_string(), live.to_string(), tree.pristine_rel()]
+}
+
+/// Runs `ab skills upgrade` on `tree` (shared: a repository or worktree toplevel's
+/// `.agents/skills`; personal: the main checkout's `.autobuild/skills`). `state_root` is the main
+/// checkout whose `.autobuild/` holds the tree kind's artifacts and retained evidence.
+pub fn upgrade(
+    tree: &SkillTree,
+    dist: &SkillDistribution,
+    state_root: &Path,
+) -> Result<UpgradeReport> {
+    upgrade_with(tree, dist, state_root, &mut Faults::none())
+}
+
+/// Whether `kind`'s evidence store under the main checkout `main_root` holds any pending merge
+/// evidence: a record for `main_root` itself **or for any other root** (a moved checkout's
+/// personal record, a shared build worktree's record).
+///
+/// Fails closed on purpose: callers that must refuse while an upgrade is unresolved (promotion,
+/// docs/design/setup.md §4) get `Ok(true)` for any record and `Err` for any store fault
+/// (unreadable, malformed, ambiguous or an unsafe path), never "no evidence". Personal-to-shared
+/// promotion (#1670) consumes it.
+pub fn unresolved_evidence(main_root: &Path, kind: LayoutKind) -> Result<bool> {
+    let main_root = canonical(main_root, "main checkout")?;
+    let set = load_all(EvidenceStore::of(kind), &main_root, &main_root)
+        .map_err(|f| anyhow::anyhow!("{f}"))?;
+    Ok(set.mine.is_some() || !set.others.is_empty())
 }
 
 #[derive(Debug, Clone)]
@@ -564,11 +608,17 @@ fn decide(pair: &mut Pair, faults: &Faults<'_>, eff: Option<(&Entry, Via)>) {
 /// Phase B gate (rules B2–B7 in runtime.md; B1 path faults are handled by the caller) for a pair
 /// with an old entry. Sets the pair's outcome and evidence class; B6 continues into the outcome
 /// table.
-fn gate(pair: &mut Pair, state_root: &Path, faults: &Faults<'_>, in_run: bool) {
+fn gate(
+    pair: &mut Pair,
+    store: EvidenceStore,
+    state_root: &Path,
+    faults: &Faults<'_>,
+    in_run: bool,
+) {
     let old = pair.old.clone().expect("gated pair has an entry");
 
     // B2. Artifacts.
-    let arts = match validate_artifacts(state_root, &old) {
+    let arts = match validate_artifacts(store, state_root, &old) {
         Ok(arts) => arts,
         Err(failures) => {
             let listed = failures
@@ -736,35 +786,43 @@ fn write_report(report: &UpgradeReport, warnings: &mut Vec<String>) {
 }
 
 pub(crate) fn upgrade_with(
-    root: &Path,
+    tree: &SkillTree,
     dist: &SkillDistribution,
     state_root: &Path,
     faults: &mut Faults<'_>,
 ) -> Result<UpgradeReport> {
-    let root = canonical(root, "root")?;
+    let root = canonical(tree.root(), "root")?;
     let state_root = canonical(state_root, "state root")?;
-    let pristine_root = pristine_root_rel();
+    let store = EvidenceStore::of(tree.kind());
+    let live_root = tree.live_rel();
+    let pristine_root = tree.pristine_rel();
+    let skills_dir = skill_fs::display_path(&root, live_root);
 
     // ---- A. Refusal checks ----
-    for shared in [".agents", LIVE_SKILLS_DIR, pristine_root.as_str()] {
-        if let Err(fault) = skill_fs::probe_dir(&root, shared) {
+    for parent in parent_dirs(tree) {
+        if let Err(fault) = skill_fs::probe_dir(&root, &parent) {
             bail!(
                 "refusing to upgrade skills: {fault}; Autobuild never reads or writes skills through symlinks"
             );
         }
     }
-    let pending = load_all(&state_root, &root).map_err(|f| {
+    let pending = load_all(store, &state_root, &root).map_err(|f| {
         anyhow::anyhow!("refusing to upgrade skills: {f}; repair or remove it (see docs/design/runtime.md, \"Skill upgrades\")")
     })?;
     let mut warnings = Vec::new();
-    for other in &pending.others {
-        if matches!(fs::symlink_metadata(&other.record.root), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            && let Err(e) = fs::remove_file(&other.path)
-        {
-            warnings.push(format!(
-                "could not prune merge evidence for removed root {}: {e}",
-                other.record.root.display()
-            ));
+    // Shared build worktrees come and go, so their records are pruned once the worktree is gone.
+    // Personal records are always rooted at the main checkout; one for another root means the
+    // checkout moved, and only the operator may decide to drop it.
+    if tree.kind() == LayoutKind::Shared {
+        for other in &pending.others {
+            if matches!(fs::symlink_metadata(&other.record.root), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                && let Err(e) = fs::remove_file(&other.path)
+            {
+                warnings.push(format!(
+                    "could not prune merge evidence for removed root {}: {e}",
+                    other.record.root.display()
+                ));
+            }
         }
     }
     let old_record = pending.mine.map(|l| l.record);
@@ -776,7 +834,7 @@ pub(crate) fn upgrade_with(
     let new_pair = |skill: &str, file: &str, distributed: bool, incoming: Option<Vec<u8>>| Pair {
         skill: skill.to_string(),
         file: file.to_string(),
-        live_rel: format!("{LIVE_SKILLS_DIR}/{skill}/{file}"),
+        live_rel: format!("{live_root}/{skill}/{file}"),
         pristine_rel: format!("{pristine_root}/{skill}/{file}"),
         distributed,
         incoming,
@@ -860,7 +918,7 @@ pub(crate) fn upgrade_with(
             continue;
         }
         if pair.old.is_some() {
-            gate(pair, &state_root, faults, in_run_set);
+            gate(pair, store, &state_root, faults, in_run_set);
         } else {
             decide(pair, faults, None);
         }
@@ -868,7 +926,7 @@ pub(crate) fn upgrade_with(
 
     // ---- C. Artifacts ----
     let run_id = new_id("sku");
-    let art_root = artifacts_dir(&state_root);
+    let art_root = store.artifacts_dir(&state_root);
     fs::create_dir_all(&art_root)
         .with_context(|| format!("failed to create {}", art_root.display()))?;
     let run_dir = art_root.join(&run_id);
@@ -960,7 +1018,7 @@ pub(crate) fn upgrade_with(
     // R3: every new conflict entry's artifacts must validate before it enters a record.
     for pair in &pairs {
         if let Some(Class::C { e2, .. } | Class::New { e2 }) = &pair.class
-            && let Err(failures) = validate_artifacts(&state_root, e2)
+            && let Err(failures) = validate_artifacts(store, &state_root, e2)
         {
             bail!(
                 "conflict artifacts for {}/{} failed validation: {:?}",
@@ -1004,13 +1062,15 @@ pub(crate) fn upgrade_with(
             entries: prospective_entries.clone(),
         };
         on_disk = Some(prospective_entries);
-        if let Err(e) = write_record(&state_root, &record) {
+        if let Err(e) = write_record(store, &state_root, &record) {
             for pair in &mut pairs {
                 pair.block(BlockKind::IoError, "evidence record not written");
             }
             let files = file_reports(&root, &pairs);
             let report = UpgradeReport {
                 ok: false,
+                layout: tree.kind(),
+                skills_dir: skills_dir.clone(),
                 root: root.clone(),
                 state_root: state_root.clone(),
                 run_id: run_id.clone(),
@@ -1022,7 +1082,7 @@ pub(crate) fn upgrade_with(
             write_report(&report, &mut warnings);
             bail!(
                 "failed to write the merge evidence record under {}: {e}; no skill files were changed",
-                evidence::pending_dir(&state_root).display()
+                store.pending_dir(&state_root).display()
             );
         }
     }
@@ -1047,7 +1107,7 @@ pub(crate) fn upgrade_with(
                     &root,
                     &pair.live_rel,
                     Expect::from_node(&pair.l0),
-                    LIVE_SKILLS_DIR,
+                    live_root,
                 ),
             };
             if let Err(fault) = result {
@@ -1217,9 +1277,10 @@ pub(crate) fn upgrade_with(
         let result = if faults.fail_final_record {
             Err(std::io::Error::other("simulated final record failure"))
         } else if final_entries.is_empty() {
-            delete_record(&state_root, &record_id)
+            delete_record(store, &state_root, &record_id)
         } else {
             write_record(
+                store,
                 &state_root,
                 &Record {
                     version: 1,
@@ -1245,6 +1306,8 @@ pub(crate) fn upgrade_with(
             .any(|f| matches!(f.outcome, Outcome::Conflicted | Outcome::Blocked));
     let mut report = UpgradeReport {
         ok,
+        layout: tree.kind(),
+        skills_dir,
         root,
         state_root,
         run_id,
@@ -1402,21 +1465,23 @@ impl RoleDrift {
 ///
 /// - [`DriftKind::NoBaseline`] when the skill has no baseline file at all; anything else
 ///   (changed, partly missing, extra) is [`DriftKind::Differs`].
-/// - Fails closed: any [`PathFault`] (a symlinked `.agents`, `.agents/skills`, `.ab-pristine`,
-///   skill directory, nested directory or leaf, or an I/O error) is an `Err`, never "current".
-pub fn pending_upgrade(root: &Path, dist: &SkillDistribution) -> Result<Vec<RoleDrift>> {
-    let root = canonical(root, "root")?;
-    let pristine_root = pristine_root_rel();
+/// - Fails closed: any [`PathFault`] (a symlinked tree parent such as `.agents` or `.autobuild`,
+///   the live tree, `.ab-pristine`, a skill directory, nested directory or leaf, or an I/O error)
+///   is an `Err`, never "current".
+pub fn pending_upgrade(tree: &SkillTree, dist: &SkillDistribution) -> Result<Vec<RoleDrift>> {
+    let root = canonical(tree.root(), "root")?;
+    let live_root = tree.live_rel();
+    let pristine_root = tree.pristine_rel();
     let fault = |fault: PathFault| anyhow::anyhow!("{fault}");
-    for shared in [".agents", LIVE_SKILLS_DIR, pristine_root.as_str()] {
-        skill_fs::probe_dir(&root, shared).map_err(fault)?;
+    for parent in parent_dirs(tree) {
+        skill_fs::probe_dir(&root, &parent).map_err(fault)?;
     }
 
     // Pass 1: probe every distributed skill's live and baseline directories.
     let mut present = Vec::new();
     for skill in dist.skills() {
         let live_state =
-            skill_fs::probe_dir(&root, &format!("{LIVE_SKILLS_DIR}/{skill}")).map_err(fault)?;
+            skill_fs::probe_dir(&root, &format!("{live_root}/{skill}")).map_err(fault)?;
         let base_state =
             skill_fs::probe_dir(&root, &format!("{pristine_root}/{skill}")).map_err(fault)?;
         present.push((
@@ -1439,7 +1504,7 @@ pub fn pending_upgrade(root: &Path, dist: &SkillDistribution) -> Result<Vec<Role
             continue;
         }
         let files = dist.files(skill).expect("distributed skill");
-        let live_dir = format!("{LIVE_SKILLS_DIR}/{skill}");
+        let live_dir = format!("{live_root}/{skill}");
         let base_dir = format!("{pristine_root}/{skill}");
         skill_fs::walk_files(&root, &live_dir).map_err(fault)?;
         let found = skill_fs::walk_files(&root, &base_dir).map_err(fault)?;
@@ -1460,21 +1525,22 @@ pub fn pending_upgrade(root: &Path, dist: &SkillDistribution) -> Result<Vec<Role
     Ok(drift)
 }
 
-/// Runs `ab skills upgrade --check` on `root` (read-only). `state_root` enables the
-/// clean-region rule against retained merge evidence.
+/// Runs `ab skills upgrade --check` on `tree` (read-only). `state_root` (the main checkout)
+/// enables the clean-region rule against the tree kind's retained merge evidence.
 pub fn check(
-    root: &Path,
+    tree: &SkillTree,
     dist: &SkillDistribution,
     state_root: Option<&Path>,
 ) -> Result<CheckReport> {
-    let root = canonical(root, "root")?;
-    let pristine_root = pristine_root_rel();
+    let root = canonical(tree.root(), "root")?;
+    let live_root = tree.live_rel();
+    let pristine_root = tree.pristine_rel();
     let mut violations = Vec::new();
     let mut notes = Vec::new();
 
     let mut tree_ok = true;
-    for shared in [".agents", LIVE_SKILLS_DIR, pristine_root.as_str()] {
-        if let Err(fault) = skill_fs::probe_dir(&root, shared) {
+    for parent in parent_dirs(tree) {
+        if let Err(fault) = skill_fs::probe_dir(&root, &parent) {
             violations.push(fault_violation(&fault));
             tree_ok = false;
             break;
@@ -1484,7 +1550,7 @@ pub fn check(
     if tree_ok {
         for skill in dist.skills() {
             let files = dist.files(skill).expect("distributed skill");
-            let live_dir = format!("{LIVE_SKILLS_DIR}/{skill}");
+            let live_dir = format!("{live_root}/{skill}");
             let base_dir = format!("{pristine_root}/{skill}");
             let live_state = skill_fs::probe_dir(&root, &live_dir);
             let base_state = skill_fs::probe_dir(&root, &base_dir);
@@ -1566,11 +1632,13 @@ pub fn check(
 
     // 4. Clean regions against retained evidence.
     if let Some(state_root) = state_root {
-        check_clean_regions(&root, dist, state_root, &mut violations, &mut notes)?;
+        check_clean_regions(tree, &root, dist, state_root, &mut violations, &mut notes)?;
     }
 
     Ok(CheckReport {
         ok: violations.is_empty(),
+        layout: tree.kind(),
+        skills_dir: skill_fs::display_path(&root, live_root),
         root,
         violations,
         notes,
@@ -1578,6 +1646,7 @@ pub fn check(
 }
 
 fn check_clean_regions(
+    tree: &SkillTree,
     root: &Path,
     dist: &SkillDistribution,
     state_root: &Path,
@@ -1585,7 +1654,8 @@ fn check_clean_regions(
     notes: &mut Vec<String>,
 ) -> Result<()> {
     let state_root = canonical(state_root, "state root")?;
-    let pending = match load_all(&state_root, root) {
+    let store = EvidenceStore::of(tree.kind());
+    let pending = match load_all(store, &state_root, root) {
         Ok(p) => p,
         Err(f) => {
             violations.push(Violation {
@@ -1601,9 +1671,9 @@ fn check_clean_regions(
         return Ok(());
     };
     for entry in &loaded.record.entries {
-        let live_rel = format!("{LIVE_SKILLS_DIR}/{}/{}", entry.skill, entry.file);
+        let live_rel = format!("{}/{}/{}", tree.live_rel(), entry.skill, entry.file);
         let run = entry.obligation.run_id();
-        let arts = match validate_artifacts(&state_root, entry) {
+        let arts = match validate_artifacts(store, &state_root, entry) {
             Ok(arts) => arts,
             Err(failures) => {
                 for (path, err) in failures {
@@ -1642,7 +1712,7 @@ fn check_clean_regions(
                 continue;
             }
         };
-        let pristine_rel = format!("{}/{}/{}", pristine_root_rel(), entry.skill, entry.file);
+        let pristine_rel = format!("{}/{}/{}", tree.pristine_rel(), entry.skill, entry.file);
         let pristine = skill_fs::probe(root, &pristine_rel).unwrap_or(Node::Absent);
         let problem = if is_unresolved(entry, &arts, &live, &pristine) {
             let conflict = conflict_paths_of(entry)

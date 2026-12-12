@@ -122,10 +122,16 @@ You start the upgrade on your own: no user approval is needed, because merge gat
 4. Land it like any other build; it skips acceptance testing unless the Lead judged a change risky.
    Add a Briefing `FYI` only if the merge request says `reconciler` resolved conflicts (name the roles, link the build).
 
+**Personal setups** (`## Autobuild Setup` says `personal`): the skills in `.autobuild/skills/` are Git-ignored and belong to the user, so they upgrade locally, never through a build.
+In a personal setup, `ab up` posts `Local skill upgrade available` to `#general` without waking you.
+Never file `Upgrade Autobuild skills to …`, start a build, commit or open a PR for personal skills.
+If the user asks for help, run `ab skills upgrade` in the main checkout, resolve conflicts per the local procedure that `ab skills upgrade --ticket-body` prints to stderr, then run `ab skills upgrade --check`.
+
 ## Autobuild Upgrades
 
 An `Upgrade Autobuild to <version>` build upgrades the installed `ab` and its vendored skills through visible specialists (the Lead's Autobuild Upgrade Builds).
 The user's **Upgrade** press is the approval; merge gates and review still apply.
+In a personal setup, `Upgrade Autobuild to <version>` upgrades only `ab`; personal skills follow the local notice after the restart.
 
 1. **Zero-diff close:** when the Lead reports a global upgrade with nothing to merge (or a skills-only build with every skill `current`), run the newer-messages check, then `ab ticket update <id> --status done`, then `ab build abort <slug> --reason "No changes: ab is already at <version>"`.
    Close the ticket first, because `ab build abort` resets an `in_progress` ticket to `ready`.

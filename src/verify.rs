@@ -93,8 +93,10 @@ pub fn run_verify(
             )?,
         }
         let started = Instant::now();
+        // Shared tree and shared evidence store only: personal skills are Git-ignored and never
+        // appear in a build diff (docs/design/setup.md §3).
         let passed = match skill_upgrade::check(
-            worktree_dir,
+            &crate::skills::SkillTree::shared(worktree_dir),
             &SkillDistribution::embedded(),
             Some(repo_root),
         ) {
@@ -564,7 +566,7 @@ mod tests {
         fs::write(&base, &old).unwrap();
         fs::write(&live, with(&[(conflict_line, "LOCAL VARIANT")])).unwrap();
         let report = crate::skill_upgrade::upgrade(
-            &root,
+            &crate::skills::SkillTree::shared(&root),
             &crate::skills::SkillDistribution::embedded(),
             &root,
         )
