@@ -38,6 +38,18 @@ fn run_git(dir: &Path, args: &[&str]) {
     );
 }
 
+/// Replaces `path` via a rename so hot reload never observes a truncated, half-written file
+/// (a 0-byte `autobuild.toml` parses as a valid config with no hooks). The temp file sits in
+/// the git-ignored `<root>/.autobuild/`, on the same filesystem as every config file.
+fn write_atomic(root: &Path, path: &Path, contents: &str) {
+    let tmp = root.join(".autobuild").join(format!(
+        "{}.tmp",
+        path.file_name().unwrap().to_str().unwrap()
+    ));
+    fs::write(&tmp, contents).unwrap();
+    fs::rename(&tmp, path).unwrap();
+}
+
 struct Repo {
     _dir: TempDir,
     side: TempDir,
@@ -76,11 +88,15 @@ impl Repo {
 
     /// Rewrites `autobuild.toml` (hot reload picks it up).
     fn set_hooks(&self, hooks: &str) {
-        fs::write(self.root.join("autobuild.toml"), format!("{BASE}{hooks}")).unwrap();
+        self.set_raw_config(&format!("{BASE}{hooks}"));
+    }
+
+    fn set_raw_config(&self, contents: &str) {
+        write_atomic(&self.root, &self.root.join("autobuild.toml"), contents);
     }
 
     fn set_local(&self, local: &str) {
-        fs::write(self.root.join(".autobuild/local.toml"), local).unwrap();
+        write_atomic(&self.root, &self.root.join(".autobuild/local.toml"), local);
     }
 
     fn post(&self, body: &str) -> i64 {
@@ -176,6 +192,27 @@ impl Running {
             .collect();
         (elapsed, log)
     }
+
+    /// Supervisor log lines containing `needle` so far.
+    fn log_count(&self, needle: &str) -> usize {
+        self.buffer
+            .snapshot()
+            .iter()
+            .filter(|e| e.message.contains(needle))
+            .count()
+    }
+
+    /// Runs `edit` and waits until the supervisor logs one more line containing `needle`.
+    fn await_log(&self, what: &str, needle: &str, edit: impl FnOnce()) {
+        let before = self.log_count(needle);
+        edit();
+        wait_until(what, LIMIT, || self.log_count(needle) > before);
+    }
+
+    /// Runs a config `edit` and waits until the supervisor has applied it.
+    fn reload(&self, what: &str, edit: impl FnOnce()) {
+        self.await_log(what, "reloaded autobuild.toml", edit);
+    }
 }
 
 /// Alive and not a zombie.
@@ -259,16 +296,26 @@ fn hot_reload_adds_changes_and_removes_hooks_independently() {
     // Add b.
     repo.set_hooks(&format!("{a}{b}"));
     wait_until("b", LIMIT, started(&repo, "b"));
-    repo.post("m2");
+    let m2 = repo.post("m2");
+    // Wait for the persisted cursors too: stopping a worker before it records `m2` would make
+    // the new `a` command redeliver it.
     wait_until("both get m2", LIMIT, || {
-        repo.lines("a.jsonl").len() == 2 && repo.lines("b.jsonl").len() == 1
+        repo.lines("a.jsonl").len() == 2
+            && repo.lines("b.jsonl").len() == 1
+            && repo.cursor("a").is_some_and(|c| c.1 == m2)
+            && repo.cursor("b").is_some_and(|c| c.1 == m2)
     });
 
     // Change a's command: the cursor is kept and the next event goes to the new command.
     let a_inc = repo.cursor("a").unwrap().0;
     let a2 = repo.sink_hook("a", "a2.jsonl");
-    repo.set_hooks(&format!("{a2}{b}"));
-    thread::sleep(Duration::from_millis(500));
+    sup.reload("a2 config applied", || repo.set_hooks(&format!("{a2}{b}")));
+    // The reload is logged before that tick's `hooks.sync` stops the old `a` worker. A second,
+    // byte-different but identical config can only be logged on a later tick, so once it is
+    // the old worker has been told to stop and can no longer deliver `m3`.
+    sup.reload("barrier", || {
+        repo.set_hooks(&format!("{a2}{b}\n# barrier\n"));
+    });
     let m3 = repo.post("m3");
     wait_until("a2 gets m3", LIMIT, || {
         repo.cursor("a").is_some_and(|c| c.1 == m3) && repo.cursor("b").is_some_and(|c| c.1 == m3)
@@ -287,8 +334,9 @@ fn hot_reload_adds_changes_and_removes_hooks_independently() {
     assert_eq!(repo.bodies("b.jsonl"), ["m2", "m3"]);
 
     // A failed reload keeps the last good hooks running.
-    fs::write(repo.root.join("autobuild.toml"), "base_branch = [broken\n").unwrap();
-    thread::sleep(Duration::from_millis(300));
+    sup.await_log("broken config seen", "failed to reload config", || {
+        repo.set_raw_config("base_branch = [broken\n");
+    });
     repo.post("m4b");
     wait_until("a2 gets m4b", LIMIT, || repo.lines("a2.jsonl").len() == 3);
     repo.set_hooks(&a2);
