@@ -12,6 +12,7 @@ This directory is the architectural source of truth for Autobuild 2.0, kept sepa
 | [`design/board.md`](design/board.md) | Durable message board: channels, threads, build records, leases, wakes, and timers. |
 | [`design/tickets.md`](design/tickets.md) | Canonical ticket primitives (`icebox`, `create_labels`, priority, assignees, blockers, integration tree), out-of-process stdio NDJSON adapter protocol, `ab-tickets-github` (GitHub Issues), and `ab-tickets-linear` (Linear). |
 | [`design/forge.md`](design/forge.md) | Out-of-process stdio NDJSON forge adapter protocol, agent-led PR workflow, `ab merge approve` / auto-finalization, shared `crates/ab-github`, and `ab-forge-github`. |
+| [`design/setup.md`](design/setup.md) | Personal first run, configuration and skill locations, local upgrades and promotion to shared setup. |
 | [`design/runtime.md`](design/runtime.md) | Local CLI runner adapters, git worktrees, verification receipts, and budgets. |
 | [`design/workflow.md`](design/workflow.md) | Build lifecycle, SOP skills, acceptance testing, and merge coordination. |
 | [`design/interface.md`](design/interface.md) | Observability model: ticket-centric view, channel inspector, and telemetry. |

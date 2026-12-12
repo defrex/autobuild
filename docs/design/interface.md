@@ -129,7 +129,7 @@ The default native TUI (`src/tui/`) treats the **Director** as the primary human
   - **Attachment chips & system notices:** `[ticket:<id>]` attachment chips in message headers (such as `#intake` posts) are clickable, and system `#intake` announcements (`format_intake_ready_body`) format the ticket ID as `[<id>](ticket:<id>)`.
   - **Tickets & build-channel metadata strips:** `parent: <id>` and each ID under `blocked by:` in the `Tickets` detail header, `channel: #build-<slug>` in the `Tickets` detail header (opens the channel on `Channels`), and `ticket: <id>` in a `#build-<slug>` channel's metadata header (opens the ticket on `Tickets`).
 - **Resolution & hit-testing:** `<id>` is trimmed and matched against loaded `board.db` tickets (exact match first, case-insensitive fallback, e.g., `t-42` → `T-42`). Ticket link clicks take precedence over pane-focus fallbacks (clicking a link in `#general` or `Pinned` opens `Tickets` rather than focusing the composer) and carry frame-owner provenance (screen/channel/ticket that rendered the hit region) so clicks and hovers from a stale frame after switching views are ignored. Views that show no links (the Channels-tab `@agent` transcript and Verify Receipt view, and `Tickets` with nothing selected) own no links. Only rects on visible rows are recorded, clipped to the pane.
-- **Agent usage:** Shipped skills (`skills/<role>/SKILL.md` and vendored `.agents/skills/ab-<role>/SKILL.md`) and reactive prompt footers instruct agents (Director, Build Leads, and specialists) to format ticket references in channel messages, `#general` briefings, and ticket bodies as `[<id>](ticket:<id>)` (or `[<id>: <short title>](ticket:<id>)`) using canonical IDs.
+- **Agent usage:** Shipped skills (`skills/<role>/SKILL.md` and installed copies in the selected skill tree) and reactive prompt footers instruct agents (Director, Build Leads, and specialists) to format ticket references in channel messages, `#general` briefings, and ticket bodies as `[<id>](ticket:<id>)` (or `[<id>: <short title>](ticket:<id>)`) using canonical IDs.
 
 ### Internal Time Links (`[<label>](time:<instant>)`)
 - **Format:** `[<label>](time:<instant>)`, e.g. `[12-09 16:01Z](time:2026-12-09T16:01Z)`. `<instant>` is RFC 3339 with any offset (converted to UTC) or minute-precision `YYYY-MM-DDTHH:MMZ`; a `Z` or offset is required, so a zone-less `2026-12-09T16:01` is malformed. The scheme is ASCII case-insensitive and the destination is sanitized like any URL (`sanitize_log_line` + trim).
@@ -173,7 +173,7 @@ The **TUI** is flag-toggleable and configurable under `[ui]` in `autobuild.toml`
   tui = true            # whether `ab up` launches the foreground TUI by default
   ```
   Legacy Web UI keys (`[ui].web`, `[ui].host`, `[ui].port`, and the older `[ui].enabled`) are accepted with any value and ignored. Each emits a non-fatal warning that the Web UI is not included in Autobuild 2.0, so existing `autobuild.toml` files keep working. `[ui].tui` may be overridden per checkout in `.autobuild/local.toml` ([`runtime.md`](runtime.md) §6 "Local Overrides").
-- **Integrated `ab up` (supervisor + UI):**
+- **Integrated `ab up` (supervisor + UI):** [First-run setup](setup.md) finishes before the TUI takes over the terminal.
   - Default behavior: runs the reactive `Supervisor` in a background thread and launches the interactive **TUI** in the foreground.
   - Flags (all override `autobuild.toml`):
     - `--tui` / `--no-tui`: force-enable or disable the foreground TUI.
