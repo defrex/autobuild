@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use tempfile::TempDir;
 
@@ -11,23 +11,17 @@ use autobuild::skills::default_skill_content;
 
 mod support;
 
+/// Fixture `git` with no host config and no detached auto-maintenance (`support::fixture_git`).
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .expect("git");
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    support::fixture_git(dir, args);
 }
 
 fn temp_repo() -> TempDir {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
-    git(root, &["init", "-q", "-b", "main"]);
+    // Background maintenance off before the first commit, so it can't race the
+    // read-only tree comparisons below (#1654).
+    support::init_quiet_git_repo(root);
     git(root, &["config", "user.email", "test@autobuild.local"]);
     git(root, &["config", "user.name", "Autobuild Test"]);
     fs::write(root.join("README.md"), "# Test\n").unwrap();

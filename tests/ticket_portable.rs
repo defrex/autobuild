@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use serde_json::Value;
 use tempfile::TempDir;
@@ -32,24 +32,17 @@ fn ab_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ab"))
 }
 
+/// Fixture `git` with no host config and no detached auto-maintenance (`support::fixture_git`).
 fn run_git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("git command failed to spawn");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
+    support::fixture_git(dir, args);
 }
 
 fn init_temp_repo() -> TempDir {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
-    run_git(root, &["init", "-b", "main"]);
+    // Background maintenance off before the first commit, so it can't race the
+    // `snapshot_tree` in `import_dry_run_writes_nothing` (#1654).
+    support::init_quiet_git_repo(root);
     run_git(root, &["config", "user.name", "Test User"]);
     run_git(root, &["config", "user.email", "test@example.com"]);
     fs::write(

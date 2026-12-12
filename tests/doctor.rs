@@ -8,7 +8,7 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use serde_json::Value;
 use tempfile::TempDir;
@@ -24,17 +24,9 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Fixture `git` with no host config and no detached auto-maintenance (`support::fixture_git`).
 fn run_git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    support::fixture_git(dir, args);
 }
 
 /// Locates `name` on the host `PATH` (test setup only).
@@ -56,7 +48,9 @@ impl Env {
     fn new() -> Self {
         let repo = TempDir::new().unwrap();
         let root = repo.path();
-        run_git(root, &["init", "-q", "-b", "main"]);
+        // Background maintenance off before the first commit: a detached
+        // `git maintenance run --auto` would race the snapshot tests (#1654).
+        support::init_quiet_git_repo(root);
         run_git(root, &["config", "user.name", "Test User"]);
         run_git(root, &["config", "user.email", "test@example.com"]);
         fs::write(root.join("README.md"), "# test\n").unwrap();
@@ -165,6 +159,18 @@ fn stdout(out: &Output) -> String {
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The fixture repo persists "no background maintenance" in its own `.git/config`, so neither
+/// fixture `git` nor `ab`'s child `git` can leave a `maintenance.lock` that races a
+/// `snapshot_tree` baseline (#1654). `--local` reads only `.git/config`, never `-c` overrides.
+#[test]
+fn fixture_repo_disables_background_maintenance() {
+    let env = Env::new();
+    for (key, value) in support::QUIET_GIT_REPO_CONFIG {
+        let got = support::fixture_git(env.root(), &["config", "--local", "--get", key]);
+        assert_eq!(got.trim(), *value, "{key}");
+    }
 }
 
 #[test]
