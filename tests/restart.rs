@@ -207,6 +207,78 @@ fn restart_requests_supersede_and_report_json() {
     );
 }
 
+/// #1613: `ab status` and the `ab restart` echo show the rows only while the `supervisor` lease
+/// names their holder and that holder is live; the raw rows stay untouched.
+#[test]
+fn status_hides_restart_rows_without_a_live_supervisor() {
+    use autobuild::supervisor::lifecycle::SupervisorHolder;
+
+    let (_dir, root) = init_repo(CONFIG);
+    let plant = |holder: &str| {
+        let mut b = board(&root);
+        let rt = format!(
+            r#"{{"v":1,"holder":"{holder}","running_version":"1.0.0","on_disk_version":"9.9.9","checked_at":"2026-12-09T00:00:00Z"}}"#
+        );
+        let req = format!(
+            r#"{{"v":1,"incarnation":"{holder}","mode":"now","requested_by":"user","reason":"manual restart","requested_at":"2026-12-09T00:00:00Z"}}"#
+        );
+        b.set_setting(SUPERVISOR_RUNTIME_KEY, &rt, "detected")
+            .unwrap();
+        b.set_setting(RESTART_REQUEST_KEY, &req, "set").unwrap();
+    };
+    let hidden = |what: &str| {
+        let status = ab_json(&root, &[], &["status"]);
+        assert!(status["supervisor_runtime"].is_null(), "{what}: {status}");
+        assert!(status["restart_request"].is_null(), "{what}: {status}");
+        let text = ab_ok(&root, &[], &["status"]);
+        assert!(!text.contains("Restart "), "{what}: {text}");
+        let echo = ab_json(&root, &[], &["restart", "--cancel"]);
+        assert!(echo["supervisor_runtime"].is_null(), "{what}: {echo}");
+        // `--cancel` deleted the request (the next case plants it again); the raw runtime row
+        // is still there, only hidden.
+        assert!(
+            board(&root).supervisor_runtime().unwrap().is_some(),
+            "{what}: raw row kept"
+        );
+    };
+
+    // Rows with no supervisor lease at all (e.g. left by an older `ab up`).
+    let me = SupervisorHolder::current().encode();
+    plant(&me);
+    hidden("no lease");
+
+    // The lease names a holder whose process is gone (SIGKILL, crash).
+    let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+    let dead = SupervisorHolder {
+        pid: child.id(),
+        starttime: None,
+        ..SupervisorHolder::current()
+    }
+    .encode();
+    let _ = child.kill();
+    let _ = child.wait();
+    fake_lease(&root, &dead);
+    plant(&dead);
+    hidden("dead holder");
+
+    // A live holder that is not the one the rows name (a successor took over).
+    fake_lease(&root, &me);
+    plant(&dead);
+    hidden("replaced holder");
+
+    // Control: the live holder's own rows are shown.
+    plant(&me);
+    let status = ab_json(&root, &[], &["status"]);
+    assert_eq!(status["supervisor_runtime"]["holder"], me.as_str());
+    assert_eq!(status["restart_request"]["incarnation"], me.as_str());
+    let text = ab_ok(&root, &[], &["status"]);
+    assert!(
+        text.contains("Restart ready: running 1.0.0 → 9.9.9 on disk"),
+        "{text}"
+    );
+    assert!(text.contains("Restart pending (now) by user at "), "{text}");
+}
+
 /// The reactive Director's fresh prompt carries `## Restart Ready` while a newer `ab` is on disk
 /// (the continuation variant pushes the same snapshot; see `dispatch_reactive_director`).
 #[test]
@@ -435,6 +507,10 @@ mod live {
 
         let st = up.term();
         assert!(st.success(), "{st:?}; log:\n{}", up.log());
+        // A clean exit clears both rows with the lease (#1613).
+        let b = board(&root);
+        assert!(b.supervisor_runtime().unwrap().is_none());
+        assert!(b.restart_request().unwrap().is_none());
     }
 
     #[test]
@@ -458,7 +534,11 @@ mod live {
         ab_ok(&root, &[], &["restart", "--now"]);
         let st = up.wait_exit(Duration::from_secs(30));
         assert_eq!(st.code(), Some(75), "log:\n{}", up.log());
-        assert!(board(&root).observe_supervisor_lease().unwrap().is_none());
+        let b = board(&root);
+        assert!(b.observe_supervisor_lease().unwrap().is_none());
+        // Nothing of ours lingers for the wrapper's successor to show (#1613).
+        assert!(b.supervisor_runtime().unwrap().is_none());
+        assert!(b.restart_request().unwrap().is_none());
     }
 
     fn on_disk(root: &Path) -> Option<String> {

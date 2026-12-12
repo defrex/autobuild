@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::forge::Guarded;
 use super::lifecycle::{SUPERVISOR_LEASE, lease_expired, supervisor_guard_tx};
-use super::{Board, now_rfc3339};
+use super::{Board, Lease, now_rfc3339};
 
 /// `board_settings` key of the running supervisor's version record.
 pub const SUPERVISOR_RUNTIME_KEY: &str = "supervisor_runtime";
@@ -88,6 +88,14 @@ pub struct RestartRequest {
     pub requested_at: String,
 }
 
+/// The out-of-process view of both rows (#1613): each is present only while the `supervisor`
+/// lease names its holder and that holder is live. See [`Board::live_restart_rows`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveRestartRows {
+    pub supervisor_runtime: Option<SupervisorRuntime>,
+    pub restart_request: Option<RestartRequest>,
+}
+
 fn parse_versioned<T: for<'de> Deserialize<'de>>(raw: &str) -> Option<T> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     if value.get("v").and_then(|v| v.as_u64()) != Some(u64::from(RESTART_SETTINGS_VERSION)) {
@@ -116,6 +124,29 @@ fn upsert_tx(
     Ok(())
 }
 
+/// Deletes the `key` row when `names_ours` accepts its raw value. Returns whether a row went.
+fn delete_owned_tx(
+    tx: &Transaction<'_>,
+    key: &str,
+    names_ours: impl Fn(&str) -> bool,
+) -> Result<bool> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM board_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    if !names_ours(&raw) {
+        return Ok(false);
+    }
+    tx.execute("DELETE FROM board_settings WHERE key = ?1", params![key])?;
+    Ok(true)
+}
+
 fn read_request_tx(tx: &Transaction<'_>) -> Result<Option<RestartRequest>> {
     let raw: Option<String> = tx
         .query_row(
@@ -140,6 +171,60 @@ impl Board {
         Ok(self
             .get_setting(RESTART_REQUEST_KEY)?
             .and_then(|row| parse_versioned(&row.value)))
+    }
+
+    /// Out-of-process view (#1613) for `ab status`, the `ab restart` echo and Mission Control:
+    /// each row only while the `supervisor` lease names its holder and that holder is live (a
+    /// fresh `ab up` would not take the lease over). The raw [`Self::supervisor_runtime`] /
+    /// [`Self::restart_request`] stay for the supervisor itself.
+    pub fn live_restart_rows(&self) -> Result<LiveRestartRows> {
+        self.live_restart_rows_with(crate::supervisor::lifecycle::supervisor_lease_live)
+    }
+
+    /// [`Self::live_restart_rows`] with an injectable lease liveness rule (tests). `live` is
+    /// called at most once, and not at all when neither row exists.
+    pub fn live_restart_rows_with(&self, live: impl Fn(&Lease) -> bool) -> Result<LiveRestartRows> {
+        let runtime = self.supervisor_runtime()?;
+        let request = self.restart_request()?;
+        if runtime.is_none() && request.is_none() {
+            return Ok(LiveRestartRows::default());
+        }
+        let Some(lease) = self.observe_supervisor_lease()? else {
+            return Ok(LiveRestartRows::default());
+        };
+        let names = |holder: &str| lease.holder == holder;
+        let named_runtime = runtime.filter(|rt| names(&rt.holder));
+        let named_request = request.filter(|req| names(&req.incarnation));
+        if (named_runtime.is_none() && named_request.is_none()) || !live(&lease) {
+            return Ok(LiveRestartRows::default());
+        }
+        Ok(LiveRestartRows {
+            supervisor_runtime: named_runtime,
+            restart_request: named_request,
+        })
+    }
+
+    /// Clean exit (#1613): in one write transaction, and only while `ours` still holds the
+    /// supervisor lease, deletes `supervisor_runtime` if its holder is `ours`, `restart_request`
+    /// if its incarnation is `ours` (unparseable rows go too: nothing could ever act on them),
+    /// then our lease row. A foreign lease deletes nothing. Returns whether the lease row went.
+    pub fn release_supervisor_and_restart_rows(&mut self, ours: &str) -> Result<bool> {
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, Some(ours))? {
+            return Ok(false);
+        }
+        delete_owned_tx(&tx, SUPERVISOR_RUNTIME_KEY, |raw| {
+            parse_versioned::<SupervisorRuntime>(raw).is_none_or(|rt| rt.holder == ours)
+        })?;
+        delete_owned_tx(&tx, RESTART_REQUEST_KEY, |raw| {
+            parse_versioned::<RestartRequest>(raw).is_none_or(|req| req.incarnation == ours)
+        })?;
+        let changed = tx.execute(
+            "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
+            params![SUPERVISOR_LEASE, ours],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
     }
 
     /// Startup: records `rt` and deletes a `restart_request` aimed at another incarnation, in

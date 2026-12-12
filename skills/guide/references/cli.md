@@ -42,7 +42,7 @@ ab restart --cancel                 # drop a pending restart request
 - `ab restart` refuses when no `ab up` supervisor is running (except `--cancel`), and `--json` prints the request it recorded.
 - The default `when_idle` mode stops new wakes, specialist jobs and health checks, then waits for every turn `ab up` runs (the caller's own included) and any unsent Mission Control draft before restarting.
   `--now` supersedes it.
-- `ab status` shows `Restart ready: running <old> → <new> on disk` and any `Restart pending (<mode>) by <actor> at <time>: <reason>`; `ab --json status` adds `supervisor_runtime` and `restart_request`.
+- `ab status` shows `Restart ready: running <old> → <new> on disk` and any `Restart pending (<mode>) by <actor> at <time>: <reason>`, only while `ab up` is running; `ab --json status` adds `supervisor_runtime` and `restart_request` (`null` when no live `ab up` owns them).
 
 `ab up` and `ab ui` store the host's timezone on first boot and never overwrite it afterwards.
 Mission Control shows every time in that stored zone; agent-facing CLI text and `--json` stay UTC.

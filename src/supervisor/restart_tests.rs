@@ -396,7 +396,12 @@ fn failed_drain_keeps_the_lease_and_aborts_the_restart() {
     assert!(
         matches!(sup.exit_action(), ExitAction::RestartAborted(m) if m.contains("did not drain"))
     );
-    assert_eq!(e.lease_holder(), Some(holder));
+    assert_eq!(e.lease_holder(), Some(holder.clone()));
+    // The kept lease keeps our runtime row too (#1613): readers hide it once we are gone.
+    assert_eq!(
+        e.board().supervisor_runtime().unwrap().map(|rt| rt.holder),
+        Some(holder)
+    );
     if let Ok(pid) = fs::read_to_string(&escaped) {
         let _ = Command::new("kill").args(["-9", pid.trim()]).status();
     }
@@ -442,9 +447,77 @@ fn restart_decision_is_fenced_by_lease_loss() {
     sup.tick_once().unwrap();
     assert!(!sup.restart.intent);
     assert!(e.board().restart_request().unwrap().is_some());
+    // The thief records its own runtime row; our exit must leave every row alone (#1613).
+    let thief_rt = crate::board::restart::SupervisorRuntime::new("sup|thief", "9.9.9", None);
+    e.board()
+        .put_supervisor_runtime("sup|thief", &thief_rt)
+        .unwrap();
     sup.shutdown.trigger(CancelReason::Shutdown);
     let _ = sup.drain();
     assert_eq!(sup.exit_action(), ExitAction::Quit);
+    assert_eq!(e.board().supervisor_runtime().unwrap(), Some(thief_rt));
+    assert!(e.board().restart_request().unwrap().is_some());
+    assert_eq!(e.lease_holder().as_deref(), Some("sup|thief"));
+}
+
+#[test]
+fn clean_quit_clears_restart_rows() {
+    let e = env("", 0);
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut sup = e.supervisor(&flag);
+    let holder = sup.lease_holder().unwrap().to_string();
+    assert_eq!(
+        e.board().supervisor_runtime().unwrap().map(|rt| rt.holder),
+        Some(holder.clone())
+    );
+    // A pending `when_idle` request holds the drain open while the Lead runs.
+    wait_lead_running(&e, &mut sup);
+    e.request(RestartMode::WhenIdle);
+    sup.tick_once().unwrap();
+    assert!(sup.restart.draining);
+    assert_eq!(
+        e.board().restart_request().unwrap().map(|r| r.incarnation),
+        Some(holder)
+    );
+
+    // The user quits instead: both rows go with the lease.
+    sup.shutdown.trigger(CancelReason::Shutdown);
+    sup.drain().unwrap();
+    assert_eq!(sup.exit_action(), ExitAction::Quit);
+    assert_eq!(e.lease_holder(), None);
+    let b = e.board();
+    assert_eq!(b.supervisor_runtime().unwrap(), None);
+    assert_eq!(b.restart_request().unwrap(), None);
+}
+
+#[test]
+fn restart_handoff_leaves_only_the_successors_rows() {
+    let e = env("", 0);
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut sup = e.supervisor(&flag);
+    e.request(RestartMode::Now);
+    sup.tick_once().unwrap();
+    assert!(sup.shutdown.is_set());
+    sup.drain().unwrap();
+    assert_eq!(sup.exit_action(), ExitAction::Restart);
+    assert_eq!(e.lease_holder(), None);
+    assert_eq!(e.board().supervisor_runtime().unwrap(), None);
+    assert_eq!(e.board().restart_request().unwrap(), None);
+    drop(sup);
+
+    // The successor (exit-75 wrapper or exec) records its own row; nothing of ours lingers.
+    let mut next = e.supervisor(&flag);
+    let successor = next.lease_holder().unwrap().to_string();
+    let live = e.board().live_restart_rows().unwrap();
+    assert_eq!(
+        live.supervisor_runtime.map(|rt| rt.holder),
+        Some(successor.clone())
+    );
+    assert_eq!(live.restart_request, None);
+    next.shutdown.trigger(CancelReason::Shutdown);
+    next.drain().unwrap();
+    assert_eq!(next.exit_action(), ExitAction::Quit);
+    assert_eq!(e.board().supervisor_runtime().unwrap(), None);
 }
 
 // --- Foreground `ab up` orchestration (TUI + supervisor thread, ADR 021 §4) ----------------------

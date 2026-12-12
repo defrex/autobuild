@@ -931,8 +931,11 @@ impl Service {
             board.latest_event_id()?,
             &self.repo_root,
         );
-        let supervisor_runtime = board.supervisor_runtime()?;
-        let restart_request = board.restart_request()?;
+        // Out-of-process view (#1613): rows of a dead or replaced supervisor read as absent.
+        let crate::board::restart::LiveRestartRows {
+            supervisor_runtime,
+            restart_request,
+        } = board.live_restart_rows()?;
 
         Ok(StatusResponse {
             repo_root: self.repo_root.display().to_string(),
@@ -965,7 +968,7 @@ impl Service {
         use crate::board::restart::RestartMode;
         self.require_director_or_user("restart the supervisor")?;
         let mut board = self.open_board()?;
-        let supervisor_runtime = board.supervisor_runtime()?;
+        let supervisor_runtime = board.live_restart_rows()?.supervisor_runtime;
         if cancel {
             let removed = board.cancel_restart_request()?;
             return Ok(RestartResponse {

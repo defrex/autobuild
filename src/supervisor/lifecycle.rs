@@ -555,6 +555,26 @@ pub fn decide_lease(
     }
 }
 
+/// Whether an observed supervisor lease names a live `ab up`, by the rule startup uses to take a
+/// lease over: the holder is stale exactly when a fresh `ab up` would take its lease over
+/// (#1613). Same host: the `/proc` starttime must match; another `boot_id` is dead; cross-host
+/// and unparseable holders stay live until the lease expires; an unverifiable probe is live.
+pub fn supervisor_lease_live(lease: &crate::board::Lease) -> bool {
+    supervisor_lease_live_with(lease, &SupervisorHolder::current(), probe_same_host)
+}
+
+/// [`supervisor_lease_live`] with an injectable identity and probe (tests).
+pub fn supervisor_lease_live_with(
+    lease: &crate::board::Lease,
+    ours: &SupervisorHolder,
+    probe: impl Fn(&SupervisorHolder) -> HolderLiveness,
+) -> bool {
+    matches!(
+        decide_lease(ours, &lease.holder, &lease.expires_at, probe),
+        LeaseDecision::Refuse { .. }
+    )
+}
+
 /// Result of [`acquire_supervisor_lease`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Acquired {

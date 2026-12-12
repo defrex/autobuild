@@ -308,3 +308,174 @@ fn upgrade_ticket_fingerprint_tracks_closed_upgrade_tickets() {
     assert_eq!(f2, ids.join(","));
     assert_eq!(f2, b.closed_upgrade_tickets_fingerprint().unwrap());
 }
+
+fn put_request(b: &mut Board, incarnation: &str) -> RestartRequest {
+    let req = RestartRequest {
+        v: RESTART_SETTINGS_VERSION,
+        incarnation: incarnation.to_string(),
+        mode: RestartMode::WhenIdle,
+        requested_by: "director".into(),
+        reason: "upgrade".into(),
+        requested_at: now_rfc3339(),
+    };
+    b.set_setting(
+        RESTART_REQUEST_KEY,
+        &serde_json::to_string(&req).unwrap(),
+        "set",
+    )
+    .unwrap();
+    req
+}
+
+fn put_runtime(b: &mut Board, holder: &str) -> SupervisorRuntime {
+    let r = rt(holder, "2.0.0", Some("2.0.1"));
+    b.set_setting(
+        SUPERVISOR_RUNTIME_KEY,
+        &serde_json::to_string(&r).unwrap(),
+        "detected",
+    )
+    .unwrap();
+    r
+}
+
+fn clear_supervisor(b: &Board) {
+    b.conn()
+        .execute(
+            "DELETE FROM leases WHERE resource = ?1",
+            params![SUPERVISOR_LEASE],
+        )
+        .unwrap();
+}
+
+#[test]
+fn live_rows_follow_the_lease_holder() {
+    let (_t, mut b) = board();
+    let alive = |_: &Lease| true;
+    let calls = std::cell::Cell::new(0);
+    let counted = |_: &Lease| {
+        calls.set(calls.get() + 1);
+        true
+    };
+
+    // No rows: no lease read and no liveness probe.
+    set_supervisor(&b, "A", FOREVER);
+    assert_eq!(
+        b.live_restart_rows_with(counted).unwrap(),
+        LiveRestartRows::default()
+    );
+    assert_eq!(calls.get(), 0);
+
+    let runtime = put_runtime(&mut b, "A");
+    let request = put_request(&mut b, "A");
+    assert_eq!(
+        b.live_restart_rows_with(counted).unwrap(),
+        LiveRestartRows {
+            supervisor_runtime: Some(runtime.clone()),
+            restart_request: Some(request.clone()),
+        }
+    );
+    assert_eq!(calls.get(), 1, "liveness is probed at most once");
+
+    // Another holder owns the lease: neither row is its.
+    set_supervisor(&b, "B", FOREVER);
+    assert_eq!(
+        b.live_restart_rows_with(alive).unwrap(),
+        LiveRestartRows::default()
+    );
+
+    // No lease at all.
+    clear_supervisor(&b);
+    assert_eq!(
+        b.live_restart_rows_with(alive).unwrap(),
+        LiveRestartRows::default()
+    );
+
+    // Lease B with B's runtime and a request still aimed at A: only the runtime shows.
+    set_supervisor(&b, "B", FOREVER);
+    let runtime_b = put_runtime(&mut b, "B");
+    assert_eq!(
+        b.live_restart_rows_with(alive).unwrap(),
+        LiveRestartRows {
+            supervisor_runtime: Some(runtime_b),
+            restart_request: None,
+        }
+    );
+}
+
+#[test]
+fn live_rows_hide_a_dead_holder() {
+    let (_t, mut b) = board();
+    set_supervisor(&b, "A", FOREVER);
+    put_runtime(&mut b, "A");
+    put_request(&mut b, "A");
+    assert_eq!(
+        b.live_restart_rows_with(|_| false).unwrap(),
+        LiveRestartRows::default()
+    );
+    // The raw rows are untouched: hiding is read-side only.
+    assert!(b.supervisor_runtime().unwrap().is_some());
+    assert!(b.restart_request().unwrap().is_some());
+}
+
+#[test]
+fn live_rows_use_the_takeover_rule_by_default() {
+    let (_t, mut b) = board();
+    // An unparseable holder under an unexpired lease is live (startup would refuse it) ...
+    set_supervisor(&b, "h1", FOREVER);
+    let runtime = put_runtime(&mut b, "h1");
+    assert_eq!(
+        b.live_restart_rows().unwrap().supervisor_runtime,
+        Some(runtime)
+    );
+    // ... and stale once the lease expired (startup would take it over).
+    set_supervisor(&b, "h1", "2000-01-01T00:00:00Z");
+    assert_eq!(b.live_restart_rows().unwrap(), LiveRestartRows::default());
+}
+
+#[test]
+fn release_clears_only_our_rows_with_the_lease() {
+    let (_t, mut b) = board();
+
+    // Ours: lease, runtime and request all go together.
+    set_supervisor(&b, "A", FOREVER);
+    put_runtime(&mut b, "A");
+    put_request(&mut b, "A");
+    assert!(b.release_supervisor_and_restart_rows("A").unwrap());
+    assert!(b.observe_supervisor_lease().unwrap().is_none());
+    assert!(b.get_setting(SUPERVISOR_RUNTIME_KEY).unwrap().is_none());
+    assert!(b.get_setting(RESTART_REQUEST_KEY).unwrap().is_none());
+
+    // A request aimed at another incarnation survives; our runtime still goes.
+    set_supervisor(&b, "A", FOREVER);
+    put_runtime(&mut b, "A");
+    let other = put_request(&mut b, "B");
+    assert!(b.release_supervisor_and_restart_rows("A").unwrap());
+    assert!(b.get_setting(SUPERVISOR_RUNTIME_KEY).unwrap().is_none());
+    assert_eq!(b.restart_request().unwrap(), Some(other));
+    b.cancel_restart_request().unwrap();
+
+    // Unparseable rows go too while we hold the lease: nothing could ever act on them.
+    set_supervisor(&b, "A", FOREVER);
+    b.set_setting(SUPERVISOR_RUNTIME_KEY, "{not json", "user")
+        .unwrap();
+    b.set_setting(RESTART_REQUEST_KEY, r#"{"v":2}"#, "user")
+        .unwrap();
+    assert!(b.release_supervisor_and_restart_rows("A").unwrap());
+    assert!(b.get_setting(SUPERVISOR_RUNTIME_KEY).unwrap().is_none());
+    assert!(b.get_setting(RESTART_REQUEST_KEY).unwrap().is_none());
+
+    // A foreign lease: nothing is touched, not even rows naming us.
+    set_supervisor(&b, "B", FOREVER);
+    let runtime = put_runtime(&mut b, "A");
+    let request = put_request(&mut b, "A");
+    assert!(!b.release_supervisor_and_restart_rows("A").unwrap());
+    assert_eq!(b.observe_supervisor_lease().unwrap().unwrap().holder, "B");
+    assert_eq!(b.supervisor_runtime().unwrap(), Some(runtime));
+    assert_eq!(b.restart_request().unwrap(), Some(request));
+
+    // No lease at all: nothing is touched either.
+    clear_supervisor(&b);
+    assert!(!b.release_supervisor_and_restart_rows("A").unwrap());
+    assert!(b.supervisor_runtime().unwrap().is_some());
+    assert!(b.restart_request().unwrap().is_some());
+}

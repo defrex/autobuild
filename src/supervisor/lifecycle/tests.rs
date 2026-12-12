@@ -534,3 +534,84 @@ fn supervisor_lease_unverifiable_holder_refuses_and_changes_nothing() {
     };
     assert!(acquire_supervisor_lease_with(&mut b, &SupervisorHolder::current(), probe).is_err());
 }
+
+fn lease(holder: &str, expires_at: &str) -> crate::board::Lease {
+    crate::board::Lease {
+        resource: SUPERVISOR_LEASE.into(),
+        holder: holder.into(),
+        expires_at: expires_at.into(),
+        acquired_at: PAST.into(),
+    }
+}
+
+/// Kills and reaps a spawned child on drop, so a failed assertion never leaks it.
+struct ReapOnDrop(std::process::Child);
+
+impl ReapOnDrop {
+    fn reap(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        self.reap();
+    }
+}
+
+#[test]
+fn supervisor_lease_live_matches_takeover() {
+    let ours = SupervisorHolder::current();
+    let probe = |l: HolderLiveness| move |_: &SupervisorHolder| l.clone();
+    let live = |holder: &str, exp: &str, l: HolderLiveness| {
+        supervisor_lease_live_with(&lease(holder, exp), &ours, probe(l))
+    };
+    let same = holder_with(1, Some(1)).encode();
+    let remote = SupervisorHolder {
+        hostname: "elsewhere".into(),
+        ..holder_with(1, Some(1))
+    }
+    .encode();
+
+    // Live: startup would refuse to take these over.
+    assert!(live(&same, PAST, HolderLiveness::Alive));
+    assert!(live(
+        &same,
+        FUTURE,
+        HolderLiveness::Unknown("EACCES".into())
+    ));
+    assert!(live(&remote, FUTURE, HolderLiveness::Dead));
+    assert!(live("legacy", FUTURE, HolderLiveness::Dead));
+
+    // Stale: startup would take these over.
+    assert!(!live(&same, FUTURE, HolderLiveness::Dead));
+    assert!(!live(&remote, PAST, HolderLiveness::Alive));
+    assert!(!live("legacy", PAST, HolderLiveness::Alive));
+    if ours.boot_id.is_some() {
+        let rebooted = SupervisorHolder {
+            boot_id: Some("other-boot".into()),
+            ..holder_with(1, Some(1))
+        };
+        assert!(!live(&rebooted.encode(), FUTURE, HolderLiveness::Alive));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_lease_live_probes_the_real_process() {
+    // Our own process with its real starttime is live; a wrong starttime is PID reuse.
+    let me = std::process::id();
+    let current = holder_with(me, proc_group::proc_starttime(me)).encode();
+    assert!(supervisor_lease_live(&lease(&current, FUTURE)));
+    let reused = holder_with(me, Some(1)).encode();
+    assert!(!supervisor_lease_live(&lease(&reused, FUTURE)));
+
+    // A spawned child is live until it is killed and reaped.
+    let mut child = ReapOnDrop(Command::new("sleep").arg("30").spawn().unwrap());
+    let pid = child.0.id();
+    let holder = holder_with(pid, proc_group::proc_starttime(pid)).encode();
+    assert!(supervisor_lease_live(&lease(&holder, FUTURE)));
+    child.reap();
+    assert!(!supervisor_lease_live(&lease(&holder, FUTURE)));
+}

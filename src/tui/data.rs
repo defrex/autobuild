@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::board::restart::LiveRestartRows;
 use crate::board::{
     Board, BoardChangeSnapshot, Build, BuildRunnerOverride, Channel, Message, REPO_CHANNELS,
     RunnerOverride, Ticket, TurnRun, VerifyReceipt, Wake, build_channel_id,
@@ -155,6 +156,9 @@ pub struct TuiDataLoader {
     live_usage: UsageAccumulator,
     /// `live_usage`'s running total, `None` until a `Usage` event has been seen.
     live_tokens: Option<i64>,
+    /// The live restart rows of the last full load. A supervisor dying changes no Board row,
+    /// so `poll_updates` re-checks liveness against this (#1613).
+    last_restart_rows: Option<LiveRestartRows>,
 }
 
 impl TuiDataLoader {
@@ -174,6 +178,7 @@ impl TuiDataLoader {
             raw_lines_start: 0,
             live_usage: UsageAccumulator::new(),
             live_tokens: None,
+            last_restart_rows: None,
         }
     }
 
@@ -354,8 +359,12 @@ impl TuiDataLoader {
             })
             .collect();
         let display_tz = board.display_timezone()?.tz;
-        let supervisor_runtime = board.supervisor_runtime()?;
-        let restart_request = board.restart_request()?;
+        // Out-of-process view (#1613): a dead or replaced supervisor's rows read as absent.
+        let restart_rows = board.live_restart_rows()?;
+        let LiveRestartRows {
+            supervisor_runtime,
+            restart_request,
+        } = restart_rows.clone();
         let director_fallback_hold = board
             .director_fallback_hold()?
             .as_ref()
@@ -513,6 +522,7 @@ impl TuiDataLoader {
 
         self.last_snapshot = Some(snapshot_token);
         self.last_feed_target = feed_target.cloned();
+        self.last_restart_rows = Some(restart_rows);
 
         Ok(TuiDataSnapshot {
             builds,
@@ -555,8 +565,13 @@ impl TuiDataLoader {
 
         let target_changed = self.last_feed_target.as_ref() != feed_target;
         let board_changed = self.last_snapshot.as_ref() != Some(&curr_snapshot);
+        // Checked before the transcript tail, so a streaming `@agent` never masks a supervisor
+        // dying (which changes no Board row) behind `AgentStreamOnly` (#1613).
+        let restart_rows_changed = !board_changed
+            && !target_changed
+            && self.last_restart_rows.as_ref() != Some(&board.live_restart_rows()?);
 
-        if board_changed || target_changed {
+        if board_changed || target_changed || restart_rows_changed {
             drop(board);
             let full = self.load_full(feed_target)?;
             return Ok(TuiPollUpdate::Full(Box::new(full)));
@@ -1263,6 +1278,94 @@ mod tests {
             }
             _ => panic!("expected a full reload after restart_request changed"),
         }
+    }
+
+    /// A supervisor dying changes no Board row: `poll_updates` still reloads within one poll,
+    /// even while a focused `@agent` transcript is streaming (#1613).
+    #[cfg(unix)]
+    #[test]
+    fn poll_updates_reloads_when_the_supervisor_dies() {
+        use crate::board::lifecycle::SUPERVISOR_LEASE;
+        use crate::board::restart::{RestartMode, SupervisorRuntime};
+        use crate::supervisor::lifecycle::SupervisorHolder;
+
+        /// Kills and reaps the child on drop, so a failed assertion never leaks it.
+        struct ReapOnDrop(std::process::Child);
+        impl ReapOnDrop {
+            fn reap(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        impl Drop for ReapOnDrop {
+            fn drop(&mut self) {
+                self.reap();
+            }
+        }
+
+        let (dir, mut board) = setup_board();
+        let mut child = ReapOnDrop(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
+        let holder = SupervisorHolder {
+            pid,
+            starttime: crate::proc_group::proc_starttime(pid),
+            ..SupervisorHolder::current()
+        }
+        .encode();
+        board
+            .conn()
+            .execute(
+                "INSERT INTO leases (resource, holder, expires_at, acquired_at)
+                 VALUES (?1, ?2, '9999-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![SUPERVISOR_LEASE, holder],
+            )
+            .unwrap();
+        let rt = SupervisorRuntime::new(&holder, "2.0.0", Some("2.0.1".into()));
+        board.init_supervisor_runtime(&holder, &rt).unwrap();
+        let (req, _) = board
+            .request_restart(RestartMode::WhenIdle, "director", "upgrade")
+            .unwrap()
+            .unwrap();
+
+        // A focused `@agent` whose transcript keeps growing.
+        let turn = board
+            .start_turn_run(None, "coder:x", None, "codex", None, None)
+            .unwrap();
+        let log = artifacts_dir(dir.path()).join(turn.transcript_path.as_deref().unwrap());
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, "line one\n").unwrap();
+        let target = FeedLoadTarget::Agent(turn.id.clone());
+
+        let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let first = loader.load_full(Some(&target)).unwrap();
+        assert_eq!(first.supervisor_runtime, Some(rt));
+        assert_eq!(first.restart_request, Some(req));
+        assert!(matches!(
+            loader.poll_updates(Some(&target)).unwrap(),
+            TuiPollUpdate::Unchanged
+        ));
+
+        child.reap();
+        fs::write(&log, "line one\nline two\n").unwrap();
+        match loader.poll_updates(Some(&target)).unwrap() {
+            TuiPollUpdate::Full(snap) => {
+                assert_eq!(snap.supervisor_runtime, None);
+                assert_eq!(snap.restart_request, None);
+                assert_eq!(snap.loaded_agent_raw_lines, vec!["line one", "line two"]);
+            }
+            _ => panic!("expected a full reload after the supervisor died"),
+        }
+        // The raw rows are untouched; the next poll is quiet again.
+        assert!(board.supervisor_runtime().unwrap().is_some());
+        assert!(matches!(
+            loader.poll_updates(Some(&target)).unwrap(),
+            TuiPollUpdate::Unchanged
+        ));
     }
 
     #[test]
