@@ -516,6 +516,227 @@ fn specialist_turns_run_inside_external_and_legacy_worktrees() {
     }
 }
 
+/// #1666: in a personal layout, Lead turns in external and legacy (in-checkout) worktrees, a
+/// specialist turn and a reactive Director turn all load role text from the main checkout's
+/// `.autobuild/skills` (never the committed `.agents/skills` in their worktree), carry
+/// `## Autobuild Setup` with main-checkout paths, and nothing private is copied into a worktree.
+#[cfg(target_os = "linux")]
+#[test]
+fn personal_turns_use_main_checkout_skills_in_external_and_legacy_worktrees() {
+    let side = TempDir::new().unwrap();
+    let side_dir = canon(side.path());
+    let script = side_dir.join("agent.sh");
+    support::write_exec(
+        &script,
+        format!(
+            "#!/bin/sh\nout=\"{dir}/${{AB_BUILD:-none}}.$AB_ROLE\"\n\
+             cat > \"$out.prompt.tmp\" && mv \"$out.prompt.tmp\" \"$out.prompt\"\n\
+             if [ \"$AB_ROLE\" = lead ] && [ \"$AB_BUILD\" = ext ] && [ ! -e \"$out.spawned\" ]; then\n\
+             touch \"$out.spawned\"\n\
+             \"{ab}\" spawn coder --prompt \"do it\" >/dev/null 2>\"$out.spawn.err\"\n\
+             fi\n",
+            dir = side_dir.display(),
+            ab = ab_bin().display()
+        ),
+    );
+    let repo = personal_repo();
+    let root = repo.root.clone();
+    // Committed shared skills: present in every worktree, never read in personal mode.
+    for role in ["lead", "coder", "director"] {
+        let dir = root.join(format!(".agents/skills/ab-{role}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), format!("SHARED {role} SENTINEL\n")).unwrap();
+        let dir = root.join(format!(".autobuild/skills/ab-{role}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), format!("PERSONAL {role} SENTINEL\n")).unwrap();
+    }
+    git(&root, &["add", ".agents"]);
+    git(&root, &["commit", "-q", "-m", "shared skills"]);
+    let primary = root.join(".autobuild/autobuild.toml");
+    let cfg = fs::read_to_string(&primary).unwrap().replace(
+        "mode = \"interactive\"",
+        &format!("mode = \"reactive\"\nrunner = \"cmd:{}\"", script.display()),
+    );
+    fs::write(
+        &primary,
+        format!(
+            "{cfg}\n[runtime]\nturn_timeout_seconds = 120\npoll_interval_ms = 50\n\n\
+             [roles.default]\nrunner = \"cmd:{}\"\n",
+            script.display()
+        ),
+    )
+    .unwrap();
+
+    let ext = repo.start("ext");
+    let legacy = make_legacy(&repo, "leg");
+    assert!(ext.join(".agents/skills/ab-lead/SKILL.md").is_file());
+    assert!(legacy.join(".agents/skills/ab-lead/SKILL.md").is_file());
+    assert_ok(
+        &repo.ab(&root, &["msg", "post", "general", "@director hello"]),
+        "ab msg post",
+    );
+
+    let resolution = autobuild::config::resolve_layout(&root);
+    let layout = resolution.layout().unwrap();
+    assert_eq!(layout.kind(), autobuild::config::LayoutKind::Personal);
+    let mut sup = Supervisor::new(root.clone(), layout.load().unwrap()).with_layout(layout);
+    let prompt = |name: &str| side_dir.join(format!("{name}.prompt"));
+    let wanted = [
+        ("ext.lead", "lead"),
+        ("leg.lead", "lead"),
+        ("ext.coder", "coder"),
+        ("none.director", "director"),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !wanted.iter().all(|(name, _)| prompt(name).exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "turns never ran: {:?}; spawn: {}",
+            fs::read_dir(&side_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<Vec<_>>(),
+            fs::read_to_string(side_dir.join("ext.lead.spawn.err")).unwrap_or_default()
+        );
+        sup.tick_once().unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+    let idle_deadline = Instant::now() + Duration::from_secs(30);
+    while sup.active_count() > 0 && Instant::now() < idle_deadline {
+        sup.tick_once().unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+    drop(sup);
+
+    for (name, role) in wanted {
+        let text = fs::read_to_string(prompt(name)).unwrap();
+        assert!(
+            text.starts_with(&format!("PERSONAL {role} SENTINEL\n")),
+            "{name}: {text}"
+        );
+        assert!(!text.contains("SHARED"), "{name}: {text}");
+        for needle in [
+            "## Autobuild Setup\n- Layout: `personal`".to_string(),
+            format!("- Main checkout: `{}`\n", root.display()),
+            format!("- Primary config: `{}`\n", primary.display()),
+            format!("- Skills: `{}`\n", root.join(".autobuild/skills").display()),
+            format!(
+                "- Guide: `{}` (not installed)",
+                root.join(".autobuild/skills/ab-guide/SKILL.md").display()
+            ),
+        ] {
+            assert!(text.contains(&needle), "{name}: missing {needle}\n{text}");
+        }
+    }
+    for wt in [&ext, &legacy] {
+        assert!(!wt.join(".autobuild/skills").exists(), "{}", wt.display());
+        assert!(!wt.join(".autobuild/autobuild.toml").exists());
+        assert!(!wt.join("autobuild.toml").exists());
+    }
+}
+
+/// Runs `ab director` from `cwd` with a fake `claude` that records its prompt (the last argv
+/// entry), returning the prompt. `pinned`: keep `AB_REPO_ROOT`; otherwise unset it.
+fn interactive_director_prompt(repo: &Repo, cwd: &Path, pinned: bool) -> String {
+    let bin = TempDir::new().unwrap();
+    let out = bin.path().join("prompt.txt");
+    support::write_exec(
+        &bin.path().join("claude"),
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\nprintf '%s' \"$last\" > '{}'\n",
+            out.display()
+        ),
+    );
+    let path = std::env::join_paths(std::iter::once(bin.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    let mut cmd = repo.cmd(cwd);
+    if !pinned {
+        cmd.env_remove("AB_REPO_ROOT");
+    }
+    let res = cmd.env("PATH", path).args(["director"]).output().unwrap();
+    assert_ok(&res, &format!("ab director from {}", cwd.display()));
+    fs::read_to_string(out).unwrap()
+}
+
+/// #1666: the interactive Director launched from an external or a linked (in-checkout) build
+/// worktree reads the main checkout's personal skill and names main-checkout paths; a shared
+/// checkout reads `.agents/skills` from the main checkout.
+#[test]
+fn interactive_director_from_build_worktrees_uses_the_selected_main_checkout_skills() {
+    let repo = personal_repo();
+    let root = repo.root.clone();
+    let shared_dir = root.join(".agents/skills/ab-director");
+    fs::create_dir_all(&shared_dir).unwrap();
+    fs::write(shared_dir.join("SKILL.md"), "SHARED director SENTINEL\n").unwrap();
+    git(&root, &["add", ".agents"]);
+    git(&root, &["commit", "-q", "-m", "shared skills"]);
+    let personal_dir = root.join(".autobuild/skills/ab-director");
+    fs::create_dir_all(&personal_dir).unwrap();
+    fs::write(
+        personal_dir.join("SKILL.md"),
+        "PERSONAL director SENTINEL\n",
+    )
+    .unwrap();
+    let ext = repo.start("ext");
+    let legacy = make_legacy(&repo, "leg");
+    for (wt, pinned) in [
+        (&ext, true),
+        (&ext, false),
+        (&legacy, true),
+        (&legacy, false),
+    ] {
+        let ctx = format!("{} pinned={pinned}", wt.display());
+        let prompt = interactive_director_prompt(&repo, wt, pinned);
+        assert!(
+            prompt.starts_with("PERSONAL director SENTINEL\n"),
+            "{ctx}: {prompt}"
+        );
+        assert!(!prompt.contains("SHARED"), "{ctx}");
+        let setup = prompt
+            .split_once("\n\n---\n\n## Autobuild Setup\n")
+            .unwrap_or_else(|| panic!("{ctx}: no setup section\n{prompt}"))
+            .1;
+        assert!(setup.starts_with("- Layout: `personal`"), "{ctx}: {setup}");
+        assert!(
+            setup.contains(&format!("- Main checkout: `{}`\n", root.display())),
+            "{ctx}: {setup}"
+        );
+        assert!(setup.contains(&format!(
+            "- Skills: `{}`\n",
+            root.join(".autobuild/skills").display()
+        )));
+        assert!(setup.contains("\n\n## Live Session Context\n"), "{ctx}");
+        assert!(!wt.join(".autobuild/skills").exists(), "{ctx}");
+    }
+
+    // Shared: the main checkout's (uncommitted) `.agents/skills`, even from an external worktree
+    // that has no copy of its own.
+    let repo = Repo::new();
+    let root = repo.root.clone();
+    fs::write(
+        root.join(".agents/skills/ab-director/SKILL.md"),
+        "MAIN SHARED director SENTINEL\n",
+    )
+    .unwrap();
+    let ext = repo.start("ext");
+    let prompt = interactive_director_prompt(&repo, &ext, false);
+    assert!(
+        prompt.starts_with("MAIN SHARED director SENTINEL\n"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("\n\n---\n\n## Autobuild Setup\n- Layout: `shared`"));
+    assert!(prompt.contains(&format!(
+        "- Skills: `{}`\n",
+        root.join(".agents/skills").display()
+    )));
+    assert!(prompt.contains(&format!(
+        "- Primary config: `{}`\n",
+        root.join("autobuild.toml").display()
+    )));
+}
+
 /// Merging into a target checked out nowhere (Case 3) uses a temporary worktree under the
 /// per-checkout state root, removes it, and never recreates `.autobuild/worktrees`.
 #[test]

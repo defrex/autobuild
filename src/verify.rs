@@ -464,7 +464,8 @@ mod tests {
     #[test]
     fn verify_runs_skills_check_when_diff_touches_skills() {
         let mut fx = skills_fx("main");
-        crate::skills::install_default_skills(&fx.root, false).unwrap();
+        crate::skills::install_default_skills(&crate::skills::SkillTree::shared(&fx.root), false)
+            .unwrap();
         fx.commit_all("skills");
         let (r, log) = fx.verify();
         assert!(r.passed, "{log}");
@@ -533,7 +534,8 @@ mod tests {
     fn verify_fails_on_committed_out_of_hunk_edit_with_pending_evidence() {
         let mut fx = skills_fx("main");
         let root = fx.root.clone();
-        crate::skills::install_default_skills(&root, false).unwrap();
+        crate::skills::install_default_skills(&crate::skills::SkillTree::shared(&root), false)
+            .unwrap();
         let embedded = crate::skills::default_skill_content("coder").unwrap();
         let lines: Vec<&str> = embedded.split_inclusive('\n').collect();
         // Two distant, distinct, non-empty body lines before the customization section.

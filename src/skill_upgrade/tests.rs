@@ -1799,7 +1799,7 @@ fn pending_upgrade_reports_baseline_drift_per_role() {
         "no tree"
     );
 
-    crate::skills::install_skills(fx.root(), &d, false).unwrap();
+    crate::skills::install_skills(&crate::skills::SkillTree::shared(fx.root()), &d, false).unwrap();
     assert!(pending_upgrade(fx.root(), &d).unwrap().is_empty(), "fresh");
 
     fx.write(".agents/skills/.ab-pristine/ab-lead/SKILL.md", "old lead\n");
@@ -1808,7 +1808,7 @@ fn pending_upgrade_reports_baseline_drift_per_role() {
         vec![drift("ab-lead", DriftKind::Differs)]
     );
 
-    crate::skills::install_skills(fx.root(), &d, true).unwrap();
+    crate::skills::install_skills(&crate::skills::SkillTree::shared(fx.root()), &d, true).unwrap();
     fx.write(".agents/skills/.ab-pristine/ab-coder/extra.md", "x\n");
     assert_eq!(
         pending_upgrade(fx.root(), &d).unwrap(),
@@ -1852,7 +1852,8 @@ fn pending_upgrade_fails_closed_on_path_faults() {
     let d = two_role_dist();
     let faulted = |setup: &dyn Fn(&Fx)| {
         let fx = Fx::new();
-        crate::skills::install_skills(fx.root(), &d, false).unwrap();
+        crate::skills::install_skills(&crate::skills::SkillTree::shared(fx.root()), &d, false)
+            .unwrap();
         setup(&fx);
         let err = pending_upgrade(fx.root(), &d).unwrap_err();
         format!("{err:#}")
@@ -1916,7 +1917,12 @@ fn outcome_of(r: &UpgradeReport, skill: &str, file: &str) -> Outcome {
 fn upgrade_installs_new_non_role_skill_into_vendored_repo() {
     let dist = SkillDistribution::embedded();
     let fx = Fx::new();
-    crate::skills::install_skills(fx.root(), &roles_only(&dist), false).unwrap();
+    crate::skills::install_skills(
+        &crate::skills::SkillTree::shared(fx.root()),
+        &roles_only(&dist),
+        false,
+    )
+    .unwrap();
     assert!(!fx.p(".agents/skills/ab-guide").exists());
     assert!(
         fx.check(&dist).ok,
@@ -1954,7 +1960,12 @@ fn upgrade_merges_customized_guide_reference() {
         "ref line 1 NEW\nref line 2\nref line 3\nref line 4\n",
     );
     let fx = Fx::new();
-    crate::skills::install_skills(fx.root(), &old_dist, false).unwrap();
+    crate::skills::install_skills(
+        &crate::skills::SkillTree::shared(fx.root()),
+        &old_dist,
+        false,
+    )
+    .unwrap();
     // Local edits away from the upstream changes, in both files.
     fx.write(
         ".agents/skills/ab-guide/references/x.md",
@@ -2001,7 +2012,8 @@ fn upgrade_conflicts_on_preexisting_guide_without_baseline() {
         ".agents/skills/ab-guide/SKILL.md",
         "---\nname: ab-guide\n---\n1.x guide\n",
     );
-    crate::skills::install_skills(fx.root(), &dist, false).unwrap();
+    crate::skills::install_skills(&crate::skills::SkillTree::shared(fx.root()), &dist, false)
+        .unwrap();
     assert!(
         !fx.p(".agents/skills/.ab-pristine/ab-guide/SKILL.md")
             .exists()
@@ -2030,7 +2042,8 @@ fn upgrade_clears_stale_1x_guide_baseline_files() {
     // baseline violation, but the upgrade itself removes (unedited) or releases (edited) it.
     let dist = guide_dist(&new(), "ref\n");
     let fx = Fx::new();
-    crate::skills::install_skills(fx.root(), &dist, false).unwrap();
+    crate::skills::install_skills(&crate::skills::SkillTree::shared(fx.root()), &dist, false)
+        .unwrap();
     for (rel, content) in [
         ("references/gone.md", "1.x gone\n"),
         ("references/kept.md", "1.x kept\n"),
@@ -2077,7 +2090,12 @@ fn pending_upgrade_flags_new_skill_only_when_repo_vendors_skills() {
         pending_upgrade(fx.root(), &dist).unwrap().is_empty(),
         "empty repo"
     );
-    crate::skills::install_skills(fx.root(), &roles_only(&dist), false).unwrap();
+    crate::skills::install_skills(
+        &crate::skills::SkillTree::shared(fx.root()),
+        &roles_only(&dist),
+        false,
+    )
+    .unwrap();
     assert_eq!(
         pending_upgrade(fx.root(), &dist).unwrap(),
         vec![drift("ab-guide", DriftKind::NoBaseline)]

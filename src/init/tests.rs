@@ -5,6 +5,7 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use super::*;
+use crate::doctor::render::MIGRATE_1X_POINTER;
 use crate::doctor::{Category, Check, Status};
 
 fn mode(flags: (bool, bool, bool), ttys: (bool, bool), vars: &[(&str, &str)]) -> InitMode {
@@ -201,8 +202,9 @@ fn setup_prompt_carries_the_report_and_guide_pointers() {
     assert!(prompt.contains(MIGRATE_1X_POINTER), "{prompt}");
     assert!(prompt.contains(GUIDE_POINTER));
     assert!(!prompt.contains("still the 1.x guide"));
-    let migrate_at = prompt.find(MIGRATE_1X_POINTER).unwrap();
-    assert!(migrate_at < prompt.find(GUIDE_POINTER).unwrap());
+    // Backticked repo-relative pointers (the `## Autobuild Setup` paths are absolute).
+    let migrate_at = prompt.find(&format!("`{MIGRATE_1X_POINTER}`")).unwrap();
+    assert!(migrate_at < prompt.find(&format!("`{GUIDE_POINTER}`")).unwrap());
 
     // A 1.x `ab-guide` that `ab init` did not overwrite: point at the checklist instead.
     let guide_1x = Check::new(
@@ -506,4 +508,172 @@ fn launch_setup_agent_runs_the_probed_cli_with_a_clean_env() {
     assert_eq!(lines.next(), Some("hello prompt"));
     assert!(text.contains(&format!("root={}", repo.path().display())));
     assert!(text.contains("role=unset"), "{text}");
+}
+
+/// A personal primary with a `claude` runner, a `.claude/` directory and an existing link.
+#[cfg(unix)]
+fn personal_claude_checkout(root: &Path) {
+    fs::create_dir_all(root.join(".autobuild")).unwrap();
+    fs::write(
+        root.join(".autobuild/autobuild.toml"),
+        "base_branch = \"main\"\n[roles.default]\nrunner = \"claude\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".claude/skills")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../elsewhere/ab-coder",
+        root.join(".claude/skills/ab-coder"),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn personal_init_installs_personal_tree_and_never_touches_discovery() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    personal_claude_checkout(root);
+    let claude_before = tree(&root.join(".claude"));
+
+    let res = run_mechanical(root, &InitOptions::default()).unwrap();
+    assert!(res.config_error.is_none(), "{:?}", res.config_error);
+    assert!(!res.config_created);
+    assert_eq!(res.skills_installed, skills::distributed_skill_names());
+    assert!(res.claude_skills_synced.is_empty());
+    for role in skills::ALL_ROLES {
+        let live = root.join(format!(".autobuild/skills/ab-{role}/SKILL.md"));
+        let base = root.join(format!(".autobuild/skills/.ab-pristine/ab-{role}/SKILL.md"));
+        let expected = skills::default_skill_content(role).unwrap();
+        assert_eq!(fs::read_to_string(live).unwrap(), expected, "{role}");
+        assert_eq!(fs::read_to_string(base).unwrap(), expected, "{role}");
+    }
+    assert!(
+        root.join(".autobuild/skills/ab-guide/references/migrate-1x.md")
+            .is_file()
+    );
+    assert!(!root.join(".agents").exists());
+    assert!(!root.join("autobuild.toml").exists());
+    assert_eq!(tree(&root.join(".claude")), claude_before);
+    assert_eq!(
+        fs::read_link(root.join(".claude/skills/ab-coder")).unwrap(),
+        Path::new("../../elsewhere/ab-coder")
+    );
+
+    // A rerun preserves a customized personal skill; `--overwrite-skills` resets the personal
+    // tree only and still leaves discovery alone.
+    let coder = root.join(".autobuild/skills/ab-coder/SKILL.md");
+    fs::write(&coder, "MY CODER\n").unwrap();
+    let res = run_mechanical(root, &InitOptions::default()).unwrap();
+    assert!(res.skills_installed.is_empty());
+    assert_eq!(fs::read_to_string(&coder).unwrap(), "MY CODER\n");
+    let opts = InitOptions {
+        overwrite_skills: true,
+        ..Default::default()
+    };
+    let res = run_mechanical(root, &opts).unwrap();
+    assert!(res.claude_skills_synced.is_empty());
+    assert_eq!(
+        fs::read_to_string(&coder).unwrap(),
+        skills::default_skill_content("coder").unwrap()
+    );
+    assert!(!root.join(".agents").exists());
+    assert_eq!(tree(&root.join(".claude")), claude_before);
+
+    // The doctor-driven pointers name the personal guide.
+    let env = DoctorEnv {
+        path: None,
+        var: Box::new(|_| None),
+    };
+    let res = run_with_doctor(root, &InitOptions::default(), &env).unwrap();
+    assert_eq!(
+        res.guide,
+        vec![".autobuild/skills/ab-guide/SKILL.md".to_string()]
+    );
+    let report = res.doctor.unwrap();
+    let next = next_steps(&report);
+    if report.state != RepoState::Healthy {
+        assert!(
+            next.last()
+                .unwrap()
+                .contains(".autobuild/skills/ab-guide/SKILL.md"),
+            "{next:?}"
+        );
+    }
+    assert_eq!(
+        guide_pointer(&report),
+        ".autobuild/skills/ab-guide/SKILL.md"
+    );
+}
+
+fn with_layout(mut report: DoctorReport, root: &Path) -> DoctorReport {
+    report.layout = Some(crate::config::resolve_layout(root));
+    report
+}
+
+#[test]
+fn setup_prompt_names_the_personal_layout_paths() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join(".autobuild")).unwrap();
+    fs::write(root.join(".autobuild/autobuild.toml"), "").unwrap();
+
+    let prompt = setup_prompt(root, &with_layout(report(None, vec![]), root));
+    assert!(
+        prompt.starts_with(&format!(
+            "You are helping the user set up Autobuild 2.0 in `{}`.\n\n## Autobuild Setup\n- Layout: `personal`",
+            root.display()
+        )),
+        "{prompt}"
+    );
+    assert!(prompt.contains(&format!(
+        "- Primary config: `{}`\n",
+        root.join(".autobuild/autobuild.toml").display()
+    )));
+    assert!(
+        prompt.contains("Read `.autobuild/skills/ab-guide/SKILL.md`"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Propose and explain each `.autobuild/autobuild.toml` change"));
+    assert!(
+        prompt.contains("- Re-run `ab doctor` after each fix.\n"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains(".claude/skills"), "{prompt}");
+    assert!(!prompt.contains(".agents/skills"), "{prompt}");
+
+    let legacy = with_layout(report(Some(legacy_check()), vec![]), root);
+    let prompt = setup_prompt(root, &legacy);
+    assert!(
+        prompt.contains("Read `.autobuild/skills/ab-guide/references/migrate-1x.md` first"),
+        "{prompt}"
+    );
+    assert_eq!(
+        next_steps(&legacy)[0],
+        "Next: follow the 1.x migration checklist in .autobuild/skills/ab-guide/references/migrate-1x.md first."
+    );
+}
+
+#[test]
+fn setup_prompt_for_shared_only_adds_the_setup_section() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("autobuild.toml"), "").unwrap();
+    let without = setup_prompt(root, &report(None, vec![]));
+    let with = setup_prompt(root, &with_layout(report(None, vec![]), root));
+    assert_eq!(with, without);
+    assert!(with.contains("- Layout: `shared`"));
+    assert!(with.contains("Propose and explain each `autobuild.toml` change"));
+    assert!(with.contains(
+        "- Re-run `ab doctor` after each fix; re-run `ab init` after config changes so `.claude/skills` links sync.\n"
+    ));
+    let section = crate::runner::format_setup_section(&crate::config::Layout::new(
+        root.to_path_buf(),
+        crate::config::LayoutKind::Shared,
+    ));
+    // Removing the section restores the pre-#1666 prompt.
+    let before = with.replacen(&format!("{section}\n\n"), "", 1);
+    assert!(before.starts_with(&format!(
+        "You are helping the user set up Autobuild 2.0 in `{}`.\n\nRead `{GUIDE_POINTER}`",
+        root.display()
+    )));
 }

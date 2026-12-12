@@ -188,7 +188,7 @@ ab runner clear --build <slug> --all
 
 Repo-wide overrides replace runner, model and args wholesale and need `--runner`.
 `--build <slug>` overrides are partial, apply only to that build, and never accept `director`.
-Precedence is per-spawn, then per-build role, per-build `default`, repo-wide role, repo-wide `default`, `.autobuild/local.toml`, and `autobuild.toml`.
+Precedence is per-spawn, then per-build role, per-build `default`, repo-wide role, repo-wide `default`, `.autobuild/local.toml`, and the primary config.
 Bare `ab runner clear --all` also clears every per-build override.
 
 ## Verification and Merge

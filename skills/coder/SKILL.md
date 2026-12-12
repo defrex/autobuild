@@ -28,7 +28,7 @@ This section **applies** when any of these holds:
 
 1. your assignment from the Lead includes a `Forge:` line or PR instructions;
 2. `ab build show <slug>` prints a `pr:` line (a PR is already linked); or
-3. `autobuild.toml` sets `[forge] provider` to something other than `local`.
+3. the primary config named in your prompt's `## Autobuild Setup` sets `[forge] provider` to something other than `local`.
 
 If none holds, use the local flow (commit + `ab verify`; never push or open a PR).
 Explicit assignment instructions take precedence over repo state: if the Lead says to keep the build local (e.g. an Integration Branch child), do not push or open a PR even when a forge is configured.

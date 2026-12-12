@@ -756,7 +756,7 @@ fn run_setup_agent(root: &Path, report: &autobuild::doctor::DoctorReport) -> Res
         }
         println!(
             "No supported coding CLI (`claude`, `codex`, `agy`) was found on PATH: install one and re-run `ab init`, or ask your coding agent to read {} and get `ab doctor` healthy.",
-            init::GUIDE_POINTER
+            init::guide_pointer(report)
         );
         return Ok(());
     };
@@ -1026,7 +1026,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
 
         Commands::Director => {
             let mut board = svc.open_board()?;
-            let code = launch_interactive_director(&svc.repo_root, &svc.config, &mut board)?;
+            let code = launch_interactive_director(&svc.layout, &svc.config, &mut board)?;
             if code != 0 {
                 std::process::exit(code);
             }

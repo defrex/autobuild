@@ -2222,6 +2222,47 @@ fn skill_upgrade_notices(root: &Path) -> (Vec<String>, usize) {
     (bodies, wakes)
 }
 
+/// #1666: a personal layout never gets the shared `#intake` upgrade notice, even with drifted
+/// committed `.agents/skills` that would trigger one in a shared checkout.
+#[cfg(target_os = "linux")]
+#[test]
+fn startup_posts_no_shared_skill_upgrade_notice_for_a_personal_layout() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    init_repo(&root, "base_branch = \"main-v2\"\n");
+    run_git(&root, &["rm", "-q", "autobuild.toml"]);
+    run_git(&root, &["commit", "-q", "-m", "personal"]);
+    fs::create_dir_all(root.join(".autobuild")).unwrap();
+    fs::write(
+        root.join(".autobuild/autobuild.toml"),
+        "base_branch = \"main-v2\"\n",
+    )
+    .unwrap();
+    autobuild::skills::install_default_skills(&autobuild::skills::SkillTree::shared(&root), false)
+        .unwrap();
+    fs::write(
+        root.join(".agents/skills/.ab-pristine/ab-lead/SKILL.md"),
+        "old lead\n",
+    )
+    .unwrap();
+    autobuild::skills::install_default_skills(
+        &autobuild::skills::SkillTree::personal(&root),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        autobuild::config::resolve_layout(&root).kind,
+        Some(autobuild::config::LayoutKind::Personal)
+    );
+
+    let logs = startup_cycle(&root);
+    assert!(
+        !logs.iter().any(|l| l.contains("skill upgrade")),
+        "{logs:?}"
+    );
+    assert_eq!(skill_upgrade_notices(&root), (vec![], 0));
+}
+
 /// ADR 017 §4.1: `ab up` startup posts one `#intake` notice per embedded distribution when the
 /// baseline is stale, dedupes across restarts, clears when current, and never fails startup.
 #[cfg(target_os = "linux")]

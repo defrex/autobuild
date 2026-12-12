@@ -359,7 +359,7 @@ command = "./scripts/desktop-notify.sh"
 - A local `[roles.<name>]` with no `[roles]` in the primary replaces the default role map, as if written there.
 - A local `[hooks.<name>]` adds a personal hook or overrides a committed one key by key; `enabled = false` turns a committed hook off for this checkout.
 - Errors and warnings from the local file name `.autobuild/local.toml`; while `ab up` runs, a bad local file keeps the last good config.
-- Warned, not errors: deprecated `[ui]` keys (`enabled`, `web`, `host`, `port`) are ignored, and unknown role names are kept, as in `autobuild.toml`.
+- Warned, not errors: deprecated `[ui]` keys (`enabled`, `web`, `host`, `port`) are ignored, and unknown role names are kept, as in the primary config.
 
 ## Runners
 
@@ -381,4 +381,4 @@ command = "./scripts/desktop-notify.sh"
 - A disallowed key in `.autobuild/local.toml` fails every command that loads config, naming the key and the file.
 - `tickets.source = "file"` and other non-2.0 sources are errors; see `migrate-1x.md`.
 - `[hooks.<name>]` errors (either file, naming it): `invalid hook name`, ``at most 32 [hooks.<name>] tables are supported``, ``hooks.<name>.command must not be blank``, ``hooks.<name>.command is required (or set `enabled = false`)``, ``hooks.<name>.timeout_seconds must be in 1..=3600``, ``hooks.<name>.events must not be empty (omit it for the default filter, or set enabled = false)``, ``hooks.<name>.events entries must not be blank``, ``hooks.<name>.events entry `<glob>` matches no event (known events: …)``, and the `url` / `secret_env` error above.
-- 1.x hook keys: ``hooks.<name>.timeoutSeconds`` (use `timeout_seconds`) and ``hooks.<name>.secretEnv`` (url hooks are not supported yet) warn in `autobuild.toml` and are errors in `.autobuild/local.toml`.
+- 1.x hook keys: ``hooks.<name>.timeoutSeconds`` (use `timeout_seconds`) and ``hooks.<name>.secretEnv`` (url hooks are not supported yet) warn in the primary config and are errors in `.autobuild/local.toml`.
