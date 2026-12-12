@@ -2851,8 +2851,17 @@ fn set_tracked_rejected_or_unanswered_triggers_resync() {
 
 /// F23 (routing half; the `BeforeDestructiveGit(cleanup)` takeover is
 /// `finalize_is_fenced_by_supervisor_ownership`).
+#[cfg(target_os = "linux")]
 #[test]
 fn forge_routing_and_finalizer_respect_supervisor_ownership() {
+    // The second supervisor's startup reconcile classifies the fenced first supervisor's
+    // still-open `lead:feat` turn against real /proc: isolate it (#1026, #1623).
+    if !autobuild::test_support::run_in_pid_namespace(
+        module_path!(),
+        "forge_routing_and_finalizer_respect_supervisor_ownership",
+    ) {
+        return;
+    }
     let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&[]);
     let events = forge_supervised_config(&root, &[]);
     let wt = PathBuf::from(
@@ -2905,10 +2914,15 @@ fn forge_routing_and_finalizer_respect_supervisor_ownership() {
         .execute("DELETE FROM leases WHERE resource = 'supervisor'", [])
         .unwrap();
     let _ = fs::remove_file(root.join("forge-events.cursor"));
-    let _sup = RunningSupervisor::start(&root);
-    assert!(wait_until(Duration::from_secs(20), || {
-        journal_opt(&root, "feat").is_some_and(|j| j.is_complete())
-    }));
+    let log2 = root.join("sup-f23b.log");
+    let _sup = RunningSupervisor::start_with_log(&root, Some(log2.clone()));
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            journal_opt(&root, "feat").is_some_and(|j| j.is_complete())
+        }),
+        "{}",
+        fs::read_to_string(&log2).unwrap_or_default()
+    );
     assert!(!wt.exists());
     assert_eq!(count_msgs(&root, "build-feat", "CI failed"), 1);
 }
