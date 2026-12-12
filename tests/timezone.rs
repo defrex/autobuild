@@ -467,7 +467,16 @@ fn fresh_director_prompt_carries_the_display_timezone() {
         assert!(Instant::now() < deadline, "no Director turn ran");
         thread::sleep(Duration::from_millis(50));
     };
+    // `## Autobuild Setup` opens the generated context; the zone follows it (#1666).
     let generated = prompt.split_once("\n\n---\n\n").unwrap().1;
+    assert!(generated.starts_with("## Autobuild Setup\n"), "{generated}");
+    let generated = generated
+        .split_once("\n\n## Display Timezone\n")
+        .map(|(setup, rest)| {
+            assert!(!setup.contains("\n\n"), "{setup}");
+            format!("## Display Timezone\n{rest}")
+        })
+        .unwrap_or_else(|| panic!("no Display Timezone after the setup section:\n{prompt}"));
     assert!(
         generated.starts_with(
             "## Display Timezone\nThe user's display timezone is `Asia/Kolkata` (set). Current local time: "
