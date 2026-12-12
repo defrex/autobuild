@@ -1226,8 +1226,9 @@ impl Supervisor {
         }
     }
 
-    /// Deletes our supervisor lease row within `deadline`. `true` only when the row was actually
-    /// deleted (a restart re-execs only then).
+    /// Deletes our supervisor lease row within `deadline`, together with our `supervisor_runtime`
+    /// and `restart_request` rows in the same transaction (#1613). `true` only when the lease row
+    /// was actually deleted (a restart re-execs only then).
     fn release_lease_within(&self, holder: &str, deadline: Deadline) -> bool {
         let Ok(left) = deadline.remaining() else {
             self.log_sink
@@ -1236,7 +1237,7 @@ impl Supervisor {
         };
         let res = Board::open(&board_db_path(&self.repo_root)).and_then(|mut b| {
             b.conn().busy_timeout(left)?;
-            b.release_supervisor_lease(holder)
+            b.release_supervisor_and_restart_rows(holder)
         });
         match res {
             Ok(true) => true,
