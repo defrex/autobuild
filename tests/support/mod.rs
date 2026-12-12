@@ -241,6 +241,65 @@ pub fn assert_tree_unchanged(root: &Path, baseline: &BTreeMap<PathBuf, Entry>, c
     );
 }
 
+/// Leading `-c` overrides for fixture `git`: no detached auto-maintenance and no auto-gc.
+///
+/// Since git 2.29, `git commit` (and `merge`, `fetch`, ...) spawns a detached
+/// `git maintenance run --auto` that takes `.git/objects/maintenance.lock` before deciding whether
+/// any task is due. That background writer can outlive the command, so a [`snapshot_tree`]
+/// baseline may catch the lock and a later [`assert_tree_unchanged`] then reports it removed.
+pub const GIT_NO_AUTO_MAINTENANCE: &[&str] = &["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+
+/// Repo-local config [`init_quiet_git_repo`] persists so every later `git` in the repo (fixture
+/// helpers, `ab` children, linked worktrees sharing the common config) stays quiet, whatever the
+/// host's global config says.
+pub const QUIET_GIT_REPO_CONFIG: &[(&str, &str)] = &[
+    ("maintenance.auto", "false"),
+    ("gc.auto", "0"),
+    ("core.fsmonitor", "false"),
+];
+
+/// A sanitized ([`sanitized_command`]) `git` for building fixtures in `dir`:
+/// [`GIT_NO_AUTO_MAINTENANCE`] prepended, host global/system config ignored
+/// (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), and inherited repository overrides
+/// (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`) removed.
+pub fn fixture_git_command(dir: &Path) -> Command {
+    let mut cmd = sanitized_command("git");
+    cmd.current_dir(dir)
+        .args(GIT_NO_AUTO_MAINTENANCE)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    cmd
+}
+
+/// Runs `git <args>` via [`fixture_git_command`] in `dir`, panics with stderr on failure, and
+/// returns stdout.
+pub fn fixture_git(dir: &Path, args: &[&str]) -> String {
+    let out = fixture_git_command(dir)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("spawn git {args:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// `git init -q -b main` in `dir`, then persists [`QUIET_GIT_REPO_CONFIG`] in the repo's own
+/// `.git/config`. Call it before the first commit so no later `git` in the repo spawns detached
+/// maintenance that could race a [`snapshot_tree`] baseline.
+pub fn init_quiet_git_repo(dir: &Path) {
+    fixture_git(dir, &["init", "-q", "-b", "main"]);
+    for (key, value) in QUIET_GIT_REPO_CONFIG {
+        fixture_git(dir, &["config", "--local", key, value]);
+    }
+}
+
 /// Writes `body` to `path` with mode 0755 from a child process (`cat` + `chmod`), so this
 /// multi-threaded test process never holds a writable fd to a file it later execs. A test thread
 /// forking at the same moment could inherit that fd, and the exec would then fail with ETXTBSY
