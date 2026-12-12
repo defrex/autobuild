@@ -9,9 +9,13 @@ use tempfile::TempDir;
 
 use super::*;
 
-const GRACE: Duration = Duration::from_millis(500);
-/// Scheduling slack on top of every computed bound.
-const SLACK: Duration = Duration::from_millis(1500);
+const GRACE: Duration = Duration::from_secs(2);
+/// Scheduling slack on top of every computed bound. Each bound guards against a 60 s timeout or a
+/// 1000 s sleep, so generous slack only delays failure detection.
+const SLACK: Duration = Duration::from_secs(5);
+/// Hook timeout for tests whose command must get past `sh -l` startup (profile sourcing, ~15 ms
+/// idle) and record a pid before the timeout fires; 1 s was exceeded under heavy load (#1680).
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// SIGKILLs every recorded pid (including escaped descendants) when dropped.
 #[derive(Default)]
@@ -290,18 +294,18 @@ fn timeout_kills_grandchildren() {
         &fx,
         "sleep 1000 & echo $! > grandchild; sleep 1000".to_string(),
         Vec::new(),
-        Duration::from_secs(1),
+        STARTUP_TIMEOUT,
         StopToken::new(),
     );
-    let gc = read_pid(&fx.root().join("grandchild"), Duration::from_secs(5));
+    let gc = read_pid(&fx.root().join("grandchild"), STARTUP_TIMEOUT);
     guard.record(gc);
-    let out = join_within(h, start, Duration::from_secs(1) + GRACE + SLACK);
+    let out = join_within(h, start, STARTUP_TIMEOUT + GRACE + SLACK);
     assert!(
         matches!(&out, HookOutcome::Failed { reason, .. } if reason == "timed out"),
         "{out:?}"
     );
     assert!(
-        wait_dead(gc, Duration::from_secs(1)),
+        wait_dead(gc, Duration::from_secs(5)),
         "grandchild {gc} survived"
     );
 }
@@ -310,17 +314,22 @@ fn timeout_kills_grandchildren() {
 fn command_that_never_reads_a_large_input_times_out() {
     let fx = Fixture::new();
     let start = Instant::now();
+    // No reader: the 64 KiB pipe fills at once whatever the shell's startup time, so the input
+    // write blocks until the timeout. The leader is not checked here: `term_kill_and_reap` reaps
+    // it before the call returns, and the group kill on timeout is covered by
+    // `timeout_kills_grandchildren`. (Recording its pid raced `sh -l` startup under load, #1680.)
     let h = run_in_thread(
         &fx,
-        "echo $$ > leader; sleep 1000".to_string(),
+        "sleep 1000".to_string(),
         vec![b'x'; 1024 * 1024],
         Duration::from_secs(1),
         StopToken::new(),
     );
     let out = join_within(h, start, Duration::from_secs(1) + GRACE + SLACK);
-    assert!(matches!(out, HookOutcome::Failed { .. }), "{out:?}");
-    let leader = read_pid(&fx.root().join("leader"), Duration::from_secs(1));
-    assert!(wait_dead(leader, Duration::from_secs(1)));
+    assert!(
+        matches!(&out, HookOutcome::Failed { reason, .. } if reason == "timed out"),
+        "{out:?}"
+    );
 }
 
 fn escaped_descendant_case(leader_tail: &str, timeout: Duration, expect_success: bool) {
@@ -329,13 +338,17 @@ fn escaped_descendant_case(leader_tail: &str, timeout: Duration, expect_success:
     let start = Instant::now();
     let cmd = format!("setsid sh -c 'echo $$ > desc; exec sleep 1000' 0<&0 & {leader_tail}");
     let h = run_in_thread(&fx, cmd, vec![b'x'; 1024 * 1024], timeout, StopToken::new());
-    let out = join_within(h, start, timeout + GRACE + SLACK);
-    let desc = read_pid(&fx.root().join("desc"), Duration::from_secs(5));
+    // Recorded before the join, so the escaped `sleep 1000` is reaped even if the join fails.
+    let desc = read_pid(&fx.root().join("desc"), timeout);
     guard.record(desc);
+    let out = join_within(h, start, timeout + GRACE + SLACK);
     if expect_success {
         assert_eq!(out, HookOutcome::Success);
     } else {
-        assert!(matches!(out, HookOutcome::Failed { .. }), "{out:?}");
+        assert!(
+            matches!(&out, HookOutcome::Failed { reason, .. } if reason == "timed out"),
+            "{out:?}"
+        );
     }
     // The escaped descendant still holds the stdin pipe, but its write end is closed in this
     // process: no fd of ours refers to that pipe any more.
@@ -347,12 +360,18 @@ fn escaped_descendant_case(leader_tail: &str, timeout: Duration, expect_success:
 
 #[test]
 fn escaped_descendant_holding_stdin_does_not_block_exit_zero() {
-    escaped_descendant_case("sleep 0.2; exit 0", Duration::from_secs(10), true);
+    // The leader exits only once the descendant has recorded its pid (after `setsid`), so it has
+    // left the group before the group is killed.
+    escaped_descendant_case(
+        "until [ -s desc ]; do sleep 0.05; done; exit 0",
+        Duration::from_secs(10),
+        true,
+    );
 }
 
 #[test]
 fn escaped_descendant_holding_stdin_does_not_block_the_timeout() {
-    escaped_descendant_case("sleep 1000", Duration::from_secs(1), false);
+    escaped_descendant_case("sleep 1000", STARTUP_TIMEOUT, false);
 }
 
 #[test]
@@ -371,7 +390,7 @@ fn stop_mid_run_cancels_and_kills_the_group() {
     stop.request_stop(None);
     let out = join_within(h, start, Duration::from_millis(50) + GRACE + SLACK);
     assert_eq!(out, HookOutcome::Cancelled);
-    assert!(wait_dead(leader, Duration::from_secs(1)));
+    assert!(wait_dead(leader, Duration::from_secs(5)));
 }
 
 #[test]
@@ -396,9 +415,9 @@ fn fence_mid_run_kills_the_group_without_a_stop() {
     let out = join_within(h, start, Duration::from_millis(50) + GRACE + SLACK);
     assert_eq!(out, HookOutcome::Fenced);
     assert!(!stop.is_set(), "the fence alone ended the run");
-    assert!(wait_dead(leader, Duration::from_secs(1)));
+    assert!(wait_dead(leader, Duration::from_secs(5)));
     assert!(
-        wait_dead(gc, Duration::from_secs(1)),
+        wait_dead(gc, Duration::from_secs(5)),
         "grandchild {gc} survived"
     );
 }
@@ -438,5 +457,5 @@ fn stop_with_a_hard_deadline_caps_the_grace() {
         start.elapsed() < GRACE,
         "grace was capped by the hard deadline"
     );
-    assert!(wait_dead(leader, Duration::from_secs(1)));
+    assert!(wait_dead(leader, Duration::from_secs(5)));
 }

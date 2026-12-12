@@ -10,6 +10,10 @@ use tempfile::TempDir;
 use super::*;
 use crate::board::{OpenStep, enable_wal_with_retry};
 
+/// Far below the 30 s slice these tests use: a wait that ends within it was ended by the stop or
+/// deadline, not the slice.
+const PROMPT: Duration = Duration::from_secs(5);
+
 /// A fresh rollback-journal (non-WAL) DB with one table.
 fn scratch_db(dir: &Path) -> PathBuf {
     let path = dir.join("scratch.db");
@@ -63,7 +67,7 @@ fn cancel_while_opening_returns_promptly_with_the_lock_still_held() {
     };
     wait_for(|| stop.busy_calls() >= 1, Duration::from_secs(5));
     stop.request_stop(None);
-    let res = join_within(handle, Duration::from_millis(100));
+    let res = join_within(handle, PROMPT);
     assert!(matches!(res, Err(HookDbError::Stopped)), "{res:?}");
     assert!(
         !holder.is_autocommit(),
@@ -83,7 +87,7 @@ fn deadline_while_opening_without_a_stop() {
     stop.set_hard_deadline(deadline);
     let res = hook_open_with(&path, &stop, Duration::from_secs(30), None).map(|_| ());
     assert!(
-        Instant::now() <= deadline + Duration::from_millis(50),
+        Instant::now() <= deadline + PROMPT,
         "returned {:?} after the deadline",
         Instant::now() - deadline
     );
@@ -141,14 +145,25 @@ fn retry_budget_bounds_attempts_and_honours_should_continue() {
 
 #[test]
 fn handler_without_context_fails_fast() {
-    let res = thread::spawn(|| {
+    // A fresh thread, so no context installed by another test can leak in.
+    const CALLS: u32 = 1000;
+    let (all_false, elapsed) = thread::spawn(|| {
         let start = Instant::now();
-        (hook_busy_handler(0), start.elapsed())
+        let all_false = (0..CALLS as i32).all(|i| !hook_busy_handler(i));
+        (all_false, start.elapsed())
     })
     .join()
     .unwrap();
-    assert!(!res.0);
-    assert!(res.1 < Duration::from_millis(5));
+    assert!(
+        all_false,
+        "the handler asked SQLite to retry without a context"
+    );
+    // A handler that slept would take at least CALLS x HANDLER_SLEEP (5 s); without a context
+    // it returns in microseconds, so half that cleanly separates the two under any load.
+    assert!(
+        elapsed < HANDLER_SLEEP * CALLS / 2,
+        "{CALLS} calls took {elapsed:?}"
+    );
 }
 
 #[test]
@@ -205,7 +220,7 @@ fn hook_db_call_cancel_during_a_write() {
     };
     wait_for(|| stop.busy_calls() >= 1, Duration::from_secs(5));
     stop.request_stop(None);
-    let res = join_within(handle, Duration::from_millis(100));
+    let res = join_within(handle, PROMPT);
     assert!(matches!(res, Err(HookDbError::Stopped)), "{res:?}");
     assert!(!holder.is_autocommit());
 }
@@ -224,7 +239,13 @@ fn hook_db_call_slice_bounds_a_busy_write() {
         b.ensure_hook_cursor_guarded("h", None)
     });
     assert!(matches!(res, Err(HookDbError::Busy)), "{res:?}");
-    assert!(start.elapsed() < Duration::from_millis(300));
+    // Well above the 100 ms slice and below rusqlite's 5 s default busy_timeout, so it also
+    // fails if the hook busy policy were not installed (or the wait were unbounded).
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
     // Reads still succeed under WAL while the writer holds its lock.
     hook_db_call(&mut board, &stop, |b| b.latest_event_id()).unwrap();
     holder.execute_batch("ROLLBACK;").unwrap();
