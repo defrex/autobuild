@@ -930,19 +930,19 @@ An untracked, per-checkout layer for personal settings, merged over `autobuild.t
 
 ### `ab init` (implemented)
 
-`ab init [--shared] [--overwrite-skills] [--no-agent] [--validate]` is ADR 022 §1 with the ADR 023 layouts (`--yes` arrives with promotion, [setup §4](setup.md)). The CLI handles it before `Service::from_env` (which loads the config), resolving the main checkout with the same inherited-`AB_REPO_ROOT` guard as every command (ADR 012).
+`ab init [--shared [--yes]] [--overwrite-skills] [--no-agent] [--validate]` is ADR 022 §1 with the ADR 023 layouts and promotion ([setup §4](setup.md)). The CLI handles it before `Service::from_env` (which loads the config), resolving the main checkout with the same inherited-`AB_REPO_ROOT` guard as every command (ADR 012).
 
 - **Target layout** (`init::target_layout`), from the [setup §1](setup.md) resolution before any write:
 
   | Basis | `ab init` | `ab init --shared` |
   |---|---|---|
   | conflict | refuse | refuse |
-  | personal primary | personal | refuse (promotion, setup §4, is not implemented) |
+  | personal primary | personal | promotion (below); the library refuses (`PromotionRequired`) |
   | shared primary / shared repair | shared | shared |
   | fresh | personal | shared |
 
 - **Mechanical phase** (`init::run_mechanical`), in order:
-  0. Resolves the layout and picks the target (above). A refusal writes nothing.
+  0. Refuses while an interrupted promotion is unresolved (below), then resolves the layout and picks the target (above). A refusal writes nothing.
   1. Personal only, the preflight (every step but d is read-only):
      a. the main checkout is inside a Git work tree;
      b. `.autobuild`, `.autobuild/skills` and `.autobuild/artifacts` are absent or real directories, and `.autobuild/board.db` is absent or a regular file (a symlink, dangling or not, or the wrong kind refuses);
@@ -963,7 +963,7 @@ An untracked, per-checkout layer for personal settings, merged over `autobuild.t
   | Refusal | Remedy |
   |---|---|
   | both primaries present | run `ab doctor` to inspect both, then move the unwanted one aside |
-  | `--shared` on a personal primary | not supported yet; to start over shared, move `.autobuild/autobuild.toml` aside and re-run `ab init --shared` |
+  | an interrupted promotion | review changed paths, run the printed cleanup commands, re-run |
   | personal outside a Git work tree | run `git init` first, or use `ab init --shared` for a non-Git scratch board (ADR 012) |
   | unsafe destination | replace the directory with a real one (or remove it); remove a non-regular `board.db` |
   | tracked destinations | `git rm --cached -r <paths>` yourself (this changes the index), or use `ab init --shared` |
@@ -971,6 +971,18 @@ An untracked, per-checkout layer for personal settings, merged over `autobuild.t
   | a read-only Git check failed | make sure `git status` works in the checkout |
   | still not ignored | remove the overriding rule, named as `<source>:<line>:<pattern>` when `git check-ignore -v` reports it (or add `/.autobuild/` after it) |
 
+- **Promotion** (`init::promote`, [setup §4](setup.md)): `ab init --shared` on a `personal primary` basis. The CLI orchestrates it; `Service::init_with` keeps refusing (`PromotionRequired`), so the library stays non-interactive.
+  1. Refuses `--overwrite-skills` and an interrupted promotion, then `promote::plan` builds the preview read-only (every refusal leaves the checkout and the Board byte-identical):
+     - the supervisor: a `.autobuild/board.db` that is a link refuses; its lease is read through a read-only connection (`board::read_supervisor_lease`; no `leases` table means none), an unreadable Board refuses (fail closed), and a lease `decide_lease` would refuse means a live `ab up`;
+     - the source: the personal primary alone and the effective config (primary plus `local.toml`) must load; no personal or shared skill upgrade may be unresolved (`skill_upgrade::unresolved_evidence`, fail closed); the personal skill trees must hold no links;
+     - the export: the primary verbatim; per distributed skill, only the files the embedded distribution ships that exist in the personal tree, edits kept, plus their baselines (a missing baseline or skill is a warning); everything else under `.autobuild/` stays private;
+     - the destinations: `.agents`, `.agents/skills` and `.agents/skills/.ab-pristine` are real or absent; `autobuild.toml`, `.agents/skills/ab-<n>` and `.agents/skills/.ab-pristine/ab-<n>` are absent, and Git tracks none of them (nor a planned link); `.claude/skills/ab-<n>` links are planned when the primary or the effective config uses `claude` or `.claude` exists, with the shared link rules (exact links kept, anything else at a link path a collision, a `.claude` or `.claude/skills` link aliasing `.agents/skills` needs none, any other link skips them with a warning);
+     - personal-value hints: lines with `$HOME`'s path, `~/`, or a credential-like key with a string value, in the primary and customized skill files.
+  2. Consent: `--yes`; otherwise a `[y/N]` prompt when the mode (with `--no-agent` and `--validate` ignored) is interactive and `--json` is off; otherwise refuse (`ConfirmationRequired`) with the preview. Text prints the preview on stdout; `--json` puts it only in the JSON.
+  3. `promote::execute`, ignoring `SIGINT`: opens the Board (creating it if absent) and holds the supervisor lease, re-plans, and refuses if the plan's files, links or directories changed. Then, recording each write: creates `.autobuild/promoted/<UTC yyyymmddThhmmssZ>[-n]/promotion.json` (state `exporting`, SHA-256 of every planned file), the planned directories, the files (no-clobber), the links, then `autobuild.toml` (briefly a §1 conflict), and renames the personal primary into that directory (the commit point; the checkout resolves shared). Finally the journal becomes `complete` (a failure there is only a warning).
+  4. A failure before the commit point removes exactly what was recorded, in reverse, only while it still holds the written bytes or link target; the journal goes last. A clean rollback exits `1` with nothing changed; anything changed or not removable is kept and reported with recovery commands.
+  5. On success it runs `ab doctor` and prints the report (backup, files to review, hints, warnings, restore commands) and the doctor summary; `--json` prints `InitResponse` with `promotion: { preview, report }`. `--validate` still exits `1` on an unhealthy report. It never launches the setup agent, and never stages, commits or pushes.
+  - **Interruption:** `promote::unfinished` reads every `.autobuild/promoted/*/promotion.json` (a link there refuses; an unparsable journal or one with an unknown version or path refuses). A journal still `exporting` without its backup blocks `ab init` and promotion with `PromotionInterrupted`, listing the matching and changed paths and the cleanup commands (`rm` the matching files, links and `autobuild.toml`; `rmdir` the created directories; `rm -r` the journal directory).
 - **Doctor:** the CLI then runs `ab doctor` and sets `doctor` plus `guide`: the repo-relative paths that exist among `<skills>/ab-guide/SKILL.md` and, for `legacy_1x`, `<skills>/ab-guide/references/migrate-1x.md`, where `<skills>` is the report's layout's skills directory (`.agents/skills` without one). The `Next:` lines and the setup prompt use the same paths.
 - **Mode** (first match wins):
 

@@ -462,6 +462,47 @@ pub fn write_file(
     Ok(())
 }
 
+/// Creates the regular file at `rel` with `bytes`, never replacing anything: every ancestor must
+/// already be a real directory (none is created), the leaf must be absent, and the temp file is
+/// persisted with a no-clobber link, so an entry that appears in a race is never overwritten
+/// ([`PathFault::Changed`]). New files get mode 0644.
+pub fn create_file(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), PathFault> {
+    let parts = components(rel)?;
+    let (_, ancestors) = parts.split_last().expect("non-empty components");
+    if !ancestors_ok(root, ancestors)? {
+        return Err(PathFault::Io {
+            path: rel.to_string(),
+            err: "parent directory is missing".to_string(),
+        });
+    }
+    let found = probe(root, rel)?;
+    check_expect(&found, Expect::Absent, rel)?;
+
+    let full = root.join(rel);
+    let dir = full.parent().expect("leaf has a parent");
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|err| io_fault(rel, &err))?;
+    tmp.write_all(bytes).map_err(|err| io_fault(rel, &err))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|err| io_fault(rel, &err))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o644))
+            .map_err(|err| io_fault(rel, &err))?;
+    }
+    tmp.persist_noclobber(&full).map_err(|err| {
+        if err.error.kind() == ErrorKind::AlreadyExists {
+            PathFault::Changed {
+                path: rel.to_string(),
+            }
+        } else {
+            io_fault(rel, &err.error)
+        }
+    })?;
+    Ok(())
+}
+
 /// Deletes the regular file at `rel` after verifying it still holds `expect`. Afterwards removes
 /// now-empty directories between the leaf and `prune_until` (a `/`-separated ancestor prefix of
 /// `rel`, exclusive), re-verifying each is a real directory.
@@ -671,6 +712,52 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_file_never_overwrites_or_creates_ancestors() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let root = tmp.path();
+        // Missing parent: refused, nothing created.
+        assert!(matches!(
+            create_file(root, "a/b.md", b"x").unwrap_err(),
+            PathFault::Io { .. }
+        ));
+        assert!(!root.join("a").exists());
+        fs::create_dir(root.join("a")).unwrap();
+        create_file(root, "a/b.md", b"one").unwrap();
+        assert_eq!(fs::read(root.join("a/b.md")).unwrap(), b"one");
+        let mode = fs::metadata(root.join("a/b.md"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644);
+        // Present (identical or not): Changed, never overwritten.
+        for bytes in [&b"one"[..], &b"two"[..]] {
+            assert_eq!(
+                create_file(root, "a/b.md", bytes).unwrap_err(),
+                PathFault::Changed {
+                    path: "a/b.md".into()
+                }
+            );
+        }
+        assert_eq!(fs::read(root.join("a/b.md")).unwrap(), b"one");
+        // Links (leaf or ancestor) are refused, nothing written through them.
+        symlink(out.path().join("missing"), root.join("a/d.md")).unwrap();
+        assert!(create_file(root, "a/d.md", b"bad").is_err());
+        symlink(out.path(), root.join("l")).unwrap();
+        assert!(create_file(root, "l/x.md", b"bad").is_err());
+        assert!(fs::read_dir(out.path()).unwrap().next().is_none());
+        // No temp files left behind.
+        let names: Vec<_> = fs::read_dir(root.join("a"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
     }
 
     #[test]

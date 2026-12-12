@@ -23,6 +23,8 @@ use crate::doctor::{DoctorEnv, DoctorReport, RepoState};
 use crate::service::{AUTOBUILD_STATE_EXCLUDE, InitResponse};
 use crate::{git, skills};
 
+pub mod promote;
+
 /// The shared layout's installed guide entry point, relative to the repository root. Use
 /// [`guide_pointer`] for the selected layout's.
 pub const GUIDE_POINTER: &str = ".agents/skills/ab-guide/SKILL.md";
@@ -81,8 +83,34 @@ const PERSONAL_WRITE_PATHS: &[(&str, bool)] = &[
 pub enum InitRefusal {
     /// Both primaries are present; Autobuild never merges them.
     Conflict(LayoutConflict),
-    /// `--shared` on a personal setup: promotion (setup §4) is not implemented yet.
-    PromotionUnsupported { personal: PathBuf },
+    /// `--shared` on a personal setup from a non-interactive caller (the library): sharing it is
+    /// a promotion ([`promote`]), which needs a preview and consent.
+    PromotionRequired { personal: PathBuf },
+    /// Promotion on a checkout without a personal primary.
+    NothingToPromote { basis: LayoutBasis },
+    /// Promotion combined with `--overwrite-skills`.
+    PromotionWithOverwrite,
+    /// Promotion without `--yes` where nobody can be asked.
+    ConfirmationRequired,
+    /// A live supervisor holds the lease (the `decide_lease` reason).
+    SupervisorActive { reason: String },
+    /// The Board's supervisor lease could not be read (fail closed).
+    BoardUnreadable { err: String },
+    /// Shared destinations that exist, are tracked, or are wrong links (each with its reason).
+    PromotionCollision { paths: Vec<String> },
+    /// The personal primary (alone) or the effective config does not load.
+    PromotionInvalidConfig { file: String, err: String },
+    /// A skill upgrade of `kind` is unresolved (or its evidence cannot be read: `err`).
+    UnresolvedUpgrade {
+        kind: LayoutKind,
+        err: Option<String>,
+    },
+    /// The setup changed between the preview and the promotion; nothing was written.
+    PromotionPlanChanged,
+    /// An earlier promotion was interrupted; nothing runs until it is cleaned up.
+    PromotionInterrupted(Box<promote::Interrupted>),
+    /// A promotion journal could not be parsed (fail closed).
+    PromotionJournalUnreadable { path: String, err: String },
     /// A personal setup needs Git to keep `.autobuild/` out of commits.
     NotAWorkTree { root: PathBuf },
     /// A personal destination (or an ancestor) is a link or the wrong kind of entry.
@@ -112,16 +140,65 @@ impl InitRefusal {
     pub fn message(&self) -> String {
         match self {
             Self::Conflict(conflict) => conflict.to_string(),
-            Self::PromotionUnsupported { personal } => format!(
-                "this checkout already has a personal setup ({}); `ab init --shared` cannot share it yet",
+            Self::PromotionRequired { personal } => format!(
+                "this checkout has a personal setup ({}); sharing it is a promotion, which needs a preview and confirmation",
                 personal.display()
             ),
+            Self::NothingToPromote { basis } => format!(
+                "there is no personal setup to promote (the layout basis is {})",
+                basis_name(basis)
+            ),
+            Self::PromotionWithOverwrite => {
+                "promoting a personal setup (`ab init --shared`) cannot be combined with `--overwrite-skills`".to_string()
+            }
+            Self::ConfirmationRequired => {
+                "promoting the personal setup to shared needs confirmation".to_string()
+            }
+            Self::SupervisorActive { reason } => {
+                format!("cannot promote while the supervisor runs: {reason}")
+            }
+            Self::BoardUnreadable { err } => {
+                format!("could not read the supervisor lease from .autobuild/board.db: {err}")
+            }
+            Self::PromotionCollision { paths } => format!(
+                "promotion would collide with shared files: {}",
+                paths.join(", ")
+            ),
+            Self::PromotionInvalidConfig { file, err } => {
+                format!("cannot promote: {file} does not load: {err}")
+            }
+            Self::UnresolvedUpgrade { kind, err } => match err {
+                Some(err) => format!(
+                    "cannot promote: could not check for unresolved {kind} skill upgrades: {err}"
+                ),
+                None => format!("cannot promote: a {kind} skill upgrade is unresolved"),
+            },
+            Self::PromotionPlanChanged => {
+                "the setup changed between the preview and the promotion; nothing was written"
+                    .to_string()
+            }
+            Self::PromotionInterrupted(i) => {
+                let mut msg = format!(
+                    "an earlier promotion did not finish (journal {}); Autobuild refuses to run `ab init` until it is cleaned up",
+                    i.journal
+                );
+                if !i.changed.is_empty() {
+                    msg.push_str(&format!(
+                        "; changed since the promotion wrote them: {}",
+                        i.changed.join(", ")
+                    ));
+                }
+                msg
+            }
+            Self::PromotionJournalUnreadable { path, err } => {
+                format!("cannot read the promotion journal {path}: {err}")
+            }
             Self::NotAWorkTree { root } => format!(
                 "a personal setup needs a Git work tree, and {} is not inside one",
                 root.display()
             ),
             Self::UnsafePath { fault, .. } => {
-                format!("refusing to write the personal setup: {fault}")
+                format!("refusing to use an unsafe path: {fault}")
             }
             Self::TrackedDestination { paths } => format!(
                 "Git tracks files a personal setup would write: {}",
@@ -152,8 +229,42 @@ impl InitRefusal {
                 "run `ab doctor` to inspect both primaries, then move the unwanted one aside"
                     .to_string()
             }
-            Self::PromotionUnsupported { .. } => format!(
-                "sharing a personal setup with `ab init --shared` is not supported yet; to start over shared, move {PERSONAL_CONFIG_LABEL} aside and re-run `ab init --shared`"
+            Self::PromotionRequired { .. } => "run `ab init --shared` to preview the promotion and confirm it (`--yes` skips the question); library callers use `init::promote::plan` and `init::promote::execute`".to_string(),
+            Self::NothingToPromote { .. } => {
+                "run `ab init --shared` to set up or repair the shared layout".to_string()
+            }
+            Self::PromotionWithOverwrite => "run `ab init --shared` without `--overwrite-skills`; reset skills afterwards with `ab init --shared --overwrite-skills` if you need to".to_string(),
+            Self::ConfirmationRequired => "review the preview, then run `ab init --shared --yes` (or run `ab init --shared` in a terminal to be asked)".to_string(),
+            Self::SupervisorActive { .. } => {
+                "stop `ab up` (or let its lease expire), then re-run `ab init --shared`".to_string()
+            }
+            Self::BoardUnreadable { .. } => "stop `ab up` and retry; if the Board is corrupt, move `.autobuild/board.db*` aside (it is disposable runtime state) and re-run `ab init --shared`".to_string(),
+            Self::PromotionCollision { .. } => format!(
+                "promotion never overwrites a shared setup: if the team already shares one, keep theirs (`ab doctor` explains the conflict), otherwise move these paths aside (or `git rm` them), then re-run `ab init --shared`; your personal setup is unchanged ({PERSONAL_CONFIG_LABEL})"
+            ),
+            Self::PromotionInvalidConfig { file, .. } => format!(
+                "fix {file} (`ab doctor` explains the error), then re-run `ab init --shared`"
+            ),
+            Self::UnresolvedUpgrade { .. } => "finish the skill upgrade with `ab skills upgrade` until `ab skills upgrade --check` passes, then re-run `ab init --shared`".to_string(),
+            Self::PromotionPlanChanged => {
+                "re-run `ab init --shared` to preview the current setup".to_string()
+            }
+            Self::PromotionInterrupted(i) => {
+                let review = if i.changed.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "review (and keep or delete) {} first, then ",
+                        i.changed.join(", ")
+                    )
+                };
+                format!(
+                    "{review}from the repository root run `{}`, then re-run `ab init --shared` to promote again (or `ab init` to stay personal)",
+                    i.recovery.join(" && ")
+                )
+            }
+            Self::PromotionJournalUnreadable { path, .. } => format!(
+                "inspect {path}; if no promotion is in progress, remove its directory and re-run `ab init`"
             ),
             Self::NotAWorkTree { .. } => "a personal setup needs Git to keep `.autobuild/` out of commits: run `git init` first, or use `ab init --shared` for a non-Git scratch board".to_string(),
             Self::UnsafePath {
@@ -197,6 +308,16 @@ impl InitRefusal {
     }
 }
 
+fn basis_name(basis: &LayoutBasis) -> &'static str {
+    match basis {
+        LayoutBasis::PersonalPrimary => "a personal primary",
+        LayoutBasis::SharedPrimary => "a shared primary",
+        LayoutBasis::SharedRepair { .. } => "a shared repair",
+        LayoutBasis::Fresh => "a fresh checkout",
+        LayoutBasis::Conflict => "a conflict",
+    }
+}
+
 /// The message and the remedy, for library callers that only see the error text.
 impl fmt::Display for InitRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -211,7 +332,7 @@ impl std::error::Error for InitRefusal {}
 /// | basis | bare | `--shared` |
 /// |---|---|---|
 /// | conflict | refuse | refuse |
-/// | personal primary | personal | refuse (promotion is not implemented) |
+/// | personal primary | personal | refuse: promotion ([`promote`]) needs a preview and consent |
 /// | shared primary / shared repair | shared | shared |
 /// | fresh | personal | shared |
 pub fn target_layout(res: &LayoutResolution, shared: bool) -> Result<Layout, InitRefusal> {
@@ -221,7 +342,7 @@ pub fn target_layout(res: &LayoutResolution, shared: bool) -> Result<Layout, Ini
             return Err(InitRefusal::Conflict(LayoutConflict::for_root(&root)));
         }
         (LayoutBasis::PersonalPrimary, true) => {
-            return Err(InitRefusal::PromotionUnsupported {
+            return Err(InitRefusal::PromotionRequired {
                 personal: Layout::new(root, LayoutKind::Personal).primary_path(),
             });
         }
@@ -344,8 +465,9 @@ fn starter_verify_commands(repo_root: &Path) -> Vec<&'static str> {
 /// The mechanical phase only (no doctor, no network).
 ///
 /// Order (docs/design/runtime.md §7):
-/// 0. Resolve the layout and pick the target ([`target_layout`]); every refusal happens here or in
-///    step 1, before any write.
+/// 0. Refuse while an interrupted promotion is unresolved ([`promote::unfinished`]), then resolve
+///    the layout and pick the target ([`target_layout`]); every refusal happens here or in step 1,
+///    before any write.
 /// 1. Personal only: the preflight (Git work tree, safe destinations, nothing tracked, the local
 ///    exclude, then verified exclusion).
 /// 2. State directories and the Board.
@@ -358,6 +480,10 @@ fn starter_verify_commands(repo_root: &Path) -> Vec<&'static str> {
 ///
 /// Only refusals ([`InitRefusal`]) and I/O failures are fatal.
 pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitResponse> {
+    // An interrupted promotion (setup §4) blocks every init until it is cleaned up.
+    if let Some(interrupted) = promote::unfinished(repo_root)? {
+        return Err(InitRefusal::PromotionInterrupted(Box::new(interrupted)).into());
+    }
     // Presence-based (docs/design/setup.md §1): a dangling symlink or unreadable entry at either
     // primary counts as present and is never written through.
     let pre = crate::config::resolve_layout(repo_root);
@@ -454,6 +580,7 @@ pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitRespon
         ticket_validation: None,
         forge_validation: None,
         doctor: None,
+        promotion: None,
     })
 }
 
@@ -777,13 +904,13 @@ pub fn launch_setup_agent(
 }
 
 /// Ignores `SIGINT` in this process until dropped, then restores the previous disposition.
-struct SigintIgnored {
+pub(crate) struct SigintIgnored {
     #[cfg(unix)]
     previous: libc::sighandler_t,
 }
 
 impl SigintIgnored {
-    fn install() -> Self {
+    pub(crate) fn install() -> Self {
         #[cfg(unix)]
         {
             // SAFETY: replacing a signal disposition; restored on drop.

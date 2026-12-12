@@ -71,7 +71,9 @@ ab up
   It needs Git: it first makes sure `/.autobuild/` is excluded (adding it to `.git/info/exclude` when nothing ignores it yet), and refuses with no changes when it cannot, or when those destinations are tracked or are symlinks.
   It never touches `.gitignore`, `AGENTS.md`/`CLAUDE.md`, `.agents/`, `.claude/` or the Git index.
 - `ab init --shared` chooses the **shared**, committed setup instead: a starter `autobuild.toml`, skills in `.agents/skills/ab-*`, and `.claude/skills/ab-*` links when Claude is in use.
-  A checkout that already has `autobuild.toml` or vendored `.agents/skills` stays shared with plain `ab init`; a personal setup cannot be shared yet.
+  A checkout that already has `autobuild.toml` or vendored `.agents/skills` stays shared with plain `ab init`.
+- `ab init --shared` on a personal setup **promotes** it: it previews what becomes shared, asks (or takes `--yes`), exports the primary and skills, and retires the personal primary to a backup under `.autobuild/promoted/`.
+  Review the shared files for personal values before committing; see "Share a personal setup" in `references/system.md`.
 - Re-running `ab init` repairs the selected setup and preserves your config and skill edits.
   It never fails on a broken or 1.x config, and it ends with the `ab doctor` report.
   From a coding agent (or with `--no-agent` / `--json`) it stops there; in a human terminal it launches a setup agent (`claude`, `codex` or `agy`) to finish the setup with you.

@@ -539,18 +539,29 @@ fn fresh_shared_init() {
 }
 
 #[test]
-fn shared_on_personal_refuses_with_no_writes() {
+fn shared_on_personal_needs_confirmation_and_writes_nothing() {
     let env = Env::new();
     env.ok_json(&["--json", "init"]);
-    let err = assert_refuses_unchanged(&env, &["--shared"], false);
-    assert!(err.contains("not supported yet"), "{err}");
-    assert!(err.contains(".autobuild/autobuild.toml"), "{err}");
-
     let before = snapshot_worktree(env.root());
+    let out = env.ab(&["init", "--shared"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("Promotion preview"),
+        "{}",
+        stdout(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("needs confirmation") && err.contains("--yes"),
+        "{err}"
+    );
+    assert_eq!(snapshot_worktree(env.root()), before);
+
     let out = env.ab(&["--json", "init", "--shared"]);
     assert_eq!(out.status.code(), Some(1));
     let json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(json["error"].as_str().unwrap().contains("--shared"));
+    assert!(json["error"].as_str().unwrap().contains("confirmation"));
+    assert!(json["remedy"].as_str().unwrap().contains("--shared --yes"));
     assert_eq!(json["layout"]["kind"], "personal");
     assert_eq!(json["layout"]["basis"]["kind"], "personal_primary");
     assert_eq!(snapshot_worktree(env.root()), before);

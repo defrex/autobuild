@@ -195,12 +195,13 @@ Back these up before deleting `.autobuild/` (or the checkout):
 | `.autobuild/local.toml` | local overrides |
 | `.autobuild/skills/` (with `.ab-pristine/`) | your edited skills and their baseline |
 | `.autobuild/skills-upgrade/` | pending personal merge evidence |
+| `.autobuild/promoted/` | personal primaries retired by promotion, with their journals |
 
 ```sh
-tar czf ~/ab-personal.tgz -C <repo> .autobuild/autobuild.toml .autobuild/local.toml .autobuild/skills .autobuild/skills-upgrade
+tar czf ~/ab-personal.tgz -C <repo> .autobuild/autobuild.toml .autobuild/local.toml .autobuild/skills .autobuild/skills-upgrade .autobuild/promoted
 ```
 
-(`tar` fails on a missing path: drop `local.toml` or `skills-upgrade` from the list if they do not exist.)
+(`tar` fails on a missing path: drop `local.toml`, `skills-upgrade` or `promoted` from the list if they do not exist.)
 
 - Disposable: `.autobuild/board.db*`, `.autobuild/artifacts/` (except shared `artifacts/skills-upgrade/` while shared evidence is pending) and hook logs.
 - Runtime cleanup (build worktree teardown, evidence pruning) never deletes the backed-up paths.
@@ -209,6 +210,45 @@ tar czf ~/ab-personal.tgz -C <repo> .autobuild/autobuild.toml .autobuild/local.t
   - Lost evidence while a conflict was pending: finish resolving, then rerun `ab skills upgrade`.
     Delete a broken evidence record only as a deliberate operator decision.
   - `ab init --overwrite-skills` resets every skill to the defaults and discards your edits.
+
+### Share a personal setup
+
+`ab init --shared` on a personal setup promotes it to the shared, committed layout.
+
+1. **Stop `ab up`.** Promotion holds the supervisor lease while it runs, so `ab up` also refuses during a promotion.
+2. **Preview.** `ab init --shared` prints what it exports and what stays private, flags lines that may hold personal values, then asks `Share this setup? [y/N]`.
+   Agents (and `--json`, or no terminal) get the preview and a refusal; re-run with `--yes` once the preview is right.
+3. **Export.** It writes, and never overwrites:
+
+   | Shared file | From |
+   |---|---|
+   | `autobuild.toml` | `.autobuild/autobuild.toml`, verbatim (never the merged settings) |
+   | `.agents/skills/ab-<name>/` | the distributed files of `.autobuild/skills/ab-<name>/`, edits kept |
+   | `.agents/skills/.ab-pristine/ab-<name>/` | their baselines |
+   | `.claude/skills/ab-<name>` | links, when the primary or `local.toml` uses `claude` or `.claude` exists |
+
+   Private and untouched: `.autobuild/local.toml`, extra files in role directories, other skills, the Board, logs, artifacts and upgrade evidence.
+4. **Retire.** The personal primary moves to `.autobuild/promoted/<UTC timestamp>/autobuild.toml`, next to `promotion.json`; `.autobuild/skills/` stays as a recovery copy.
+   The checkout now resolves shared.
+
+**Review before committing**: these files are shared with everyone who clones:
+
+- runner and model choices (`[director]`, `[roles.*]`): move personal preferences to `.autobuild/local.toml`;
+- local paths (your home directory, `~/`), account names and assignees;
+- credentials: keep only `*_env` names, never values;
+- the lines the report lists under review, and its warnings.
+
+Autobuild does not stage, commit or push; use `git status` and `git diff`.
+
+**Restore personal use** with the commands the report prints, from the repository root: remove the exported `ab-*` directories, the links and `autobuild.toml`, then `mv` the backup back to `.autobuild/autobuild.toml` and remove its `.autobuild/promoted/<timestamp>/` directory.
+Edits made to the shared files after promotion are lost.
+After committing, `git rm -r` the shared files first.
+
+**If it fails**, it rolls back what it wrote and the personal setup stays active.
+If a path changed under it, or the process died, every later `ab init` refuses and prints the exact cleanup commands (`rm` of the files that still match, `rmdir` of the directories it created, `rm -r` of the journal directory); review any changed path it names first.
+
+**Team adoption.** If the team commits its own `autobuild.toml` while you are personal, `ab init` and `ab doctor` report a conflict naming both primaries; keep one and move the other aside.
+Promotion never overwrites a team's shared files.
 
 ## Updates, Upgrade Builds and Restart
 

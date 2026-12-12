@@ -22,7 +22,7 @@ Use the existing main checkout resolution and inherited `AB_REPO_ROOT` guard, in
 
 ## 2. First run and repair
 
-On a fresh checkout, bare `ab init` prepares personal files. Repeating it repairs the selected layout. `ab init --shared` on a fresh checkout explicitly chooses shared. Until promotion (§4) lands, `ab init --shared` on a personal setup refuses without writing. Personal init requires a Git work tree. Preserve [runtime §7](runtime.md) setup-agent detection, structured reporting, migration support and overwrite safeguards.
+On a fresh checkout, bare `ab init` prepares personal files. Repeating it repairs the selected layout. `ab init --shared` on a fresh checkout explicitly chooses shared. `ab init --shared` on a personal setup is promotion (§4). Personal init requires a Git work tree. Preserve [runtime §7](runtime.md) setup-agent detection, structured reporting, migration support and overwrite safeguards.
 
 For personal setup, first ensure Git ignores `/.autobuild/` using the existing local exclude mechanism. If exclusion cannot be established or setup destinations are tracked or unsafe, stop with a remedy before writing personal files. Leave tracked ignore rules, project instructions, agent discovery directories, index and existing edits alone. The setup agent follows the same boundary. Configure verification in the personal primary using existing project commands. Start with local tickets and local forge unless the user chooses integrations. Personal describes file ownership. Configured integrations can still publish work.
 

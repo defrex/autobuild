@@ -674,6 +674,7 @@ fn run_doctor(cwd: &Path, json: bool) -> Result<()> {
 
 struct InitFlags {
     shared: bool,
+    yes: bool,
     overwrite_skills: bool,
     validate: bool,
     no_agent: bool,
@@ -689,6 +690,10 @@ fn run_init(cwd: &Path, json: bool, flags: InitFlags) -> Result<()> {
     let root = autobuild::git::resolve_main_repo_root(cwd)?;
     if flags.validate {
         eprintln!("warning: `ab init --validate` is deprecated; use `ab doctor` (running it now)");
+    }
+    let basis = autobuild::config::resolve_layout(&root).basis;
+    if flags.shared && basis == autobuild::config::layout::LayoutBasis::PersonalPrimary {
+        return run_promotion(&root, json, &flags);
     }
     let env_lookup = |key: &str| std::env::var(key).ok();
     let mode = init::resolve_mode(&ModeInputs {
@@ -739,6 +744,152 @@ fn run_init(cwd: &Path, json: bool, flags: InitFlags) -> Result<()> {
     }
     std::io::stdout().flush()?;
     if flags.validate && !report.ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Prints an `ab init` promotion refusal and exits `1`: `{error, remedy, layout, preview?}` on
+/// stdout with `--json` (the only output), else `error:` / `hint:` on stderr.
+fn refuse_promotion(
+    json: bool,
+    root: &Path,
+    refusal: &autobuild::init::InitRefusal,
+    preview: Option<&autobuild::init::promote::PromotionPlan>,
+) -> ! {
+    let _ = print_refusal_with_preview(json, root, &refusal.message(), &refusal.remedy(), preview);
+    exit_flushed(1)
+}
+
+/// `ab init --shared` on a personal setup: promotion (docs/design/setup.md §4). Previews, gets
+/// consent (`--yes`, or a prompt in an interactive terminal), executes, then runs `ab doctor`.
+/// Never launches the setup agent.
+fn run_promotion(root: &Path, json: bool, flags: &InitFlags) -> Result<()> {
+    use autobuild::init::promote::{self, Confirm, PromoteError};
+    use autobuild::init::{InitMode, InitRefusal, ModeInputs};
+
+    if let Some(interrupted) = promote::unfinished(root)
+        .unwrap_or_else(|refusal| refuse_promotion(json, root, &refusal, None))
+    {
+        refuse_promotion(
+            json,
+            root,
+            &InitRefusal::PromotionInterrupted(Box::new(interrupted)),
+            None,
+        );
+    }
+    if flags.overwrite_skills {
+        refuse_promotion(json, root, &InitRefusal::PromotionWithOverwrite, None);
+    }
+    let plan =
+        promote::plan(root).unwrap_or_else(|refusal| refuse_promotion(json, root, &refusal, None));
+    if !json {
+        print!("{}", plan.render());
+        std::io::stdout().flush()?;
+    }
+    let env_lookup = |key: &str| std::env::var(key).ok();
+    let interactive = autobuild::init::resolve_mode(&ModeInputs {
+        no_agent: false,
+        json,
+        validate: false,
+        stdin_tty: std::io::stdin().is_terminal(),
+        stdout_tty: std::io::stdout().is_terminal(),
+        env: &env_lookup,
+    }) == InitMode::Interactive;
+    match promote::confirmation(flags.yes, json, interactive) {
+        Confirm::Yes => {}
+        Confirm::Refuse => {
+            refuse_promotion(json, root, &InitRefusal::ConfirmationRequired, Some(&plan))
+        }
+        Confirm::Prompt => {
+            eprint!("Share this setup? [y/N] ");
+            std::io::stderr().flush()?;
+            if !promote::read_confirmation(&mut std::io::stdin().lock())? {
+                eprintln!("Promotion cancelled; nothing changed.");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let report = match promote::execute(&plan) {
+        Ok(report) => report,
+        Err(PromoteError::Refused(refusal)) => refuse_promotion(json, root, &refusal, Some(&plan)),
+        Err(err) => {
+            let (cause, rolled_back, leftovers, recovery) = match &err {
+                PromoteError::RolledBack { cause } => (cause.clone(), true, Vec::new(), Vec::new()),
+                PromoteError::Incomplete {
+                    cause,
+                    leftovers,
+                    recovery,
+                } => (cause.clone(), false, leftovers.clone(), recovery.clone()),
+                other => (other.to_string(), false, Vec::new(), Vec::new()),
+            };
+            if json {
+                print_json(&serde_json::json!({
+                    "error": err.to_string(),
+                    "cause": cause,
+                    "rolled_back": rolled_back,
+                    "leftovers": leftovers,
+                    "recovery": recovery,
+                    "layout": autobuild::config::resolve_layout(root),
+                }))?;
+                std::io::stdout().flush()?;
+            } else if rolled_back {
+                eprintln!("error: promotion failed: {cause}; rolled back, nothing changed");
+            } else {
+                eprintln!("error: promotion failed: {cause}; the rollback was incomplete");
+                for l in &leftovers {
+                    eprintln!("  left: {} ({})", l.path, l.reason);
+                }
+                if !recovery.is_empty() {
+                    eprintln!("hint: review the paths above, then from the repository root run:");
+                    for c in &recovery {
+                        eprintln!("  {c}");
+                    }
+                }
+            }
+            std::process::exit(1);
+        }
+    };
+
+    let run = autobuild::doctor::run(root, &autobuild::doctor::DoctorEnv::from_process());
+    let doctor = run.report;
+    if json {
+        let config_error = Config::load(root).err().map(|e| format!("{e:#}"));
+        let res = autobuild::service::InitResponse {
+            repo_root: root.display().to_string(),
+            db_path: autobuild::config::board_db_path(root).display().to_string(),
+            layout: autobuild::config::resolve_layout(root),
+            repair: true,
+            config_created: false,
+            skills_installed: report.skills.clone(),
+            claude_skills_synced: report
+                .claude_links
+                .iter()
+                .map(|l| l.rsplit('/').next().unwrap_or(l).to_string())
+                .collect(),
+            legacy_skills_detected: Vec::new(),
+            git_excludes_added: Vec::new(),
+            warnings: report.warnings.clone(),
+            config_error,
+            guide: autobuild::init::guide_pointers(root, &doctor),
+            ticket_validation: None,
+            forge_validation: None,
+            doctor: Some(doctor.clone()),
+            promotion: Some(autobuild::service::PromotionResult {
+                preview: plan,
+                report,
+            }),
+        };
+        print_json(&res)?;
+    } else {
+        println!();
+        print!("{}", report.render());
+        println!();
+        print!("{}", autobuild::doctor::render_human(&doctor, root));
+    }
+    std::io::stdout().flush()?;
+    if flags.validate && !doctor.ok {
         std::process::exit(1);
     }
     Ok(())
@@ -798,12 +949,27 @@ fn print_init_refusal(
 
 /// `error:` / `hint:` on stderr, or `{error, remedy, layout}` on stdout under `--json`.
 fn print_refusal(json: bool, root: &Path, message: &str, remedy: &str) -> Result<()> {
+    print_refusal_with_preview(json, root, message, remedy, None)
+}
+
+/// [`print_refusal`], plus the promotion `preview` in the `--json` document when there is one.
+fn print_refusal_with_preview(
+    json: bool,
+    root: &Path,
+    message: &str,
+    remedy: &str,
+    preview: Option<&autobuild::init::promote::PromotionPlan>,
+) -> Result<()> {
     if json {
-        print_json(&serde_json::json!({
+        let mut value = serde_json::json!({
             "error": message,
             "remedy": remedy,
             "layout": autobuild::config::resolve_layout(root),
-        }))?;
+        });
+        if let Some(preview) = preview {
+            value["preview"] = serde_json::to_value(preview).unwrap_or_default();
+        }
+        print_json(&value)?;
         std::io::stdout().flush()?;
     } else {
         eprintln!("error: {message}");
@@ -1018,6 +1184,7 @@ fn main() -> Result<()> {
         Commands::Doctor => return run_doctor(&cwd, cli.json),
         Commands::Init {
             shared,
+            yes,
             overwrite_skills,
             validate,
             no_agent,
@@ -1027,6 +1194,7 @@ fn main() -> Result<()> {
                 cli.json,
                 InitFlags {
                     shared,
+                    yes,
                     overwrite_skills,
                     validate,
                     no_agent,

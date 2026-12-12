@@ -123,6 +123,16 @@ pub struct InitResponse {
     /// does not).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doctor: Option<crate::doctor::DoctorReport>,
+    /// Set when `ab init --shared` promoted a personal setup (docs/design/setup.md §4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<PromotionResult>,
+}
+
+/// The preview a promotion ran and what it did.
+#[derive(Debug, Clone, Serialize)]
+pub struct PromotionResult {
+    pub preview: crate::init::promote::PromotionPlan,
+    pub report: crate::init::promote::PromotionReport,
 }
 
 #[derive(Debug, Clone, Serialize)]

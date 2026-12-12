@@ -368,6 +368,118 @@ fn runner_overrides_table_ddl(table_name: &str, if_not_exists: bool) -> String {
 
 pub const REPO_CHANNELS: &[&str] = &["general", "intake", "merges", "escalations"];
 
+/// Percent-encodes the characters that are special in an SQLite `file:` URI path.
+fn escape_uri_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3f"),
+            '#' => out.push_str("%23"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// An absolute drive path with forward slashes (`C:/...`).
+fn is_drive_absolute(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
+}
+
+/// The SQLite `file:` URI (without a query) for the database at `path`.
+///
+/// Off Windows the path is used as is, percent-encoded. On Windows (`windows`), SQLite's
+/// documented absolute form is `file:///C:/...` (sqlite.org/uri.html): the `\\?\` verbatim prefix
+/// `canonicalize` adds is stripped, backslashes become slashes, and a UNC path gets an empty
+/// authority (`file:////srv/share/...`). Other `\\?\` device paths are only percent-encoded.
+pub fn sqlite_file_uri(path: &str, windows: bool) -> String {
+    if !windows {
+        return format!("file:{}", escape_uri_path(path));
+    }
+    let stripped = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if !is_drive_absolute(&rest.replace('\\', "/")) {
+            return format!("file:{}", escape_uri_path(path));
+        }
+        rest.to_string()
+    } else {
+        path.to_string()
+    };
+    let slashed = escape_uri_path(&stripped.replace('\\', "/"));
+    if is_drive_absolute(&slashed) {
+        format!("file:///{slashed}")
+    } else if slashed.starts_with("//") {
+        format!("file://{slashed}")
+    } else {
+        format!("file:{slashed}")
+    }
+}
+
+/// Opens `db` through a read-only connection that never migrates or writes.
+///
+/// A WAL-mode database with no `-wal` file (no live writer, fully checkpointed) is opened
+/// `immutable=1`, which creates no `-wal` / `-shm` side files. Otherwise (`ab up` running, or a
+/// crash left a WAL) it is opened read-only against the existing side files. The caller probes
+/// `db` first (it must be a regular file, never a link).
+pub fn open_read_only(db: &Path) -> rusqlite::Result<Connection> {
+    use rusqlite::OpenFlags;
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    let conn = if wal.exists() {
+        Connection::open_with_flags(
+            db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?
+    } else {
+        Connection::open_with_flags(
+            format!(
+                "{}?immutable=1",
+                sqlite_file_uri(&db.to_string_lossy(), cfg!(windows))
+            ),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?
+    };
+    conn.busy_timeout(Duration::from_millis(1000))?;
+    conn.pragma_update(None, "query_only", true)?;
+    Ok(conn)
+}
+
+/// Reads the raw `supervisor` lease row from `db` without writing anything ([`open_read_only`]).
+/// A database without a `leases` table (never initialized) has no lease. Does not probe `db`:
+/// callers check that it is a regular file first.
+pub fn read_supervisor_lease(db: &Path) -> Result<Option<Lease>> {
+    let conn =
+        open_read_only(db).with_context(|| format!("failed to open {} read-only", db.display()))?;
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'leases')",
+            [],
+            |r| r.get(0),
+        )
+        .with_context(|| format!("failed to read {}", db.display()))?;
+    if !has_table {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT resource, holder, expires_at, acquired_at FROM leases WHERE resource = ?1",
+        [lifecycle::SUPERVISOR_LEASE],
+        |row| {
+            Ok(Lease {
+                resource: row.get(0)?,
+                holder: row.get(1)?,
+                expires_at: row.get(2)?,
+                acquired_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .with_context(|| format!("failed to read the supervisor lease from {}", db.display()))
+}
+
 #[derive(Debug)]
 pub struct Board {
     path: PathBuf,
