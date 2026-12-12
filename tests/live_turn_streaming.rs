@@ -855,7 +855,7 @@ model = "claude-test"
             None,
         )
         .unwrap();
-    director
+    let build = director
         .build_start(&ticket.id, Some("claude-interrupted"), None)
         .unwrap();
 
@@ -871,29 +871,39 @@ model = "claude-test"
         .expect("spawn ab up");
     let up_guard = ChildGuard::new(child);
 
+    // Wait on the finished first turn rather than catching it while active: with a 2 s
+    // timeout a loaded machine can finalize the turn before any "still running" check.
+    // `list_turn_runs` is newest first and later lead turns may follow, so take the oldest
+    // `claude` row (the one that ran the frame-emitting first invocation).
+    let first_claude_turn = |runs: &[autobuild::board::TurnRun]| {
+        runs.iter()
+            .filter(|r| r.runner == "claude")
+            .min_by(|a, b| a.started_at.cmp(&b.started_at))
+            .cloned()
+    };
+    let db_path = board_db_path(&root);
     assert!(
-        wait_until(Duration::from_secs(15), || ready_flag.exists()),
-        "fake claude never emitted its frames"
-    );
-    let board = Board::open_and_init(&board_db_path(&root)).unwrap();
-    let active = board.list_active_turn_runs().unwrap();
-    assert_eq!(active.len(), 1, "{active:?}");
-    let turn_id = active[0].id.clone();
-    assert_eq!(active[0].runner, "claude");
-
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            board
-                .get_turn_run(&turn_id)
-                .ok()
-                .flatten()
-                .is_some_and(|r| r.ended_at.is_some())
+        wait_until(Duration::from_secs(60), || {
+            let Ok(board) = Board::open_and_init(&db_path) else {
+                return false;
+            };
+            let Ok(runs) = board.list_turn_runs(Some(&build.id), 1000) else {
+                return false;
+            };
+            first_claude_turn(&runs).is_some_and(|r| r.ended_at.is_some())
         }),
         "interrupted claude turn never ended"
     );
     drop(up_guard);
+    assert!(
+        ready_flag.exists(),
+        "fake claude was cut off before emitting all of its frames"
+    );
 
-    let done = board.get_turn_run(&turn_id).unwrap().unwrap();
+    let board = Board::open_and_init(&db_path).unwrap();
+    let runs = board.list_turn_runs(Some(&build.id), 1000).unwrap();
+    let done = first_claude_turn(&runs).expect("first claude turn");
+    assert!(done.ended_at.is_some(), "{done:?}");
     assert!(done.resumed_from_turn_id.is_none(), "{done:?}");
     assert_eq!(done.outcome.as_deref(), Some("timed_out"), "{done:?}");
     assert_eq!(done.exit_code, Some(124), "{done:?}");
