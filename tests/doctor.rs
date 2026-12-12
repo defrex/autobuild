@@ -456,6 +456,7 @@ fn healthy_repo_exits_zero_and_stays_untouched() {
         assert_eq!(status(&json, id), "ok", "{id}: {json:#}");
     }
     assert!(!has_check(&json, "git.legacy_worktrees"));
+    assert!(!has_check(&json, "git.worktrees"));
     assert!(!has_check(&json, "git.stale_branches"));
 
     let human = env.ab(&["doctor"]);
@@ -622,6 +623,8 @@ fn git_checks_distinguish_active_builds_from_leftovers() {
     assert_eq!(wt["status"], "info", "{json:#}");
     assert!(wt.get("commands").is_none());
     assert!(!has_check(&json, "git.stale_branches"), "{json:#}");
+    // `fresh` is an active build in the state home: the normal state, no noise.
+    assert!(!has_check(&json, "git.worktrees"), "{json:#}");
     let detail = wt["detail"].as_str().unwrap();
     assert!(detail.contains(".autobuild/worktrees/live"), "{detail}");
     assert!(
@@ -643,8 +646,60 @@ fn git_checks_distinguish_active_builds_from_leftovers() {
             "ab/old-wt",
         ],
     );
+    // State-home leftovers: a registered worktree and an unregistered directory that no build
+    // owns, plus registered and unregistered stray temporary merge worktrees.
+    let wt_root = autobuild::config::isolated_worktrees_root(root, &support::test_state_home(root));
+    let stray = wt_root.join("stray");
+    let merge_reg = wt_root.join("_merge-cafe0123");
+    for p in [&stray, &merge_reg] {
+        run_git(
+            root,
+            &["worktree", "add", "-q", "--detach", p.to_str().unwrap()],
+        );
+    }
+    fs::create_dir_all(wt_root.join("junk")).unwrap();
+    fs::create_dir_all(wt_root.join("_merge-deadbeef")).unwrap();
+
     let before = support::snapshot_tree(root);
     let (_, json, _) = env.doctor_json();
+    let state = check(&json, "git.worktrees");
+    assert_eq!(state["status"], "warn", "{json:#}");
+    assert_eq!(
+        state["summary"].as_str().unwrap(),
+        format!(
+            "2 leftover worktree(s) and 2 stray temporary merge worktree(s) under {} belong to no active build",
+            wt_root.display()
+        ),
+        "{json:#}"
+    );
+    assert_eq!(
+        state["commands"],
+        serde_json::json!([
+            format!("git worktree remove {}", stray.display()),
+            format!("git worktree remove --force {}", merge_reg.display()),
+            "git worktree prune"
+        ])
+    );
+    let detail = state["detail"].as_str().unwrap();
+    for line in [
+        format!("{} (no active build)", stray.display()),
+        format!(
+            "{} (no active build; not a registered Git worktree",
+            wt_root.join("junk").display()
+        ),
+        format!("{} (stray temporary merge worktree)", merge_reg.display()),
+        format!(
+            "{} (stray temporary merge worktree; not a registered Git worktree",
+            wt_root.join("_merge-deadbeef").display()
+        ),
+        format!("{} (active build: keep)", wt_root.join("fresh").display()),
+    ] {
+        assert!(detail.contains(&line), "missing `{line}` in:\n{detail}");
+    }
+    assert!(
+        state["hint"].as_str().unwrap().contains("_merge-*"),
+        "{json:#}"
+    );
     let wt = check(&json, "git.legacy_worktrees");
     assert_eq!(wt["status"], "warn", "{json:#}");
     assert_eq!(
@@ -672,15 +727,52 @@ fn git_checks_distinguish_active_builds_from_leftovers() {
     fs::remove_file(root.join(".autobuild/board.db")).unwrap();
     let (_, json, _) = env.doctor_json();
     assert_eq!(status(&json, "git.legacy_worktrees"), "warn");
+    assert_eq!(status(&json, "git.worktrees"), "warn");
     assert_eq!(status(&json, "git.stale_branches"), "warn");
+    assert!(
+        check(&json, "git.worktrees")["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("3 leftover worktree(s)"),
+        "without a Board `fresh` is a leftover too: {json:#}"
+    );
 
     // An unreadable Board: downgraded to info, no cleanup commands.
     fs::write(root.join(".autobuild/board.db"), "not a database").unwrap();
     let (_, json, _) = env.doctor_json();
-    for id in ["git.legacy_worktrees", "git.stale_branches"] {
+    for id in [
+        "git.legacy_worktrees",
+        "git.worktrees",
+        "git.stale_branches",
+    ] {
         assert_eq!(status(&json, id), "info", "{id}: {json:#}");
         assert!(check(&json, id).get("commands").is_none());
     }
+    assert!(
+        check(&json, "git.worktrees")["detail"]
+            .as_str()
+            .unwrap()
+            .contains(&stray.display().to_string())
+    );
+
+    // No state home resolves: the state-home check is skipped, not silently passed.
+    let out = support::ab_command(&ab_bin(), root)
+        .env("PATH", env.bin.path())
+        .env_remove("HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["--json", "doctor"])
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "doctor stdout is not JSON ({e}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(status(&json, "git.worktrees"), "skipped", "{json:#}");
 }
 
 #[test]

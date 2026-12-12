@@ -265,6 +265,13 @@ fn exercise_commands(from: From) {
     let receipt: Value = serde_json::from_slice(&receipt.stdout).unwrap();
     assert_eq!(receipt["passed"], Value::Bool(true));
     assert_eq!(receipt["clean"], Value::Bool(true));
+    if !matches!(from, From::MainCheckout) {
+        // Inside the worktree, the build is inferred from cwd.
+        assert_ok(
+            &run(&wt, &["verify"]),
+            &format!("ab verify, no --build ({from:?})"),
+        );
+    }
 
     // An inherited AB_REPO_ROOT naming another repository is refused (ADR 012).
     let other = TempDir::new().unwrap();
@@ -473,6 +480,11 @@ fn legacy_in_checkout_builds_keep_working() {
         &repo.ab(&legacy, &["verify", "--build", "old"]),
         "ab verify (legacy)",
     );
+    let inferred = repo.ab(&legacy, &["--json", "verify"]);
+    assert_ok(&inferred, "ab verify, no --build (legacy)");
+    let receipt: Value = serde_json::from_slice(&inferred.stdout).unwrap();
+    let old_id = repo.board().get_build_by_slug("old").unwrap().unwrap().id;
+    assert_eq!(receipt["build_id"], Value::String(old_id));
     assert_ok(&repo.ab(&legacy, &["status"]), "ab status (legacy)");
     assert_ok(
         &repo.ab(&repo.root, &["merge", "approve", "old"]),
@@ -591,6 +603,49 @@ fn merge_approve_resolves_the_temp_merge_root_only_when_needed() {
     );
     assert!(repo.temp_merge_entries().is_empty());
 
+    // `#merges` names the environment cause, asks for no rebase, and wakes nobody.
+    let board = repo.board();
+    let post = board
+        .read_messages(Some("merges"), None, None, 500)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|m| m.body.contains("Merge of `three`"))
+        .expect("#merges post for the failed merge");
+    for want in [
+        "cannot create temporary merge worktree",
+        "XDG_STATE_HOME",
+        "no rebase is needed",
+    ] {
+        assert!(post.body.contains(want), "missing `{want}`: {}", post.body);
+    }
+    for unwanted in ["please rebase", "@lead:three"] {
+        assert!(
+            !post.body.contains(unwanted),
+            "unexpected `{unwanted}`: {}",
+            post.body
+        );
+    }
+    assert!(post.mentions.is_empty(), "{:?}", post.mentions);
+    let woken: Vec<_> = board
+        .list_pending_wakes(None)
+        .unwrap()
+        .into_iter()
+        .filter(|w| w.message_id == Some(post.id))
+        .collect();
+    assert!(woken.is_empty(), "the post woke {woken:?}");
+    for target in ["lead:three", "director"] {
+        assert!(
+            board
+                .list_pending_wakes(Some(target))
+                .unwrap()
+                .iter()
+                .all(|w| w.message_id != Some(post.id)),
+            "{target} woken"
+        );
+    }
+    drop(board);
+
     // An immediate retry with the state home restored succeeds: no lease was left behind.
     assert_ok(
         &repo.ab(&repo.root, &["merge", "approve", "three"]),
@@ -623,6 +678,11 @@ fn case3_merge_with_unusable_state_home_releases_the_merge_lease() {
         .with_state_home(file_home);
     let err = svc.merge_approve("blocked", None, false).unwrap_err();
     assert!(
+        err.downcast_ref::<autobuild::git::TempMergeWorktreeError>()
+            .is_some(),
+        "expected TempMergeWorktreeError, got: {err:#}"
+    );
+    assert!(
         format!("{err:#}").contains("cannot create temporary merge worktree"),
         "{err:#}"
     );
@@ -644,4 +704,95 @@ fn case3_merge_with_unusable_state_home_releases_the_merge_lease() {
         worktrees_before
     );
     assert!(repo.temp_merge_entries().is_empty());
+}
+
+/// `ab verify` from inside an external worktree (or a subdirectory) infers the build, and the
+/// printed log path is absolute so it opens from any cwd.
+#[test]
+fn verify_infers_the_build_from_an_external_worktree_and_prints_an_absolute_log() {
+    let repo = Repo::new();
+    let wt = repo.start("infer");
+    let other_wt = repo.start("other");
+    commit_hello(&wt);
+    commit_hello(&other_wt);
+    let sub = wt.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("keep.txt"), "k\n").unwrap();
+    git(&wt, &["add", "sub/keep.txt"]);
+    git(&wt, &["commit", "-q", "-m", "sub"]);
+    let board = repo.board();
+    let infer_id = board.get_build_by_slug("infer").unwrap().unwrap().id;
+    let other_id = board.get_build_by_slug("other").unwrap().unwrap().id;
+    drop(board);
+
+    for cwd in [&wt, &sub] {
+        let out = repo.ab(cwd, &["verify"]);
+        assert_ok(&out, &format!("ab verify from {}", cwd.display()));
+        let text = stdout(&out);
+        let log = text
+            .split("log=")
+            .nth(1)
+            .map(|rest| PathBuf::from(rest.trim()))
+            .unwrap_or_else(|| panic!("no log= in {text}"));
+        assert!(log.is_absolute(), "{}", log.display());
+        assert!(log.is_file(), "{} exists", log.display());
+
+        let out = repo.ab(cwd, &["--json", "verify"]);
+        assert_ok(&out, &format!("ab --json verify from {}", cwd.display()));
+        let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(receipt["build_id"], Value::String(infer_id.clone()));
+        let log_path = receipt["log_path"].as_str().unwrap();
+        assert!(
+            log_path.starts_with("verify/") && log_path.ends_with(".log"),
+            "log_path stays artifact-relative: {log_path}"
+        );
+        let log_file = PathBuf::from(receipt["log_file"].as_str().unwrap());
+        assert!(log_file.is_absolute(), "{}", log_file.display());
+        assert!(log_file.ends_with(log_path));
+        assert!(
+            fs::read_to_string(&log_file)
+                .unwrap()
+                .contains("test -f hello.txt"),
+            "log holds the verify output"
+        );
+    }
+
+    // The Board post names the absolute log path too.
+    let post = repo
+        .board()
+        .read_messages(Some("build-infer"), None, None, 500)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|m| m.body.contains("`ab verify`"))
+        .expect("verify post");
+    let artifacts = repo.root.join(".autobuild/artifacts");
+    assert!(
+        post.body
+            .contains(&format!("Log: `{}", artifacts.display())),
+        "{}",
+        post.body
+    );
+
+    // AB_BUILD wins over cwd.
+    let out = repo
+        .cmd(&wt)
+        .env("AB_BUILD", "other")
+        .args(["--json", "verify"])
+        .output()
+        .unwrap();
+    assert_ok(&out, "ab verify with AB_BUILD");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["build_id"], Value::String(other_id));
+
+    // The main checkout belongs to no build.
+    let out = repo.ab(&repo.root, &["verify"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(
+            "build slug is required: pass `--build <slug>`, set AB_BUILD, or run `ab verify` inside a build worktree"
+        ),
+        "{}",
+        stderr(&out)
+    );
 }

@@ -800,19 +800,25 @@ impl Service {
     }
 
     fn resolve_build_slug(&self, explicit: Option<&str>) -> Result<String> {
+        self.resolve_build_slug_opt(explicit)
+            .context("build slug is required (pass explicitly or set AB_BUILD)")
+    }
+
+    /// The build slug from, in order: `explicit`, `AB_BUILD`, then the actor's `<role>:<slug>`.
+    fn resolve_build_slug_opt(&self, explicit: Option<&str>) -> Option<String> {
         if let Some(s) = explicit {
-            return Ok(s.to_string());
+            return Some(s.to_string());
         }
         if let Some(ctx) = &self.build_context {
-            return Ok(ctx.clone());
+            return Some(ctx.clone());
         }
         if let Some(slug) = self.actor.strip_prefix("lead:") {
-            return Ok(slug.to_string());
+            return Some(slug.to_string());
         }
         if let Some((_, slug)) = self.actor.split_once(':') {
-            return Ok(slug.to_string());
+            return Some(slug.to_string());
         }
-        bail!("build slug is required (pass explicitly or set AB_BUILD)");
+        None
     }
 
     // --- Init ---
@@ -3218,8 +3224,32 @@ impl Service {
     // --- Verify ---
 
     pub fn verify_build(&self, slug: Option<&str>) -> Result<VerifyReceipt> {
-        let resolved = self.resolve_build_slug(slug)?;
+        self.verify_build_in(slug, None)
+    }
+
+    /// The absolute path of a receipt's verify log. `receipt.log_path` stays relative to the
+    /// artifacts directory (board.md); this is what humans and agents in any cwd can open.
+    pub fn verify_log_file(&self, receipt: &VerifyReceipt) -> PathBuf {
+        let joined = config::artifacts_dir(&self.repo_root).join(&receipt.log_path);
+        std::path::absolute(&joined).unwrap_or(joined)
+    }
+
+    /// [`Self::verify_build`]; when no slug resolves from `slug`, `AB_BUILD` or the actor, a
+    /// `cwd` inside a non-finished build's worktree (or a subdirectory of it) names the build.
+    pub fn verify_build_in(&self, slug: Option<&str>, cwd: Option<&Path>) -> Result<VerifyReceipt> {
         let mut board = self.open_board()?;
+        let resolved = match self.resolve_build_slug_opt(slug) {
+            Some(s) => s,
+            None => {
+                let from_cwd = match cwd {
+                    Some(cwd) => build_slug_for_cwd(&board, cwd)?,
+                    None => None,
+                };
+                from_cwd.context(
+                    "build slug is required: pass `--build <slug>`, set AB_BUILD, or run `ab verify` inside a build worktree",
+                )?
+            }
+        };
         let build = board
             .get_build_by_slug(&resolved)?
             .with_context(|| format!("build not found: {resolved}"))?;
@@ -3244,10 +3274,10 @@ impl Service {
             None,
             "system",
             &format!(
-                "`ab verify` {status_label} on `{}` (receipt `{}`). Log: `.autobuild/artifacts/{}`",
+                "`ab verify` {status_label} on `{}` (receipt `{}`). Log: `{}`",
                 &receipt.commit_sha[..receipt.commit_sha.len().min(10)],
                 receipt.id,
-                receipt.log_path
+                self.verify_log_file(&receipt).display()
             ),
             &[Attachment {
                 kind: "receipt".to_string(),
@@ -3525,8 +3555,31 @@ impl Service {
                 let _ = board.release_lease(&merge_lease, Some(&lease_holder));
                 if err
                     .downcast_ref::<git::DirtyTargetWorktreeError>()
-                    .is_none()
+                    .is_some()
                 {
+                    // The caller reports a dirty target itself; nothing to post.
+                } else if err.downcast_ref::<git::TempMergeWorktreeError>().is_some() {
+                    // An environment fault on this host, not a branch problem: report the cause
+                    // without asking the Lead to rebase, and wake nobody (the caller already gets
+                    // the error synchronously). Mentions are suppressed so an `@` in a host path
+                    // cannot wake anyone either.
+                    let _ = board.post_message_with_options(
+                        "merges",
+                        None,
+                        "system",
+                        &format!(
+                            "Merge of `{}` into `{}` failed: {}. This is an environment problem on the host running `ab merge approve`, not a branch problem: fix it and retry the merge; no rebase is needed.",
+                            build.slug, build.target_branch, err
+                        ),
+                        &[],
+                        PostOptions {
+                            suppress_lead_wake: true,
+                            suppress_director_wake: true,
+                            suppress_mentions: true,
+                            ..PostOptions::default()
+                        },
+                    );
+                } else {
                     let _ = board.post_message(
                         "merges",
                         None,
@@ -4260,9 +4313,106 @@ pub(crate) fn ticket_adapter_validation(
     }
 }
 
+/// The slug of the non-finished build whose worktree contains `cwd` (the worktree root or any
+/// subdirectory of it). `None` when `cwd` cannot be canonicalized or no build matches.
+fn build_slug_for_cwd(board: &Board, cwd: &Path) -> Result<Option<String>> {
+    let builds = board.list_builds(false)?;
+    Ok(slug_for_cwd(
+        builds
+            .iter()
+            .map(|b| (b.slug.as_str(), Path::new(&b.worktree_path))),
+        cwd,
+    ))
+}
+
+/// [`build_slug_for_cwd`] over `(slug, worktree_path)` pairs. Both sides are canonicalized, so
+/// symlinks resolve and `foo` never matches `foo-bar` (component-wise prefix). Worktrees that
+/// do not exist are skipped; with nested matches the deepest worktree wins.
+fn slug_for_cwd<'a>(
+    builds: impl IntoIterator<Item = (&'a str, &'a Path)>,
+    cwd: &Path,
+) -> Option<String> {
+    let cwd = fs::canonicalize(cwd).ok()?;
+    builds
+        .into_iter()
+        .filter_map(|(slug, wt)| {
+            let wt = fs::canonicalize(wt).ok()?;
+            cwd.starts_with(&wt)
+                .then(|| (wt.components().count(), slug))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, slug)| slug.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::resolve_actor;
+
+    mod slug_for_cwd {
+        use super::super::slug_for_cwd;
+        use std::fs;
+        use std::path::Path;
+
+        #[test]
+        fn matches_worktree_root_and_subdirectories_only() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let root = tmp.path();
+            let wt = root.join("wt");
+            let sibling = root.join("wt-other");
+            fs::create_dir_all(wt.join("sub/deeper")).unwrap();
+            fs::create_dir_all(&sibling).unwrap();
+            let builds = [("a", wt.as_path())];
+
+            assert_eq!(slug_for_cwd(builds, &wt).as_deref(), Some("a"));
+            assert_eq!(
+                slug_for_cwd(builds, &wt.join("sub/deeper")).as_deref(),
+                Some("a")
+            );
+            assert_eq!(slug_for_cwd(builds, root), None);
+            assert_eq!(
+                slug_for_cwd(builds, &sibling),
+                None,
+                "prefix is per component"
+            );
+        }
+
+        #[test]
+        fn skips_missing_worktrees_and_missing_cwd_and_prefers_the_deepest() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let root = tmp.path();
+            let outer = root.join("outer");
+            let inner = outer.join("inner");
+            fs::create_dir_all(inner.join("sub")).unwrap();
+            let gone = root.join("gone");
+
+            let builds: [(&str, &Path); 3] = [
+                ("outer", outer.as_path()),
+                ("inner", inner.as_path()),
+                ("gone", gone.as_path()),
+            ];
+            assert_eq!(
+                slug_for_cwd(builds, &inner.join("sub")).as_deref(),
+                Some("inner")
+            );
+            assert_eq!(slug_for_cwd(builds, &outer).as_deref(), Some("outer"));
+            assert_eq!(slug_for_cwd(builds, &gone), None, "cwd that does not exist");
+            assert_eq!(slug_for_cwd([("gone", gone.as_path())], root), None);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn resolves_symlinked_cwd() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let wt = tmp.path().join("wt");
+            fs::create_dir_all(&wt).unwrap();
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&wt, &link).unwrap();
+            assert_eq!(
+                slug_for_cwd([("a", wt.as_path())], &link).as_deref(),
+                Some("a")
+            );
+        }
+    }
 
     #[test]
     fn resolve_actor_defaults_to_user_without_turn_markers() {

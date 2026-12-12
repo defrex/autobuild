@@ -194,7 +194,7 @@ Bare `ab runner clear --all` also clears every per-build override.
 ## Verification and Merge
 
 ```sh
-ab verify
+ab verify   # build from --build, AB_BUILD, or the build worktree you are in
 ab merge approve <slug>
 ab merge approve <slug> --waive-verify "<reason>"
 ab merge approve <slug> --allow-active-children
