@@ -54,11 +54,22 @@ impl Harness {
         Board::open(&self.db).unwrap()
     }
 
+    /// Posts a message and returns the id of *its* journal row (not the journal head, which a
+    /// worker may already have moved past with a notice of its own).
     fn post(&self, channel: &str, body: &str) -> i64 {
-        self.board()
+        let mut board = self.board();
+        let msg = board
             .post_message(channel, None, "user", body, &[])
             .unwrap();
-        self.board().latest_event_id().unwrap()
+        board
+            .conn()
+            .query_row(
+                "SELECT id FROM board_events WHERE source = 'message'
+                 AND json_extract(payload_json, '$.message_id') = ?1",
+                params![msg.id],
+                |r| r.get(0),
+            )
+            .unwrap()
     }
 
     fn spawn(
@@ -467,14 +478,42 @@ fn mock_timing() -> HookTiming {
         retry_max: Duration::from_secs(300),
         notice_after: Duration::from_secs(300),
         notice_min_attempts: 3,
+        wait_slice: Duration::from_millis(1),
         ..HookTiming::fast()
     }
 }
 
-/// Advances the mock clock and gives the worker real time to observe it.
-fn advance(clock: &MockClock, d: Duration) {
+/// Waits until a worker that is failing on its head event has caught up with the mock clock.
+///
+/// Precondition: the worker is in its backoff loop (it parks in `StopToken::wait` between
+/// retries) and nothing else holds the board's writer lock. Elsewhere one park can be many
+/// `wait` calls (`wait_real`, DB backoff), so the count proves nothing.
+///
+/// Call it after changing the clock. The first park counted after the snapshot may belong to an
+/// iteration that read the old time; the second follows a whole iteration that read the new time
+/// and finished everything then due (notice write, retry spawn, failure record) before parking.
+fn settle(stop: &StopToken) {
+    let c0 = stop.wait_calls();
+    let end = Instant::now() + Duration::from_secs(5);
+    while stop.wait_calls() < c0 + 2 {
+        assert!(Instant::now() < end, "timed out waiting for: worker parked");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Waits until a resumed worker has rehydrated its persisted failing cursor: `rehydrate` is the
+/// worker's first `now_utc` read, so a read beyond `seen` (sampled before the spawn) means it ran.
+/// Only for a cursor with `failing_since` set; otherwise `rehydrate` returns before reading.
+fn rehydrated(clock: &MockClock, seen: usize) {
+    wait_until("worker rehydrated", Duration::from_secs(5), || {
+        clock.utc_reads() > seen
+    });
+}
+
+/// Advances the mock clock and waits for the worker to act on it (see [`settle`]).
+fn advance(clock: &MockClock, stop: &StopToken, d: Duration) {
     clock.advance(d);
-    thread::sleep(Duration::from_millis(150));
+    settle(stop);
 }
 
 #[test]
@@ -491,11 +530,16 @@ fn restart_during_backoff_resumes_the_persisted_timing() {
     );
     hx.post("general", "head");
     let cfg = hook("echo x >> spawns; exit 1", Some(&["message.general"]));
+    let seen = clock.utc_reads();
     let (stop, h) = hx.spawn("h", cfg, mock_timing(), clock.clone());
-    advance(&clock, Duration::from_secs(39));
+    // Every clock change below must come after rehydration, or it would be read as persisted
+    // history (a jump before it makes the episode 1 h old and due now).
+    rehydrated(&clock, seen);
+    settle(&stop);
+    advance(&clock, &stop, Duration::from_secs(39));
     // A wall-clock jump after rehydration does not move the retry (monotonic only).
     clock.jump_utc(chrono::Duration::hours(1));
-    thread::sleep(Duration::from_millis(100));
+    settle(&stop);
     assert_eq!(line_count(&hx.path("spawns")), 0, "no spawn before 40 s");
     clock.advance(Duration::from_secs(1));
     wait_until("spawn at 40 s", Duration::from_secs(5), || {
@@ -504,12 +548,12 @@ fn restart_during_backoff_resumes_the_persisted_timing() {
     wait_until("attempt recorded", Duration::from_secs(5), || {
         hx.cursor("h").unwrap().attempts == 5
     });
-    // Episode is now 2:40. Walk to 4:59: retries happen, no notice yet.
+    // Episode is now 2:40. Walk to 4:59: retries happen at 56, 88 and 152 s (the next is at
+    // 280 s), no notice yet.
     for _ in 0..139 {
-        clock.advance(Duration::from_secs(1));
-        thread::sleep(Duration::from_millis(2));
+        advance(&clock, &stop, Duration::from_secs(1));
     }
-    thread::sleep(Duration::from_millis(200));
+    assert_eq!(hx.cursor("h").unwrap().attempts, 8);
     assert!(
         hx.escalation_notices("h").is_empty(),
         "no notice before 5 min"
@@ -518,7 +562,7 @@ fn restart_during_backoff_resumes_the_persisted_timing() {
     wait_until("notice at 5 min", Duration::from_secs(5), || {
         hx.escalation_notices("h").len() == 1
     });
-    advance(&clock, Duration::from_secs(600));
+    advance(&clock, &stop, Duration::from_secs(600));
     assert_eq!(hx.escalation_notices("h").len(), 1, "only once");
     stop_and_join(&stop, h);
 }
@@ -541,11 +585,10 @@ fn restart_with_a_future_failing_since_restarts_the_episode() {
     wait_until("immediate retry", Duration::from_secs(5), || {
         line_count(&hx.path("spawns")) == 1
     });
+    settle(&stop);
     for _ in 0..299 {
-        clock.advance(Duration::from_secs(1));
-        thread::sleep(Duration::from_millis(1));
+        advance(&clock, &stop, Duration::from_secs(1));
     }
-    thread::sleep(Duration::from_millis(200));
     assert!(hx.escalation_notices("h").is_empty(), "no early notice");
     clock.advance(Duration::from_secs(1));
     wait_until("notice", Duration::from_secs(5), || {

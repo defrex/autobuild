@@ -37,6 +37,7 @@ struct StopInner {
     state: Mutex<StopState>,
     cv: Condvar,
     busy_calls: AtomicUsize,
+    wait_calls: AtomicUsize,
 }
 
 /// Cooperative stop for one hook thread: a flag (checked lock-free by the busy handler), a
@@ -86,6 +87,7 @@ impl StopToken {
 
     /// Waits up to `d`; returns `true` when a stop is (or becomes) requested.
     pub fn wait(&self, d: Duration) -> bool {
+        self.0.wait_calls.fetch_add(1, Ordering::SeqCst);
         let st = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         if st.stopped {
             return true;
@@ -101,6 +103,11 @@ impl StopToken {
     /// Number of busy-handler invocations on connections using this token (tests).
     pub fn busy_calls(&self) -> usize {
         self.0.busy_calls.load(Ordering::SeqCst)
+    }
+
+    /// Number of `wait` entries on this token (tests).
+    pub fn wait_calls(&self) -> usize {
+        self.0.wait_calls.load(Ordering::SeqCst)
     }
 
     fn note_busy_call(&self) {
@@ -135,6 +142,7 @@ pub struct MockClock {
     base_instant: Instant,
     base_utc: DateTime<Utc>,
     state: Mutex<(Duration, chrono::Duration)>,
+    utc_reads: AtomicUsize,
 }
 
 impl MockClock {
@@ -147,6 +155,7 @@ impl MockClock {
             base_instant: Instant::now(),
             base_utc: utc,
             state: Mutex::new((Duration::ZERO, chrono::Duration::zero())),
+            utc_reads: AtomicUsize::new(0),
         }
     }
 
@@ -158,6 +167,12 @@ impl MockClock {
 
     pub fn jump_utc(&self, d: chrono::Duration) {
         self.state.lock().unwrap().1 += d;
+    }
+
+    /// Number of `now_utc` reads (tests). Counted after the read, so observing a new count
+    /// happens-after the sampled value.
+    pub fn utc_reads(&self) -> usize {
+        self.utc_reads.load(Ordering::SeqCst)
     }
 }
 
@@ -173,7 +188,9 @@ impl Clock for MockClock {
     }
 
     fn now_utc(&self) -> DateTime<Utc> {
-        self.base_utc + self.state.lock().unwrap().1
+        let utc = self.base_utc + self.state.lock().unwrap().1;
+        self.utc_reads.fetch_add(1, Ordering::SeqCst);
+        utc
     }
 }
 
