@@ -269,6 +269,8 @@ pub(crate) struct Ctx<'a> {
     /// The effective config, when both layers loaded cleanly.
     pub config: Option<Config>,
     pub board_present: bool,
+    /// The layout resolution every check runs against (docs/design/setup.md §1).
+    pub layout: &'a LayoutResolution,
 }
 
 /// Runs every check against `root` (the main checkout). Never fails and never writes.
@@ -284,6 +286,7 @@ pub fn run(root: &Path, env: &DoctorEnv) -> DoctorRun {
         env,
         config: cfg.config,
         board_present,
+        layout: &layout,
     };
     checks.extend(git::setup_checks(&ctx, config_has_other_1x));
     checks.extend(cfg.checks);

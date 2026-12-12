@@ -64,13 +64,18 @@ ab doctor
 ab up
 ```
 
-- `ab init` creates `.autobuild/board.db` and a starter `autobuild.toml`, vendors the Autobuild skills into `.agents/skills/ab-*`, records their pristine baseline, and links `.claude/skills/ab-*` when Claude is in use.
+- `ab init` sets up a **personal** setup by default: `.autobuild/board.db`, a starter `.autobuild/autobuild.toml` and the Autobuild skills in `.autobuild/skills/ab-*` with their pristine baseline, all Git-ignored and yours alone.
+  It needs Git: it first makes sure `/.autobuild/` is excluded (adding it to `.git/info/exclude` when nothing ignores it yet), and refuses with no changes when it cannot, or when those destinations are tracked or are symlinks.
+  It never touches `.gitignore`, `AGENTS.md`/`CLAUDE.md`, `.agents/`, `.claude/` or the Git index.
+- `ab init --shared` chooses the **shared**, committed setup instead: a starter `autobuild.toml`, skills in `.agents/skills/ab-*`, and `.claude/skills/ab-*` links when Claude is in use.
+  A checkout that already has `autobuild.toml` or vendored `.agents/skills` stays shared with plain `ab init`; a personal setup cannot be shared yet.
+- Re-running `ab init` repairs the selected setup and preserves your config and skill edits.
   It never fails on a broken or 1.x config, and it ends with the `ab doctor` report.
   From a coding agent (or with `--no-agent` / `--json`) it stops there; in a human terminal it launches a setup agent (`claude`, `codex` or `agy`) to finish the setup with you.
-- `ab doctor` is a read-only health report: fix what it flags (empty `[verify].commands`, missing runner CLIs, adapter credentials, 1.x leftovers) and re-run it until it exits `0`.
-  Re-run `ab init` after config changes so the `.claude/skills` links follow the configured runners.
+- `ab doctor` is a read-only health report: its `layout:` block names the selected setup's files; fix what it flags (empty `[verify].commands`, missing runner CLIs, adapter credentials, 1.x leftovers) and re-run it until it exits `0`.
+  In a shared setup, re-run `ab init` after config changes so the `.claude/skills` links follow the configured runners.
 - `ab up` starts the supervisor and the terminal UI; talk to the Director in `#general`.
-- Commit `autobuild.toml`; committing `.agents/skills/` and `.claude/skills/` is recommended so the team shares the same skills.
+- Commit only shared files: `autobuild.toml`, and (recommended, so the team shares the same skills) `.agents/skills/` and `.claude/skills/`. Never commit `.autobuild/`.
 
 ## Repository Customizations
 

@@ -162,6 +162,22 @@ fn select_setup_cli_follows_the_fixed_order_and_preference() {
     );
 }
 
+fn git_init(root: &Path) {
+    let out = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+fn shared() -> InitOptions {
+    InitOptions {
+        shared: true,
+        ..Default::default()
+    }
+}
+
 fn report(state_check: Option<Check>, extra: Vec<Check>) -> DoctorReport {
     let mut checks = vec![Check::new(
         Category::Config,
@@ -189,7 +205,7 @@ fn setup_prompt_carries_the_report_and_guide_pointers() {
     let root = Path::new("/repo/root");
     let partial = report(None, vec![]);
     assert_eq!(partial.state, RepoState::Partial);
-    let prompt = setup_prompt(root, &partial);
+    let prompt = setup_prompt(root, &partial, false);
     assert!(prompt.contains("`/repo/root`"), "{prompt}");
     assert!(prompt.contains(GUIDE_POINTER));
     assert!(!prompt.contains("migrate-1x.md"), "{prompt}");
@@ -198,7 +214,7 @@ fn setup_prompt_carries_the_report_and_guide_pointers() {
     assert!(prompt.contains("re-run `ab init`"));
 
     let legacy = report(Some(legacy_check()), vec![]);
-    let prompt = setup_prompt(root, &legacy);
+    let prompt = setup_prompt(root, &legacy, false);
     assert!(prompt.contains(MIGRATE_1X_POINTER), "{prompt}");
     assert!(prompt.contains(GUIDE_POINTER));
     assert!(!prompt.contains("still the 1.x guide"));
@@ -214,7 +230,7 @@ fn setup_prompt_carries_the_report_and_guide_pointers() {
         "1.x ab-guide",
     )
     .legacy();
-    let prompt = setup_prompt(root, &report(Some(guide_1x), vec![]));
+    let prompt = setup_prompt(root, &report(Some(guide_1x), vec![]), false);
     assert!(prompt.contains("still the 1.x guide"), "{prompt}");
 }
 
@@ -225,7 +241,7 @@ fn setup_prompt_truncates_a_huge_report() {
         None,
         vec![Check::new(Category::Git, "git.big", Status::Warn, "big").detail(big)],
     );
-    let prompt = setup_prompt(Path::new("/r"), &huge);
+    let prompt = setup_prompt(Path::new("/r"), &huge, false);
     assert!(prompt.len() < SETUP_PROMPT_REPORT_MAX_BYTES + 4096);
     assert!(prompt.contains("report truncated; run `ab doctor`"));
 }
@@ -316,7 +332,7 @@ fn run_mechanical_writes_the_starter_config_next_to_a_1x_local_toml() {
     fs::create_dir_all(root.join(".autobuild")).unwrap();
     fs::write(root.join(".autobuild/local.toml"), "capacity = 2\n").unwrap();
 
-    let res = run_mechanical(root, &InitOptions::default()).unwrap();
+    let res = run_mechanical(root, &shared()).unwrap();
     assert!(res.config_created);
     assert!(root.join("autobuild.toml").is_file());
     let err = res.config_error.expect("local.toml fails");
@@ -403,6 +419,7 @@ fn run_mechanical_refuses_a_dual_primary_conflict_before_any_write() {
 fn run_mechanical_never_shadows_a_personal_primary() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
+    git_init(root);
     fs::create_dir_all(root.join(".autobuild")).unwrap();
     fs::write(
         root.join(".autobuild/autobuild.toml"),
@@ -532,6 +549,7 @@ fn personal_claude_checkout(root: &Path) {
 fn personal_init_installs_personal_tree_and_never_touches_discovery() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
+    git_init(root);
     personal_claude_checkout(root);
     let claude_before = tree(&root.join(".claude"));
 
@@ -617,7 +635,7 @@ fn setup_prompt_names_the_personal_layout_paths() {
     fs::create_dir_all(root.join(".autobuild")).unwrap();
     fs::write(root.join(".autobuild/autobuild.toml"), "").unwrap();
 
-    let prompt = setup_prompt(root, &with_layout(report(None, vec![]), root));
+    let prompt = setup_prompt(root, &with_layout(report(None, vec![]), root), false);
     assert!(
         prompt.starts_with(&format!(
             "You are helping the user set up Autobuild 2.0 in `{}`.\n\n## Autobuild Setup\n- Layout: `personal`",
@@ -642,7 +660,7 @@ fn setup_prompt_names_the_personal_layout_paths() {
     assert!(!prompt.contains(".agents/skills"), "{prompt}");
 
     let legacy = with_layout(report(Some(legacy_check()), vec![]), root);
-    let prompt = setup_prompt(root, &legacy);
+    let prompt = setup_prompt(root, &legacy, false);
     assert!(
         prompt.contains("Read `.autobuild/skills/ab-guide/references/migrate-1x.md` first"),
         "{prompt}"
@@ -658,9 +676,18 @@ fn setup_prompt_for_shared_only_adds_the_setup_section() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     fs::write(root.join("autobuild.toml"), "").unwrap();
-    let without = setup_prompt(root, &report(None, vec![]));
-    let with = setup_prompt(root, &with_layout(report(None, vec![]), root));
-    assert_eq!(with, without);
+    let without = setup_prompt(root, &report(None, vec![]), false);
+    let with = setup_prompt(root, &with_layout(report(None, vec![]), root), false);
+    // Only the report differs: it renders the attached layout.
+    let head = |p: &str| {
+        p.split("Current `ab doctor` report:")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(head(&with), head(&without));
+    assert!(with.contains("layout: shared (shared primary)\n"), "{with}");
+    assert!(!without.contains("layout: shared"), "{without}");
     assert!(with.contains("- Layout: `shared`"));
     assert!(with.contains("Propose and explain each `autobuild.toml` change"));
     assert!(with.contains(
@@ -676,4 +703,221 @@ fn setup_prompt_for_shared_only_adds_the_setup_section() {
         "You are helping the user set up Autobuild 2.0 in `{}`.\n\nRead `{GUIDE_POINTER}`",
         root.display()
     )));
+}
+
+#[test]
+fn target_layout_covers_every_basis_and_flag() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let res = |basis: LayoutBasis| {
+        let mut r = crate::config::resolve_layout(root);
+        r.basis = basis;
+        r
+    };
+    let kind =
+        |basis: LayoutBasis, shared: bool| target_layout(&res(basis), shared).map(|l| l.kind());
+    let repair = LayoutBasis::SharedRepair {
+        indicators: vec![".agents/skills/ab-guide".into()],
+    };
+    assert_eq!(kind(LayoutBasis::Fresh, false), Ok(LayoutKind::Personal));
+    assert_eq!(kind(LayoutBasis::Fresh, true), Ok(LayoutKind::Shared));
+    assert_eq!(
+        kind(LayoutBasis::PersonalPrimary, false),
+        Ok(LayoutKind::Personal)
+    );
+    assert!(matches!(
+        kind(LayoutBasis::PersonalPrimary, true),
+        Err(InitRefusal::PromotionUnsupported { .. })
+    ));
+    for shared in [false, true] {
+        assert_eq!(
+            kind(LayoutBasis::SharedPrimary, shared),
+            Ok(LayoutKind::Shared)
+        );
+        assert_eq!(kind(repair.clone(), shared), Ok(LayoutKind::Shared));
+        assert!(matches!(
+            kind(LayoutBasis::Conflict, shared),
+            Err(InitRefusal::Conflict(_))
+        ));
+    }
+}
+
+#[test]
+fn refusal_remedies_name_the_fix() {
+    let dir = InitRefusal::UnsafePath {
+        path: ".autobuild/skills".into(),
+        fault: ".autobuild/skills is a symlink".into(),
+        expect_file: false,
+    };
+    assert!(
+        dir.remedy().contains("with a real directory"),
+        "{}",
+        dir.remedy()
+    );
+    let file = InitRefusal::UnsafePath {
+        path: ".autobuild/board.db".into(),
+        fault: ".autobuild/board.db is a symlink".into(),
+        expect_file: true,
+    };
+    assert!(file.remedy().contains("remove .autobuild/board.db"));
+    assert!(file.remedy().contains("regular file"));
+    assert!(!file.remedy().contains("directory"));
+
+    let named = InitRefusal::NotIgnored {
+        paths: vec![".autobuild/autobuild.toml".into()],
+        rule: Some(".gitignore:1:!/.autobuild".into()),
+    };
+    assert!(named.remedy().contains("`.gitignore:1:!/.autobuild`"));
+    assert!(
+        named
+            .message()
+            .contains("decided by `.gitignore:1:!/.autobuild`")
+    );
+    let unnamed = InitRefusal::NotIgnored {
+        paths: vec![".autobuild/autobuild.toml".into()],
+        rule: None,
+    };
+    assert!(!unnamed.remedy().contains("``") && !unnamed.remedy().contains("None"));
+    assert!(
+        unnamed.remedy().contains("`!` rule"),
+        "{}",
+        unnamed.remedy()
+    );
+    let not_git = InitRefusal::NotAWorkTree { root: "/s".into() };
+    assert!(not_git.remedy().contains("git init") && not_git.remedy().contains("--shared"));
+    let tracked = InitRefusal::TrackedDestination {
+        paths: vec![".autobuild/board.db".into()],
+    };
+    assert!(
+        tracked
+            .remedy()
+            .contains("git rm --cached -r .autobuild/board.db")
+    );
+}
+
+#[test]
+fn personal_init_refuses_outside_a_git_work_tree_without_writing() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let err = run_mechanical(root, &InitOptions::default()).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<InitRefusal>(),
+        Some(InitRefusal::NotAWorkTree { .. })
+    ));
+    assert!(tree(root).is_empty(), "{:?}", tree(root));
+    // `--shared` keeps working for a non-Git scratch board (ADR 012 §3).
+    let res = run_mechanical(root, &shared()).unwrap();
+    assert!(root.join("autobuild.toml").is_file());
+    assert_eq!(res.layout.kind, Some(LayoutKind::Shared));
+}
+
+fn personal_setup_prompt_report(root: &Path) -> DoctorReport {
+    fs::create_dir_all(root.join(".autobuild")).unwrap();
+    fs::write(root.join(".autobuild/autobuild.toml"), "").unwrap();
+    with_layout(report(None, vec![]), root)
+}
+
+#[test]
+fn setup_prompt_personal_names_boundary_verify_and_local_defaults() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let prompt = setup_prompt(root, &personal_setup_prompt_report(root), false);
+    assert!(
+        prompt.contains("- Personal setup: edit only `.autobuild/autobuild.toml`, `.autobuild/local.toml` and `.autobuild/skills/`."),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Never stage, commit or change the Git index."));
+    assert!(prompt.contains("`.gitignore`, `AGENTS.md`/`CLAUDE.md`, `.agents/` or `.claude/`"));
+    assert!(prompt.contains("existing build, lint and test commands"));
+    assert!(prompt.contains("don't add tooling"));
+    assert!(prompt.contains("Keep the local ticket source and local forge"));
+
+    // Shared prompts carry the verify and local-default lines, never the personal boundary.
+    let shared_tmp = TempDir::new().unwrap();
+    let shared_root = shared_tmp.path();
+    fs::write(shared_root.join("autobuild.toml"), "").unwrap();
+    let prompt = setup_prompt(
+        shared_root,
+        &with_layout(report(None, vec![]), shared_root),
+        false,
+    );
+    assert!(prompt.contains("Keep the local ticket source and local forge"));
+    assert!(prompt.contains("don't add tooling"));
+    assert!(!prompt.contains("Personal setup"), "{prompt}");
+}
+
+#[test]
+fn setup_prompt_repair_line_follows_pre_init_basis() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    // After a fresh init the report's layout has a present primary; the prompt still follows
+    // `repair`.
+    let report = personal_setup_prompt_report(root);
+    assert!(report.layout.as_ref().unwrap().primary_present);
+    let line = "This is a repair of an existing setup: preserve its settings and skill customizations (`## Repository Customizations`).";
+    assert!(!setup_prompt(root, &report, false).contains(line));
+    assert!(setup_prompt(root, &report, true).contains(line));
+}
+
+#[test]
+fn run_mechanical_sets_repair_from_pre_init_basis() {
+    let fresh = TempDir::new().unwrap();
+    git_init(fresh.path());
+    let res = run_mechanical(fresh.path(), &InitOptions::default()).unwrap();
+    assert!(!res.repair);
+    assert!(res.config_created);
+    let res = run_mechanical(fresh.path(), &InitOptions::default()).unwrap();
+    assert!(res.repair);
+    assert!(!res.config_created);
+
+    let repair = TempDir::new().unwrap();
+    fs::create_dir_all(repair.path().join(".agents/skills/ab-guide")).unwrap();
+    let res = run_mechanical(repair.path(), &InitOptions::default()).unwrap();
+    assert!(res.repair);
+    assert_eq!(res.layout.basis, LayoutBasis::SharedPrimary);
+
+    let fresh_shared = TempDir::new().unwrap();
+    let res = run_mechanical(fresh_shared.path(), &shared()).unwrap();
+    assert!(!res.repair);
+}
+
+#[test]
+fn init_response_layout_is_the_post_write_resolution() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    git_init(root);
+    let res = run_mechanical(root, &InitOptions::default()).unwrap();
+    assert_eq!(res.layout.kind, Some(LayoutKind::Personal));
+    assert_eq!(res.layout.basis, LayoutBasis::PersonalPrimary);
+    assert!(res.layout.primary_present);
+    assert_eq!(
+        res.layout.primary.as_deref(),
+        Some(root.join(".autobuild/autobuild.toml").as_path())
+    );
+    assert_eq!(
+        res.layout.skills_dir.as_deref(),
+        Some(root.join(".autobuild/skills").as_path())
+    );
+    assert_eq!(
+        res.layout.guide.as_deref(),
+        Some(root.join(".autobuild/skills/ab-guide/SKILL.md").as_path())
+    );
+    assert_eq!(res.git_excludes_added, vec!["/.autobuild/".to_string()]);
+    let starter = fs::read_to_string(root.join(".autobuild/autobuild.toml")).unwrap();
+    assert!(starter.contains("Personal setup: Git ignores this file"));
+    assert!(!root.join("autobuild.toml").exists() && !root.join(".agents").exists());
+    let json = serde_json::to_value(&res).unwrap();
+    assert_eq!(json["layout"]["kind"], "personal");
+    assert_eq!(json["repair"], false);
+
+    // The library entry point reports it too.
+    let svc_tmp = TempDir::new().unwrap();
+    let svc = crate::service::Service::for_repo(svc_tmp.path().to_path_buf(), "user".into(), None)
+        .unwrap();
+    let res = svc.init_with(&shared()).unwrap();
+    assert_eq!(res.layout.basis, LayoutBasis::SharedPrimary);
+    assert_eq!(
+        res.layout.skills_dir.as_deref(),
+        Some(svc_tmp.path().join(".agents/skills").as_path())
+    );
 }

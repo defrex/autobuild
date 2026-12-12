@@ -1,5 +1,7 @@
-//! `skills` checks: installation, baseline drift, `ab skills upgrade --check` rules, leftover 1.x
-//! skills, 1.x `ab-guide` content, and `.claude/skills/ab-*` link health.
+//! `skills` checks against the selected layout's tree (`.autobuild/skills` personal,
+//! `.agents/skills` shared): installation, baseline drift, `ab skills upgrade --check` rules,
+//! leftover 1.x skills, 1.x `ab-guide` content, and (shared only) `.claude/skills/ab-*` link
+//! health. On a dual-primary conflict every check is `skipped`.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -8,15 +10,41 @@ use std::path::Path;
 use super::{Category, Check, Ctx, Status};
 use crate::skill_upgrade;
 use crate::skills::{
-    LIVE_SKILLS_DIR, SkillDistribution, SkillTree, claude_skill_link_target,
-    claude_skills_aliases_agents_skills, detect_legacy_1x_guide, detect_legacy_1x_skills,
+    LIVE_SKILLS_DIR, SkillDistribution, claude_skill_link_target,
+    claude_skills_aliases_agents_skills, detect_legacy_1x_guide_in, detect_legacy_1x_skills_in,
     distributed_skill_names,
 };
 
 const CAT: Category = Category::Skills;
 
+/// Every `skills.*` check id, in report order (emitted `skipped` on a conflict).
+const CONFLICT_SKIPPED: &[&str] = &[
+    "skills.installed",
+    "skills.drift",
+    "skills.check",
+    "skills.legacy_1x",
+    "skills.ab_guide_1x",
+    "skills.claude_links",
+];
+
 pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
     let root = ctx.root;
+    let Ok(layout) = ctx.layout.layout() else {
+        return CONFLICT_SKIPPED
+            .iter()
+            .map(|id| {
+                Check::new(
+                    CAT,
+                    *id,
+                    Status::Skipped,
+                    "resolve the dual-primary conflict first",
+                )
+            })
+            .collect();
+    };
+    let tree = layout.skill_tree();
+    let live_rel = tree.live_rel();
+    let live = tree.live_dir();
     let mut checks = Vec::new();
     let dist = SkillDistribution::embedded();
 
@@ -24,7 +52,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
     let names = distributed_skill_names();
     let missing: Vec<String> = names
         .iter()
-        .filter(|name| fs::symlink_metadata(root.join(LIVE_SKILLS_DIR).join(name)).is_err())
+        .filter(|name| fs::symlink_metadata(live.join(name)).is_err())
         .cloned()
         .collect();
     let none_installed = missing.len() == names.len();
@@ -34,7 +62,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
             "skills.installed",
             Status::Ok,
             format!(
-                "all {} Autobuild skills are vendored in {LIVE_SKILLS_DIR}/",
+                "all {} Autobuild skills are vendored in {live_rel}/",
                 names.len()
             ),
         )
@@ -44,7 +72,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
             "skills.installed",
             Status::Error,
             if none_installed {
-                "no Autobuild skills are vendored".to_string()
+                format!("no Autobuild skills are vendored in {live_rel}/")
             } else {
                 format!(
                     "{} of {} Autobuild skills are missing",
@@ -56,7 +84,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
         .detail(
             missing
                 .iter()
-                .map(|m| format!("{LIVE_SKILLS_DIR}/{m}"))
+                .map(|m| format!("{live_rel}/{m}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
         )
@@ -78,7 +106,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
             "no Autobuild skills are vendored",
         )
     } else {
-        match skill_upgrade::pending_upgrade(&SkillTree::shared(root), &dist) {
+        match skill_upgrade::pending_upgrade(&tree, &dist) {
             Ok(drift) if drift.is_empty() => Check::new(
                 CAT,
                 "skills.drift",
@@ -114,7 +142,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
     });
 
     // Shared by checks 3 and 5: the `skills.check` rules cannot see a 1.x guide.
-    let guide_1x = detect_legacy_1x_guide(root);
+    let guide_1x = detect_legacy_1x_guide_in(&tree);
 
     // 3. `ab skills upgrade --check` rules other than `baseline` (covered by drift above).
     checks.push(if none_installed {
@@ -125,7 +153,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
             "no Autobuild skills are vendored",
         )
     } else {
-        match skill_upgrade::check(&SkillTree::shared(root), &dist, Some(root)) {
+        match skill_upgrade::check(&tree, &dist, Some(root)) {
             Ok(report) => {
                 let violations: Vec<String> = report
                     .violations
@@ -173,7 +201,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
     });
 
     // 4. Leftover 1.x skills.
-    match detect_legacy_1x_skills(root) {
+    match detect_legacy_1x_skills_in(&tree) {
         Ok(found) if found.is_empty() => {}
         Ok(found) => checks.push(
             Check::new(
@@ -226,7 +254,10 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
         ),
     }
 
-    // 6. `.claude/skills/ab-*` links.
+    // 6. `.claude/skills/ab-*` links: shared only (never part of a personal setup).
+    if !layout.claude_links() {
+        return checks;
+    }
     let claude_present = fs::symlink_metadata(root.join(".claude")).is_ok();
     let uses_claude = ctx.config.as_ref().is_some_and(|c| c.uses_claude_runner());
     if claude_present || uses_claude {

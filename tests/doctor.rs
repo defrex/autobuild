@@ -104,11 +104,11 @@ impl Env {
         fs::write(self.root().join("autobuild.toml"), body).unwrap();
     }
 
-    /// `ab init`, then a config whose every runner resolves to fakes on the bin dir.
+    /// `ab init --shared`, then a config whose every runner resolves to fakes on the bin dir.
     fn init_healthy(&self) {
         self.fake_bin("claude", "exit 0");
         self.fake_bin("codex", "exit 0");
-        let out = self.ab(&["init"]);
+        let out = self.ab(&["init", "--shared"]);
         assert!(
             out.status.success(),
             "ab init: {}",
@@ -527,6 +527,35 @@ fn personal_primary_and_dual_primary_conflict_report_the_layout() {
     assert_eq!(status(&json, "config.effective"), "skipped");
     support::assert_tree_unchanged(env.root(), &before, "ab doctor (conflict)");
 
+    // Text names both candidates; every `skills.*` check is skipped, not run against a guess.
+    let text = stdout(&env.ab(&["doctor"]));
+    assert!(
+        text.contains("\nlayout: conflict (never merged)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("  personal: {} (present)\n", personal.display())),
+        "{text}"
+    );
+    assert!(text.contains(&format!(
+        "  shared:   {} (present)\n",
+        env.root().join("autobuild.toml").display()
+    )));
+    for id in [
+        "skills.installed",
+        "skills.drift",
+        "skills.check",
+        "skills.legacy_1x",
+        "skills.ab_guide_1x",
+        "skills.claude_links",
+    ] {
+        assert_eq!(status(&json, id), "skipped", "{id}: {json:#}");
+        assert_eq!(
+            check(&json, id)["summary"],
+            "resolve the dual-primary conflict first"
+        );
+    }
+
     // Every other command refuses the conflict.
     let out = env.ab(&["status"]);
     assert!(!out.status.success());
@@ -895,4 +924,199 @@ fn removed_1x_commands_print_their_replacement() {
     let out = env.ab(&["frobnicate"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr(&out).contains("unrecognized subcommand"));
+}
+
+/// `ab init` on a fresh Rust checkout with stub runners: a healthy personal setup without shared
+/// links, discovery files or Git changes; doctor reads it without writing.
+fn init_personal_healthy(env: &Env) {
+    env.fake_bin("claude", "exit 0");
+    env.fake_bin("codex", "exit 0");
+    fs::write(
+        env.root().join("Cargo.toml"),
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    run_git(env.root(), &["add", "Cargo.toml"]);
+    run_git(env.root(), &["commit", "-q", "-m", "cargo"]);
+    let out = env.ab(&["init", "--no-agent"]);
+    assert!(out.status.success(), "ab init: {}", stderr(&out));
+}
+
+/// Check ids of a healthy shared repository (`Env::init_healthy`); personal drops only
+/// `skills.claude_links`.
+const HEALTHY_SHARED_IDS: &[&str] = &[
+    "setup.board",
+    "config.autobuild_toml",
+    "config.local_toml",
+    "config.effective",
+    "config.verify_commands",
+    "skills.installed",
+    "skills.drift",
+    "skills.check",
+    "skills.claude_links",
+    "runners.cli:claude",
+    "runners.cli:codex",
+    "tickets.validate",
+    "forge.validate",
+    "git.base_branch",
+    "git.state_ignored",
+];
+
+fn ids(json: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = checks(json)
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn healthy_personal_setup_without_shared_links() {
+    let env = Env::new();
+    fs::create_dir_all(env.root().join(".claude")).unwrap();
+    init_personal_healthy(&env);
+    let before = support::snapshot_tree(env.root());
+    let git_before = support::git_state(env.root());
+    let (code, json, out) = env.doctor_json();
+    assert_eq!(code, Some(0), "{json:#}\nstderr: {}", stderr(&out));
+    assert_eq!(json["state"], "healthy", "{json:#}");
+    assert_eq!(json["layout"]["kind"], "personal");
+    let installed = check(&json, "skills.installed");
+    assert_eq!(installed["status"], "ok");
+    assert!(
+        installed["summary"]
+            .as_str()
+            .unwrap()
+            .contains(".autobuild/skills/"),
+        "{installed}"
+    );
+    assert!(!has_check(&json, "skills.claude_links"), "{json:#}");
+    for id in ["skills.drift", "skills.check", "git.state_ignored"] {
+        assert_eq!(status(&json, id), "ok", "{id}: {json:#}");
+    }
+    assert!(!env.root().join(".claude/skills").exists());
+    assert!(!env.root().join(".agents").exists());
+    assert!(!env.root().join("autobuild.toml").exists());
+
+    let text = stdout(&env.ab(&["doctor"]));
+    let root = env.root().display().to_string();
+    assert!(
+        text.starts_with(&format!(
+            "Autobuild doctor: healthy (0 errors, 0 warnings)\nlayout: personal (personal primary)\n  primary: {root}/.autobuild/autobuild.toml\n  local:   {root}/.autobuild/local.toml (not present)\n  skills:  {root}/.autobuild/skills\n  guide:   {root}/.autobuild/skills/ab-guide/SKILL.md\n"
+        )),
+        "{text}"
+    );
+
+    // Read-only, including the Git view.
+    support::assert_tree_unchanged(env.root(), &before, "ab doctor (healthy personal)");
+    assert_eq!(support::git_state(env.root()), git_before);
+}
+
+#[test]
+fn doctor_check_ids_are_stable() {
+    let shared = Env::new();
+    shared.init_healthy();
+    let (_, json, _) = shared.doctor_json();
+    let mut expected: Vec<String> = HEALTHY_SHARED_IDS.iter().map(|s| s.to_string()).collect();
+    expected.sort();
+    assert_eq!(ids(&json), expected, "{json:#}");
+
+    let personal = Env::new();
+    init_personal_healthy(&personal);
+    let (_, json, _) = personal.doctor_json();
+    expected.retain(|id| id != "skills.claude_links");
+    assert_eq!(ids(&json), expected, "{json:#}");
+}
+
+#[test]
+fn personal_state_ignored_errors_when_personal_files_could_be_committed() {
+    // The exclude line removed: nothing ignores `.autobuild/`.
+    let env = Env::new();
+    init_personal_healthy(&env);
+    let exclude = env.root().join(".git/info/exclude");
+    let kept: String = fs::read_to_string(&exclude)
+        .unwrap()
+        .lines()
+        .filter(|l| *l != "/.autobuild/")
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&exclude, kept).unwrap();
+    let before = support::snapshot_tree(env.root());
+    let (code, json, _) = env.doctor_json();
+    assert_eq!(code, Some(1));
+    let c = check(&json, "git.state_ignored");
+    assert_eq!(c["status"], "error", "{c}");
+    assert!(
+        c["detail"]
+            .as_str()
+            .unwrap()
+            .contains(".autobuild/autobuild.toml")
+    );
+    assert!(c["hint"].as_str().unwrap().contains("ab init"));
+    support::assert_tree_unchanged(env.root(), &before, "doctor (not ignored)");
+
+    // A force-added primary is tracked even though `.autobuild/` is ignored.
+    let env = Env::new();
+    init_personal_healthy(&env);
+    run_git(env.root(), &["add", "-f", ".autobuild/autobuild.toml"]);
+    let before = support::snapshot_tree(env.root());
+    let (_, json, _) = env.doctor_json();
+    let c = check(&json, "git.state_ignored");
+    assert_eq!(c["status"], "error", "{c}");
+    assert_eq!(c["detail"], ".autobuild/autobuild.toml");
+    assert!(c["hint"].as_str().unwrap().contains("git rm --cached -r"));
+    support::assert_tree_unchanged(env.root(), &before, "doctor (tracked)");
+
+    // A negation overrides the exclude: the rule is named.
+    let env = Env::new();
+    init_personal_healthy(&env);
+    fs::write(env.root().join(".gitignore"), "!/.autobuild/\n").unwrap();
+    let before = support::snapshot_tree(env.root());
+    let (_, json, _) = env.doctor_json();
+    let c = check(&json, "git.state_ignored");
+    assert_eq!(c["status"], "error", "{c}");
+    assert!(
+        c["detail"]
+            .as_str()
+            .unwrap()
+            .contains(".gitignore:1:!/.autobuild/"),
+        "{c}"
+    );
+    assert!(
+        c["hint"]
+            .as_str()
+            .unwrap()
+            .contains(".gitignore:1:!/.autobuild/")
+    );
+    support::assert_tree_unchanged(env.root(), &before, "doctor (negated)");
+}
+
+#[test]
+fn personal_doctor_scans_only_the_selected_tree_and_names_its_primary() {
+    let env = Env::new();
+    init_personal_healthy(&env);
+    // A stray shared 1.x skill is not part of the personal setup.
+    fs::create_dir_all(env.root().join(".agents/skills/ab-implement")).unwrap();
+    let (_, json, _) = env.doctor_json();
+    assert_eq!(json["layout"]["kind"], "personal");
+    assert!(!has_check(&json, "skills.legacy_1x"), "{json:#}");
+    assert_ne!(json["state"], "legacy_1x");
+
+    // `git.base_branch` points at the personal primary.
+    let primary = env.root().join(".autobuild/autobuild.toml");
+    let cfg = fs::read_to_string(&primary)
+        .unwrap()
+        .replace("base_branch = \"main\"", "base_branch = \"nope\"");
+    fs::write(&primary, cfg).unwrap();
+    let (_, json, _) = env.doctor_json();
+    let c = check(&json, "git.base_branch");
+    assert_eq!(c["status"], "error", "{c}");
+    assert!(
+        c["hint"]
+            .as_str()
+            .unwrap()
+            .contains("in .autobuild/autobuild.toml"),
+        "{c}"
+    );
 }

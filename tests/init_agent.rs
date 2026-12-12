@@ -248,17 +248,19 @@ fn init_on_a_1x_config_installs_everything_and_reports_legacy_1x() {
 
 #[test]
 fn skills_upgrade_check_passes_on_a_freshly_initialized_repo() {
-    let env = Env::new();
-    let out = env.ab(&["init"]);
-    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
-    let out = env.ab(&["skills", "upgrade", "--check"]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stdout: {}\nstderr: {}",
-        stdout(&out),
-        stderr(&out)
-    );
+    for init in [&["init"][..], &["init", "--shared"][..]] {
+        let env = Env::new();
+        let out = env.ab(init);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+        let out = env.ab(&["skills", "upgrade", "--check"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{init:?}\nstdout: {}\nstderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+    }
 }
 
 #[test]
@@ -269,11 +271,17 @@ fn non_tty_init_never_launches_an_agent() {
     let out = env.ab(&["init"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let text = stdout(&out);
-    // A fresh repository has no `[verify].commands`.
+    // A fresh repository is personal and has no `[verify].commands`.
     assert!(text.contains("Autobuild doctor: partial"), "{text}");
-    assert!(text.contains("Next: read .agents/skills/ab-guide/SKILL.md"));
+    assert!(text.contains("  layout: personal\n"), "{text}");
+    assert!(
+        text.contains("  created: .autobuild/autobuild.toml\n"),
+        "{text}"
+    );
+    assert!(text.contains("Next: read .autobuild/skills/ab-guide/SKILL.md"));
     assert!(!text.contains("Launching"), "{text}");
     assert!(env.launches().is_empty());
+    assert!(!env.root().join("autobuild.toml").exists());
 
     // Plain `--json` stays one document with the report, and stderr stays clean.
     let out = env.ab(&["--json", "init"]);
@@ -283,6 +291,25 @@ fn non_tty_init_never_launches_an_agent() {
     assert!(json.get("config_error").is_none());
     assert!(stderr(&out).trim().is_empty(), "{}", stderr(&out));
     assert!(env.launches().is_empty());
+    // `layout` is an object of the same shape as the doctor's.
+    assert!(json["layout"].is_object(), "{json:#}");
+    assert_eq!(json["layout"], json["doctor"]["layout"]);
+    assert_eq!(json["layout"]["kind"], "personal");
+    assert!(
+        json["layout"]["primary"]
+            .as_str()
+            .unwrap()
+            .ends_with(".autobuild/autobuild.toml")
+    );
+    // The second run repairs what the first created.
+    assert_eq!(json["repair"], true);
+    assert_eq!(json["config_created"], false);
+
+    let fresh = Env::new();
+    let out = fresh.ab(&["--json", "init"]);
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["repair"], false);
+    assert_eq!(json["config_created"], true);
 }
 
 #[cfg(target_os = "linux")]
@@ -406,7 +433,10 @@ mod pty {
         assert!(launch.starts_with("cli=claude\n"), "{launch}");
         assert!(launch.contains("arg=You are helping the user set up Autobuild 2.0"));
         assert!(launch.contains("Autobuild doctor: partial"), "{launch}");
-        assert!(launch.contains(".agents/skills/ab-guide/SKILL.md"));
+        assert!(launch.contains(".autobuild/skills/ab-guide/SKILL.md"));
+        assert!(launch.contains("Propose and explain each `.autobuild/autobuild.toml` change"));
+        assert!(launch.contains("- Personal setup: edit only"), "{launch}");
+        assert!(!launch.contains("This is a repair"), "{launch}");
         assert!(!launch.contains("migrate-1x.md"));
         assert!(launch.contains("role=unset"), "{launch}");
         assert!(launch.contains("actor=unset"), "{launch}");
@@ -451,7 +481,7 @@ mod pty {
         );
         assert!(
             run.output
-                .contains("Next: read .agents/skills/ab-guide/SKILL.md")
+                .contains("Next: read .autobuild/skills/ab-guide/SKILL.md")
         );
         assert!(env.launches().is_empty());
 
@@ -469,6 +499,48 @@ mod pty {
         let run = run_on_pty(&env, &["--json", "init"], &[]);
         assert_eq!(run.code, Some(0), "{}", run.output);
         assert!(env.launches().is_empty());
+    }
+
+    #[test]
+    fn fresh_personal_cargo_repo_is_healthy_and_launches_nothing() {
+        // The personal starter's runners resolve to stubs and `Cargo.toml` fills
+        // `[verify].commands`, so the first `ab init` already ends healthy (#1666 regression).
+        let env = Env::new();
+        env.stub_cli("claude");
+        env.stub_cli("codex");
+        fs::write(
+            env.root().join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let run = run_on_pty(&env, &["init"], &[]);
+        assert_eq!(run.code, Some(0), "{}", run.output);
+        assert!(run.output.contains("layout: personal"), "{}", run.output);
+        assert!(
+            run.output
+                .contains("Autobuild is healthy; nothing to set up."),
+            "{}",
+            run.output
+        );
+        assert!(env.launches().is_empty());
+        assert!(!env.root().join("autobuild.toml").exists());
+    }
+
+    #[test]
+    fn rerun_on_a_partial_personal_setup_asks_to_preserve_customizations() {
+        let env = Env::new();
+        let out = env.ab(&["init"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        env.stub_cli("claude");
+        let run = run_on_pty(&env, &["init"], &[]);
+        assert_eq!(run.code, Some(0), "{}", run.output);
+        let launches = env.launches();
+        assert_eq!(launches.len(), 1, "{}", run.output);
+        assert!(
+            launches[0].contains("This is a repair of an existing setup"),
+            "{}",
+            launches[0]
+        );
     }
 
     #[test]
@@ -510,7 +582,7 @@ mod pty {
         );
         assert!(
             run.output
-                .contains("Next: read .agents/skills/ab-guide/SKILL.md")
+                .contains("Next: read .autobuild/skills/ab-guide/SKILL.md")
         );
     }
 
@@ -542,7 +614,7 @@ mod pty {
         env.stub_cli("codex");
         let out = env.ab(&["init"]);
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-        env.write_config(HEALTHY);
+        fs::write(env.root().join(".autobuild/autobuild.toml"), HEALTHY).unwrap();
         let run = run_on_pty(&env, &["init"], &[]);
         assert_eq!(run.code, Some(0), "{}", run.output);
         assert!(

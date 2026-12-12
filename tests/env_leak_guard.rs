@@ -264,7 +264,8 @@ fn read_messages(root: &Path, channel: &str) -> Vec<Value> {
 }
 
 /// A fresh non-Git scratch board opted into explicitly with `AB_REPO_ROOT=<scratch>` under an
-/// otherwise hostile turn environment.
+/// otherwise hostile turn environment. A personal setup needs Git, so the board is shared
+/// (`ab init --shared`, ADR 012 §3).
 fn opt_in_scratch(live: &LiveFixture) -> (TempDir, Vec<(OsString, OsString)>) {
     let scratch = TempDir::new().unwrap();
     let scratch_root = fs::canonicalize(scratch.path()).unwrap();
@@ -274,7 +275,10 @@ fn opt_in_scratch(live: &LiveFixture) -> (TempDir, Vec<(OsString, OsString)>) {
         scratch_root.as_os_str(),
     );
     let bin = ab_bin();
-    for args in [vec!["init"], vec!["msg", "post", "general", "hi"]] {
+    for args in [
+        vec!["init", "--shared"],
+        vec!["msg", "post", "general", "hi"],
+    ] {
         let mut cmd = support::leaky_ab_command(&bin, &scratch_root, &env);
         cmd.args(&args);
         let context = format!("opt-in ab {}", args.join(" "));
@@ -282,6 +286,27 @@ fn opt_in_scratch(live: &LiveFixture) -> (TempDir, Vec<(OsString, OsString)>) {
         assert_success(&out, &context);
     }
     (scratch, env)
+}
+
+#[test]
+fn non_git_scratch_personal_init_refuses_with_git_init_remedy() {
+    let live = LiveFixture::new();
+    let scratch = TempDir::new().unwrap();
+    let scratch_root = fs::canonicalize(scratch.path()).unwrap();
+    let env = with_var(
+        &live.hostile_env(),
+        "AB_REPO_ROOT",
+        scratch_root.as_os_str(),
+    );
+    let before = support::snapshot_tree(&scratch_root);
+    let mut cmd = support::leaky_ab_command(&ab_bin(), &scratch_root, &env);
+    cmd.arg("init");
+    let out = run(cmd, "opt-in personal ab init");
+    assert_eq!(out.status.code(), Some(1), "{}", out.stderr);
+    assert!(out.stderr.contains("git init"), "{}", out.stderr);
+    assert!(out.stderr.contains("ab init --shared"), "{}", out.stderr);
+    support::assert_tree_unchanged(&scratch_root, &before, "non-git personal init refusal");
+    assert_no_autobuild_artifacts(&scratch_root);
 }
 
 #[test]
@@ -521,7 +546,7 @@ fn sanitizer_strips_external_agent_harness_detectors() {
     let root = fs::canonicalize(scratch.path()).unwrap();
     let bin = ab_bin();
     let mut cmd = support::ab_command_from_env(&bin, &root, parent.clone());
-    cmd.arg("init");
+    cmd.args(["init", "--shared"]);
     assert_success(&run(cmd, "init"), "init");
 
     let mut cmd = support::ab_command_from_env(&bin, &root, parent);

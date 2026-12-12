@@ -673,6 +673,7 @@ fn run_doctor(cwd: &Path, json: bool) -> Result<()> {
 }
 
 struct InitFlags {
+    shared: bool,
     overwrite_skills: bool,
     validate: bool,
     no_agent: bool,
@@ -698,14 +699,36 @@ fn run_init(cwd: &Path, json: bool, flags: InitFlags) -> Result<()> {
         stdout_tty: std::io::stdout().is_terminal(),
         env: &env_lookup,
     });
-    let res = init::run_with_doctor(
+    let res = match init::run_with_doctor(
         &root,
         &InitOptions {
             overwrite_skills: flags.overwrite_skills,
             validate: flags.validate,
+            shared: flags.shared,
         },
         &autobuild::doctor::DoctorEnv::from_process(),
-    )?;
+    ) {
+        Ok(res) => res,
+        Err(err) => match err.downcast_ref::<init::InitRefusal>() {
+            // Refused before writing anything (setup §2): the reason, the remedy, and the
+            // unchanged checkout's layout.
+            Some(refusal) => {
+                if json {
+                    print_json(&serde_json::json!({
+                        "error": refusal.message(),
+                        "remedy": refusal.remedy(),
+                        "layout": autobuild::config::resolve_layout(&root),
+                    }))?;
+                    std::io::stdout().flush()?;
+                } else {
+                    eprintln!("error: {}", refusal.message());
+                    eprintln!("hint: {}", refusal.remedy());
+                }
+                std::process::exit(1);
+            }
+            None => return Err(err),
+        },
+    };
     let report = res
         .doctor
         .clone()
@@ -715,9 +738,16 @@ fn run_init(cwd: &Path, json: bool, flags: InitFlags) -> Result<()> {
         print_json(&res)?;
     } else {
         println!("Initialized Autobuild 2.0 in {}", res.repo_root);
+        if let Some(kind) = res.layout.kind {
+            let repair = if res.repair { " (repair)" } else { "" };
+            println!("  layout: {kind}{repair}");
+        }
         println!("  board: {}", res.db_path);
-        if res.config_created {
-            println!("  created: autobuild.toml");
+        if res.config_created
+            && let Some(primary) = &res.layout.primary
+        {
+            let shown = primary.strip_prefix(&root).unwrap_or(primary);
+            println!("  created: {}", shown.display());
         }
         if !res.skills_installed.is_empty() {
             println!("  skills: {}", res.skills_installed.join(", "));
@@ -736,7 +766,7 @@ fn run_init(cwd: &Path, json: bool, flags: InitFlags) -> Result<()> {
         println!();
         match mode {
             InitMode::Interactive if report.state != autobuild::doctor::RepoState::Healthy => {
-                run_setup_agent(&root, &report)?;
+                run_setup_agent(&root, &report, res.repair)?;
             }
             _ => {
                 for line in init::next_steps(&report) {
@@ -754,7 +784,11 @@ fn run_init(cwd: &Path, json: bool, flags: InitFlags) -> Result<()> {
 
 /// Interactive `ab init`: launches the preferred coding CLI as a setup agent, or prints the next
 /// steps when none is on `PATH` (or it fails to start).
-fn run_setup_agent(root: &Path, report: &autobuild::doctor::DoctorReport) -> Result<()> {
+fn run_setup_agent(
+    root: &Path,
+    report: &autobuild::doctor::DoctorReport,
+    repair: bool,
+) -> Result<()> {
     use autobuild::init;
 
     let preferred = Config::load(root).ok().map(|c| c.director.runner);
@@ -771,7 +805,7 @@ fn run_setup_agent(root: &Path, report: &autobuild::doctor::DoctorReport) -> Res
     };
     println!("Launching {} to finish setup...", cli.as_str());
     std::io::stdout().flush()?;
-    let prompt = init::setup_prompt(root, report);
+    let prompt = init::setup_prompt(root, report, repair);
     match init::launch_setup_agent(root, cli, &exe, &prompt, None) {
         Ok(_) => {
             println!("Setup session ended; run `ab doctor` to check the repository.");
@@ -793,6 +827,7 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Doctor => return run_doctor(&cwd, cli.json),
         Commands::Init {
+            shared,
             overwrite_skills,
             validate,
             no_agent,
@@ -801,6 +836,7 @@ fn main() -> Result<()> {
                 &cwd,
                 cli.json,
                 InitFlags {
+                    shared,
                     overwrite_skills,
                     validate,
                     no_agent,

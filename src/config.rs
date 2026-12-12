@@ -2335,7 +2335,22 @@ impl Config {
             .min(self.director.fallback_after_seconds)
     }
 
+    /// The shared starter `autobuild.toml`; see [`Config::default_toml_for`].
     pub fn default_toml(base_branch: &str, verify_commands: &[&str]) -> String {
+        Self::default_toml_for(LayoutKind::Shared, base_branch, verify_commands)
+    }
+
+    /// The starter primary config `ab init` writes for `kind` (`autobuild.toml` or
+    /// `.autobuild/autobuild.toml`). It names no tickets or forge table: both default to local.
+    pub fn default_toml_for(
+        kind: LayoutKind,
+        base_branch: &str,
+        verify_commands: &[&str],
+    ) -> String {
+        let personal_note = match kind {
+            LayoutKind::Personal => "# Personal setup: Git ignores this file; it is yours alone.\n",
+            LayoutKind::Shared => "",
+        };
         let verify_block = if verify_commands.is_empty() {
             "commands = []".to_string()
         } else {
@@ -2348,6 +2363,8 @@ impl Config {
 
         format!(
             r#"# Autobuild 2.0 configuration
+{personal_note}# Tickets and the forge default to local (the `.autobuild` Board and local merges); add a
+# tickets or forge section only when you choose an integration.
 
 base_branch = "{base_branch}"
 
@@ -4114,8 +4131,15 @@ health_check_interval_seconds = 60
         assert!(!cfg.forge.github.auto_merge);
         assert!(cfg.forge.github.delete_branch_on_merge);
         assert!(cfg.forge.github.ignore_bot_comments);
-        // The default template stays free of `[forge]` (backward compatible).
+        // The default template stays free of `[forge]` (backward compatible), for both layouts.
         assert!(!Config::default_toml("main", &[]).contains("[forge]"));
+        let personal = Config::default_toml_for(LayoutKind::Personal, "main", &[]);
+        assert!(!personal.contains("[forge]") && !personal.contains("[tickets]"));
+        assert!(personal.contains("Personal setup: Git ignores this file"));
+        assert!(!Config::default_toml("main", &[]).contains("Personal setup"));
+        let cfg = parse_cfg(&personal).unwrap();
+        assert_eq!(cfg.forge, ForgeConfig::default());
+        assert!(config_warnings_from_bytes(personal.as_bytes()).is_empty());
     }
 
     #[test]

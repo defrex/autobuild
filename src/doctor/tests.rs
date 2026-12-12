@@ -501,6 +501,8 @@ fn render_human_lists_every_check_and_legacy_pointer() {
     assert!(!out.contains("follow the migration checklist in"));
     assert!(out.is_ascii());
     assert!(out.find("setup.board").unwrap() < out.find("config.x").unwrap());
+    // No resolved layout: no layout block.
+    assert!(!out.contains("layout:"), "{out}");
 
     // Checklist installed: point straight at it.
     let checklist = root.path().join(MIGRATE_1X_POINTER);
@@ -763,4 +765,40 @@ fn config_checks_report_a_dual_primary_conflict() {
     assert!(out.config.is_none());
     assert!(out.layout.is_conflict());
     assert!(out.layout.candidates.iter().all(|c| c.present));
+}
+
+#[test]
+fn render_human_shows_the_personal_layout_block_and_its_checklist() {
+    let root = TempDir::new().unwrap();
+    fs::create_dir_all(root.path().join(".autobuild")).unwrap();
+    fs::write(root.path().join(".autobuild/autobuild.toml"), "").unwrap();
+    let report = DoctorReport::from_checks(vec![
+        Check::new(Category::Config, "config.x", Status::Warn, "old").legacy(),
+    ])
+    .with_layout(crate::config::resolve_layout(root.path()));
+    let out = render_human(&report, root.path());
+    let r = root.path().display();
+    assert!(
+        out.starts_with(&format!(
+            "Autobuild doctor: legacy_1x (0 errors, 1 warnings)\nlayout: personal (personal primary)\n  primary: {r}/.autobuild/autobuild.toml\n  local:   {r}/.autobuild/local.toml (not present)\n  skills:  {r}/.autobuild/skills\n  guide:   {r}/.autobuild/skills/ab-guide/SKILL.md\n\nconfig\n"
+        )),
+        "{out}"
+    );
+    // The footer names the personal checklist.
+    assert!(
+        out.contains("(.autobuild/skills/ab-guide/references/migrate-1x.md;"),
+        "{out}"
+    );
+    assert!(!out.contains(".agents/skills"), "{out}");
+
+    // A fresh checkout: the primary is missing.
+    let fresh = TempDir::new().unwrap();
+    let report =
+        DoctorReport::from_checks(vec![]).with_layout(crate::config::resolve_layout(fresh.path()));
+    let out = render_human(&report, fresh.path());
+    assert!(out.contains("layout: personal (fresh)\n"), "{out}");
+    assert!(
+        out.contains("/.autobuild/autobuild.toml (missing)\n"),
+        "{out}"
+    );
 }

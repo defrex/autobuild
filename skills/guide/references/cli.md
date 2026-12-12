@@ -13,12 +13,13 @@ Placeholders are written `<like-this>`.
 ## Setup and Supervision
 
 ```sh
-ab init                             # board, starter config, skills, .claude links, then the doctor report
+ab init                             # personal setup (Git-ignored .autobuild/): board, starter config, skills, then the doctor report
+ab init --shared                    # shared, committed setup: autobuild.toml, .agents/skills, .claude links
 ab init --no-agent                  # the same, never launching a setup agent
 ab --json init                      # one InitResponse document with the doctor report in `doctor`
 ab doctor                           # read-only health report (config, skills, runners, adapters, Git)
 ab --json doctor                    # the same as { state, ok, checks[] }; exits 1 on any error
-ab init --overwrite-skills          # replace vendored skills and reset their baseline (discards local edits)
+ab init --overwrite-skills          # replace the selected setup's skills and reset their baseline (discards local edits)
 ab up                               # supervisor plus terminal UI
 ab up --no-tui                      # headless supervisor, logs on stderr
 ab ui                               # standalone terminal UI
@@ -33,10 +34,20 @@ ab restart --cancel                 # drop a pending restart request
 
 - `ab doctor` never writes and never stops at the first problem: every check reports `ok`, `info`, `warn`, `error` or `skipped` (with the reason), many with a `hint` and ready-to-run `commands`.
   The state is `uninitialized`, `legacy_1x`, `partial` or `healthy`; fix the errors and re-run until it exits `0`.
-- `ab init` installs the board, starter `autobuild.toml` (only when absent) and every skill *before* it loads the config, so it never fails on a broken or 1.x `autobuild.toml` / `.autobuild/local.toml`; it then prints the `ab doctor` report and a pointer to this guide (plus `references/migrate-1x.md` for a 1.x repository).
+- `ab init` picks the layout first: a checkout with `.autobuild/autobuild.toml` stays personal, one with `autobuild.toml` or vendored `.agents/skills` stays shared (a repair), and a fresh checkout becomes personal (`--shared` makes it shared).
+  - **Personal** needs a Git work tree. Before writing anything it checks that `.autobuild`, `.autobuild/skills`, `.autobuild/artifacts` and `.autobuild/board.db` are absent or real (never symlinks) and that Git tracks none of `.autobuild/autobuild.toml`, `.autobuild/skills/` or `.autobuild/board.db*`; it then adds `/.autobuild/` to `.git/info/exclude` unless something already ignores it, and verifies the files are ignored.
+  - **Refusals** write nothing (except, possibly, that exclude line) and exit `1`: both primaries present; `--shared` on a personal setup (sharing it is not supported yet); not a Git work tree (run `git init`, or use `--shared` for a non-Git scratch board); a symlinked or wrong-kind destination; tracked destinations (`git rm --cached -r` them yourself, or use `--shared`); an exclude it cannot write; or a `!` rule that still un-ignores `.autobuild/` (the message names the rule when Git reports it).
+    Text mode prints `error:` and `hint:` on stderr; `--json` prints `{ "error", "remedy", "layout" }` on stdout, where `layout` is the unchanged checkout's resolution (both candidates on a conflict).
+  - It never touches `.gitignore`, `AGENTS.md`/`CLAUDE.md`, `.agents/`, `.claude/` or the Git index in a personal setup.
+- `ab init` installs the board, the starter primary (`.autobuild/autobuild.toml` or `autobuild.toml`, only when absent) and every skill *before* it loads the config, so it never fails on a broken or 1.x `autobuild.toml` / `.autobuild/local.toml`; it then prints the `ab doctor` report and a pointer to this guide (plus `references/migrate-1x.md` for a 1.x repository).
   - **Agent mode** (a coding-agent harness, an Autobuild turn's `AB_TURN_ID` / `AB_ROLE` / `AB_ACTOR` / `AB_BUILD`, stdin or stdout not a terminal, `--no-agent`, `--json` or `--validate`): it stops there, so the calling agent drives the setup.
   - **Interactive mode** (a human terminal): unless the report is already `healthy`, it launches a setup agent in `claude`, `codex` or `agy` (the configured `[director].runner` first, when installed) seeded with the report and this guide, and waits for it; with none on `PATH` it prints the next steps.
   - It exits `0` once that mechanical phase succeeds, whatever the report says; `--json` adds `config_error` (when the config did not load) and `guide` (the paths to read next).
+  - `--json` always carries `layout` (the post-init resolution, the same object as `ab --json doctor`'s `layout`: `kind`, `basis`, `primary`, `skills_dir`, `guide`, `local`, `candidates`) and `repair` (`true` when init found an existing setup rather than a fresh checkout).
+  - `--overwrite-skills` resets only the selected setup's skills (`.autobuild/skills/ab-*` personal, `.agents/skills/ab-*` shared); shared also replaces non-symlink `.claude/skills/ab-*` entries.
+- `ab doctor` text starts with a `layout:` block naming the selected setup and its `primary`, `local`, `skills` and `guide` paths (or both primaries on a conflict, when every `skills.*` check is `skipped`).
+  Its `skills.*` checks inspect only the selected tree; `skills.claude_links` applies to shared setups only.
+  In a personal setup `git.state_ignored` is an `error` when any personal file is tracked or not ignored.
 - `ab init --validate` is a deprecated alias that runs `ab init` in agent mode, then exits `1` when the report has an `error`.
 - `ab upgrade` and `ab dispatch` are 1.x commands; 2.0 uses `ab skills upgrade` (plus your package manager) and `ab up`.
 - `ab restart` refuses when no `ab up` supervisor is running (except `--cancel`), and `--json` prints the request it recorded.
