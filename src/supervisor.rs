@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -21,9 +21,10 @@ use crate::board::{
     Board, Build, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, RunnerOverride, SpecialistJob,
     Timer, TimerKind, build_channel_id, new_turn_id, now_rfc3339, turn_transcript_rel_path,
 };
+use crate::config::layout::{LayoutConflict, is_present, read_present};
 use crate::config::{
-    CONFIG_FILE, Config, ConfigSources, DirectorMode, LOCAL_CONFIG_LABEL, ResolvedRoleRunner,
-    TicketsConfig, artifacts_dir, board_db_path, config_warnings_from_sources, local_config_path,
+    Config, ConfigSources, DirectorMode, LOCAL_CONFIG_LABEL, Layout, ResolvedRoleRunner,
+    TicketsConfig, artifacts_dir, board_db_path, config_warnings_from_sources, resolve_layout,
 };
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
@@ -196,10 +197,11 @@ enum FileState {
 }
 
 impl FileState {
+    /// Reads by presence ([`read_present`]): a directory or dangling symlink is a read error.
     fn observe(path: &Path) -> Self {
-        match fs::read(path) {
-            Ok(bytes) => Self::Present(bytes),
-            Err(err) if err.kind() == ErrorKind::NotFound => Self::Missing,
+        match read_present(path) {
+            Ok(Some(bytes)) => Self::Present(bytes),
+            Ok(None) => Self::Missing,
             Err(err) => Self::ReadError(format!("failed to read {}: {err}", path.display())),
         }
     }
@@ -212,10 +214,12 @@ impl FileState {
     }
 }
 
-/// Both config layers (`autobuild.toml` and `.autobuild/local.toml`) as last observed.
+/// The config files of the pinned layout as last observed: its primary, whether the other
+/// layout's primary exists (only probed, never read), and `.autobuild/local.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConfigFilesState {
-    base: FileState,
+    active: FileState,
+    other_present: bool,
     local: FileState,
 }
 
@@ -348,6 +352,9 @@ impl BoundedDedupSet {
 pub struct Supervisor {
     pub repo_root: PathBuf,
     pub config: Config,
+    /// The layout pinned for this session (docs/design/setup.md §1); `None` while the checkout
+    /// has a dual-primary conflict, re-resolved every reload tick until it pins.
+    layout: Option<Layout>,
     workers: WorkerRegistry,
     shutdown: ShutdownSignal,
     /// Our encoded supervisor lease holder once [`Supervisor::startup`] succeeded.
@@ -433,9 +440,11 @@ impl Supervisor {
                 Arc::new(move |line| sink.log(line)),
             )
         };
+        let layout = resolve_layout(&repo_root).layout().ok();
         Self {
             repo_root,
             config,
+            layout,
             workers: WorkerRegistry::new(),
             shutdown: ShutdownSignal::new(),
             holder: None,
@@ -723,6 +732,18 @@ impl Supervisor {
         Ok(self.config.runtime.lease_ttl_seconds.max(timeout_floor))
     }
 
+    /// Pins `layout` (the one `config` was loaded from), so a layout change between loading and
+    /// supervising is reported instead of silently adopted.
+    pub fn with_layout(mut self, layout: Layout) -> Self {
+        self.layout = Some(layout);
+        self
+    }
+
+    /// The pinned layout; `None` until a conflicting checkout is resolved.
+    pub fn layout(&self) -> Option<&Layout> {
+        self.layout.as_ref()
+    }
+
     fn record_config_error(&mut self, msg: String) -> ConfigReloadOutcome {
         let logged = self.last_config_error.as_deref() != Some(msg.as_str());
         if logged {
@@ -747,25 +768,63 @@ impl Supervisor {
         self.last_config_warnings = warnings;
     }
 
-    /// Hot-reloads the layered config (`autobuild.toml` + `.autobuild/local.toml`) when either
-    /// file changed. A read, parse, allowlist or validation failure keeps the last good config;
-    /// defaults apply only when both files are missing.
+    /// Hot-reloads the layered config (the pinned layout's primary + `.autobuild/local.toml`)
+    /// when either file changed. A read, parse, allowlist or validation failure keeps the last
+    /// good config; defaults apply only when both files are missing. The other layout's primary
+    /// appearing (a conflict, or a layout change when the active primary is gone) keeps the last
+    /// good config and layout until a restart (docs/design/setup.md §1).
     fn reload_config_if_changed(&mut self) -> ConfigReloadOutcome {
         const UI_RESTART_NOTE: &str =
             "[ab up] note: [ui] settings changed; restart `ab up` to apply [ui].tui changes";
-        let base_path = self.repo_root.join(CONFIG_FILE);
+        // Unpinned (started on a conflicting checkout): pin once the conflict is resolved.
+        let layout = match &self.layout {
+            Some(layout) => layout.clone(),
+            None => match resolve_layout(&self.repo_root).layout() {
+                Ok(layout) => {
+                    self.layout = Some(layout.clone());
+                    layout
+                }
+                Err(conflict) => return self.record_config_error(conflict.to_string()),
+            },
+        };
+        let primary_path = layout.primary_path();
+        let primary_label = layout.primary_label();
+        let other_path = layout.other_primary_path();
         let observed = ConfigFilesState {
-            base: FileState::observe(&base_path),
-            local: FileState::observe(&local_config_path(&self.repo_root)),
+            active: FileState::observe(&primary_path),
+            other_present: is_present(&other_path),
+            local: FileState::observe(&layout.local_path()),
         };
         let was_unobserved = self.last_config_state.is_none();
-        let read_error =
-            [&observed.base, &observed.local]
-                .into_iter()
-                .find_map(|state| match state {
-                    FileState::ReadError(msg) => Some(msg.clone()),
-                    _ => None,
-                });
+        // The other primary wins over read errors: the config, layout and skill root stay put.
+        if observed.other_present {
+            if self.last_config_state.as_ref() == Some(&observed) {
+                return ConfigReloadOutcome::Unchanged;
+            }
+            let msg = if observed.active == FileState::Missing {
+                format!(
+                    "configuration now resolves to the {} layout ({}); this session keeps the {} layout; restart `ab up` to switch",
+                    layout.kind().other_kind(),
+                    other_path.display(),
+                    layout.kind()
+                )
+            } else {
+                let conflict = LayoutConflict::for_root(&self.repo_root);
+                format!(
+                    "both {} and {} exist; Autobuild never merges them. Move one aside, then restart `ab up` if you changed layouts",
+                    conflict.shared.display(),
+                    conflict.personal.display()
+                )
+            };
+            self.last_config_state = Some(observed);
+            return self.record_config_error(msg);
+        }
+        let read_error = [&observed.active, &observed.local]
+            .into_iter()
+            .find_map(|state| match state {
+                FileState::ReadError(msg) => Some(msg.clone()),
+                _ => None,
+            });
         // Read errors re-check every tick (deduplicated by message) so recovery is noticed.
         if read_error.is_none() && self.last_config_state.as_ref() == Some(&observed) {
             return ConfigReloadOutcome::Unchanged;
@@ -775,7 +834,7 @@ impl Supervisor {
             return self.record_config_error(msg);
         }
 
-        if observed.base == FileState::Missing && observed.local == FileState::Missing {
+        if observed.active == FileState::Missing && observed.local == FileState::Missing {
             self.last_config_state = Some(observed);
             self.last_config_error = None;
             self.last_config_warnings.clear();
@@ -785,8 +844,9 @@ impl Supervisor {
             }
             let ui_changed = defaults.ui != self.config.ui;
             self.config = defaults;
-            self.log_sink
-                .log("[ab up] autobuild.toml removed; reloaded default config");
+            self.log_sink.log(format!(
+                "[ab up] {primary_label} removed; reloaded default config"
+            ));
             if ui_changed {
                 self.log_sink.log(UI_RESTART_NOTE);
             }
@@ -794,13 +854,14 @@ impl Supervisor {
         }
 
         let sources = ConfigSources {
-            base: observed.base.bytes(),
+            base: observed.active.bytes(),
             local: observed.local.bytes(),
+            primary_label,
         };
         let has_local = sources.local.is_some();
         // Remember the observation either way, so unchanged rejected bytes are not re-logged.
         self.last_config_state = Some(observed);
-        match Config::from_sources_at(&sources, &base_path) {
+        match Config::from_sources_at(&sources, &primary_path) {
             Ok(new_cfg) => {
                 let warnings = config_warnings_from_sources(&sources);
                 self.last_config_error = None;
@@ -811,9 +872,9 @@ impl Supervisor {
                 let ui_changed = new_cfg.ui != self.config.ui;
                 self.config = new_cfg;
                 let files = if has_local {
-                    format!("{CONFIG_FILE} + {LOCAL_CONFIG_LABEL}")
+                    format!("{primary_label} + {LOCAL_CONFIG_LABEL}")
                 } else {
-                    CONFIG_FILE.to_string()
+                    primary_label.to_string()
                 };
                 self.log_sink.log(format!(
                     "[ab up] reloaded {files} (director_mode={:?}, health_check_interval_seconds={}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={}, review_turns_interval={})",
@@ -3163,6 +3224,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::config::{CONFIG_FILE, LayoutKind, local_config_path};
 
     #[test]
     fn pending_prompt_timers_keeps_own_scheduled_pending_and_drops_fallback_hold() {
@@ -3334,6 +3396,431 @@ mod tests {
 
     const LOCAL_TEST_BASE: &str =
         "base_branch = \"main-v2\"\n[runtime]\nmax_concurrent_turns = 5\n";
+
+    // ---- Layout-aware hot-reload (docs/design/setup.md §1) ---------------------------------
+
+    const PERSONAL_TOML: &str = ".autobuild/autobuild.toml";
+
+    fn write_rel(dir: &Path, rel: &str, contents: &str) {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    /// Replaces whatever is at `rel` with a symlink to a missing target.
+    fn dangle(dir: &Path, rel: &str) {
+        let path = dir.join(rel);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing-target"), &path).unwrap();
+    }
+
+    fn rel_of(kind: LayoutKind) -> &'static str {
+        match kind {
+            LayoutKind::Personal => PERSONAL_TOML,
+            LayoutKind::Shared => CONFIG_FILE,
+        }
+    }
+
+    fn reload_error(sup: &mut Supervisor) -> (String, bool) {
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { message, logged } => (message, logged),
+            other => panic!("expected a reload error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn personal_primary_hot_reloads_edits_local_layer_and_deletion() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write_rel(root, PERSONAL_TOML, LOCAL_TEST_BASE);
+        let cfg = Config::load(root).unwrap();
+        let (mut sup, buffer) = buffered_supervisor(root, cfg);
+        let mut cursor = 0;
+        assert_eq!(sup.layout().unwrap().kind(), LayoutKind::Personal);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        // An edit reloads, naming the personal primary.
+        write_rel(
+            root,
+            PERSONAL_TOML,
+            "base_branch = \"main-v2\"\n[runtime]\nmax_concurrent_turns = 4\n",
+        );
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 4);
+        let lines = new_log_lines(&buffer, &mut cursor);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("reloaded .autobuild/autobuild.toml (")),
+            "{lines:?}"
+        );
+
+        // An invalid edit keeps the last good config; fixing it reloads.
+        write_rel(root, PERSONAL_TOML, "[runtime]\nmax_concurrent_turns = 0\n");
+        let (msg, logged) = reload_error(&mut sup);
+        assert!(logged);
+        assert!(
+            msg.contains(".autobuild/autobuild.toml: runtime.max_concurrent_turns"),
+            "{msg}"
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 4);
+        write_rel(root, PERSONAL_TOML, LOCAL_TEST_BASE);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 5);
+
+        // `.autobuild/local.toml` under the personal layout: edit, invalid, delete.
+        write_local_toml(root, "[runtime]\nmax_concurrent_turns = 2\n");
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 2);
+        let lines = new_log_lines(&buffer, &mut cursor);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("reloaded .autobuild/autobuild.toml + .autobuild/local.toml")),
+            "{lines:?}"
+        );
+        write_local_toml(root, "base_branch = \"x\"\n");
+        let (msg, _) = reload_error(&mut sup);
+        assert!(
+            msg.contains("can only be set in .autobuild/autobuild.toml (the primary config)"),
+            "{msg}"
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 2);
+        fs::remove_file(local_config_path(root)).unwrap();
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 5);
+
+        // Deleting the primary with local present: defaults plus local, layout retained.
+        write_local_toml(root, "[runtime]\nmax_concurrent_turns = 2\n");
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        fs::remove_file(root.join(PERSONAL_TOML)).unwrap();
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 2);
+        assert_eq!(sup.config.base_branch, Config::default().base_branch);
+        assert_eq!(sup.layout().unwrap().kind(), LayoutKind::Personal);
+
+        // Both gone: defaults, logged against the personal primary; recreating it reloads.
+        fs::remove_file(local_config_path(root)).unwrap();
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::ReloadedDefault
+        );
+        let lines = new_log_lines(&buffer, &mut cursor);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains(".autobuild/autobuild.toml removed; reloaded default config")),
+            "{lines:?}"
+        );
+        write_rel(root, PERSONAL_TOML, LOCAL_TEST_BASE);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.base_branch, "main-v2");
+    }
+
+    #[test]
+    fn dangling_symlink_active_primary_keeps_last_good_config() {
+        for kind in [LayoutKind::Personal, LayoutKind::Shared] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let rel = rel_of(kind);
+            write_rel(root, rel, LOCAL_TEST_BASE);
+            let good = Config::load(root).unwrap();
+            let (mut sup, _buffer) = buffered_supervisor(root, good.clone());
+            assert_eq!(sup.layout().unwrap().kind(), kind);
+            assert_eq!(
+                sup.reload_config_if_changed(),
+                ConfigReloadOutcome::Unchanged
+            );
+
+            dangle(root, rel);
+            let (msg, logged) = reload_error(&mut sup);
+            assert!(logged, "{kind}");
+            assert!(
+                msg.contains(&root.join(rel).display().to_string())
+                    && msg.contains("symlink target does not exist"),
+                "{kind}: {msg}"
+            );
+            assert_eq!(sup.config, good);
+            // Read errors re-check every tick, deduplicated; never a default reload.
+            assert_eq!(
+                sup.reload_config_if_changed(),
+                ConfigReloadOutcome::Error {
+                    message: msg,
+                    logged: false
+                }
+            );
+
+            // Pointing the link at a valid file reloads.
+            write_rel(root, "real.toml", "base_branch = \"pointed\"\n");
+            fs::remove_file(root.join(rel)).unwrap();
+            std::os::unix::fs::symlink(root.join("real.toml"), root.join(rel)).unwrap();
+            assert_eq!(
+                sup.reload_config_if_changed(),
+                ConfigReloadOutcome::Reloaded
+            );
+            assert_eq!(sup.config.base_branch, "pointed");
+            assert_eq!(sup.layout().unwrap().kind(), kind);
+        }
+    }
+
+    #[test]
+    fn conflict_keeps_last_good_dedups_and_recovers() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write_toml(root, LOCAL_TEST_BASE);
+        let good = Config::load(root).unwrap();
+        let (mut sup, buffer) = buffered_supervisor(root, good.clone());
+        let mut cursor = 0;
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        write_rel(root, PERSONAL_TOML, "base_branch = \"personal\"\n");
+        let (msg, logged) = reload_error(&mut sup);
+        assert!(logged);
+        assert!(
+            msg.contains(&root.join(CONFIG_FILE).display().to_string())
+                && msg.contains(&root.join(PERSONAL_TOML).display().to_string())
+                && msg.contains("never merges"),
+            "{msg}"
+        );
+        assert_eq!(sup.config, good);
+        assert_eq!(new_log_lines(&buffer, &mut cursor).len(), 1);
+
+        // Unchanged conflict: quiet.
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        // An edit during the conflict is not applied and not re-logged.
+        write_toml(root, "base_branch = \"edited\"\n");
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Error {
+                message: msg,
+                logged: false
+            }
+        );
+        assert_eq!(sup.config, good);
+        assert!(new_log_lines(&buffer, &mut cursor).is_empty());
+
+        // Moving the personal primary aside reloads the pending edit.
+        fs::remove_file(root.join(PERSONAL_TOML)).unwrap();
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.base_branch, "edited");
+        assert_eq!(sup.last_config_error, None);
+        assert_eq!(sup.layout().unwrap().kind(), LayoutKind::Shared);
+    }
+
+    #[test]
+    fn other_primary_as_directory_or_dangling_link_is_a_conflict() {
+        for shape in ["directory", "dangling"] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            write_toml(root, LOCAL_TEST_BASE);
+            let good = Config::load(root).unwrap();
+            let (mut sup, _buffer) = buffered_supervisor(root, good.clone());
+            assert_eq!(
+                sup.reload_config_if_changed(),
+                ConfigReloadOutcome::Unchanged
+            );
+            match shape {
+                "directory" => fs::create_dir_all(root.join(PERSONAL_TOML)).unwrap(),
+                _ => dangle(root, PERSONAL_TOML),
+            }
+            let (msg, logged) = reload_error(&mut sup);
+            assert!(logged, "{shape}");
+            assert!(msg.contains("never merges"), "{shape}: {msg}");
+            assert!(!msg.contains("failed to read"), "{shape}: {msg}");
+            assert_eq!(sup.config, good);
+        }
+    }
+
+    #[test]
+    fn conflict_wins_over_an_unreadable_active_primary() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write_toml(root, LOCAL_TEST_BASE);
+        let good = Config::load(root).unwrap();
+        let (mut sup, _buffer) = buffered_supervisor(root, good.clone());
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        fs::remove_file(root.join(CONFIG_FILE)).unwrap();
+        fs::create_dir(root.join(CONFIG_FILE)).unwrap();
+        write_rel(root, PERSONAL_TOML, LOCAL_TEST_BASE);
+        let (msg, _) = reload_error(&mut sup);
+        assert!(msg.contains("never merges"), "{msg}");
+        assert!(!msg.contains("failed to read"), "{msg}");
+        assert_eq!(sup.config, good);
+    }
+
+    #[test]
+    fn layout_change_keeps_pinned_layout_until_restart() {
+        for pinned in [LayoutKind::Shared, LayoutKind::Personal] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            write_rel(root, rel_of(pinned), LOCAL_TEST_BASE);
+            let good = Config::load(root).unwrap();
+            let (mut sup, _buffer) = buffered_supervisor(root, good.clone());
+            let skills_dir = sup.layout().unwrap().skills_dir();
+            assert_eq!(
+                sup.reload_config_if_changed(),
+                ConfigReloadOutcome::Unchanged
+            );
+
+            let now = pinned.other_kind();
+            fs::remove_file(root.join(rel_of(pinned))).unwrap();
+            write_rel(root, rel_of(now), "base_branch = \"switched\"\n");
+            let (msg, logged) = reload_error(&mut sup);
+            assert!(logged);
+            assert!(
+                msg.contains(&format!("now resolves to the {now} layout"))
+                    && msg.contains(&format!("keeps the {pinned} layout"))
+                    && msg.contains("restart"),
+                "{msg}"
+            );
+            assert_eq!(sup.config, good);
+            assert_eq!(
+                sup.reload_config_if_changed(),
+                ConfigReloadOutcome::Unchanged
+            );
+            assert_eq!(sup.config, good);
+            assert_eq!(sup.layout().unwrap().kind(), pinned);
+            assert_eq!(sup.layout().unwrap().skills_dir(), skills_dir);
+        }
+    }
+
+    #[test]
+    fn fresh_and_shared_repair_pins_decide_which_new_primary_is_adopted() {
+        // Fresh pins personal: a personal primary appearing is adopted...
+        let tmp = TempDir::new().unwrap();
+        let (mut sup, _b) = buffered_supervisor(tmp.path(), Config::default());
+        assert_eq!(sup.layout().unwrap().kind(), LayoutKind::Personal);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        write_rel(tmp.path(), PERSONAL_TOML, "base_branch = \"p\"\n");
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.base_branch, "p");
+
+        // ...while root `autobuild.toml` appearing is a layout change.
+        let tmp = TempDir::new().unwrap();
+        let (mut sup, _b) = buffered_supervisor(tmp.path(), Config::default());
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        write_toml(tmp.path(), "base_branch = \"s\"\n");
+        let (msg, _) = reload_error(&mut sup);
+        assert!(msg.contains("now resolves to the shared layout"), "{msg}");
+        assert_eq!(sup.config, Config::default());
+
+        // Shared repair pins shared: root `autobuild.toml` appearing is adopted.
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".agents/skills/ab-guide")).unwrap();
+        let (mut sup, _b) = buffered_supervisor(tmp.path(), Config::default());
+        assert_eq!(sup.layout().unwrap().kind(), LayoutKind::Shared);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        write_toml(tmp.path(), "base_branch = \"s\"\n");
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.base_branch, "s");
+    }
+
+    #[test]
+    fn unpinned_conflicting_start_reresolves_each_tick_and_pins_on_recovery() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write_toml(root, LOCAL_TEST_BASE);
+        write_rel(root, PERSONAL_TOML, "base_branch = \"personal\"\n");
+        let (mut sup, _buffer) = buffered_supervisor(root, Config::default());
+        assert!(sup.layout().is_none());
+
+        let (msg, logged) = reload_error(&mut sup);
+        assert!(logged);
+        assert!(msg.contains("never merges"), "{msg}");
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Error {
+                message: msg,
+                logged: false
+            }
+        );
+        assert!(sup.layout().is_none());
+        assert_eq!(sup.config, Config::default());
+
+        fs::remove_file(root.join(CONFIG_FILE)).unwrap();
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.layout().unwrap().kind(), LayoutKind::Personal);
+        assert_eq!(sup.config.base_branch, "personal");
+        assert_eq!(sup.last_config_error, None);
+    }
+
+    #[test]
+    fn regular_file_state_dir_does_not_break_shared_reloads() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::write(root.join(".autobuild"), "not a directory").unwrap();
+        write_toml(root, LOCAL_TEST_BASE);
+        let good = Config::load(root).unwrap();
+        let mut sup = Supervisor::new(root.to_path_buf(), good);
+        assert_eq!(sup.layout().unwrap().kind(), LayoutKind::Shared);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        write_toml(root, "base_branch = \"edited\"\n");
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.base_branch, "edited");
+        assert_eq!(sup.last_config_error, None);
+    }
 
     #[test]
     fn hot_reload_when_only_local_changes() {
@@ -3638,7 +4125,12 @@ max_concurrent_turns = 5
         // Missing file with Config::default() -> tick 1 records baseline without ReloadedDefault.
         let tmp_missing = TempDir::new().unwrap();
         let default_cfg = Config::load(tmp_missing.path()).unwrap();
-        let mut sup_missing = Supervisor::new(tmp_missing.path().to_path_buf(), default_cfg);
+        // Pinned shared (as `ab up` pins the layout it loaded): a fresh checkout would resolve to
+        // personal and report root `autobuild.toml` appearing as a layout change instead.
+        let mut sup_missing =
+            Supervisor::new(tmp_missing.path().to_path_buf(), default_cfg).with_layout(
+                Layout::new(tmp_missing.path().to_path_buf(), LayoutKind::Shared),
+            );
         assert_eq!(
             sup_missing.reload_config_if_changed(),
             ConfigReloadOutcome::Unchanged

@@ -2,30 +2,28 @@
 //! warning and 1.x finding.
 
 use std::collections::HashSet;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use super::{Category, Check, Status};
+use crate::config::layout::read_present;
 use crate::config::{
-    CONFIG_FILE, Config, ConfigSources, DiagnosticSeverity, LOCAL_CONFIG_LABEL, check_local_layer,
-    config_diagnostics, local_config_path,
+    CONFIG_FILE, Config, ConfigSources, DiagnosticSeverity, EITHER_PRIMARY_LABEL,
+    LOCAL_CONFIG_LABEL, LayoutResolution, PERSONAL_CONFIG_LABEL, check_local_layer,
+    config_diagnostics, local_config_path, resolve_layout,
 };
 
 pub(super) struct ConfigOutcome {
     pub checks: Vec<Check>,
     pub config: Option<Config>,
+    /// The layout resolution the checks used (docs/design/setup.md §1).
+    pub layout: LayoutResolution,
 }
 
 const MIGRATE_1X_HINT: &str =
     "see the ab-guide skill's `references/migrate-1x.md` (\"Config Mapping\")";
 
 fn read_layer(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("failed to read {}: {err}", path.display())),
-    }
+    read_present(path).map_err(|err| format!("failed to read {}: {err}", path.display()))
 }
 
 fn error_text(err: &anyhow::Error) -> String {
@@ -35,23 +33,52 @@ fn error_text(err: &anyhow::Error) -> String {
 pub(super) fn checks(root: &Path) -> ConfigOutcome {
     let cat = Category::Config;
     let mut checks = Vec::new();
+    let resolution = resolve_layout(root);
+    let layout = resolution.layout();
+    // On a dual-primary conflict neither file is "the" primary; local-layer messages name both.
+    let primary_label = layout
+        .as_ref()
+        .map_or(EITHER_PRIMARY_LABEL, |l| l.primary_label());
 
-    // 1. `autobuild.toml` alone.
-    let base = read_layer(&root.join(CONFIG_FILE));
-    let base_ok = match &base {
-        Err(err) => {
+    // 1. The selected primary alone.
+    let base = match &layout {
+        Ok(layout) => read_layer(&layout.primary_path()),
+        Err(_) => Ok(None),
+    };
+    let base_ok = match (&layout, &base) {
+        (Err(conflict), _) => {
             checks.push(
                 Check::new(
                     cat,
                     "config.autobuild_toml",
                     Status::Error,
-                    "cannot read autobuild.toml",
+                    format!("two primary configs: {CONFIG_FILE} and {PERSONAL_CONFIG_LABEL}"),
+                )
+                .detail(format!(
+                    "{}\n{}",
+                    conflict.shared.display(),
+                    conflict.personal.display()
+                ))
+                .hint(
+                    "Autobuild never merges them: review the differences and move the unwanted primary aside",
+                ),
+            );
+            false
+        }
+        (Ok(_), Err(err)) => {
+            checks.push(
+                Check::new(
+                    cat,
+                    "config.autobuild_toml",
+                    Status::Error,
+                    format!("cannot read {primary_label}"),
                 )
                 .detail(err.clone()),
             );
             false
         }
-        Ok(None) => {
+        // `ab init` still writes a shared starter until personal scaffolding lands (setup §2).
+        (Ok(_), Ok(None)) => {
             checks.push(
                 Check::new(
                     cat,
@@ -63,32 +90,34 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
             );
             false
         }
-        Ok(Some(bytes)) => match Config::from_toml_bytes(bytes, Path::new(CONFIG_FILE)) {
-            Ok(_) => {
-                checks.push(Check::new(
-                    cat,
-                    "config.autobuild_toml",
-                    Status::Ok,
-                    "autobuild.toml parses and validates",
-                ));
-                true
-            }
-            Err(err) => {
-                checks.push(
-                    Check::new(
+        (Ok(_), Ok(Some(bytes))) => {
+            match Config::from_toml_bytes_as(bytes, Path::new(primary_label), primary_label) {
+                Ok(_) => {
+                    checks.push(Check::new(
                         cat,
                         "config.autobuild_toml",
-                        Status::Error,
-                        "autobuild.toml does not load",
-                    )
-                    .detail(error_text(&err))
-                    .hint(format!(
-                        "fix autobuild.toml (every finding below is listed separately); {MIGRATE_1X_HINT} for 1.x settings"
-                    )),
-                );
-                false
+                        Status::Ok,
+                        format!("{primary_label} parses and validates"),
+                    ));
+                    true
+                }
+                Err(err) => {
+                    checks.push(
+                        Check::new(
+                            cat,
+                            "config.autobuild_toml",
+                            Status::Error,
+                            format!("{primary_label} does not load"),
+                        )
+                        .detail(error_text(&err))
+                        .hint(format!(
+                            "fix {primary_label} (every finding below is listed separately); {MIGRATE_1X_HINT} for 1.x settings"
+                        )),
+                    );
+                    false
+                }
             }
-        },
+        }
     };
 
     // 2. `.autobuild/local.toml` alone (independent of the base).
@@ -115,7 +144,7 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
             ));
             true
         }
-        Ok(Some(bytes)) => match check_local_layer(bytes) {
+        Ok(Some(bytes)) => match check_local_layer(bytes, primary_label) {
             Ok(()) => {
                 checks.push(Check::new(
                     cat,
@@ -135,7 +164,7 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
                     )
                     .detail(error_text(&err))
                     .hint(format!(
-                        "remove or move the listed keys (committed settings belong in autobuild.toml); {MIGRATE_1X_HINT} for 1.x settings"
+                        "remove or move the listed keys (primary-only settings belong in {primary_label}); {MIGRATE_1X_HINT} for 1.x settings"
                     )),
                 );
                 false
@@ -146,17 +175,30 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
     let src = ConfigSources {
         base: base.clone().ok().flatten(),
         local: local.clone().ok().flatten(),
+        primary_label,
     };
 
     // 3. The merged result.
-    let config = if base_ok && local_ok {
-        match Config::from_sources_at(&src, &root.join(CONFIG_FILE)) {
+    let config = if layout.is_err() {
+        checks.push(Check::new(
+            cat,
+            "config.effective",
+            Status::Skipped,
+            "resolve the dual-primary conflict first",
+        ));
+        None
+    } else if base_ok && local_ok {
+        let primary_path = resolution
+            .primary
+            .clone()
+            .unwrap_or_else(|| root.join(CONFIG_FILE));
+        match Config::from_sources_at(&src, &primary_path) {
             Ok(cfg) => {
                 checks.push(Check::new(
                     cat,
                     "config.effective",
                     Status::Ok,
-                    "effective config (autobuild.toml + local overrides) is valid",
+                    format!("effective config ({primary_label} + local overrides) is valid"),
                 ));
                 Some(cfg)
             }
@@ -178,7 +220,7 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
             cat,
             "config.effective",
             Status::Skipped,
-            "autobuild.toml or .autobuild/local.toml did not load",
+            format!("{primary_label} or {LOCAL_CONFIG_LABEL} did not load"),
         ));
         None
     };
@@ -200,9 +242,9 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
                     Status::Error,
                     "[verify].commands is empty; `ab verify` cannot produce a receipt",
                 )
-                .hint(
-                    "set `[verify].commands` in autobuild.toml to this repository's build, lint and test commands",
-                )
+                .hint(format!(
+                    "set `[verify].commands` in {primary_label} to this repository's build, lint and test commands"
+                ))
             } else {
                 Check::new(
                     cat,
@@ -246,5 +288,9 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
         checks.push(check);
     }
 
-    ConfigOutcome { checks, config }
+    ConfigOutcome {
+        checks,
+        config,
+        layout: resolution,
+    }
 }

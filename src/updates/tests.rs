@@ -10,7 +10,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
-use crate::config::DEFAULT_UPDATE_CHECK_INTERVAL_SECONDS;
+use crate::config::{CONFIG_FILE, DEFAULT_UPDATE_CHECK_INTERVAL_SECONDS, LayoutKind};
 
 // ---- Helpers ----------------------------------------------------------------------------------
 
@@ -1257,7 +1257,8 @@ fn should_start_table() {
 #[test]
 fn start_returns_none_under_cfg_test() {
     let tmp = TempDir::new().unwrap();
-    assert!(UpdateChecker::start(tmp.path(), &UpdatesConfig::default()).is_none());
+    let layout = Layout::new(tmp.path().to_path_buf(), LayoutKind::Shared);
+    assert!(UpdateChecker::start(&layout, &UpdatesConfig::default()).is_none());
 }
 
 #[test]
@@ -1309,7 +1310,8 @@ fn layered_updates_config_hot_reload() {
         check: false,
         check_interval_seconds: 900,
     };
-    let mut layered = LayeredUpdatesConfig::new(root.to_path_buf(), initial);
+    let mut layered =
+        LayeredUpdatesConfig::new(Layout::new(root.to_path_buf(), LayoutKind::Shared), initial);
 
     // Both files missing → defaults.
     assert_eq!(layered.get(), UpdatesConfig::default());
@@ -1369,9 +1371,54 @@ fn layered_updates_config_io_error_keeps_last_good() {
     // A directory where the file should be: reading it is an I/O error, not "missing".
     std::fs::create_dir(root.join(CONFIG_FILE)).unwrap();
     let initial = interval(3600);
-    let mut layered = LayeredUpdatesConfig::new(root.to_path_buf(), initial.clone());
+    let mut layered = LayeredUpdatesConfig::new(
+        Layout::new(root.to_path_buf(), LayoutKind::Shared),
+        initial.clone(),
+    );
     assert_eq!(layered.get(), initial);
     assert_eq!(layered.parses, 0);
+}
+
+#[test]
+fn layered_updates_config_reads_personal_primary_and_keeps_last_good_on_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let personal = crate::config::state_dir(root).join(CONFIG_FILE);
+    std::fs::create_dir_all(personal.parent().unwrap()).unwrap();
+    std::fs::write(
+        &personal,
+        "[updates]
+check_interval_seconds = 600
+",
+    )
+    .unwrap();
+    let mut layered = LayeredUpdatesConfig::new(
+        Layout::new(root.to_path_buf(), LayoutKind::Personal),
+        UpdatesConfig::default(),
+    );
+    assert_eq!(layered.get(), interval(600));
+
+    // Root `autobuild.toml` also appearing is a conflict: never read, never merged.
+    std::fs::write(
+        root.join(CONFIG_FILE),
+        "[updates]
+check = false
+",
+    )
+    .unwrap();
+    assert_eq!(layered.get(), interval(600));
+    std::fs::write(
+        &personal,
+        "[updates]
+check_interval_seconds = 900
+",
+    )
+    .unwrap();
+    assert_eq!(layered.get(), interval(600));
+
+    // Resolving the conflict picks up the personal edit.
+    std::fs::remove_file(root.join(CONFIG_FILE)).unwrap();
+    assert_eq!(layered.get(), interval(900));
 }
 
 // ---- AC4: shutdown ----------------------------------------------------------------------------

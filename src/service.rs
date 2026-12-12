@@ -20,7 +20,7 @@ use crate::board::{
     merge_labels_case_insensitive, normalize_channel_id, validate_ticket_kind,
     validate_ticket_priority, validate_ticket_status,
 };
-use crate::config::{self, Config, board_db_path, config_warnings, validate_runner_spec};
+use crate::config::{self, Config, Layout, board_db_path, resolve_layout, validate_runner_spec};
 use crate::forge::parse_pr_number;
 use crate::git;
 use crate::runner_overrides::{
@@ -44,6 +44,8 @@ const BUILD_SHOW_RECENT_TURNS: i64 = 20;
 pub struct Service {
     pub repo_root: PathBuf,
     pub config: Config,
+    /// The personal or shared layout `config` was loaded from (docs/design/setup.md §1).
+    pub layout: Layout,
     pub actor: String,
     pub build_context: Option<String>,
     /// Test-only override of the forge merge client's `(session, pr.merge)` timeouts; see
@@ -696,10 +698,12 @@ impl Service {
         let repo_root = git::resolve_main_repo_root(cwd)?;
         let actor = resolve()?;
         let build_context = env_nonempty("AB_BUILD");
-        let config = Config::load(&repo_root)?;
+        let layout = resolve_layout(&repo_root).layout()?;
+        let config = layout.load()?;
         Ok(Self {
             repo_root,
             config,
+            layout,
             actor,
             build_context,
             forge_rpc_timeouts: None,
@@ -712,10 +716,12 @@ impl Service {
         actor: String,
         build_context: Option<String>,
     ) -> Result<Self> {
-        let config = Config::load(&repo_root)?;
+        let layout = resolve_layout(&repo_root).layout()?;
+        let config = layout.load()?;
         Ok(Self {
             repo_root,
             config,
+            layout,
             actor,
             build_context,
             forge_rpc_timeouts: None,
@@ -1288,10 +1294,10 @@ impl Service {
     }
 
     fn validate_tickets_for_config(&self, config: &Config) -> Result<TicketValidateResponse> {
-        let mut warnings = config_warnings(&self.repo_root);
+        let mut warnings = self.layout.warnings();
         if config.tickets.source == "local" {
             let mut errors = Vec::new();
-            if let Err(err) = config.validate() {
+            if let Err(err) = config.validate_as(self.layout.primary_label()) {
                 errors.push(format!("{err:#}"));
             }
             if let Err(err) = Board::open_and_init(&board_db_path(&self.repo_root)) {
@@ -3257,7 +3263,14 @@ impl Service {
         if !wt.exists() {
             bail!("build worktree does not exist: {}", wt.display());
         }
-        let receipt = verify::run_verify(&self.repo_root, &self.config, &mut board, &build, &wt)?;
+        let receipt = verify::run_verify(
+            &self.repo_root,
+            &self.config,
+            self.layout.primary_label(),
+            &mut board,
+            &build,
+            &wt,
+        )?;
         let ch = build_channel_id(&build.slug);
         let status_label = if !receipt.clean {
             "DIRTY"
