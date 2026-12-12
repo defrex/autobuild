@@ -6,7 +6,7 @@ The **Runtime** is the deterministic local Rust binary (`ab`) that bridges the d
 
 ## 1. Supervision & Reactive Dispatch (`ab up`)
 
-[Setup §1–2](setup.md) governs layout resolution and first run before supervision. Throughout this spec, `autobuild.toml` means the selected primary. Agent launches carry the resolved paths in [setup §3](setup.md).
+[Setup §1–2](setup.md) governs layout resolution and first run before supervision; the first-run gate runs before anything below (§7 "`ab up` first run"). Throughout this spec, `autobuild.toml` means the selected primary. Agent launches carry the resolved paths in [setup §3](setup.md).
 
 Running `ab up` after setup starts the local supervisor daemon over `.autobuild/board.db` with three small, zero-LLM loops:
 
@@ -994,6 +994,34 @@ An untracked, per-checkout layer for personal settings, merged over `autobuild.t
 - **Exit:** `0` once the mechanical phase succeeds, whatever the doctor state or the session's exit code (the report is the input to setup, not a verdict). `--validate` exits `1` iff the report is not `ok`.
 - **Human output** starts with `Initialized Autobuild 2.0 in <root>`, then `layout: <kind>` (with `(repair)` when `repair`), `board:`, and `created: <primary, repo-relative>` when the starter was written.
 - **`InitResponse`** (`--json`): `repo_root`, `db_path`, `layout` (the post-write [setup §1](setup.md) resolution, the same shape as doctor's `layout`, also from the library `Service::init`), `repair` (`true` when the pre-init basis was not `fresh`), `config_created`, `skills_installed`, `claude_skills_synced`, `legacy_skills_detected`, `git_excludes_added`, `warnings`, plus `config_error` and `guide` (omitted when empty), `doctor`, and, under `--validate` only, `ticket_validation` / `forge_validation`. Config warnings appear once, in the report, never on stderr.
+
+### `ab up` first run (implemented)
+
+[Setup §2](setup.md) ¶3. The CLI runs a gate (`first_run::classify`) for `ab up` before `Service::from_env`, the Board, the supervisor lease, dispatch, launch capture and the TUI. It resolves the main checkout first, so the inherited-`AB_REPO_ROOT` guard refuses before any write.
+
+| Basis ([setup §1](setup.md)) | Pending marker | Gate |
+|---|---|---|
+| conflict | any | doctor report (stdout; `--json`: the report only), then `error:` / `hint:` as `ab init`'s conflict refusal on stderr; exit `1` |
+| shared repair | any | `error: this checkout has shared Autobuild files (<indicators>) but no autobuild.toml` and `hint: run \`ab init\` to repair the shared setup, then \`ab up\`` (`--json`: `{ error, remedy, layout }`); exit `1` |
+| fresh | any | first run |
+| personal primary | present | first run (resume) |
+| personal primary | absent | normal startup |
+| shared primary | any | normal startup (a stale marker is ignored) |
+
+Conflict and shared repair write nothing. A **first run**:
+
+1. Logs `[ab up] no Autobuild setup found; preparing a personal setup` (or `[ab up] resuming unfinished Autobuild setup`) on stderr.
+2. Runs `ab init`'s mechanical phase and doctor with default options (personal on a fresh checkout, a repair on a resumed one, so edited config and skills are kept). A refusal prints exactly as `ab init`'s and exits `1` with nothing written (no marker).
+3. Writes the pending marker `.autobuild/first-run.json` (`{ version: 1, started_at, layout: "personal" }`, through a PID-suffixed temp file and a rename). Any later exit, or a crash, leaves it, so the next `ab up` resumes. Presence alone counts; the content is informational.
+4. Prints the `ab init` lines and the doctor report (`--json`: exactly one `InitResponse` on stdout).
+5. If the report is `ok` (what makes `ab doctor` exit `0`), it removes the marker, logs `[ab up] setup complete; starting Autobuild.` and continues into normal startup in the same process. This holds in every mode.
+6. Otherwise it picks the mode as `ab init` does (`--json`, harness and turn-identity variables, and non-TTY stdin/stdout mean agent mode):
+   - **Agent mode:** prints the `Next:` lines and `Then run \`ab up\` again …` (human output only), then exits `1`. It never launches a child.
+   - **Interactive:** picks a CLI like `ab init` and launches the same setup session (prompt, environment and `SIGINT` handling). With no supported CLI on `PATH`, or when the launch fails (a warning), it prints the `Next:` lines and how to resume, then exits `1`.
+     - A session that exits unsuccessfully (non-zero, or killed by a signal such as Ctrl-C) is a **cancellation**: `Setup was cancelled; nothing was started. Your edits are kept in .autobuild/; re-run \`ab up\` to resume.`, exit `1`, with no re-check.
+     - Otherwise it re-runs doctor. If the report is still not `ok`, it prints the report, the `Next:` lines and `Setup is not finished; re-run \`ab up\` to resume setup.`, then exits `1`. If it is `ok`, it continues as in step 5.
+
+Every unsuccessful exit happens before the Board is opened by `ab up`, so there is no lease, dispatch, timezone seeding or TUI. `launch_setup_agent` returns the child's `ExitStatus` so a signal kill is not success. `ab init` still ignores the session's status.
 
 ### `ab doctor` (implemented)
 

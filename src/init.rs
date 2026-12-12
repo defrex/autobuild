@@ -724,14 +724,14 @@ const SETUP_REMOVED_ENV: &[&str] = &[
 /// Runs `cli` (at `exe`) interactively in `repo_root` with `prompt`, inheriting stdio, and waits
 /// for it. While it runs, `SIGINT` (Ctrl-C) goes to the agent only: this process ignores it and
 /// the child gets the default disposition back. `SIGTERM` / `SIGHUP` are left alone. Returns the
-/// child's exit code (`0` when killed by a signal).
+/// child's exit status: a signal kill is not success, so callers can treat Ctrl-C as cancellation.
 pub fn launch_setup_agent(
     repo_root: &Path,
     cli: SetupCli,
     exe: &Path,
     prompt: &str,
     path_override: Option<OsString>,
-) -> Result<i32> {
+) -> Result<std::process::ExitStatus> {
     let base = crate::runner::interactive_director_command(
         &ResolvedRoleRunner {
             runner: cli.as_str().to_string(),
@@ -773,7 +773,7 @@ pub fn launch_setup_agent(
         .with_context(|| format!("failed to launch `{}`", exe.display()))?
         .wait()
         .with_context(|| format!("failed to wait for `{}`", cli.as_str()))?;
-    Ok(status.code().unwrap_or(0))
+    Ok(status)
 }
 
 /// Ignores `SIGINT` in this process until dropped, then restores the previous disposition.

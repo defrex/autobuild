@@ -314,105 +314,14 @@ fn non_tty_init_never_launches_an_agent() {
 
 #[cfg(target_os = "linux")]
 mod pty {
-    use std::fs::File;
-    use std::io::Read;
-    use std::os::fd::{FromRawFd, OwnedFd};
-    use std::os::unix::process::CommandExt;
-    use std::thread;
-    use std::time::{Duration, Instant};
-
+    use super::support::pty::PtyRun;
     use super::*;
 
-    fn open_pty() -> (OwnedFd, OwnedFd) {
-        let (mut master_fd, mut slave_fd) = (-1, -1);
-        let ws = libc::winsize {
-            ws_row: 40,
-            ws_col: 120,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: openpty writes two fds into the provided out-params.
-        let rc = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                &ws,
-            )
-        };
-        assert_eq!(rc, 0, "openpty failed");
-        // SAFETY: plain fcntl on an fd we own; the child must not inherit the master.
-        unsafe { libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-        // SAFETY: both fds were just returned by openpty and are owned here.
-        unsafe {
-            (
-                OwnedFd::from_raw_fd(master_fd),
-                OwnedFd::from_raw_fd(slave_fd),
-            )
-        }
-    }
-
-    struct PtyRun {
-        code: Option<i32>,
-        output: String,
-    }
-
-    /// Runs `ab <args>` with stdin, stdout and stderr on a pty slave (a human terminal), with
-    /// extra environment `vars`, and drains the master until the child exits.
+    /// Runs `ab <args>` on a pty (a human terminal) with extra environment `vars`.
     fn run_on_pty(env: &Env, args: &[&str], vars: &[(&str, &str)]) -> PtyRun {
-        let (master, slave) = open_pty();
         let mut cmd = env.command(args);
-        cmd.env("TERM", "xterm-256color")
-            .envs(vars.iter().copied())
-            .stdin(Stdio::from(slave.try_clone().unwrap()))
-            .stdout(Stdio::from(slave.try_clone().unwrap()))
-            .stderr(Stdio::from(slave.try_clone().unwrap()));
-        // SAFETY: only async-signal-safe libc calls between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn().expect("spawn ab");
-        // Drop every parent copy of the slave so the master sees EOF / EIO once the child exits.
-        drop(cmd);
-        drop(slave);
-        let mut master = File::from(master);
-        let reader = thread::spawn(move || {
-            let mut out = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                match master.read(&mut buf) {
-                    // Linux reports EIO on the master once every slave fd is closed.
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => out.extend_from_slice(&buf[..n]),
-                }
-            }
-            out
-        });
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                panic!("`ab {args:?}` did not exit on the pty");
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
-        let output = String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
-        PtyRun {
-            code: status.code(),
-            output,
-        }
+        cmd.envs(vars.iter().copied());
+        super::support::pty::run_on_pty(cmd)
     }
 
     #[test]

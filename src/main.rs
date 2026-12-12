@@ -710,21 +710,9 @@ fn run_init(cwd: &Path, json: bool, flags: InitFlags) -> Result<()> {
     ) {
         Ok(res) => res,
         Err(err) => match err.downcast_ref::<init::InitRefusal>() {
-            // Refused before writing anything (setup §2): the reason, the remedy, and the
-            // unchanged checkout's layout.
             Some(refusal) => {
-                if json {
-                    print_json(&serde_json::json!({
-                        "error": refusal.message(),
-                        "remedy": refusal.remedy(),
-                        "layout": autobuild::config::resolve_layout(&root),
-                    }))?;
-                    std::io::stdout().flush()?;
-                } else {
-                    eprintln!("error: {}", refusal.message());
-                    eprintln!("hint: {}", refusal.remedy());
-                }
-                std::process::exit(1);
+                print_init_refusal(json, &root, refusal)?;
+                exit_flushed(1);
             }
             None => return Err(err),
         },
@@ -737,33 +725,7 @@ fn run_init(cwd: &Path, json: bool, flags: InitFlags) -> Result<()> {
     if json {
         print_json(&res)?;
     } else {
-        println!("Initialized Autobuild 2.0 in {}", res.repo_root);
-        if let Some(kind) = res.layout.kind {
-            let repair = if res.repair { " (repair)" } else { "" };
-            println!("  layout: {kind}{repair}");
-        }
-        println!("  board: {}", res.db_path);
-        if res.config_created
-            && let Some(primary) = &res.layout.primary
-        {
-            let shown = primary.strip_prefix(&root).unwrap_or(primary);
-            println!("  created: {}", shown.display());
-        }
-        if !res.skills_installed.is_empty() {
-            println!("  skills: {}", res.skills_installed.join(", "));
-        }
-        if !res.claude_skills_synced.is_empty() {
-            println!("  claude skills: {}", res.claude_skills_synced.join(", "));
-        }
-        for pattern in &res.git_excludes_added {
-            println!("  git exclude: {pattern}");
-        }
-        for warning in &res.warnings {
-            eprintln!("warning: {warning}");
-        }
-        println!();
-        print!("{}", autobuild::doctor::render_human(&report, &root));
-        println!();
+        print_init_summary(&res, &report, &root);
         match mode {
             InitMode::Interactive if report.state != autobuild::doctor::RepoState::Healthy => {
                 run_setup_agent(&root, &report, res.repair)?;
@@ -791,9 +753,7 @@ fn run_setup_agent(
 ) -> Result<()> {
     use autobuild::init;
 
-    let preferred = Config::load(root).ok().map(|c| c.director.runner);
-    let path = std::env::var_os("PATH");
-    let Some((cli, exe)) = init::select_setup_cli(preferred.as_deref(), path.as_deref()) else {
+    let Some((cli, exe)) = select_setup_cli(root) else {
         for line in init::next_steps(report) {
             println!("{line}");
         }
@@ -820,9 +780,239 @@ fn run_setup_agent(
     Ok(())
 }
 
+/// Flushes stdout (so piped callers never lose buffered output) and exits with `code`.
+fn exit_flushed(code: i32) -> ! {
+    let _ = std::io::stdout().flush();
+    std::process::exit(code)
+}
+
+/// An [`autobuild::init::InitRefusal`] (refused before writing anything, setup §2): the reason,
+/// the remedy, and the unchanged checkout's layout (`{error, remedy, layout}` under `--json`).
+fn print_init_refusal(
+    json: bool,
+    root: &Path,
+    refusal: &autobuild::init::InitRefusal,
+) -> Result<()> {
+    print_refusal(json, root, &refusal.message(), &refusal.remedy())
+}
+
+/// `error:` / `hint:` on stderr, or `{error, remedy, layout}` on stdout under `--json`.
+fn print_refusal(json: bool, root: &Path, message: &str, remedy: &str) -> Result<()> {
+    if json {
+        print_json(&serde_json::json!({
+            "error": message,
+            "remedy": remedy,
+            "layout": autobuild::config::resolve_layout(root),
+        }))?;
+        std::io::stdout().flush()?;
+    } else {
+        eprintln!("error: {message}");
+        eprintln!("hint: {remedy}");
+    }
+    Ok(())
+}
+
+/// The human `ab init` summary followed by the doctor report (shared by `ab init` and the first
+/// `ab up`).
+fn print_init_summary(
+    res: &autobuild::service::InitResponse,
+    report: &autobuild::doctor::DoctorReport,
+    root: &Path,
+) {
+    println!("Initialized Autobuild 2.0 in {}", res.repo_root);
+    if let Some(kind) = res.layout.kind {
+        let repair = if res.repair { " (repair)" } else { "" };
+        println!("  layout: {kind}{repair}");
+    }
+    println!("  board: {}", res.db_path);
+    if res.config_created
+        && let Some(primary) = &res.layout.primary
+    {
+        let shown = primary.strip_prefix(root).unwrap_or(primary);
+        println!("  created: {}", shown.display());
+    }
+    if !res.skills_installed.is_empty() {
+        println!("  skills: {}", res.skills_installed.join(", "));
+    }
+    if !res.claude_skills_synced.is_empty() {
+        println!("  claude skills: {}", res.claude_skills_synced.join(", "));
+    }
+    for pattern in &res.git_excludes_added {
+        println!("  git exclude: {pattern}");
+    }
+    for warning in &res.warnings {
+        eprintln!("warning: {warning}");
+    }
+    println!();
+    print!("{}", autobuild::doctor::render_human(report, root));
+    println!();
+}
+
+/// The coding CLI that hosts an interactive setup session: the configured `[director].runner`
+/// when it is a supported CLI on `PATH`, else the first supported one found.
+fn select_setup_cli(root: &Path) -> Option<(autobuild::init::SetupCli, std::path::PathBuf)> {
+    let preferred = Config::load(root).ok().map(|c| c.director.runner);
+    let path = std::env::var_os("PATH");
+    autobuild::init::select_setup_cli(preferred.as_deref(), path.as_deref())
+}
+
+/// The first-run gate of `ab up` (setup §2, runtime.md §7): runs before the Board is opened, the
+/// supervisor lease is taken or the TUI starts. Returns `Ok` to continue into normal startup;
+/// otherwise prints what to do next and exits `1` without dispatching anything.
+fn prepare_up(cwd: &Path, json: bool) -> Result<()> {
+    use autobuild::doctor::{self, DoctorEnv};
+    use autobuild::first_run::{self, UpGate};
+    use autobuild::init::{self, InitMode, InitOptions, ModeInputs};
+
+    // The inherited-`AB_REPO_ROOT` guard refuses here, before anything is written.
+    let root = autobuild::git::resolve_main_repo_root(cwd)?;
+    let resolution = autobuild::config::resolve_layout(&root);
+    let resume = match first_run::classify(&resolution, first_run::is_pending(&root)) {
+        UpGate::Proceed => return Ok(()),
+        UpGate::Conflict => {
+            // Doctor-style diagnostics (read-only), then the refusal.
+            let run = doctor::run(&root, &DoctorEnv::from_process());
+            if json {
+                print_json(&run.report)?;
+            } else {
+                print!("{}", doctor::render_human(&run.report, &root));
+            }
+            let refusal = init::InitRefusal::Conflict(
+                autobuild::config::layout::LayoutConflict::for_root(&root),
+            );
+            eprintln!("error: {}", refusal.message());
+            eprintln!("hint: {}", refusal.remedy());
+            exit_flushed(1);
+        }
+        UpGate::SharedRepair { indicators } => {
+            print_refusal(
+                json,
+                &root,
+                &format!(
+                    "this checkout has shared Autobuild files ({}) but no autobuild.toml",
+                    indicators.join(", ")
+                ),
+                "run `ab init` to repair the shared setup, then `ab up`",
+            )?;
+            exit_flushed(1);
+        }
+        UpGate::FirstRun { resume } => resume,
+    };
+
+    if resume {
+        eprintln!("[ab up] resuming unfinished Autobuild setup");
+    } else {
+        eprintln!("[ab up] no Autobuild setup found; preparing a personal setup");
+    }
+    let res =
+        match init::run_with_doctor(&root, &InitOptions::default(), &DoctorEnv::from_process()) {
+            Ok(res) => res,
+            Err(err) => match err.downcast_ref::<init::InitRefusal>() {
+                Some(refusal) => {
+                    print_init_refusal(json, &root, refusal)?;
+                    exit_flushed(1);
+                }
+                None => return Err(err),
+            },
+        };
+    // Before any doctor gating, so a later failure (or a crash) leaves setup pending.
+    first_run::mark_pending(&root)?;
+    let report = res
+        .doctor
+        .clone()
+        .expect("run_with_doctor always sets the report");
+    if json {
+        print_json(&res)?;
+    } else {
+        print_init_summary(&res, &report, &root);
+    }
+    std::io::stdout().flush()?;
+
+    let setup_complete = |root: &Path| -> Result<()> {
+        first_run::clear_pending(root)?;
+        eprintln!("[ab up] setup complete; starting Autobuild.");
+        Ok(())
+    };
+    if report.ok {
+        return setup_complete(&root);
+    }
+
+    let env_lookup = |key: &str| std::env::var(key).ok();
+    let mode = init::resolve_mode(&ModeInputs {
+        no_agent: false,
+        json,
+        validate: false,
+        stdin_tty: std::io::stdin().is_terminal(),
+        stdout_tty: std::io::stdout().is_terminal(),
+        env: &env_lookup,
+    });
+    // Next steps (human output only), then exit 1 without starting anything.
+    let unfinished = |report: &autobuild::doctor::DoctorReport, extra: &str| -> ! {
+        if !json {
+            for line in init::next_steps(report) {
+                println!("{line}");
+            }
+            println!("{extra}");
+        }
+        eprintln!("[ab up] setup is not finished; nothing was started");
+        exit_flushed(1)
+    };
+    if let InitMode::Agent(_) = mode {
+        unfinished(
+            &report,
+            "Then run `ab up` again (in a human terminal, `ab up` can finish setup with a coding agent).",
+        );
+    }
+
+    let Some((cli, exe)) = select_setup_cli(&root) else {
+        unfinished(
+            &report,
+            &format!(
+                "No supported coding CLI (`claude`, `codex`, `agy`) was found on PATH: install one and re-run `ab up`, or ask your coding agent to read {} and get `ab doctor` healthy, then re-run `ab up`.",
+                init::guide_pointer(&report)
+            ),
+        );
+    };
+    println!("Launching {} to finish setup...", cli.as_str());
+    std::io::stdout().flush()?;
+    let prompt = init::setup_prompt(&root, &report, res.repair);
+    let status = match init::launch_setup_agent(&root, cli, &exe, &prompt, None) {
+        Ok(status) => status,
+        Err(err) => {
+            eprintln!("warning: {err:#}");
+            unfinished(
+                &report,
+                "Fix the launch problem, then re-run `ab up` to resume setup.",
+            );
+        }
+    };
+    if !status.success() {
+        println!(
+            "Setup was cancelled; nothing was started. Your edits are kept in .autobuild/; re-run `ab up` to resume."
+        );
+        exit_flushed(1);
+    }
+    let run = doctor::run(&root, &DoctorEnv::from_process());
+    if !run.report.ok {
+        println!();
+        print!("{}", doctor::render_human(&run.report, &root));
+        println!();
+        unfinished(
+            &run.report,
+            "Setup is not finished; re-run `ab up` to resume setup.",
+        );
+    }
+    setup_complete(&root)
+}
+
 fn main() -> Result<()> {
     let cli = parse_cli();
     let cwd = std::env::current_dir()?;
+
+    if matches!(cli.command, Commands::Up { .. }) {
+        // First-run setup before `Service::from_env`, the Board, the lease and the TUI.
+        prepare_up(&cwd, cli.json)?;
+    }
 
     match cli.command {
         Commands::Doctor => return run_doctor(&cwd, cli.json),
