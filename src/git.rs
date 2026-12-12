@@ -2386,6 +2386,7 @@ bare
 
         use super::super::*;
         use super::{git_ok, init_repo, merge_tmp};
+        use crate::test_support::write_exec;
         use crate::worktree_lock::WorktreeLock;
 
         /// A lock held by this test (outside the repository), with its resolved path.
@@ -2397,12 +2398,6 @@ bare
             (lock, path)
         }
 
-        fn write_exec(path: &Path, body: &str) {
-            use std::os::unix::fs::PermissionsExt;
-            fs::write(path, body).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
         /// A `git` shim that logs each subcommand (leading `-c k=v` pairs stripped in a copy of
         /// argv only), applies `cases` (a `case "$sub" in` body), then execs real Git with the
         /// **original** argv.
@@ -2411,7 +2406,7 @@ bare
             let path = dir.join("git-shim");
             write_exec(
                 &path,
-                &format!(
+                format!(
                     "#!/bin/sh\nsub=$(while [ \"$1\" = -c ]; do shift 2; done; printf '%s' \"$*\")\n\
                      printf '%s\\n' \"$sub\" >> '{log}'\ncase \"$sub\" in\n{cases}\nesac\nexec git \"$@\"\n",
                     log = log.display()

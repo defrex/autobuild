@@ -480,20 +480,17 @@ fn run_with_doctor_sets_guide_pointers_and_gates_legacy_fields() {
 #[cfg(unix)]
 #[test]
 fn launch_setup_agent_runs_the_probed_cli_with_a_clean_env() {
-    use std::os::unix::fs::PermissionsExt;
     let repo = TempDir::new().unwrap();
     let bin = TempDir::new().unwrap();
     let out = repo.path().join("out.txt");
     let script = bin.path().join("agy");
-    fs::write(
+    crate::test_support::write_exec(
         &script,
         format!(
             "#!/bin/sh\n{{ printf '%s\\n' \"$@\"; echo \"root=$AB_REPO_ROOT\"; echo \"role=${{AB_ROLE-unset}}\"; echo \"pwd=$(pwd)\"; }} > '{}'\nexit 3\n",
             out.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let code = launch_setup_agent(
         repo.path(),
         SetupCli::Agy,
