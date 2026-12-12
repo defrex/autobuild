@@ -190,7 +190,7 @@ Use an **Integration Branch** when a larger initiative splits into multiple coor
 ## Pull Requests & Forge Landing
 
 **Applies when** your prompt has a `## Forge` section (provider ≠ `local`).
-If it is missing (e.g. an interactive session), check `[forge] provider` in `autobuild.toml`; if it is absent or `local`, every merge is local and this section does not apply.
+If it is missing (e.g. an interactive session), check `[forge] provider` in the primary config named in your prompt's `## Autobuild Setup`; if it is absent or `local`, every merge is local and this section does not apply.
 Active-build lines show the linked PR as `PR #n [state] <url>`.
 
 - **Extra merge gates** for a PR-backed build: CI green, no unresolved human `changes_requested` review, and the remote PR head equal to the verified `HEAD`.

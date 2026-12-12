@@ -13,7 +13,7 @@ It drives no build stage and changes no files on its own.
 ## When to Use
 
 - Answering how Autobuild works, or why a build did what it did.
-- Editing `autobuild.toml`, an installed `.agents/skills/ab-*` skill, or a verify script.
+- Editing the primary config, an installed `ab-*` skill, or a verify script.
 - Reproducing a feature that Autobuild 1.x hard-coded (merge consent, generated files, path-scoped verify, optimization nodes, and so on).
 - Upgrading a repository from Autobuild 1.x.
 
@@ -23,7 +23,8 @@ It is never a Board actor and is never spawned: `ab spawn guide`, `[roles.guide]
 ## Ground Rules
 
 1. **The repository decides its own configuration.**
-   For anything repository-specific, read `autobuild.toml`, the installed `.agents/skills/ab-*/SKILL.md` files (which the repository may have customized), and the repository's own `AGENTS.md` / `CLAUDE.md`.
+   For anything repository-specific, read the primary config, the installed `ab-*/SKILL.md` files (which may have been customized), and the repository's own `AGENTS.md` / `CLAUDE.md`.
+   A personal setup keeps them in `.autobuild/autobuild.toml` and `.autobuild/skills/`, a shared one in `autobuild.toml` and `.agents/skills/`; Autobuild agent prompts name the exact paths under `## Autobuild Setup`.
    When this guide and the repository disagree about the repository, the repository wins.
 2. **Answer what was asked.**
    This guide is background knowledge, not a mandate to audit or change anything the user did not ask about.
@@ -33,7 +34,7 @@ It is never a Board actor and is never spawned: `ab spawn guide`, `[roles.guide]
    Repository policy belongs in the `## Repository Customizations` section at the end of the relevant installed skill, where `ab skills upgrade` preserves it.
    Autobuild deliberately keeps opinions out of core code; see `references/cookbook.md` before asking for a new config key.
 5. **Never hand-edit Autobuild's own state.**
-   Do not edit `.agents/skills/.ab-pristine/` (the pristine skill baseline), `.autobuild/board.db`, or anything under `.autobuild/skills-upgrade/`.
+   Do not edit `.ab-pristine/` in the skills directory (the pristine skill baseline), `.autobuild/board.db`, or anything under `.autobuild/skills-upgrade/`.
 6. **Scratch experiments with `ab` run in an isolated directory.**
    Use a fresh temporary directory outside any repository (or `git init` it first), unset every inherited `AB_*` variable, then set `AB_REPO_ROOT` to the scratch directory.
    `ab` refuses to run when an inherited `AB_REPO_ROOT` does not match the current repository.
@@ -48,7 +49,7 @@ Read only the file your task needs.
 | File | Read when |
 |---|---|
 | `references/system.md` | You need the 2.0 model: roles and authority, the Board and channels, the build lifecycle, turn budgets, integration branches, ticket and forge adapters, skills and upgrades, and update alerts, upgrade builds and restart. |
-| `references/config.md` | You are reading or editing `autobuild.toml`. |
+| `references/config.md` | You are reading or editing the primary config. |
 | `references/cli.md` | You need an `ab` command or flag. |
 | `references/cookbook.md` | You want a 1.x feature, or a policy that is not a config key, in 2.0. |
 | `references/custom-runners.md` | You are wiring another agent CLI (Pi, OpenCode, Gemini CLI, a wrapper) in as a runner with `cmd:` / `sh:`. |

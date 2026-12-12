@@ -113,7 +113,7 @@ In short:
 ## Pull Request Workflow (forge repos)
 
 **Applies when** your prompt has a `## Forge` section (provider ≠ `local`).
-If it is missing (e.g. an interactive session), check `[forge] provider` in `autobuild.toml`; if it is absent or `local`, use the local flow above and never push or open a PR.
+If it is missing (e.g. an interactive session), check `[forge] provider` in the primary config named in your prompt's `## Autobuild Setup`; if it is absent or `local`, use the local flow above and never push or open a PR.
 The `## Forge` section also shows the build's `Linked PR` (or `none yet`) and the repo's `merge_policy`.
 
 - **Hand forge context to specialists.**
@@ -209,7 +209,7 @@ When their request needs a Director or user decision, escalate it as usual.
 - **Route one job to another runner or model when policy says so:** `ab spawn <role> --prompt "..." --model <model>` changes only the model and keeps the resolved runner and args.
   `--runner <spec>` switches the runner and drops inherited model and args, so pass any `--model` or `--arg` the new runner needs.
   `--arg` replaces inherited args.
-  You may only do this on your own build; the default is whatever `autobuild.toml` and Director overrides resolve.
+  You may only do this on your own build; the default is whatever the primary config, `.autobuild/local.toml` and Director overrides resolve.
   Routing policy (by label, path, complexity or task) belongs in `## Repository Customizations`.
   Override flags on a re-spawn replace the previous job's override; restate `--runner` to keep it.
 - **Held turns are an operator decision:** If `ab status` or `ab build show` lists a held turn, reconciliation could not prove a crashed turn's processes dead, and dispatch for the build stays blocked.

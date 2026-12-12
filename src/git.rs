@@ -2058,7 +2058,8 @@ bare
     fn repo_with_installed_artifacts() -> TempDir {
         let repo = init_repo();
         let root = repo.path();
-        crate::skills::install_default_skills(root, false).unwrap();
+        crate::skills::install_default_skills(&crate::skills::SkillTree::shared(root), false)
+            .unwrap();
         crate::skills::sync_claude_skills(root, false).unwrap();
         fs::create_dir_all(root.join(".autobuild/artifacts")).unwrap();
         fs::write(root.join(".autobuild/board.db"), "board").unwrap();
@@ -2260,6 +2261,51 @@ bare
         git_ok(root, &["checkout", "--", ".autobuild/tracked.txt"]);
 
         merge_branch_locally(root, "main-v2", "feat", "Merge feat", &merge_tmp(root)).unwrap();
+    }
+
+    /// #1666: the personal primary and customized personal skills live under `.autobuild/`, so
+    /// they never block a merge, while customized shared skills still do.
+    #[test]
+    fn merge_guard_ignores_customized_personal_files_but_still_blocks_shared_dirt() {
+        let repo = init_repo();
+        let root = repo.path();
+        crate::skills::install_default_skills(&crate::skills::SkillTree::personal(root), false)
+            .unwrap();
+        fs::write(
+            root.join(".autobuild/skills/ab-coder/SKILL.md"),
+            "my coder\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".autobuild/skills/ab-guide/references/cookbook.md"),
+            "my cookbook\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".autobuild/autobuild.toml"),
+            "base_branch = \"main-v2\"\n",
+        )
+        .unwrap();
+        let feat = root.join(".autobuild/worktrees/feat");
+        create_worktree(root, "main-v2", "feat", &feat).unwrap();
+        fs::write(feat.join("feat.txt"), "feature\n").unwrap();
+        git_ok(&feat, &["add", "feat.txt"]);
+        git_ok(&feat, &["commit", "-m", "feat"]);
+        assert!(merge_blocking_changes(root).unwrap().is_empty());
+
+        // An untracked customized shared skill still blocks.
+        let shared = root.join(".agents/skills/ab-coder/SKILL.md");
+        fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        fs::write(&shared, "custom shared coder\n").unwrap();
+        assert_dirty_refusal(root, "?? .agents/skills/ab-coder/SKILL.md");
+        fs::remove_dir_all(root.join(".agents")).unwrap();
+
+        merge_branch_locally(root, "main-v2", "feat", "Merge feat", &merge_tmp(root)).unwrap();
+        assert!(root.join("feat.txt").is_file());
+        assert_eq!(
+            fs::read_to_string(root.join(".autobuild/skills/ab-coder/SKILL.md")).unwrap(),
+            "my coder\n"
+        );
     }
 
     /// #1563: the non-role `ab-guide` skill (with nested `references/`) is install output like

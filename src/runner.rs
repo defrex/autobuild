@@ -16,7 +16,7 @@ use crate::board::{
     Board, Build, Message, SpecialistJob, Ticket, Timer, TurnUsage, build_channel_id, now_rfc3339,
     turn_transcript_rel_path,
 };
-use crate::config::{Config, ResolvedRoleRunner, RunnerSpec, artifacts_dir};
+use crate::config::{Config, Layout, ResolvedRoleRunner, RunnerSpec, artifacts_dir};
 use crate::proc_group::{self, GroupChild, LeaderState};
 use crate::process::{GroupRegistration, TurnProcessRegistry};
 use crate::runner_overrides::EffectiveRunner;
@@ -1559,12 +1559,12 @@ pub(crate) fn interactive_director_command(
 
 /// Launches an interactive native coding CLI in the `director` role.
 pub fn launch_interactive_director(
-    repo_root: &Path,
+    layout: &Layout,
     config: &Config,
     board: &mut Board,
 ) -> Result<i32> {
     launch_interactive_director_with(
-        repo_root,
+        layout,
         config,
         board,
         &mut InteractiveLaunchHooks::default(),
@@ -1579,13 +1579,15 @@ pub fn launch_interactive_director(
 /// over (ADR 009 [D2]).
 #[doc(hidden)]
 pub fn launch_interactive_director_with(
-    repo_root: &Path,
+    layout: &Layout,
     config: &Config,
     board: &mut Board,
     hooks: &mut InteractiveLaunchHooks<'_>,
 ) -> Result<i32> {
+    let repo_root = layout.repo_root();
     let config_runner = config.resolve_role("director");
-    let skill = skills::load_skill(repo_root, "director")?;
+    let skill = skills::load_skill(layout, "director")?;
+    let setup_section = format_setup_section(layout);
     let builds = board.list_builds(false)?;
     let pending_wakes = board.list_pending_wakes(Some("director"))?;
 
@@ -1608,7 +1610,7 @@ pub fn launch_interactive_director_with(
         .unwrap_or_else(|_| crate::timezone::DisplayTimezone::unset());
     let tz_bullet = format_display_timezone_bullet(&display_tz, chrono::Utc::now());
     let initial_prompt = format!(
-        "{skill}\n\n---\n\n## Live Session Context\n- Repository: `{}`\n- Base branch: `{}`\n{tz_bullet}\n- Active builds:\n{builds_block}\n- Pending wakes for director: {}{forge_section}\n\nGreet the user concisely, summarize any pending `#merges` or `#escalations` (check `ab inbox`), and ask what they want to direct next.",
+        "{skill}\n\n---\n\n{setup_section}\n\n## Live Session Context\n- Repository: `{}`\n- Base branch: `{}`\n{tz_bullet}\n- Active builds:\n{builds_block}\n- Pending wakes for director: {}{forge_section}\n\nGreet the user concisely, summarize any pending `#merges` or `#escalations` (check `ab inbox`), and ask what they want to direct next.",
         repo_root.display(),
         config.base_branch,
         pending_wakes.len()
@@ -1937,8 +1939,59 @@ fn format_cross_channel_section(messages: &[Message]) -> String {
     format!("\n\n## Cross-Channel Mentions / Directives\n{body}")
 }
 
+/// The `## Autobuild Setup` prompt section (docs/design/setup.md §3): the selected layout and the
+/// absolute main-checkout paths of its primary config, local overrides, skills and guide, each
+/// annotated when absent. Every managed agent prompt (Lead, specialists, both Directors and the
+/// `ab init` setup agent) carries it so canonical skills never assume a fixed location. A
+/// relative root (an explicit relative `AB_REPO_ROOT`) is made absolute against the current
+/// directory; an absolute one is kept as spelled.
+pub fn format_setup_section(layout: &Layout) -> String {
+    use crate::config::layout::is_present;
+    let root = layout.repo_root();
+    let abs = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(root))
+            .unwrap_or_else(|_| root.to_path_buf())
+    };
+    let layout = Layout::new(abs, layout.kind());
+    let note = |path: &Path, absent: &str| {
+        if is_present(path) {
+            String::new()
+        } else {
+            format!(" ({absent})")
+        }
+    };
+    let describe = match layout.kind() {
+        crate::config::LayoutKind::Personal => {
+            "ignored files in the main checkout; edit them there, never copy them into a worktree or commit them"
+        }
+        crate::config::LayoutKind::Shared => {
+            "committed primary config and skills; read them here, edit them in your worktree at the same repo-relative path and commit (`.autobuild/local.toml` stays ignored in the main checkout)"
+        }
+    };
+    let primary = layout.primary_path();
+    let local = layout.local_path();
+    let skills_dir = layout.skills_dir();
+    let guide = layout.guide_path();
+    format!(
+        "## Autobuild Setup\n- Layout: `{kind}` — {describe}.\n- Main checkout: `{root}`\n- Primary config: `{primary}`{primary_note}\n- Local overrides: `{local}`{local_note}\n- Skills: `{skills}`{skills_note}\n- Guide: `{guide}`{guide_note}",
+        kind = layout.kind(),
+        root = layout.repo_root().display(),
+        primary = primary.display(),
+        primary_note = note(&primary, "not present; defaults apply"),
+        local = local.display(),
+        local_note = note(&local, "not present"),
+        skills = skills_dir.display(),
+        skills_note = note(&skills_dir, "not installed; embedded defaults apply"),
+        guide = guide.display(),
+        guide_note = note(&guide, "not installed"),
+    )
+}
+
 pub fn compose_lead_prompt(
-    repo_root: &Path,
+    layout: &Layout,
     build: &Build,
     pinned_summary: Option<&str>,
     unread_messages: &[Message],
@@ -1946,7 +1999,7 @@ pub fn compose_lead_prompt(
     jobs: &[SpecialistJob],
 ) -> Result<String> {
     compose_lead_prompt_with(
-        repo_root,
+        layout,
         build,
         pinned_summary,
         unread_messages,
@@ -1961,7 +2014,7 @@ pub fn compose_lead_prompt(
 /// `## Pending Timers` snapshot (`pending_timers`: already filtered and sorted by the caller).
 #[allow(clippy::too_many_arguments)]
 pub fn compose_lead_prompt_with(
-    repo_root: &Path,
+    layout: &Layout,
     build: &Build,
     pinned_summary: Option<&str>,
     unread_messages: &[Message],
@@ -1970,7 +2023,8 @@ pub fn compose_lead_prompt_with(
     forge: Option<&crate::forge::PromptForgeContext>,
     pending_timers: &[Timer],
 ) -> Result<String> {
-    let skill = skills::load_skill(repo_root, "lead")?;
+    let skill = skills::load_skill(layout, "lead")?;
+    let setup_section = format_setup_section(layout);
     let forge_section = forge
         .map(|f| f.render_build_section(build))
         .unwrap_or_default();
@@ -2041,6 +2095,8 @@ pub fn compose_lead_prompt_with(
 
 ---
 
+{setup_section}
+
 ## Current Build State
 - Build slug: `{slug}` (id: `{id}`)
 - Ticket: `{ticket}`
@@ -2084,13 +2140,14 @@ Take the appropriate next action(s) using `ab` CLI commands (`ab build update`, 
 }
 
 pub fn compose_specialist_prompt(
-    repo_root: &Path,
+    layout: &Layout,
     build: &Build,
     job: &SpecialistJob,
     pinned_summary: Option<&str>,
     recent_messages: &[Message],
 ) -> Result<String> {
-    let skill = skills::load_skill(repo_root, &job.role)?;
+    let skill = skills::load_skill(layout, &job.role)?;
+    let setup_section = format_setup_section(layout);
     let ch = build_channel_id(&build.slug);
     let thread_hint = job
         .thread_id
@@ -2121,6 +2178,8 @@ pub fn compose_specialist_prompt(
         r#"{skill}
 
 ---
+
+{setup_section}
 
 ## Build Context
 - Build slug: `{slug}`
@@ -2206,7 +2265,7 @@ fn format_active_build_line(b: &Build) -> String {
 }
 
 pub fn compose_reactive_director_prompt(
-    repo_root: &Path,
+    layout: &Layout,
     builds: &[Build],
     ready_tickets: &[Ticket],
     current_briefing: Option<&str>,
@@ -2215,7 +2274,7 @@ pub fn compose_reactive_director_prompt(
     health_check: Option<&str>,
 ) -> Result<String> {
     compose_reactive_director_prompt_with(
-        repo_root,
+        layout,
         builds,
         ready_tickets,
         current_briefing,
@@ -2284,10 +2343,11 @@ pub fn format_display_timezone_bullet(
 
 /// [`compose_reactive_director_prompt`] with the optional `## Forge` section (A11), the
 /// `## Pending Timers` snapshot (`pending_timers`: already filtered and sorted by the caller), and
-/// the pre-rendered `## Display Timezone` section (placed right after the `---` header).
+/// the pre-rendered `## Display Timezone` section (placed after `## Autobuild Setup`, before
+/// `## Active Builds`).
 #[allow(clippy::too_many_arguments)]
 pub fn compose_reactive_director_prompt_with(
-    repo_root: &Path,
+    layout: &Layout,
     builds: &[Build],
     ready_tickets: &[Ticket],
     current_briefing: Option<&str>,
@@ -2298,7 +2358,9 @@ pub fn compose_reactive_director_prompt_with(
     pending_timers: &[Timer],
     display_timezone: Option<&str>,
 ) -> Result<String> {
-    let skill = skills::load_skill(repo_root, "director")?;
+    let repo_root = layout.repo_root();
+    let skill = skills::load_skill(layout, "director")?;
+    let setup_section = format_setup_section(layout);
     let display_timezone_section = display_timezone
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2333,7 +2395,7 @@ pub fn compose_reactive_director_prompt_with(
     let timers_section = format_pending_timers_section(pending_timers);
 
     Ok(format!(
-        "{skill}\n\n---\n\n{display_timezone_section}## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}{timers_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`, `ab timer cancel`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged. {TICKET_LINK_REMINDER}\n"
+        "{skill}\n\n---\n\n{setup_section}\n\n{display_timezone_section}## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}{timers_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`, `ab timer cancel`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged. {TICKET_LINK_REMINDER}\n"
     ))
 }
 
@@ -2393,6 +2455,10 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shared(root: &Path) -> Layout {
+        Layout::new(root.to_path_buf(), crate::config::LayoutKind::Shared)
+    }
 
     fn assert_command(runner: &ResolvedRoleRunner, prompt: &str, program: &str, args: &[&str]) {
         let command = build_headless_command(runner, prompt).unwrap();
@@ -3194,7 +3260,8 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let build = sample_build();
 
-        let without = compose_lead_prompt(tmp.path(), &build, None, &[], &[], &[]).unwrap();
+        let without =
+            compose_lead_prompt(&shared(tmp.path()), &build, None, &[], &[], &[]).unwrap();
         assert!(!without.contains("## Cross-Channel Mentions / Directives"));
 
         let cross = vec![
@@ -3207,7 +3274,8 @@ mod tests {
             ),
             sample_message(43, "escalations", None, "user", "@lead:demo priority check"),
         ];
-        let with = compose_lead_prompt(tmp.path(), &build, None, &[], &cross, &[]).unwrap();
+        let with =
+            compose_lead_prompt(&shared(tmp.path()), &build, None, &[], &cross, &[]).unwrap();
         assert!(with.contains("## Cross-Channel Mentions / Directives"));
         assert!(with.contains(
             "[#42] #merges (thread #10) `director` (2026-01-02T03:04:05Z):\n@lead:demo please rebase onto main-v2"
@@ -3237,7 +3305,7 @@ mod tests {
         )];
 
         let without = compose_reactive_director_prompt(
-            tmp.path(),
+            &shared(tmp.path()),
             &builds,
             &[],
             None,
@@ -3256,7 +3324,7 @@ mod tests {
             "@director need approval on scope",
         )];
         let with = compose_reactive_director_prompt(
-            tmp.path(),
+            &shared(tmp.path()),
             &builds,
             &[],
             None,
@@ -3608,13 +3676,23 @@ mod tests {
 
         // Lead unread block and cross-channel section.
         let build = sample_build();
-        let lead =
-            compose_lead_prompt_with(tmp.path(), &build, None, &msgs, &[], &[], None, &[]).unwrap();
+        let lead = compose_lead_prompt_with(
+            &shared(tmp.path()),
+            &build,
+            None,
+            &msgs,
+            &[],
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
         check("lead", &lead, named, unnamed, "[#9] `user`");
 
         // Specialist recent messages.
         let job = sample_job("coder", None, "work");
-        let spec = compose_specialist_prompt(tmp.path(), &build, &job, None, &msgs).unwrap();
+        let spec =
+            compose_specialist_prompt(&shared(tmp.path()), &build, &job, None, &msgs).unwrap();
         check(
             "specialist",
             &spec,
@@ -3642,9 +3720,10 @@ mod tests {
             .collect();
 
         let prompt =
-            compose_specialist_prompt(tmp.path(), &build, &job, Some(pinned), &recent).unwrap();
+            compose_specialist_prompt(&shared(tmp.path()), &build, &job, Some(pinned), &recent)
+                .unwrap();
 
-        let skill = skills::load_skill(tmp.path(), "coder").unwrap();
+        let skill = skills::load_skill(&shared(tmp.path()), "coder").unwrap();
         assert!(
             prompt.starts_with(&skill),
             "full role skill must be preserved"
@@ -3697,7 +3776,7 @@ mod tests {
             .collect();
 
         let prompt = compose_lead_prompt(
-            tmp.path(),
+            &shared(tmp.path()),
             &build,
             Some(pinned),
             &unread,
@@ -3706,7 +3785,7 @@ mod tests {
         )
         .unwrap();
 
-        let skill = skills::load_skill(tmp.path(), "lead").unwrap();
+        let skill = skills::load_skill(&shared(tmp.path()), "lead").unwrap();
         assert!(prompt.starts_with(&skill));
         assert!(prompt.contains("## Current Build State"));
         assert!(prompt.contains(pinned));
@@ -3744,9 +3823,15 @@ mod tests {
                 )
             })
             .collect();
-        let prompt_single =
-            compose_lead_prompt(tmp.path(), &build, Some(pinned), &[], &cross_single, &jobs)
-                .unwrap();
+        let prompt_single = compose_lead_prompt(
+            &shared(tmp.path()),
+            &build,
+            Some(pinned),
+            &[],
+            &cross_single,
+            &jobs,
+        )
+        .unwrap();
         let cross_single_section = extract_between(
             &prompt_single,
             "## Cross-Channel Mentions / Directives\n",
@@ -3799,7 +3884,7 @@ mod tests {
         ];
 
         let prompt = compose_reactive_director_prompt(
-            tmp.path(),
+            &shared(tmp.path()),
             &builds,
             &[],
             None,
@@ -3809,7 +3894,7 @@ mod tests {
         )
         .unwrap();
 
-        let skill = skills::load_skill(tmp.path(), "director").unwrap();
+        let skill = skills::load_skill(&shared(tmp.path()), "director").unwrap();
         assert!(prompt.starts_with(&skill));
         assert!(prompt.contains("- `demo` (ticket: `T-5`) [status=active, stage=coding"));
 
@@ -3850,7 +3935,7 @@ mod tests {
         // `## Active Builds` and `## Unread Messages`, plus the no-churn closing reminder.
         for empty in [None, Some("   \n\t  ")] {
             let prompt = compose_reactive_director_prompt(
-                tmp.path(),
+                &shared(tmp.path()),
                 &builds,
                 &[],
                 empty,
@@ -3884,7 +3969,7 @@ mod tests {
         // Populated briefing renders verbatim.
         let populated = "NEEDS YOUR INPUT\n1. auth — pick OAuth vs PAT\n\nFYI\n- Held sibling merges while auth rebases";
         let with_briefing = compose_reactive_director_prompt(
-            tmp.path(),
+            &shared(tmp.path()),
             &builds,
             &[],
             Some(populated),
@@ -3905,7 +3990,7 @@ mod tests {
         let huge_briefing = "• éλ✓🚀 ".repeat(2_500); // > 32 KiB of multi-byte UTF-8
         assert!(huge_briefing.len() > 3 * PROMPT_BRIEFING_MAX_BYTES);
         let bounded_prompt = compose_reactive_director_prompt(
-            tmp.path(),
+            &shared(tmp.path()),
             &builds,
             &[],
             Some(&huge_briefing),
@@ -4452,7 +4537,7 @@ echo "OK:${{#p_arg}}"
         )];
 
         let without = compose_reactive_director_prompt(
-            tmp.path(),
+            &shared(tmp.path()),
             &builds,
             &[],
             None,
@@ -4485,7 +4570,7 @@ echo "OK:${{#p_arg}}"
             })
             .collect();
         let with = compose_reactive_director_prompt(
-            tmp.path(),
+            &shared(tmp.path()),
             &builds,
             &tickets,
             None,
@@ -4509,7 +4594,7 @@ echo "OK:${{#p_arg}}"
 
         let section = "## Health Check\nPeriodic health check — test\nCapacity: 1 non-terminal builds / 4 (max_concurrent_turns) — room for 3\n";
         let with_hc = compose_reactive_director_prompt(
-            tmp.path(),
+            &shared(tmp.path()),
             &builds,
             &tickets,
             None,
@@ -4566,25 +4651,35 @@ echo "OK:${{#p_arg}}"
                 .1
                 .to_string()
         };
-        const LEAD_CTX: &str = "\n\n---\n\n## Current Build State";
-        const DIRECTOR_CTX: &str = "\n\n---\n\n## Active Builds";
+        // The generated context starts with `## Autobuild Setup` right after the separator.
+        const LEAD_CTX: &str = "\n\n---\n\n## Autobuild Setup\n";
+        const DIRECTOR_CTX: &str = "\n\n---\n\n## Autobuild Setup\n";
         let lead =
-            compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], None, &[]).unwrap();
+            compose_lead_prompt_with(&shared(tmp.path()), &build, None, &[], &[], &[], None, &[])
+                .unwrap();
         assert!(!generated(&lead, LEAD_CTX).contains("## Forge"));
 
         for provider in ["github", "command"] {
             cfg.forge.provider = provider.to_string();
             cfg.forge.github.repo = Some("org/name".to_string());
             let ctx = crate::forge::prompt_context(&cfg).unwrap();
-            let lead =
-                compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], Some(&ctx), &[])
-                    .unwrap();
+            let lead = compose_lead_prompt_with(
+                &shared(tmp.path()),
+                &build,
+                None,
+                &[],
+                &[],
+                &[],
+                Some(&ctx),
+                &[],
+            )
+            .unwrap();
             assert!(
                 lead.contains(&format!("## Forge\n- Provider: `{provider}` (repo `org/name`) | merge_policy: `director`")),
                 "{lead}"
             );
             let director = compose_reactive_director_prompt_with(
-                tmp.path(),
+                &shared(tmp.path()),
                 std::slice::from_ref(&build),
                 &[],
                 None,
@@ -4624,9 +4719,17 @@ echo "OK:${{#p_arg}}"
         cfg.forge.provider = "github".into();
         cfg.forge.merge_policy = "human".into();
         let ctx = crate::forge::prompt_context(&cfg).unwrap();
-        let lead =
-            compose_lead_prompt_with(tmp.path(), &linked, None, &[], &[], &[], Some(&ctx), &[])
-                .unwrap();
+        let lead = compose_lead_prompt_with(
+            &shared(tmp.path()),
+            &linked,
+            None,
+            &[],
+            &[],
+            &[],
+            Some(&ctx),
+            &[],
+        )
+        .unwrap();
         assert!(lead.contains("merge_policy: `human`"), "{lead}");
         assert!(
             lead.contains("\n- Linked PR: #42 [open] `https://github.com/org/name/pull/42` (forge head `abc1234`)\n\n## Pinned Rolling Summary"),
@@ -4644,10 +4747,163 @@ echo "OK:${{#p_arg}}"
         cfg.forge.provider = "local".into();
         assert_eq!(crate::forge::prompt_context(&cfg), None);
         let lead =
-            compose_lead_prompt_with(tmp.path(), &linked, None, &[], &[], &[], None, &[]).unwrap();
+            compose_lead_prompt_with(&shared(tmp.path()), &linked, None, &[], &[], &[], None, &[])
+                .unwrap();
         let ctx_part = generated(&lead, LEAD_CTX);
         assert!(!ctx_part.contains("## Forge"), "{ctx_part}");
         assert!(!ctx_part.contains("Linked PR"), "{ctx_part}");
+    }
+
+    fn layout_of(kind: crate::config::LayoutKind, root: &Path) -> Layout {
+        Layout::new(root.to_path_buf(), kind)
+    }
+
+    /// Writes a `<kind> <role> SENTINEL` skill into both trees, so a prompt shows which it read.
+    fn write_sentinel_skills(root: &Path, roles: &[&str]) {
+        use crate::config::LayoutKind;
+        for kind in [LayoutKind::Personal, LayoutKind::Shared] {
+            let dir = layout_of(kind, root).skills_dir();
+            for role in roles {
+                std::fs::create_dir_all(dir.join(format!("ab-{role}"))).unwrap();
+                std::fs::write(
+                    dir.join(format!("ab-{role}/SKILL.md")),
+                    format!("{} {role} SENTINEL\n", kind.as_str().to_uppercase()),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn every_composer_carries_the_setup_section_and_selected_skill_text() {
+        use crate::config::LayoutKind;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        write_sentinel_skills(root, &["lead", "coder", "director"]);
+        let build = sample_build();
+        let job = sample_job("coder", None, "do it");
+        for kind in [LayoutKind::Personal, LayoutKind::Shared] {
+            let layout = layout_of(kind, root);
+            let mine = kind.as_str().to_uppercase();
+            let other = kind.other_kind().as_str().to_uppercase();
+            let prompts = [
+                (
+                    "lead",
+                    compose_lead_prompt(&layout, &build, None, &[], &[], &[]).unwrap(),
+                ),
+                (
+                    "coder",
+                    compose_specialist_prompt(&layout, &build, &job, None, &[]).unwrap(),
+                ),
+                (
+                    "director",
+                    compose_reactive_director_prompt(&layout, &[], &[], None, &[], &[], None)
+                        .unwrap(),
+                ),
+            ];
+            let skills_dir = layout.skills_dir();
+            let primary = layout.primary_path();
+            let expected = format!("\n\n---\n\n## Autobuild Setup\n- Layout: `{kind}` — ");
+            for (role, prompt) in prompts {
+                assert!(
+                    prompt.starts_with(&format!("{mine} {role} SENTINEL\n")),
+                    "{prompt}"
+                );
+                assert!(!prompt.contains(&format!("{other} {role} SENTINEL")));
+                assert!(prompt.contains(&expected), "{prompt}");
+                for line in [
+                    format!("- Main checkout: `{}`\n", root.display()),
+                    format!(
+                        "- Primary config: `{}` (not present; defaults apply)\n",
+                        primary.display()
+                    ),
+                    format!(
+                        "- Local overrides: `{}` (not present)\n",
+                        layout.local_path().display()
+                    ),
+                    format!("- Skills: `{}`\n", skills_dir.display()),
+                    format!(
+                        "- Guide: `{}` (not installed)",
+                        layout.guide_path().display()
+                    ),
+                ] {
+                    assert!(
+                        prompt.contains(&line),
+                        "{role} {kind}: missing {line}\n{prompt}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn setup_section_annotates_presence_and_describes_the_layout() {
+        use crate::config::LayoutKind;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        // Personal: nothing present.
+        let personal = format_setup_section(&layout_of(LayoutKind::Personal, root));
+        let abs = |rel: &str| root.join(rel).display().to_string();
+        assert_eq!(
+            personal,
+            format!(
+                "## Autobuild Setup\n\
+                 - Layout: `personal` — ignored files in the main checkout; edit them there, never copy them into a worktree or commit them.\n\
+                 - Main checkout: `{}`\n\
+                 - Primary config: `{}` (not present; defaults apply)\n\
+                 - Local overrides: `{}` (not present)\n\
+                 - Skills: `{}` (not installed; embedded defaults apply)\n\
+                 - Guide: `{}` (not installed)",
+                root.display(),
+                abs(".autobuild/autobuild.toml"),
+                abs(".autobuild/local.toml"),
+                abs(".autobuild/skills"),
+                abs(".autobuild/skills/ab-guide/SKILL.md"),
+            )
+        );
+        // Shared: everything present (a directory counts as present, like config probing).
+        std::fs::write(root.join("autobuild.toml"), "").unwrap();
+        std::fs::create_dir_all(root.join(".autobuild/local.toml")).unwrap();
+        crate::skills::install_default_skills(&crate::skills::SkillTree::shared(root), false)
+            .unwrap();
+        let shared = format_setup_section(&layout_of(LayoutKind::Shared, root));
+        assert_eq!(
+            shared,
+            format!(
+                "## Autobuild Setup\n\
+                 - Layout: `shared` — committed primary config and skills; read them here, edit them in your worktree at the same repo-relative path and commit (`.autobuild/local.toml` stays ignored in the main checkout).\n\
+                 - Main checkout: `{}`\n\
+                 - Primary config: `{}`\n\
+                 - Local overrides: `{}`\n\
+                 - Skills: `{}`\n\
+                 - Guide: `{}`",
+                root.display(),
+                abs("autobuild.toml"),
+                abs(".autobuild/local.toml"),
+                abs(".agents/skills"),
+                abs(".agents/skills/ab-guide/SKILL.md"),
+            )
+        );
+    }
+
+    #[test]
+    fn setup_section_makes_a_relative_root_absolute() {
+        let section = format_setup_section(&layout_of(
+            crate::config::LayoutKind::Personal,
+            Path::new("rel/root"),
+        ));
+        let abs = std::env::current_dir().unwrap().join("rel/root");
+        assert!(
+            section.contains(&format!("- Main checkout: `{}`\n", abs.display())),
+            "{section}"
+        );
+        assert!(
+            section.contains(&format!(
+                "- Skills: `{}`",
+                abs.join(".autobuild/skills").display()
+            )),
+            "{section}"
+        );
     }
 
     /// The specialist forge SOP gate (T-65, B1) rests on this: specialist prompts add no
@@ -4665,7 +4921,8 @@ echo "OK:${{#p_arg}}"
             "Forge: github — PR https://example.com/o/r/pull/1 linked; push after verify.";
         for role in ["coder", "reconciler"] {
             let job = sample_job(role, None, assignment);
-            let prompt = compose_specialist_prompt(tmp.path(), &build, &job, None, &[]).unwrap();
+            let prompt =
+                compose_specialist_prompt(&shared(tmp.path()), &build, &job, None, &[]).unwrap();
             let tail = prompt
                 .split("## Your Assignment (from Build Lead)\n")
                 .nth(1)
@@ -4708,9 +4965,16 @@ echo "OK:${{#p_arg}}"
         adhoc.ticket_id = None;
         let builds = vec![linked, adhoc];
 
-        let prompt =
-            compose_reactive_director_prompt(tmp.path(), &builds, &[], None, &[], &[], None)
-                .unwrap();
+        let prompt = compose_reactive_director_prompt(
+            &shared(tmp.path()),
+            &builds,
+            &[],
+            None,
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
         let active = extract_between(&prompt, "## Active Builds\n", "\n\n## Current Briefing");
         let lines: Vec<&str> = active.lines().collect();
         assert_eq!(lines.len(), 2, "unexpected Active Builds block: {active}");
@@ -5517,7 +5781,7 @@ echo "OK:${{#p_arg}}"
         let tmp = tempfile::TempDir::new().unwrap();
         let compose = |tz: Option<&str>| {
             compose_reactive_director_prompt_with(
-                tmp.path(),
+                &shared(tmp.path()),
                 &[],
                 &[],
                 None,
@@ -5532,24 +5796,39 @@ echo "OK:${{#p_arg}}"
         };
         let without = compose(None);
         let plain =
-            compose_reactive_director_prompt(tmp.path(), &[], &[], None, &[], &[], None).unwrap();
+            compose_reactive_director_prompt(&shared(tmp.path()), &[], &[], None, &[], &[], None)
+                .unwrap();
         assert_eq!(without, plain);
         // The skill text itself mentions the section; check only the generated context.
         let generated = |p: &str| p.split_once("\n\n---\n\n").unwrap().1.to_string();
-        assert!(generated(&without).starts_with("## Active Builds\n"));
+        let setup = format_setup_section(&shared(tmp.path()));
+        assert!(
+            generated(&without).starts_with(&format!("{setup}\n\n## Active Builds\n")),
+            "{without}"
+        );
         assert!(!generated(&without).contains("## Display Timezone"));
 
         let section = "## Display Timezone\nThe user's display timezone is `Asia/Kolkata` (set).";
         let with = compose(Some(section));
         assert!(
-            with.contains(&format!("\n\n---\n\n{section}\n\n## Active Builds\n")),
+            with.contains(&format!(
+                "\n\n---\n\n{setup}\n\n{section}\n\n## Active Builds\n"
+            )),
             "{with}"
         );
         assert_eq!(with.replace(&format!("{section}\n\n"), ""), without);
 
-        let lead =
-            compose_lead_prompt_with(tmp.path(), &sample_build(), None, &[], &[], &[], None, &[])
-                .unwrap();
+        let lead = compose_lead_prompt_with(
+            &shared(tmp.path()),
+            &sample_build(),
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
         assert!(!generated(&lead).contains("## Display Timezone"));
     }
 
@@ -5557,16 +5836,18 @@ echo "OK:${{#p_arg}}"
     fn lead_and_director_prompts_place_pending_timers_section() {
         let tmp = tempfile::TempDir::new().unwrap();
         let build = sample_build();
-        const LEAD_CTX: &str = "\n\n---\n\n## Current Build State";
-        const DIRECTOR_CTX: &str = "\n\n---\n\n## Active Builds";
+        // The generated context starts with `## Autobuild Setup` right after the separator.
+        const LEAD_CTX: &str = "\n\n---\n\n## Autobuild Setup\n";
+        const DIRECTOR_CTX: &str = "\n\n---\n\n## Autobuild Setup\n";
         let generated = |p: &str, ctx: &str| p.split_once(ctx).unwrap().1.to_string();
 
         let lead =
-            compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], None, &[]).unwrap();
+            compose_lead_prompt_with(&shared(tmp.path()), &build, None, &[], &[], &[], None, &[])
+                .unwrap();
         assert!(!generated(&lead, LEAD_CTX).contains("## Pending Timers"));
         assert!(lead.contains("`ab timer set`, `ab timer cancel`"));
         let director = compose_reactive_director_prompt_with(
-            tmp.path(),
+            &shared(tmp.path()),
             &[],
             &[],
             None,
@@ -5582,8 +5863,17 @@ echo "OK:${{#p_arg}}"
         assert!(director.contains("`ab timer set`, `ab timer cancel`"));
 
         let timers = [timer("tmr_a", "check CI")];
-        let lead = compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], None, &timers)
-            .unwrap();
+        let lead = compose_lead_prompt_with(
+            &shared(tmp.path()),
+            &build,
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            &timers,
+        )
+        .unwrap();
         let ctx = generated(&lead, LEAD_CTX);
         let jobs = ctx.find("## Recent Specialist Jobs").unwrap();
         let section = ctx.find("## Pending Timers").unwrap();
@@ -5593,7 +5883,7 @@ echo "OK:${{#p_arg}}"
         assert!(lead.trim_end().ends_with(TICKET_LINK_REMINDER), "{lead}");
 
         let director = compose_reactive_director_prompt_with(
-            tmp.path(),
+            &shared(tmp.path()),
             &[],
             &[],
             None,

@@ -744,6 +744,14 @@ impl Supervisor {
         self.layout.as_ref()
     }
 
+    /// The pinned layout that agent prompts load skills from and describe; a conflict (no
+    /// layout pinned) is a compose error, so the turn is not launched.
+    fn prompt_layout(&self) -> Result<Layout> {
+        self.layout
+            .clone()
+            .ok_or_else(|| LayoutConflict::for_root(&self.repo_root).into())
+    }
+
     fn record_config_error(&mut self, msg: String) -> ConfigReloadOutcome {
         let logged = self.last_config_error.as_deref() != Some(msg.as_str());
         if logged {
@@ -999,15 +1007,23 @@ impl Supervisor {
         let _ = watcher.join();
         // Skill-upgrade detection (ADR 017 §4.1), after the finalizer pass so an upgrade build
         // that just landed is not reported as pending. Never fatal.
-        let outcome = skill_upgrade_notice::notify_skill_upgrade_if_pending(
-            &mut board,
-            &encoded,
-            &self.repo_root,
-            &crate::skills::SkillDistribution::embedded(),
-            env!("CARGO_PKG_VERSION"),
-        );
-        if let Some(line) = outcome.log_line() {
-            self.log_sink.log(line);
+        // Shared layouts only: personal upgrades get a local notice (#1667), never a shared
+        // `#intake` notice about a stale `.agents/skills`.
+        if self
+            .layout
+            .as_ref()
+            .is_some_and(|l| l.kind() == crate::config::LayoutKind::Shared)
+        {
+            let outcome = skill_upgrade_notice::notify_skill_upgrade_if_pending(
+                &mut board,
+                &encoded,
+                &self.repo_root,
+                &crate::skills::SkillDistribution::embedded(),
+                env!("CARGO_PKG_VERSION"),
+            );
+            if let Some(line) = outcome.log_line() {
+                self.log_sink.log(line);
+            }
         }
         // Durable restart (ADR 021 §4): record our version and drop requests aimed at an
         // earlier incarnation. Never fatal.
@@ -1606,7 +1622,7 @@ impl Supervisor {
                 None => None,
             };
             let mut fresh_prompt = compose_specialist_prompt(
-                &self.repo_root,
+                &self.prompt_layout()?,
                 &build,
                 &job,
                 channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
@@ -2075,20 +2091,24 @@ impl Supervisor {
         let channel = board.get_channel(&ch)?;
         let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
         let forge_ctx = crate::forge::prompt_context(&self.config);
-        let fresh_composed = compose_lead_prompt_with(
-            &self.repo_root,
-            &build,
-            channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
-            &unread,
-            &cross_channel_msgs,
-            &jobs,
-            forge_ctx.as_ref(),
-            &pending_timers,
-        )
-        .map(|mut p| {
-            p.push_str(&more_unread_notice(&ch, last_seen, fresh_more));
-            p
-        });
+        let fresh_composed = self
+            .prompt_layout()
+            .and_then(|layout| {
+                compose_lead_prompt_with(
+                    &layout,
+                    &build,
+                    channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
+                    &unread,
+                    &cross_channel_msgs,
+                    &jobs,
+                    forge_ctx.as_ref(),
+                    &pending_timers,
+                )
+            })
+            .map(|mut p| {
+                p.push_str(&more_unread_notice(&ch, last_seen, fresh_more));
+                p
+            });
         let mut fresh_delivery = PromptDelivery::new();
         fresh_delivery.set_through(&ch, last_seen);
         fresh_delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
@@ -2423,7 +2443,7 @@ impl Supervisor {
             let general_channel = board.get_channel("general")?;
             let forge_ctx = crate::forge::prompt_context(&self.config);
             let mut prompt = compose_reactive_director_prompt_with(
-                &self.repo_root,
+                &self.prompt_layout()?,
                 &builds,
                 &ready_tickets,
                 general_channel

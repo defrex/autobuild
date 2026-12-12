@@ -864,9 +864,23 @@ impl Service {
         git::worktree_toplevel(cwd).unwrap_or_else(|_| self.repo_root.clone())
     }
 
+    /// Interim guard: the shared upgrade procedure would write `.agents/skills` and `.claude`
+    /// links into a personal checkout, so the personal layout refuses it until personal
+    /// upgrades land (#1667).
+    fn refuse_personal_skill_upgrade(&self) -> Result<()> {
+        if self.layout.kind() == crate::config::LayoutKind::Personal {
+            bail!(
+                "`ab skills upgrade` does not support the personal layout yet; personal skills in {} were left unchanged",
+                self.layout.skills_dir().display()
+            );
+        }
+        Ok(())
+    }
+
     /// `ab skills upgrade` (ADR 017 §2): merges the embedded defaults into the tree at `cwd`.
     /// Artifacts and retained merge evidence live under the main checkout's `.autobuild/`.
     pub fn skills_upgrade(&self, cwd: &Path) -> Result<crate::skill_upgrade::UpgradeReport> {
+        self.refuse_personal_skill_upgrade()?;
         let root = self.skills_tree_root(cwd);
         let mut report = crate::skill_upgrade::upgrade(
             &root,
@@ -886,6 +900,7 @@ impl Service {
 
     /// `ab skills upgrade --check` (ADR 017 §4.5): read-only validation of the tree at `cwd`.
     pub fn skills_check(&self, cwd: &Path) -> Result<crate::skill_upgrade::CheckReport> {
+        self.refuse_personal_skill_upgrade()?;
         let root = self.skills_tree_root(cwd);
         crate::skill_upgrade::check(
             &root,
@@ -900,6 +915,7 @@ impl Service {
         &self,
         cwd: &Path,
     ) -> Result<crate::skill_upgrade::procedure::UpgradeTicketBody> {
+        self.refuse_personal_skill_upgrade()?;
         crate::skill_upgrade::procedure::upgrade_ticket_body(
             &self.skills_tree_root(cwd),
             &skills::SkillDistribution::embedded(),

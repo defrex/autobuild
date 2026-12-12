@@ -128,12 +128,13 @@ pub fn default_skill_content(role: &str) -> Option<&'static str> {
     }
 }
 
-/// Loads a role's skill from `.agents/skills/ab-<role>/SKILL.md` if present in the repo,
-/// falling back to the embedded canonical default.
-pub fn load_skill(repo_root: &Path, role: &str) -> Result<String> {
-    let vendored = repo_root
-        .join(".agents")
-        .join("skills")
+/// Loads a role's skill from the selected layout's tree (`<skills>/ab-<role>/SKILL.md`, personal
+/// `.autobuild/skills` or shared `.agents/skills` under the main checkout), falling back to the
+/// embedded canonical default when that file is absent (a dangling link counts as absent). A
+/// personal layout never reads `.agents/skills`. A present but unreadable entry is an error.
+pub fn load_skill(layout: &crate::config::Layout, role: &str) -> Result<String> {
+    let vendored = layout
+        .skills_dir()
         .join(format!("ab-{role}"))
         .join("SKILL.md");
     if vendored.exists() {
@@ -157,6 +158,77 @@ pub const PRISTINE_DIR: &str = ".ab-pristine";
 /// `.agents/skills/.ab-pristine`, relative to a root.
 pub fn pristine_root_rel() -> String {
     format!("{LIVE_SKILLS_DIR}/{PRISTINE_DIR}")
+}
+
+/// The personal skill tree, relative to the main checkout (docs/design/setup.md §1).
+pub const PERSONAL_SKILLS_DIR: &str = ".autobuild/skills";
+
+/// Where [`install_skills`] vendors skills and records their baseline: the shared
+/// `.agents/skills` under a checkout or worktree root, or the personal `.autobuild/skills` under
+/// the main checkout. Paths inside it are repo-relative to [`SkillTree::root`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillTree {
+    root: PathBuf,
+    kind: crate::config::LayoutKind,
+}
+
+impl SkillTree {
+    /// `.agents/skills` under `root` (the main checkout or a build worktree).
+    pub fn shared(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            kind: crate::config::LayoutKind::Shared,
+        }
+    }
+
+    /// `.autobuild/skills` under the main checkout `main_root`.
+    pub fn personal(main_root: &Path) -> Self {
+        Self {
+            root: main_root.to_path_buf(),
+            kind: crate::config::LayoutKind::Personal,
+        }
+    }
+
+    /// The anchor every relative path below is resolved (and probed for links) from.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn kind(&self) -> crate::config::LayoutKind {
+        self.kind
+    }
+
+    /// The live tree, relative to [`SkillTree::root`].
+    pub fn live_rel(&self) -> &'static str {
+        match self.kind {
+            crate::config::LayoutKind::Personal => PERSONAL_SKILLS_DIR,
+            crate::config::LayoutKind::Shared => LIVE_SKILLS_DIR,
+        }
+    }
+
+    /// The live tree's parent and the live tree itself: both must be real directories (never
+    /// links) before anything is written.
+    pub fn parent_rels(&self) -> [&'static str; 2] {
+        match self.kind {
+            crate::config::LayoutKind::Personal => [".autobuild", PERSONAL_SKILLS_DIR],
+            crate::config::LayoutKind::Shared => [".agents", LIVE_SKILLS_DIR],
+        }
+    }
+
+    /// `<live>/.ab-pristine`, relative to [`SkillTree::root`].
+    pub fn pristine_rel(&self) -> String {
+        format!("{}/{PRISTINE_DIR}", self.live_rel())
+    }
+
+    /// The live tree, absolute.
+    pub fn live_dir(&self) -> PathBuf {
+        self.root.join(self.live_rel())
+    }
+
+    /// Whether `.claude/skills/ab-*` discovery links apply (shared only).
+    pub fn claude_links(&self) -> bool {
+        self.kind == crate::config::LayoutKind::Shared
+    }
 }
 
 /// The set of skill files Autobuild distributes: `ab-<name>` → (`/`-separated path) → bytes.
@@ -281,31 +353,34 @@ pub struct InstallReport {
 const NEVER_THROUGH_LINKS: &str = "Autobuild never writes skills through symlinks";
 
 /// Vendors the embedded default skills; see [`install_skills`].
-pub fn install_default_skills(repo_root: &Path, overwrite: bool) -> Result<InstallReport> {
-    install_skills(repo_root, &SkillDistribution::embedded(), overwrite)
+pub fn install_default_skills(tree: &SkillTree, overwrite: bool) -> Result<InstallReport> {
+    install_skills(tree, &SkillDistribution::embedded(), overwrite)
 }
 
-/// Vendors `dist` into `.agents/skills/ab-<name>/` and records the pristine baseline under
-/// `.agents/skills/.ab-pristine/ab-<name>/` (ADR 017 §1).
+/// Vendors `dist` into `<tree>/ab-<name>/` and records the pristine baseline under
+/// `<tree>/.ab-pristine/ab-<name>/` (ADR 017 §1), where `<tree>` is the selected layout's skill
+/// tree (`.agents/skills` shared, `.autobuild/skills` personal).
 ///
 /// - A missing live file is written; an existing one is replaced only with `overwrite`.
 /// - Every live path is probed before any write in that role. A symlinked (or dangling-symlink)
 ///   leaf, role directory or nested directory, or a non-file leaf, skips the whole role with a
-///   warning; a symlinked `.agents` / `.agents/skills` skips every role with one warning.
+///   warning; a symlinked tree parent (`.agents` / `.autobuild`) or tree skips every role with
+///   one warning.
 ///   Nothing is ever written through a link.
 /// - The baseline is recorded only for files actually written. Any fault on the baseline side
 ///   skips the baseline with a warning while the live install stands. `overwrite` resets the
 ///   role's baseline (removing extra files) before recording it.
 /// - Live-side I/O errors abort with `Err`.
 pub fn install_skills(
-    repo_root: &Path,
+    tree: &SkillTree,
     dist: &SkillDistribution,
     overwrite: bool,
 ) -> Result<InstallReport> {
     let mut report = InstallReport::default();
+    let repo_root = tree.root();
 
-    for shared in [".agents", LIVE_SKILLS_DIR] {
-        match skill_fs::probe_dir(repo_root, shared) {
+    for parent in tree.parent_rels() {
+        match skill_fs::probe_dir(repo_root, parent) {
             Ok(_) => {}
             Err(fault @ (PathFault::Redirected { .. } | PathFault::NotAFile { .. })) => {
                 report.warnings.push(format!(
@@ -313,17 +388,18 @@ pub fn install_skills(
                 ));
                 return Ok(report);
             }
-            Err(fault) => bail!("failed to inspect {shared}: {fault}"),
+            Err(fault) => bail!("failed to inspect {parent}: {fault}"),
         }
     }
 
-    let pristine_root = pristine_root_rel();
+    let live_root = tree.live_rel();
+    let pristine_root = tree.pristine_rel();
     // Probed once, lazily; a fault skips every baseline with a single warning.
     let mut pristine_root_ok: Option<bool> = None;
 
     'roles: for skill in dist.skills() {
         let files = dist.files(skill).expect("distributed skill has files");
-        let live_dir = format!("{LIVE_SKILLS_DIR}/{skill}");
+        let live_dir = format!("{live_root}/{skill}");
 
         // 1. Plan: probe the role dir and every leaf (ancestors included) before any write.
         let mut planned: Vec<(&str, &[u8], Node)> = Vec::new();
@@ -1154,7 +1230,7 @@ mod tests {
                 "ab build show <slug>",
                 "`pr:`",
                 "[forge] provider",
-                "autobuild.toml",
+                "primary config named in your prompt's `## Autobuild Setup`",
                 "assignment",
                 "`Forge:`",
                 "keep the build local",
@@ -1470,7 +1546,7 @@ mod tests {
     #[test]
     fn install_default_skills_vendors_midturn_check() {
         let tmp = TempDir::new().unwrap();
-        install_default_skills(tmp.path(), false).unwrap();
+        install_default_skills(&SkillTree::shared(tmp.path()), false).unwrap();
         for role in ["director", "lead"] {
             let vendored = fs::read_to_string(
                 tmp.path()
@@ -1504,7 +1580,7 @@ mod tests {
     fn sync_claude_skills_creates_relative_symlinks_and_is_idempotent() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        install_default_skills(root, false).unwrap();
+        install_default_skills(&SkillTree::shared(root), false).unwrap();
 
         let first = sync_claude_skills(root, false).unwrap();
         assert_eq!(first.synced.len(), distributed_skill_names().len());
@@ -1536,7 +1612,7 @@ mod tests {
     fn sync_claude_skills_updates_dangling_and_outdated_symlinks_without_overwrite() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        install_default_skills(root, false).unwrap();
+        install_default_skills(&SkillTree::shared(root), false).unwrap();
 
         let claude_skills = root.join(".claude").join("skills");
         fs::create_dir_all(&claude_skills).unwrap();
@@ -1572,7 +1648,7 @@ mod tests {
     fn sync_claude_skills_preserves_non_symlink_file_and_dir_until_overwrite() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        install_default_skills(root, false).unwrap();
+        install_default_skills(&SkillTree::shared(root), false).unwrap();
 
         let claude_skills = root.join(".claude").join("skills");
         fs::create_dir_all(&claude_skills).unwrap();
@@ -1645,7 +1721,7 @@ mod tests {
         {
             let tmp = TempDir::new().unwrap();
             let root = tmp.path();
-            install_default_skills(root, false).unwrap();
+            install_default_skills(&SkillTree::shared(root), false).unwrap();
             fs::create_dir_all(root.join(".claude")).unwrap();
             create_dir_symlink(
                 Path::new("../.agents/skills"),
@@ -1689,7 +1765,7 @@ mod tests {
         {
             let tmp = TempDir::new().unwrap();
             let root = tmp.path();
-            install_default_skills(root, false).unwrap();
+            install_default_skills(&SkillTree::shared(root), false).unwrap();
             create_dir_symlink(Path::new(".agents"), &root.join(".claude")).unwrap();
 
             for overwrite in [false, true] {
@@ -1731,7 +1807,7 @@ mod tests {
                 fs::create_dir_all(&dir).unwrap();
                 fs::write(dir.join("SKILL.md"), default_skill_content(role).unwrap()).unwrap();
             }
-            let report = install_default_skills(root, false).unwrap();
+            let report = install_default_skills(&SkillTree::shared(root), false).unwrap();
             assert!(report.installed.is_empty());
             assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
             assert!(
@@ -1773,7 +1849,7 @@ mod tests {
             let tmp = TempDir::new().unwrap();
             let ext = TempDir::new().unwrap();
             let root = tmp.path();
-            install_default_skills(root, false).unwrap();
+            install_default_skills(&SkillTree::shared(root), false).unwrap();
             create_dir_symlink(ext.path(), &root.join(".claude")).unwrap();
 
             assert!(should_sync_claude_skills(root, Some(&non_claude_cfg)));
@@ -1791,7 +1867,7 @@ mod tests {
         {
             let tmp = TempDir::new().unwrap();
             let root = tmp.path();
-            install_default_skills(root, false).unwrap();
+            install_default_skills(&SkillTree::shared(root), false).unwrap();
             create_dir_symlink(Path::new("does-not-exist"), &root.join(".claude")).unwrap();
 
             assert!(should_sync_claude_skills(root, Some(&non_claude_cfg)));
@@ -1805,7 +1881,7 @@ mod tests {
         {
             let tmp = TempDir::new().unwrap();
             let root = tmp.path();
-            install_default_skills(root, false).unwrap();
+            install_default_skills(&SkillTree::shared(root), false).unwrap();
             fs::create_dir_all(root.join(".claude")).unwrap();
             create_dir_symlink(
                 Path::new("../nonexistent-skills"),
@@ -1844,7 +1920,7 @@ mod tests {
         )
         .unwrap();
 
-        let report = install_default_skills(root, false).unwrap();
+        let report = install_default_skills(&SkillTree::shared(root), false).unwrap();
         assert!(!report.installed.contains(&"ab-director".to_string()));
         assert_eq!(report.installed.len(), distributed_skill_names().len() - 1);
         assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
@@ -1883,7 +1959,7 @@ mod tests {
     fn detect_legacy_1x_skills_finds_pristine_dirs_files_and_dangling_symlinks_only() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        install_default_skills(root, false).unwrap();
+        install_default_skills(&SkillTree::shared(root), false).unwrap();
 
         let agents_skills = root.join(".agents").join("skills");
         let claude_skills = root.join(".claude").join("skills");
@@ -1943,7 +2019,7 @@ mod tests {
         );
         // Only 2.0 baselines: nothing to report.
         let tmp = TempDir::new().unwrap();
-        install_default_skills(tmp.path(), false).unwrap();
+        install_default_skills(&SkillTree::shared(tmp.path()), false).unwrap();
         assert!(detect_legacy_1x_skills(tmp.path()).unwrap().is_empty());
     }
 
@@ -1951,7 +2027,7 @@ mod tests {
     fn install_records_pristine_baseline_equal_to_embedded() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        let report = install_default_skills(root, false).unwrap();
+        let report = install_default_skills(&SkillTree::shared(root), false).unwrap();
         assert_eq!(report.installed.len(), distributed_skill_names().len());
         assert!(report.warnings.is_empty());
         for &role in ALL_ROLES {
@@ -1983,7 +2059,7 @@ mod tests {
         let coder = root.join(".agents/skills/ab-coder/SKILL.md");
         fs::create_dir_all(coder.parent().unwrap()).unwrap();
         fs::write(&coder, "custom\n").unwrap();
-        let report = install_default_skills(root, false).unwrap();
+        let report = install_default_skills(&SkillTree::shared(root), false).unwrap();
         assert!(!report.installed.contains(&"ab-coder".to_string()));
         assert_eq!(fs::read_to_string(&coder).unwrap(), "custom\n");
         let base_dir = root
@@ -1996,7 +2072,7 @@ mod tests {
         fs::create_dir_all(&base_dir).unwrap();
         fs::write(base_dir.join("SKILL.md"), "tampered\n").unwrap();
         fs::write(base_dir.join("extra.md"), "extra\n").unwrap();
-        let report = install_default_skills(root, true).unwrap();
+        let report = install_default_skills(&SkillTree::shared(root), true).unwrap();
         assert_eq!(report.installed.len(), distributed_skill_names().len());
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         let expected = default_skill_content("coder").unwrap();
@@ -2014,7 +2090,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        install_default_skills(root, false).unwrap();
+        install_default_skills(&SkillTree::shared(root), false).unwrap();
         let coder = root.join(".agents/skills/ab-coder/SKILL.md");
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&coder), 0o644);
@@ -2023,7 +2099,7 @@ mod tests {
             0o644
         );
         fs::set_permissions(&coder, fs::Permissions::from_mode(0o600)).unwrap();
-        install_default_skills(root, true).unwrap();
+        install_default_skills(&SkillTree::shared(root), true).unwrap();
         assert_eq!(mode(&coder), 0o600);
     }
 
@@ -2052,7 +2128,7 @@ mod tests {
             let leaf = root.join(".agents/skills/ab-coder/SKILL.md");
             fs::create_dir_all(leaf.parent().unwrap()).unwrap();
             symlink(&outside_file, &leaf).unwrap();
-            let report = install_default_skills(root, overwrite).unwrap();
+            let report = install_default_skills(&SkillTree::shared(root), overwrite).unwrap();
             assert_eq!(fs::read_to_string(&outside_file).unwrap(), "OUTSIDE");
             assert_eq!(fs::read_link(&leaf).unwrap(), outside_file);
             assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
@@ -2071,7 +2147,7 @@ mod tests {
             let leaf = root.join(".agents/skills/ab-coder/SKILL.md");
             fs::create_dir_all(leaf.parent().unwrap()).unwrap();
             symlink(&missing, &leaf).unwrap();
-            let report = install_default_skills(root, overwrite).unwrap();
+            let report = install_default_skills(&SkillTree::shared(root), overwrite).unwrap();
             assert!(!missing.exists(), "overwrite={overwrite}");
             assert!(report.warnings[0].contains("is a dangling symlink"));
             assert!(!root.join(".agents/skills/.ab-pristine/ab-coder").exists());
@@ -2083,7 +2159,7 @@ mod tests {
             let root = tmp.path();
             fs::create_dir_all(root.join(".agents/skills")).unwrap();
             symlink(outside.path(), root.join(".agents/skills/ab-coder")).unwrap();
-            let report = install_default_skills(root, overwrite).unwrap();
+            let report = install_default_skills(&SkillTree::shared(root), overwrite).unwrap();
             assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
             assert!(
                 report.warnings[0].starts_with(
@@ -2102,7 +2178,7 @@ mod tests {
                     fs::remove_dir(root.join(".agents")).unwrap();
                 }
                 symlink(outside.path(), root.join(shared)).unwrap();
-                let report = install_default_skills(root, overwrite).unwrap();
+                let report = install_default_skills(&SkillTree::shared(root), overwrite).unwrap();
                 assert!(report.installed.is_empty(), "{shared}");
                 assert_eq!(report.warnings.len(), 1, "{shared}: {:?}", report.warnings);
                 assert!(report.warnings[0].contains(&format!("{shared} is a symlink")));
@@ -2118,7 +2194,7 @@ mod tests {
             let root = tmp.path();
             fs::create_dir_all(root.join(".agents/skills")).unwrap();
             symlink(outside.path(), root.join(".agents/skills/.ab-pristine")).unwrap();
-            let report = install_default_skills(root, overwrite).unwrap();
+            let report = install_default_skills(&SkillTree::shared(root), overwrite).unwrap();
             assert_eq!(report.installed.len(), distributed_skill_names().len());
             assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
             assert!(
@@ -2137,13 +2213,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         let root = tmp.path();
-        install_default_skills(root, false).unwrap();
+        install_default_skills(&SkillTree::shared(root), false).unwrap();
         let base = root.join(".agents/skills/.ab-pristine/ab-coder");
         fs::remove_dir_all(&base).unwrap();
         fs::write(outside.path().join("x"), "keep").unwrap();
         symlink(outside.path(), &base).unwrap();
         fs::write(root.join(".agents/skills/ab-coder/SKILL.md"), "custom\n").unwrap();
-        let report = install_default_skills(root, true).unwrap();
+        let report = install_default_skills(&SkillTree::shared(root), true).unwrap();
         assert_eq!(
             fs::read_to_string(root.join(".agents/skills/ab-coder/SKILL.md")).unwrap(),
             default_skill_content("coder").unwrap()
@@ -2249,7 +2325,14 @@ mod tests {
         // Unknown-role failure of the loader, in an empty root only: once installed, the loader
         // reads any vendored SKILL.md (actor eligibility is enforced elsewhere).
         let empty = TempDir::new().unwrap();
-        let err = load_skill(empty.path(), "guide").unwrap_err();
+        let err = load_skill(
+            &crate::config::Layout::new(
+                empty.path().to_path_buf(),
+                crate::config::LayoutKind::Shared,
+            ),
+            "guide",
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("unknown Autobuild role"), "{err}");
         let warnings =
             crate::config::config_warnings_from_bytes(b"[roles.guide]\nrunner = \"claude\"\n");
@@ -2755,7 +2838,7 @@ mod tests {
     fn init_installs_guide_with_references_baseline_and_claude_link() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        let report = install_default_skills(root, false).unwrap();
+        let report = install_default_skills(&SkillTree::shared(root), false).unwrap();
         assert!(report.installed.contains(&"ab-guide".to_string()));
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         let files = guide_files();
@@ -2812,7 +2895,7 @@ mod tests {
         fs::create_dir_all(&claude).unwrap();
         fs::write(claude.join("SKILL.md"), "claude-only 1.x guide\n").unwrap();
 
-        let report = install_default_skills(root, false).unwrap();
+        let report = install_default_skills(&SkillTree::shared(root), false).unwrap();
         assert!(report.installed.contains(&"ab-guide".to_string()));
         // The live SKILL.md is kept and gets no baseline; the new references are installed.
         assert_eq!(
@@ -2870,7 +2953,12 @@ mod tests {
         // customizations, and the managed `.claude` symlink does not double-report.
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        install_skills(root, &SkillDistribution::embedded(), false).unwrap();
+        install_skills(
+            &SkillTree::shared(root),
+            &SkillDistribution::embedded(),
+            false,
+        )
+        .unwrap();
         fs::create_dir_all(root.join(".claude")).unwrap();
         sync_claude_skills(root, false).unwrap();
         assert!(detect_legacy_1x_guide(root).unwrap().is_empty());
@@ -2936,5 +3024,282 @@ mod tests {
         fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         sync_claude_skills(tmp.path(), false).unwrap();
         assert_eq!(detect_legacy_1x_guide(tmp.path()).unwrap().len(), 1);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Personal and shared skill trees (#1666, docs/design/setup.md §1–3)
+    // -----------------------------------------------------------------------------------------
+
+    use crate::config::{Layout, LayoutKind};
+
+    fn tree(kind: LayoutKind, root: &Path) -> SkillTree {
+        match kind {
+            LayoutKind::Personal => SkillTree::personal(root),
+            LayoutKind::Shared => SkillTree::shared(root),
+        }
+    }
+
+    #[test]
+    fn skill_tree_paths_by_layout() {
+        let root = Path::new("/r");
+        let personal = SkillTree::personal(root);
+        assert_eq!(personal.live_rel(), ".autobuild/skills");
+        assert_eq!(personal.parent_rels(), [".autobuild", ".autobuild/skills"]);
+        assert_eq!(personal.pristine_rel(), ".autobuild/skills/.ab-pristine");
+        assert_eq!(personal.live_dir(), root.join(".autobuild/skills"));
+        assert!(!personal.claude_links());
+        let shared = SkillTree::shared(root);
+        assert_eq!(shared.live_rel(), LIVE_SKILLS_DIR);
+        assert_eq!(shared.parent_rels(), [".agents", ".agents/skills"]);
+        assert_eq!(shared.pristine_rel(), pristine_root_rel());
+        assert!(shared.claude_links());
+        for kind in [LayoutKind::Personal, LayoutKind::Shared] {
+            let layout = Layout::new(root.to_path_buf(), kind);
+            assert_eq!(layout.skill_tree(), tree(kind, root));
+            assert_eq!(layout.skills_dir(), layout.skill_tree().live_dir());
+            assert_eq!(
+                layout.pristine_dir(),
+                root.join(layout.skill_tree().pristine_rel())
+            );
+            assert_eq!(layout.claude_links(), kind == LayoutKind::Shared);
+        }
+    }
+
+    #[test]
+    fn install_writes_every_distributed_file_and_baseline_in_both_layouts() {
+        let dist = SkillDistribution::embedded();
+        for kind in [LayoutKind::Personal, LayoutKind::Shared] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let t = tree(kind, root);
+            let report = install_default_skills(&t, false).unwrap();
+            assert!(report.warnings.is_empty(), "{kind}: {:?}", report.warnings);
+            assert_eq!(report.installed, distributed_skill_names(), "{kind}");
+            let mut files = 0;
+            for skill in dist.skills() {
+                for (rel, bytes) in dist.files(skill).unwrap() {
+                    let live = root.join(t.live_rel()).join(skill).join(rel);
+                    let base = root.join(t.pristine_rel()).join(skill).join(rel);
+                    assert_eq!(&fs::read(&live).unwrap(), bytes, "{kind} {skill}/{rel}");
+                    assert_eq!(&fs::read(&base).unwrap(), bytes, "{kind} {skill}/{rel}");
+                    files += 1;
+                }
+            }
+            // Every role plus the guide and each of its references.
+            assert!(files > ALL_ROLES.len() + 1, "{files}");
+            let other = tree(kind.other_kind(), root);
+            assert!(!root.join(other.live_rel()).exists(), "{kind}");
+            assert!(!root.join(".claude").exists(), "{kind}");
+            match kind {
+                LayoutKind::Personal => assert!(!root.join(".agents").exists()),
+                LayoutKind::Shared => assert!(!root.join(".autobuild").exists()),
+            }
+        }
+    }
+
+    #[test]
+    fn customized_skill_preserved_and_overwrite_resets_only_selected_tree() {
+        for kind in [LayoutKind::Personal, LayoutKind::Shared] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let t = tree(kind, root);
+            let other = tree(kind.other_kind(), root);
+            install_default_skills(&other, false).unwrap();
+            let other_coder = root.join(other.live_rel()).join("ab-coder/SKILL.md");
+            fs::write(&other_coder, "OTHER CUSTOM\n").unwrap();
+
+            install_default_skills(&t, false).unwrap();
+            let coder = root.join(t.live_rel()).join("ab-coder/SKILL.md");
+            let guide_ref = root
+                .join(t.live_rel())
+                .join("ab-guide/references/cookbook.md");
+            fs::write(&coder, "MY CODER\n").unwrap();
+            fs::write(&guide_ref, "MY COOKBOOK\n").unwrap();
+
+            // A repeat install preserves customizations.
+            let report = install_default_skills(&t, false).unwrap();
+            assert!(
+                report.installed.is_empty(),
+                "{kind}: {:?}",
+                report.installed
+            );
+            assert_eq!(fs::read_to_string(&coder).unwrap(), "MY CODER\n");
+            assert_eq!(fs::read_to_string(&guide_ref).unwrap(), "MY COOKBOOK\n");
+
+            // Overwrite resets the selected tree only.
+            install_default_skills(&t, true).unwrap();
+            assert_eq!(
+                fs::read_to_string(&coder).unwrap(),
+                default_skill_content("coder").unwrap()
+            );
+            assert_eq!(
+                fs::read_to_string(&guide_ref).unwrap(),
+                guide_text("references/cookbook.md")
+            );
+            assert_eq!(fs::read_to_string(&other_coder).unwrap(), "OTHER CUSTOM\n");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn personal_install_never_writes_through_links() {
+        use std::os::unix::fs::symlink;
+        let empty = |dir: &Path| fs::read_dir(dir).unwrap().next().is_none();
+        for overwrite in [false, true] {
+            // `.autobuild` and `.autobuild/skills` symlinked outside: every role skipped.
+            for parent in [".autobuild", ".autobuild/skills"] {
+                let tmp = TempDir::new().unwrap();
+                let outside = TempDir::new().unwrap();
+                let root = tmp.path();
+                fs::create_dir_all(root.join(".autobuild")).unwrap();
+                if parent == ".autobuild" {
+                    fs::remove_dir(root.join(".autobuild")).unwrap();
+                }
+                symlink(outside.path(), root.join(parent)).unwrap();
+                let report = install_default_skills(&SkillTree::personal(root), overwrite).unwrap();
+                assert!(report.installed.is_empty(), "{parent}");
+                assert_eq!(report.warnings.len(), 1, "{parent}: {:?}", report.warnings);
+                assert!(
+                    report.warnings[0].contains(&format!("{parent} is a symlink")),
+                    "{:?}",
+                    report.warnings
+                );
+                assert!(empty(outside.path()), "{parent}");
+            }
+
+            // Role dir, leaf and nested `references` dir symlinked outside: that role skipped.
+            for (link, skill) in [
+                ("ab-coder", "ab-coder"),
+                ("ab-coder/SKILL.md", "ab-coder"),
+                ("ab-guide/references", "ab-guide"),
+            ] {
+                let tmp = TempDir::new().unwrap();
+                let outside = TempDir::new().unwrap();
+                let root = tmp.path();
+                let target = if link.ends_with(".md") {
+                    let f = outside.path().join("f.md");
+                    fs::write(&f, "OUTSIDE").unwrap();
+                    f
+                } else {
+                    outside.path().to_path_buf()
+                };
+                let at = root.join(".autobuild/skills").join(link);
+                fs::create_dir_all(at.parent().unwrap()).unwrap();
+                symlink(&target, &at).unwrap();
+                let report = install_default_skills(&SkillTree::personal(root), overwrite).unwrap();
+                assert_eq!(report.warnings.len(), 1, "{link}: {:?}", report.warnings);
+                assert!(
+                    report.warnings[0].starts_with(&format!(
+                        "skipped installing {skill}: .autobuild/skills/{link} is a symlink"
+                    )),
+                    "{:?}",
+                    report.warnings
+                );
+                assert!(!report.installed.contains(&skill.to_string()));
+                assert!(
+                    !root
+                        .join(".autobuild/skills/.ab-pristine")
+                        .join(skill)
+                        .exists()
+                );
+                if link.ends_with(".md") {
+                    assert_eq!(fs::read_to_string(&target).unwrap(), "OUTSIDE");
+                } else {
+                    assert!(empty(outside.path()), "{link}");
+                }
+                assert!(root.join(".autobuild/skills/ab-lead/SKILL.md").is_file());
+                assert!(!root.join(".agents").exists());
+            }
+
+            // `.ab-pristine` symlinked outside: baseline warning, live still installs.
+            let tmp = TempDir::new().unwrap();
+            let outside = TempDir::new().unwrap();
+            let root = tmp.path();
+            fs::create_dir_all(root.join(".autobuild/skills")).unwrap();
+            symlink(outside.path(), root.join(".autobuild/skills/.ab-pristine")).unwrap();
+            let report = install_default_skills(&SkillTree::personal(root), overwrite).unwrap();
+            assert_eq!(report.installed.len(), distributed_skill_names().len());
+            assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+            assert!(
+                report.warnings[0].starts_with(
+                    "baseline not recorded: .autobuild/skills/.ab-pristine is a symlink"
+                )
+            );
+            assert!(empty(outside.path()));
+            assert!(root.join(".autobuild/skills/ab-coder/SKILL.md").is_file());
+        }
+    }
+
+    #[test]
+    fn load_skill_reads_only_the_selected_tree_for_every_role() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        for kind in [LayoutKind::Personal, LayoutKind::Shared] {
+            for &role in ALL_ROLES {
+                let rel = format!("{}/ab-{role}/SKILL.md", tree(kind, root).live_rel());
+                fs::create_dir_all(root.join(&rel).parent().unwrap()).unwrap();
+                fs::write(root.join(&rel), format!("{kind} {role} SENTINEL")).unwrap();
+            }
+        }
+        for kind in [LayoutKind::Personal, LayoutKind::Shared] {
+            let layout = Layout::new(root.to_path_buf(), kind);
+            for &role in ALL_ROLES {
+                let text = load_skill(&layout, role).unwrap();
+                assert_eq!(text, format!("{kind} {role} SENTINEL"));
+                assert!(!text.contains(kind.other_kind().as_str()), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn load_skill_falls_back_to_the_default_never_the_other_tree() {
+        for kind in [LayoutKind::Personal, LayoutKind::Shared] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let layout = Layout::new(root.to_path_buf(), kind);
+            // The other tree is customized; the selected one is missing the role.
+            install_default_skills(&tree(kind.other_kind(), root), false).unwrap();
+            install_default_skills(&tree(kind, root), false).unwrap();
+            for &role in ALL_ROLES {
+                let other = root
+                    .join(tree(kind.other_kind(), root).live_rel())
+                    .join(format!("ab-{role}/SKILL.md"));
+                fs::write(&other, "OTHER TREE SENTINEL").unwrap();
+                fs::remove_file(layout.skills_dir().join(format!("ab-{role}/SKILL.md"))).unwrap();
+                assert_eq!(
+                    load_skill(&layout, role).unwrap(),
+                    default_skill_content(role).unwrap(),
+                    "{kind} {role}"
+                );
+            }
+            // Unknown roles error; `guide` errors only while its SKILL.md is absent.
+            assert!(load_skill(&layout, "nope").is_err());
+            fs::remove_file(layout.guide_path()).unwrap();
+            let err = load_skill(&layout, "guide").unwrap_err();
+            assert!(err.to_string().contains("unknown Autobuild role"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_skill_dangling_link_falls_back_and_unreadable_entry_errors() {
+        use std::os::unix::fs::symlink;
+        for kind in [LayoutKind::Personal, LayoutKind::Shared] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let layout = Layout::new(root.to_path_buf(), kind);
+            let dir = layout.skills_dir();
+            fs::create_dir_all(dir.join("ab-lead")).unwrap();
+            symlink(root.join("missing.md"), dir.join("ab-lead/SKILL.md")).unwrap();
+            assert_eq!(
+                load_skill(&layout, "lead").unwrap(),
+                default_skill_content("lead").unwrap()
+            );
+            fs::create_dir_all(dir.join("ab-coder/SKILL.md")).unwrap();
+            let err = load_skill(&layout, "coder").unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("failed to read vendored skill"), "{msg}");
+            assert!(msg.contains(&dir.join("ab-coder/SKILL.md").display().to_string()));
+        }
     }
 }

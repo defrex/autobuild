@@ -12,15 +12,17 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::config::layout::LayoutBasis;
 use crate::config::{
-    CONFIG_FILE, Config, ResolvedRoleRunner, RunnerSpec, artifacts_dir, board_db_path,
+    CONFIG_FILE, Config, Layout, LayoutKind, ResolvedRoleRunner, RunnerSpec, artifacts_dir,
+    board_db_path,
 };
-use crate::doctor::render::MIGRATE_1X_POINTER;
 use crate::doctor::{DoctorEnv, DoctorReport, RepoState};
 use crate::service::{AUTOBUILD_STATE_EXCLUDE, InitResponse};
 use crate::{git, skills};
 
-/// The installed guide's entry point, relative to the repository root.
+/// The shared layout's installed guide entry point, relative to the repository root. Use
+/// [`guide_pointer`] for the selected layout's.
 pub const GUIDE_POINTER: &str = ".agents/skills/ab-guide/SKILL.md";
 
 /// Turn-identity variables that mark an Autobuild-managed agent turn. Only these count as
@@ -45,10 +47,11 @@ pub struct InitOptions {
 ///
 /// Order: the layout (a dual-primary conflict refuses before any write), state directories and
 /// the Board, the starter `autobuild.toml` when no primary exists, the skills and their
-/// baselines, *then* the config (an error is captured in `config_error`, never returned), the
-/// `.claude/skills/ab-*` links, the Git exclude, and the 1.x skill scan. Only I/O failures
-/// (Board, starter config, skill install, `.claude` sync, 1.x skill scan) are fatal; a failed Git
-/// exclude write is a warning.
+/// baselines (into `.autobuild/skills` when a personal primary exists, else `.agents/skills`),
+/// *then* the config (an error is captured in `config_error`, never returned), the
+/// `.claude/skills/ab-*` links (shared only), the Git exclude, and the 1.x skill scan. Only I/O
+/// failures (Board, starter config, skill install, `.claude` sync, 1.x skill scan) are fatal; a
+/// failed Git exclude write is a warning.
 pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitResponse> {
     // Presence-based (docs/design/setup.md §1): a dangling symlink or unreadable entry at either
     // primary counts as present and is never written through.
@@ -82,8 +85,9 @@ pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitRespon
         true
     };
 
+    let layout = install_layout(repo_root, &resolution.basis);
     let install = skills::install_skills(
-        repo_root,
+        &layout.skill_tree(),
         &skills::SkillDistribution::embedded(),
         opts.overwrite_skills,
     )?;
@@ -96,8 +100,9 @@ pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitRespon
         Err(err) => (None, Some(format!("{err:#}"))),
     };
 
+    // Personal setup never creates, syncs or removes discovery links (setup §1).
     let mut claude_skills_synced = Vec::new();
-    if skills::should_sync_claude_skills(repo_root, config.as_ref()) {
+    if layout.claude_links() && skills::should_sync_claude_skills(repo_root, config.as_ref()) {
         let sync = skills::sync_claude_skills(repo_root, opts.overwrite_skills)?;
         claude_skills_synced = sync.synced;
         warnings.extend(sync.warnings);
@@ -143,6 +148,39 @@ pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitRespon
     })
 }
 
+/// The layout `ab init` installs skills into: personal only when the personal primary exists.
+/// Fresh and shared-repair checkouts get the shared starter, so they install shared until the
+/// personal default lands (setup §2).
+fn install_layout(repo_root: &Path, basis: &LayoutBasis) -> Layout {
+    let kind = if *basis == LayoutBasis::PersonalPrimary {
+        LayoutKind::Personal
+    } else {
+        LayoutKind::Shared
+    };
+    Layout::new(repo_root.to_path_buf(), kind)
+}
+
+/// The layout a doctor report selected for `repo_root`, or shared when it has none (or a
+/// conflict).
+fn report_layout(repo_root: &Path, report: &DoctorReport) -> Layout {
+    let kind = report
+        .layout
+        .as_ref()
+        .and_then(|r| r.kind)
+        .unwrap_or(LayoutKind::Shared);
+    Layout::new(repo_root.to_path_buf(), kind)
+}
+
+/// The installed guide's entry point for the layout `report` selected, repo-relative.
+pub fn guide_pointer(report: &DoctorReport) -> String {
+    report_layout(Path::new("."), report).guide_rel()
+}
+
+/// The installed 1.x migration checklist for the layout `report` selected, repo-relative.
+fn migrate_pointer(report: &DoctorReport) -> String {
+    report_layout(Path::new("."), report).migrate_1x_rel()
+}
+
 /// [`run_mechanical`], then `ab doctor` and the guide pointers: what the CLI prints.
 pub fn run_with_doctor(
     repo_root: &Path,
@@ -169,14 +207,13 @@ pub fn run_with_doctor(
 /// Repo-relative guide paths that exist: the guide's `SKILL.md`, plus the 1.x migration
 /// checklist when the repository is `legacy_1x`.
 pub fn guide_pointers(repo_root: &Path, report: &DoctorReport) -> Vec<String> {
-    let mut wanted = vec![GUIDE_POINTER];
+    let mut wanted = vec![guide_pointer(report)];
     if report.state == RepoState::Legacy1x {
-        wanted.push(MIGRATE_1X_POINTER);
+        wanted.push(migrate_pointer(report));
     }
     wanted
         .into_iter()
         .filter(|rel| repo_root.join(rel).is_file())
-        .map(str::to_string)
         .collect()
 }
 
@@ -188,11 +225,13 @@ pub fn next_steps(report: &DoctorReport) -> Vec<String> {
     let mut lines = Vec::new();
     if report.state == RepoState::Legacy1x {
         lines.push(format!(
-            "Next: follow the 1.x migration checklist in {MIGRATE_1X_POINTER} first."
+            "Next: follow the 1.x migration checklist in {} first.",
+            migrate_pointer(report)
         ));
     }
     lines.push(format!(
-        "Next: read {GUIDE_POINTER}, fix what `ab doctor` reports, and re-run `ab doctor` until it is healthy (re-run `ab init` after config changes)."
+        "Next: read {}, fix what `ab doctor` reports, and re-run `ab doctor` until it is healthy (re-run `ab init` after config changes).",
+        guide_pointer(report)
     ));
     lines
 }
@@ -297,42 +336,53 @@ pub fn select_setup_cli(
 
 /// The setup session's initial prompt. The procedure lives in the `ab-guide` skill; this only
 /// points at it and carries the current doctor report (truncated to
-/// [`SETUP_PROMPT_REPORT_MAX_BYTES`]).
+/// [`SETUP_PROMPT_REPORT_MAX_BYTES`]) and the `## Autobuild Setup` paths of the layout the report
+/// selected (shared when it selected none).
 pub fn setup_prompt(repo_root: &Path, report: &DoctorReport) -> String {
+    let layout = report_layout(repo_root, report);
+    let guide = layout.guide_rel();
+    let migrate = layout.migrate_1x_rel();
     let legacy = report.state == RepoState::Legacy1x;
     let guide_1x = report
         .checks
         .iter()
         .any(|c| c.id == "skills.ab_guide_1x" && c.status == crate::doctor::Status::Error);
     let mut out = format!(
-        "You are helping the user set up Autobuild 2.0 in `{}`.\n\n",
-        repo_root.display()
+        "You are helping the user set up Autobuild 2.0 in `{}`.\n\n{}\n\n",
+        repo_root.display(),
+        crate::runner::format_setup_section(&layout)
     );
     if legacy {
         out.push_str(&format!(
-            "This repository has Autobuild 1.x artifacts. Read `{MIGRATE_1X_POINTER}` first and work through its checklist in order with the user."
+            "This repository has Autobuild 1.x artifacts. Read `{migrate}` first and work through its checklist in order with the user."
         ));
         if guide_1x {
             out.push_str(&format!(
-                " `ab doctor` reports that `{GUIDE_POINTER}` is still the 1.x guide: rely on the migration checklist instead, and replace that guide as the checklist describes."
+                " `ab doctor` reports that `{guide}` is still the 1.x guide: rely on the migration checklist instead, and replace that guide as the checklist describes."
             ));
         } else {
-            out.push_str(&format!(" Then read `{GUIDE_POINTER}`."));
+            out.push_str(&format!(" Then read `{guide}`."));
         }
         out.push_str("\n\n");
     } else {
         out.push_str(&format!(
-            "Read `{GUIDE_POINTER}` (and the references it points to) first.\n\n"
+            "Read `{guide}` (and the references it points to) first.\n\n"
         ));
     }
-    out.push_str(
+    let rerun = if layout.claude_links() {
+        "- Re-run `ab doctor` after each fix; re-run `ab init` after config changes so `.claude/skills` links sync.\n"
+    } else {
+        "- Re-run `ab doctor` after each fix.\n"
+    };
+    out.push_str(&format!(
         "Goal: `ab doctor` reports `healthy`.\n\
          - Inspect the repository before proposing anything.\n\
-         - Propose and explain each `autobuild.toml` change (for example `[verify].commands`, runners, ticket and forge adapters) and get the user's agreement before applying it.\n\
-         - Re-run `ab doctor` after each fix; re-run `ab init` after config changes so `.claude/skills` links sync.\n\
+         - Propose and explain each `{}` change (for example `[verify].commands`, runners, ticket and forge adapters) and get the user's agreement before applying it.\n\
+         {rerun}\
          - Ask before deleting files, tickets, branches or worktrees.\n\n\
          Current `ab doctor` report:\n\n",
-    );
+        layout.primary_label()
+    ));
     let rendered = crate::doctor::render_human(report, repo_root);
     out.push_str(&crate::runner::truncate_utf8_with_notice(
         &rendered,

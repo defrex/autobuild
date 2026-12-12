@@ -26,13 +26,15 @@ Everything else is judgment written down in skills.
 - Only the Director (or the user) can approve a merge, grant budget, abort a build or set runner overrides.
 - A Lead never merges on its own: it posts a merge request to `#merges`.
 - A specialist never certifies its own work: review and acceptance testing are separate turns.
-- Each role loads its installed skill from `.agents/skills/ab-<role>/SKILL.md`.
+- Each role loads its installed skill from `ab-<role>/SKILL.md` in the selected skills directory (`.autobuild/skills/` personal, `.agents/skills/` shared, always in the main checkout), falling back to the built-in default when it is missing.
+- Every agent prompt names the layout and the absolute primary config, local overrides, skills and guide paths under `## Autobuild Setup`.
 
 ## Board and Channels
 
 The Board is a SQLite database at `.autobuild/board.db`.
 It holds channels, messages, tickets, builds, leases, receipts, wakes, timers and turn transcripts, plus Board settings such as the user's display timezone (`ab timezone`).
 `.autobuild/` is reserved local state: never commit it and never edit it by hand.
+The exceptions are the files you own in it: `.autobuild/local.toml` and, in a personal setup, the primary `.autobuild/autobuild.toml` and the skills in `.autobuild/skills/`.
 
 | Channel | Purpose |
 |---|---|
@@ -152,10 +154,11 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 
 ## Skills and Upgrades
 
-- `ab init` vendors every Autobuild skill into `.agents/skills/ab-<name>/`: the eight role skills and this non-role `ab-guide` skill (with its `references/`).
-  It does so before loading `autobuild.toml`, so a broken or 1.x config never keeps this guide from being installed; it then prints the `ab doctor` report and, in a human terminal, offers a setup agent (see `cli.md`).
-- It records the exact installed bytes as the pristine baseline in `.agents/skills/.ab-pristine/ab-<name>/`.
-- When `.claude` exists or any role uses the `claude` runner, it also links `.claude/skills/ab-<name>` to `../../.agents/skills/ab-<name>`.
+- `ab init` vendors every Autobuild skill into `ab-<name>/` in the selected skills directory (`.autobuild/skills/` when the personal primary `.autobuild/autobuild.toml` exists, else `.agents/skills/`): the eight role skills and this non-role `ab-guide` skill (with its `references/`).
+  It does so before loading the primary config, so a broken or 1.x config never keeps this guide from being installed; it then prints the `ab doctor` report and, in a human terminal, offers a setup agent (see `cli.md`).
+- It records the exact installed bytes as the pristine baseline in `.ab-pristine/ab-<name>/` inside that directory.
+- In a shared setup, when `.claude` exists or any role uses the `claude` runner, it also links `.claude/skills/ab-<name>` to `../../.agents/skills/ab-<name>`.
+  A personal setup never creates or syncs these links.
 - An existing live file is never overwritten without `--overwrite-skills`, and its baseline is then not recorded.
 - `ab init --overwrite-skills` replaces every live skill file and resets its baseline, discarding local edits, so save any repository policy first.
 - Put repository policy in the `## Repository Customizations` section at the end of an installed skill.
@@ -166,7 +169,7 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 - `ab skills upgrade --ticket-body` prints the full upgrade procedure as a ticket body.
 - When a new `ab` ships different defaults, `ab up` posts an `Autobuild skill upgrade available` notice to `#intake` and the Director runs the upgrade as an ordinary build.
 - `ab-guide` is distributed, baselined, upgraded and linked like a role skill, but it is not a role.
-- Never edit `.agents/skills/.ab-pristine/` by hand.
+- Never edit the skills directory's `.ab-pristine/` by hand.
 
 ## Updates, Upgrade Builds and Restart
 

@@ -289,6 +289,9 @@ fn refusals_for_symlinked_skills_tree_and_malformed_evidence() {
     let tmp = temp_repo();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let outside = TempDir::new().unwrap();
+    // A shared primary: without one (and with no shared skills behind the link) the checkout
+    // resolves fresh/personal, which refuses `ab skills upgrade` before probing `.agents`.
+    fs::write(root.join("autobuild.toml"), "base_branch = \"main\"\n").unwrap();
     fs::create_dir_all(root.join(".agents")).unwrap();
     symlink(outside.path(), root.join(".agents/skills")).unwrap();
     let out = ab(&root, &root, &["skills", "upgrade"]);
@@ -421,7 +424,8 @@ fn tree(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
 fn ticket_body_is_read_only_and_needs_no_board() {
     let tmp = temp_repo();
     let root = fs::canonicalize(tmp.path()).unwrap();
-    autobuild::skills::install_default_skills(&root, false).unwrap();
+    autobuild::skills::install_default_skills(&autobuild::skills::SkillTree::shared(&root), false)
+        .unwrap();
     fs::write(
         root.join(".agents/skills/.ab-pristine/ab-lead/SKILL.md"),
         "old lead\n",
@@ -483,7 +487,11 @@ fn ticket_body_fails_closed_on_a_symlinked_skills_tree() {
     let tmp = temp_repo();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let outside = TempDir::new().unwrap();
-    autobuild::skills::install_default_skills(outside.path(), false).unwrap();
+    autobuild::skills::install_default_skills(
+        &autobuild::skills::SkillTree::shared(outside.path()),
+        false,
+    )
+    .unwrap();
     symlink(outside.path().join(".agents"), root.join(".agents")).unwrap();
     let out = ab(&root, &root, &["skills", "upgrade", "--ticket-body"]);
     assert!(!out.status.success());
@@ -680,4 +688,49 @@ fn guide_is_rejected_as_a_specialist_role() {
         &["runner", "override", "guide", "--runner", "claude"],
     );
     assert!(!out.status.success());
+}
+
+/// #1666 interim guard: the shared upgrade procedure never runs against a personal checkout
+/// (it would write `.agents/skills` and `.claude` links); personal upgrades land in #1667.
+#[test]
+fn personal_layout_refuses_upgrade_check_and_ticket_body_without_writes() {
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    fs::create_dir_all(root.join(".autobuild")).unwrap();
+    fs::write(
+        root.join(".autobuild/autobuild.toml"),
+        "base_branch = \"main\"\n[roles.default]\nrunner = \"claude\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".claude")).unwrap();
+    autobuild::skills::install_default_skills(
+        &autobuild::skills::SkillTree::personal(&root),
+        false,
+    )
+    .unwrap();
+    // A drifted baseline: the shared procedure would have something to upgrade.
+    fs::write(
+        root.join(".autobuild/skills/.ab-pristine/ab-lead/SKILL.md"),
+        "old lead\n",
+    )
+    .unwrap();
+    let skills_before = tree(&root.join(".autobuild/skills"));
+
+    for args in [
+        &["skills", "upgrade"][..],
+        &["skills", "upgrade", "--check"][..],
+        &["skills", "upgrade", "--ticket-body"][..],
+    ] {
+        let out = ab(&root, &root, args);
+        assert!(!out.status.success(), "{args:?}");
+        let err = stderr(&out);
+        assert!(
+            err.contains("does not support the personal layout yet")
+                && err.contains(&root.join(".autobuild/skills").display().to_string()),
+            "{args:?}: {err}"
+        );
+        assert!(!root.join(".agents").exists(), "{args:?}");
+        assert!(!root.join(".claude/skills").exists(), "{args:?}");
+        assert_eq!(tree(&root.join(".autobuild/skills")), skills_before);
+    }
 }

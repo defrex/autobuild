@@ -134,7 +134,7 @@ mod tests {
 
     fn installed() -> TempDir {
         let tmp = TempDir::new().unwrap();
-        install_default_skills(tmp.path(), false).unwrap();
+        install_default_skills(&crate::skills::SkillTree::shared(tmp.path()), false).unwrap();
         sync_claude_skills(tmp.path(), false).unwrap();
         tmp
     }

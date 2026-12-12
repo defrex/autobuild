@@ -692,7 +692,9 @@ fn interactive_capture_failure_releases_interactive_lease_and_leaves_pending_row
         )
         .unwrap();
     let cfg = Config::load(&root).unwrap();
-    let err = autobuild::runner::launch_interactive_director(&root, &cfg, &mut board).unwrap_err();
+    let err =
+        autobuild::runner::launch_interactive_director(&shared_layout(&root), &cfg, &mut board)
+            .unwrap_err();
     assert!(
         format!("{err:#}").contains("injected activation fault"),
         "{err:#}"
@@ -773,7 +775,7 @@ fn interactive_commit_failure_kills_and_reaps_child_and_rolls_back() {
     };
     let start = Instant::now();
     let err = autobuild::runner::launch_interactive_director_with(
-        tmp.path(),
+        &shared_layout(tmp.path()),
         &cfg,
         &mut board,
         &mut hooks,
@@ -798,8 +800,12 @@ fn interactive_commit_failure_kills_and_reaps_child_and_rolls_back() {
 #[test]
 fn interactive_unsupported_runner_leaves_pending_row_and_releases_lease() {
     let (tmp, mut board, cfg) = interactive_repo_with_pending("sh:echo hi");
-    let err =
-        autobuild::runner::launch_interactive_director(tmp.path(), &cfg, &mut board).unwrap_err();
+    let err = autobuild::runner::launch_interactive_director(
+        &shared_layout(tmp.path()),
+        &cfg,
+        &mut board,
+    )
+    .unwrap_err();
     let msg = format!("{err:#}");
     assert!(
         msg.contains("unsupported interactive director runner `sh:echo hi`"),
@@ -817,7 +823,7 @@ fn interactive_spawn_failure_leaves_pending_row_and_releases_lease() {
         ..Default::default()
     };
     let err = autobuild::runner::launch_interactive_director_with(
-        tmp.path(),
+        &shared_layout(tmp.path()),
         &cfg,
         &mut board,
         &mut hooks,
@@ -840,7 +846,7 @@ fn interactive_launch_activates_after_spawn() {
         ..Default::default()
     };
     let code = autobuild::runner::launch_interactive_director_with(
-        tmp.path(),
+        &shared_layout(tmp.path()),
         &cfg,
         &mut board,
         &mut hooks,
@@ -886,8 +892,13 @@ fn interactive_prompt_carries_the_display_timezone_bullet() {
         path_override: Some(bin.path().as_os_str().to_owned()),
         ..Default::default()
     };
-    autobuild::runner::launch_interactive_director_with(tmp.path(), &cfg, &mut board, &mut hooks)
-        .unwrap();
+    autobuild::runner::launch_interactive_director_with(
+        &shared_layout(tmp.path()),
+        &cfg,
+        &mut board,
+        &mut hooks,
+    )
+    .unwrap();
     let prompt = fs::read_to_string(&prompt_file).unwrap();
     let ctx = prompt.split_once("## Live Session Context").unwrap().1;
     let bullet = ctx
@@ -3020,4 +3031,8 @@ fn sigterm_to_ab_up_tears_down_turn_groups_and_requeues_lead_turn() {
     );
     assert!(escalations(&board).is_empty(), "{:?}", escalations(&board));
     assert!(all_pending(&wakes(&board, "lead:st")), "lead wake requeued");
+}
+
+fn shared_layout(root: &std::path::Path) -> autobuild::config::Layout {
+    autobuild::config::Layout::new(root.to_path_buf(), autobuild::config::LayoutKind::Shared)
 }

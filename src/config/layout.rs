@@ -26,8 +26,7 @@ use crate::skills;
 
 /// How diagnostics name the personal primary, relative to the main checkout.
 pub const PERSONAL_CONFIG_LABEL: &str = ".autobuild/autobuild.toml";
-/// The personal skill tree, relative to the main checkout.
-pub const PERSONAL_SKILLS_DIR: &str = ".autobuild/skills";
+pub use crate::skills::PERSONAL_SKILLS_DIR;
 /// Names "the primary" when no layout is selected (a dual-primary conflict).
 pub const EITHER_PRIMARY_LABEL: &str = "autobuild.toml or .autobuild/autobuild.toml";
 
@@ -139,17 +138,28 @@ impl Layout {
         local_config_path(&self.repo_root)
     }
 
+    /// Where skills install and load from: `.autobuild/skills` (personal) or `.agents/skills`
+    /// (shared), under the main checkout.
+    pub fn skill_tree(&self) -> skills::SkillTree {
+        match self.kind {
+            LayoutKind::Personal => skills::SkillTree::personal(&self.repo_root),
+            LayoutKind::Shared => skills::SkillTree::shared(&self.repo_root),
+        }
+    }
+
     /// The live skill tree: `.autobuild/skills` (personal) or `.agents/skills` (shared).
     pub fn skills_dir(&self) -> PathBuf {
-        match self.kind {
-            LayoutKind::Personal => self.repo_root.join(PERSONAL_SKILLS_DIR),
-            LayoutKind::Shared => self.repo_root.join(skills::LIVE_SKILLS_DIR),
-        }
+        self.skill_tree().live_dir()
+    }
+
+    /// [`Layout::skills_dir`], repo-relative.
+    pub fn skills_rel(&self) -> &'static str {
+        self.skill_tree().live_rel()
     }
 
     /// The pristine baseline inside [`Layout::skills_dir`].
     pub fn pristine_dir(&self) -> PathBuf {
-        self.skills_dir().join(skills::PRISTINE_DIR)
+        self.repo_root.join(self.skill_tree().pristine_rel())
     }
 
     /// The installed guide's entry point inside [`Layout::skills_dir`].
@@ -157,9 +167,19 @@ impl Layout {
         self.skills_dir().join("ab-guide").join("SKILL.md")
     }
 
+    /// The installed guide's entry point, repo-relative.
+    pub fn guide_rel(&self) -> String {
+        format!("{}/ab-guide/SKILL.md", self.skills_rel())
+    }
+
+    /// The installed 1.x migration checklist, repo-relative.
+    pub fn migrate_1x_rel(&self) -> String {
+        format!("{}/ab-guide/references/migrate-1x.md", self.skills_rel())
+    }
+
     /// Whether `.claude/skills/ab-*` discovery links apply (shared only).
     pub fn claude_links(&self) -> bool {
-        self.kind == LayoutKind::Shared
+        self.skill_tree().claude_links()
     }
 
     /// Reads the selected primary and `.autobuild/local.toml`. Errors when the other primary is

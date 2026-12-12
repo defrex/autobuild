@@ -726,7 +726,7 @@ fn external_merge_auto_finalizes_without_director_turn() {
     let cfg = autobuild::config::Config::load(&root).unwrap();
     let ctx = autobuild::forge::prompt_context(&cfg);
     let prompt = autobuild::runner::compose_lead_prompt_with(
-        &root,
+        &autobuild::config::resolve_layout(&root).layout().unwrap(),
         &build(&root, "feat"),
         None,
         &[],

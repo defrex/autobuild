@@ -174,7 +174,7 @@ mod tests {
         let (tmp, mut board) = setup();
         let root = tmp.path();
         let d1 = dist("lead v1\n");
-        install_skills(root, &d1, false).unwrap();
+        install_skills(&crate::skills::SkillTree::shared(root), &d1, false).unwrap();
         assert_eq!(
             notify(&mut board, root, &d1),
             NoticeOutcome::Current { cleared: 0 }
@@ -219,7 +219,7 @@ mod tests {
         assert_eq!(intake_count(&board), 2);
 
         // Baseline matches the distribution: rows are cleared, no post.
-        install_skills(root, &d2, true).unwrap();
+        install_skills(&crate::skills::SkillTree::shared(root), &d2, true).unwrap();
         assert_eq!(
             notify(&mut board, root, &d2),
             NoticeOutcome::Current { cleared: 2 }
@@ -238,7 +238,7 @@ mod tests {
         let (tmp, mut board) = setup();
         let root = tmp.path();
         let d = dist("lead v1\n");
-        install_skills(root, &d, false).unwrap();
+        install_skills(&crate::skills::SkillTree::shared(root), &d, false).unwrap();
         stale_lead(root);
 
         // Post path.
@@ -266,7 +266,7 @@ mod tests {
             notify(&mut board, root, &d),
             NoticeOutcome::Posted { .. }
         ));
-        install_skills(root, &d, true).unwrap();
+        install_skills(&crate::skills::SkillTree::shared(root), &d, true).unwrap();
         let detection = pending_upgrade(root, &d);
         assert_eq!(detection.as_ref().unwrap().len(), 0);
         set_supervisor(&board, "sup|other");
@@ -283,7 +283,7 @@ mod tests {
         let (tmp, mut board) = setup();
         let root = tmp.path();
         let d = dist("lead v1\n");
-        install_skills(root, &d, false).unwrap();
+        install_skills(&crate::skills::SkillTree::shared(root), &d, false).unwrap();
         stale_lead(root);
         assert!(matches!(
             notify(&mut board, root, &d),

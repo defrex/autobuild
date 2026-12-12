@@ -1,8 +1,8 @@
 # Canonical skills
 
-Autobuild ships two kinds of skill, and `ab init` vendors both into a repository's `.agents/skills/` with a pristine baseline in `.agents/skills/.ab-pristine/`, where teams can customize them:
+Autobuild ships two kinds of skill, and `ab init` vendors both into the selected layout's skills directory (`.autobuild/skills/` personal, `.agents/skills/` shared) with a pristine baseline in its `.ab-pristine/`, where users can customize them:
 
-- **Role skills.** Each `skills/<role>/SKILL.md` is the default skill for one role in `ALL_ROLES`, vendored as `.agents/skills/ab-<role>/SKILL.md`.
+- **Role skills.** Each `skills/<role>/SKILL.md` is the default skill for one role in `ALL_ROLES`, vendored as `ab-<role>/SKILL.md` in that directory.
   A role skill is a single `SKILL.md`.
 - **Non-role reference skills.** Each `skills/<name>/` listed in `NON_ROLE_SKILLS` (today only `skills/guide/`, vendored as `ab-guide`) is a `SKILL.md` plus optional `references/*.md`.
   Every file must also be listed in `non_role_skill_files` in `src/skills.rs`; a test compares that list with this directory.

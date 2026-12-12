@@ -151,7 +151,7 @@ poll_interval_ms = 50
         )
         .unwrap();
     let small_prompt = compose_specialist_prompt(
-        &root,
+        &shared_layout(&root),
         &build,
         &small_job,
         Some("PINNED-LIB-MARKER"),
@@ -182,9 +182,14 @@ poll_interval_ms = 50
     let huge_job = board
         .enqueue_specialist_job(&build.id, "coder", None, &huge_assignment, true, false)
         .unwrap();
-    let huge_prompt =
-        compose_specialist_prompt(&root, &build, &huge_job, Some("PINNED-LIB-MARKER"), &recent)
-            .unwrap();
+    let huge_prompt = compose_specialist_prompt(
+        &shared_layout(&root),
+        &build,
+        &huge_job,
+        Some("PINNED-LIB-MARKER"),
+        &recent,
+    )
+    .unwrap();
     assert!(huge_prompt.len() > 150 * 1024);
     assert!(huge_prompt.contains("HUGE-ASSIGNMENT-START"));
     assert!(huge_prompt.contains("HUGE-ASSIGNMENT-END"));
@@ -644,4 +649,8 @@ runner = "sh:cat > '{}'"
         !prompt.contains("[[TOP-"),
         "thread window excludes top-level posts"
     );
+}
+
+fn shared_layout(root: &std::path::Path) -> autobuild::config::Layout {
+    autobuild::config::Layout::new(root.to_path_buf(), autobuild::config::LayoutKind::Shared)
 }
