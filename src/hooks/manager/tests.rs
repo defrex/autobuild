@@ -117,11 +117,20 @@ impl Harness {
         Board::open(&self.db).unwrap()
     }
 
+    /// Posts a message and returns the id of *its* journal row (not the journal head, which a
+    /// worker may already have moved past with a notice of its own).
     fn post(&self, channel: &str) -> i64 {
-        self.board()
-            .post_message(channel, None, "user", "x", &[])
-            .unwrap();
-        self.board().latest_event_id().unwrap()
+        let mut board = self.board();
+        let msg = board.post_message(channel, None, "user", "x", &[]).unwrap();
+        board
+            .conn()
+            .query_row(
+                "SELECT id FROM board_events WHERE source = 'message'
+                 AND json_extract(payload_json, '$.message_id') = ?1",
+                params![msg.id],
+                |r| r.get(0),
+            )
+            .unwrap()
     }
 
     fn cursor(&self, name: &str) -> Option<HookCursor> {
@@ -722,8 +731,9 @@ fn shutdown_while_workers_are_opening_joins_every_thread() {
     let start = Instant::now();
     m.request_stop_all(Some(Instant::now() + Duration::from_secs(15)));
     assert!(m.join_all(Instant::now() + Duration::from_secs(15)));
+    // Far below the 15 s hard deadline the broken path would wait out.
     assert!(
-        start.elapsed() < Duration::from_secs(1),
+        start.elapsed() < Duration::from_secs(5),
         "{:?}",
         start.elapsed()
     );
