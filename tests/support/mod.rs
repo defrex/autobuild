@@ -15,6 +15,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
+pub mod pty;
+
 /// True for an environment key a sanitized test subprocess must never inherit: every `AB_*` key,
 /// plus every external agent harness detector (`autobuild::service::EXTERNAL_AGENT_ENV_DETECTORS`,
 /// e.g. `CLAUDECODE`) so a test run from inside an agent harness still posts as `user` by default.

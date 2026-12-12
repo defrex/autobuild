@@ -5,6 +5,7 @@ pub mod config;
 pub mod doctor;
 pub mod duration_fmt;
 pub mod finalize;
+pub mod first_run;
 pub mod fixtures;
 pub(crate) mod fnv;
 pub mod forge;

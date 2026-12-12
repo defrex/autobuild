@@ -518,7 +518,8 @@ fn launch_setup_agent_runs_the_probed_cli_with_a_clean_env() {
         Some(std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin")]).unwrap()),
     )
     .unwrap();
-    assert_eq!(code, 3);
+    assert_eq!(code.code(), Some(3));
+    assert!(!code.success());
     let text = fs::read_to_string(&out).unwrap();
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("-i"));

@@ -20,7 +20,7 @@ ab --json init                      # one InitResponse document with the doctor 
 ab doctor                           # read-only health report (config, skills, runners, adapters, Git)
 ab --json doctor                    # the same as { state, ok, checks[] }; exits 1 on any error
 ab init --overwrite-skills          # replace the selected setup's skills and reset their baseline (discards local edits)
-ab up                               # supervisor plus terminal UI
+ab up                               # supervisor plus terminal UI (first run: personal setup first)
 ab up --no-tui                      # headless supervisor, logs on stderr
 ab ui                               # standalone terminal UI
 ab director                         # interactive Director session (`[director].mode = "interactive"`)
@@ -54,6 +54,10 @@ ab restart --cancel                 # drop a pending restart request
 - The default `when_idle` mode stops new wakes, specialist jobs and health checks, then waits for every turn `ab up` runs (the caller's own included) and any unsent Mission Control draft before restarting.
   `--now` supersedes it.
 - `ab status` shows `Restart ready: running <old> → <new> on disk` and any `Restart pending (<mode>) by <actor> at <time>: <reason>`, only while `ab up` is running; `ab --json status` adds `supervisor_runtime` and `restart_request` (`null` when no live `ab up` owns them).
+- On a checkout with no setup (or an unfinished first run), `ab up` first prepares a personal setup and prints the `ab doctor` report, before it opens the Board, takes the supervisor lease or starts the UI.
+  A clean report starts normally. Otherwise a human terminal finishes setup with a setup agent and re-checks; agent, `--json` and non-terminal callers get the report and exit `1`.
+  Cancelling the session (it exits unsuccessfully), a missing CLI or remaining errors exit `1` with nothing started; `.autobuild/first-run.json` remembers the unfinished setup and the next `ab up` resumes it as a repair.
+  Shared Autobuild files without `autobuild.toml` are directed to `ab init`; both primaries present refuse with the doctor report.
 
 `ab up` and `ab ui` store the host's timezone on first boot and never overwrite it afterwards.
 Mission Control shows every time in that stored zone; agent-facing CLI text and `--json` stay UTC.

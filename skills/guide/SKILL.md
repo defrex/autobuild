@@ -59,12 +59,15 @@ Read only the file your task needs.
 ## Quick Start
 
 ```sh
-ab init
-ab doctor
 ab up
 ```
 
-- `ab init` sets up a **personal** setup by default: `.autobuild/board.db`, a starter `.autobuild/autobuild.toml` and the Autobuild skills in `.autobuild/skills/ab-*` with their pristine baseline, all Git-ignored and yours alone.
+- On a fresh checkout, the first `ab up` prepares a personal setup (as `ab init` does) before it starts anything.
+  In a human terminal it then launches a setup agent (`claude`, `codex` or `agy`) to finish the setup with you, re-checks with `ab doctor`, and starts the supervisor and the terminal UI once the report is clean.
+  From a coding agent, `--json` or a non-terminal it prints the report and exits `1` until the setup is complete; it never launches a setup agent.
+  If you cancel the session or errors remain, nothing starts; your edits stay in `.autobuild/` and the next `ab up` resumes where you left off.
+  A checkout with shared Autobuild files but no `autobuild.toml` is directed to `ab init`, and one with both primaries refuses with the `ab doctor` report.
+- `ab init` sets up a **personal** setup explicitly (and repairs one): `.autobuild/board.db`, a starter `.autobuild/autobuild.toml` and the Autobuild skills in `.autobuild/skills/ab-*` with their pristine baseline, all Git-ignored and yours alone.
   It needs Git: it first makes sure `/.autobuild/` is excluded (adding it to `.git/info/exclude` when nothing ignores it yet), and refuses with no changes when it cannot, or when those destinations are tracked or are symlinks.
   It never touches `.gitignore`, `AGENTS.md`/`CLAUDE.md`, `.agents/`, `.claude/` or the Git index.
 - `ab init --shared` chooses the **shared**, committed setup instead: a starter `autobuild.toml`, skills in `.agents/skills/ab-*`, and `.claude/skills/ab-*` links when Claude is in use.
@@ -74,7 +77,7 @@ ab up
   From a coding agent (or with `--no-agent` / `--json`) it stops there; in a human terminal it launches a setup agent (`claude`, `codex` or `agy`) to finish the setup with you.
 - `ab doctor` is a read-only health report: its `layout:` block names the selected setup's files; fix what it flags (empty `[verify].commands`, missing runner CLIs, adapter credentials, 1.x leftovers) and re-run it until it exits `0`.
   In a shared setup, re-run `ab init` after config changes so the `.claude/skills` links follow the configured runners.
-- `ab up` starts the supervisor and the terminal UI; talk to the Director in `#general`.
+- `ab up` on a configured checkout starts the supervisor and the terminal UI; talk to the Director in `#general`.
 - Commit only shared files: `autobuild.toml`, and (recommended, so the team shares the same skills) `.agents/skills/` and `.claude/skills/`. Never commit `.autobuild/`.
 
 ## Repository Customizations

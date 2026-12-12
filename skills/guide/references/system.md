@@ -241,7 +241,7 @@ tar czf ~/ab-personal.tgz -C <repo> .autobuild/autobuild.toml .autobuild/local.t
 
 ## Setting Up or Repairing
 
-When you finish a setup with the user (after `ab init`, following the `ab doctor` report):
+When you finish a setup with the user (after the first `ab up` or `ab init`, following the `ab doctor` report):
 
 - Set `[verify].commands` from the project's existing build, lint and test commands (package scripts, Makefile, CI config); don't add tooling.
 - Keep the local ticket source and local forge unless the user explicitly chooses GitHub or Linear.

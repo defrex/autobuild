@@ -37,12 +37,13 @@ Because all platform packages under `optionalDependencies` are pinned to the exa
 
 ## Repo setup and skill upgrades
 
-Run these commands from your repository root. Work with the setup agent to finish configuration, then start the dashboard in your terminal.
+Run this from your repository root in your terminal. On a fresh checkout, the first `ab up` prepares a personal, Git-ignored setup and launches a setup agent to finish configuration with you, then starts the dashboard.
 
 ```bash
-npx ab init
 npx ab up
 ```
+
+Use `npx ab init` to set up (or repair) explicitly, or `npx ab init --shared` for a committed, team-shared setup.
 
 See [Getting started](https://www.autobuild.run/docs/getting-started/) for the walkthrough. After upgrading within 2.x, use `npx ab skills upgrade` to merge new defaults into your installed skills. Review the changes before committing.
 
