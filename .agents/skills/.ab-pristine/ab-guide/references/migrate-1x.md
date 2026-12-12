@@ -33,7 +33,7 @@ Never copy them into a 2.0 repository.
    Re-run `ab doctor` after each fix: it lists every remaining 1.x key, leftover 1.x skill, 1.x `ab-guide`, `.autobuild/tickets/` directory and legacy GitHub label in one pass, plus missing runner CLIs, adapter problems and Git leftovers, with hints and ready-to-run commands.
    Re-run `ab init` once the config loads, so the `.claude/skills` links follow the configured runners.
 7. **Move secrets out of `.env`.**
-   2.0 does not load `.env`: export the tokens your adapters and hooks need (such as `GITHUB_TOKEN`) in your shell or a direnv `.envrc`.
+   2.0 does not load `.env`: export the tokens your adapters and hooks need (such as `GITHUB_TOKEN` or `LINEAR_API_KEY`) in your shell or a direnv `.envrc`.
    `ab doctor` flags (`runners.dotenv`) a `.env` token the environment lacks.
 8. **Migrate the skills** (see "Skills" below), including `ab-guide` in both `.agents/skills/` and `.claude/skills/`.
 9. **Migrate the tickets** (see "Tickets" below).
@@ -81,10 +81,11 @@ Never copy them into a 2.0 repository.
 | `[hooks.<name>]` (`url`, `secretEnv`, `timeoutSeconds`) | `[hooks.<name>]` with `command`, `events`, `timeout_seconds` | `timeoutSeconds` becomes `timeout_seconds`. `url` / `secret_env` are not supported yet (an error): wrap delivery in a `command`, e.g. `curl`; see "Notify Slack" in `cookbook.md`. Event names differ: the 2.0 default filter is `message.escalations`, `briefing.needs_input`, `build.merged`, `build.aborted`, `director.failover`, `director.gave_up`, `build.orphaned`. |
 | `forge = "github"` | `[forge] provider = "github"` | A scalar `forge` fails to parse in 2.0. |
 | `forge = "local-git"` | Omit `[forge]` | `local` is the default. |
-| `[tickets] source = "file"` / `"hosted"` / `"linear"` | `source = "local"` (or omit) / `"github"` / `"command"` | `file`, `hosted` and `linear` are rejected by validation; Linear needs a custom `command` adapter. |
+| `[tickets] source = "file"` / `"hosted"` | `source = "local"` (or omit), or `"github"` / `"linear"` / `"command"` | `file` and `hosted` are rejected by validation; import their tickets (see "Tickets"). |
+| `[tickets] source = "linear"` | `source = "linear"` + `[tickets.linear]` | Runs the bundled `ab-tickets-linear` adapter. `teamKey` → `[tickets.linear].team_key` (required); `readyState` / `claimedState` / other `*State` keys → `[tickets.linear].state_map` (`backlogState` → `icebox`, `rejectedState` → `closed`). Scope stays the whole team unless `scope_label` is set. |
 | `[tickets].url`, `[tickets].dir` | Dropped | Local tickets live in `.autobuild/board.db`. |
-| `createLabels`, `readyLabels`, `createAssignee`, `readyAssignee` | `create_labels`, `ready_labels`, `create_assignee`, `ready_assignee` | On `github`, 1.x's default `readyLabels = ["autobuild"]` is 2.0's default `scope_label = "autobuild"`, so it needs no `ready_labels` entry. |
-| `readyState`, `claimedState`, `doneState`, `triageState`, `proposalState`, other state keys | Canonical statuses, or `[tickets.github].state_labels` | 1.x's `claimedState = "autobuild:doing"` maps to `state_labels = { in_progress = "doing" }`, or relabel those issues to `autobuild:in-progress`. |
+| `createLabels`, `readyLabels`, `createAssignee`, `readyAssignee` | `create_labels`, `ready_labels`, `create_assignee`, `ready_assignee` | On `github`, 1.x's default `readyLabels = ["autobuild"]` is 2.0's default `scope_label = "autobuild"`, so it needs no `ready_labels` entry. On `linear`, a 1.x `readyAssignee` email becomes `ready_assignee = "me"` or the user's Linear display name: emails are refused, because ready intake matches display names. |
+| `readyState`, `claimedState`, `doneState`, `triageState`, `proposalState`, other state keys | Canonical statuses, `[tickets.github].state_labels`, or `[tickets.linear].state_map` | 1.x's `claimedState = "autobuild:doing"` maps to `state_labels = { in_progress = "doing" }`, or relabel those issues to `autobuild:in-progress`. |
 | `.autobuild/local.toml` | `.autobuild/local.toml` with 2.0 keys only | Only the personal keys in `config.md` "Local Overrides" are allowed; `capacity`, `ticketScanIntervalSeconds`, `[accounts]`, `[operator]`, `[upgrade]`, `[profiles]`, `plugins` and `[orchestrator]` are rejected with hints. |
 
 A 1.x file (rejected or warned by 2.0):
@@ -180,6 +181,13 @@ A guide whose `SKILL.md` matches the 2.0 one apart from your `## Repository Cust
   Pre-create the managed labels so they get tidy colors and descriptions: `autobuild:icebox`, `autobuild:ready`, `autobuild:in-progress`, `priority:urgent`, `priority:high`, `priority:low` and `node`.
   Relabel 1.x state labels, or point `[tickets.github].state_labels` at them; `ab doctor` also warns while open in-scope issues still carry other 1.x labels such as `autobuild:aborted` or `autobuild-link:*`.
   Right after a bulk import, allow GitHub a moment before trusting list counts.
+- **Linear (`source = "linear"`).**
+  2.0 reads the team in place through the bundled `ab-tickets-linear` adapter; no export or import.
+  Move `teamKey` to `[tickets.linear] team_key = "ENG"` and export `LINEAR_API_KEY` (checklist step 7).
+  States map by Linear state type (`unstarted` → `ready`, `started` → `in_progress`, `backlog` → `icebox`, …); map 1.x state names that differ through `[tickets.linear].state_map`, e.g. `state_map = { in_progress = "Doing" }`.
+  Like 1.x, every issue in the team is managed; set `scope_label` to limit Autobuild to labelled issues.
+  Set `ready_assignee` to `"me"` or a Linear display name, never an email.
+  `ab ticket validate` checks the key, the team, every `state_map` entry and the assignees.
 - **Hosted tickets.** Import the archive you exported with the 1.x `ab ticket export <dir>` in step 2 with `ab ticket import <dir>`. The 1.x export manifest decides each state's 2.0 status.
 - **Switching ticket providers** (for example `local` to `github`). Export with the old `[tickets]` configuration, switch the configuration, then import.
 

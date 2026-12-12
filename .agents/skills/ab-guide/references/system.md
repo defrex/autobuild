@@ -128,6 +128,7 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 |---|---|
 | `local` (default) | Tickets live in the Board; `ab ticket …` reads and writes them directly. |
 | `github` | GitHub Issues through the bundled `ab-tickets-github` adapter; the Board keeps a mirror. |
+| `linear` | One Linear team (`[tickets.linear].team_key`) through the bundled `ab-tickets-linear` adapter; the Board keeps a mirror. |
 | `command` | Any tracker, through your own adapter executable (`[tickets].command`) speaking the ticket protocol over stdio. |
 
 - Statuses are `triage`, `icebox`, `ready`, `in_progress`, `done` and `closed`.
