@@ -94,6 +94,12 @@ pub const AUTOBUILD_STATE_EXCLUDE: &str = "/.autobuild/";
 pub struct InitResponse {
     pub repo_root: String,
     pub db_path: String,
+    /// The layout after init wrote it (docs/design/setup.md §1): the same shape as
+    /// `ab doctor --json`'s `layout`, so `primary`, `skills_dir` and `guide` name the active setup.
+    pub layout: crate::config::LayoutResolution,
+    /// Init found an existing setup (a primary, or shared-repair indicators) rather than a fresh
+    /// checkout.
+    pub repair: bool,
     pub config_created: bool,
     pub skills_installed: Vec<String>,
     pub claude_skills_synced: Vec<String>,
@@ -830,8 +836,14 @@ impl Service {
     // --- Init ---
 
     /// The mechanical phase of `ab init` only (no doctor, no network).
+    /// Personal by default on a fresh checkout, like the CLI (ADR 023); see [`Self::init_with`].
     pub fn init(&self, overwrite_skills: bool) -> Result<InitResponse> {
         self.init_with_options(overwrite_skills, false)
+    }
+
+    /// The mechanical phase with explicit options (e.g. `shared: true` for `ab init --shared`).
+    pub fn init_with(&self, opts: &crate::init::InitOptions) -> Result<InitResponse> {
+        crate::init::run_mechanical(&self.repo_root, opts)
     }
 
     /// [`Self::init`]; with `validate` (the deprecated `ab init --validate`), also runs
@@ -844,6 +856,7 @@ impl Service {
         let opts = crate::init::InitOptions {
             overwrite_skills,
             validate,
+            shared: false,
         };
         if validate {
             crate::init::run_with_doctor(

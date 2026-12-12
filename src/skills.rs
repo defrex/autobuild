@@ -737,12 +737,21 @@ fn path_entry_exists(path: &Path) -> Result<bool> {
 /// (skipping `.claude/skills/` when it aliases `.agents/skills/`).
 /// Returns deterministic repo-relative forward-slash paths (e.g. `.agents/skills/.ab-pristine`).
 pub fn detect_legacy_1x_skills(repo_root: &Path) -> Result<Vec<String>> {
+    detect_legacy_1x_skills_in(&SkillTree::shared(repo_root))
+}
+
+/// [`detect_legacy_1x_skills`] for the selected layout's tree only: its live directory, and
+/// `.claude/skills/` only when the tree uses discovery links (shared). A personal tree never
+/// reports shared or `.claude` entries.
+pub fn detect_legacy_1x_skills_in(tree: &SkillTree) -> Result<Vec<String>> {
+    let repo_root = tree.root();
+    let live_rel = tree.live_rel();
     let mut found = Vec::new();
-    let agents_skills = repo_root.join(".agents").join("skills");
+    let live = repo_root.join(live_rel);
 
     // `.ab-pristine/` is the 2.0 baseline (ADR 017 §1): only entries that are not distributed 2.0
     // skills are 1.x leftovers. A non-directory `.ab-pristine` is flagged whole.
-    let pristine_path = agents_skills.join(PRISTINE_DIR);
+    let pristine_path = live.join(PRISTINE_DIR);
     match fs::symlink_metadata(&pristine_path) {
         Ok(meta) if meta.file_type().is_dir() => {
             let mut extras = Vec::new();
@@ -753,13 +762,13 @@ pub fn detect_legacy_1x_skills(repo_root: &Path) -> Result<Vec<String>> {
                     entry.with_context(|| format!("failed to read {}", pristine_path.display()))?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if !is_distributed_skill(&name) {
-                    extras.push(format!(".agents/skills/{PRISTINE_DIR}/{name}"));
+                    extras.push(format!("{live_rel}/{PRISTINE_DIR}/{name}"));
                 }
             }
             extras.sort();
             found.extend(extras);
         }
-        Ok(_) => found.push(format!(".agents/skills/{PRISTINE_DIR}")),
+        Ok(_) => found.push(format!("{live_rel}/{PRISTINE_DIR}")),
         Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
         Err(err) => {
             return Err(err)
@@ -768,12 +777,12 @@ pub fn detect_legacy_1x_skills(repo_root: &Path) -> Result<Vec<String>> {
     }
 
     for &name in LEGACY_1X_SKILL_NAMES {
-        if path_entry_exists(&agents_skills.join(name))? {
-            found.push(format!(".agents/skills/{name}"));
+        if path_entry_exists(&live.join(name))? {
+            found.push(format!("{live_rel}/{name}"));
         }
     }
 
-    if !claude_skills_aliases_agents_skills(repo_root) {
+    if tree.claude_links() && !claude_skills_aliases_agents_skills(repo_root) {
         let claude_skills = repo_root.join(".claude").join("skills");
         for &name in LEGACY_1X_SKILL_NAMES {
             if path_entry_exists(&claude_skills.join(name))? {
@@ -869,11 +878,43 @@ fn frontmatter_description(text: &str) -> Option<&str> {
 /// `.claude/skills` that aliases `.agents/skills`. Returns `<repo-relative path> (<reason>)`
 /// entries in a fixed order. Read-only.
 pub fn detect_legacy_1x_guide(repo_root: &Path) -> Result<Vec<String>> {
+    detect_legacy_1x_guide_in(&SkillTree::shared(repo_root))
+}
+
+/// [`detect_legacy_1x_guide`] for the selected layout's tree: its live and pristine `ab-guide`,
+/// plus `.claude/skills/ab-guide/` only when the tree uses discovery links (shared).
+pub fn detect_legacy_1x_guide_in(tree: &SkillTree) -> Result<Vec<String>> {
+    let repo_root = tree.root();
+    let live_rel = tree.live_rel();
     let mut found = Vec::new();
     let mut candidates = vec![
-        format!("{LIVE_SKILLS_DIR}/ab-guide"),
-        format!("{LIVE_SKILLS_DIR}/{PRISTINE_DIR}/ab-guide"),
+        format!("{live_rel}/ab-guide"),
+        format!("{live_rel}/{PRISTINE_DIR}/ab-guide"),
     ];
+    if tree.claude_links() {
+        push_claude_guide_candidate(repo_root, &mut candidates);
+    }
+    for rel in candidates {
+        let dir = repo_root.join(&rel);
+        match fs::metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                continue;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", dir.display()));
+            }
+        }
+        if let Some(reason) = legacy_1x_guide_reason(&dir)? {
+            found.push(format!("{rel} ({reason})"));
+        }
+    }
+    Ok(found)
+}
+
+/// Adds `.claude/skills/ab-guide` unless it is the managed link or resolves to the `.agents` guide.
+fn push_claude_guide_candidate(repo_root: &Path, candidates: &mut Vec<String>) {
     let claude_guide = repo_root.join(".claude").join("skills").join("ab-guide");
     let claude_is_managed_link = fs::symlink_metadata(&claude_guide)
         .map(|m| m.file_type().is_symlink())
@@ -893,23 +934,6 @@ pub fn detect_legacy_1x_guide(repo_root: &Path) -> Result<Vec<String>> {
     {
         candidates.push(".claude/skills/ab-guide".to_string());
     }
-    for rel in candidates {
-        let dir = repo_root.join(&rel);
-        match fs::metadata(&dir) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => continue,
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                continue;
-            }
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to inspect {}", dir.display()));
-            }
-        }
-        if let Some(reason) = legacy_1x_guide_reason(&dir)? {
-            found.push(format!("{rel} ({reason})"));
-        }
-    }
-    Ok(found)
 }
 
 /// Formats a human-readable non-fatal warning when legacy 1.x artifacts are present.

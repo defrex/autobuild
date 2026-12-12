@@ -204,6 +204,36 @@ pub fn probe_dir(root: &Path, rel: &str) -> Result<DirNode, PathFault> {
     }
 }
 
+/// Probes that `rel` is absent or a regular file, without reading it or following links anywhere
+/// along the path: `Ok(true)` for a regular file, `Ok(false)` when absent.
+pub fn probe_file(root: &Path, rel: &str) -> Result<bool, PathFault> {
+    let parts = components(rel)?;
+    let (_, ancestors) = parts.split_last().expect("non-empty components");
+    if !ancestors_ok(root, ancestors)? {
+        return Ok(false);
+    }
+    let full = root.join(rel);
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(io_fault(rel, &err)),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Err(PathFault::Redirected {
+            path: rel.to_string(),
+            kind: describe_symlink(&full),
+        });
+    }
+    if !ft.is_file() {
+        return Err(PathFault::NotAFile {
+            path: rel.to_string(),
+            kind: describe_non_file(&meta),
+        });
+    }
+    Ok(true)
+}
+
 /// Probes the regular file at `rel` without following links anywhere along the path.
 pub fn probe(root: &Path, rel: &str) -> Result<Node, PathFault> {
     let parts = components(rel)?;
@@ -523,6 +553,40 @@ mod tests {
         assert!(probe(root, "../x").is_err());
         assert!(probe(root, "/etc/passwd").is_err());
         assert!(probe(root, "a//b").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_file_accepts_absent_or_regular_and_refuses_links_and_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let root = tmp.path();
+        assert!(!probe_file(root, "a/board.db").unwrap());
+        fs::create_dir_all(root.join("a")).unwrap();
+        assert!(!probe_file(root, "a/board.db").unwrap());
+        fs::write(root.join("a/board.db"), "db").unwrap();
+        assert!(probe_file(root, "a/board.db").unwrap());
+
+        fs::write(out.path().join("f"), "OUTSIDE").unwrap();
+        symlink(out.path().join("f"), root.join("a/link.db")).unwrap();
+        assert!(matches!(
+            probe_file(root, "a/link.db"),
+            Err(PathFault::Redirected { .. })
+        ));
+        symlink(out.path().join("missing"), root.join("a/dangling.db")).unwrap();
+        let err = probe_file(root, "a/dangling.db").unwrap_err();
+        assert!(err.to_string().contains("dangling symlink"), "{err}");
+        fs::create_dir_all(root.join("a/dir.db")).unwrap();
+        assert!(matches!(
+            probe_file(root, "a/dir.db"),
+            Err(PathFault::NotAFile { .. })
+        ));
+        symlink(out.path(), root.join("b")).unwrap();
+        assert!(matches!(
+            probe_file(root, "b/board.db"),
+            Err(PathFault::Redirected { .. })
+        ));
+        assert_eq!(fs::read(out.path().join("f")).unwrap(), b"OUTSIDE");
     }
 
     #[cfg(unix)]

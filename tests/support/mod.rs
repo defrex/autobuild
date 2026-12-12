@@ -353,3 +353,34 @@ pub fn copy_exec(from: &Path, to: &Path) {
         to.display()
     );
 }
+
+/// What a personal setup must leave alone in a repository's Git view: `git status` (all untracked
+/// files listed), the staged names, the root `.gitignore` bytes and the local exclude bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitState {
+    pub status: String,
+    pub cached: String,
+    pub gitignore: Option<Vec<u8>>,
+    pub exclude: Option<Vec<u8>>,
+}
+
+/// [`GitState`] of the repository at `root`.
+pub fn git_state(root: &Path) -> GitState {
+    GitState {
+        status: fixture_git(
+            root,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        ),
+        cached: fixture_git(root, &["diff", "--cached", "--name-only", "-z"]),
+        gitignore: fs::read(root.join(".gitignore")).ok(),
+        exclude: fs::read(root.join(".git/info/exclude")).ok(),
+    }
+}
+
+/// [`snapshot_tree`] without `.git/` (Git may refresh its own index while it is inspected).
+pub fn snapshot_worktree(root: &Path) -> BTreeMap<PathBuf, Entry> {
+    snapshot_tree(root)
+        .into_iter()
+        .filter(|(p, _)| !p.starts_with(".git"))
+        .collect()
+}

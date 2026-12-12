@@ -77,16 +77,15 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
             );
             false
         }
-        // `ab init` still writes a shared starter until personal scaffolding lands (setup §2).
         (Ok(_), Ok(None)) => {
             checks.push(
                 Check::new(
                     cat,
                     "config.autobuild_toml",
                     Status::Error,
-                    "autobuild.toml is missing",
+                    format!("{primary_label} is missing"),
                 )
-                .hint("run `ab init` to write a starter autobuild.toml"),
+                .hint(format!("run `ab init` to write a starter {primary_label}")),
             );
             false
         }

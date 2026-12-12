@@ -86,9 +86,13 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Set up Autobuild: board, starter `autobuild.toml` and skills (never fails on a broken or 1.x config), then the `ab doctor` report; in a terminal, offers a setup agent (ADR 022)
+    /// Set up Autobuild: personal by default (Git-ignored `.autobuild/`), shared with `--shared`; board, starter config and skills (never fails on a broken or 1.x config), then the `ab doctor` report; in a terminal, offers a setup agent (ADR 022, ADR 023)
     Init {
-        /// Overwrite existing vendored skills in `.agents/skills/ab-*` and replace existing non-symlink entries in `.claude/skills/ab-*`
+        /// Choose the shared, committed setup (`autobuild.toml`, `.agents/skills`) on a fresh checkout; repairs an existing shared setup. A personal setup cannot be shared yet
+        #[arg(long)]
+        shared: bool,
+
+        /// Overwrite the selected layout's Autobuild skills (`.autobuild/skills/ab-*` personal, `.agents/skills/ab-*` shared) and reset their baseline; shared also replaces non-symlink `.claude/skills/ab-*` entries
         #[arg(long)]
         overwrite_skills: bool,
 
@@ -1527,10 +1531,12 @@ mod tests {
         ));
         match parse_cli(&["ab", "init", "--validate"]).unwrap().command {
             Commands::Init {
+                shared,
                 overwrite_skills,
                 validate,
                 no_agent,
             } => {
+                assert!(!shared);
                 assert!(!overwrite_skills);
                 assert!(validate);
                 assert!(!no_agent);
@@ -1539,16 +1545,22 @@ mod tests {
         }
         match parse_cli(&["ab", "init"]).unwrap().command {
             Commands::Init {
+                shared,
                 overwrite_skills,
                 validate,
                 no_agent,
             } => {
+                assert!(!shared);
                 assert!(!overwrite_skills);
                 assert!(!validate);
                 assert!(!no_agent);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+        assert!(matches!(
+            parse_cli(&["ab", "init", "--shared"]).unwrap().command,
+            Commands::Init { shared: true, .. }
+        ));
         assert!(matches!(
             parse_cli(&["ab", "init", "--no-agent"]).unwrap().command,
             Commands::Init { no_agent: true, .. }

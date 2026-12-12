@@ -9,7 +9,9 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 
 use super::{Category, Check, Ctx, Status, shell_quote};
-use crate::config::{board_db_path, legacy_worktrees_dir, state_dir};
+use crate::config::{
+    EITHER_PRIMARY_LABEL, LayoutKind, board_db_path, legacy_worktrees_dir, state_dir,
+};
 use crate::git;
 
 /// At most this many stale branches are listed (with ready-to-run commands).
@@ -215,7 +217,10 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
                     Status::Error,
                     format!("base branch `{b}` does not exist"),
                 )
-                .hint("set `base_branch` in autobuild.toml to an existing branch, or create it"),
+                .hint(format!(
+                    "set `base_branch` in {} to an existing branch, or create it",
+                    primary_label(ctx)
+                )),
                 (Err(err), _) | (_, Err(err)) => Check::new(
                     cat,
                     "git.base_branch",
@@ -227,27 +232,11 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
         }
     });
 
-    // 2. `.autobuild/` ignored.
-    checks.push(match git::is_ignored(root, ".autobuild/") {
-        Some(true) => Check::new(
-            cat,
-            "git.state_ignored",
-            Status::Ok,
-            ".autobuild/ is ignored by Git",
-        ),
-        Some(false) => Check::new(
-            cat,
-            "git.state_ignored",
-            Status::Warn,
-            ".autobuild/ is not ignored by Git, so local state shows up in `git status`",
-        )
-        .hint("run `ab init` (adds `/.autobuild/` to .git/info/exclude), or add it to .gitignore"),
-        None => Check::new(
-            cat,
-            "git.state_ignored",
-            Status::Info,
-            "could not check whether .autobuild/ is ignored",
-        ),
+    // 2. `.autobuild/` ignored. A personal setup must be: its files are never committed.
+    checks.push(if ctx.layout.kind == Some(LayoutKind::Personal) {
+        personal_state_ignored(root)
+    } else {
+        shared_state_ignored(root)
     });
 
     // 3/4/5. Leftover worktrees (legacy in-checkout and state-home) and branches; the Board is
@@ -293,6 +282,107 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
         checks.push(check);
     }
     checks
+}
+
+/// The selected primary's label, or both on a conflict.
+fn primary_label(ctx: &Ctx<'_>) -> &'static str {
+    ctx.layout
+        .layout()
+        .map_or(EITHER_PRIMARY_LABEL, |l| l.primary_label())
+}
+
+/// `git.state_ignored` for a shared setup: a warning, since only local state is at stake.
+fn shared_state_ignored(root: &Path) -> Check {
+    let cat = Category::Git;
+    match git::is_ignored(root, ".autobuild/") {
+        Some(true) => Check::new(
+            cat,
+            "git.state_ignored",
+            Status::Ok,
+            ".autobuild/ is ignored by Git",
+        ),
+        Some(false) => Check::new(
+            cat,
+            "git.state_ignored",
+            Status::Warn,
+            ".autobuild/ is not ignored by Git, so local state shows up in `git status`",
+        )
+        .hint("run `ab init` (adds `/.autobuild/` to .git/info/exclude), or add it to .gitignore"),
+        None => Check::new(
+            cat,
+            "git.state_ignored",
+            Status::Info,
+            "could not check whether .autobuild/ is ignored",
+        ),
+    }
+}
+
+/// `git.state_ignored` for a personal setup (read-only: the preflight's `ls-files` and
+/// `check-ignore` checks). Tracked destinations are checked even when `.autobuild/` is ignored: a
+/// force-added file under an ignored directory is still committed.
+fn personal_state_ignored(root: &Path) -> Check {
+    let cat = Category::Git;
+    let id = "git.state_ignored";
+    if !git::is_inside_work_tree(root) {
+        return Check::new(
+            cat,
+            id,
+            Status::Error,
+            "a personal setup needs a Git work tree to keep .autobuild/ out of commits, and this checkout is not one",
+        )
+        .hint("run `git init`, or move .autobuild/autobuild.toml aside and use `ab init --shared`");
+    }
+    let status = match crate::init::personal_exclusion_status(root) {
+        Ok(status) => status,
+        Err(err) => {
+            return Check::new(
+                cat,
+                id,
+                Status::Error,
+                "cannot check whether the personal setup is ignored by Git",
+            )
+            .detail(format!("{err:#}"));
+        }
+    };
+    if !status.tracked.is_empty() {
+        let quoted: Vec<String> = status.tracked.iter().map(|p| shell_quote(p)).collect();
+        return Check::new(
+            cat,
+            id,
+            Status::Error,
+            "Git tracks personal setup files, so they would be committed",
+        )
+        .detail(status.tracked.join("\n"))
+        .hint(format!(
+            "`git rm --cached -r {}` (this changes the index), or use a shared setup",
+            quoted.join(" ")
+        ));
+    }
+    if !status.not_ignored.is_empty() {
+        let mut detail = status.not_ignored.join("\n");
+        if let Some(rule) = &status.rule {
+            detail.push_str(&format!("\ndecided by `{rule}`"));
+        }
+        return Check::new(
+            cat,
+            id,
+            Status::Error,
+            "the personal setup in .autobuild/ is not ignored by Git, so it would be committed",
+        )
+        .detail(detail)
+        .hint(match &status.rule {
+            Some(rule) => format!(
+                "run `ab init` (adds `/.autobuild/` to .git/info/exclude), or remove the overriding rule `{rule}`"
+            ),
+            None => "run `ab init` (adds `/.autobuild/` to .git/info/exclude), or remove the overriding rule".to_string(),
+        });
+    }
+    Check::new(
+        cat,
+        id,
+        Status::Ok,
+        ".autobuild/ (the personal setup) is ignored by Git",
+    )
 }
 
 /// The entries of `dir`, sorted; empty when it is missing or unreadable.

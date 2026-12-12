@@ -103,7 +103,7 @@ const PRISTINE: &str = ".agents/skills/.ab-pristine/ab-coder/SKILL.md";
 fn clean_merge_then_conflict_then_check_until_resolved() {
     let tmp = temp_repo();
     let root = fs::canonicalize(tmp.path()).unwrap();
-    assert!(ab(&root, &root, &["init"]).status.success());
+    assert!(ab(&root, &root, &["init", "--shared"]).status.success());
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-q", "-m", "ab init"]);
     let coder = Coder::new();
@@ -213,7 +213,7 @@ fn clean_merge_then_conflict_then_check_until_resolved() {
 fn linked_worktree_runs_write_the_worktree_and_keep_state_in_the_main_root() {
     let tmp = temp_repo();
     let root = fs::canonicalize(tmp.path()).unwrap();
-    assert!(ab(&root, &root, &["init"]).status.success());
+    assert!(ab(&root, &root, &["init", "--shared"]).status.success());
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-q", "-m", "ab init"]);
     // Build worktrees live outside the checkout (runtime.md §3).
@@ -311,7 +311,7 @@ fn refusals_for_symlinked_skills_tree_and_malformed_evidence() {
     // Malformed pending record: refused, stderr names the file; --check fails.
     let tmp = temp_repo();
     let root = fs::canonicalize(tmp.path()).unwrap();
-    assert!(ab(&root, &root, &["init"]).status.success());
+    assert!(ab(&root, &root, &["init", "--shared"]).status.success());
     let pending = root.join(".autobuild/skills-upgrade/pending");
     fs::create_dir_all(&pending).unwrap();
     fs::write(pending.join("bad.json"), "{").unwrap();
@@ -504,7 +504,7 @@ fn ticket_body_fails_closed_on_a_symlinked_skills_tree() {
 fn init_installs_guide_and_never_flags_it_legacy() {
     let tmp = temp_repo();
     let root = fs::canonicalize(tmp.path()).unwrap();
-    let out = ab(&root, &root, &["--json", "init"]);
+    let out = ab(&root, &root, &["--json", "init", "--shared"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let v = json(&out);
     assert!(
@@ -554,7 +554,7 @@ fn init_installs_guide_and_never_flags_it_legacy() {
 fn skills_upgrade_installs_guide_into_a_roles_only_repo() {
     let tmp = temp_repo();
     let root = fs::canonicalize(tmp.path()).unwrap();
-    assert!(ab(&root, &root, &["init"]).status.success());
+    assert!(ab(&root, &root, &["init", "--shared"]).status.success());
     fs::remove_dir_all(root.join(".agents/skills/ab-guide")).unwrap();
     fs::remove_dir_all(root.join(".agents/skills/.ab-pristine/ab-guide")).unwrap();
     fs::remove_file(root.join(".claude/skills/ab-guide")).unwrap();
@@ -616,7 +616,7 @@ fn skills_upgrade_installs_guide_into_a_roles_only_repo() {
 fn skills_upgrade_preserved_claude_skill_warning_names_ab_init() {
     let tmp = temp_repo();
     let root = fs::canonicalize(tmp.path()).unwrap();
-    assert!(ab(&root, &root, &["init"]).status.success());
+    assert!(ab(&root, &root, &["init", "--shared"]).status.success());
     // Make upgrade install the guide (so it writes live files and syncs .claude/skills) while a
     // real, Claude-only directory sits where the guide's symlink belongs.
     fs::remove_dir_all(root.join(".agents/skills/ab-guide")).unwrap();
@@ -963,8 +963,11 @@ fn personal_ticket_body_fails_closed_on_path_faults() {
 fn shared_and_personal_evidence_stay_separate() {
     let tmp = temp_repo();
     let root = fs::canonicalize(tmp.path()).unwrap();
-    assert!(ab(&root, &root, &["init"]).status.success());
-    assert!(root.join("autobuild.toml").exists(), "fresh init is shared");
+    assert!(ab(&root, &root, &["init", "--shared"]).status.success());
+    assert!(
+        root.join("autobuild.toml").exists(),
+        "`ab init --shared` is shared"
+    );
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-q", "-m", "ab init"]);
     let coder = Coder::new();

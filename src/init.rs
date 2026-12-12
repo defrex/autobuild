@@ -7,15 +7,17 @@
 //! `.autobuild/local.toml` does not load still gets everything it needs to repair itself.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
-use crate::config::layout::LayoutBasis;
+use crate::config::layout::{LayoutBasis, LayoutConflict};
 use crate::config::{
-    CONFIG_FILE, Config, Layout, LayoutKind, ResolvedRoleRunner, RunnerSpec, artifacts_dir,
-    board_db_path,
+    Config, Layout, LayoutKind, LayoutResolution, PERSONAL_CONFIG_LABEL, ResolvedRoleRunner,
+    RunnerSpec, artifacts_dir, board_db_path,
 };
 use crate::doctor::{DoctorEnv, DoctorReport, RepoState};
 use crate::service::{AUTOBUILD_STATE_EXCLUDE, InitResponse};
@@ -41,53 +43,357 @@ pub struct InitOptions {
     /// `--validate` (deprecated alias of `ab doctor`): also fill the legacy `ticket_validation` /
     /// `forge_validation` fields.
     pub validate: bool,
+    /// `--shared`: choose the shared, committed layout on a fresh checkout (docs/design/setup.md
+    /// §2). The default is personal.
+    pub shared: bool,
+}
+
+/// Files a personal setup writes under `.autobuild/` that must never be tracked (setup §2). Other
+/// tracked `.autobuild/` content (e.g. 1.x `tickets/`) is not threatened and is left alone.
+pub const PERSONAL_TRACKED_DESTINATIONS: &[&str] = &[
+    ".autobuild/autobuild.toml",
+    ".autobuild/skills",
+    ".autobuild/board.db",
+    ".autobuild/board.db-wal",
+    ".autobuild/board.db-shm",
+];
+
+/// Paths that must be ignored for a personal setup to stay out of commits: the primary, a skill
+/// file and the Board.
+pub const PERSONAL_IGNORE_PROBES: &[&str] = &[
+    ".autobuild/autobuild.toml",
+    ".autobuild/skills/ab-guide/SKILL.md",
+    ".autobuild/board.db",
+];
+
+/// Directories (`true`) and files (`false`) a personal init writes into, which must be absent or
+/// of that kind, never a link.
+const PERSONAL_WRITE_PATHS: &[(&str, bool)] = &[
+    (".autobuild", true),
+    (".autobuild/skills", true),
+    (".autobuild/artifacts", true),
+    (".autobuild/board.db", false),
+];
+
+/// Why `ab init` refused before writing anything to the checkout (setup §2). The CLI prints
+/// [`InitRefusal::message`] and [`InitRefusal::remedy`] (or `{error, remedy, layout}` in JSON).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitRefusal {
+    /// Both primaries are present; Autobuild never merges them.
+    Conflict(LayoutConflict),
+    /// `--shared` on a personal setup: promotion (setup §4) is not implemented yet.
+    PromotionUnsupported { personal: PathBuf },
+    /// A personal setup needs Git to keep `.autobuild/` out of commits.
+    NotAWorkTree { root: PathBuf },
+    /// A personal destination (or an ancestor) is a link or the wrong kind of entry.
+    UnsafePath {
+        /// Repo-relative path of the offending entry.
+        path: String,
+        /// What is wrong with it.
+        fault: String,
+        /// Whether a regular file (rather than a directory) belongs at `path`.
+        expect_file: bool,
+    },
+    /// Git tracks files a personal init would write.
+    TrackedDestination { paths: Vec<String> },
+    /// The local exclude file could not be written.
+    ExcludeFailed { err: String },
+    /// A read-only Git check (`ls-files`, `check-ignore`) could not run.
+    GitCheckFailed { err: String },
+    /// A personal destination is still not ignored (e.g. a `!` rule overrides the exclude).
+    NotIgnored {
+        paths: Vec<String>,
+        /// The deciding rule (`<source>:<line>:<pattern>`), when Git names one.
+        rule: Option<String>,
+    },
+}
+
+impl InitRefusal {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Conflict(conflict) => conflict.to_string(),
+            Self::PromotionUnsupported { personal } => format!(
+                "this checkout already has a personal setup ({}); `ab init --shared` cannot share it yet",
+                personal.display()
+            ),
+            Self::NotAWorkTree { root } => format!(
+                "a personal setup needs a Git work tree, and {} is not inside one",
+                root.display()
+            ),
+            Self::UnsafePath { fault, .. } => {
+                format!("refusing to write the personal setup: {fault}")
+            }
+            Self::TrackedDestination { paths } => format!(
+                "Git tracks files a personal setup would write: {}",
+                paths.join(", ")
+            ),
+            Self::ExcludeFailed { err } => format!(
+                "could not add `{AUTOBUILD_STATE_EXCLUDE}` to the local Git exclude file: {err}"
+            ),
+            Self::GitCheckFailed { err } => {
+                format!("could not check what Git tracks or ignores under .autobuild/: {err}")
+            }
+            Self::NotIgnored { paths, rule } => {
+                let mut msg = format!(
+                    "Git does not ignore {}, so personal files would show up as committable",
+                    paths.join(", ")
+                );
+                if let Some(rule) = rule {
+                    msg.push_str(&format!(" (decided by `{rule}`)"));
+                }
+                msg
+            }
+        }
+    }
+
+    pub fn remedy(&self) -> String {
+        match self {
+            Self::Conflict(_) => {
+                "run `ab doctor` to inspect both primaries, then move the unwanted one aside"
+                    .to_string()
+            }
+            Self::PromotionUnsupported { .. } => format!(
+                "sharing a personal setup with `ab init --shared` is not supported yet; to start over shared, move {PERSONAL_CONFIG_LABEL} aside and re-run `ab init --shared`"
+            ),
+            Self::NotAWorkTree { .. } => "a personal setup needs Git to keep `.autobuild/` out of commits: run `git init` first, or use `ab init --shared` for a non-Git scratch board".to_string(),
+            Self::UnsafePath {
+                path, expect_file, ..
+            } => {
+                if *expect_file {
+                    format!(
+                        "remove {path} (or replace it with a regular file), then re-run `ab init`"
+                    )
+                } else {
+                    format!(
+                        "replace {path} with a real directory (or remove it), then re-run `ab init`"
+                    )
+                }
+            }
+            Self::TrackedDestination { paths } => {
+                let quoted: Vec<String> = paths
+                    .iter()
+                    .map(|p| crate::doctor::shell_quote(p))
+                    .collect();
+                format!(
+                    "`git rm --cached -r {}` yourself (this changes the index), or use `ab init --shared`",
+                    quoted.join(" ")
+                )
+            }
+            Self::ExcludeFailed { .. } => format!(
+                "add `{AUTOBUILD_STATE_EXCLUDE}` to `.git/info/exclude` or a global excludes file yourself, then re-run `ab init`"
+            ),
+            Self::GitCheckFailed { .. } => {
+                "make sure `git status` works in this checkout, then re-run `ab init`".to_string()
+            }
+            Self::NotIgnored { rule, .. } => match rule {
+                Some(rule) => format!(
+                    "remove the overriding rule `{rule}` (or add `{AUTOBUILD_STATE_EXCLUDE}` after it), then re-run `ab init`"
+                ),
+                None => format!(
+                    "find the `!` rule that un-ignores `.autobuild/` (in a `.gitignore`, `.git/info/exclude` or `core.excludesFile`) and remove it (or add `{AUTOBUILD_STATE_EXCLUDE}` after it), then re-run `ab init`"
+                ),
+            },
+        }
+    }
+}
+
+/// The message and the remedy, for library callers that only see the error text.
+impl fmt::Display for InitRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}; {}", self.message(), self.remedy())
+    }
+}
+
+impl std::error::Error for InitRefusal {}
+
+/// The layout `ab init` (bare, or `--shared`) writes for a checkout resolved as `res`:
+///
+/// | basis | bare | `--shared` |
+/// |---|---|---|
+/// | conflict | refuse | refuse |
+/// | personal primary | personal | refuse (promotion is not implemented) |
+/// | shared primary / shared repair | shared | shared |
+/// | fresh | personal | shared |
+pub fn target_layout(res: &LayoutResolution, shared: bool) -> Result<Layout, InitRefusal> {
+    let root = res.repo_root.clone();
+    let kind = match (&res.basis, shared) {
+        (LayoutBasis::Conflict, _) => {
+            return Err(InitRefusal::Conflict(LayoutConflict::for_root(&root)));
+        }
+        (LayoutBasis::PersonalPrimary, true) => {
+            return Err(InitRefusal::PromotionUnsupported {
+                personal: Layout::new(root, LayoutKind::Personal).primary_path(),
+            });
+        }
+        (LayoutBasis::PersonalPrimary, false) => LayoutKind::Personal,
+        (LayoutBasis::SharedPrimary | LayoutBasis::SharedRepair { .. }, _) => LayoutKind::Shared,
+        (LayoutBasis::Fresh, false) => LayoutKind::Personal,
+        (LayoutBasis::Fresh, true) => LayoutKind::Shared,
+    };
+    Ok(Layout::new(root, kind))
+}
+
+/// What Git says about the personal destinations (read-only: `ls-files` and `check-ignore`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersonalExclusion {
+    /// Tracked files among [`PERSONAL_TRACKED_DESTINATIONS`].
+    pub tracked: Vec<String>,
+    /// [`PERSONAL_IGNORE_PROBES`] Git does not ignore.
+    pub not_ignored: Vec<String>,
+    /// The rule deciding the first not-ignored path, when Git names one.
+    pub rule: Option<String>,
+}
+
+/// The read-only checks behind the personal preflight (steps c and e), shared with `ab doctor`.
+/// `root` must be inside a Git work tree.
+pub fn personal_exclusion_status(root: &Path) -> Result<PersonalExclusion> {
+    let tracked = git::tracked_paths(root, PERSONAL_TRACKED_DESTINATIONS)?;
+    let not_ignored: Vec<String> = PERSONAL_IGNORE_PROBES
+        .iter()
+        .filter(|rel| git::is_ignored(root, rel) != Some(true))
+        .map(|rel| rel.to_string())
+        .collect();
+    let rule = not_ignored
+        .first()
+        .and_then(|rel| git::ignore_rule(root, rel));
+    Ok(PersonalExclusion {
+        tracked,
+        not_ignored,
+        rule,
+    })
+}
+
+/// Establishes and verifies Git exclusion before any personal write (setup §2). Every step but
+/// the exclude append is read-only; a refusal leaves the checkout untouched (the exclude line, which
+/// never shows in `git status`, may remain). Returns the exclude patterns added.
+fn personal_preflight(root: &Path) -> Result<Vec<String>, InitRefusal> {
+    // a. Git work tree.
+    if !git::is_inside_work_tree(root) {
+        return Err(InitRefusal::NotAWorkTree {
+            root: root.to_path_buf(),
+        });
+    }
+    // b. Destinations are absent or the right kind of entry, never links.
+    for (rel, is_dir) in PERSONAL_WRITE_PATHS {
+        let probed = if *is_dir {
+            crate::skill_fs::probe_dir(root, rel).map(|_| ())
+        } else {
+            crate::skill_fs::probe_file(root, rel).map(|_| ())
+        };
+        if let Err(fault) = probed {
+            return Err(InitRefusal::UnsafePath {
+                path: fault.path().to_string(),
+                expect_file: !is_dir && fault.path() == *rel,
+                fault: fault.to_string(),
+            });
+        }
+    }
+    // c. Nothing a personal init writes is tracked.
+    let tracked = git::tracked_paths(root, PERSONAL_TRACKED_DESTINATIONS).map_err(|err| {
+        InitRefusal::GitCheckFailed {
+            err: format!("{err:#}"),
+        }
+    })?;
+    if !tracked.is_empty() {
+        return Err(InitRefusal::TrackedDestination { paths: tracked });
+    }
+    // d. The only write: the local exclude, unless Git already ignores `.autobuild/`.
+    let mut added = Vec::new();
+    if git::is_ignored(root, ".autobuild/") != Some(true) {
+        match git::ensure_info_exclude(root, AUTOBUILD_STATE_EXCLUDE) {
+            Ok(true) => added.push(AUTOBUILD_STATE_EXCLUDE.to_string()),
+            Ok(false) => {}
+            Err(err) => {
+                return Err(InitRefusal::ExcludeFailed {
+                    err: format!("{err:#}"),
+                });
+            }
+        }
+    }
+    // e. Verify, whatever already ignored it.
+    let status = personal_exclusion_status(root).map_err(|err| InitRefusal::GitCheckFailed {
+        err: format!("{err:#}"),
+    })?;
+    if !status.tracked.is_empty() {
+        return Err(InitRefusal::TrackedDestination {
+            paths: status.tracked,
+        });
+    }
+    if !status.not_ignored.is_empty() {
+        return Err(InitRefusal::NotIgnored {
+            paths: status.not_ignored,
+            rule: status.rule,
+        });
+    }
+    Ok(added)
+}
+
+/// The verify commands a starter config gets: the Cargo trio for a Rust checkout, else none.
+fn starter_verify_commands(repo_root: &Path) -> Vec<&'static str> {
+    if repo_root.join("Cargo.toml").exists() {
+        vec![
+            "cargo fmt --check",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo test",
+        ]
+    } else {
+        vec![]
+    }
 }
 
 /// The mechanical phase only (no doctor, no network).
 ///
-/// Order: the layout (a dual-primary conflict refuses before any write), state directories and
-/// the Board, the starter `autobuild.toml` when no primary exists, the skills and their
-/// baselines (into `.autobuild/skills` when a personal primary exists, else `.agents/skills`),
-/// *then* the config (an error is captured in `config_error`, never returned), the
-/// `.claude/skills/ab-*` links (shared only), the Git exclude, and the 1.x skill scan. Only I/O
-/// failures (Board, starter config, skill install, `.claude` sync, 1.x skill scan) are fatal; a
-/// failed Git exclude write is a warning.
+/// Order (docs/design/runtime.md §7):
+/// 0. Resolve the layout and pick the target ([`target_layout`]); every refusal happens here or in
+///    step 1, before any write.
+/// 1. Personal only: the preflight (Git work tree, safe destinations, nothing tracked, the local
+///    exclude, then verified exclusion).
+/// 2. State directories and the Board.
+/// 3. The starter primary when none is present (never written through an existing entry).
+/// 4. The selected layout's skills and their baselines.
+/// 5. The config: an error is captured in `config_error`, never returned.
+/// 6. Shared only: the `.claude/skills/ab-*` links and a warning-only Git exclude.
+/// 7. The 1.x skill scan of the selected tree.
+/// 8. The post-write layout resolution.
+///
+/// Only refusals ([`InitRefusal`]) and I/O failures are fatal.
 pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitResponse> {
     // Presence-based (docs/design/setup.md §1): a dangling symlink or unreadable entry at either
     // primary counts as present and is never written through.
-    let resolution = crate::config::resolve_layout(repo_root);
-    if let Err(conflict) = resolution.layout() {
-        bail!("{conflict}; run `ab doctor` to inspect");
-    }
+    let pre = crate::config::resolve_layout(repo_root);
+    let layout = target_layout(&pre, opts.shared)?;
+    let personal = layout.kind() == LayoutKind::Personal;
+
+    let mut git_excludes_added = if personal {
+        personal_preflight(repo_root)?
+    } else {
+        Vec::new()
+    };
 
     let db_path = board_db_path(repo_root);
     fs::create_dir_all(artifacts_dir(repo_root))?;
     let _board = crate::board::Board::open_and_init(&db_path)?;
 
-    // A personal primary is never shadowed by a shared starter. Fresh and shared-repair
-    // checkouts still get the shared starter until personal scaffolding lands (setup §2).
-    let cfg_path = repo_root.join(CONFIG_FILE);
-    let config_created = if resolution.primary_present {
+    let config_created = if pre.primary_present {
         false
     } else {
+        let cfg_path = layout.primary_path();
         let branch = git::current_branch(repo_root).unwrap_or_else(|_| "main".to_string());
-        let verify_cmds: Vec<&str> = if repo_root.join("Cargo.toml").exists() {
-            vec![
-                "cargo fmt --check",
-                "cargo clippy --all-targets -- -D warnings",
-                "cargo test",
-            ]
-        } else {
-            vec![]
-        };
-        fs::write(&cfg_path, Config::default_toml(&branch, &verify_cmds))
+        let starter =
+            Config::default_toml_for(layout.kind(), &branch, &starter_verify_commands(repo_root));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cfg_path)
+            .with_context(|| format!("failed to write {}", cfg_path.display()))?;
+        file.write_all(starter.as_bytes())
             .with_context(|| format!("failed to write {}", cfg_path.display()))?;
         true
     };
 
-    let layout = install_layout(repo_root, &resolution.basis);
+    let tree = layout.skill_tree();
     let install = skills::install_skills(
-        &layout.skill_tree(),
+        &tree,
         &skills::SkillDistribution::embedded(),
         opts.overwrite_skills,
     )?;
@@ -108,13 +414,14 @@ pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitRespon
         warnings.extend(sync.warnings);
     }
 
-    // Keep reserved local state (`.autobuild/`) out of `git add -A` and `git status`. Skill
-    // artifacts are deliberately *not* excluded: ignored files are silently overwritten by
+    // Shared: keep reserved local state (`.autobuild/`) out of `git add -A` and `git status`.
+    // Skill artifacts are deliberately *not* excluded: ignored files are silently overwritten by
     // merges, so the merge guard matches them by exact content instead (ADR 014). When Git
-    // already ignores it (e.g. a committed `.gitignore`), nothing is added; if that check
-    // cannot run, the exclude is added as before.
-    let mut git_excludes_added = Vec::new();
-    if git::is_inside_work_tree(repo_root)
+    // already ignores it (e.g. a committed `.gitignore`), nothing is added; if that check cannot
+    // run, the exclude is added as before. A failure is only a warning. (Personal did this in
+    // the preflight, where it is fatal.)
+    if !personal
+        && git::is_inside_work_tree(repo_root)
         && git::is_ignored(repo_root, ".autobuild/") != Some(true)
     {
         match git::ensure_info_exclude(repo_root, AUTOBUILD_STATE_EXCLUDE) {
@@ -126,7 +433,7 @@ pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitRespon
         }
     }
 
-    let legacy_skills_detected = skills::detect_legacy_1x_skills(repo_root)?;
+    let legacy_skills_detected = skills::detect_legacy_1x_skills_in(&tree)?;
     if let Some(warning) = skills::format_legacy_1x_skills_warning(&legacy_skills_detected) {
         warnings.push(warning);
     }
@@ -134,6 +441,8 @@ pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitRespon
     Ok(InitResponse {
         repo_root: repo_root.display().to_string(),
         db_path: db_path.display().to_string(),
+        layout: crate::config::resolve_layout(repo_root),
+        repair: pre.basis != LayoutBasis::Fresh,
         config_created,
         skills_installed,
         claude_skills_synced,
@@ -146,18 +455,6 @@ pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitRespon
         forge_validation: None,
         doctor: None,
     })
-}
-
-/// The layout `ab init` installs skills into: personal only when the personal primary exists.
-/// Fresh and shared-repair checkouts get the shared starter, so they install shared until the
-/// personal default lands (setup §2).
-fn install_layout(repo_root: &Path, basis: &LayoutBasis) -> Layout {
-    let kind = if *basis == LayoutBasis::PersonalPrimary {
-        LayoutKind::Personal
-    } else {
-        LayoutKind::Shared
-    };
-    Layout::new(repo_root.to_path_buf(), kind)
 }
 
 /// The layout a doctor report selected for `repo_root`, or shared when it has none (or a
@@ -337,8 +634,9 @@ pub fn select_setup_cli(
 /// The setup session's initial prompt. The procedure lives in the `ab-guide` skill; this only
 /// points at it and carries the current doctor report (truncated to
 /// [`SETUP_PROMPT_REPORT_MAX_BYTES`]) and the `## Autobuild Setup` paths of the layout the report
-/// selected (shared when it selected none).
-pub fn setup_prompt(repo_root: &Path, report: &DoctorReport) -> String {
+/// selected (shared when it selected none). `repair` is [`InitResponse::repair`]: init found an
+/// existing setup, so the prompt asks to preserve its settings and customizations.
+pub fn setup_prompt(repo_root: &Path, report: &DoctorReport, repair: bool) -> String {
     let layout = report_layout(repo_root, report);
     let guide = layout.guide_rel();
     let migrate = layout.migrate_1x_rel();
@@ -378,10 +676,25 @@ pub fn setup_prompt(repo_root: &Path, report: &DoctorReport) -> String {
         "Goal: `ab doctor` reports `healthy`.\n\
          - Inspect the repository before proposing anything.\n\
          - Propose and explain each `{}` change (for example `[verify].commands`, runners, ticket and forge adapters) and get the user's agreement before applying it.\n\
-         {rerun}\
-         - Ask before deleting files, tickets, branches or worktrees.\n\n\
-         Current `ab doctor` report:\n\n",
+         - Set `[verify].commands` from the project's existing build, lint and test commands (package scripts, Makefile, CI config); don't add tooling.\n\
+         - Keep the local ticket source and local forge unless the user explicitly chooses GitHub or Linear.\n",
         layout.primary_label()
+    ));
+    if layout.kind() == LayoutKind::Personal {
+        out.push_str(&format!(
+            "- Personal setup: edit only `{PERSONAL_CONFIG_LABEL}`, `.autobuild/local.toml` and `{}/`. Never edit tracked files, `.gitignore`, `AGENTS.md`/`CLAUDE.md`, `.agents/` or `.claude/`. Never stage, commit or change the Git index.\n",
+            layout.skills_rel()
+        ));
+    }
+    if repair {
+        out.push_str(
+            "- This is a repair of an existing setup: preserve its settings and skill customizations (`## Repository Customizations`).\n",
+        );
+    }
+    out.push_str(&format!(
+        "{rerun}\
+         - Ask before deleting files, tickets, branches or worktrees.\n\n\
+         Current `ab doctor` report:\n\n"
     ));
     let rendered = crate::doctor::render_human(report, repo_root);
     out.push_str(&crate::runner::truncate_utf8_with_notice(

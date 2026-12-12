@@ -4105,17 +4105,22 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
         child.wait_with_output().expect("wait ab")
     };
 
-    // 1. `ab init` writes mode = "reactive" and `ab status --json` reports director_mode = "reactive".
+    // 1. `ab init` writes mode = "reactive" into the (personal, fresh-checkout) starter and
+    //    `ab status --json` reports director_mode = "reactive".
     let init_out = run_ab(&["init"], None, None);
     assert!(
         init_out.status.success(),
         "ab init failed: {}",
         String::from_utf8_lossy(&init_out.stderr)
     );
-    let cfg_raw = fs::read_to_string(root.join(CONFIG_FILE)).unwrap();
+    assert!(
+        !root.join(CONFIG_FILE).exists(),
+        "a fresh checkout is personal"
+    );
+    let cfg_raw = fs::read_to_string(root.join(".autobuild").join(CONFIG_FILE)).unwrap();
     assert!(
         cfg_raw.contains("mode = \"reactive\""),
-        "expected mode = \"reactive\" in generated autobuild.toml:\n{cfg_raw}"
+        "expected mode = \"reactive\" in generated .autobuild/autobuild.toml:\n{cfg_raw}"
     );
     let status_out = run_ab(&["status", "--json"], None, None);
     assert!(status_out.status.success());
@@ -5022,15 +5027,15 @@ fn isolated_ab_cmd(root: &Path) -> Command {
 
 #[test]
 fn init_syncs_claude_symlinks_for_claude_runner_and_existing_claude_dir() {
-    // 1. Fresh default repo (`ab init --json`): starter autobuild.toml sets director runner = "claude"
-    //    and creates a valid relative `.claude/skills/ab-*` symlink for every distributed skill
-    //    (the 8 roles plus `ab-guide`).
+    // 1. Fresh shared repo (`ab init --shared --json`): starter autobuild.toml sets director
+    //    runner = "claude" and creates a valid relative `.claude/skills/ab-*` symlink for every
+    //    distributed skill (the 8 roles plus `ab-guide`).
     {
         let tmp = init_temp_repo("main-v2");
         let root = tmp.path();
 
         let out = isolated_ab_cmd(root)
-            .args(["init", "--json"])
+            .args(["init", "--shared", "--json"])
             .output()
             .expect("ab init --json");
         assert!(
@@ -5471,7 +5476,12 @@ fn ticket_update_transition_to_ready_posts_intake_and_wakes_reactive_director() 
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
     let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
-    user.init(false).unwrap();
+    // Shared: the test writes `autobuild.toml` below.
+    user.init_with(&autobuild::init::InitOptions {
+        shared: true,
+        ..Default::default()
+    })
+    .unwrap();
 
     // 1. Creating a triage ticket must NOT post to #intake or wake director.
     let t1 = user
@@ -6512,7 +6522,7 @@ fn worktree_commands_read_main_checkout_local_toml() {
     let root = fs::canonicalize(tmp.path()).unwrap();
 
     let init = support::ab_command(ab_bin, &root)
-        .args(["init"])
+        .args(["init", "--shared"])
         .output()
         .unwrap();
     assert!(

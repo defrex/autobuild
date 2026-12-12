@@ -556,6 +556,55 @@ pub fn is_ignored(dir: &Path, rel: &str) -> Option<bool> {
     }
 }
 
+/// The exclude rule that decides whether `rel` is ignored, as `<source>:<line>:<pattern>` from
+/// `git check-ignore -v --no-index -- <rel>`, or `None` when no rule matches (or the check cannot
+/// run). Negated (`!`) matches are reported too: `-v` exits 0 for them, so stdout is parsed
+/// whatever the exit status. Only names a rule for diagnostics; [`is_ignored`] decides.
+///
+/// Git omits a directory-only rule's match for a child path whose directory does not exist yet,
+/// so a child path with no match falls back to its first component (e.g. `.autobuild`).
+pub fn ignore_rule(dir: &Path, rel: &str) -> Option<String> {
+    let query = |path: &str| -> Option<String> {
+        let out = run_git(dir, &["check-ignore", "-v", "--no-index", "--", path]).ok()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let line = stdout.lines().next()?.trim_end();
+        // `<source>:<linenum>:<pattern>\t<pathname>`
+        let rule = line.split_once('\t').map_or(line, |(rule, _)| rule);
+        (!rule.is_empty()).then(|| rule.to_string())
+    };
+    query(rel).or_else(|| {
+        let first = rel.split('/').find(|p| !p.is_empty())?;
+        (first != rel.trim_end_matches('/'))
+            .then(|| query(first))
+            .flatten()
+    })
+}
+
+/// The tracked paths matching `specs` (pathspecs relative to `dir`): `git ls-files -z -- <specs>`,
+/// sorted and deduplicated.
+pub fn tracked_paths(dir: &Path, specs: &[&str]) -> Result<Vec<String>> {
+    let mut args = vec!["ls-files", "-z", "--"];
+    args.extend_from_slice(specs);
+    let out = run_git(dir, &args)?;
+    if !out.status.success() {
+        bail!(
+            "`git ls-files` failed in {} (status {}): {}",
+            dir.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let mut paths: Vec<String> = out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
 pub fn is_inside_work_tree(dir: &Path) -> bool {
     run_git(dir, &["rev-parse", "--is-inside-work-tree"])
         .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
@@ -1984,6 +2033,69 @@ bare
 
         let not_repo = TempDir::new().unwrap();
         assert_eq!(is_ignored(not_repo.path(), ".autobuild/"), None);
+    }
+
+    #[test]
+    fn ignore_rule_names_plain_and_negated_rules() {
+        let tmp = init_repo();
+        let root = tmp.path();
+        assert_eq!(ignore_rule(root, ".autobuild/autobuild.toml"), None);
+
+        std::fs::write(root.join(".gitignore"), "# c\n.autobuild/\n").unwrap();
+        assert_eq!(
+            ignore_rule(root, ".autobuild/autobuild.toml").as_deref(),
+            Some(".gitignore:2:.autobuild/")
+        );
+
+        // A negation exits 0 under `-v`; it is still named. Before `.autobuild/` exists, Git only
+        // reports it for the directory itself, so a child path falls back to it.
+        std::fs::write(root.join(".gitignore"), "!/.autobuild\n").unwrap();
+        assert_eq!(
+            ignore_rule(root, ".autobuild/autobuild.toml").as_deref(),
+            Some(".gitignore:1:!/.autobuild")
+        );
+        assert_eq!(is_ignored(root, ".autobuild/autobuild.toml"), Some(false));
+
+        // Once the directory exists, a directory-only negation is named for children too.
+        std::fs::write(root.join(".gitignore"), "!/.autobuild/\n").unwrap();
+        std::fs::create_dir_all(root.join(".autobuild")).unwrap();
+        assert_eq!(
+            ignore_rule(root, ".autobuild/autobuild.toml").as_deref(),
+            Some(".gitignore:1:!/.autobuild/")
+        );
+
+        let not_repo = TempDir::new().unwrap();
+        assert_eq!(ignore_rule(not_repo.path(), ".autobuild"), None);
+    }
+
+    #[test]
+    fn tracked_paths_lists_sorted_tracked_matches_only() {
+        let tmp = init_repo();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".autobuild/skills/ab-coder")).unwrap();
+        std::fs::write(root.join(".autobuild/skills/ab-coder/SKILL.md"), "x").unwrap();
+        std::fs::write(root.join(".autobuild/autobuild.toml"), "x").unwrap();
+        std::fs::write(root.join(".autobuild/untracked.txt"), "x").unwrap();
+        let specs = [".autobuild/skills", ".autobuild/autobuild.toml"];
+        assert!(tracked_paths(root, &specs).unwrap().is_empty());
+        git_ok(
+            root,
+            &[
+                "add",
+                "-f",
+                ".autobuild/skills/ab-coder/SKILL.md",
+                ".autobuild/autobuild.toml",
+            ],
+        );
+        assert_eq!(
+            tracked_paths(root, &specs).unwrap(),
+            vec![
+                ".autobuild/autobuild.toml".to_string(),
+                ".autobuild/skills/ab-coder/SKILL.md".to_string()
+            ]
+        );
+        let not_repo = TempDir::new().unwrap();
+        assert!(tracked_paths(not_repo.path(), &specs).is_err());
     }
 
     #[test]

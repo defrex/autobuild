@@ -154,7 +154,7 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 
 ## Skills and Upgrades
 
-- `ab init` vendors every Autobuild skill into `ab-<name>/` in the selected skills directory (`.autobuild/skills/` when the personal primary `.autobuild/autobuild.toml` exists, else `.agents/skills/`): the eight role skills and this non-role `ab-guide` skill (with its `references/`).
+- `ab init` vendors every Autobuild skill into `ab-<name>/` in the selected skills directory (`.autobuild/skills/` for a personal setup, the default on a fresh checkout; `.agents/skills/` for a shared one, chosen with `ab init --shared` or by an existing `autobuild.toml` or `.agents/skills`): the eight role skills and this non-role `ab-guide` skill (with its `references/`).
   It does so before loading the primary config, so a broken or 1.x config never keeps this guide from being installed; it then prints the `ab doctor` report and, in a human terminal, offers a setup agent (see `cli.md`).
 - It records the exact installed bytes as the pristine baseline in `.ab-pristine/ab-<name>/` inside that directory.
 - In a shared setup, when `.claude` exists or any role uses the `claude` runner, it also links `.claude/skills/ab-<name>` to `../../.agents/skills/ab-<name>`.
@@ -239,6 +239,16 @@ tar czf ~/ab-personal.tgz -C <repo> .autobuild/autobuild.toml .autobuild/local.t
 - The Director can swap a runner temporarily with `ab runner override <scope> --runner <runner>`; `[director.fallback]` is a deterministic fallback for reactive Director turns.
 - Per-build (`ab runner override --build <slug> ...`, Director / User) and per-spawn (`ab spawn <role> --runner/--model/--arg`, a Lead on its own build) overrides route one build or one job; they are partial, so `--model` alone keeps the resolved runner and args.
 
+## Setting Up or Repairing
+
+When you finish a setup with the user (after `ab init`, following the `ab doctor` report):
+
+- Set `[verify].commands` from the project's existing build, lint and test commands (package scripts, Makefile, CI config); don't add tooling.
+- Keep the local ticket source and local forge unless the user explicitly chooses GitHub or Linear.
+- In a personal setup, edit only `.autobuild/autobuild.toml`, `.autobuild/local.toml` and `.autobuild/skills/`; never edit tracked files, `.gitignore`, `AGENTS.md`/`CLAUDE.md`, `.agents/` or `.claude/`, and never stage, commit or change the Git index.
+- Re-running `ab init` on an existing setup is a repair: preserve its settings and every skill's `## Repository Customizations`.
+- Re-run `ab doctor` after each fix until it reports `healthy`.
+
 ## Scratch Experiments
 
 Run throwaway `ab` commands in a scratch repository, never in the real one.
@@ -255,4 +265,5 @@ Inside an agent turn, every inherited `AB_*` variable describes the real reposit
 
 - The subshell keeps the unsets and the `cd` from leaking into your session.
 - The scratch directory must be outside any other repository (or `git init`ed, as above), or Git discovers the outer repository and `ab` refuses.
+- A personal `ab init` needs Git; in a non-Git scratch directory use `ab init --shared`.
 - Stop any `ab up` you start there by the PID you recorded, never by a name pattern.
