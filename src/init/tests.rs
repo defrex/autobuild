@@ -728,7 +728,7 @@ fn target_layout_covers_every_basis_and_flag() {
     );
     assert!(matches!(
         kind(LayoutBasis::PersonalPrimary, true),
-        Err(InitRefusal::PromotionUnsupported { .. })
+        Err(InitRefusal::PromotionRequired { .. })
     ));
     for shared in [false, true] {
         assert_eq!(

@@ -556,6 +556,34 @@ pub fn is_ignored(dir: &Path, rel: &str) -> Option<bool> {
     }
 }
 
+/// Which of `rels` Git ignores, in one `git check-ignore` run (sorted). Errors when the check
+/// cannot run.
+pub fn ignored_paths(dir: &Path, rels: &[&str]) -> Result<Vec<String>> {
+    if rels.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["check-ignore", "--"];
+    args.extend_from_slice(rels);
+    let out = run_git(dir, &args)?;
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        bail!(
+            "`git check-ignore` failed in {} (status {}): {}",
+            dir.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    // Paths with special characters come back C-quoted; they are not ours.
+    let mut paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
 /// The exclude rule that decides whether `rel` is ignored, as `<source>:<line>:<pattern>` from
 /// `git check-ignore -v --no-index -- <rel>`, or `None` when no rule matches (or the check cannot
 /// run). Negated (`!`) matches are reported too: `-v` exits 0 for them, so stdout is parsed
@@ -2009,6 +2037,21 @@ bare
 
     fn exclude_file(root: &Path) -> PathBuf {
         root.join(".git/info/exclude")
+    }
+
+    #[test]
+    fn ignored_paths_lists_only_ignored_paths_in_one_run() {
+        let tmp = init_repo();
+        let root = tmp.path();
+        std::fs::write(root.join(".gitignore"), "*.log\nbuild/\n").unwrap();
+        assert_eq!(
+            ignored_paths(root, &["a.log", "src/x.rs", "build/out", "docs/b.log"]).unwrap(),
+            vec!["a.log", "build/out", "docs/b.log"]
+        );
+        assert!(ignored_paths(root, &["src/x.rs"]).unwrap().is_empty());
+        assert!(ignored_paths(root, &[]).unwrap().is_empty());
+        let not_a_repo = tempfile::TempDir::new().unwrap();
+        assert!(ignored_paths(not_a_repo.path(), &["a.log"]).is_err());
     }
 
     #[test]

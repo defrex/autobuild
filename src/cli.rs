@@ -88,9 +88,13 @@ pub struct Cli {
 pub enum Commands {
     /// Set up Autobuild: personal by default (Git-ignored `.autobuild/`), shared with `--shared`; board, starter config and skills (never fails on a broken or 1.x config), then the `ab doctor` report; in a terminal, offers a setup agent (ADR 022, ADR 023)
     Init {
-        /// Choose the shared, committed setup (`autobuild.toml`, `.agents/skills`) on a fresh checkout; repairs an existing shared setup. A personal setup cannot be shared yet
+        /// Choose the shared, committed setup (`autobuild.toml`, `.agents/skills`) on a fresh checkout; repairs an existing shared setup; on a personal setup, previews and shares it (promotion: asks first, `--yes` skips the question)
         #[arg(long)]
         shared: bool,
+
+        /// Promote a personal setup without asking (with `--shared`; review the preview first)
+        #[arg(long, requires = "shared")]
+        yes: bool,
 
         /// Overwrite the selected layout's Autobuild skills (`.autobuild/skills/ab-*` personal, `.agents/skills/ab-*` shared) and reset their baseline; shared also replaces non-symlink `.claude/skills/ab-*` entries
         #[arg(long)]
@@ -1532,11 +1536,13 @@ mod tests {
         match parse_cli(&["ab", "init", "--validate"]).unwrap().command {
             Commands::Init {
                 shared,
+                yes,
                 overwrite_skills,
                 validate,
                 no_agent,
             } => {
                 assert!(!shared);
+                assert!(!yes);
                 assert!(!overwrite_skills);
                 assert!(validate);
                 assert!(!no_agent);
@@ -1546,11 +1552,13 @@ mod tests {
         match parse_cli(&["ab", "init"]).unwrap().command {
             Commands::Init {
                 shared,
+                yes,
                 overwrite_skills,
                 validate,
                 no_agent,
             } => {
                 assert!(!shared);
+                assert!(!yes);
                 assert!(!overwrite_skills);
                 assert!(!validate);
                 assert!(!no_agent);
@@ -1565,6 +1573,18 @@ mod tests {
             parse_cli(&["ab", "init", "--no-agent"]).unwrap().command,
             Commands::Init { no_agent: true, .. }
         ));
+        assert!(matches!(
+            parse_cli(&["ab", "init", "--shared", "--yes"])
+                .unwrap()
+                .command,
+            Commands::Init {
+                shared: true,
+                yes: true,
+                ..
+            }
+        ));
+        // `--yes` only means something for a promotion.
+        assert!(parse_cli(&["ab", "init", "--yes"]).is_err());
 
         // Search with --status / --limit, and bounded limits
         let cli = parse_cli(&[

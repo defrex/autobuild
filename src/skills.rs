@@ -554,7 +554,7 @@ fn removal_guard_warning(
     None
 }
 
-fn create_dir_symlink(target: &Path, link: &Path) -> Result<()> {
+pub(crate) fn create_dir_symlink(target: &Path, link: &Path) -> Result<()> {
     #[cfg(unix)]
     let res = std::os::unix::fs::symlink(target, link);
     #[cfg(windows)]
@@ -574,7 +574,7 @@ fn create_dir_symlink(target: &Path, link: &Path) -> Result<()> {
     })
 }
 
-fn remove_symlink(link: &Path) -> Result<()> {
+pub(crate) fn remove_symlink(link: &Path) -> Result<()> {
     #[cfg(unix)]
     let res = fs::remove_file(link);
     #[cfg(windows)]

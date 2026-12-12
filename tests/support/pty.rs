@@ -2,10 +2,11 @@
 //!
 //! The child gets the pty slave as stdin, stdout and stderr, its own session and the slave as its
 //! controlling terminal. A reader thread drains the master into a shared buffer, so a test can
-//! wait for output (or any other condition) while the child is still running.
+//! wait for output (or any other condition) while the child is still running, and type into the
+//! terminal with [`PtyChild::send`].
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -60,6 +61,8 @@ pub struct PtyChild {
     child: Child,
     /// The child has been waited on; its pid (and so the process-group id) may be reused.
     reaped: bool,
+    /// A second handle on the master, for typing into the terminal.
+    writer: File,
     buf: Arc<Mutex<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
 }
@@ -89,6 +92,7 @@ impl PtyChild {
         drop(cmd);
         drop(slave);
         let mut master = File::from(master);
+        let writer = master.try_clone().expect("clone pty master");
         let buf = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&buf);
         let reader = thread::spawn(move || {
@@ -104,6 +108,7 @@ impl PtyChild {
         Self {
             child,
             reaped: false,
+            writer,
             buf,
             reader: Some(reader),
         }
@@ -131,6 +136,11 @@ impl PtyChild {
 
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Types `input` into the terminal; the line discipline buffers it until the child reads.
+    pub fn send(&mut self, input: &[u8]) {
+        self.writer.write_all(input).expect("write to pty master");
     }
 
     /// Everything written to the terminal so far.
@@ -215,5 +225,15 @@ impl Drop for PtyChild {
 
 /// Runs `cmd` on a pty until it exits (60 s limit).
 pub fn run_on_pty(cmd: Command) -> PtyRun {
-    PtyChild::spawn(cmd).wait(Duration::from_secs(60))
+    run_on_pty_with_input(cmd, b"")
+}
+
+/// Runs `cmd` on a pty, types `input` into the terminal right away, and waits for it to exit
+/// (60 s limit).
+pub fn run_on_pty_with_input(cmd: Command, input: &[u8]) -> PtyRun {
+    let mut child = PtyChild::spawn(cmd);
+    if !input.is_empty() {
+        child.send(input);
+    }
+    child.wait(Duration::from_secs(60))
 }

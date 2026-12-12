@@ -4,9 +4,9 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
+#[cfg(test)]
+pub(super) use crate::board::sqlite_file_uri;
 
 use super::{Category, Check, Ctx, Status, shell_quote};
 use crate::config::{
@@ -70,56 +70,6 @@ enum ActiveBuilds {
     Unreadable(String),
 }
 
-/// Percent-encodes the characters that are special in an SQLite `file:` URI path.
-fn escape_uri_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for c in path.chars() {
-        match c {
-            '%' => out.push_str("%25"),
-            '?' => out.push_str("%3f"),
-            '#' => out.push_str("%23"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// An absolute drive path with forward slashes (`C:/...`).
-fn is_drive_absolute(path: &str) -> bool {
-    let b = path.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
-}
-
-/// The SQLite `file:` URI (without a query) for the database at `path`.
-///
-/// Off Windows the path is used as is, percent-encoded. On Windows (`windows`), SQLite's
-/// documented absolute form is `file:///C:/...` (sqlite.org/uri.html): the `\\?\` verbatim prefix
-/// `canonicalize` adds is stripped, backslashes become slashes, and a UNC path gets an empty
-/// authority (`file:////srv/share/...`). Other `\\?\` device paths are only percent-encoded.
-pub(super) fn sqlite_file_uri(path: &str, windows: bool) -> String {
-    if !windows {
-        return format!("file:{}", escape_uri_path(path));
-    }
-    let stripped = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
-        if !is_drive_absolute(&rest.replace('\\', "/")) {
-            return format!("file:{}", escape_uri_path(path));
-        }
-        rest.to_string()
-    } else {
-        path.to_string()
-    };
-    let slashed = escape_uri_path(&stripped.replace('\\', "/"));
-    if is_drive_absolute(&slashed) {
-        format!("file:///{slashed}")
-    } else if slashed.starts_with("//") {
-        format!("file://{slashed}")
-    } else {
-        format!("file:{slashed}")
-    }
-}
-
 fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -134,26 +84,8 @@ fn read_active_builds(root: &Path) -> ActiveBuilds {
     if !db.is_file() {
         return ActiveBuilds::NoBoard;
     }
-    let wal = PathBuf::from(format!("{}-wal", db.display()));
     let result = (|| -> rusqlite::Result<ActiveBuilds> {
-        let conn = if wal.exists() {
-            Connection::open_with_flags(
-                &db,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?
-        } else {
-            Connection::open_with_flags(
-                format!(
-                    "{}?immutable=1",
-                    sqlite_file_uri(&db.to_string_lossy(), cfg!(windows))
-                ),
-                OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | OpenFlags::SQLITE_OPEN_URI
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?
-        };
-        conn.busy_timeout(Duration::from_millis(1000))?;
-        conn.pragma_update(None, "query_only", true)?;
+        let conn = crate::board::open_read_only(&db)?;
         let mut stmt = conn.prepare(
             "SELECT branch, worktree_path FROM builds WHERE status NOT IN ('merged', 'aborted')",
         )?;
