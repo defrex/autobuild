@@ -2190,11 +2190,16 @@ fn ab_spawn_resume_precheck_honours_board_runner_overrides() {
 /// without dispatching), returning the supervisor log lines.
 #[cfg(target_os = "linux")]
 fn startup_cycle(root: &Path) -> Vec<String> {
+    startup_cycle_with(root, Config::load(root).unwrap())
+}
+
+#[cfg(target_os = "linux")]
+fn startup_cycle_with(root: &Path, config: Config) -> Vec<String> {
     use autobuild::supervisor::{SupervisorLogBuffer, SupervisorLogSink};
     use std::sync::Arc;
     let buffer = Arc::new(SupervisorLogBuffer::new(500));
     let sink = SupervisorLogSink::buffered(Arc::clone(&buffer), root.join("supervisor-test.log"));
-    let mut sup = Supervisor::with_log_sink(root.to_path_buf(), Config::load(root).unwrap(), sink);
+    let mut sup = Supervisor::with_log_sink(root.to_path_buf(), config, sink);
     sup.startup().unwrap();
     sup.shutdown_signal().trigger(CancelReason::Shutdown);
     sup.run().unwrap();
@@ -2222,45 +2227,234 @@ fn skill_upgrade_notices(root: &Path) -> (Vec<String>, usize) {
     (bodies, wakes)
 }
 
-/// #1666: a personal layout never gets the shared `#intake` upgrade notice, even with drifted
-/// committed `.agents/skills` that would trigger one in a shared checkout.
+/// `#general` notices for personal skills, and every Director wake (any reason).
 #[cfg(target_os = "linux")]
-#[test]
-fn startup_posts_no_shared_skill_upgrade_notice_for_a_personal_layout() {
-    let repo = TempDir::new().unwrap();
-    let root = repo.path().to_path_buf();
-    init_repo(&root, "base_branch = \"main-v2\"\n");
-    run_git(&root, &["rm", "-q", "autobuild.toml"]);
-    run_git(&root, &["commit", "-q", "-m", "personal"]);
-    fs::create_dir_all(root.join(".autobuild")).unwrap();
-    fs::write(
-        root.join(".autobuild/autobuild.toml"),
-        "base_branch = \"main-v2\"\n",
-    )
-    .unwrap();
-    autobuild::skills::install_default_skills(&autobuild::skills::SkillTree::shared(&root), false)
+fn local_skill_upgrade_notices(root: &Path) -> (Vec<String>, usize) {
+    let b = Board::open_and_init(&board_db_path(root)).unwrap();
+    let bodies = b
+        .read_messages(Some("general"), None, None, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.body.starts_with("Local skill upgrade available"))
+        .map(|m| m.body)
+        .collect();
+    let wakes = b.list_pending_wakes(Some("director")).unwrap().len();
+    (bodies, wakes)
+}
+
+#[cfg(target_os = "linux")]
+fn intake_posts(root: &Path) -> usize {
+    let b = Board::open_and_init(&board_db_path(root)).unwrap();
+    b.read_messages(Some("intake"), None, None, 100)
+        .unwrap()
+        .len()
+}
+
+/// A committed checkout switched to the personal layout (root primary removed, ignored
+/// `.autobuild/autobuild.toml` written), with a drifted committed `.agents/skills` baseline that
+/// would notify in a shared checkout, and freshly installed personal skills.
+#[cfg(target_os = "linux")]
+fn personal_checkout(root: &Path) {
+    init_repo(root, "base_branch = \"main-v2\"\n");
+    autobuild::skills::install_default_skills(&autobuild::skills::SkillTree::shared(root), false)
         .unwrap();
     fs::write(
         root.join(".agents/skills/.ab-pristine/ab-lead/SKILL.md"),
         "old lead\n",
     )
     .unwrap();
-    autobuild::skills::install_default_skills(
-        &autobuild::skills::SkillTree::personal(&root),
-        false,
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["rm", "-q", "autobuild.toml"]);
+    run_git(root, &["commit", "-q", "-m", "personal"]);
+    fs::create_dir_all(root.join(".autobuild")).unwrap();
+    fs::write(
+        root.join(".autobuild/autobuild.toml"),
+        "base_branch = \"main-v2\"\n",
     )
     .unwrap();
+    autobuild::skills::install_default_skills(&autobuild::skills::SkillTree::personal(root), false)
+        .unwrap();
     assert_eq!(
-        autobuild::config::resolve_layout(&root).kind,
+        autobuild::config::resolve_layout(root).kind,
         Some(autobuild::config::LayoutKind::Personal)
     );
+}
 
+/// #1667: a personal layout gets one local `#general` notice (no `#intake` post, no Director
+/// wake, no ticket), deduped across restarts and cleared once `ab skills upgrade` makes the
+/// personal skills current. The committed `.agents/skills` baseline is never consulted.
+#[cfg(target_os = "linux")]
+#[test]
+fn startup_posts_one_local_notice_for_a_personal_layout() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    personal_checkout(&root);
+
+    // Current personal baseline (despite the drifted shared one): nothing.
     let logs = startup_cycle(&root);
     assert!(
         !logs.iter().any(|l| l.contains("skill upgrade")),
         "{logs:?}"
     );
+    assert_eq!(local_skill_upgrade_notices(&root), (vec![], 0));
+
+    // Stale personal baseline: exactly one local notice.
+    fs::write(
+        root.join(".autobuild/skills/.ab-pristine/ab-lead/SKILL.md"),
+        "old lead\n",
+    )
+    .unwrap();
+    let logs = startup_cycle(&root);
+    assert!(
+        logs.iter().any(|l| l.starts_with(
+            "[ab up] personal skill upgrade pending (lead); run `ab skills upgrade`, then `ab skills upgrade --check`; posted #general notice #"
+        )),
+        "{logs:?}"
+    );
+    let (bodies, wakes) = local_skill_upgrade_notices(&root);
+    assert_eq!((bodies.len(), wakes), (1, 0), "{bodies:?}");
+    for needle in [
+        "`ab skills upgrade`",
+        "`ab skills upgrade --check`",
+        "no ticket, build, commit or PR",
+        "`lead` (baseline differs)",
+        ".autobuild/skills",
+    ] {
+        assert!(
+            bodies[0].contains(needle),
+            "lacks `{needle}`: {}",
+            bodies[0]
+        );
+    }
+    assert_eq!(intake_posts(&root), 0);
     assert_eq!(skill_upgrade_notices(&root), (vec![], 0));
+    let b = Board::open_and_init(&board_db_path(&root)).unwrap();
+    assert!(b.list_tickets(None).unwrap().is_empty());
+    assert!(b.list_builds(true).unwrap().is_empty());
+    drop(b);
+
+    // Restart: deduped.
+    let logs = startup_cycle(&root);
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with("[ab up] personal skill upgrade pending")
+                && l.contains("already notified")),
+        "{logs:?}"
+    );
+    assert_eq!(local_skill_upgrade_notices(&root).0.len(), 1);
+
+    // `ab skills upgrade` makes the personal skills current: the row clears.
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
+    let report = svc.skills_upgrade(&root).unwrap();
+    assert!(report.ok, "{report:#?}");
+    let logs = startup_cycle(&root);
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("cleared 1 personal skill upgrade notice")),
+        "{logs:?}"
+    );
+    let b = Board::open_and_init(&board_db_path(&root)).unwrap();
+    assert!(
+        b.skill_upgrade_notice_fingerprints(autobuild::board::skill_upgrade::NoticeScope::Personal)
+            .unwrap()
+            .is_empty()
+    );
+    drop(b);
+    assert_eq!(local_skill_upgrade_notices(&root), (bodies, 0));
+}
+
+/// #1667: personal and shared dedupe rows are separate namespaces. A shared row for the same
+/// embedded defaults does not suppress the personal notice, and each layout's clear keeps the
+/// other's row.
+#[cfg(target_os = "linux")]
+#[test]
+fn personal_and_shared_notice_dedupe_is_isolated() {
+    use autobuild::board::skill_upgrade::NoticeScope;
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    personal_checkout(&root);
+    fs::write(
+        root.join(".autobuild/skills/.ab-pristine/ab-lead/SKILL.md"),
+        "old lead\n",
+    )
+    .unwrap();
+    let personal_primary = root.join(".autobuild/autobuild.toml");
+    let parked = root.join(".autobuild/autobuild.toml.parked");
+    let to_shared = || {
+        fs::rename(&personal_primary, &parked).unwrap();
+        fs::write(root.join("autobuild.toml"), "base_branch = \"main-v2\"\n").unwrap();
+    };
+    let to_personal = || {
+        fs::remove_file(root.join("autobuild.toml")).unwrap();
+        fs::rename(&parked, &personal_primary).unwrap();
+    };
+
+    // Shared first: its `#intake` notice and row.
+    to_shared();
+    startup_cycle(&root);
+    assert_eq!(skill_upgrade_notices(&root).0.len(), 1);
+
+    // Personal still posts for the same embedded defaults.
+    to_personal();
+    startup_cycle(&root);
+    assert_eq!(local_skill_upgrade_notices(&root).0.len(), 1);
+    let fp = autobuild::skills::SkillDistribution::embedded().fingerprint();
+    let rows = |scope| {
+        Board::open_and_init(&board_db_path(&root))
+            .unwrap()
+            .skill_upgrade_notice_fingerprints(scope)
+            .unwrap()
+    };
+    assert_eq!(rows(NoticeScope::Shared), vec![fp.clone()]);
+    assert_eq!(rows(NoticeScope::Personal), vec![format!("personal:{fp}")]);
+
+    // Personal current: only the personal row clears.
+    let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
+    assert!(svc.skills_upgrade(&root).unwrap().ok);
+    drop(svc);
+    startup_cycle(&root);
+    assert!(rows(NoticeScope::Personal).is_empty());
+    assert_eq!(rows(NoticeScope::Shared), vec![fp.clone()]);
+
+    // Shared current: only the shared row clears.
+    fs::write(
+        root.join(".autobuild/skills/.ab-pristine/ab-lead/SKILL.md"),
+        "old lead\n",
+    )
+    .unwrap();
+    startup_cycle(&root);
+    assert_eq!(rows(NoticeScope::Personal).len(), 1);
+    to_shared();
+    autobuild::skills::install_default_skills(&autobuild::skills::SkillTree::shared(&root), true)
+        .unwrap();
+    startup_cycle(&root);
+    assert!(rows(NoticeScope::Shared).is_empty());
+    assert_eq!(rows(NoticeScope::Personal), vec![format!("personal:{fp}")]);
+}
+
+/// An unresolved dual-primary conflict pins no layout: startup skips detection for both trees
+/// and still succeeds.
+#[cfg(target_os = "linux")]
+#[test]
+fn startup_with_a_layout_conflict_posts_no_skill_upgrade_notice() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    personal_checkout(&root);
+    fs::write(
+        root.join(".autobuild/skills/.ab-pristine/ab-lead/SKILL.md"),
+        "old lead\n",
+    )
+    .unwrap();
+    let config = Config::load(&root).unwrap();
+    fs::write(root.join("autobuild.toml"), "base_branch = \"main-v2\"\n").unwrap();
+    assert_eq!(autobuild::config::resolve_layout(&root).kind, None);
+    let logs = startup_cycle_with(&root, config);
+    assert!(
+        !logs.iter().any(|l| l.contains("skill upgrade")),
+        "{logs:?}"
+    );
+    assert_eq!(skill_upgrade_notices(&root), (vec![], 0));
+    assert_eq!(local_skill_upgrade_notices(&root), (vec![], 0));
 }
 
 /// ADR 017 §4.1: `ab up` startup posts one `#intake` notice per embedded distribution when the
@@ -2340,7 +2534,11 @@ fn startup_posts_one_skill_upgrade_notice_and_dedupes_across_restarts() {
         "{logs:?}"
     );
     let b = Board::open_and_init(&board_db_path(&root)).unwrap();
-    assert!(b.skill_upgrade_notice_fingerprints().unwrap().is_empty());
+    assert!(
+        b.skill_upgrade_notice_fingerprints(autobuild::board::skill_upgrade::NoticeScope::Shared)
+            .unwrap()
+            .is_empty()
+    );
     drop(b);
 
     // Stale again: a new notice.

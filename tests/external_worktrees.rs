@@ -448,6 +448,123 @@ fn exercise_personal(from: From) {
     assert!(!repo.root.join("autobuild.toml").exists());
 }
 
+/// Every file under `dir` (relative path → bytes); empty when `dir` is missing.
+fn snapshot(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(dir: &Path, rel: &str, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for entry in rd {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let child = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if entry.file_type().unwrap().is_dir() {
+                walk(&entry.path(), &child, out);
+            } else {
+                out.insert(child, fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, "", &mut out);
+    out
+}
+
+/// A conflict in `ab-coder/SKILL.md` of `tree`: the baseline gets an older variant of one line and
+/// live a local edit of the same line.
+fn plant_coder_conflict(tree: &autobuild::skills::SkillTree) {
+    let embedded = autobuild::skills::default_skill_content("coder").unwrap();
+    let line = embedded
+        .lines()
+        .find(|l| l.trim().len() > 20 && embedded.matches(*l).count() == 1)
+        .unwrap();
+    let live = tree.live_dir().join("ab-coder/SKILL.md");
+    let pristine = tree
+        .root()
+        .join(tree.pristine_rel())
+        .join("ab-coder/SKILL.md");
+    fs::write(&pristine, embedded.replacen(line, "OLD VARIANT", 1)).unwrap();
+    fs::write(&live, embedded.replacen(line, "LOCAL EDIT", 1)).unwrap();
+}
+
+/// #1667 AC3: runtime cleanup (build worktree teardown and the shared evidence prune) never
+/// touches personal config, overrides, skills, baselines or pending personal evidence.
+#[test]
+fn runtime_cleanup_preserves_personal_data_and_pending_evidence() {
+    let repo = personal_repo();
+    let personal = autobuild::skills::SkillTree::personal(&repo.root);
+    autobuild::skills::install_default_skills(&personal, false).unwrap();
+    plant_coder_conflict(&personal);
+
+    // 1. A personal conflict, from inside a build worktree.
+    let wt = repo.start("drop");
+    let out = repo.ab(&wt, &["--json", "skills", "upgrade"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["layout"], "personal");
+    let personal_pending = repo.root.join(".autobuild/skills-upgrade/personal/pending");
+    assert_eq!(fs::read_dir(&personal_pending).unwrap().count(), 1);
+    let protected = [
+        ".autobuild/autobuild.toml",
+        ".autobuild/local.toml",
+        ".autobuild/skills",
+        ".autobuild/skills-upgrade/personal",
+    ];
+    let snap = |rel: &str| {
+        let p = repo.root.join(rel);
+        if p.is_dir() {
+            snapshot(&p)
+        } else {
+            std::iter::once((String::new(), fs::read(&p).unwrap())).collect()
+        }
+    };
+    let before: Vec<_> = protected.iter().map(|rel| snap(rel)).collect();
+
+    // 2. Normal teardown removes the build worktree.
+    assert_ok(
+        &repo.ab(&repo.root, &["build", "abort", "drop", "--reason", "test"]),
+        "ab build abort",
+    );
+    assert!(!wt.exists(), "aborted worktree removed");
+
+    // 3. A shared upgrade elsewhere prunes shared evidence for a vanished root.
+    let dist = autobuild::skills::SkillDistribution::embedded();
+    let gone = TempDir::new().unwrap();
+    let gone_tree = autobuild::skills::SkillTree::shared(gone.path());
+    autobuild::skills::install_default_skills(&gone_tree, false).unwrap();
+    plant_coder_conflict(&gone_tree);
+    let r = autobuild::skill_upgrade::upgrade(&gone_tree, &dist, &repo.root).unwrap();
+    assert!(!r.ok);
+    let shared_pending = repo.root.join(".autobuild/skills-upgrade/pending");
+    assert_eq!(fs::read_dir(&shared_pending).unwrap().count(), 1);
+    drop(gone);
+    let elsewhere = TempDir::new().unwrap();
+    let elsewhere_tree = autobuild::skills::SkillTree::shared(elsewhere.path());
+    autobuild::skill_upgrade::upgrade(&elsewhere_tree, &dist, &repo.root).unwrap();
+    assert_eq!(
+        fs::read_dir(&shared_pending).unwrap().count(),
+        0,
+        "the shared prune ran"
+    );
+
+    // 4. Personal state is byte-identical, and the conflict is still pending.
+    let after: Vec<_> = protected.iter().map(|rel| snap(rel)).collect();
+    assert_eq!(after, before);
+    let out = repo.ab(&repo.root, &["--json", "skills", "upgrade"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let coder = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["skill"] == "ab-coder")
+        .unwrap();
+    assert_eq!(coder["outcome"], "conflicted");
+    assert_eq!(coder["evidence"], "carried");
+}
+
 #[test]
 fn personal_layout_commands_work_from_inside_an_external_worktree_pinned() {
     exercise_personal(From::InsidePinned);

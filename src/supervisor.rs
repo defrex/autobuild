@@ -1006,18 +1006,14 @@ impl Supervisor {
         pass_done.store(true, Ordering::SeqCst);
         let _ = watcher.join();
         // Skill-upgrade detection (ADR 017 §4.1), after the finalizer pass so an upgrade build
-        // that just landed is not reported as pending. Never fatal.
-        // Shared layouts only: personal upgrades get a local notice (#1667), never a shared
-        // `#intake` notice about a stale `.agents/skills`.
-        if self
-            .layout
-            .as_ref()
-            .is_some_and(|l| l.kind() == crate::config::LayoutKind::Shared)
-        {
+        // that just landed is not reported as pending. Never fatal. The pinned layout picks the
+        // tree and scope: shared posts the `#intake` notice, personal a local `#general` notice
+        // (#1667). An unresolved dual-primary conflict (no pinned layout) skips detection.
+        if let Some(layout) = self.layout.as_ref() {
             let outcome = skill_upgrade_notice::notify_skill_upgrade_if_pending(
                 &mut board,
                 &encoded,
-                &self.repo_root,
+                layout,
                 &crate::skills::SkillDistribution::embedded(),
                 env!("CARGO_PKG_VERSION"),
             );

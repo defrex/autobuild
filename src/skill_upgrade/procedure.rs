@@ -1,8 +1,10 @@
-//! Text that drives a skill-upgrade build (ADR 017 §4): the `#intake` notice `ab up` posts and
-//! the ticket body `ab skills upgrade --ticket-body` prints.
+//! Text that drives a skill upgrade (ADR 017 §4): for shared skills, the `#intake` notice
+//! `ab up` posts and the ticket body `ab skills upgrade --ticket-body` prints; for personal skills
+//! (ADR 023, docs/design/setup.md §3), the local `#general` notice and the local procedure that
+//! `--ticket-body` explains before exiting unsuccessfully.
 //!
-//! Both ship in the binary rather than only in the role skills because the live skills are, by
-//! definition, the pre-upgrade ones: the first upgrade must work for a Director, Lead,
+//! All of it ships in the binary rather than only in the role skills because the live skills are,
+//! by definition, the pre-upgrade ones: the first upgrade must work for a Director, Lead,
 //! `reconciler` and `code-reviewer` whose vendored skills say nothing about skill upgrades.
 
 use std::path::Path;
@@ -11,7 +13,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use super::{RoleDrift, pending_upgrade};
-use crate::skills::SkillDistribution;
+use crate::skills::{SkillDistribution, SkillTree};
 
 /// The ticket-body template; `{{VERSION}}`, `{{FINGERPRINT}}` and `{{ROLES}}` are filled in by
 /// [`render_upgrade_ticket_body`]. The canonical skill sections summarize it.
@@ -19,6 +21,19 @@ pub const UPGRADE_PROCEDURE_TEMPLATE: &str = include_str!("upgrade_procedure.md"
 
 /// Opening line of every notice (the Director skill names it).
 pub const NOTICE_HEADLINE: &str = "Autobuild skill upgrade available";
+
+/// The local procedure for personal skills; `{{VERSION}}`, `{{FINGERPRINT}}`, `{{ROLES}}` and
+/// `{{SKILLS_DIR}}` are filled in by [`render_personal_procedure`].
+pub const PERSONAL_PROCEDURE_TEMPLATE: &str = include_str!("personal_procedure.md");
+
+/// Opening line of the personal (local) notice. It deliberately does not start with
+/// [`NOTICE_HEADLINE`]: a pre-upgrade Director skill maps that prefix to "file the upgrade
+/// ticket", which personal skills must never get.
+pub const LOCAL_NOTICE_HEADLINE: &str = "Local skill upgrade available";
+
+/// First line of the error `ab skills upgrade --ticket-body` exits with in a personal layout.
+pub const PERSONAL_TICKET_BODY_REFUSAL: &str =
+    "`ab skills upgrade --ticket-body` is for shared setups; personal skills upgrade locally:";
 
 /// `Upgrade Autobuild skills to <version>`.
 pub fn upgrade_ticket_title(version: &str) -> String {
@@ -54,14 +69,14 @@ pub struct UpgradeTicketBody {
     pub body: String,
 }
 
-/// Detects drift under `root` (read-only, fails closed on path faults) and renders the ticket
+/// Detects drift in `tree` (read-only, fails closed on path faults) and renders the ticket
 /// body for upgrading it to `dist`.
 pub fn upgrade_ticket_body(
-    root: &Path,
+    tree: &SkillTree,
     dist: &SkillDistribution,
     version: &str,
 ) -> Result<UpgradeTicketBody> {
-    let roles = pending_upgrade(root, dist)?;
+    let roles = pending_upgrade(tree, dist)?;
     let fingerprint = dist.fingerprint();
     let body = render_upgrade_ticket_body(version, &fingerprint, &roles);
     Ok(UpgradeTicketBody {
@@ -92,6 +107,59 @@ Director, do this (no user approval needed; merge gates and review still apply):
 3. Start its build under your normal queue judgment (`normal` priority).
    You may park it with `--status icebox`; this notice is not reposted for the same embedded defaults.
 4. Briefing: add an `FYI` only if the Lead's merge request says `reconciler` resolved conflicts (name the roles, link the build)."
+    )
+}
+
+/// The local upgrade procedure for a personal skills directory (`skills_dir`, absolute).
+pub fn render_personal_procedure(
+    version: &str,
+    fingerprint: &str,
+    drift: &[RoleDrift],
+    skills_dir: &Path,
+) -> String {
+    PERSONAL_PROCEDURE_TEMPLATE
+        .replace("{{VERSION}}", version)
+        .replace("{{FINGERPRINT}}", fingerprint)
+        .replace("{{ROLES}}", &format_roles(drift))
+        .replace("{{SKILLS_DIR}}", &skills_dir.display().to_string())
+}
+
+/// The `ab skills upgrade --ticket-body` error message in a personal layout: the refusal line,
+/// then the whole local procedure.
+pub fn personal_ticket_body_refusal(
+    version: &str,
+    fingerprint: &str,
+    drift: &[RoleDrift],
+    skills_dir: &Path,
+) -> String {
+    format!(
+        "{PERSONAL_TICKET_BODY_REFUSAL}\n\n{}",
+        render_personal_procedure(version, fingerprint, drift, skills_dir)
+    )
+}
+
+/// The short local notice `ab up` posts to `#general` when personal skills drift. It wakes no one
+/// and asks for no ticket; the full procedure is behind `ab skills upgrade --ticket-body`.
+pub fn personal_notice_body(
+    version: &str,
+    fingerprint: &str,
+    drift: &[RoleDrift],
+    skills_dir: &Path,
+) -> String {
+    let roles = format_roles(drift);
+    let dir = skills_dir.display();
+    format!(
+        "{LOCAL_NOTICE_HEADLINE}: `ab` {version} ships default skills (fingerprint `{fingerprint}`) that differ from the baseline of your personal skills in `{dir}`.
+Affected skills: {roles}.
+Your skills keep loading unchanged until you upgrade them.
+
+Upgrade them locally, from the main checkout or any build worktree:
+1. `ab skills upgrade` (merges the new defaults; resolve any `conflicted` file and rerun it)
+2. `ab skills upgrade --check`
+
+Personal skills are Git-ignored, so no ticket, build, commit or PR is needed or possible.
+Director: take no action unless the user asks; then help in the main checkout.
+For the full local procedure, including how to resolve conflicts, run `ab skills upgrade --ticket-body` (it prints the steps and exits unsuccessfully in a personal setup)."
     )
 }
 
@@ -204,6 +272,73 @@ mod tests {
         // The `--json` report has no `artifacts_dir` key; name only real fields.
         assert!(!body.contains("artifacts_dir"));
         assert_repo_agnostic(&body);
+    }
+
+    #[test]
+    fn personal_procedure_is_local_and_complete() {
+        let dir = std::path::Path::new("/repo/.autobuild/skills");
+        let body = render_personal_procedure("2.1.0", FP, &drift(), dir);
+        assert!(!body.contains("{{"), "unfilled placeholder:\n{body}");
+        for needle in [
+            "`ab` 2.1.0",
+            FP,
+            "`director` (baseline differs), `tester` (no baseline)",
+            "`/repo/.autobuild/skills`",
+            "Ignored files cannot ship through a build",
+            "no automatic edit and files no ticket, build, commit or PR",
+            "from the main checkout or any build worktree",
+            "Run `ab skills upgrade`",
+            "Run `ab skills upgrade --check`",
+            "change text only inside its conflict hunks",
+            "only inside a conflict hunk gives no such exemption",
+            "compare `local` with `incoming` directly",
+            "copy `incoming` to `pristine_path`",
+            "advances the baseline",
+            "Ask the Director (or any agent) for help with conflicts",
+            "Never hand-edit or delete records under `.autobuild/skills-upgrade/`",
+            "before deleting `.autobuild/`",
+        ] {
+            assert!(body.contains(needle), "procedure lacks `{needle}`:\n{body}");
+        }
+        // `.autobuild/skills/` is ignored: it has no history to consult.
+        assert!(!body.contains("git log"), "{body}");
+        // No shared-build vocabulary.
+        for shared in ["## Lead procedure", "ab verify", "reconciler", "ab ticket"] {
+            assert!(!body.contains(shared), "`{shared}` in:\n{body}");
+        }
+        let refusal = personal_ticket_body_refusal("2.1.0", FP, &drift(), dir);
+        assert!(refusal.starts_with(PERSONAL_TICKET_BODY_REFUSAL));
+        assert!(refusal.ends_with(&body));
+        assert_repo_agnostic(&body.replace("/repo/", ""));
+    }
+
+    #[test]
+    fn personal_notice_is_short_and_never_asks_for_a_ticket() {
+        let dir = std::path::Path::new("/repo/.autobuild/skills");
+        let body = personal_notice_body("2.1.0", FP, &drift(), dir);
+        assert!(body.starts_with(LOCAL_NOTICE_HEADLINE), "{body}");
+        assert!(!body.starts_with(NOTICE_HEADLINE), "{body}");
+        for needle in [
+            "`ab` 2.1.0",
+            FP,
+            "`/repo/.autobuild/skills`",
+            "`director` (baseline differs), `tester` (no baseline)",
+            "`ab skills upgrade`",
+            "`ab skills upgrade --check`",
+            "no ticket, build, commit or PR",
+            "Director: take no action unless the user asks",
+            "ab skills upgrade --ticket-body",
+        ] {
+            assert!(body.contains(needle), "notice lacks `{needle}`:\n{body}");
+        }
+        for never in [
+            "ab ticket create",
+            "ab ticket update",
+            "--status ready",
+            "@lead",
+        ] {
+            assert!(!body.contains(never), "`{never}` in:\n{body}");
+        }
     }
 
     #[test]

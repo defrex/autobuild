@@ -290,7 +290,7 @@ fn refusals_for_symlinked_skills_tree_and_malformed_evidence() {
     let root = fs::canonicalize(tmp.path()).unwrap();
     let outside = TempDir::new().unwrap();
     // A shared primary: without one (and with no shared skills behind the link) the checkout
-    // resolves fresh/personal, which refuses `ab skills upgrade` before probing `.agents`.
+    // resolves fresh/personal, whose upgrades target `.autobuild/skills` and never probe `.agents`.
     fs::write(root.join("autobuild.toml"), "base_branch = \"main\"\n").unwrap();
     fs::create_dir_all(root.join(".agents")).unwrap();
     symlink(outside.path(), root.join(".agents/skills")).unwrap();
@@ -690,15 +690,18 @@ fn guide_is_rejected_as_a_specialist_role() {
     assert!(!out.status.success());
 }
 
-/// #1666 interim guard: the shared upgrade procedure never runs against a personal checkout
-/// (it would write `.agents/skills` and `.claude` links); personal upgrades land in #1667.
-#[test]
-fn personal_layout_refuses_upgrade_check_and_ticket_body_without_writes() {
+const P_LIVE: &str = ".autobuild/skills/ab-coder/SKILL.md";
+const P_PRISTINE: &str = ".autobuild/skills/.ab-pristine/ab-coder/SKILL.md";
+const PERSONAL_PRIMARY: &str = ".autobuild/autobuild.toml";
+
+/// A committed checkout with a personal primary (a `claude` role and a `.claude` dir, so a shared
+/// run would sync links) and installed personal skills.
+fn personal_repo() -> (TempDir, PathBuf) {
     let tmp = temp_repo();
     let root = fs::canonicalize(tmp.path()).unwrap();
     fs::create_dir_all(root.join(".autobuild")).unwrap();
     fs::write(
-        root.join(".autobuild/autobuild.toml"),
+        root.join(PERSONAL_PRIMARY),
         "base_branch = \"main\"\n[roles.default]\nrunner = \"claude\"\n",
     )
     .unwrap();
@@ -708,29 +711,322 @@ fn personal_layout_refuses_upgrade_check_and_ticket_body_without_writes() {
         false,
     )
     .unwrap();
-    // A drifted baseline: the shared procedure would have something to upgrade.
+    (tmp, root)
+}
+
+fn git_status(dir: &Path) -> String {
+    let out = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn coder_file(report: &serde_json::Value) -> serde_json::Value {
+    report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["skill"] == "ab-coder")
+        .unwrap()
+        .clone()
+}
+
+/// #1667 AC1: personal `ab skills upgrade` / `--check` always target the main checkout's
+/// `.autobuild/skills`, from the main checkout or a build worktree, keep evidence in the personal
+/// store, never touch `.agents` / `.claude/skills` or the worktree, and leave Git clean.
+#[test]
+fn personal_upgrade_and_check_target_the_main_personal_tree_from_checkout_and_worktree() {
+    let (_tmp, root) = personal_repo();
+    let outside = TempDir::new().unwrap();
+    let wt = fs::canonicalize(outside.path()).unwrap().join("build");
+    git(
+        &root,
+        &["worktree", "add", "-q", "-b", "build", wt.to_str().unwrap()],
+    );
+    let wt_before = tree(&wt);
+    let skills_dir = root.join(".autobuild/skills");
+    let coder = Coder::new();
+
+    for cwd in [&wt, &root] {
+        let what = cwd.display().to_string();
+        // Conflict: the user edited the line upstream changed.
+        fs::write(
+            root.join(P_PRISTINE),
+            coder.with(&[(coder.conflict_line, "OLD VARIANT")]),
+        )
+        .unwrap();
+        fs::write(
+            root.join(P_LIVE),
+            coder.with(&[(coder.conflict_line, "LOCAL")]),
+        )
+        .unwrap();
+        let out = ab(&root, cwd, &["--json", "skills", "upgrade"]);
+        assert_eq!(out.status.code(), Some(1), "{what}: {}", stderr(&out));
+        let report = json(&out);
+        assert_eq!(report["layout"], "personal", "{what}");
+        assert_eq!(report["skills_dir"], skills_dir.display().to_string());
+        let f = coder_file(&report);
+        assert_eq!(f["outcome"], "conflicted", "{what}");
+        assert_eq!(f["live_path"], root.join(P_LIVE).display().to_string());
+        assert_eq!(
+            f["pristine_path"],
+            root.join(P_PRISTINE).display().to_string()
+        );
+        let personal_store = root.join(".autobuild/skills-upgrade/personal");
+        assert!(
+            f["conflict"]["conflict"]
+                .as_str()
+                .unwrap()
+                .starts_with(personal_store.join("artifacts").to_str().unwrap()),
+            "{f}"
+        );
+        assert_eq!(
+            fs::read_dir(personal_store.join("pending"))
+                .unwrap()
+                .count(),
+            1
+        );
+        // Other skills are current; untouched files keep their bytes.
+        assert_eq!(
+            fs::read_to_string(root.join(P_LIVE)).unwrap(),
+            coder.with(&[(coder.conflict_line, "LOCAL")])
+        );
+
+        // `--check` fails from either cwd while unresolved.
+        for check_cwd in [&wt, &root] {
+            let out = ab(
+                &root,
+                check_cwd,
+                &["--json", "skills", "upgrade", "--check"],
+            );
+            assert_eq!(out.status.code(), Some(1), "{what}");
+            assert_eq!(json(&out)["layout"], "personal");
+        }
+        // Human output names the layout and the skills directory.
+        let out = ab(&root, cwd, &["skills", "upgrade", "--check"]);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(&format!(
+                "layout: personal (skills: {})",
+                skills_dir.display()
+            )),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+
+        // Untouched rerun: still conflicted, evidence carried.
+        let out = ab(&root, cwd, &["--json", "skills", "upgrade"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(coder_file(&json(&out))["evidence"], "carried");
+
+        // Resolve inside the hunk and rerun: resolution completion retires the evidence.
+        fs::write(
+            root.join(P_LIVE),
+            coder.with(&[(coder.conflict_line, "RESOLVED")]),
+        )
+        .unwrap();
+        let out = ab(&root, cwd, &["--json", "skills", "upgrade"]);
+        assert!(out.status.success(), "{what}: {}", stderr(&out));
+        let f = coder_file(&json(&out));
+        assert_eq!(f["outcome"], "adopted");
+        assert_eq!(f["evidence"], "retired");
+        assert_eq!(
+            fs::read_to_string(root.join(P_PRISTINE)).unwrap(),
+            coder.embedded()
+        );
+        for check_cwd in [&wt, &root] {
+            assert!(
+                ab(&root, check_cwd, &["skills", "upgrade", "--check"])
+                    .status
+                    .success(),
+                "{what}"
+            );
+        }
+
+        // Customized merge: a clean edit survives a non-overlapping upstream change.
+        fs::write(
+            root.join(P_PRISTINE),
+            coder.with(&[(coder.conflict_line, "OLD VARIANT")]),
+        )
+        .unwrap();
+        fs::write(
+            root.join(P_LIVE),
+            coder.with(&[
+                (coder.conflict_line, "OLD VARIANT"),
+                (coder.clean_line, "MY EDIT"),
+            ]),
+        )
+        .unwrap();
+        let out = ab(&root, cwd, &["--json", "skills", "upgrade"]);
+        assert!(out.status.success(), "{what}: {}", stderr(&out));
+        assert_eq!(coder_file(&json(&out))["outcome"], "merged");
+        assert_eq!(
+            fs::read_to_string(root.join(P_LIVE)).unwrap(),
+            coder.with(&[(coder.clean_line, "MY EDIT")])
+        );
+
+        // Nothing shared, nothing in Git, nothing in the worktree.
+        assert!(!root.join(".agents").exists(), "{what}");
+        assert!(!root.join(".claude/skills").exists(), "{what}");
+        assert!(!root.join(".autobuild/skills-upgrade/pending").exists());
+        assert!(!root.join(".autobuild/artifacts/skills-upgrade").exists());
+        assert_eq!(git_status(&root), "", "{what}");
+        assert_eq!(git_status(&wt), "", "{what}");
+        assert_eq!(tree(&wt), wt_before, "{what}");
+    }
+}
+
+/// #1667 AC2: personal `--ticket-body` explains the local procedure on stderr and exits 1 with
+/// empty stdout (so `--body "$(…)"` gets nothing), in both output modes, writing nothing.
+#[test]
+fn personal_ticket_body_explains_local_procedure_and_exits_nonzero() {
+    let (_tmp, root) = personal_repo();
     fs::write(
         root.join(".autobuild/skills/.ab-pristine/ab-lead/SKILL.md"),
         "old lead\n",
     )
     .unwrap();
-    let skills_before = tree(&root.join(".autobuild/skills"));
-
+    let before = tree(&root);
+    let skills_dir = root.join(".autobuild/skills").display().to_string();
     for args in [
-        &["skills", "upgrade"][..],
-        &["skills", "upgrade", "--check"][..],
         &["skills", "upgrade", "--ticket-body"][..],
+        &["--json", "skills", "upgrade", "--ticket-body"][..],
     ] {
         let out = ab(&root, &root, args);
-        assert!(!out.status.success(), "{args:?}");
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {:?}", out.stdout);
         let err = stderr(&out);
-        assert!(
-            err.contains("does not support the personal layout yet")
-                && err.contains(&root.join(".autobuild/skills").display().to_string()),
-            "{args:?}: {err}"
-        );
-        assert!(!root.join(".agents").exists(), "{args:?}");
-        assert!(!root.join(".claude/skills").exists(), "{args:?}");
-        assert_eq!(tree(&root.join(".autobuild/skills")), skills_before);
+        for needle in [
+            "`ab skills upgrade --ticket-body` is for shared setups; personal skills upgrade locally:",
+            "Run `ab skills upgrade`",
+            "Run `ab skills upgrade --check`",
+            "no automatic edit and files no ticket, build, commit or PR",
+            "`lead` (baseline differs)",
+            skills_dir.as_str(),
+        ] {
+            assert!(err.contains(needle), "{args:?} lacks `{needle}`: {err}");
+        }
+        assert!(!err.contains("git log"), "{err}");
+        assert!(!err.contains("## Lead procedure"), "{err}");
+        assert_eq!(tree(&root), before, "{args:?}");
     }
+    // The service fails the same way.
+    let svc = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
+    let err = svc.skills_ticket_body(&root).unwrap_err();
+    assert!(format!("{err:#}").contains("personal skills upgrade locally"));
+}
+
+/// #1667: personal `--ticket-body` runs the same fail-closed detection first, so a path fault
+/// is the error (exit 1, empty stdout) rather than the local procedure.
+#[cfg(unix)]
+#[test]
+fn personal_ticket_body_fails_closed_on_path_faults() {
+    use std::os::unix::fs::symlink;
+    let (_tmp, root) = personal_repo();
+    let outside = TempDir::new().unwrap();
+    let moved = outside.path().join("skills");
+    fs::rename(root.join(".autobuild/skills"), &moved).unwrap();
+    symlink(&moved, root.join(".autobuild/skills")).unwrap();
+    for args in [
+        &["skills", "upgrade", "--ticket-body"][..],
+        &["--json", "skills", "upgrade", "--ticket-body"][..],
+    ] {
+        let out = ab(&root, &root, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = stderr(&out);
+        assert!(err.contains(".autobuild/skills"), "{err}");
+        assert!(!err.contains("personal skills upgrade locally"), "{err}");
+    }
+    // Upgrade refuses and `--check` reports the unsafe path, never writing through the link.
+    let before = tree(&moved);
+    let out = ab(&root, &root, &["skills", "upgrade"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("refusing"), "{}", stderr(&out));
+    let out = ab(&root, &root, &["--json", "skills", "upgrade", "--check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        json(&out)["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["rule"] == "unsafe_path")
+    );
+    assert_eq!(tree(&moved), before);
+}
+
+/// #1667: shared and personal evidence for the same main checkout never mix. A pending shared
+/// record survives a personal conflict byte for byte, and the shared `--check` result is
+/// unchanged.
+#[test]
+fn shared_and_personal_evidence_stay_separate() {
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    assert!(ab(&root, &root, &["init"]).status.success());
+    assert!(root.join("autobuild.toml").exists(), "fresh init is shared");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "ab init"]);
+    let coder = Coder::new();
+    fs::write(
+        root.join(PRISTINE),
+        coder.with(&[(coder.conflict_line, "OLD VARIANT")]),
+    )
+    .unwrap();
+    fs::write(
+        root.join(LIVE),
+        coder.with(&[(coder.conflict_line, "SHARED")]),
+    )
+    .unwrap();
+    assert_eq!(
+        ab(&root, &root, &["skills", "upgrade"]).status.code(),
+        Some(1)
+    );
+    let shared_pending = root.join(".autobuild/skills-upgrade/pending");
+    let shared_before = tree(&shared_pending);
+    assert_eq!(shared_before.len(), 1);
+    let check_before = json(&ab(
+        &root,
+        &root,
+        &["--json", "skills", "upgrade", "--check"],
+    ));
+    assert_eq!(check_before["ok"], false);
+
+    // Switch to personal (rename the primary) and conflict there too.
+    fs::rename(root.join("autobuild.toml"), root.join(PERSONAL_PRIMARY)).unwrap();
+    autobuild::skills::install_default_skills(
+        &autobuild::skills::SkillTree::personal(&root),
+        false,
+    )
+    .unwrap();
+    fs::write(
+        root.join(P_PRISTINE),
+        coder.with(&[(coder.conflict_line, "OLD VARIANT")]),
+    )
+    .unwrap();
+    fs::write(
+        root.join(P_LIVE),
+        coder.with(&[(coder.conflict_line, "PERSONAL")]),
+    )
+    .unwrap();
+    let out = ab(&root, &root, &["--json", "skills", "upgrade"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(coder_file(&json(&out))["outcome"], "conflicted");
+    assert_eq!(
+        fs::read_dir(root.join(".autobuild/skills-upgrade/personal/pending"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(tree(&shared_pending), shared_before);
+
+    // Back to shared: its record and `--check` result are unchanged.
+    fs::rename(root.join(PERSONAL_PRIMARY), root.join("autobuild.toml")).unwrap();
+    assert_eq!(tree(&shared_pending), shared_before);
+    let check_after = json(&ab(
+        &root,
+        &root,
+        &["--json", "skills", "upgrade", "--check"],
+    ));
+    assert_eq!(check_after, check_before);
 }

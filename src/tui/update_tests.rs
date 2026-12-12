@@ -393,6 +393,16 @@ fn upgrade_ticket_title_and_body_text() {
     for pm in ["npm", "bun", "brew", "cargo", "pnpm"] {
         assert!(!body.contains(pm), "{pm}");
     }
+    // Layout-independent (#1667): the binary update ticket names no skill tree or skill command;
+    // the Lead skill decides per layout whether skills are upgraded in the build.
+    for layout_specific in [
+        ".agents/skills",
+        ".autobuild/skills",
+        "skills upgrade",
+        "personal",
+    ] {
+        assert!(!body.contains(layout_specific), "{layout_specific}");
+    }
 }
 
 // ---- 6. draft flag ----------------------------------------------------------------------------

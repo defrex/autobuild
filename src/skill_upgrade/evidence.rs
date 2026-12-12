@@ -1,8 +1,11 @@
 //! Retained merge evidence: the pending record, its fail-closed loader, artifact validation and
 //! the per-entry validation `V` (ADR 017 §4.5 "unchanged clean regions"; runtime.md).
 //!
-//! One record file per root lives at `<state_root>/.autobuild/skills-upgrade/pending/
-//! <record_id>.json`. It holds exactly one entry per `(skill, file)`. A malformed, unreadable or
+//! Each layout has its own [`EvidenceStore`] under `<state_root>` (the main checkout): shared
+//! records live in `.autobuild/skills-upgrade/pending/` with artifacts under
+//! `.autobuild/artifacts/skills-upgrade/` (unchanged since ADR 017), personal ones in
+//! `.autobuild/skills-upgrade/personal/{pending,artifacts}/` (ADR 023, #1667). One record file per
+//! root and store holds exactly one entry per `(skill, file)`. A malformed, unreadable or
 //! ambiguous record, or a scan error, is an [`EvidenceFault`]; it is never treated as "no
 //! evidence".
 
@@ -14,17 +17,47 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::merge::{Mismatch, Pattern, parse_merged};
+use crate::config::LayoutKind;
 use crate::skill_fs::{self, Node, PathFault};
 
-pub(crate) const ARTIFACTS_REL: &str = ".autobuild/artifacts/skills-upgrade";
-pub(crate) const PENDING_REL: &str = ".autobuild/skills-upgrade/pending";
-
-pub(crate) fn artifacts_dir(state_root: &Path) -> PathBuf {
-    skill_fs::display_path(state_root, ARTIFACTS_REL)
+/// Where one layout's retained merge evidence and run artifacts live, relative to the main
+/// checkout. Shared and personal records for the same root never share a directory, so neither
+/// can claim (or collide with) the other's record, and the shared paths stay byte-compatible with
+/// older binaries, which scan only `.autobuild/skills-upgrade/pending/*.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EvidenceStore {
+    pub pending_rel: &'static str,
+    pub artifacts_rel: &'static str,
 }
 
-pub(crate) fn pending_dir(state_root: &Path) -> PathBuf {
-    skill_fs::display_path(state_root, PENDING_REL)
+impl EvidenceStore {
+    /// The shared store (ADR 017). Run logs here are disposable once no record names them.
+    pub(crate) const SHARED: Self = Self {
+        pending_rel: ".autobuild/skills-upgrade/pending",
+        artifacts_rel: ".autobuild/artifacts/skills-upgrade",
+    };
+
+    /// The personal store: everything under `.autobuild/skills-upgrade/personal/`, outside the
+    /// disposable `.autobuild/artifacts/`.
+    pub(crate) const PERSONAL: Self = Self {
+        pending_rel: ".autobuild/skills-upgrade/personal/pending",
+        artifacts_rel: ".autobuild/skills-upgrade/personal/artifacts",
+    };
+
+    pub(crate) fn of(kind: LayoutKind) -> Self {
+        match kind {
+            LayoutKind::Shared => Self::SHARED,
+            LayoutKind::Personal => Self::PERSONAL,
+        }
+    }
+
+    pub(crate) fn artifacts_dir(&self, state_root: &Path) -> PathBuf {
+        skill_fs::display_path(state_root, self.artifacts_rel)
+    }
+
+    pub(crate) fn pending_dir(&self, state_root: &Path) -> PathBuf {
+        skill_fs::display_path(state_root, self.pending_rel)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,7 +223,12 @@ fn valid_file_rel(file: &str) -> bool {
             .all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains('\\'))
 }
 
-fn validate_record(record: &Record, path: &Path, state_root: &Path) -> Result<(), EvidenceFault> {
+fn validate_record(
+    store: EvidenceStore,
+    record: &Record,
+    path: &Path,
+    state_root: &Path,
+) -> Result<(), EvidenceFault> {
     let malformed = |detail: String| fault("malformed", path, detail);
     if record.version != 1 {
         return Err(malformed(format!("unsupported version {}", record.version)));
@@ -205,7 +243,7 @@ fn validate_record(record: &Record, path: &Path, state_root: &Path) -> Result<()
     if !record.root.is_absolute() {
         return Err(malformed("root is not absolute".to_string()));
     }
-    let artifacts = artifacts_dir(state_root);
+    let artifacts = store.artifacts_dir(state_root);
     let mut seen = std::collections::BTreeSet::new();
     for entry in &record.entries {
         if !entry.skill.starts_with("ab-") || entry.skill.len() <= 3 || entry.skill.contains('/') {
@@ -243,13 +281,17 @@ fn validate_record(record: &Record, path: &Path, state_root: &Path) -> Result<()
     Ok(())
 }
 
-/// Reads and validates every `*.json` record under `pending/` (fail closed), returning this
-/// root's record (by canonical `root`) and all others. `None` only when `pending/` (or an
-/// ancestor) does not exist.
-pub(crate) fn load_all(state_root: &Path, root: &Path) -> Result<PendingSet, EvidenceFault> {
-    let dir = pending_dir(state_root);
-    // Every component of `.autobuild/skills-upgrade/pending` must be a real dir or absent.
-    match skill_fs::probe_dir(state_root, PENDING_REL) {
+/// Reads and validates every `*.json` record in `store`'s pending directory (fail closed),
+/// returning this root's record (by canonical `root`) and all others. Empty only when the pending
+/// directory (or an ancestor) does not exist.
+pub(crate) fn load_all(
+    store: EvidenceStore,
+    state_root: &Path,
+    root: &Path,
+) -> Result<PendingSet, EvidenceFault> {
+    let dir = store.pending_dir(state_root);
+    // Every component of the pending directory must be a real dir or absent.
+    match skill_fs::probe_dir(state_root, store.pending_rel) {
         Ok(skill_fs::DirNode::Absent) => return Ok(PendingSet::default()),
         Ok(skill_fs::DirNode::Dir) => {}
         Err(f) => return Err(fault("unreadable", &dir, f.to_string())),
@@ -272,7 +314,7 @@ pub(crate) fn load_all(state_root: &Path, root: &Path) -> Result<PendingSet, Evi
     let mut set = PendingSet::default();
     for name in paths {
         let path = dir.join(&name);
-        let rel = format!("{PENDING_REL}/{name}");
+        let rel = format!("{}/{name}", store.pending_rel);
         let bytes = match skill_fs::probe(state_root, &rel) {
             Ok(Node::File(bytes)) => bytes,
             Ok(Node::Absent) => return Err(fault("unreadable", &path, "disappeared")),
@@ -280,7 +322,7 @@ pub(crate) fn load_all(state_root: &Path, root: &Path) -> Result<PendingSet, Evi
         };
         let record: Record =
             serde_json::from_slice(&bytes).map_err(|e| fault("malformed", &path, e.to_string()))?;
-        validate_record(&record, &path, state_root)?;
+        validate_record(store, &record, &path, state_root)?;
         let loaded = Loaded { record, path };
         if loaded.record.root == root {
             if let Some(prev) = &set.mine {
@@ -304,8 +346,12 @@ pub(crate) fn load_all(state_root: &Path, root: &Path) -> Result<PendingSet, Evi
 }
 
 /// Atomically (re)writes `record` as `pending/<record_id>.json`.
-pub(crate) fn write_record(state_root: &Path, record: &Record) -> std::io::Result<()> {
-    let dir = pending_dir(state_root);
+pub(crate) fn write_record(
+    store: EvidenceStore,
+    state_root: &Path,
+    record: &Record,
+) -> std::io::Result<()> {
+    let dir = store.pending_dir(state_root);
     fs::create_dir_all(&dir)?;
     let mut bytes = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
     bytes.push(b'\n');
@@ -317,8 +363,14 @@ pub(crate) fn write_record(state_root: &Path, record: &Record) -> std::io::Resul
     Ok(())
 }
 
-pub(crate) fn delete_record(state_root: &Path, record_id: &str) -> std::io::Result<()> {
-    let path = pending_dir(state_root).join(format!("{record_id}.json"));
+pub(crate) fn delete_record(
+    store: EvidenceStore,
+    state_root: &Path,
+    record_id: &str,
+) -> std::io::Result<()> {
+    let path = store
+        .pending_dir(state_root)
+        .join(format!("{record_id}.json"));
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -340,8 +392,12 @@ fn artifact_rel(state_root: &Path, path: &Path) -> Option<String> {
 }
 
 /// Reads one artifact with no-follow, regular-file-only semantics.
-pub(crate) fn read_artifact(state_root: &Path, path: &Path) -> Result<Vec<u8>, String> {
-    if !skill_fs::is_contained(path, &artifacts_dir(state_root)) {
+pub(crate) fn read_artifact(
+    store: EvidenceStore,
+    state_root: &Path,
+    path: &Path,
+) -> Result<Vec<u8>, String> {
+    if !skill_fs::is_contained(path, &store.artifacts_dir(state_root)) {
         return Err("not under the skills-upgrade artifact directory".to_string());
     }
     let Some(rel) = artifact_rel(state_root, path) else {
@@ -374,11 +430,12 @@ pub(crate) struct Artifacts {
 /// `A(entry)`: reads every artifact the entry names (no symlinks, regular files only) and parses
 /// `merged` at its `marker_size`. Returns every failing path, not just the first.
 pub(crate) fn validate_artifacts(
+    store: EvidenceStore,
     state_root: &Path,
     entry: &Entry,
 ) -> Result<Artifacts, Vec<(PathBuf, String)>> {
     let mut failures = Vec::new();
-    let mut read = |path: &Path| match read_artifact(state_root, path) {
+    let mut read = |path: &Path| match read_artifact(store, state_root, path) {
         Ok(b) => Some(b),
         Err(e) => {
             failures.push((path.to_path_buf(), e));

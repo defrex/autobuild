@@ -206,7 +206,10 @@ ab merge complete <slug>
 ## Skills
 
 ```sh
-ab skills upgrade                   # three-way merge new defaults into .agents/skills/ab-*
-ab skills upgrade --check           # validate markers, frontmatter and baseline
-ab skills upgrade --ticket-body     # print the full upgrade procedure
+ab skills upgrade                   # three-way merge new defaults into the selected skills directory
+ab skills upgrade --check           # validate markers, frontmatter, baseline and resolutions
+ab skills upgrade --ticket-body     # print the full upgrade procedure (shared setups)
 ```
+
+Shared setups upgrade the `.agents/skills/` of the current checkout or build worktree.
+Personal setups always upgrade the main checkout's `.autobuild/skills/`, from any directory; there `--ticket-body` prints the local procedure to stderr and exits 1.

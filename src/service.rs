@@ -864,31 +864,33 @@ impl Service {
         git::worktree_toplevel(cwd).unwrap_or_else(|_| self.repo_root.clone())
     }
 
-    /// Interim guard: the shared upgrade procedure would write `.agents/skills` and `.claude`
-    /// links into a personal checkout, so the personal layout refuses it until personal
-    /// upgrades land (#1667).
-    fn refuse_personal_skill_upgrade(&self) -> Result<()> {
-        if self.layout.kind() == crate::config::LayoutKind::Personal {
-            bail!(
-                "`ab skills upgrade` does not support the personal layout yet; personal skills in {} were left unchanged",
-                self.layout.skills_dir().display()
-            );
+    /// The tree `ab skills upgrade` and `--check` target (docs/design/setup.md §3): personal
+    /// skills are always the main checkout's `.autobuild/skills`, whatever `cwd` is (a build
+    /// worktree included); shared skills are the `.agents/skills` of `cwd`'s Git toplevel.
+    fn skills_upgrade_tree(&self, cwd: &Path) -> skills::SkillTree {
+        match self.layout.kind() {
+            crate::config::LayoutKind::Personal => self.layout.skill_tree(),
+            crate::config::LayoutKind::Shared => {
+                skills::SkillTree::shared(&self.skills_tree_root(cwd))
+            }
         }
-        Ok(())
     }
 
-    /// `ab skills upgrade` (ADR 017 §2): merges the embedded defaults into the tree at `cwd`.
-    /// Artifacts and retained merge evidence live under the main checkout's `.autobuild/`.
+    /// `ab skills upgrade` (ADR 017 §2): merges the embedded defaults into the layout's tree
+    /// (see [`Service::skills_upgrade_tree`]). Artifacts and retained merge evidence live in the
+    /// tree kind's store under the main checkout's `.autobuild/`.
     pub fn skills_upgrade(&self, cwd: &Path) -> Result<crate::skill_upgrade::UpgradeReport> {
-        self.refuse_personal_skill_upgrade()?;
-        let root = self.skills_tree_root(cwd);
+        let tree = self.skills_upgrade_tree(cwd);
         let mut report = crate::skill_upgrade::upgrade(
-            &root,
+            &tree,
             &skills::SkillDistribution::embedded(),
             &self.repo_root,
         )?;
-        if report.wrote_live() && skills::should_sync_claude_skills(&root, Some(&self.config)) {
-            match skills::sync_claude_skills(&root, false) {
+        if tree.claude_links()
+            && report.wrote_live()
+            && skills::should_sync_claude_skills(tree.root(), Some(&self.config))
+        {
+            match skills::sync_claude_skills(tree.root(), false) {
                 Ok(sync) => report.warnings.extend(sync.warnings),
                 Err(err) => report
                     .warnings
@@ -898,28 +900,44 @@ impl Service {
         Ok(report)
     }
 
-    /// `ab skills upgrade --check` (ADR 017 §4.5): read-only validation of the tree at `cwd`.
+    /// `ab skills upgrade --check` (ADR 017 §4.5): read-only validation of the layout's tree.
     pub fn skills_check(&self, cwd: &Path) -> Result<crate::skill_upgrade::CheckReport> {
-        self.refuse_personal_skill_upgrade()?;
-        let root = self.skills_tree_root(cwd);
         crate::skill_upgrade::check(
-            &root,
+            &self.skills_upgrade_tree(cwd),
             &skills::SkillDistribution::embedded(),
             Some(&self.repo_root),
         )
     }
 
     /// `ab skills upgrade --ticket-body` (ADR 017 §4.2): the version-matched upgrade ticket body
-    /// for the tree at `cwd`. Read-only: writes no file and never opens the Board.
+    /// for the shared tree at `cwd`. Read-only: writes no file and never opens the Board.
+    ///
+    /// Personal skills never get an upgrade ticket: after the same fail-closed detection (a path
+    /// fault is the error), it fails with the local procedure, so stdout stays empty and the
+    /// command exits 1.
     pub fn skills_ticket_body(
         &self,
         cwd: &Path,
     ) -> Result<crate::skill_upgrade::procedure::UpgradeTicketBody> {
-        self.refuse_personal_skill_upgrade()?;
+        let dist = skills::SkillDistribution::embedded();
+        let version = env!("CARGO_PKG_VERSION");
+        if self.layout.kind() == crate::config::LayoutKind::Personal {
+            let tree = self.layout.skill_tree();
+            let drift = crate::skill_upgrade::pending_upgrade(&tree, &dist)?;
+            bail!(
+                "{}",
+                crate::skill_upgrade::procedure::personal_ticket_body_refusal(
+                    version,
+                    &dist.fingerprint(),
+                    &drift,
+                    &tree.live_dir(),
+                )
+            );
+        }
         crate::skill_upgrade::procedure::upgrade_ticket_body(
-            &self.skills_tree_root(cwd),
-            &skills::SkillDistribution::embedded(),
-            env!("CARGO_PKG_VERSION"),
+            &skills::SkillTree::shared(&self.skills_tree_root(cwd)),
+            &dist,
+            version,
         )
     }
 

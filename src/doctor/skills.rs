@@ -8,7 +8,7 @@ use std::path::Path;
 use super::{Category, Check, Ctx, Status};
 use crate::skill_upgrade;
 use crate::skills::{
-    LIVE_SKILLS_DIR, SkillDistribution, claude_skill_link_target,
+    LIVE_SKILLS_DIR, SkillDistribution, SkillTree, claude_skill_link_target,
     claude_skills_aliases_agents_skills, detect_legacy_1x_guide, detect_legacy_1x_skills,
     distributed_skill_names,
 };
@@ -78,7 +78,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
             "no Autobuild skills are vendored",
         )
     } else {
-        match skill_upgrade::pending_upgrade(root, &dist) {
+        match skill_upgrade::pending_upgrade(&SkillTree::shared(root), &dist) {
             Ok(drift) if drift.is_empty() => Check::new(
                 CAT,
                 "skills.drift",
@@ -125,7 +125,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
             "no Autobuild skills are vendored",
         )
     } else {
-        match skill_upgrade::check(root, &dist, Some(root)) {
+        match skill_upgrade::check(&SkillTree::shared(root), &dist, Some(root)) {
             Ok(report) => {
                 let violations: Vec<String> = report
                     .violations

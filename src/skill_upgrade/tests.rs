@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
-use super::evidence::{Obligation, Record, load_all, pending_dir};
+use super::evidence::{EvidenceStore, Obligation, Record, load_all};
 use super::*;
 
 #[cfg(unix)]
@@ -83,6 +83,9 @@ impl Fx {
     fn root(&self) -> &Path {
         self.root.path()
     }
+    fn tree(&self) -> SkillTree {
+        SkillTree::shared(self.root())
+    }
     fn state(&self) -> &Path {
         self.state.path()
     }
@@ -103,21 +106,24 @@ impl Fx {
         self.write(PRISTINE, content);
     }
     fn up(&self, dist: &SkillDistribution) -> UpgradeReport {
-        upgrade(self.root(), dist, self.state()).unwrap()
+        upgrade(&SkillTree::shared(self.root()), dist, self.state()).unwrap()
     }
     fn up_with(&self, dist: &SkillDistribution, faults: &mut Faults<'_>) -> Result<UpgradeReport> {
-        upgrade_with(self.root(), dist, self.state(), faults)
+        upgrade_with(&SkillTree::shared(self.root()), dist, self.state(), faults)
     }
     fn check(&self, dist: &SkillDistribution) -> CheckReport {
-        check(self.root(), dist, Some(self.state())).unwrap()
+        check(&SkillTree::shared(self.root()), dist, Some(self.state())).unwrap()
     }
     fn record(&self) -> Option<Record> {
         let root = fs::canonicalize(self.root()).unwrap();
         let state = fs::canonicalize(self.state()).unwrap();
-        load_all(&state, &root).unwrap().mine.map(|l| l.record)
+        load_all(EvidenceStore::SHARED, &state, &root)
+            .unwrap()
+            .mine
+            .map(|l| l.record)
     }
     fn record_files(&self) -> Vec<PathBuf> {
-        match fs::read_dir(pending_dir(self.state())) {
+        match fs::read_dir(EvidenceStore::SHARED.pending_dir(self.state())) {
             Ok(rd) => rd
                 .map(|e| e.unwrap().path())
                 .filter(|p| p.extension().is_some_and(|e| e == "json"))
@@ -127,7 +133,10 @@ impl Fx {
     }
     fn snapshot(&self) -> BTreeMap<String, Snap> {
         let mut out = snapshot_dir(&self.p(".agents/skills"), "agents/");
-        out.extend(snapshot_dir(&pending_dir(self.state()), "pending/"));
+        out.extend(snapshot_dir(
+            &EvidenceStore::SHARED.pending_dir(self.state()),
+            "pending/",
+        ));
         out
     }
 }
@@ -554,11 +563,14 @@ fn shared_parent_symlinks_refuse_the_run() {
                 outside.path().to_path_buf()
             };
             symlink(&target, fx.p(link)).unwrap();
-            let err = upgrade(fx.root(), &dist_of(&new()), fx.state()).unwrap_err();
+            let err = upgrade(&fx.tree(), &dist_of(&new()), fx.state()).unwrap_err();
             assert!(format!("{err:#}").contains("refusing"), "{err:#}");
             assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
             assert!(!outside.path().join("missing").exists());
-            assert!(!evidence::artifacts_dir(fx.state()).exists(), "no run dir");
+            assert!(
+                !EvidenceStore::SHARED.artifacts_dir(fx.state()).exists(),
+                "no run dir"
+            );
             let c = fx.check(&dist_of(&new()));
             assert!(
                 c.violations.iter().any(|v| v.rule == "unsafe_path"),
@@ -903,7 +915,7 @@ fn prospective_record_failure_aborts_before_any_tree_write() {
     fx.write(LIVE, &body(&[(2, "line 2 LOCAL")]));
     fx.write(".agents/skills/ab-tester/SKILL.md", "t old\n");
     fx.write(".agents/skills/.ab-pristine/ab-tester/SKILL.md", "t old\n");
-    let pending = pending_dir(fx.state());
+    let pending = EvidenceStore::SHARED.pending_dir(fx.state());
     fs::create_dir_all(&pending).unwrap();
     fs::set_permissions(&pending, fs::Permissions::from_mode(0o500)).unwrap();
     let dist = SkillDistribution::from_files([
@@ -911,7 +923,7 @@ fn prospective_record_failure_aborts_before_any_tree_write() {
         ("ab-tester", "SKILL.md", b"t new\n".to_vec()),
     ]);
     let before = fx.snapshot();
-    let err = upgrade(fx.root(), &dist, fx.state()).unwrap_err();
+    let err = upgrade(&fx.tree(), &dist, fx.state()).unwrap_err();
     assert!(format!("{err:#}").contains("evidence record"), "{err:#}");
     fs::set_permissions(&pending, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(fx.snapshot(), before);
@@ -1162,12 +1174,15 @@ fn removed_upstream_with_valid_live_present_releases() {
 
 fn assert_fail_closed(fx: &Fx, d: &SkillDistribution, needle: &str) {
     let before = fx.snapshot();
-    let arts_before = evidence::artifacts_dir(fx.state()).exists();
-    let err = upgrade(fx.root(), d, fx.state()).unwrap_err();
+    let arts_before = EvidenceStore::SHARED.artifacts_dir(fx.state()).exists();
+    let err = upgrade(&fx.tree(), d, fx.state()).unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("refusing") && msg.contains(needle), "{msg}");
     assert_eq!(fx.snapshot(), before);
-    assert_eq!(evidence::artifacts_dir(fx.state()).exists(), arts_before);
+    assert_eq!(
+        EvidenceStore::SHARED.artifacts_dir(fx.state()).exists(),
+        arts_before
+    );
     let c = fx.check(d);
     assert!(!c.ok);
     assert!(
@@ -1182,7 +1197,9 @@ fn malformed_records_fail_closed() {
     let d = dist_of(&new());
     let (fx, _) = conflict_fx();
     let rec = fx.record().unwrap();
-    let rec_path = pending_dir(fx.state()).join(format!("{}.json", rec.record_id));
+    let rec_path = EvidenceStore::SHARED
+        .pending_dir(fx.state())
+        .join(format!("{}.json", rec.record_id));
     let good = fs::read(&rec_path).unwrap();
     let edit = |f: &dyn Fn(&mut serde_json::Value)| {
         let mut v: serde_json::Value = serde_json::from_slice(&good).unwrap();
@@ -1190,9 +1207,20 @@ fn malformed_records_fail_closed() {
         fs::write(&rec_path, serde_json::to_vec(&v).unwrap()).unwrap();
     };
 
-    fs::write(pending_dir(fx.state()).join("garbage.json"), "not json").unwrap();
+    fs::write(
+        EvidenceStore::SHARED
+            .pending_dir(fx.state())
+            .join("garbage.json"),
+        "not json",
+    )
+    .unwrap();
     assert_fail_closed(&fx, &d, "garbage.json");
-    fs::remove_file(pending_dir(fx.state()).join("garbage.json")).unwrap();
+    fs::remove_file(
+        EvidenceStore::SHARED
+            .pending_dir(fx.state())
+            .join("garbage.json"),
+    )
+    .unwrap();
 
     edit(&|v| v["version"] = 2.into());
     assert_fail_closed(&fx, &d, "version");
@@ -1208,7 +1236,7 @@ fn malformed_records_fail_closed() {
             .as_str()
             .unwrap()
             .to_string();
-        let dir = evidence::artifacts_dir(&fs::canonicalize(fx.state()).unwrap());
+        let dir = EvidenceStore::SHARED.artifacts_dir(&fs::canonicalize(fx.state()).unwrap());
         assert!(m.starts_with(dir.to_str().unwrap()));
         // Lexically under the artifact dir, but escaping it with `..`.
         v["entries"][0]["obligation"]["merged"] =
@@ -1223,7 +1251,9 @@ fn malformed_records_fail_closed() {
     assert_fail_closed(&fx, &d, "two_way");
     // Filename / record_id mismatch.
     fs::write(&rec_path, &good).unwrap();
-    let moved = pending_dir(fx.state()).join("skp_other.json");
+    let moved = EvidenceStore::SHARED
+        .pending_dir(fx.state())
+        .join("skp_other.json");
     fs::rename(&rec_path, &moved).unwrap();
     assert_fail_closed(&fx, &d, "record_id");
     fs::rename(&moved, &rec_path).unwrap();
@@ -1231,13 +1261,21 @@ fn malformed_records_fail_closed() {
     // Two valid records for this root: ambiguous.
     let mut v: serde_json::Value = serde_json::from_slice(&good).unwrap();
     v["record_id"] = "skp_000000000000".into();
-    let dup = pending_dir(fx.state()).join("skp_000000000000.json");
+    let dup = EvidenceStore::SHARED
+        .pending_dir(fx.state())
+        .join("skp_000000000000.json");
     fs::write(&dup, serde_json::to_vec(&v).unwrap()).unwrap();
     assert_fail_closed(&fx, &d, "ambiguous");
     fs::remove_file(&dup).unwrap();
 
     // Controls: a temp file and a valid record for another (existing) root are ignored.
-    fs::write(pending_dir(fx.state()).join(".tmpXYZ"), "partial").unwrap();
+    fs::write(
+        EvidenceStore::SHARED
+            .pending_dir(fx.state())
+            .join(".tmpXYZ"),
+        "partial",
+    )
+    .unwrap();
     let other_root = TempDir::new().unwrap();
     let mut v: serde_json::Value = serde_json::from_slice(&good).unwrap();
     v["record_id"] = "skp_111111111111".into();
@@ -1247,14 +1285,17 @@ fn malformed_records_fail_closed() {
         .unwrap()
         .into();
     fs::write(
-        pending_dir(fx.state()).join("skp_111111111111.json"),
+        EvidenceStore::SHARED
+            .pending_dir(fx.state())
+            .join("skp_111111111111.json"),
         serde_json::to_vec(&v).unwrap(),
     )
     .unwrap();
     let r = fx.up(&d);
     assert_eq!(coder(&r).outcome, Outcome::Conflicted);
     assert!(
-        pending_dir(fx.state())
+        EvidenceStore::SHARED
+            .pending_dir(fx.state())
             .join("skp_111111111111.json")
             .exists()
     );
@@ -1266,7 +1307,7 @@ fn unreadable_records_and_pending_dirs_fail_closed() {
     use std::os::unix::fs::PermissionsExt;
     let d = dist_of(&new());
     let (fx, _) = conflict_fx();
-    let pending = pending_dir(fx.state());
+    let pending = EvidenceStore::SHARED.pending_dir(fx.state());
     let rec = fx.record().unwrap();
     let rec_path = pending.join(format!("{}.json", rec.record_id));
 
@@ -1283,7 +1324,7 @@ fn unreadable_records_and_pending_dirs_fail_closed() {
         assert_fail_closed(&fx, &d, &rec.record_id);
         fs::set_permissions(&rec_path, fs::Permissions::from_mode(0o644)).unwrap();
         fs::set_permissions(&pending, fs::Permissions::from_mode(0o000)).unwrap();
-        let err = upgrade(fx.root(), &d, fx.state()).unwrap_err();
+        let err = upgrade(&fx.tree(), &d, fx.state()).unwrap_err();
         assert!(format!("{err:#}").contains("unreadable"));
         assert!(!fx.check(&d).ok);
         fs::set_permissions(&pending, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1292,7 +1333,7 @@ fn unreadable_records_and_pending_dirs_fail_closed() {
     // `pending` as a regular file, then as a symlink.
     let fx = Fx::new();
     fx.seed(&old());
-    let pending = pending_dir(fx.state());
+    let pending = EvidenceStore::SHARED.pending_dir(fx.state());
     fs::create_dir_all(pending.parent().unwrap()).unwrap();
     fs::write(&pending, "x").unwrap();
     assert_fail_closed(&fx, &d, "pending");
@@ -1306,17 +1347,21 @@ fn unreadable_records_and_pending_dirs_fail_closed() {
 fn pruning_removes_gone_roots_but_malformed_still_refuses() {
     let (fx, _) = conflict_fx();
     let rec = fx.record().unwrap();
-    let rec_path = pending_dir(fx.state()).join(format!("{}.json", rec.record_id));
+    let rec_path = EvidenceStore::SHARED
+        .pending_dir(fx.state())
+        .join(format!("{}.json", rec.record_id));
     let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&rec_path).unwrap()).unwrap();
     v["record_id"] = "skp_222222222222".into();
     v["root"] = "/nonexistent/autobuild-test-root".into();
-    let gone = pending_dir(fx.state()).join("skp_222222222222.json");
+    let gone = EvidenceStore::SHARED
+        .pending_dir(fx.state())
+        .join("skp_222222222222.json");
     fs::write(&gone, serde_json::to_vec(&v).unwrap()).unwrap();
     fx.up(&dist_of(&new()));
     assert!(!gone.exists(), "record for a removed root is pruned");
 
     fs::write(&gone, "{").unwrap();
-    assert!(upgrade(fx.root(), &dist_of(&new()), fx.state()).is_err());
+    assert!(upgrade(&fx.tree(), &dist_of(&new()), fx.state()).is_err());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1718,7 +1763,8 @@ fn t19_records_are_loader_valid_after_every_stop_point() {
             let _ = fx.up_with(&dist_of(&newer()), &mut faults);
             let root = fs::canonicalize(fx.root()).unwrap();
             let state = fs::canonicalize(fx.state()).unwrap();
-            let set = load_all(&state, &root).unwrap_or_else(|e| panic!("{label}/{stop:?}: {e}"));
+            let set = load_all(EvidenceStore::SHARED, &state, &root)
+                .unwrap_or_else(|e| panic!("{label}/{stop:?}: {e}"));
             let rec = set.mine.expect("record present").record;
             let mut keys: Vec<_> = rec.entries.iter().map(|e| (&e.skill, &e.file)).collect();
             let n = keys.len();
@@ -1795,23 +1841,23 @@ fn pending_upgrade_reports_baseline_drift_per_role() {
     let d = two_role_dist();
     let fx = Fx::new();
     assert!(
-        pending_upgrade(fx.root(), &d).unwrap().is_empty(),
+        pending_upgrade(&fx.tree(), &d).unwrap().is_empty(),
         "no tree"
     );
 
     crate::skills::install_skills(&crate::skills::SkillTree::shared(fx.root()), &d, false).unwrap();
-    assert!(pending_upgrade(fx.root(), &d).unwrap().is_empty(), "fresh");
+    assert!(pending_upgrade(&fx.tree(), &d).unwrap().is_empty(), "fresh");
 
     fx.write(".agents/skills/.ab-pristine/ab-lead/SKILL.md", "old lead\n");
     assert_eq!(
-        pending_upgrade(fx.root(), &d).unwrap(),
+        pending_upgrade(&fx.tree(), &d).unwrap(),
         vec![drift("ab-lead", DriftKind::Differs)]
     );
 
     crate::skills::install_skills(&crate::skills::SkillTree::shared(fx.root()), &d, true).unwrap();
     fx.write(".agents/skills/.ab-pristine/ab-coder/extra.md", "x\n");
     assert_eq!(
-        pending_upgrade(fx.root(), &d).unwrap(),
+        pending_upgrade(&fx.tree(), &d).unwrap(),
         vec![drift("ab-coder", DriftKind::Differs)]
     );
 
@@ -1819,12 +1865,12 @@ fn pending_upgrade_reports_baseline_drift_per_role() {
     fs::remove_file(fx.p(".agents/skills/.ab-pristine/ab-coder/extra.md")).unwrap();
     fs::remove_file(fx.p(".agents/skills/.ab-pristine/ab-lead/refs/x.md")).unwrap();
     assert_eq!(
-        pending_upgrade(fx.root(), &d).unwrap(),
+        pending_upgrade(&fx.tree(), &d).unwrap(),
         vec![drift("ab-lead", DriftKind::Differs)]
     );
     fs::remove_dir_all(fx.p(".agents/skills/.ab-pristine")).unwrap();
     assert_eq!(
-        pending_upgrade(fx.root(), &d).unwrap(),
+        pending_upgrade(&fx.tree(), &d).unwrap(),
         vec![
             drift("ab-coder", DriftKind::NoBaseline),
             drift("ab-lead", DriftKind::NoBaseline)
@@ -1835,7 +1881,7 @@ fn pending_upgrade_reports_baseline_drift_per_role() {
     // distributed (or deleted) skill: `NoBaseline`, so `ab skills upgrade` installs it.
     fs::remove_dir_all(fx.p(".agents/skills/ab-lead")).unwrap();
     assert_eq!(
-        pending_upgrade(fx.root(), &d).unwrap(),
+        pending_upgrade(&fx.tree(), &d).unwrap(),
         vec![
             drift("ab-coder", DriftKind::NoBaseline),
             drift("ab-lead", DriftKind::NoBaseline)
@@ -1843,7 +1889,7 @@ fn pending_upgrade_reports_baseline_drift_per_role() {
     );
     // With nothing vendored at all, every skill is skipped.
     fs::remove_dir_all(fx.p(".agents/skills/ab-coder")).unwrap();
-    assert!(pending_upgrade(fx.root(), &d).unwrap().is_empty());
+    assert!(pending_upgrade(&fx.tree(), &d).unwrap().is_empty());
 }
 
 #[cfg(unix)]
@@ -1855,7 +1901,7 @@ fn pending_upgrade_fails_closed_on_path_faults() {
         crate::skills::install_skills(&crate::skills::SkillTree::shared(fx.root()), &d, false)
             .unwrap();
         setup(&fx);
-        let err = pending_upgrade(fx.root(), &d).unwrap_err();
+        let err = pending_upgrade(&fx.tree(), &d).unwrap_err();
         format!("{err:#}")
     };
     let relink = |fx: &Fx, rel: &str| {
@@ -1929,7 +1975,7 @@ fn upgrade_installs_new_non_role_skill_into_vendored_repo() {
         "an absent new skill is not a --check violation"
     );
     assert_eq!(
-        pending_upgrade(fx.root(), &dist).unwrap(),
+        pending_upgrade(&fx.tree(), &dist).unwrap(),
         vec![drift("ab-guide", DriftKind::NoBaseline)]
     );
 
@@ -1949,7 +1995,7 @@ fn upgrade_installs_new_non_role_skill_into_vendored_repo() {
     }
     assert!(r.wrote_live());
     assert!(fx.check(&dist).ok, "{:?}", fx.check(&dist).violations);
-    assert!(pending_upgrade(fx.root(), &dist).unwrap().is_empty());
+    assert!(pending_upgrade(&fx.tree(), &dist).unwrap().is_empty());
 }
 
 #[test]
@@ -2019,7 +2065,7 @@ fn upgrade_conflicts_on_preexisting_guide_without_baseline() {
             .exists()
     );
     assert_eq!(
-        pending_upgrade(fx.root(), &dist).unwrap(),
+        pending_upgrade(&fx.tree(), &dist).unwrap(),
         vec![drift("ab-guide", DriftKind::Differs)]
     );
 
@@ -2087,7 +2133,7 @@ fn pending_upgrade_flags_new_skill_only_when_repo_vendors_skills() {
     let dist = guide_dist(&old(), "ref\n");
     let fx = Fx::new();
     assert!(
-        pending_upgrade(fx.root(), &dist).unwrap().is_empty(),
+        pending_upgrade(&fx.tree(), &dist).unwrap().is_empty(),
         "empty repo"
     );
     crate::skills::install_skills(
@@ -2097,12 +2143,12 @@ fn pending_upgrade_flags_new_skill_only_when_repo_vendors_skills() {
     )
     .unwrap();
     assert_eq!(
-        pending_upgrade(fx.root(), &dist).unwrap(),
+        pending_upgrade(&fx.tree(), &dist).unwrap(),
         vec![drift("ab-guide", DriftKind::NoBaseline)]
     );
     assert!(fx.check(&dist).ok, "check skips the absent new skill");
     fx.up(&dist);
-    assert!(pending_upgrade(fx.root(), &dist).unwrap().is_empty());
+    assert!(pending_upgrade(&fx.tree(), &dist).unwrap().is_empty());
 }
 
 #[test]
@@ -2115,14 +2161,14 @@ fn pending_upgrade_is_order_independent() {
     let fx = Fx::new();
     fx.seed(&old());
     assert_eq!(
-        pending_upgrade(fx.root(), &dist).unwrap(),
+        pending_upgrade(&fx.tree(), &dist).unwrap(),
         vec![drift("ab-guide", DriftKind::NoBaseline)]
     );
     // Only a baseline (no live dir) also counts as present.
     fs::remove_file(fx.p(LIVE)).unwrap();
     fs::remove_dir(fx.p(".agents/skills/ab-coder")).unwrap();
     assert_eq!(
-        pending_upgrade(fx.root(), &dist).unwrap(),
+        pending_upgrade(&fx.tree(), &dist).unwrap(),
         vec![drift("ab-guide", DriftKind::NoBaseline)]
     );
 }
@@ -2151,7 +2197,7 @@ fn pending_upgrade_faults_with_absent_guide() {
             fs::rename(fx.p(faulted), &moved).unwrap();
             symlink(&moved, fx.p(faulted)).unwrap();
             assert!(
-                pending_upgrade(fx.root(), &dist).is_err(),
+                pending_upgrade(&fx.tree(), &dist).is_err(),
                 "{order:?} {faulted}"
             );
         }
@@ -2159,7 +2205,7 @@ fn pending_upgrade_faults_with_absent_guide() {
         let fx = Fx::new();
         fx.seed(&old());
         fx.write(".agents/skills/.ab-pristine/ab-guide", "not a dir");
-        assert!(pending_upgrade(fx.root(), &dist).is_err(), "{order:?}");
+        assert!(pending_upgrade(&fx.tree(), &dist).is_err(), "{order:?}");
     }
 }
 
@@ -2199,4 +2245,316 @@ fn fingerprint_is_stable_and_sensitive() {
         assert_ne!(other.fingerprint(), fp);
     }
     assert_ne!(SkillDistribution::embedded().fingerprint(), fp);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Personal tree (docs/design/setup.md §3, #1667)
+// ---------------------------------------------------------------------------------------------
+
+const P_LIVE: &str = ".autobuild/skills/ab-coder/SKILL.md";
+const P_PRISTINE: &str = ".autobuild/skills/.ab-pristine/ab-coder/SKILL.md";
+
+/// A main checkout whose personal tree and personal evidence store share one root (as in
+/// production: `state_root` is always the main checkout).
+struct Pfx {
+    main: TempDir,
+}
+
+impl Pfx {
+    fn new() -> Self {
+        Self {
+            main: TempDir::new().unwrap(),
+        }
+    }
+    fn root(&self) -> &Path {
+        self.main.path()
+    }
+    fn personal(&self) -> SkillTree {
+        SkillTree::personal(self.root())
+    }
+    fn shared(&self) -> SkillTree {
+        SkillTree::shared(self.root())
+    }
+    fn p(&self, rel: &str) -> PathBuf {
+        self.root().join(rel)
+    }
+    fn write(&self, rel: &str, content: &str) {
+        let p = self.p(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    fn read(&self, rel: &str) -> Option<String> {
+        fs::read_to_string(self.p(rel)).ok()
+    }
+    fn up(&self, tree: &SkillTree, dist: &SkillDistribution) -> UpgradeReport {
+        upgrade(tree, dist, self.root()).unwrap()
+    }
+    fn check(&self, tree: &SkillTree, dist: &SkillDistribution) -> CheckReport {
+        check(tree, dist, Some(self.root())).unwrap()
+    }
+    fn record(&self, store: EvidenceStore) -> Option<Record> {
+        let root = fs::canonicalize(self.root()).unwrap();
+        load_all(store, &root, &root)
+            .unwrap()
+            .mine
+            .map(|l| l.record)
+    }
+}
+
+#[test]
+fn personal_tree_upgrade_matrix_and_check() {
+    let fx = Pfx::new();
+    let tree = fx.personal();
+    let canon = fs::canonicalize(fx.root()).unwrap();
+
+    // Clean adopt.
+    fx.write(P_LIVE, &old());
+    fx.write(P_PRISTINE, &old());
+    let r = fx.up(&tree, &dist_of(&new()));
+    assert_eq!(coder(&r).outcome, Outcome::Adopted);
+    assert_eq!(r.layout, crate::config::LayoutKind::Personal);
+    assert_eq!(r.skills_dir, canon.join(".autobuild/skills"));
+    assert_eq!(coder(&r).live_path, canon.join(P_LIVE));
+    assert_eq!(coder(&r).pristine_path, canon.join(P_PRISTINE));
+    assert!(
+        r.report_path
+            .starts_with(canon.join(".autobuild/skills-upgrade/personal/artifacts")),
+        "{}",
+        r.report_path.display()
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&r.report_path).unwrap()).unwrap();
+    assert_eq!(json["layout"], "personal");
+    assert_eq!(
+        json["skills_dir"],
+        canon.join(".autobuild/skills").display().to_string()
+    );
+    assert_eq!(fx.read(P_LIVE).unwrap(), new());
+
+    // Customized merge.
+    fx.write(P_LIVE, &body(&[(2, "line 2 NEW"), (8, "line 8 LOCAL")]));
+    let r = fx.up(&tree, &dist_of(&newer_clean()));
+    assert_eq!(coder(&r).outcome, Outcome::Merged);
+    assert_eq!(fx.read(P_PRISTINE).unwrap(), newer_clean());
+
+    // Conflict: neither tree changes, and evidence lands in the personal store only.
+    let fx = Pfx::new();
+    fx.write(P_LIVE, &body(&[(2, "line 2 LOCAL")]));
+    fx.write(P_PRISTINE, &old());
+    let r = fx.up(&fx.personal(), &dist_of(&new()));
+    assert_eq!(coder(&r).outcome, Outcome::Conflicted);
+    assert_eq!(fx.read(P_LIVE).unwrap(), body(&[(2, "line 2 LOCAL")]));
+    assert_eq!(fx.read(P_PRISTINE).unwrap(), old());
+    assert!(fx.record(EvidenceStore::PERSONAL).is_some());
+    assert!(fx.record(EvidenceStore::SHARED).is_none());
+    assert!(!fx.p(".autobuild/skills-upgrade/pending").exists());
+    assert!(!fx.p(".autobuild/artifacts").exists());
+    assert!(!fx.p(".agents").exists() && !fx.p(".claude").exists());
+    let check_before = fx.check(&fx.personal(), &dist_of(&new()));
+    assert!(!check_before.ok);
+    assert_eq!(check_before.layout, crate::config::LayoutKind::Personal);
+    assert!(has_violation(
+        &check_before,
+        "clean_regions",
+        "unresolved conflict"
+    ));
+
+    // Untouched rerun: still conflicted, evidence carried.
+    let r = fx.up(&fx.personal(), &dist_of(&new()));
+    assert_eq!(coder(&r).outcome, Outcome::Conflicted);
+    assert_eq!(coder(&r).evidence, Some(EvidenceStatus::Carried));
+
+    // Resolve inside the hunk, rerun: resolution completion retires the evidence.
+    fx.write(P_LIVE, &body(&[(2, "line 2 NEW + LOCAL")]));
+    let r = fx.up(&fx.personal(), &dist_of(&new()));
+    assert_eq!(coder(&r).outcome, Outcome::Adopted);
+    assert_eq!(coder(&r).evidence, Some(EvidenceStatus::Retired));
+    assert_eq!(fx.read(P_PRISTINE).unwrap(), new());
+    assert!(fx.record(EvidenceStore::PERSONAL).is_none());
+    assert!(fx.check(&fx.personal(), &dist_of(&new())).ok);
+}
+
+#[test]
+fn personal_and_shared_records_for_one_root_coexist() {
+    let fx = Pfx::new();
+    // Conflict in both trees of the same main checkout.
+    for (live, pristine) in [(LIVE, PRISTINE), (P_LIVE, P_PRISTINE)] {
+        fx.write(live, &body(&[(2, "line 2 LOCAL")]));
+        fx.write(pristine, &old());
+    }
+    let d = dist_of(&new());
+    let shared = fx.up(&fx.shared(), &d);
+    let personal = fx.up(&fx.personal(), &d);
+    assert_eq!(coder(&shared).outcome, Outcome::Conflicted);
+    assert_eq!(coder(&personal).outcome, Outcome::Conflicted);
+    let s = fx.record(EvidenceStore::SHARED).unwrap();
+    let p = fx.record(EvidenceStore::PERSONAL).unwrap();
+    assert_ne!(s.record_id, p.record_id);
+
+    // Each rerun sees only its own record: no `ambiguous` fault, evidence carried.
+    for tree in [fx.shared(), fx.personal()] {
+        let r = fx.up(&tree, &d);
+        assert_eq!(
+            coder(&r).evidence,
+            Some(EvidenceStatus::Carried),
+            "{tree:?}"
+        );
+    }
+
+    // Resolving the shared conflict retires only the shared record.
+    fx.write(LIVE, &body(&[(2, "line 2 NEW + LOCAL")]));
+    let r = fx.up(&fx.shared(), &d);
+    assert_eq!(coder(&r).evidence, Some(EvidenceStatus::Retired));
+    assert!(fx.record(EvidenceStore::SHARED).is_none());
+    assert_eq!(fx.record(EvidenceStore::PERSONAL).unwrap(), p);
+}
+
+#[test]
+fn shared_prune_never_deletes_personal_records_and_personal_never_prunes() {
+    let fx = Pfx::new();
+    let gone = TempDir::new().unwrap();
+    let gone_root = fs::canonicalize(gone.path()).unwrap();
+    drop(gone);
+    let canon = fs::canonicalize(fx.root()).unwrap();
+    // A personal record for a moved checkout (its root no longer exists).
+    let moved = Record {
+        version: 1,
+        record_id: "skp_aaaaaaaaaaaa".into(),
+        root: gone_root.clone(),
+        updated_run: "sku_aaaaaaaaaaaa".into(),
+        entries: Vec::new(),
+    };
+    super::evidence::write_record(EvidenceStore::PERSONAL, &canon, &moved).unwrap();
+    let moved_path = EvidenceStore::PERSONAL
+        .pending_dir(&canon)
+        .join("skp_aaaaaaaaaaaa.json");
+    // A shared record for a removed worktree.
+    let worktree = Record {
+        record_id: "skp_bbbbbbbbbbbb".into(),
+        ..moved.clone()
+    };
+    super::evidence::write_record(EvidenceStore::SHARED, &canon, &worktree).unwrap();
+    let worktree_path = EvidenceStore::SHARED
+        .pending_dir(&canon)
+        .join("skp_bbbbbbbbbbbb.json");
+
+    let d = dist_of(&old());
+    fx.up(&fx.personal(), &d);
+    assert!(moved_path.is_file(), "personal upgrade never prunes");
+    assert!(
+        worktree_path.is_file(),
+        "personal upgrade never touches shared"
+    );
+    fx.up(&fx.shared(), &d);
+    assert!(
+        !worktree_path.exists(),
+        "shared prune removes the vanished worktree record"
+    );
+    assert!(moved_path.is_file(), "shared prune never touches personal");
+}
+
+#[test]
+fn artifact_containment_is_per_store() {
+    let fx = Pfx::new();
+    let canon = fs::canonicalize(fx.root()).unwrap();
+    fx.write(P_LIVE, &body(&[(2, "line 2 LOCAL")]));
+    fx.write(P_PRISTINE, &old());
+    fx.up(&fx.personal(), &dist_of(&new()));
+    let rec = fx.record(EvidenceStore::PERSONAL).unwrap();
+    let merged = match &rec.entries[0].obligation {
+        Obligation::Merge { merged, .. } => merged.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(merged.starts_with(EvidenceStore::PERSONAL.artifacts_dir(&canon)));
+    assert!(super::evidence::read_artifact(EvidenceStore::PERSONAL, &canon, &merged).is_ok());
+    assert!(super::evidence::read_artifact(EvidenceStore::SHARED, &canon, &merged).is_err());
+
+    // A shared record pointing into the personal artifacts dir is malformed, and vice versa.
+    let mut bad = rec.clone();
+    bad.record_id = "skp_cccccccccccc".into();
+    super::evidence::write_record(EvidenceStore::SHARED, &canon, &bad).unwrap();
+    let err = load_all(EvidenceStore::SHARED, &canon, &canon).unwrap_err();
+    assert_eq!(err.kind, "malformed");
+    fs::remove_file(
+        EvidenceStore::SHARED
+            .pending_dir(&canon)
+            .join("skp_cccccccccccc.json"),
+    )
+    .unwrap();
+
+    fx.write(LIVE, &body(&[(2, "line 2 LOCAL")]));
+    fx.write(PRISTINE, &old());
+    fx.up(&fx.shared(), &dist_of(&new()));
+    let mut bad = fx.record(EvidenceStore::SHARED).unwrap();
+    bad.record_id = "skp_dddddddddddd".into();
+    bad.root = PathBuf::from("/elsewhere");
+    super::evidence::write_record(EvidenceStore::PERSONAL, &canon, &bad).unwrap();
+    let err = load_all(EvidenceStore::PERSONAL, &canon, &canon).unwrap_err();
+    assert_eq!(err.kind, "malformed");
+}
+
+#[test]
+fn unresolved_evidence_fails_closed_per_kind() {
+    use crate::config::LayoutKind;
+    let fx = Pfx::new();
+    let canon = fs::canonicalize(fx.root()).unwrap();
+    for kind in [LayoutKind::Shared, LayoutKind::Personal] {
+        assert!(!unresolved_evidence(fx.root(), kind).unwrap(), "{kind}");
+    }
+    // `mine`: a personal conflict in the main checkout.
+    fx.write(P_LIVE, &body(&[(2, "line 2 LOCAL")]));
+    fx.write(P_PRISTINE, &old());
+    fx.up(&fx.personal(), &dist_of(&new()));
+    assert!(unresolved_evidence(fx.root(), LayoutKind::Personal).unwrap());
+    assert!(!unresolved_evidence(fx.root(), LayoutKind::Shared).unwrap());
+
+    // `others`: a shared record for another (worktree) root counts too.
+    let other = Record {
+        version: 1,
+        record_id: "skp_eeeeeeeeeeee".into(),
+        root: PathBuf::from("/some/worktree"),
+        updated_run: "sku_eeeeeeeeeeee".into(),
+        entries: Vec::new(),
+    };
+    super::evidence::write_record(EvidenceStore::SHARED, &canon, &other).unwrap();
+    assert!(unresolved_evidence(fx.root(), LayoutKind::Shared).unwrap());
+
+    // A malformed personal record is an error for personal only.
+    fs::write(
+        EvidenceStore::PERSONAL
+            .pending_dir(&canon)
+            .join("garbage.json"),
+        "not json",
+    )
+    .unwrap();
+    assert!(unresolved_evidence(fx.root(), LayoutKind::Personal).is_err());
+    assert!(unresolved_evidence(fx.root(), LayoutKind::Shared).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn personal_tree_refuses_links_in_its_parents() {
+    let fx = Pfx::new();
+    let elsewhere = TempDir::new().unwrap();
+    fs::create_dir_all(elsewhere.path().join("skills")).unwrap();
+    fs::create_dir_all(fx.p(".autobuild")).unwrap();
+    symlink(elsewhere.path().join("skills"), fx.p(".autobuild/skills")).unwrap();
+    let d = dist_of(&old());
+    let err = upgrade(&fx.personal(), &d, fx.root()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("refusing to upgrade skills"),
+        "{err:#}"
+    );
+    assert!(pending_upgrade(&fx.personal(), &d).is_err());
+    let c = fx.check(&fx.personal(), &d);
+    assert!(
+        c.violations.iter().any(|v| v.rule == "unsafe_path"),
+        "{c:#?}"
+    );
+    assert!(
+        fs::read_dir(elsewhere.path().join("skills"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
 }

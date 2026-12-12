@@ -1443,6 +1443,10 @@ mod tests {
                     "./node_modules/.bin/ab --version",
                     "Never run `ab restart --now` on your own",
                     "Close the ticket first, because `ab build abort` resets an `in_progress` ticket to `ready`",
+                    // #1667: personal skills upgrade locally, never through a ticket or build.
+                    "`Local skill upgrade available`",
+                    "Never file `Upgrade Autobuild skills to …`",
+                    "In a personal setup, `Upgrade Autobuild to <version>` upgrades only `ab`",
                 ],
             ),
             (
@@ -1459,6 +1463,14 @@ mod tests {
                     "ab skills upgrade --ticket-body",
                     "## Reconciler handoff` section pasted verbatim",
                     "## Code review` section pasted verbatim",
+                    // #1667: personal layouts never touch skills in an upgrade build.
+                    "In a personal layout the build never touches skills",
+                    "skips `<new-ab> skills upgrade --json`",
+                    "or skills were skipped because the layout is personal",
+                    "do not run `--ticket-body`",
+                    "ask `code-reviewer` only to check the dependency diff",
+                    "omit outcome counts and `reconciler` notes",
+                    "If the layout is `personal`, run no `ab skills upgrade` command",
                 ],
             ),
             (
@@ -1477,6 +1489,26 @@ mod tests {
                 assert!(skill.contains(phrase), "{role} skill lacks `{phrase}`");
             }
         }
+
+        // The personal escalation comes before the skills build runs anything.
+        let lead = default_skill_content("lead").unwrap();
+        let section = &lead[lead
+            .find("### `Upgrade Autobuild skills to <version>`")
+            .unwrap()..];
+        let escalate = section
+            .find("If the layout is `personal`, run no `ab skills upgrade` command")
+            .unwrap();
+        let step1 = section.find("1. **Workflow exception:**").unwrap();
+        assert!(escalate < step1, "personal escalation must precede step 1");
+        // And the full upgrade's personal carve-out precedes its step 1.
+        let full = &lead[lead.find("### `Upgrade Autobuild to <version>`").unwrap()..];
+        assert!(
+            full.find("In a personal layout the build never touches skills")
+                .unwrap()
+                < full
+                    .find("1. Run `ab build update --stage coding`")
+                    .unwrap()
+        );
     }
 
     /// The skill summaries and the binary-shipped procedure (single source of truth) name the
@@ -2869,9 +2901,12 @@ mod tests {
         );
         assert!(detect_legacy_1x_skills(root).unwrap().is_empty());
         assert!(
-            crate::skill_upgrade::pending_upgrade(root, &SkillDistribution::embedded())
-                .unwrap()
-                .is_empty()
+            crate::skill_upgrade::pending_upgrade(
+                &SkillTree::shared(root),
+                &SkillDistribution::embedded()
+            )
+            .unwrap()
+            .is_empty()
         );
     }
 
@@ -2929,8 +2964,11 @@ mod tests {
             detect_legacy_1x_skills(root).unwrap()
         );
         // The existing detection signal surfaces the stale guide instead.
-        let drift =
-            crate::skill_upgrade::pending_upgrade(root, &SkillDistribution::embedded()).unwrap();
+        let drift = crate::skill_upgrade::pending_upgrade(
+            &SkillTree::shared(root),
+            &SkillDistribution::embedded(),
+        )
+        .unwrap();
         assert_eq!(
             drift,
             vec![crate::skill_upgrade::RoleDrift {
