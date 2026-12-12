@@ -164,9 +164,7 @@ runner = "sh:cat >/dev/null"
 }
 
 fn write_executable(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(path, body);
 }
 
 /// Runner script that blocks until `gate` exists (bounded), after recording `ready`.

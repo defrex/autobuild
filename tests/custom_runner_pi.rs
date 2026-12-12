@@ -123,8 +123,7 @@ impl Fixture {
         let bin = TempDir::new().unwrap();
         let root = repo.path().canonicalize().unwrap();
         let pi = bin.path().join("pi");
-        fs::write(&pi, stub_pi(side.path())).unwrap();
-        fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
+        support::write_exec(&pi, stub_pi(side.path()));
         fs::write(side.path().join("scenario"), scenario).unwrap();
         Self {
             _repo: repo,

@@ -67,14 +67,7 @@ fn write_config(repo: &Path, body: &str) {
 }
 
 fn write_executable_script(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
-    }
+    support::write_exec(path, body);
 }
 
 fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F, desc: &str) {

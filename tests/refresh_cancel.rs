@@ -9,7 +9,6 @@
 //! anything and runs its cases sequentially.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -103,7 +102,7 @@ impl Shim {
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&ctl).unwrap();
         let shim = bin.join("git");
-        fs::write(
+        support::write_exec(
             &shim,
             format!(
                 r#"#!/bin/sh
@@ -122,9 +121,7 @@ exec "{real}" "$@"
 "#,
                 ctl = ctl.display(),
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         Self {
             _dir: dir,
             bin,

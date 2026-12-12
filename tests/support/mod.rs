@@ -11,8 +11,9 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// True for an environment key a sanitized test subprocess must never inherit: every `AB_*` key,
 /// plus every external agent harness detector (`autobuild::service::EXTERNAL_AGENT_ENV_DETECTORS`,
@@ -237,5 +238,59 @@ pub fn assert_tree_unchanged(root: &Path, baseline: &BTreeMap<PathBuf, Entry>, c
         "{context}: {} changed:\n  {}",
         root.display(),
         diffs.join("\n  ")
+    );
+}
+
+/// Writes `body` to `path` with mode 0755 from a child process (`cat` + `chmod`), so this
+/// multi-threaded test process never holds a writable fd to a file it later execs. A test thread
+/// forking at the same moment could inherit that fd, and the exec would then fail with ETXTBSY
+/// ("Text file busy", rust-lang/rust#114554). Use it for every script or binary a test runs.
+pub fn write_exec(path: &Path, body: impl AsRef<[u8]>) {
+    let mut child = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 -- \"$1\"", "_"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn sh to write {}: {e}", path.display()));
+    // Taking the handle out and dropping it at the end of this statement closes the pipe, so
+    // `cat` sees EOF before `wait`.
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(body.as_ref())
+        .unwrap_or_else(|e| panic!("write {} through sh: {e}", path.display()));
+    let status = child
+        .wait()
+        .unwrap_or_else(|e| panic!("wait for sh writing {}: {e}", path.display()));
+    assert!(
+        status.success(),
+        "writing {} failed: {status}",
+        path.display()
+    );
+}
+
+/// Copies `from` to `to` (creating or overwriting it) and sets mode 0755 from a child process
+/// (`cp` + `chmod`), for the same ETXTBSY reason as [`write_exec`]. `to` must not be a running
+/// executable; to replace one, copy to a fresh path and `fs::rename` it over the target.
+pub fn copy_exec(from: &Path, to: &Path) {
+    let status = Command::new("sh")
+        .args(["-c", "cp -- \"$1\" \"$2\" && chmod 755 -- \"$2\"", "_"])
+        .arg(from)
+        .arg(to)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap_or_else(|e| {
+            panic!(
+                "spawn sh to copy {} to {}: {e}",
+                from.display(),
+                to.display()
+            )
+        });
+    assert!(
+        status.success(),
+        "copying {} to {} failed: {status}",
+        from.display(),
+        to.display()
     );
 }

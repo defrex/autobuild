@@ -11,7 +11,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
@@ -325,7 +324,7 @@ fn specialist_turns_run_inside_external_and_legacy_worktrees() {
     let side = TempDir::new().unwrap();
     let side_dir = canon(side.path());
     let script = side_dir.join("lead.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ncat >/dev/null\nout=\"{dir}/$AB_BUILD\"\npwd -P > \"$out.pwd\"\n\
@@ -335,9 +334,7 @@ fn specialist_turns_run_inside_external_and_legacy_worktrees() {
             dir = side_dir.display(),
             ab = ab_bin().display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let repo = Repo::with_config(&format!(
         "\n[runtime]\nturn_timeout_seconds = 120\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd:{}\"\n",
         script.display()

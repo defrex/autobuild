@@ -77,16 +77,13 @@ impl Env {
 
     /// A stub coding CLI `name` that records each launch in `$STUB_OUT`.
     fn stub_cli(&self, name: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let p = self.bin.path().join(name);
-        fs::write(
+        support::write_exec(
             &p,
             format!(
                 "#!/bin/sh\n{{ echo \"cli={name}\"; echo \"root=$AB_REPO_ROOT\"; echo \"role=${{AB_ROLE-unset}}\"; echo \"actor=${{AB_ACTOR-unset}}\"; for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done; echo '---end'; }} >> \"$STUB_OUT\"\nexit 0\n"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 
     /// Every recorded stub launch, in order.

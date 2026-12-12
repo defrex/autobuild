@@ -265,7 +265,6 @@ fn fresh_director_prompt_carries_restart_ready() {
 
 #[cfg(target_os = "linux")]
 mod live {
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     use std::process::Child;
 
@@ -298,7 +297,7 @@ mod live {
             let bin_dir = tmp.join("bin");
             fs::create_dir_all(&bin_dir).unwrap();
             let bin = bin_dir.join("ab");
-            fs::copy(ab_bin(), &bin).unwrap();
+            support::copy_exec(&ab_bin(), &bin);
             let log = tmp.join("up.log");
             let path = format!(
                 "{}:{}",
@@ -336,8 +335,7 @@ mod live {
         /// Atomically replaces the launched binary (the running image becomes `(deleted)`).
         fn replace_bin(&self, from: &Path) {
             let tmp = self.bin.with_extension("new");
-            fs::copy(from, &tmp).unwrap();
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+            support::copy_exec(from, &tmp);
             fs::rename(&tmp, &self.bin).unwrap();
         }
 
@@ -481,7 +479,7 @@ mod live {
         );
         wait_until(&up, "runtime", || runtime_holder(&root));
         let fake = dir.path().join("fake-ab");
-        fs::write(&fake, "#!/bin/sh\necho 'ab 99.0.0'\n").unwrap();
+        support::write_exec(&fake, "#!/bin/sh\necho 'ab 99.0.0'\n");
         up.replace_bin(&fake);
         wait_until(&up, "on-disk 99.0.0", || {
             on_disk(&root).filter(|v| v == "99.0.0")
@@ -531,8 +529,7 @@ mod live {
             ".pnpm/@defrex+{subdir}@2/node_modules/@defrex/{subdir}/bin"
         ));
         fs::create_dir_all(&plat).unwrap();
-        fs::write(plat.join("ab"), "#!/bin/sh\necho 'ab 99.0.0'\n").unwrap();
-        fs::set_permissions(plat.join("ab"), fs::Permissions::from_mode(0o755)).unwrap();
+        support::write_exec(&plat.join("ab"), "#!/bin/sh\necho 'ab 99.0.0'\n");
         std::os::unix::fs::symlink(
             format!("../../../@defrex+{subdir}@2/node_modules/@defrex/{subdir}"),
             store.join(subdir),

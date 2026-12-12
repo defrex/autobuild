@@ -197,14 +197,7 @@ elif [ "$AB_ROLE" = "coder" ]; then
 fi
 "#
     );
-    fs::write(&fake_runner, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&fake_runner).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_runner, perms).unwrap();
-    }
+    support::write_exec(&fake_runner, script);
     run_git(&root, &["add", "fake-runner.sh"]);
     run_git(&root, &["commit", "-m", "add fake runner"]);
 
@@ -1771,14 +1764,7 @@ fi
         ab_bin = ab_bin,
         sync = sync_dir.display()
     );
-    fs::write(&fake_runner, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&fake_runner).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_runner, perms).unwrap();
-    }
+    support::write_exec(&fake_runner, script);
     run_git(&root, &["add", "barrier-runner.sh"]);
     run_git(&root, &["commit", "-m", "add deterministic barrier runner"]);
 
@@ -1995,14 +1981,7 @@ fi
         ab_bin = ab_bin,
         sync = sync_dir.display()
     );
-    fs::write(&fake_runner, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&fake_runner).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_runner, perms).unwrap();
-    }
+    support::write_exec(&fake_runner, script);
     run_git(&root, &["add", "interrupt-runner.sh"]);
     run_git(&root, &["commit", "-m", "add interrupt runner"]);
 
@@ -2236,14 +2215,7 @@ if [ "$AB_ROLE" = "director" ]; then
 fi
 "#
     );
-    fs::write(&fake_runner, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&fake_runner).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_runner, perms).unwrap();
-    }
+    support::write_exec(&fake_runner, script);
     run_git(&root, &["add", "director-runner.sh"]);
     run_git(&root, &["commit", "-m", "add reactive director runner"]);
 
@@ -2306,14 +2278,7 @@ runner = "cmd:{}"
 }
 
 fn write_executable_script(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
-    }
+    support::write_exec(path, body);
 }
 
 fn list_turn_runs(board: &Board) -> Vec<(String, String, Option<String>, Option<i32>)> {

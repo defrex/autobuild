@@ -746,30 +746,24 @@ fn parent_fence_two_executors_never_share_a_holder() {
 /// configured fsmonitor hook is never invoked by the probe.
 #[test]
 fn parent_cleanliness_probe_is_stop_aware() {
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     let fx = fixture();
     let root = fx.root.clone();
     let pids = root.join("filter.pids");
     let fsmon_marker = root.join("fsmonitor.ran");
     let filter = root.join("slow-clean.sh");
-    fs::write(
+    support::write_exec(
         &filter,
         format!(
             "#!/bin/sh\necho $$ >> {p}\nsleep 60 &\necho $! >> {p}\nwait\ncat\n",
             p = pids.display()
         ),
-    )
-    .unwrap();
+    );
     let fsmon = root.join("fsmonitor.sh");
-    fs::write(
+    support::write_exec(
         &fsmon,
         format!("#!/bin/sh\ntouch {}\nexit 1\n", fsmon_marker.display()),
-    )
-    .unwrap();
-    for f in [&filter, &fsmon] {
-        fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     git(
         &root,
         &["config", "filter.slow.clean", filter.to_str().unwrap()],
@@ -931,18 +925,13 @@ fn executor_death_during_parent_git(death: Death) {
     fs::create_dir_all(&marker_dir).unwrap();
     let pids_file = marker_dir.join("parent-git.pids");
     let script = cfg_tmp.path().join("parent-git.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\nsleep 300 &\necho \"$$ $(ps -o pgid= -p $$ | tr -d ' ') $!\" > {f}.tmp\nmv {f}.tmp {f}\nwait\n",
             f = pids_file.display()
         ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 
     // 1. The CLI executor resumes the journal and reaches the parent Git child.
     let mut cli = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root)
@@ -1181,7 +1170,7 @@ fn local_merge_cli_sigkill_mid_merge_keeps_parent_writers_out() {
     let hooks = aux.path().join("hooks");
     fs::create_dir_all(&hooks).unwrap();
     let hook = hooks.join("pre-merge-commit");
-    fs::write(
+    support::write_exec(
         &hook,
         format!(
             "#!/bin/sh\n[ -e '{m}' ] && exit 0\nexec >>'{out}' 2>&1\n\
@@ -1191,12 +1180,7 @@ fn local_merge_cli_sigkill_mid_merge_keeps_parent_writers_out() {
             r = release.display(),
             out = aux.path().join("hook.out").display(),
         ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     git(
         &root,
         &["config", "core.hooksPath", hooks.to_str().unwrap()],

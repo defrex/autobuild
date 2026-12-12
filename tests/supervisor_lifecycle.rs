@@ -1,7 +1,6 @@
 //! T-41 CP4: fenced supervisor startup, bounded shutdown drain and lease release.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
@@ -78,7 +77,7 @@ fn supervisor_shutdown_drains_running_turn_and_releases_lease() {
     let root = repo.path().to_path_buf();
     let ready = side.path().join("lead.ready");
     let script = side.path().join("fake-lead.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ntrap 'exit 143' TERM\ncat >/dev/null\nsleep 1000 &\necho \"$$ $!\" > {}.tmp && mv {}.tmp {}\nwait\n",
@@ -86,9 +85,7 @@ fn supervisor_shutdown_drains_running_turn_and_releases_lease() {
             ready.display(),
             ready.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     init_repo(
         &root,
         &format!(
@@ -222,15 +219,13 @@ fn shutdown_interrupts_specialist_with_successor_and_no_specialist_done() {
     let dir = side.path();
     let script = dir.join("fake.sh");
     // Each role writes `<role>.ready` with its leader and grandchild PIDs, then blocks.
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ntrap 'exit 143' TERM\ncat >/dev/null\nsleep 1000 &\necho \"$$ $!\" > {d}/$AB_ROLE.tmp && mv {d}/$AB_ROLE.tmp {d}/$AB_ROLE.ready\nwait\n",
             d = dir.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     init_repo(
         &root,
         &format!(
@@ -320,7 +315,7 @@ fn interrupted_lead_resumes_native_session_on_next_startup() {
     let root = repo.path().to_path_buf();
     let d = side.path().display().to_string();
     let script = side.path().join("fake-resume.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ntrap 'exit 143' TERM\n\
@@ -334,9 +329,7 @@ fn interrupted_lead_resumes_native_session_on_next_startup() {
              echo \"$$\" > {d}/lead.tmp && mv {d}/lead.tmp {d}/lead.ready\n\
              sleep 1000 &\nwait\n"
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     init_repo(
         &root,
         &format!(
@@ -433,7 +426,7 @@ fn resumed_director_turn_gets_health_check_section() {
     let root = repo.path().to_path_buf();
     let d = side.path().display().to_string();
     let script = side.path().join("fake-director.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ntrap 'exit 143' TERM\n\
@@ -447,9 +440,7 @@ fn resumed_director_turn_gets_health_check_section() {
              echo \"$$\" > {d}/director.tmp && mv {d}/director.tmp {d}/director.ready\n\
              sleep 1000 &\nwait\n"
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     init_repo(
         &root,
         &format!(
@@ -549,7 +540,7 @@ fn interrupted_specialist_resume_successor_resumes_its_session() {
     let root = repo.path().to_path_buf();
     let d = side.path().display().to_string();
     let script = side.path().join("fake-resume.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ntrap 'exit 143' TERM\n\
@@ -563,9 +554,7 @@ fn interrupted_specialist_resume_successor_resumes_its_session() {
              echo \"$$\" > {d}/$AB_ROLE.tmp && mv {d}/$AB_ROLE.tmp {d}/$AB_ROLE.ready\n\
              sleep 1000 &\nwait\n"
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     init_repo(
         &root,
         &format!(
@@ -720,7 +709,7 @@ fn rejected_resume_gets_exactly_one_fresh_retry_then_one_wake() {
     let root = repo.path().to_path_buf();
     let d = side.path().display().to_string();
     let script = side.path().join("fake-reject.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ntrap 'exit 143' TERM\n\
@@ -742,9 +731,7 @@ fn rejected_resume_gets_exactly_one_fresh_retry_then_one_wake() {
              echo \"$$\" > {d}/coder.tmp && mv {d}/coder.tmp {d}/coder.ready\n\
              sleep 1000 &\nwait\n"
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     init_repo(
         &root,
         &format!(
@@ -884,7 +871,7 @@ fn ab_spawn_cli_resumes_timed_out_specialist_with_updated_assignment() {
     let root = repo.path().canonicalize().unwrap();
     let d = side.path().display().to_string();
     let script = side.path().join("fake-a.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ntrap 'exit 143' TERM\n\
@@ -898,9 +885,7 @@ fn ab_spawn_cli_resumes_timed_out_specialist_with_updated_assignment() {
              echo 'ab-session-id: S-a'\n\
              sleep 1000 &\nwait\n"
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     init_repo(
         &root,
         &format!(
@@ -1021,15 +1006,13 @@ fn ab_up_subprocess_sigterm_drains_and_exits() {
     let root = repo.path().canonicalize().unwrap();
     let dir = side.path();
     let script = dir.join("fake.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ntrap 'exit 143' TERM\ncat >/dev/null\nsleep 1000 &\necho \"$$ $!\" > {d}/$AB_ROLE.tmp && mv {d}/$AB_ROLE.tmp {d}/$AB_ROLE.ready\nwait\n",
             d = dir.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     init_repo(
         &root,
         &format!(
@@ -1151,7 +1134,7 @@ fn renewal_failure_kills_active_writer_and_keeps_its_rows() {
     let root = repo.path().to_path_buf();
     let dir = side.path();
     let script = dir.join("writer.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ntrap 'exit 143' TERM\n\
@@ -1162,9 +1145,7 @@ fn renewal_failure_kills_active_writer_and_keeps_its_rows() {
              wait\n",
             d = dir.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     init_repo(
         &root,
         &format!(
@@ -1266,7 +1247,7 @@ fn ab_up_subprocess_never_leaks_stale_resume_env() {
     let root = repo.path().canonicalize().unwrap();
     let dir = side.path();
     let script = dir.join("env.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ncat >/dev/null\n\
@@ -1274,9 +1255,7 @@ fn ab_up_subprocess_never_leaks_stale_resume_env() {
              exit 0\n",
             d = dir.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     init_repo(
         &root,
         &format!(
@@ -1338,7 +1317,7 @@ fn ab_up_drain_with_stuck_db_returns_by_the_deadline_keeping_the_lease() {
     let root = repo.path().canonicalize().unwrap();
     let dir = side.path();
     let script = dir.join("fake.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ntrap 'exit 143' TERM\n\
@@ -1346,9 +1325,7 @@ fn ab_up_drain_with_stuck_db_returns_by_the_deadline_keeping_the_lease() {
              cat >/dev/null\nsleep 1000 &\necho \"$$ $!\" > {d}/coder.tmp && mv {d}/coder.tmp {d}/coder.ready\nwait\n",
             d = dir.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     init_repo(
         &root,
         &format!(
@@ -1547,7 +1524,7 @@ fn crash_restart_no_overlapping_writer() {
     let dir = side.path();
     let d = dir.display();
     let script = dir.join("fake.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\n\
@@ -1563,9 +1540,7 @@ fn crash_restart_no_overlapping_writer() {
              echo \"$$ $S $W\" > {d}/coder.tmp && mv {d}/coder.tmp {d}/coder.ready\n\
              wait\n"
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     init_repo(
         &root,
         &format!(
@@ -2359,7 +2334,7 @@ fn resumed_prompt_lists_then_drops_pending_timers(lead: bool) {
     let root = repo.path().to_path_buf();
     let d = side.path().display().to_string();
     let script = side.path().join("fake-resume.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ntrap 'exit 143' TERM\n\
@@ -2380,9 +2355,7 @@ fn resumed_prompt_lists_then_drops_pending_timers(lead: bool) {
              echo \"$$\" > {d}/fresh.tmp && mv {d}/fresh.tmp {d}/fresh.ready\n\
              sleep 1000 &\nwait\n"
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let runner = format!("cmd+resume:{}", script.display());
     let config = if lead {
         format!(

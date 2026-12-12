@@ -57,18 +57,10 @@ fn failing_runner_stub_dir() -> &'static Path {
             let dir = TempDir::new().expect("create failing runner stub dir");
             for name in ["claude", "codex", "agy"] {
                 let path = dir.path().join(name);
-                fs::write(
+                support::write_exec(
                     &path,
                     "#!/bin/sh\necho \"ERROR: real CLI runner '$0' invoked unexpectedly during isolated test\" >&2\nexit 97\n",
-                )
-                .expect("write failing runner stub");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mut perms = fs::metadata(&path).unwrap().permissions();
-                    perms.set_mode(0o755);
-                    fs::set_permissions(&path, perms).unwrap();
-                }
+                );
             }
             dir
         })
@@ -753,8 +745,6 @@ fn non_tty_behavior_for_ab_up_and_ab_ui() {
 #[cfg(unix)]
 #[test]
 fn dump_frame_never_probes_clipboard_tools() {
-    use std::os::unix::fs::PermissionsExt;
-
     let non_git = TempDir::new().unwrap();
     let fakes = TempDir::new().unwrap();
     let marker = fakes.path().join("marker");
@@ -767,12 +757,10 @@ fn dump_frame_never_probes_clipboard_tools() {
         "pbpaste",
     ] {
         let path = fakes.path().join(name);
-        fs::write(
+        support::write_exec(
             &path,
             format!("#!/bin/sh\necho \"$0\" >> '{}'\n", marker.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
     let mut paths = vec![fakes.path().to_path_buf()];
     if let Some(existing) = std::env::var_os("PATH") {

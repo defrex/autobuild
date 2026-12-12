@@ -50,21 +50,19 @@ const COMPANIONS: [&str; 3] = ["ab-tickets-github", "ab-tickets-linear", "ab-for
 
 /// A stub companion named `name` that prints `<name> 0.0.0-stub` for `--version`.
 fn write_stub_companion(path: &Path, name: &str) {
-    fs::write(
+    support::write_exec(
         path,
         format!(
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"{name} 0.0.0-stub\"; exit 0; fi\nexit 2\n"
         ),
-    )
-    .expect("write stub companion");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod stub companion");
+    );
 }
 
 /// A directory holding a copy of `ab` plus every stub companion, laid out like
 /// a build's `target/<triple>/release` directory.
 fn bin_dir_with_companion(dir: &Path) -> PathBuf {
     fs::create_dir_all(dir).expect("create bin dir");
-    fs::copy(ab_bin(), dir.join("ab")).expect("copy ab");
+    support::copy_exec(&ab_bin(), &dir.join("ab"));
     for name in COMPANIONS {
         write_stub_companion(&dir.join(name), name);
     }
@@ -236,8 +234,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
         if file_type.is_dir() {
             copy_dir_recursive(&entry.path(), &target);
         } else {
-            fs::copy(entry.path(), &target).expect("copy file");
             let perms = fs::metadata(entry.path()).expect("meta").permissions();
+            if perms.mode() & 0o111 != 0 {
+                // Executables (the staged platform `bin/ab`) are spawned later, so copy them in
+                // a child process (ETXTBSY, see `support::copy_exec`); `set_permissions` then
+                // restores the source mode and opens no fd.
+                support::copy_exec(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), &target).expect("copy file");
+            }
             fs::set_permissions(&target, perms).expect("set perms");
         }
     }
@@ -842,7 +847,7 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
     for (target, _, _, _, _) in PLATFORM_TARGETS {
         let dir = artifacts_dir.join(target);
         fs::create_dir_all(&dir).expect("create artifact target dir");
-        fs::copy(ab_bin(), dir.join("ab")).expect("copy binary to artifacts dir");
+        support::copy_exec(&ab_bin(), &dir.join("ab"));
         for companion in COMPANIONS {
             write_stub_companion(&dir.join(companion), companion);
         }
@@ -1091,12 +1096,10 @@ fn wrapper_forwards_sigterm_deterministically() {
     .expect("chmod ab.js");
 
     let stub_path = host_bin_dir.join("ab");
-    fs::write(
+    support::write_exec(
         &stub_path,
         "#!/bin/sh\ntrap 'echo forwarded; exit 42' TERM\necho ready\nwhile :; do sleep 0.1; done\n",
-    )
-    .expect("write signal stub");
-    fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+    );
 
     let mut child = node_cmd()
         .current_dir(tmp.path())
@@ -1943,8 +1946,7 @@ impl PnpmFixture {
                 .replace("@ROOT@", &root.display().to_string())
                 .replace("@LOG@", &log.display().to_string())
                 .replace("@PKG@", host_pkg);
-            fs::write(plat.join("ab"), format!("#!/bin/sh\n{body}\n")).unwrap();
-            fs::set_permissions(plat.join("ab"), fs::Permissions::from_mode(0o755)).unwrap();
+            support::write_exec(&plat.join("ab"), format!("#!/bin/sh\n{body}\n"));
             std::os::unix::fs::symlink(
                 format!("../../../@defrex+{host_subdir}@{v}/node_modules/@defrex/{host_subdir}"),
                 store.join(host_subdir),
