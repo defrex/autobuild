@@ -366,26 +366,60 @@ fn a_blocked_probe_never_blocks_the_tick() {
     sup.drain().unwrap();
 }
 
+/// The escaped descendant's PID once it has published one (`None` for a missing, partial or
+/// unsafe value: never 0, 1 or negative, so a `kill` on it cannot hit a group or init).
+fn read_escaped_pid(path: &Path) -> Option<i32> {
+    let pid: i32 = fs::read_to_string(path).ok()?.trim().parse().ok()?;
+    (pid > 1).then_some(pid)
+}
+
+/// SIGKILLs the escaped descendant named in the PID file when dropped, so it never outlives
+/// the test on either the pass or the panic path. Reads the file at drop time, so a panic
+/// before the PID is published kills nothing.
+struct KillEscapedOnDrop(PathBuf);
+
+impl Drop for KillEscapedOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = read_escaped_pid(&self.0) {
+            #[cfg(unix)]
+            // SAFETY: plain kill(2) on the test's own escaped `sleep`; `read_escaped_pid`
+            // rules out 0, 1 and negative values.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            #[cfg(not(unix))]
+            let _ = pid;
+        }
+    }
+}
+
 #[test]
 fn failed_drain_keeps_the_lease_and_aborts_the_restart() {
-    // The Lead ignores TERM and leaves an escaped descendant (own session) on its stdout, so
-    // the worker outlives a 300 ms drain.
+    // The Lead ignores TERM and leaves an escaped descendant (own session) holding its stdout,
+    // so the worker cannot finish within the 300 ms drain and the lease release then finds the
+    // deadline spent. The descendant publishes its PID (atomically, after `setsid`), and we wait
+    // for it before requesting the restart: otherwise the drain can kill the Lead's process
+    // group before the child has left it, and the drain would succeed.
     let e = env("", 0);
     let s = e.side.path();
     let escaped = s.join("escaped.pid");
     script(
         &s.join("lead.sh"),
         &format!(
-            "trap '' TERM\ncat >/dev/null\nsetsid sh -c 'echo $$ > {escaped}; exec sleep 30' &\necho $$ >> {started}\nwhile [ ! -e {release} ]; do sleep 0.05; done",
+            "trap '' TERM\ncat >/dev/null\nsetsid sh -c 'echo $$ > \"{escaped}.tmp\" && mv \"{escaped}.tmp\" \"{escaped}\"; exec sleep 30' &\necho $$ >> {started}\nwhile [ ! -e {release} ]; do sleep 0.05; done",
             escaped = escaped.display(),
             started = s.join("lead.started").display(),
             release = s.join("lead.release").display(),
         ),
     );
+    let _escaped_guard = KillEscapedOnDrop(escaped.clone());
     let flag = Arc::new(AtomicBool::new(false));
     let mut sup = e.supervisor(&flag);
     sup.set_drain_timeout_for_tests(Duration::from_millis(300));
     wait_lead_running(&e, &mut sup);
+    tick_until(&mut sup, "escaped descendant pid", |_| {
+        read_escaped_pid(&escaped).is_some()
+    });
     let holder = sup.lease_holder().unwrap().to_string();
     e.request(RestartMode::Now);
     sup.tick_once().unwrap();
@@ -400,9 +434,6 @@ fn failed_drain_keeps_the_lease_and_aborts_the_restart() {
         e.board().supervisor_runtime().unwrap().map(|rt| rt.holder),
         Some(holder)
     );
-    if let Ok(pid) = fs::read_to_string(&escaped) {
-        let _ = Command::new("kill").args(["-9", pid.trim()]).status();
-    }
 }
 
 #[test]
