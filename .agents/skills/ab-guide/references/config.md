@@ -60,8 +60,8 @@ A GitHub Issues tracker:
 
 ```toml
 [tickets]
-source = "github"            # "local" (default) | "github" | "command"
-# scope_label = "autobuild"  # default on github; "" = the whole repository; unset on local/command
+source = "github"            # "local" (default) | "github" | "linear" | "command"
+# scope_label = "autobuild"  # default on github; "" = the whole repository; unset on local/linear/command
 create_labels = ["agent-filed"] # added to every ticket `ab ticket create` makes
 ready_labels = []             # extra labels a ticket must carry to count as ready
 ready_assignee = "me"         # optional: only tickets assigned to this login count as ready
@@ -81,6 +81,25 @@ state_labels = { icebox = "icebox", ready = "ready", in_progress = "in-progress"
 - `ab ticket validate` (also `ab init --validate`) warns, read-only, when a GitHub repository still has 1.x's `autobuild:doing` label while `in_progress` is `autobuild:in-progress`.
   Either set `state_labels = { in_progress = "doing" }` to keep 1.x's label, or relabel open issues to `autobuild:in-progress`.
 - `create_assignee = "<login>"` assigns every created ticket.
+
+A Linear team:
+
+```toml
+[tickets]
+source = "linear"
+ready_assignee = "me"         # "me" or a Linear display name; emails are refused
+
+[tickets.linear]
+team_key = "ENG"              # required; ids read ENG-42
+state_map = { in_progress = "Doing", icebox = "Later" } # optional overrides
+```
+
+- Export `LINEAR_API_KEY` (a Linear personal API key) in the environment; it never goes in config.
+- Statuses map to Linear workflow state types by default: `triage` ↔ `triage`, `icebox` ↔ `backlog`, `ready` ↔ `unstarted`, `in_progress` ↔ `started`, `done` ↔ `completed`, `closed` ↔ `canceled`.
+  A `state_map` value names a state (case-insensitive) or one of those six types; writes go to it and reads claim it, while every other state still reads by type.
+- The team is the boundary: `scope_label` is unset on `linear`, and an explicit one limits Autobuild to issues carrying it.
+- `node` (any case) cannot appear in `scope_label`, `create_labels` or `ready_labels`; `--kind node` uses a label spelled exactly `node`.
+- `ab ticket validate` checks the key, the team, every `state_map` entry, labels and assignees.
 
 Any other tracker, through your own adapter executable:
 
@@ -334,7 +353,7 @@ enabled = false
 command = "./scripts/desktop-notify.sh"
 ```
 
-- Every other key is an error, never a warning (except the warned keys below): committed policy (`base_branch`, `[tickets]` source and labels, `[tickets.github]`, `[forge]` provider, command and `merge_policy`, `[forge.github]`, `[commands]`, `[verify]`), typos, and 1.x keys.
+- Every other key is an error, never a warning (except the warned keys below): committed policy (`base_branch`, `[tickets]` source and labels, `[tickets.github]`, `[tickets.linear]`, `[forge]` provider, command and `merge_policy`, `[forge.github]`, `[commands]`, `[verify]`), typos, and 1.x keys.
 - Tables merge key by key; a scalar or array replaces the whole value (`args = []` clears inherited args, and a local `events` replaces the committed array).
 - A local `[roles.<name>]` with no `[roles]` in `autobuild.toml` replaces the default role map, as if written there.
 - A local `[hooks.<name>]` adds a personal hook or overrides a committed one key by key; `enabled = false` turns a committed hook off for this checkout.
