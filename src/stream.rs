@@ -29,6 +29,7 @@
 //! `O(MAX_LINE_PARSE_BYTES)`, while the returned `Vec<TurnStreamEvent>` scales
 //! with the events parsed from the newly appended suffix.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -104,6 +105,10 @@ pub enum TurnStreamEvent {
         /// True for authoritative cumulative totals (e.g. `agy`/`claude` `result.usage`),
         /// false for per-step/per-turn increments.
         final_total: bool,
+        /// Runner message id (Claude `assistant.message.id`). Increments sharing an id are
+        /// repeated snapshots of one message's cumulative usage and are deduplicated, not summed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
     },
     Result {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,6 +269,7 @@ fn parse_custom_runner_event(runner: &str, line: &str) -> Option<Vec<TurnStreamE
             Some(vec![TurnStreamEvent::Usage {
                 usage,
                 final_total: opt_bool("final")?,
+                message_id: None,
             }])
         }
         _ => None,
@@ -414,6 +420,7 @@ fn parse_agy_line(line: &str) -> Vec<TurnStreamEvent> {
                 events.push(TurnStreamEvent::Usage {
                     usage,
                     final_total: false,
+                    message_id: None,
                 });
             }
 
@@ -435,6 +442,7 @@ fn parse_agy_line(line: &str) -> Vec<TurnStreamEvent> {
                 events.push(TurnStreamEvent::Usage {
                     usage,
                     final_total: true,
+                    message_id: None,
                 });
             }
             let status = res
@@ -650,6 +658,7 @@ fn parse_codex_line(line: &str) -> Vec<TurnStreamEvent> {
                 events.push(TurnStreamEvent::Usage {
                     usage,
                     final_total: false,
+                    message_id: None,
                 });
             }
             events.push(TurnStreamEvent::Result {
@@ -772,9 +781,19 @@ fn parse_claude_line(line: &str) -> Vec<TurnStreamEvent> {
                 .or_else(|| obj.get("usage"))
                 .and_then(parse_usage_value)
             {
+                // Claude repeats the same `message.id` and `message.usage` on every
+                // per-content-block `assistant` frame; the id lets `UsageAccumulator` count each
+                // message once. A blank id is treated as absent.
+                let message_id = message
+                    .and_then(|m| m.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
                 events.push(TurnStreamEvent::Usage {
                     usage,
                     final_total: false,
+                    message_id,
                 });
             }
 
@@ -822,6 +841,7 @@ fn parse_claude_line(line: &str) -> Vec<TurnStreamEvent> {
                 events.push(TurnStreamEvent::Usage {
                     usage,
                     final_total: true,
+                    message_id: None,
                 });
             }
             let status = obj
@@ -939,14 +959,42 @@ fn add_opt_i64(dst: &mut Option<i64>, src: Option<i64>) {
     }
 }
 
+/// Raises `seen` (one message's running field-wise max) to `incoming` and adds the growth
+/// to `dst`. A `None` incoming value changes nothing, so absent fields stay `None`.
+fn add_max_delta(dst: &mut Option<i64>, seen: &mut Option<i64>, incoming: Option<i64>) {
+    let Some(v) = incoming else {
+        return;
+    };
+    match *seen {
+        None => {
+            *seen = Some(v);
+            add_opt_i64(dst, Some(v));
+        }
+        Some(prev) if v > prev => {
+            *seen = Some(v);
+            add_opt_i64(dst, Some(v.saturating_sub(prev)));
+        }
+        Some(_) => {}
+    }
+}
+
 /// Streaming token-usage accumulator that prevents double-counting intermediate
 /// per-step/per-message usage against authoritative final `result.usage`
 /// totals, while retaining summed incremental totals if a turn times out or
 /// crashes before emitting a final result.
+///
+/// - `final_total: true` usage replaces every increment in [`Self::finish`].
+/// - Increments carrying a `message_id` are cumulative snapshots of one runner message
+///   (Claude repeats `message.usage` on each per-content-block `assistant` frame). They are
+///   deduplicated per id by field-wise max, and distinct ids are summed.
+/// - Increments without a `message_id` are summed as-is.
 #[derive(Debug, Clone, Default)]
 pub struct UsageAccumulator {
     final_usage: Option<TurnUsage>,
     incremental_usage: TurnUsage,
+    /// Field-wise max usage seen so far for each keyed message. `incremental_usage` already
+    /// includes these maxima, so `finish()` stays O(1).
+    per_message: HashMap<String, TurnUsage>,
 }
 
 impl UsageAccumulator {
@@ -955,20 +1003,52 @@ impl UsageAccumulator {
     }
 
     pub fn ingest_event(&mut self, event: &TurnStreamEvent) {
-        if let TurnStreamEvent::Usage { usage, final_total } = event {
-            if *final_total {
-                self.final_usage = Some(usage.clone());
-            } else {
-                add_opt_i64(&mut self.incremental_usage.input_tokens, usage.input_tokens);
-                add_opt_i64(
-                    &mut self.incremental_usage.output_tokens,
+        let TurnStreamEvent::Usage {
+            usage,
+            final_total,
+            message_id,
+        } = event
+        else {
+            return;
+        };
+        if *final_total {
+            self.final_usage = Some(usage.clone());
+            return;
+        }
+        let inc = &mut self.incremental_usage;
+        match message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            Some(id) => {
+                let seen = self.per_message.entry(id.to_string()).or_default();
+                add_max_delta(
+                    &mut inc.input_tokens,
+                    &mut seen.input_tokens,
+                    usage.input_tokens,
+                );
+                add_max_delta(
+                    &mut inc.output_tokens,
+                    &mut seen.output_tokens,
                     usage.output_tokens,
                 );
-                add_opt_i64(
-                    &mut self.incremental_usage.cached_tokens,
+                add_max_delta(
+                    &mut inc.cached_tokens,
+                    &mut seen.cached_tokens,
                     usage.cached_tokens,
                 );
-                add_opt_i64(&mut self.incremental_usage.total_tokens, usage.total_tokens);
+                add_max_delta(
+                    &mut inc.total_tokens,
+                    &mut seen.total_tokens,
+                    usage.total_tokens,
+                );
+            }
+            None => {
+                add_opt_i64(&mut inc.input_tokens, usage.input_tokens);
+                add_opt_i64(&mut inc.output_tokens, usage.output_tokens);
+                add_opt_i64(&mut inc.cached_tokens, usage.cached_tokens);
+                add_opt_i64(&mut inc.total_tokens, usage.total_tokens);
             }
         }
     }
@@ -2203,6 +2283,277 @@ mod tests {
         }
     }
 
+    /// One Claude `stream-json` `assistant` frame carrying a single content block.
+    fn claude_frame(id: Option<&str>, block: &str, usage: &str) -> String {
+        let id = id.map(|id| format!(r#""id":"{id}","#)).unwrap_or_default();
+        format!(r#"{{"type":"assistant","message":{{{id}"content":[{block}],"usage":{usage}}}}}"#)
+    }
+
+    fn tokens(input: i64, output: i64, cached: Option<i64>, total: i64) -> TurnUsage {
+        TurnUsage {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            cached_tokens: cached,
+            total_tokens: Some(total),
+        }
+    }
+
+    const THINKING: &str = r#"{"type":"thinking","thinking":"plan"}"#;
+    const TEXT: &str = r#"{"type":"text","text":"Working."}"#;
+    const TOOL_RESULT: &str = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"ok"}]}}"#;
+
+    fn tool_use(n: u32) -> String {
+        format!(r#"{{"type":"tool_use","id":"tu_{n}","name":"Bash","input":{{"command":"ls"}}}}"#)
+    }
+
+    /// The interrupted multi-message turn shared by the stream and transcript tests:
+    /// `msg_1` ×3 (1200/300/800), a tool result, then `msg_2` ×2 with output growing 50 → 100,
+    /// then a non-consecutive `msg_1` repeat. No `result` frame.
+    fn interrupted_multi_message_lines() -> Vec<String> {
+        let u1 = r#"{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":800}"#;
+        vec![
+            r#"{"type":"system","subtype":"init","session_id":"cl_1","model":"claude-x"}"#
+                .to_string(),
+            claude_frame(Some("msg_1"), THINKING, u1),
+            claude_frame(Some("msg_1"), TEXT, u1),
+            claude_frame(Some("msg_1"), &tool_use(1), u1),
+            TOOL_RESULT.to_string(),
+            claude_frame(
+                Some("msg_2"),
+                THINKING,
+                r#"{"input_tokens":400,"output_tokens":50,"cache_read_input_tokens":1500}"#,
+            ),
+            claude_frame(
+                Some("msg_2"),
+                TEXT,
+                r#"{"input_tokens":400,"output_tokens":100,"cache_read_input_tokens":1500}"#,
+            ),
+            claude_frame(Some("msg_1"), &tool_use(2), u1),
+        ]
+    }
+
+    #[test]
+    fn claude_interrupted_turn_dedups_repeated_message_usage() {
+        // thinking, text and three `tool_use` blocks of one API message, then the turn is
+        // interrupted before `result`. Summing frames would give 6000/1500/4000/7500.
+        let u = r#"{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":800}"#;
+        let lines = [
+            claude_frame(Some("msg_1"), THINKING, u),
+            claude_frame(Some("msg_1"), TEXT, u),
+            claude_frame(Some("msg_1"), &tool_use(1), u),
+            claude_frame(Some("msg_1"), &tool_use(2), u),
+            claude_frame(Some("msg_1"), &tool_use(3), u),
+        ];
+        assert_eq!(
+            extract_usage_from_lines("claude", lines.iter().map(String::as_str)),
+            tokens(1200, 300, Some(800), 1500)
+        );
+    }
+
+    #[test]
+    fn claude_interrupted_multi_message_turn_sums_distinct_ids() {
+        let lines = interrupted_multi_message_lines();
+        assert_eq!(
+            extract_usage_from_lines("claude", lines.iter().map(String::as_str)),
+            tokens(1600, 400, Some(2300), 2000)
+        );
+    }
+
+    #[test]
+    fn claude_completed_turn_still_uses_result_usage() {
+        let mut lines = interrupted_multi_message_lines();
+        lines.push(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Done.","usage":{"input_tokens":5000,"output_tokens":700,"cache_read_input_tokens":2000}}"#
+                .to_string(),
+        );
+        assert_eq!(
+            extract_usage_from_lines("claude", lines.iter().map(String::as_str)),
+            tokens(5000, 700, Some(2000), 5700)
+        );
+    }
+
+    #[test]
+    fn claude_assistant_frames_without_message_id_are_summed() {
+        // Documented edge case: with no `message.id` there is nothing to deduplicate on, so
+        // id-less frames (including a blank id) are summed as separate increments.
+        let u = r#"{"input_tokens":100,"output_tokens":10}"#;
+        let blank_id = format!(
+            r#"{{"type":"assistant","message":{{"id":"  ","content":[{TEXT}],"usage":{u}}}}}"#
+        );
+        let lines = [claude_frame(None, THINKING, u), blank_id];
+        assert_eq!(
+            extract_usage_from_lines("claude", lines.iter().map(String::as_str)),
+            tokens(200, 20, None, 220)
+        );
+    }
+
+    #[test]
+    fn usage_events_carry_message_id_only_for_claude_assistant_frames() {
+        let u = r#"{"input_tokens":1,"output_tokens":2}"#;
+        let usage_ids = |runner: &str, line: &str| -> Vec<(bool, Option<String>)> {
+            parse_stdout_line(runner, line)
+                .into_iter()
+                .filter_map(|e| match e {
+                    TurnStreamEvent::Usage {
+                        final_total,
+                        message_id,
+                        ..
+                    } => Some((final_total, message_id)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            usage_ids("claude", &claude_frame(Some(" msg_1 "), TEXT, u)),
+            vec![(false, Some("msg_1".to_string()))]
+        );
+        assert_eq!(
+            usage_ids("claude", &claude_frame(Some(""), TEXT, u)),
+            vec![(false, None)]
+        );
+        // Top-level `usage` fallback still picks up `message.id`.
+        assert_eq!(
+            usage_ids(
+                "claude",
+                &format!(
+                    r#"{{"type":"assistant","message":{{"id":"msg_9","content":[{TEXT}]}},"usage":{u}}}"#
+                )
+            ),
+            vec![(false, Some("msg_9".to_string()))]
+        );
+        assert_eq!(
+            usage_ids(
+                "claude",
+                &format!(r#"{{"type":"result","subtype":"success","id":"msg_1","usage":{u}}}"#)
+            ),
+            vec![(true, None)]
+        );
+        assert_eq!(
+            usage_ids(
+                "codex",
+                &format!(r#"{{"type":"turn.completed","id":"msg_1","usage":{u}}}"#)
+            ),
+            vec![(false, None)]
+        );
+        assert_eq!(
+            usage_ids(
+                "agy",
+                &format!(
+                    r#"{{"event":"step_update","step_update":{{"step_index":4,"state":"DONE","step_type":"agent_response","usage":{u}}}}}"#
+                )
+            ),
+            vec![(false, None)]
+        );
+        assert_eq!(
+            usage_ids(
+                "agy",
+                &format!(r#"{{"event":"result","result":{{"status":"SUCCESS","usage":{u}}}}}"#)
+            ),
+            vec![(true, None)]
+        );
+        assert_eq!(
+            usage_ids(
+                "sh:pi",
+                r#"{"ab_event":"usage","input_tokens":1,"output_tokens":2,"message_id":"msg_1"}"#
+            ),
+            vec![(false, None)]
+        );
+    }
+
+    #[test]
+    fn usage_accumulator_dedups_keyed_and_sums_unkeyed_increments() {
+        let ev = |input: i64, output: Option<i64>, id: Option<&str>, final_total: bool| {
+            TurnStreamEvent::Usage {
+                usage: TurnUsage {
+                    input_tokens: Some(input),
+                    output_tokens: output,
+                    ..Default::default()
+                },
+                final_total,
+                message_id: id.map(str::to_string),
+            }
+        };
+        let mut acc = UsageAccumulator::new();
+        acc.ingest_event(&ev(10, Some(1), Some("a"), false));
+        acc.ingest_event(&ev(7, Some(2), None, false));
+        // A later frame for `a` with a missing field and a smaller input keeps the maxima.
+        acc.ingest_event(&ev(5, None, Some("a"), false));
+        acc.ingest_event(&ev(10, Some(4), Some("a"), false));
+        acc.ingest_event(&ev(3, Some(3), Some("b"), false));
+        acc.ingest_event(&ev(7, Some(2), None, false));
+        // Whitespace-only ids are treated as absent and summed.
+        acc.ingest_event(&ev(1, Some(1), Some(" "), false));
+        let partial = acc.finish();
+        assert_eq!(
+            partial,
+            TurnUsage {
+                // a: 10, b: 3, unkeyed: 7 + 7 + 1.
+                input_tokens: Some(28),
+                // a: 4, b: 3, unkeyed: 2 + 2 + 1.
+                output_tokens: Some(12),
+                // No event carried cached tokens: still absent, never `Some(0)`.
+                cached_tokens: None,
+                // No event carried a total: backfilled from input + output.
+                total_tokens: Some(40),
+            }
+        );
+
+        acc.ingest_event(&ev(900, Some(100), None, true));
+        assert_eq!(
+            acc.finish(),
+            TurnUsage {
+                input_tokens: Some(900),
+                output_tokens: Some(100),
+                cached_tokens: None,
+                total_tokens: Some(1000),
+            }
+        );
+        // Increments after the final total are still overridden by it.
+        acc.ingest_event(&ev(50, Some(50), Some("c"), false));
+        assert_eq!(acc.finish().input_tokens, Some(900));
+    }
+
+    #[test]
+    fn usage_message_id_serde_is_additive() {
+        let without = TurnStreamEvent::Usage {
+            usage: tokens(1, 2, None, 3),
+            final_total: false,
+            message_id: None,
+        };
+        let json = serde_json::to_value(&without).unwrap();
+        assert!(!json.to_string().contains("message_id"), "{json}");
+        // JSON written before the field existed still deserializes.
+        assert_eq!(
+            serde_json::from_value::<TurnStreamEvent>(json).unwrap(),
+            without
+        );
+
+        let with = TurnStreamEvent::Usage {
+            usage: tokens(1, 2, None, 3),
+            final_total: false,
+            message_id: Some("msg_1".to_string()),
+        };
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["message_id"], "msg_1");
+        assert_eq!(
+            serde_json::from_value::<TurnStreamEvent>(json).unwrap(),
+            with
+        );
+    }
+
+    #[test]
+    fn extract_usage_from_transcript_dedups_interrupted_claude_messages() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("interrupted.jsonl");
+        let mut content = interrupted_multi_message_lines().join("\n");
+        content.push('\n');
+        fs::write(&path, content).unwrap();
+        assert_eq!(
+            extract_usage_from_transcript(&path, "claude").unwrap(),
+            tokens(1600, 400, Some(2300), 2000)
+        );
+    }
+
     #[test]
     fn claude_stream_json_realistic_turn_usage_not_double_counted() {
         // `claude -p --output-format stream-json --verbose` emits one `assistant` frame per
@@ -2583,7 +2934,7 @@ mod tests {
         assert_eq!(final_off, (content.len() + 1) as u64);
         assert!(completed_events.iter().any(|e| matches!(
             e,
-            TurnStreamEvent::Usage { usage, final_total: false }
+            TurnStreamEvent::Usage { usage, final_total: false, .. }
                 if usage.input_tokens == Some(100) && usage.output_tokens == Some(20)
         )));
     }

@@ -113,6 +113,7 @@ fn custom_runner_ab_event_lines_parse_into_stream_events() {
             vec![TurnStreamEvent::Usage {
                 usage: usage(10, 5, Some(3), 15),
                 final_total: false,
+                message_id: None,
             }]
         );
         assert_eq!(
@@ -120,6 +121,7 @@ fn custom_runner_ab_event_lines_parse_into_stream_events() {
             vec![TurnStreamEvent::Usage {
                 usage: usage(10, 5, None, 15),
                 final_total: true,
+                message_id: None,
             }]
         );
 
@@ -315,6 +317,7 @@ fn custom_runner_transcript_roundtrip_reads_events_and_usage() {
             TurnStreamEvent::Usage {
                 usage: usage(10, 2, Some(1), 12),
                 final_total: false,
+                message_id: None,
             },
             TurnStreamEvent::Raw {
                 text: "plain line".to_string(),

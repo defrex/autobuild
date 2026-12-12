@@ -1044,6 +1044,7 @@ mod tests {
                 ..Default::default()
             },
             final_total,
+            message_id: None,
         }
     }
 
@@ -1116,6 +1117,26 @@ mod tests {
         assert!(l.live_events.is_empty());
         l.push_live_event(usage(7, false));
         assert_eq!(l.live_tokens, Some(7));
+
+        // Claude repeats one message's usage on each per-content-block frame: frames sharing a
+        // `message_id` count once, and only growth within the message moves the total.
+        let keyed = |total: i64, id: &str| TurnStreamEvent::Usage {
+            usage: crate::board::TurnUsage {
+                total_tokens: Some(total),
+                ..Default::default()
+            },
+            final_total: false,
+            message_id: Some(id.to_string()),
+        };
+        l.reset_transcript();
+        assert!(l.push_live_event(keyed(100, "msg_1")));
+        assert!(!l.push_live_event(keyed(100, "msg_1")));
+        assert_eq!(l.live_tokens, Some(100));
+        assert!(l.push_live_event(keyed(130, "msg_1")));
+        assert_eq!(l.live_tokens, Some(130));
+        assert!(l.push_live_event(keyed(40, "msg_2")));
+        assert_eq!(l.live_tokens, Some(170));
+        assert!(window(&l).is_empty());
     }
 
     #[test]
