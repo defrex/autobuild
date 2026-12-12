@@ -3247,6 +3247,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     app.loaded_agent_events_base,
                     epoch,
                     inner.width as usize,
+                    app.display_tz,
                 ));
             }
 
@@ -4336,7 +4337,7 @@ fn fit_build_label(ticket_id: Option<&str>, text: &str, budget: usize) -> (Strin
     }
 }
 
-fn truncate_display_width(input: &str, max_width: usize) -> String {
+pub(super) fn truncate_display_width(input: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
@@ -6463,10 +6464,10 @@ mod tests {
         assert!(!txt_missing.contains("[*] "));
     }
 
-    /// The parsed `@agent` view wraps text, previews edits, correlates tool results by
+    /// The parsed `@agent` view wraps text, summarizes edits, correlates tool results by
     /// `call_id`, hides per-step usage, and shows live tokens while the turn runs.
     #[test]
-    fn agent_view_renders_wrapped_previews_correlated_results_and_live_tokens() {
+    fn agent_view_renders_compact_tools_correlated_results_and_live_tokens() {
         use crate::stream::TurnStreamEvent;
         let mut app = App::new(None);
         app.channels_open = true;
@@ -6527,21 +6528,11 @@ mod tests {
         app.loaded_agent_live_tokens = Some(4321);
         let txt = buffer_to_string(&render_app_buffer(&app, 120, 32));
         assert!(txt.contains("tokens: 4321"), "{txt}");
-        assert!(
-            txt.contains("[text] The tailer keeps partial lines"),
-            "{txt}"
-        );
-        assert!(
-            txt.lines()
-                .any(|l| l.contains("│        ") && l.contains("record in half.")),
-            "wrapped continuation hangs under the text:\n{txt}"
-        );
-        assert!(txt.contains("[tool] Read: src/a.rs"), "{txt}");
-        assert!(txt.contains("[ok] Read"), "{txt}");
-        assert!(txt.contains("[tool] Edit: src/a.rs"), "{txt}");
-        assert!(txt.contains("    - fn a() {}"), "{txt}");
-        assert!(txt.contains("    + fn a() -> u8 {"), "{txt}");
-        assert!(txt.contains("    +     1"), "{txt}");
+        assert!(txt.contains("The tailer keeps partial lines"), "{txt}");
+        assert!(txt.contains("record in half."), "{txt}");
+        assert!(txt.contains("✓ Read  src/a.rs"), "{txt}");
+        assert!(txt.contains("● Edit  src/a.rs"), "{txt}");
+        assert!(!txt.contains("fn a()"), "{txt}");
         assert!(!txt.contains("[usage]"), "{txt}");
 
         // A recorded total wins over the live one; a finished turn never shows live tokens.

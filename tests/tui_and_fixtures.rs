@@ -446,19 +446,16 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
         agent.contains("● @director                00:00"),
         "{agent}"
     );
-    // Parsed stream: coalesced `text_delta` frames, an edit preview, a failed command, and
+    // Parsed stream: coalesced `text_delta` frames, a compact edit, a failed command, and
     // no per-step usage rows.
+    assert!(agent.contains("✓ Edit  src/tui/data.rs · 12ms"), "{agent}");
     assert!(
-        agent.contains("[tool] replace_file_content: src/tui/data.rs"),
+        !agent.contains("    + const MAX_LIVE_EVENTS: usize = 300;"),
         "{agent}"
     );
+    assert!(agent.contains("✗ Run  cargo test tailer · 4.2s"), "{agent}");
     assert!(
-        agent.contains("    + const MAX_LIVE_EVENTS: usize = 300;"),
-        "{agent}"
-    );
-    assert!(agent.contains("[err] run_command"), "{agent}");
-    assert!(
-        agent.contains("[text] Implementing incremental offset reader with partial-line"),
+        agent.contains("Implementing incremental offset reader with partial-line"),
         "{agent}"
     );
     assert!(!agent.contains("[usage]"), "{agent}");
@@ -475,11 +472,11 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
         claude.contains("runner: claude · model: claude-opus-5-5"),
         "{claude}"
     );
-    assert!(claude.contains("[ok] Read"), "{claude}");
-    assert!(claude.contains("[err] Bash"), "{claude}");
-    assert!(claude.contains("[tool] Edit: src/worktree.rs"), "{claude}");
-    assert!(claude.contains("[ok] Edit"), "{claude}");
-    assert!(!claude.contains("[ok] tool"), "{claude}");
+    assert!(claude.contains("✓ Read"), "{claude}");
+    assert!(claude.contains("✗ Bash"), "{claude}");
+    assert!(claude.contains("✓ Edit  src/worktree.rs"), "{claude}");
+    assert!(!claude.contains("error[E0425]"), "{claude}");
+    assert!(!claude.contains("✓ tool"), "{claude}");
     assert!(!claude.contains("[usage]"), "{claude}");
 
     // Clock-sensitive key replay: zoom in to 5m then pan left twice (window -7m..-2m).

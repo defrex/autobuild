@@ -933,7 +933,7 @@ fn populate_showcase(
         "gemini-2.5-pro",
         &[
             r#"{"event":"init","conversation_id":"conv_fix_102_live","init":{"model":"gemini-2.5-pro"}}"#,
-            // Streamed thinking fragments coalesce into one `[think]` block.
+            // Streamed thinking fragments coalesce into one thinking block.
             r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","state":"ACTIVE","thinking_delta":"Inspecting framing state transitions in src/stream.rs "}}"#,
             r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","state":"ACTIVE","thinking_delta":"before updating the tailer: partial `out+` chunks must stay buffered "}}"#,
             r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","state":"ACTIVE","thinking_delta":"until their `out|` terminator arrives."}}"#,
@@ -943,7 +943,7 @@ fn populate_showcase(
             r#"{"event":"step_update","step_update":{"step_index":3,"step_type":"tool","state":"DONE","tool_name":"replace_file_content","duration_ms":12,"tool_info":{"output":"Applied 2 chunks"}}}"#,
             r#"{"event":"step_update","step_update":{"step_index":4,"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"cargo test tailer","Cwd":"/repo"}}}}"#,
             r#"{"event":"step_update","step_update":{"step_index":4,"step_type":"tool","state":"ERROR","tool_name":"run_command","duration_ms":4210,"tool_info":{"error":"running 3 tests\ntest tailer::partial_line ... ok\ntest tailer::ring_cap ... FAILED\n\nfailures:\n---- tailer::ring_cap stdout ----\nassertion `left == right` failed\n  left: 301\n right: 300\n\ntest result: FAILED. 2 passed; 1 failed"}}}"#,
-            // Chunked `text_delta` frames coalesce into one `[text]` block.
+            // Chunked `text_delta` frames coalesce into one Markdown reply.
             r#"{"event":"step_update","step_update":{"step_index":5,"step_type":"agent_response","state":"ACTIVE","text_delta":"Implementing incremental offset reader "}}"#,
             r#"{"event":"step_update","step_update":{"step_index":5,"step_type":"agent_response","state":"ACTIVE","text_delta":"with partial-line deferral and ring-buffer cap. "}}"#,
             r#"{"event":"step_update","step_update":{"step_index":5,"step_type":"agent_response","state":"ACTIVE","text_delta":"The ring-cap test caught an off-by-one: "}}"#,
@@ -2518,7 +2518,10 @@ impl FixtureSimulator {
     /// Advances the simulation by one tick. Failures are ignored: the fixture is best-effort.
     pub fn step(&mut self) {
         self.tick = self.tick.saturating_add(1);
-        self.step_index = self.step_index.saturating_add(1);
+        // The completion on tick 3 belongs to the tool started on tick 2.
+        if self.tick % 4 != 3 {
+            self.step_index = self.step_index.saturating_add(1);
+        }
         let tick = self.tick;
         let step_index = self.step_index;
 

@@ -1,113 +1,33 @@
 //! Parsed `@agent` live stream rendering (interface.md §2 "Live `@agent` streams").
-//!
-//! [`render_agent_events`] turns the tailed transcript window into pre-wrapped rows with copy
-//! metadata. Every row is built by [`wrap_tagged_impl`] with `preserve_leading_indent`, one
-//! source line at a time, under three row shapes:
-//!
-//! - **Tagged first line** (`[text] `, `[tool] `, ...): the styled tag is the first *span*, so no
-//!   leading whitespace can ever be recorded (and copied) in front of it.
-//! - **Later line** of a block: a non-copied hanging indent of the block's width, then the
-//!   line's own indentation (rendered up to the budget, the excess kept as `lead`).
-//! - **Preview line** (`- ` / `+ ` / diff marker): a 4-cell gutter, then the marker span, then
-//!   the source line with its indentation preserved; continuation rows hang at 6.
-//!
-//! Tags and markers are copied; hanging indents never are. Truncation markers are decor rows,
-//! and count in two exact units: **lines** are source lines with no row shown, and **rows** are
-//! the hidden wrapped rows of the one source line a cap split (`… +3 more lines (+2 rows)`,
-//! `… 23 earlier rows`). Lines dropped before wrapping are never wrapped just to be counted.
-//! Every returned row is at most `width` cells wide, and per-frame work is bounded by slicing
-//! each source to [`SOURCE_SLICE_BYTES`] and a line count before wrapping.
 
 use std::collections::HashMap;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use serde_json::Value;
 
 use crate::board::TurnUsage;
 use crate::stream::{TurnStreamEvent, derive_tool_summary, str_head, str_tail};
 
 use super::data::sanitize_log_line;
-use super::markdown::{LinkedLines, TaggedSpan, wrap_tagged_impl};
+use super::markdown::{
+    LinkedLines, MarkdownOptions, TaggedSpan, render_markdown_linked, wrap_tagged_impl,
+};
 use super::selection::{BlockKey, RowJoin, RowMeta};
 
 /// Rows of a `Thinking` block (its newest rows are kept).
 const THINK_TAIL_ROWS: usize = 12;
-/// Rows of a `Text` block (its newest rows are kept, so growing deltas stay visible).
-const TEXT_TAIL_ROWS: usize = 30;
-/// Rows of successful tool output (its first rows are kept).
-const OK_OUTPUT_HEAD_ROWS: usize = 4;
-/// Rows of failed tool output (its last rows are kept, where errors usually are).
-const ERR_OUTPUT_TAIL_ROWS: usize = 10;
 /// Rows of a failed `Result`'s error text.
 const RESULT_ERROR_TAIL_ROWS: usize = 6;
 /// Rows of a `Stderr` block.
 const STDERR_TAIL_ROWS: usize = 8;
 /// Rows of a `Raw` block.
 const RAW_HEAD_ROWS: usize = 6;
-/// Rows of a `[tool] Name: summary` header.
-const TOOL_HEADER_MAX_ROWS: usize = 3;
-/// `-` rows of one edit in a preview.
-const PREVIEW_OLD_ROWS: usize = 4;
-/// `+` rows of one edit in a preview.
-const PREVIEW_NEW_ROWS: usize = 6;
-/// `+` rows of a whole-file write in a preview.
-const PREVIEW_WRITE_ROWS: usize = 8;
-/// Edits of a multi-edit call rendered before `… +N more edits`.
-const PREVIEW_MAX_CHUNKS: usize = 2;
-/// Codex `file_change` entries listed before `… +N more`.
-const PREVIEW_MAX_FILE_CHANGES: usize = 5;
-/// Lines of one codex `file_change` diff.
-const PREVIEW_DIFF_LINES: usize = 8;
-/// Rows of a whole edit preview.
-const PREVIEW_MAX_ROWS: usize = 16;
 /// Bytes of any one source string looked at per frame.
 const SOURCE_SLICE_BYTES: usize = 16 * 1024;
-/// Hanging indent of bodies under a header (tool output, result errors).
+/// Hanging indent of result errors.
 const BODY_INDENT: usize = 4;
-/// Gutter of edit-preview rows.
-const PREVIEW_INDENT: usize = 4;
-/// Hanging indent of edit-preview continuation rows.
-const PREVIEW_CONT_INDENT: usize = 6;
 /// Hanging indent of `Raw` continuation rows.
 const RAW_CONT_INDENT: usize = 2;
-
-/// Tools whose calls get an edit preview (matched case-insensitively).
-const EDIT_TOOLS: &[&str] = &[
-    "edit",
-    "multiedit",
-    "write",
-    "edit_file",
-    "write_file",
-    "write_to_file",
-    "create_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-    "file_change",
-];
-const OLD_KEYS: &[&str] = &[
-    "old_string",
-    "old_str",
-    "old_text",
-    "TargetContent",
-    "Target",
-];
-const NEW_KEYS: &[&str] = &[
-    "new_string",
-    "new_str",
-    "new_text",
-    "ReplacementContent",
-    "Replacement",
-];
-const CHUNK_KEYS: &[&str] = &["edits", "Edits", "ReplacementChunks", "chunks"];
-const CONTENT_KEYS: &[&str] = &[
-    "content",
-    "Content",
-    "CodeContent",
-    "file_text",
-    "contents",
-    "code_edit",
-];
 
 type Row = (Line<'static>, RowMeta);
 
@@ -118,50 +38,173 @@ pub(crate) fn render_agent_events(
     base: u64,
     epoch: u32,
     width: usize,
+    display_tz: chrono_tz::Tz,
 ) -> LinkedLines {
     let width = width.max(1);
-    let mut names: HashMap<&str, &str> = HashMap::new();
-    for ev in events {
-        if let TurnStreamEvent::ToolCall {
-            name,
-            call_id: Some(id),
-            ..
-        } = ev
-            && !name.trim().is_empty()
-        {
-            names.insert(id.as_str(), name.as_str());
+    // Keep the row at the call's position, even for parallel calls completing out of order.
+    let mut pending = HashMap::new();
+    let mut results = vec![None; events.len()];
+    let mut paired = vec![false; events.len()];
+    for (i, ev) in events.iter().enumerate() {
+        match ev {
+            TurnStreamEvent::ToolCall {
+                call_id: Some(id), ..
+            } if !id.is_empty() => {
+                pending.insert(id, i);
+            }
+            TurnStreamEvent::ToolResult {
+                call_id: Some(id), ..
+            } => {
+                if let Some(call) = pending.remove(id) {
+                    results[call] = Some(ev);
+                    paired[i] = true;
+                }
+            }
+            _ => {}
         }
     }
 
     let mut out = LinkedLines::default();
+    let mut after_text = false;
     for (i, ev) in events.iter().enumerate() {
-        let block = BlockKey::Event(epoch, base + i as u64).id();
-        for (line, mut meta) in render_event(ev, &names, width) {
-            meta.block = block;
-            out.push_line_meta(line, meta);
+        if paired[i] {
+            continue;
         }
+        let block = BlockKey::Event(epoch, base + i as u64).id();
+        let is_text = matches!(ev, TurnStreamEvent::Text { .. });
+        let mut part = LinkedLines::default();
+        if let TurnStreamEvent::Text { text, .. } = ev {
+            let tail = str_tail(text, SOURCE_SLICE_BYTES);
+            if tail.len() < text.len() {
+                let (line, meta) = marker_row(None, 0, "… earlier output truncated", width);
+                part.push_line_meta(line, meta);
+            }
+            let body = tail
+                .lines()
+                .map(sanitize_log_line)
+                .collect::<Vec<_>>()
+                .join("\n");
+            part.append(render_markdown_linked(
+                &body,
+                "",
+                width,
+                MarkdownOptions {
+                    display_tz,
+                    ..Default::default()
+                },
+            ));
+        } else {
+            for (line, meta) in render_event(ev, results[i], width) {
+                part.push_line_meta(line, meta);
+            }
+        }
+        if part.lines.is_empty() {
+            continue;
+        }
+        if !out.lines.is_empty() && (is_text || after_text) {
+            out.push_line_meta(
+                Line::default(),
+                RowMeta {
+                    block: BlockKey::Gap((base + i as u64) as i64).id(),
+                    ..RowMeta::decor()
+                },
+            );
+        }
+        out.append_block(part, block);
+        after_text = is_text;
     }
     out
 }
 
-fn render_event(ev: &TurnStreamEvent, names: &HashMap<&str, &str>, width: usize) -> Vec<Row> {
+// Codex wraps shell commands in a login shell. Only strip a complete quoted wrapper.
+fn shell_command(summary: &str) -> &str {
+    for prefix in [
+        "/usr/bin/bash -lc ",
+        "/bin/bash -lc ",
+        "bash -lc ",
+        "/bin/zsh -lc ",
+        "zsh -lc ",
+    ] {
+        if let Some(arg) = summary.strip_prefix(prefix)
+            && let Some(quote @ ('\'' | '"')) = arg.chars().next()
+            && let Some(inner) = arg[1..].strip_suffix(quote)
+        {
+            return inner;
+        }
+    }
+    summary
+}
+
+fn tool_row(name: &str, summary: &str, result: Option<&TurnStreamEvent>, width: usize) -> Row {
+    let mut suffix = String::new();
+    let (icon, color) = if let Some(TurnStreamEvent::ToolResult {
+        is_error,
+        duration_ms,
+        exit_code,
+        ..
+    }) = result
+    {
+        let failed = *is_error || exit_code.is_some_and(|c| c != 0);
+        if let Some(code) = exit_code.filter(|c| *c != 0) {
+            suffix.push_str(&format!(" · exit {code}"));
+        }
+        if let Some(ms) = duration_ms {
+            suffix.push_str(&format!(" · {}", format_duration(*ms)));
+        }
+        if failed {
+            ("✗", Color::Red)
+        } else {
+            ("✓", Color::Green)
+        }
+    } else {
+        ("●", Color::Yellow)
+    };
+
+    let mut line = Line::from(Span::styled(icon, Style::default().fg(color)));
+    let name = clean(name);
+    let name = match name.as_str() {
+        "command_execution" | "run_command" => "Run",
+        "read_file" => "Read",
+        "replace_file_content" | "multi_replace_file_content" | "file_change" => "Edit",
+        "" => "tool",
+        other => other,
+    };
+    let summary = match name {
+        "Run" => shell_command(summary),
+        "Read" => summary.strip_prefix("Read ").unwrap_or(summary),
+        _ => summary,
+    };
+    let label = super::ui::truncate_display_width(&format!(" {name}"), width - 1);
+    line.push_span(Span::styled(
+        label,
+        Style::default()
+            .fg(Color::Gray)
+            .add_modifier(Modifier::BOLD),
+    ));
+    let room = width.saturating_sub(line.width());
+    let suffix = Span::raw(suffix);
+    let suffix = if suffix.width() <= room {
+        suffix
+    } else {
+        Span::default()
+    };
+    let available = room - suffix.width();
+    let dim = Style::default().fg(Color::DarkGray);
+    if available > 2 && !summary.is_empty() {
+        let brief = super::ui::truncate_display_width(summary, available - 2);
+        line.push_span(Span::styled(format!("  {brief}"), dim));
+    }
+    line.push_span(suffix.style(dim));
+    (line, RowMeta::hard(0))
+}
+
+fn render_event(ev: &TurnStreamEvent, result: Option<&TurnStreamEvent>, width: usize) -> Vec<Row> {
     let dim = Style::default().fg(Color::DarkGray);
     match ev {
-        TurnStreamEvent::Init { runner, model, .. } => {
-            // Codex's `thread.started` carries no model, so an unknown model is omitted.
-            let mut detail = format!("runner={}", clean(runner));
-            if let Some(model) = model.as_deref().map(clean).filter(|m| !m.is_empty()) {
-                detail.push_str(&format!(" model={model}"));
-            }
-            header(
-                tag("[init] ", dim),
-                vec![Span::styled(detail, dim)],
-                width,
-                1,
-            )
-        }
+        // Runner and model are already in the pane metadata.
+        TurnStreamEvent::Init { .. } => Vec::new(),
         TurnStreamEvent::Thinking { text, .. } => tagged_tail_block(
-            tag("[think] ", Style::default().fg(Color::Magenta)),
+            tag("Thinking  ", dim),
             text,
             Style::default()
                 .fg(Color::DarkGray)
@@ -169,105 +212,28 @@ fn render_event(ev: &TurnStreamEvent, names: &HashMap<&str, &str>, width: usize)
             THINK_TAIL_ROWS,
             width,
         ),
-        TurnStreamEvent::Text { text, .. } => tagged_tail_block(
-            tag("[text] ", Style::default().fg(Color::Cyan)),
-            text,
-            Style::default().fg(Color::White),
-            TEXT_TAIL_ROWS,
-            width,
-        ),
+        TurnStreamEvent::Text { .. } => unreachable!("rendered as Markdown"),
         TurnStreamEvent::ToolCall {
             name,
             input,
             summary,
             ..
         } => {
-            let gray = Style::default().fg(Color::Gray);
-            let name = clean(name);
             let summary = summary
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .map(str::to_string)
-                .or_else(|| derive_tool_summary(&name, input.as_ref()));
-            let mut body = vec![Span::styled(
-                name.clone(),
-                gray.add_modifier(Modifier::BOLD),
-            )];
-            if let Some(summary) = summary {
-                body.push(Span::styled(format!(": {}", clean(&summary)), gray));
-            }
-            let mut rows = header(
-                tag("[tool] ", Style::default().fg(Color::Blue)),
-                body,
-                width,
-                TOOL_HEADER_MAX_ROWS,
-            );
-            if is_edit_tool(&name)
-                && let Some(input) = input
-            {
-                rows.extend(edit_preview(&name, input, width));
-            }
-            rows
+                .map(clean)
+                .or_else(|| derive_tool_summary(name, input.as_ref()).map(|s| clean(&s)))
+                .unwrap_or_default();
+            vec![tool_row(name, &summary, result, width)]
         }
-        TurnStreamEvent::ToolResult {
-            name,
-            call_id,
-            output,
-            exit_code,
-            is_error,
-            duration_ms,
-        } => {
-            let resolved = name
-                .as_deref()
-                .filter(|n| !n.trim().is_empty())
-                .or_else(|| {
-                    call_id
-                        .as_deref()
-                        .and_then(|id| names.get(id).copied())
-                        .filter(|n| !n.trim().is_empty())
-                })
-                .unwrap_or("tool");
-            let resolved = clean(resolved);
-            let (tag_text, color) = if *is_error {
-                ("[err] ", Color::Red)
-            } else {
-                ("[ok] ", Color::Green)
-            };
-            let mut detail = resolved.clone();
-            if let Some(ms) = duration_ms {
-                detail.push_str(&format!(" · {}", format_duration(*ms)));
-            }
-            if let Some(code) = exit_code.filter(|c| *c != 0) {
-                detail.push_str(&format!(" · exit {code}"));
-            }
-            let mut rows = header(
-                tag(tag_text, Style::default().fg(color)),
-                vec![Span::styled(detail, Style::default().fg(Color::Gray))],
-                width,
-                1,
-            );
-            let output = output.as_deref().filter(|o| !o.trim().is_empty());
-            if let Some(output) = output {
-                if *is_error {
-                    rows.extend(body_block(
-                        output,
-                        Style::default().fg(Color::Red),
-                        ERR_OUTPUT_TAIL_ROWS,
-                        Cut::Tail,
-                        width,
-                    ));
-                } else if !is_edit_tool(&resolved) {
-                    rows.extend(body_block(
-                        output,
-                        Style::default().fg(Color::Gray),
-                        OK_OUTPUT_HEAD_ROWS,
-                        Cut::Head,
-                        width,
-                    ));
-                }
-            }
-            rows
-        }
+        // A result can outlive its call in the bounded event window.
+        TurnStreamEvent::ToolResult { name, .. } => vec![tool_row(
+            name.as_deref().unwrap_or("tool"),
+            "",
+            Some(ev),
+            width,
+        )],
         TurnStreamEvent::Usage {
             final_total: false, ..
         } => Vec::new(),
@@ -310,13 +276,7 @@ fn render_event(ev: &TurnStreamEvent, names: &HashMap<&str, &str>, width: usize)
             );
             // A success result repeats the streamed answer, so only errors show their text.
             if *is_error && let Some(text) = text.as_deref().filter(|t| !t.trim().is_empty()) {
-                rows.extend(body_block(
-                    text,
-                    Style::default().fg(Color::Red),
-                    RESULT_ERROR_TAIL_ROWS,
-                    Cut::Tail,
-                    width,
-                ));
+                rows.extend(error_tail(text, width));
             }
             rows
         }
@@ -420,7 +380,7 @@ fn source_lines(text: &str, max_lines: usize, cut: Cut) -> Source {
     }
 }
 
-/// A styled block tag such as `[text] `.
+/// A styled block tag such as `[stderr] `.
 fn tag(text: &'static str, style: Style) -> Span<'static> {
     Span::styled(text, style)
 }
@@ -564,29 +524,16 @@ fn marker_text(hidden: Hidden, inexact: bool, cut: Cut) -> Option<String> {
     })
 }
 
-/// Keeps the first `cap` rows of `groups` (one group per source line), still grouped.
-/// Returns the kept groups and what was hidden: groups with no row kept count as lines, and
-/// the cut-off rows of the one group the cap split count as rows.
-fn head_groups(groups: Vec<Vec<Row>>, cap: usize) -> (Vec<Vec<Row>>, Hidden) {
-    let mut kept = Vec::new();
-    let mut used = 0;
+/// Keep the first rows and count hidden source lines separately from split rows.
+fn head_rows(groups: Vec<Vec<Row>>, cap: usize) -> (Vec<Row>, Hidden) {
+    let mut rows = Vec::new();
     let mut hidden = Hidden::default();
     for group in groups {
-        let room = cap.saturating_sub(used);
+        let room = cap.saturating_sub(rows.len());
         hidden.add_group(group.len(), room.min(group.len()));
-        if room > 0 {
-            let group: Vec<Row> = group.into_iter().take(room).collect();
-            used += group.len();
-            kept.push(group);
-        }
+        rows.extend(group.into_iter().take(room));
     }
-    (kept, hidden)
-}
-
-/// [`head_groups`], flattened to rows.
-fn head_rows(groups: Vec<Vec<Row>>, cap: usize) -> (Vec<Row>, Hidden) {
-    let (kept, hidden) = head_groups(groups, cap);
-    (kept.into_iter().flatten().collect(), hidden)
+    (rows, hidden)
 }
 
 /// Keeps the last `cap` rows of `groups` (one group per source line). Returns the rows and
@@ -614,7 +561,7 @@ fn tail_rows(groups: Vec<Vec<Row>>, cap: usize) -> (Vec<Row>, Hidden) {
     (rows, hidden)
 }
 
-/// A tagged block (`Text`, `Thinking`, `Stderr`): the tag starts the first source line, later
+/// A tagged block (`Thinking`, `Stderr`): the tag starts the first source line, later
 /// lines hang at the tag's width, and only the newest `cap` rows are kept behind a tagged
 /// decor marker, so the block stays identifiable when its first line is cut.
 fn tagged_tail_block(
@@ -652,9 +599,11 @@ fn tagged_tail_block(
     out
 }
 
-/// An untagged body under a header, hanging at [`BODY_INDENT`], capped to `cap` rows at `cut`.
-fn body_block(text: &str, style: Style, cap: usize, cut: Cut, width: usize) -> Vec<Row> {
-    let src = source_lines(text, cap, cut);
+/// Error details under the turn result.
+fn error_tail(text: &str, width: usize) -> Vec<Row> {
+    let cap = RESULT_ERROR_TAIL_ROWS;
+    let style = Style::default().fg(Color::Red);
+    let src = source_lines(text, cap, Cut::Tail);
     let groups: Vec<Vec<Row>> = src
         .lines
         .iter()
@@ -667,261 +616,10 @@ fn body_block(text: &str, style: Style, cap: usize, cut: Cut, width: usize) -> V
             )
         })
         .collect();
-    let (rows, hidden) = match cut {
-        Cut::Head => head_rows(groups, cap),
-        Cut::Tail => tail_rows(groups, cap),
-    };
-    let marker = marker_text(hidden.plus_lines(src.hidden), src.inexact, cut)
+    let (rows, hidden) = tail_rows(groups, cap);
+    let marker = marker_text(hidden.plus_lines(src.hidden), src.inexact, Cut::Tail)
         .map(|m| marker_row(None, BODY_INDENT, &m, width));
-    match (cut, marker) {
-        (Cut::Head, Some(m)) => rows.into_iter().chain(std::iter::once(m)).collect(),
-        (Cut::Tail, Some(m)) => std::iter::once(m).chain(rows).collect(),
-        (_, None) => rows,
-    }
-}
-
-fn is_edit_tool(name: &str) -> bool {
-    let lname = name.trim().to_ascii_lowercase();
-    EDIT_TOOLS.contains(&lname.as_str())
-}
-
-/// One preview group: the rows of one source line (or one decor marker).
-struct PreviewGroup {
-    rows: Vec<Row>,
-    decor: bool,
-}
-
-/// The rows of one preview line: `marker` (copied) then `text`, behind the preview gutter.
-fn preview_line(marker: Span<'static>, text: Span<'static>, width: usize) -> Vec<Row> {
-    wrap_rows(
-        vec![marker, text],
-        PREVIEW_INDENT,
-        PREVIEW_CONT_INDENT,
-        width,
-    )
-}
-
-fn preview_marker(text: &str, width: usize) -> PreviewGroup {
-    PreviewGroup {
-        rows: vec![marker_row(None, PREVIEW_INDENT, text, width)],
-        decor: true,
-    }
-}
-
-/// One side of an edit (`-` old or `+` new), head-capped to `cap` rows with its own marker.
-fn preview_side(text: &str, add: bool, cap: usize, width: usize, out: &mut Vec<PreviewGroup>) {
-    let (marker, color) = if add {
-        ("+ ", Color::Green)
-    } else {
-        ("- ", Color::Red)
-    };
-    let style = Style::default().fg(color);
-    let src = source_lines(text, cap, Cut::Head);
-    let groups: Vec<Vec<Row>> = src
-        .lines
-        .iter()
-        .map(|l| {
-            preview_line(
-                Span::styled(marker, style),
-                Span::styled(l.clone(), style),
-                width,
-            )
-        })
-        .collect();
-    let (kept, hidden) = head_groups(groups, cap);
-    out.extend(
-        kept.into_iter()
-            .map(|rows| PreviewGroup { rows, decor: false }),
-    );
-    if let Some(m) = marker_text(hidden.plus_lines(src.hidden), src.inexact, Cut::Head) {
-        out.push(preview_marker(&m, width));
-    }
-}
-
-fn first_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_str))
-}
-
-/// Renders a single edit (`old` / `new` strings) of `obj`, or returns false when it has none.
-fn preview_edit(
-    obj: &serde_json::Map<String, Value>,
-    width: usize,
-    out: &mut Vec<PreviewGroup>,
-) -> bool {
-    let old = first_str(obj, OLD_KEYS);
-    let new = first_str(obj, NEW_KEYS);
-    if old.is_none() && new.is_none() {
-        return false;
-    }
-    if let Some(old) = old {
-        preview_side(old, false, PREVIEW_OLD_ROWS, width, out);
-    }
-    if let Some(new) = new {
-        preview_side(new, true, PREVIEW_NEW_ROWS, width, out);
-    }
-    true
-}
-
-/// Codex `file_change`: one `kind path` row per change (plus its diff, if any).
-fn preview_file_changes(input: &Value, width: usize, out: &mut Vec<PreviewGroup>) {
-    let changes = match input {
-        Value::Array(arr) => arr,
-        Value::Object(obj) => match obj.get("changes").and_then(Value::as_array) {
-            Some(arr) => arr,
-            None => return,
-        },
-        _ => return,
-    };
-    let valid: Vec<(&str, Option<&str>, Option<&str>)> = changes
-        .iter()
-        .filter_map(|change| {
-            let path = change
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|p| !p.is_empty())?;
-            let kind = change
-                .get("kind")
-                .and_then(|k| k.as_str().or_else(|| k.get("type").and_then(Value::as_str)))
-                .map(str::trim)
-                .filter(|k| !k.is_empty());
-            let diff = change
-                .get("diff")
-                .or_else(|| change.get("unified_diff"))
-                .and_then(Value::as_str);
-            Some((path, kind, diff))
-        })
-        .collect();
-    let gray = Style::default().fg(Color::Gray);
-    for (path, kind, diff) in valid.iter().take(PREVIEW_MAX_FILE_CHANGES) {
-        let rows = match kind {
-            Some(kind) => preview_line(
-                Span::styled(
-                    format!("{} ", clean(kind)),
-                    Style::default().fg(Color::Yellow),
-                ),
-                Span::styled(clean(path), gray),
-                width,
-            ),
-            None => wrap_rows(
-                vec![Span::styled(clean(path), gray)],
-                PREVIEW_INDENT,
-                PREVIEW_CONT_INDENT,
-                width,
-            ),
-        };
-        out.push(PreviewGroup { rows, decor: false });
-        if let Some(diff) = diff {
-            preview_diff(diff, width, out);
-        }
-    }
-    if valid.len() > PREVIEW_MAX_FILE_CHANGES {
-        out.push(preview_marker(
-            &format!("… +{} more", valid.len() - PREVIEW_MAX_FILE_CHANGES),
-            width,
-        ));
-    }
-}
-
-/// The first [`PREVIEW_DIFF_LINES`] lines of a unified diff, each line's first character
-/// as its (colored) marker span.
-fn preview_diff(diff: &str, width: usize, out: &mut Vec<PreviewGroup>) {
-    let src = source_lines(diff, PREVIEW_DIFF_LINES, Cut::Head);
-    for line in &src.lines {
-        let mut chars = line.chars();
-        let first = chars.next().map(String::from).unwrap_or_default();
-        let rest: String = chars.collect();
-        let style = match first.as_str() {
-            "+" => Style::default().fg(Color::Green),
-            "-" => Style::default().fg(Color::Red),
-            "@" => Style::default().fg(Color::Cyan),
-            _ => Style::default().fg(Color::Gray),
-        };
-        out.push(PreviewGroup {
-            rows: preview_line(Span::styled(first, style), Span::styled(rest, style), width),
-            decor: false,
-        });
-    }
-    let hidden = Hidden {
-        lines: src.hidden,
-        rows: 0,
-    };
-    if let Some(m) = marker_text(hidden, src.inexact, Cut::Head) {
-        out.push(preview_marker(&m, width));
-    }
-}
-
-/// A single edit, else the first [`PREVIEW_MAX_CHUNKS`] chunks (separated by a decor `@@`
-/// row, as unified-diff hunks are), else a whole-file write.
-fn preview_edit_input(
-    obj: &serde_json::Map<String, Value>,
-    width: usize,
-    out: &mut Vec<PreviewGroup>,
-) {
-    if preview_edit(obj, width, out) {
-        return;
-    }
-    let chunks = CHUNK_KEYS
-        .iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_array))
-        .filter(|c| !c.is_empty());
-    if let Some(chunks) = chunks {
-        let mut rendered_any = false;
-        for chunk in chunks.iter().take(PREVIEW_MAX_CHUNKS) {
-            let Some(c) = chunk.as_object() else {
-                continue;
-            };
-            let mut groups = Vec::new();
-            preview_edit(c, width, &mut groups);
-            if groups.is_empty() {
-                continue;
-            }
-            if rendered_any {
-                out.push(preview_marker("@@", width));
-            }
-            rendered_any = true;
-            out.extend(groups);
-        }
-        if chunks.len() > PREVIEW_MAX_CHUNKS {
-            let more = chunks.len() - PREVIEW_MAX_CHUNKS;
-            out.push(preview_marker(
-                &format!("… +{}", plural(more, "more edit", "more edits")),
-                width,
-            ));
-        }
-    } else if let Some(content) = first_str(obj, CONTENT_KEYS) {
-        preview_side(content, true, PREVIEW_WRITE_ROWS, width, out);
-    }
-}
-
-/// A compact, bounded preview of a file-editing tool call (the path is in the header).
-fn edit_preview(name: &str, input: &Value, width: usize) -> Vec<Row> {
-    let mut groups: Vec<PreviewGroup> = Vec::new();
-    if name.trim().eq_ignore_ascii_case("file_change") {
-        preview_file_changes(input, width, &mut groups);
-    } else if let Some(obj) = input.as_object() {
-        preview_edit_input(obj, width, &mut groups);
-    }
-
-    // Overall cap, counted in rows; the marker counts hidden source lines and split rows
-    // (decor rows cut by it are not counted).
-    let total: usize = groups.iter().map(|g| g.rows.len()).sum();
-    if total <= PREVIEW_MAX_ROWS {
-        return groups.into_iter().flat_map(|g| g.rows).collect();
-    }
-    let mut rows = Vec::new();
-    let mut hidden = Hidden::default();
-    for g in groups {
-        let room = PREVIEW_MAX_ROWS.saturating_sub(rows.len());
-        if !g.decor {
-            hidden.add_group(g.rows.len(), room.min(g.rows.len()));
-        }
-        rows.extend(g.rows.into_iter().take(room));
-    }
-    let text = marker_text(hidden, false, Cut::Head).unwrap_or_else(|| "… more".to_string());
-    rows.push(marker_row(None, PREVIEW_INDENT, &text, width));
-    rows
+    marker.into_iter().chain(rows).collect()
 }
 
 /// Bytes of header text (tool names, summaries, statuses) looked at per frame.

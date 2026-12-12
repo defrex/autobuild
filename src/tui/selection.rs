@@ -37,7 +37,7 @@ pub struct BlockId(pub u64);
 pub enum BlockKey<'a> {
     /// A channel message's header and body.
     Msg(i64),
-    /// The blank row before a channel message.
+    /// The blank row before a channel message or transcript event.
     Gap(i64),
     /// A fixed, producer-named group of rows (placeholders, the agent prelude).
     Static(&'a str),

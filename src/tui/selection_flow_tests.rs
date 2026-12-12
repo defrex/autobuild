@@ -269,7 +269,7 @@ fn event_rows_roll_over_like_raw_rows() {
     f.app.feed_follow_bottom = false;
     f.app.feed_scroll = 0;
     f.draw();
-    let text = copied(f.select((0, 1), (40, 1)));
+    let text = copied(f.select((0, 2), (40, 2)));
     assert!(text.contains("event 001"), "{text:?}");
     let at = |base: u64| AgentStreamPos {
         events_base: base,
@@ -304,21 +304,20 @@ fn delta(text: &str) -> TurnStreamEvent {
 #[test]
 fn dragging_across_a_wrapped_event_copies_its_source_once() {
     let words: String = (0..40).map(|i| format!("word{i} ")).collect();
-    let src = format!("{}\n  indented tail", words.trim_end());
+    let src = format!("{} final words", words.trim_end());
     let mut f = Flow::new(event_app(vec![delta(&src)]), 100, 30);
     let w = f.feed_hit().text_rect.width;
-    // The block spans several rows: the wrapped first line plus the indented second line.
+    // The block spans several rows: the wrapped first line and its tail.
     let rows = (0..10)
         .take_while(|&l| !f.row_text(f.at(0, l).1).trim_matches(['│', ' ']).is_empty())
         .count() as u16;
     assert!(rows >= 3, "{rows}");
     let text = copied(f.select((0, 0), (w - 1, rows - 1)));
-    assert_eq!(text, format!("[text] {src}"));
-    assert_eq!(text.matches("[text]").count(), 1);
+    assert_eq!(text, src);
 }
 
 #[test]
-fn dragging_across_an_indented_edit_preview_line_copies_marker_and_indent() {
+fn selecting_a_tool_copies_only_its_visible_summary() {
     let edit = TurnStreamEvent::ToolCall {
         name: "Edit".to_string(),
         call_id: Some("toolu_1".to_string()),
@@ -331,12 +330,8 @@ fn dragging_across_an_indented_edit_preview_line_copies_marker_and_indent() {
     };
     let mut f = Flow::new(event_app(vec![edit]), 100, 30);
     let w = f.feed_hit().text_rect.width;
-    assert!(f.row_text(f.at(0, 1).1).contains("    +     let x = 1;"));
-    let text = copied(f.select((0, 1), (w - 1, 1)));
-    assert_eq!(text, "+     let x = 1;");
-    // Header and preview together: the gutter is never copied.
-    let text = copied(f.select((0, 0), (w - 1, 1)));
-    assert_eq!(text, "[tool] Edit: src/a.rs\n+     let x = 1;");
+    let text = copied(f.select((0, 0), (w - 1, 0)));
+    assert_eq!(text, "● Edit  src/a.rs");
 }
 
 #[test]
@@ -351,8 +346,8 @@ fn a_growing_coalesced_event_cancels_only_selections_anchored_in_it() {
         100,
         30,
     );
-    let (x1, y1) = f.at(0, 1);
-    let (x2, y2) = f.at(10, 1);
+    let (x1, y1) = f.at(0, 2);
+    let (x2, y2) = f.at(10, 2);
     f.down(x1, y1);
     f.drag_to(x2, y2);
     assert!(f.app.text_selection.is_some());
@@ -375,8 +370,8 @@ fn a_growing_coalesced_event_cancels_only_selections_anchored_in_it() {
         100,
         30,
     );
-    let text = copied(f.select((0, 0), (13, 0)));
-    assert_eq!(text, "[text] earlier");
+    let text = copied(f.select((0, 0), (6, 0)));
+    assert_eq!(text, "earlier");
     f.app.apply_agent_stream(
         Some(turn("t1")),
         vec![earlier, delta("streaming answer grows more")],
@@ -385,7 +380,7 @@ fn a_growing_coalesced_event_cancels_only_selections_anchored_in_it() {
     );
     f.draw();
     assert!(is_done(&f.app), "selection on an unchanged event survives");
-    assert_eq!(f.reversed_text(), vec!["[text] earlier"]);
+    assert_eq!(f.reversed_text(), vec!["earlier"]);
 }
 
 #[test]
@@ -393,14 +388,14 @@ fn raw_toggle_still_renders_raw_rows() {
     let mut app = event_app(vec![delta("parsed answer")]);
     app.loaded_agent_raw_lines = vec!["out| {\"raw\":true}".to_string()];
     let mut f = Flow::new(app, 100, 30);
-    assert!(f.row_text(f.at(0, 0).1).contains("[text] parsed answer"));
+    assert!(f.row_text(f.at(0, 0).1).contains("parsed answer"));
     f.key(KeyCode::Char('r'));
     f.draw();
     assert!(f.app.agent_raw_mode);
     assert!(f.row_text(f.at(0, 0).1).contains("out| {\"raw\":true}"));
     f.key(KeyCode::Char('r'));
     f.draw();
-    assert!(f.row_text(f.at(0, 0).1).contains("[text] parsed answer"));
+    assert!(f.row_text(f.at(0, 0).1).contains("parsed answer"));
 }
 
 #[test]

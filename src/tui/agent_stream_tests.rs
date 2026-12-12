@@ -1,10 +1,10 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::tui::selection::{SelPoint, selection_text};
 
 fn render(events: &[TurnStreamEvent], width: usize) -> LinkedLines {
-    render_agent_events(events, 0, 0, width)
+    render_agent_events(events, 0, 0, width, chrono_tz::UTC)
 }
 
 fn row_text(line: &Line<'_>) -> String {
@@ -59,12 +59,6 @@ fn text(t: &str) -> TurnStreamEvent {
     }
 }
 
-/// Rows rendered for a single tool call's edit preview (everything after the header).
-fn preview(name: &str, input: Value) -> Vec<String> {
-    let ll = render(&[call(name, "c1", input)], 100);
-    texts(&ll)[1..].to_vec()
-}
-
 #[test]
 fn tool_calls_show_name_and_summary_with_a_derived_fallback() {
     let wire = TurnStreamEvent::ToolCall {
@@ -89,277 +83,79 @@ fn tool_calls_show_name_and_summary_with_a_derived_fallback() {
     assert_eq!(
         texts(&ll),
         vec![
-            "[tool] Bash: List files",
-            "[tool] Bash: cargo test --lib",
-            "[tool] browser",
+            "● Bash  List files",
+            "● Bash  cargo test --lib",
+            "● browser",
         ]
     );
 }
 
 #[test]
-fn edit_previews_cover_claude_agy_and_codex_shapes() {
-    // Claude `Edit` and `Write`.
-    assert_eq!(
-        preview(
-            "Edit",
-            json!({"file_path": "a.rs", "old_string": "let a = 1;", "new_string": "let a = 2;\nlet b = 3;"})
-        ),
-        vec!["    - let a = 1;", "    + let a = 2;", "    + let b = 3;"]
-    );
-    assert_eq!(
-        preview(
-            "Write",
-            json!({"file_path": "c.rs", "content": "fn x() {}\n"})
-        ),
-        vec!["    + fn x() {}"]
-    );
-    // Claude `MultiEdit` (`edits`).
-    assert_eq!(
-        preview(
-            "MultiEdit",
-            json!({"file_path": "a.rs", "edits": [{"old_string": "a", "new_string": "b"}]})
-        ),
-        vec!["    - a", "    + b"]
-    );
-    // agy `replace_file_content` with `ReplacementChunks`.
-    assert_eq!(
-        preview(
-            "replace_file_content",
-            json!({"TargetFile": "/r/b.rs", "ReplacementChunks": [
-                {"TargetContent": "x", "ReplacementContent": "y"},
-                {"TargetContent": "p", "ReplacementContent": "q"},
-                {"TargetContent": "m", "ReplacementContent": "n"},
-                {"TargetContent": "k", "ReplacementContent": "l"}
-            ]})
-        ),
-        vec![
-            "    - x",
-            "    + y",
-            "    @@",
-            "    - p",
-            "    + q",
-            "    … +2 more edits"
-        ]
-    );
-    // agy `edit_file` with `Target` / `Replacement`, and with an `Edits` array.
-    assert_eq!(
-        preview(
-            "edit_file",
-            json!({"Path": "/r/e.rs", "Target": "old()", "Replacement": "new()"})
-        ),
-        vec!["    - old()", "    + new()"]
-    );
-    assert_eq!(
-        preview(
-            "edit_file",
-            json!({"Path": "/r/e.rs", "Edits": [{"Target": "a", "Replacement": "b"}]})
-        ),
-        vec!["    - a", "    + b"]
-    );
-    // agy `write_file` (`Content`) and `write_to_file` (`CodeContent`).
-    assert_eq!(
-        preview(
-            "write_file",
-            json!({"Path": "/r/w.rs", "Content": "one\ntwo"})
-        ),
-        vec!["    + one", "    + two"]
-    );
-    assert_eq!(
-        preview(
-            "write_to_file",
-            json!({"TargetFile": "/r/d.rs", "CodeContent": "x"})
-        ),
-        vec!["    + x"]
-    );
-    // Codex `file_change`, including an object `kind`, a missing kind and a diff.
-    assert_eq!(
-        preview(
-            "file_change",
-            json!([
-                {"path": "a.rs", "kind": "update", "diff": "@@ -1 +1 @@\n-old\n+new"},
-                {"path": "gone.rs", "kind": {"type": "delete"}},
-                {"path": "bare.rs"},
-                {"kind": "add"}
-            ])
-        ),
-        vec![
-            "    update a.rs",
-            "    @@ -1 +1 @@",
-            "    -old",
-            "    +new",
-            "    delete gone.rs",
-            "    bare.rs"
-        ]
-    );
-    let many: Vec<Value> = (0..7)
-        .map(|i| json!({"path": format!("{i}.rs"), "kind": "add"}))
-        .collect();
-    let rows = preview("file_change", json!({ "changes": many }));
-    assert_eq!(rows.len(), 6);
-    assert_eq!(rows[5], "    … +2 more");
-    // Unparseable or empty input shows the header only.
-    assert!(preview("Edit", json!("not an object")).is_empty());
-    assert!(preview("Edit", json!({"file_path": "a.rs"})).is_empty());
-    // Non-edit tools get no preview.
-    assert!(preview("Read", json!({"file_path": "a.rs", "content": "x"})).is_empty());
-}
-
-#[test]
-fn edit_previews_cap_each_side_and_the_whole_preview() {
-    let lines = |prefix: &str, n: usize| {
-        (0..n)
-            .map(|i| format!("{prefix}{i}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let rows = preview(
-        "Edit",
-        json!({"old_string": lines("o", 7), "new_string": lines("n", 9)}),
-    );
-    assert_eq!(
-        rows,
-        vec![
-            "    - o0",
-            "    - o1",
-            "    - o2",
-            "    - o3",
-            "    … +3 more lines",
-            "    + n0",
-            "    + n1",
-            "    + n2",
-            "    + n3",
-            "    + n4",
-            "    + n5",
-            "    … +3 more lines",
-        ]
-    );
-    let rows = preview("Write", json!({"content": lines("w", 20)}));
-    assert_eq!(rows.len(), 9);
-    assert_eq!(rows[8], "    … +12 more lines");
-    // Two full chunks plus the chunk marker exceed the whole-preview cap.
-    let chunk = json!({"old_string": lines("o", 7), "new_string": lines("n", 9)});
-    let rows = preview(
-        "MultiEdit",
-        json!({"edits": [chunk.clone(), chunk.clone(), chunk]}),
-    );
-    // Chunk 1 is 12 rows and the `@@` separator a 13th, so chunk 2 keeps `o0..o2`: `o3` and
-    // `n0..n5` are hidden (side markers are decor, not counted).
-    assert_eq!(rows.len(), PREVIEW_MAX_ROWS + 1);
-    assert_eq!(rows[12], "    @@");
-    assert_eq!(rows[PREVIEW_MAX_ROWS], "    … +7 more lines");
-    // Markers are decor (never copied).
+fn tools_finish_in_place_even_when_interleaved() {
     let ll = render(
-        &[call("Write", "c", json!({"content": lines("w", 20)}))],
-        100,
-    );
-    assert!(ll.meta.last().unwrap().decor);
-}
-
-#[test]
-fn indented_preview_lines_copy_marker_and_indentation_but_not_the_gutter() {
-    let ll = render(
-        &[call(
-            "Edit",
-            "c1",
-            json!({"file_path": "a.rs", "old_string": "", "new_string": "    let x = 1;"}),
-        )],
-        60,
-    );
-    assert_eq!(texts(&ll)[1], "    +     let x = 1;");
-    assert_eq!(ll.meta[1].gutter, 4);
-    assert_eq!(&*ll.meta[1].lead, "");
-    assert_eq!(copy_rows(&ll, 1, 1), "+     let x = 1;");
-}
-
-#[test]
-fn tagged_first_lines_never_copy_whitespace_before_the_tag() {
-    let ll = render(&[text("  foo\n  bar")], 60);
-    assert_eq!(texts(&ll), vec!["[text]   foo", "         bar"]);
-    assert_eq!(&*ll.meta[0].lead, "");
-    assert_eq!(ll.meta[0].gutter, 0);
-    // Later lines hang at the tag width; their own indentation is copied.
-    assert_eq!(ll.meta[1].gutter, 7);
-    assert_eq!(copy_all(&ll), "[text]   foo\n  bar");
-}
-
-#[test]
-fn over_wide_indentation_on_a_later_line_is_kept_as_lead() {
-    let src = format!("head\n{}deep words", " ".repeat(30));
-    let ll = render(&[text(&src)], 20);
-    assert!(ll.lines.iter().all(|l| l.width() <= 20), "{:?}", texts(&ll));
-    assert!(!ll.meta[1].lead.is_empty(), "{:?}", ll.meta[1]);
-    assert_eq!(copy_all(&ll), format!("[text] {src}"));
-}
-
-#[test]
-fn tool_results_correlate_names_and_bound_their_output() {
-    let events = vec![
-        call("Read", "toolu_1", json!({"file_path": "a.rs"})),
-        call(
-            "Edit",
-            "toolu_2",
-            json!({"file_path": "a.rs", "old_string": "a", "new_string": "b"}),
-        ),
-        result(
-            None,
-            Some("toolu_1"),
-            "1 one\n2 two\n3 three\n4 four\n5 five\n6 six",
-            false,
-        ),
-        result(None, Some("nope"), "x", false),
-        result(Some(" "), Some("toolu_1"), "y", false),
-        result(
-            None,
-            Some("toolu_2"),
-            "The file a.rs has been updated.",
-            false,
-        ),
-        result(Some("run_command"), Some("toolu_1"), "z", false),
-    ];
-    let rows = texts(&render(&events, 80));
-    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
-    let results = &rows[rows.iter().position(|r| r.starts_with("[ok]")).unwrap()..];
-    assert_eq!(
-        results,
         &[
-            "[ok] Read",
-            "    1 one",
-            "    2 two",
-            "    3 three",
-            "    4 four",
-            "    … +2 more lines",
-            "[ok] tool",
-            "    x",
-            "[ok] Read",
-            "    y",
-            // A correlated edit tool's ok output is omitted.
-            "[ok] Edit",
-            // An explicit name wins over correlation.
-            "[ok] run_command",
-            "    z",
+            call(
+                "Edit",
+                "a",
+                json!({"file_path":"src/a.rs", "new_string":"hidden"}),
+            ),
+            call("Bash", "b", json!({"command":"cargo test"})),
+            text("Checking **results**."),
+            TurnStreamEvent::ToolResult {
+                name: None,
+                call_id: Some("b".into()),
+                output: Some("hidden".into()),
+                exit_code: Some(101),
+                is_error: true,
+                duration_ms: Some(4210),
+            },
+            result(None, Some("a"), "hidden", false),
+            result(None, Some("expired"), "hidden", false),
+        ],
+        80,
+    );
+    assert_eq!(
+        texts(&ll),
+        [
+            "✓ Edit  src/a.rs",
+            "✗ Bash  cargo test · exit 101 · 4.2s",
+            "",
+            "Checking results.",
+            "",
+            "✓ tool"
         ]
     );
+    assert!(ll.meta[2].decor && ll.meta[4].decor);
+    assert!(
+        ll.lines[3]
+            .spans
+            .iter()
+            .any(|s| s.content == "results" && s.style.add_modifier.contains(Modifier::BOLD))
+    );
+    assert_eq!(ll.meta[0].block, BlockKey::Event(0, 0).id());
 }
 
 #[test]
-fn failed_tool_results_show_the_tail_with_exit_code_and_duration() {
-    let out: String = (0..15).map(|i| format!("line {i}\n")).collect();
-    let ev = TurnStreamEvent::ToolResult {
-        name: Some("run_command".to_string()),
-        call_id: None,
-        output: Some(out),
-        exit_code: Some(101),
-        is_error: true,
-        duration_ms: Some(4210),
-    };
-    let ll = render(&[ev], 80);
-    let rows = texts(&ll);
-    assert_eq!(rows[0], "[err] run_command · 4.2s · exit 101");
-    assert_eq!(rows[1], "    … 5 earlier lines");
-    assert!(ll.meta[1].decor);
-    assert_eq!(rows[2], "    line 5");
-    assert_eq!(rows.last().unwrap(), "    line 14");
-    assert_eq!(rows.len(), 2 + ERR_OUTPUT_TAIL_ROWS);
+fn compact_tool_preserves_duration_and_clips_wide_summaries() {
+    let events = [
+        call("Read", "a", json!({"file_path":"文".repeat(200)})),
+        TurnStreamEvent::ToolResult {
+            name: None,
+            call_id: Some("a".into()),
+            output: None,
+            exit_code: None,
+            is_error: false,
+            duration_ms: Some(38),
+        },
+    ];
+    for width in 1..60 {
+        let ll = render(&events, width);
+        assert_eq!(ll.lines.len(), 1);
+        assert!(ll.lines[0].width() <= width);
+        if width >= 20 {
+            assert!(row_text(&ll.lines[0]).ends_with("… · 38ms"));
+        }
+    }
 }
 
 #[test]
@@ -461,95 +257,18 @@ fn long_events() -> Vec<TurnStreamEvent> {
 }
 
 #[test]
-fn every_row_fits_the_width_and_tags_appear_once() {
-    for width in [40, 12] {
+fn wrapped_prose_uses_the_whole_pane_and_copies_without_tags() {
+    for width in [12, 40] {
         let ll = render(&long_events(), width);
-        for (line, meta) in ll.lines.iter().zip(&ll.meta) {
-            assert!(
-                line.width() <= width,
-                "width {width}: {:?} is {} wide",
-                row_text(line),
-                line.width()
-            );
-            if meta.join == RowJoin::Soft {
-                assert!(meta.gutter > 0, "{:?}", row_text(line));
-            }
+        for line in ll.lines {
+            assert!(line.width() <= width, "{line:?}");
         }
     }
-    // At a comfortable width, continuation rows hang at the block's indent and the tag only
-    // starts the block.
-    let words = (0..60)
-        .map(|i| format!("w{i}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let ll = render(&[text(&words)], 40);
-    assert!(ll.lines.len() > 3);
-    assert!(texts(&ll)[0].starts_with("[text] "));
-    for (i, (line, meta)) in ll.lines.iter().zip(&ll.meta).enumerate().skip(1) {
-        assert_eq!(meta.join, RowJoin::Soft);
-        assert_eq!(meta.gutter, 7, "row {i}");
-        assert!(!row_text(line).contains("[text]"));
-    }
-    assert_eq!(copy_all(&ll), format!("[text] {words}"));
-}
-
-#[test]
-fn tail_caps_keep_a_tagged_decor_marker_and_a_hard_first_row() {
-    // One long wrapped line: the first kept row was a continuation.
-    let words = (0..400)
-        .map(|i| format!("w{i}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let ll = render(&[text(&words)], 40);
-    assert_eq!(ll.lines.len(), TEXT_TAIL_ROWS + 1);
-    // The marker counts the split line's hidden rows, not one hidden line.
-    let all_rows = wrap_rows(
-        vec![Span::raw("[text] "), Span::raw(words.clone())],
-        0,
-        7,
-        40,
-    )
-    .len();
-    assert_eq!(
-        texts(&ll)[0],
-        format!("[text] … {} earlier rows", all_rows - TEXT_TAIL_ROWS)
-    );
-    assert!(ll.meta[0].decor);
-    assert_eq!(ll.meta[1].join, RowJoin::Hard);
-    assert_eq!(&*ll.meta[1].sep, "");
-    assert_eq!(ll.meta[1].gutter, 7);
-    // The last row still ends the source.
-    assert!(texts(&ll).last().unwrap().ends_with("w399"));
-
-    // At a narrow width the converted row keeps its clamped gutter.
-    let ll = render(
-        &[TurnStreamEvent::Stderr {
-            text: words.clone(),
-        }],
-        12,
-    );
-    assert_eq!(ll.lines.len(), STDERR_TAIL_ROWS + 1);
-    assert!(ll.meta[0].decor);
-    assert!(texts(&ll)[0].starts_with("[stderr]"));
-    assert_eq!(ll.meta[1].join, RowJoin::Hard);
-    assert_eq!(ll.meta[1].gutter, 8);
-
-    // Many source lines: the head lines are hidden and counted.
-    let src: String = (0..50).map(|i| format!("t{i}\n")).collect();
-    let ll = render(
-        &[TurnStreamEvent::Thinking {
-            text: src,
-            delta: false,
-        }],
-        40,
-    );
-    let rows = texts(&ll);
-    assert_eq!(rows.len(), THINK_TAIL_ROWS + 1);
-    assert_eq!(rows[0], "[think] … 38 earlier lines");
-    assert_eq!(rows[1], "        t38");
-    assert_eq!(rows.last().unwrap(), "        t49");
-    // Copying skips the marker and the hanging indent.
-    assert!(copy_all(&ll).starts_with("t38\nt39"));
+    let src = words("w", 400);
+    let ll = render(&[text(&src)], 40);
+    assert!(ll.lines.len() > 30);
+    assert!(ll.meta.iter().all(|m| m.gutter == 0));
+    assert_eq!(copy_all(&ll), src);
 }
 
 #[test]
@@ -577,73 +296,36 @@ fn blank_runs_collapse_before_the_line_cap() {
 fn huge_sources_are_sliced_with_inexact_markers() {
     let big: String = (0..200_000).map(|i| format!("line {i}\n")).collect();
     assert!(big.len() > 2 * 1024 * 1024 - 1);
-    let ll = render(
-        &[call(
-            "Write",
-            "w",
-            json!({"file_path": "big.txt", "content": big}),
-        )],
-        80,
-    );
-    let rows = texts(&ll);
-    assert_eq!(rows.len(), 1 + PREVIEW_WRITE_ROWS + 1);
-    assert_eq!(rows[1], "    + line 0");
-    assert_eq!(rows.last().unwrap(), "    … more output truncated");
-
     let ll = render(&[text(&big)], 80);
     let rows = texts(&ll);
-    assert_eq!(rows.len(), TEXT_TAIL_ROWS + 1);
-    assert_eq!(rows[0], "[text] … earlier output truncated");
-    assert_eq!(rows.last().unwrap(), "       line 199999");
-
-    // A single huge line keeps its sliced tail rather than vanishing.
-    let one_line = "x".repeat(3 * 1024 * 1024);
-    let ll = render(&[text(&one_line)], 80);
-    assert_eq!(ll.lines.len(), TEXT_TAIL_ROWS + 1);
+    assert_eq!(rows[0], "… earlier output truncated");
+    assert!(rows.last().unwrap().ends_with("line 199999"));
+    assert!(ll.meta[0].decor);
     assert!(ll.lines.iter().all(|l| l.width() <= 80));
 }
 
 #[test]
 fn rows_carry_their_event_block_ids() {
     let events = vec![text("a"), result(Some("Read"), None, "out", false)];
-    let ll = render_agent_events(&events, 41, 3, 80);
+    let ll = render_agent_events(&events, 41, 3, 80, chrono_tz::UTC);
     assert_eq!(ll.meta[0].block, BlockKey::Event(3, 41).id());
-    assert_eq!(ll.meta[1].block, BlockKey::Event(3, 42).id());
+    assert_eq!(ll.meta[1].block, BlockKey::Gap(42).id());
     assert_eq!(ll.meta[2].block, BlockKey::Event(3, 42).id());
 }
 
 #[test]
-fn init_cleans_its_parts_and_omits_an_unknown_model() {
-    let init = |runner: &str, model: Option<&str>| TurnStreamEvent::Init {
-        runner: runner.to_string(),
+fn metadata_is_not_repeated_and_shell_wrappers_are_compact() {
+    let init = TurnStreamEvent::Init {
+        runner: "codex".into(),
+        model: None,
         session_id: None,
-        model: model.map(str::to_string),
     };
-    // Codex's `thread.started` carries no model.
-    assert_eq!(
-        texts(&render(&[init("codex", None)], 80)),
-        vec!["[init] runner=codex"]
+    let cmd = call(
+        "command_execution",
+        "a",
+        json!({"command":"/usr/bin/bash -lc 'git diff'"}),
     );
-    assert_eq!(
-        texts(&render(&[init("codex", Some("  "))], 80)),
-        vec!["[init] runner=codex"]
-    );
-    assert_eq!(
-        texts(&render(&[init("codex", Some("gpt-6"))], 80)),
-        vec!["[init] runner=codex model=gpt-6"]
-    );
-    // ANSI, control characters and later lines never reach the header.
-    let rows = texts(&render(
-        &[init("\x1b[31mcodex\nzzz", Some("gpt\tx\x07"))],
-        80,
-    ));
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert!(
-        rows[0].starts_with("[init] runner=codex model=gpt"),
-        "{rows:?}"
-    );
-    assert!(!rows[0].contains(['\x1b', '\x07', '\n', '\t']), "{rows:?}");
-    assert!(!rows[0].contains("zzz"), "{rows:?}");
+    assert_eq!(texts(&render(&[init, cmd], 80)), ["● Run  git diff"]);
 }
 
 #[test]
@@ -710,93 +392,4 @@ fn tail_markers_count_hidden_lines_and_split_rows_separately() {
         texts(&render(&[stderr(src)], 40))[0],
         "[stderr] … 1 earlier line"
     );
-}
-
-#[test]
-fn head_markers_count_hidden_lines_and_split_rows_separately() {
-    // Width 40 behind the 4-cell body gutter leaves 36 cells: twelve 2-cell words per row, so
-    // a 36-word line is exactly 3 rows.
-    let ok = |output: String| result(Some("run"), None, &output, false);
-    let long = repeat_word("ww", 36);
-    let src = format!("a\nb\nc\n{long}\ne\nf");
-    let rows = texts(&render(&[ok(src)], 40));
-    // `a b c` and the first row of the long line fill the 4-row cap.
-    assert_eq!(
-        rows,
-        vec![
-            "[ok] run".to_string(),
-            "    a".to_string(),
-            "    b".to_string(),
-            "    c".to_string(),
-            format!("    {}", repeat_word("ww", 12)),
-            "    … +2 more lines (+2 rows)".to_string(),
-        ]
-    );
-    // Rows only: one 6-row line keeps 4.
-    let rows = texts(&render(&[ok(repeat_word("ww", 72))], 40));
-    assert_eq!(rows.len(), 1 + OK_OUTPUT_HEAD_ROWS + 1);
-    assert_eq!(rows.last().unwrap(), "    … +2 more rows");
-    // Singular row: one 5-row line keeps 4.
-    let rows = texts(&render(&[ok(repeat_word("ww", 60))], 40));
-    assert_eq!(rows.last().unwrap(), "    … +1 more row");
-}
-
-#[test]
-fn edit_preview_overall_cap_counts_a_split_line_in_rows() {
-    let lines = |prefix: &str, n: usize| {
-        (0..n)
-            .map(|i| format!("{prefix}{i}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    // Chunk 1 is 12 rows and `@@` the 13th. Chunk 2's 3-row old line is split by the overall
-    // cap after 2 rows (at width 30, a preview row holds 24 cells: `wN wN wN wN wN wN`, so 18
-    // words are 3 rows), and its new side is hidden whole.
-    let chunk1 = json!({"old_string": lines("o", 5), "new_string": lines("n", 7)});
-    let chunk2 = json!({"old_string": format!("a\n{}", words("w", 18)), "new_string": "z"});
-    let ll = render(
-        &[call("MultiEdit", "m", json!({"edits": [chunk1, chunk2]}))],
-        30,
-    );
-    let rows = texts(&ll)[1..].to_vec();
-    assert_eq!(rows.len(), PREVIEW_MAX_ROWS + 1, "{rows:?}");
-    assert_eq!(rows[12], "    @@");
-    assert_eq!(rows[13], "    - a");
-    assert_eq!(rows[PREVIEW_MAX_ROWS], "    … +1 more line (+1 row)");
-}
-
-#[test]
-fn chunk_separators_are_decor_and_only_sit_between_rendered_chunks() {
-    let ll = render(
-        &[call(
-            "MultiEdit",
-            "m",
-            json!({"edits": [
-                {"old_string": "a", "new_string": "b"},
-                {"old_string": "c", "new_string": "d"}
-            ]}),
-        )],
-        80,
-    );
-    let rows = texts(&ll);
-    assert_eq!(
-        rows[1..],
-        ["    - a", "    + b", "    @@", "    - c", "    + d"]
-    );
-    assert!(ll.meta[3].decor);
-    assert!(!copy_all(&ll).contains("@@"), "{:?}", copy_all(&ll));
-
-    // An invalid or empty chunk renders nothing, and gets no separator before or after it.
-    let ok = json!({"old_string": "a", "new_string": "b"});
-    for edits in [
-        json!(["not an object", ok.clone()]),
-        json!([{}, ok.clone()]),
-        json!([ok.clone(), {"file_path": "x"}]),
-        json!([ok.clone(), 7]),
-    ] {
-        assert_eq!(
-            preview("MultiEdit", json!({ "edits": edits })),
-            vec!["    - a", "    + b"]
-        );
-    }
 }
