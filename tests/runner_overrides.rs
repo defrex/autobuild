@@ -684,11 +684,9 @@ fn assert_pending_and_lease_released(board: &Board) {
 
 /// A directory holding an executable fake `claude` running `body`.
 fn fake_claude_dir(body: &str) -> TempDir {
-    use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("claude");
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&path, format!("#!/bin/sh\n{body}\n"));
     dir
 }
 
@@ -1795,8 +1793,6 @@ fn run_until_shutdown_with_slow_poll_completes_failover_before_reading_output() 
 
 #[test]
 fn interactive_director_activates_pending_row_and_never_fails_over() {
-    use std::os::unix::fs::PermissionsExt;
-
     let (_tmp, root, _user) = setup_repo(BASE_CONFIG);
     let side = TempDir::new().unwrap();
     let bin = side.path().join("bin");
@@ -1804,15 +1800,13 @@ fn interactive_director_activates_pending_row_and_never_fails_over() {
     let marker = side.path().join("ran.txt");
     for (name, code) in [("claude", 3), ("codex", 0)] {
         let p = bin.join(name);
-        fs::write(
+        support::write_exec(
             &p,
             format!(
                 "#!/bin/sh\necho {name} >> {}\nexit {code}\n",
                 marker.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
     let path = format!(
         "{}:{}",

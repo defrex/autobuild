@@ -3,7 +3,6 @@
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -1116,15 +1115,13 @@ fn supervisor_watch_push_sync_intake_routing_oversized_recovery_and_lifecycle() 
     // Fake director script that captures its prompt to verify NB7 (local tickets excluded)
     let prompt_capture = root.join("director-prompt.txt");
     let fake_director_runner = root.join("fake-director.sh");
-    fs::write(
+    support::write_exec(
         &fake_director_runner,
         format!(
             "#!/bin/sh\ncat > \"{}\"\nexit 0\n",
             prompt_capture.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_director_runner, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     // Consume-once cursor: the restarted adapter must resume after the `crash` event instead of
     // replaying it from offset 0 and racing the hot-reload teardown below.
@@ -1504,22 +1501,19 @@ fn github_source_path_discovery_with_isolated_binary() {
 
     let ab_dir = TempDir::new().unwrap();
     let isolated_ab = ab_dir.path().join("ab");
-    fs::copy(ab_bin(), &isolated_ab).unwrap();
-    fs::set_permissions(&isolated_ab, fs::Permissions::from_mode(0o755)).unwrap();
+    support::copy_exec(&ab_bin(), &isolated_ab);
 
     let shim_dir = TempDir::new().unwrap();
     let state_file = repo_root.join("gh-shim-state.json");
     let shim_path = shim_dir.path().join("ab-tickets-github");
-    fs::write(
+    support::write_exec(
         &shim_path,
         format!(
             "#!/bin/sh\nexec python3 \"{}\" --name github --state-file \"{}\" \"$@\"\n",
             fake_adapter_script().display(),
             state_file.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let base_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{base_path}", shim_dir.path().display());
@@ -1978,8 +1972,7 @@ fn supervisor_shutdown_during_hung_watch_initialize_is_bounded() {
     let trace = root.join("tickets.trace");
     let pid_log = root.join("tickets.pids");
     let runner = root.join("noop.sh");
-    fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&runner, "#!/bin/sh\nexit 0\n");
     let config_body = |tickets: &str| {
         format!(
             "base_branch = \"main\"\n[director]\nmode = \"interactive\"\n[runtime]\npoll_interval_ms = 50\n[roles.default]\nrunner = \"cmd:{}\"\n{tickets}[verify]\ncommands = [\"true\"]\n",

@@ -79,10 +79,7 @@ impl Env {
 
     /// Adds an executable script `name` to the bin dir.
     fn fake_bin(&self, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let p = self.bin.path().join(name);
-        fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        support::write_exec(&self.bin.path().join(name), format!("#!/bin/sh\n{body}\n"));
     }
 
     fn ab(&self, args: &[&str]) -> Output {

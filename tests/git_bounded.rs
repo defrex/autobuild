@@ -3,7 +3,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -15,6 +14,8 @@ use autobuild::git::{
     self, BoundedGit, FetchOutcome, FfResult, InheritLock, SyncMode, run_bounded, run_git_bounded,
 };
 use autobuild::worktree_lock::WorktreeLock;
+
+mod support;
 
 fn sh(dir: &Path, script: &str) {
     let out = Command::new("sh")
@@ -45,8 +46,7 @@ fn git_out(dir: &Path, args: &[&str]) -> String {
 }
 
 fn write_script(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(path, body);
 }
 
 /// Dead = gone or a zombie (an orphan zombie is reaped by init shortly).

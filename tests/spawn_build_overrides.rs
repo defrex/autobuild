@@ -2,7 +2,6 @@
 //! and per-build (`ab runner override --build`) partial runner overrides.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
@@ -44,8 +43,7 @@ struct Env {
 
 fn write_script(dir: &Path, name: &str, body: &str) -> String {
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&path, format!("#!/bin/sh\n{body}\n"));
     path.display().to_string()
 }
 

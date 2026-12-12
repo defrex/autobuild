@@ -89,16 +89,13 @@ impl Drop for SlotGuard {
 fn stub_path_dir() -> &'static Path {
     static DIR: OnceLock<TempDir> = OnceLock::new();
     DIR.get_or_init(|| {
-        use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().unwrap();
         for name in ["claude", "codex", "agy"] {
             let p = dir.path().join(name);
-            fs::write(
+            support::write_exec(
                 &p,
                 "#!/bin/sh\necho \"unexpected runner $0\" >&2\nexit 97\n",
-            )
-            .unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            );
         }
         dir
     })
@@ -993,31 +990,13 @@ impl Drop for GroupKill {
     }
 }
 
-/// Writes an executable via a child process so this (multi-threaded) test process never holds
-/// a writable fd to it that a concurrent fork could inherit (ETXTBSY, rust-lang/rust#114554).
-fn write_exec(path: &Path, script: &str) {
-    let mut child = std::process::Command::new("sh")
-        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "_"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(script.as_bytes())
-        .unwrap();
-    assert!(child.wait().unwrap().success());
-}
-
 /// T-57 regression: quitting while a clipboard image read is stuck (a fake `wl-paste` that
 /// ignores TERM and loops, with a TERM-ignoring child) leaves no process behind.
 #[test]
 fn s16_quit_kills_in_flight_clipboard_group() {
     let dir = TempDir::new().unwrap();
     let pidfile = dir.path().join("pids");
-    write_exec(
+    support::write_exec(
         &dir.path().join("wl-paste"),
         "#!/bin/sh\n\
          case \"$*\" in\n\

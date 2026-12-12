@@ -15,6 +15,8 @@ use std::process::Command;
 use autobuild::git::merge_branch_locally_with_lock;
 use autobuild::worktree_lock::WorktreeLock;
 
+mod support;
+
 const VARS: [&str; 4] = ["PATH", "AB_AUDIT_LOG", "AB_AUDIT_LOCK", "AB_REAL_GIT"];
 
 /// Restores the audited environment variables on drop, including on panic.
@@ -136,7 +138,7 @@ fn every_locked_local_merge_child_inherits_the_lock() {
     let shim_dir = aux.path().join("bin");
     fs::create_dir_all(&shim_dir).unwrap();
     let shim = shim_dir.join("git");
-    fs::write(
+    support::write_exec(
         &shim,
         "#!/bin/sh\n\
          sub=$(while [ \"$1\" = -c ]; do shift 2; done; printf '%s' \"$*\")\n\
@@ -144,9 +146,7 @@ fn every_locked_local_merge_child_inherits_the_lock() {
          for f in /proc/$$/fd/*; do [ \"$(readlink \"$f\")\" = \"$AB_AUDIT_LOCK\" ] && fd=yes; done\n\
          printf '%s %s | raw: %s\\n' \"$fd\" \"$sub\" \"$*\" >> \"$AB_AUDIT_LOG\"\n\
          exec \"$AB_REAL_GIT\" \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let results = {
         let _env = EnvGuard::capture();

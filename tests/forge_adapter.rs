@@ -1982,8 +1982,7 @@ fn forge_supervised_config(root: &Path, extra: &[&str]) -> PathBuf {
     let state = root.join("forge-state.json");
     let trace = root.join("forge-trace.jsonl");
     let runner = root.join("noop.sh");
-    fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
-    run_cmd_chmod(&runner);
+    support::write_exec(&runner, "#!/bin/sh\nexit 0\n");
     let mut args = vec![
         "--events-file",
         events.to_str().unwrap(),
@@ -2001,13 +2000,6 @@ fn forge_supervised_config(root: &Path, extra: &[&str]) -> PathBuf {
         ),
     );
     events
-}
-
-fn run_cmd_chmod(p: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let mut perm = fs::metadata(p).unwrap().permissions();
-    perm.set_mode(0o755);
-    fs::set_permissions(p, perm).unwrap();
 }
 
 fn pr_merged_event(slug_branch: &str, sha: &str) -> Value {
@@ -2381,8 +2373,7 @@ fn handshake_and_set_tracked_follow_board_changes() {
     let (_tmp2, root2) = repo_with_build("loc");
     let trace2 = root2.join("forge-trace.jsonl");
     let runner = root2.join("noop.sh");
-    fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
-    run_cmd_chmod(&runner);
+    support::write_exec(&runner, "#!/bin/sh\nexit 0\n");
     write_config(
         &root2,
         &format!(
@@ -3097,15 +3088,13 @@ fn hung_forge_adapter_does_not_stall_supervisor_exit() {
         let events = forge_supervised_config(&root, &[]);
         let marker = root.join("ssh.pids");
         let script = root.join("fake-ssh.sh");
-        fs::write(
+        support::write_exec(
             &script,
             format!(
                 "#!/bin/sh\nsleep 300 &\necho \"$$ $!\" > {}\nwait\n",
                 marker.display()
             ),
-        )
-        .unwrap();
-        run_cmd_chmod(&script);
+        );
         run_git(
             &root,
             &["remote", "add", "origin", "ssh://ab-test.invalid/x"],
@@ -3145,8 +3134,7 @@ fn hung_ticket_adapter_in_finalizer_does_not_stall_supervisor_exit() {
         let trace = root.join("tickets.trace");
         let pid_log = root.join("tickets.pids");
         let runner = root.join("noop.sh");
-        fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
-        run_cmd_chmod(&runner);
+        support::write_exec(&runner, "#!/bin/sh\nexit 0\n");
         let cfg = |extra: &[&str]| {
             let mut v = vec![
                 "python3".to_string(),
@@ -3240,8 +3228,7 @@ fn shutdown_during_cleanup_ref_hook_is_bounded() {
     assert_eq!(journal(&root, "feat").cleanup_state, "pending");
 
     let runner = root.join("noop.sh");
-    fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
-    run_cmd_chmod(&runner);
+    support::write_exec(&runner, "#!/bin/sh\nexit 0\n");
     write_config(
         &root,
         &format!(
@@ -3252,15 +3239,13 @@ fn shutdown_during_cleanup_ref_hook_is_bounded() {
     // A hook that hangs (with a descendant) only for the deletion of `ab/feat`.
     let pids = root.join("hook.pids");
     let hook = root.join(".git/hooks/reference-transaction");
-    fs::write(
+    support::write_exec(
         &hook,
         format!(
             "#!/bin/sh\ninput=$(cat)\ncase \"$input\" in *refs/heads/ab/feat*) ;; *) exit 0 ;; esac\necho $$ >> {p}\nsleep 60 &\necho $! >> {p}\nwait\n",
             p = pids.display()
         ),
-    )
-    .unwrap();
-    run_cmd_chmod(&hook);
+    );
 
     let sup = RunningSupervisor::start(&root);
     assert!(
@@ -3346,15 +3331,13 @@ fn ab_up_sigterm_with_hung_forge_adapter_exits_promptly() {
 /// its cwd (the worktree) every 100ms, and touches `<dir>/coder.term` on SIGTERM.
 fn heartbeat_runner(dir: &Path) -> PathBuf {
     let script = dir.join("coder-runner.sh");
-    fs::write(
+    support::write_exec(
         &script,
         format!(
             "#!/bin/sh\ntrap 'touch {d}/coder.term; exit 143' TERM\ncat >/dev/null\necho \"$$ $(ps -o pgid= -p $$ | tr -d ' ')\" > {d}/coder.tmp && mv {d}/coder.tmp {d}/coder.started\nwhile true; do date > heartbeat.txt 2>/dev/null; sleep 0.1; done\n",
             d = dir.display()
         ),
-    )
-    .unwrap();
-    run_cmd_chmod(&script);
+    );
     script
 }
 
@@ -3454,8 +3437,7 @@ fn cli_finalize_defers_cleanup_while_turn_active_and_supervisor_completes() {
     let (_tmp, root) = repo_with_build("feat");
     let side = TempDir::new().unwrap();
     let runner = root.join("noop.sh");
-    fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
-    run_cmd_chmod(&runner);
+    support::write_exec(&runner, "#!/bin/sh\nexit 0\n");
     write_config(
         &root,
         &format!(

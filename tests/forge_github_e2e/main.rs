@@ -329,11 +329,7 @@ impl Harness {
         let tmp = init_temp_repo();
         let root = tmp.path().to_path_buf();
         let runner = root.join("noop.sh");
-        fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        support::write_exec(&runner, "#!/bin/sh\nexit 0\n");
         let cmd = json!([
             "env",
             "-i",
