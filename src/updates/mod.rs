@@ -6,9 +6,9 @@
 //! ETag when it is stale. Readers take a cheap [`UpdateSnapshot`]. Every ordinary failure is
 //! silent and never clears or downgrades the published snapshot.
 //!
-//! [`Version`] implements SemVer 2.0.0 grammar and precedence with one documented limit: core
-//! numbers and numeric pre-release identifiers must fit in `u64`. SemVer sets no length bound on
-//! numeric identifiers, so a larger number is valid SemVer but is rejected here (`None`).
+//! SemVer 2.0.0 parsing and precedence come from the `semver` crate ([`Version`]). Every
+//! comparison here uses [`Version::cmp_precedence`], so build metadata never affects ordering.
+//! Core numbers must fit in `u64`; a larger one is valid SemVer but does not parse.
 
 use std::cmp::Ordering;
 use std::ffi::OsString;
@@ -49,122 +49,21 @@ pub const STOP_GRACE: Duration = Duration::from_millis(250);
 
 // ---- SemVer -----------------------------------------------------------------------------------
 
-/// A parsed SemVer 2.0.0 version. Build metadata is validated and dropped, so `Eq` and `Ord`
-/// agree on versions that differ only in build metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Version {
-    major: u64,
-    minor: u64,
-    patch: u64,
-    pre: Vec<PreId>,
+/// SemVer 2.0.0 versions come from the `semver` crate, the one implementation Autobuild uses.
+pub use semver::Version;
+
+/// Parses a release tag: exactly one leading lowercase `v` is stripped, then strict SemVer 2.0.0
+/// ([`Version::parse`]). `None` when the rest is not valid SemVer.
+pub fn parse_tag(tag: &str) -> Option<Version> {
+    Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
 
-/// One pre-release identifier. The variant order gives SemVer precedence: numeric identifiers
-/// compare by value and rank below alphanumeric ones, which compare in ASCII (case-sensitive)
-/// order.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PreId {
-    Num(u64),
-    Alpha(String),
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-'
-}
-
-fn parse_core_number(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if s.len() > 1 && s.starts_with('0') {
-        return None;
-    }
-    s.parse().ok()
-}
-
-impl Version {
-    /// Parses a bare SemVer 2.0.0 version (no `v` prefix, no whitespace).
-    pub fn parse(s: &str) -> Option<Self> {
-        let (rest, build) = match s.split_once('+') {
-            Some((rest, build)) => (rest, Some(build)),
-            None => (s, None),
-        };
-        if let Some(build) = build {
-            for id in build.split('.') {
-                if id.is_empty() || !id.bytes().all(is_ident_byte) {
-                    return None;
-                }
-            }
-        }
-        let (core, pre) = match rest.split_once('-') {
-            Some((core, pre)) => (core, Some(pre)),
-            None => (rest, None),
-        };
-        let mut parts = core.split('.');
-        let major = parse_core_number(parts.next()?)?;
-        let minor = parse_core_number(parts.next()?)?;
-        let patch = parse_core_number(parts.next()?)?;
-        if parts.next().is_some() {
-            return None;
-        }
-        let mut ids = Vec::new();
-        if let Some(pre) = pre {
-            for id in pre.split('.') {
-                if id.is_empty() || !id.bytes().all(is_ident_byte) {
-                    return None;
-                }
-                if id.bytes().all(|b| b.is_ascii_digit()) {
-                    ids.push(PreId::Num(parse_core_number(id)?));
-                } else {
-                    ids.push(PreId::Alpha(id.to_string()));
-                }
-            }
-        }
-        Some(Self {
-            major,
-            minor,
-            patch,
-            pre: ids,
-        })
-    }
-
-    /// Parses a release tag: exactly one leading lowercase `v` is stripped, then [`Self::parse`].
-    pub fn parse_tag(tag: &str) -> Option<Self> {
-        Self::parse(tag.strip_prefix('v').unwrap_or(tag))
-    }
-
-    pub fn is_prerelease(&self) -> bool {
-        !self.pre.is_empty()
-    }
-
-    /// The release track (Autobuild policy, not SemVer): the first pre-release identifier when
-    /// it is alphanumeric, ASCII-lowercased. `2.0.0-Beta.3` is on `beta`; `2.0.0-1` and stable
-    /// versions have no track. Lower-casing affects only track identity, never precedence.
-    pub fn track(&self) -> Option<String> {
-        match self.pre.first() {
-            Some(PreId::Alpha(id)) => Some(id.to_ascii_lowercase()),
-            _ => None,
-        }
-    }
-}
-
-impl Ord for Version {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.major, self.minor, self.patch)
-            .cmp(&(other.major, other.minor, other.patch))
-            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                (false, false) => self.pre.cmp(&other.pre),
-            })
-    }
-}
-
-impl PartialOrd for Version {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+/// The release track (Autobuild policy, not SemVer): the first pre-release identifier when it is
+/// alphanumeric (not all digits), ASCII-lowercased. `2.0.0-Beta.3` is on `beta`; `2.0.0-1` and
+/// stable versions have no track. Lower-casing affects only track identity, never precedence.
+pub fn track(v: &Version) -> Option<String> {
+    let first = v.pre.as_str().split('.').next().filter(|s| !s.is_empty())?;
+    (!first.bytes().all(|b| b.is_ascii_digit())).then(|| first.to_ascii_lowercase())
 }
 
 // ---- Data -------------------------------------------------------------------------------------
@@ -236,19 +135,17 @@ pub struct AvailableUpdate {
 /// newer stable release, or a newer pre-release on the same track when `running` is a
 /// pre-release. `None` when `running` does not parse.
 pub fn select_update(running: &str, releases: &[CachedRelease]) -> Option<AvailableUpdate> {
-    let running = Version::parse(running)?;
-    let running_track = running.track();
+    let running = Version::parse(running).ok()?;
+    let running_track = track(&running);
     releases
         .iter()
-        .filter_map(|r| Version::parse_tag(&r.tag).map(|v| (v, r)))
+        .filter_map(|r| parse_tag(&r.tag).map(|v| (v, r)))
         .filter(|(v, _)| {
-            *v > running
-                && (!v.is_prerelease()
-                    || (running.is_prerelease()
-                        && v.track().is_some()
-                        && v.track() == running_track))
+            v.cmp_precedence(&running) == Ordering::Greater
+                && (v.pre.is_empty()
+                    || (!running.pre.is_empty() && track(v).is_some() && track(v) == running_track))
         })
-        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .max_by(|(a, _), (b, _)| a.cmp_precedence(b))
         .map(|(_, r)| {
             let bare = r.tag.strip_prefix('v').unwrap_or(&r.tag);
             let version = bare.split_once('+').map_or(bare, |(v, _)| v);
@@ -336,7 +233,7 @@ fn normalize_releases(raw: Vec<GhRelease>) -> Vec<CachedRelease> {
         .into_iter()
         .filter(|r| !r.draft)
         .filter_map(|r| {
-            let v = Version::parse_tag(&r.tag_name)?;
+            let v = parse_tag(&r.tag_name)?;
             Some((
                 v,
                 CachedRelease {
@@ -349,7 +246,8 @@ fn normalize_releases(raw: Vec<GhRelease>) -> Vec<CachedRelease> {
             ))
         })
         .collect();
-    parsed.sort_by(|(a, _), (b, _)| b.cmp(a));
+    // Stable sort: releases equal in precedence (differing only in build metadata) keep input order.
+    parsed.sort_by(|(a, _), (b, _)| b.cmp_precedence(a));
     parsed.truncate(MAX_RELEASES);
     parsed.into_iter().map(|(_, r)| r).collect()
 }

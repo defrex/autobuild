@@ -49,7 +49,7 @@ fn picked(running: &str, tags: &[&str]) -> Option<String> {
 }
 
 fn v(s: &str) -> Version {
-    Version::parse(s).unwrap_or_else(|| panic!("{s} should parse"))
+    Version::parse(s).unwrap_or_else(|e| panic!("{s} should parse: {e}"))
 }
 
 fn known(checked_at: DateTime<Utc>, etag: &str, tags: &[&str]) -> Known {
@@ -446,7 +446,7 @@ fn invalid_tags_skipped() {
 
 #[test]
 fn numeric_prerelease_has_no_track() {
-    assert_eq!(v("2.0.0-1").track(), None);
+    assert_eq!(track(&v("2.0.0-1")), None);
     assert_eq!(picked("2.0.0-1", &["2.0.0-2"]), None);
     assert_eq!(picked("2.0.0-1", &["2.0.0-2", "2.0.0"]), some("2.0.0"));
     assert_eq!(picked("2.0.0-beta.1", &["2.0.0-5"]), None);
@@ -454,9 +454,9 @@ fn numeric_prerelease_has_no_track() {
 
 #[test]
 fn track_identity_case_insensitive() {
-    assert_eq!(v("2.0.0-beta.3").track().as_deref(), Some("beta"));
-    assert_eq!(v("2.0.0-Beta.3").track().as_deref(), Some("beta"));
-    assert_eq!(v("2.0.0").track(), None);
+    assert_eq!(track(&v("2.0.0-beta.3")).as_deref(), Some("beta"));
+    assert_eq!(track(&v("2.0.0-Beta.3")).as_deref(), Some("beta"));
+    assert_eq!(track(&v("2.0.0")), None);
     assert_eq!(
         picked("2.0.0-Beta.1", &["v2.0.0-beta.2"]),
         some("2.0.0-beta.2")
@@ -479,11 +479,19 @@ fn semver_precedence() {
         "2.0.0",
     ];
     for pair in chain.windows(2) {
-        assert!(v(pair[0]) < v(pair[1]), "{} < {}", pair[0], pair[1]);
+        assert_eq!(
+            v(pair[0]).cmp_precedence(&v(pair[1])),
+            Ordering::Less,
+            "{} < {}",
+            pair[0],
+            pair[1]
+        );
     }
-    assert_eq!(v("1.0.0+a").cmp(&v("1.0.0+b")), Ordering::Equal);
-    assert_eq!(v("1.0.0+a"), v("1.0.0+b"));
-    assert_eq!(v("1.0.0-rc.1+x").cmp(&v("1.0.0-rc.1")), Ordering::Equal);
+    assert_eq!(v("1.0.0+a").cmp_precedence(&v("1.0.0+b")), Ordering::Equal);
+    assert_eq!(
+        v("1.0.0-rc.1+x").cmp_precedence(&v("1.0.0-rc.1")),
+        Ordering::Equal
+    );
 }
 
 #[test]
@@ -516,18 +524,22 @@ fn semver_rejects() {
         "1.+0.0",
         "",
     ] {
-        assert_eq!(Version::parse(bad), None, "{bad:?} should be rejected");
+        assert!(Version::parse(bad).is_err(), "{bad:?} should be rejected");
     }
-    assert_eq!(Version::parse_tag("vv1.0.0"), None);
-    assert_eq!(Version::parse_tag("V1.0.0"), None);
-    assert!(Version::parse_tag("v1.0.0").is_some());
+    assert_eq!(parse_tag("vv1.0.0"), None);
+    assert_eq!(parse_tag("V1.0.0"), None);
+    assert!(parse_tag("v1.0.0").is_some());
 }
 
 #[test]
 fn semver_numeric_limits() {
-    assert_eq!(Version::parse("18446744073709551616.0.0"), None);
-    assert_eq!(Version::parse("1.0.0-123456789012345678901234567890"), None);
-    assert!(Version::parse("1.0.0-a123456789012345678901234567890").is_some());
+    assert!(Version::parse("18446744073709551616.0.0").is_err());
+    assert!(Version::parse("1.0.0-a123456789012345678901234567890").is_ok());
+    // A numeric pre-release identifier beyond u64 is valid SemVer and compares numerically.
+    let big = v("1.0.0-123456789012345678901234567890");
+    assert_eq!(track(&big), None);
+    assert_eq!(big.cmp_precedence(&v("1.0.0-9")), Ordering::Greater);
+    assert_eq!(big.cmp_precedence(&v("1.0.0-a")), Ordering::Less);
 }
 
 #[test]
@@ -541,11 +553,28 @@ fn semver_accepts() {
         "1.0.0-rc.1+build.01",
         "18446744073709551615.18446744073709551615.18446744073709551615",
     ] {
-        assert!(Version::parse(good).is_some(), "{good:?} should parse");
+        assert!(Version::parse(good).is_ok(), "{good:?} should parse");
     }
-    assert!(!v("1.0.0+001").is_prerelease());
-    assert!(v("1.0.0-0").is_prerelease());
-    assert_eq!(v("1.0.0-0a").track().as_deref(), Some("0a"));
+    assert!(v("1.0.0+001").pre.is_empty());
+    assert!(!v("1.0.0-0").pre.is_empty());
+    assert_eq!(track(&v("1.0.0-0a")).as_deref(), Some("0a"));
+}
+
+#[test]
+fn normalize_ignores_build_metadata_for_ordering() {
+    let raw = ["v2.0.0+a", "v2.0.0+b", "v1.0.0"]
+        .iter()
+        .map(|t| serde_json::from_value::<GhRelease>(gh_json(t)).unwrap())
+        .collect();
+    let tags: Vec<String> = normalize_releases(raw).into_iter().map(|r| r.tag).collect();
+    assert_eq!(tags, ["v2.0.0+a", "v2.0.0+b", "v1.0.0"]);
+}
+
+#[test]
+fn select_update_ties_on_build_metadata() {
+    let update = select_update("2.0.0", &rels(&["v2.0.1+b", "v2.0.1+a"])).unwrap();
+    assert_eq!(update.tag, "v2.0.1+a");
+    assert_eq!(update.version, "2.0.1");
 }
 
 // ---- Base selection ---------------------------------------------------------------------------
