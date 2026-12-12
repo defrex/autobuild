@@ -22,6 +22,7 @@ use crate::board::{Build, Message, Ticket, TurnRun, external_agent_name, is_exte
 use crate::runner_overrides::{
     compact_build_override_items, compact_overrides_summary, format_hold_line,
 };
+use crate::updates::RUNNING_VERSION;
 
 use super::app::{
     App, BuildTreeRow, ChannelsFocus, FeedItem, FocusPane, HitRegions, LinkOwner, LinkTarget,
@@ -49,6 +50,11 @@ const FEED_SIDE_BY_SIDE_MIN_WIDTH: u16 = 72;
 const CHANNELS_SPLIT_MIN_WIDTH: u16 = 72;
 
 pub fn render(frame: &mut Frame, app: &App) -> HitRegions {
+    render_with_version(frame, app, RUNNING_VERSION)
+}
+
+/// [`render`] with the header's version passed in, so tests can render any version string.
+pub(super) fn render_with_version(frame: &mut Frame, app: &App, version: &str) -> HitRegions {
     let mut hits = HitRegions::default();
     let area = frame.area();
     if area.width < 12 || area.height < 8 {
@@ -64,7 +70,7 @@ pub fn render(frame: &mut Frame, app: &App) -> HitRegions {
         ])
         .split(area);
 
-    render_header(frame, vertical[0], app, &mut hits);
+    render_header(frame, vertical[0], app, &mut hits, version);
     match app.active_tab() {
         ScreenTab::Dashboard => render_body(frame, vertical[1], app, &mut hits),
         ScreenTab::Channels => render_channels_screen(frame, vertical[1], app, &mut hits),
@@ -183,7 +189,10 @@ fn update_badge_style(badge: &UpdateBadge) -> Style {
     }
 }
 
-/// Gap between `Autobuild 2.0` and the update badge.
+/// The product name at the top-left of the header, followed by the muted running version.
+const HEADER_PRODUCT: &str = "Autobuild";
+
+/// Gap between the header title (`Autobuild <version>`) and the update badge.
 const UPDATE_BADGE_GAP: &str = "  ";
 
 /// The top-right navigation tabs, in order (`1`/`2`/`3` jump to them).
@@ -204,29 +213,44 @@ fn header_tabs_width() -> usize {
         - 1
 }
 
-/// The header's left side under width pressure: the `[FIXTURE: …]` badge goes first, then
-/// `Autobuild 2.0` shortens to `Autobuild`, so the navigation tabs stay whole.
-fn header_left_parts(fixture: Option<&str>, total_w: usize) -> (&'static str, Option<String>) {
+/// The header's left side under width pressure: `(version suffix, fixture badge)` to show after
+/// `Autobuild`. The `[FIXTURE: …]` badge goes first, then the ` <version>` suffix, so the
+/// navigation tabs stay whole.
+fn header_left_parts(
+    version: &str,
+    fixture: Option<&str>,
+    total_w: usize,
+) -> (Option<String>, Option<String>) {
     let fits = |left: usize| total_w >= left + header_tabs_width() + 2;
+    let product_w = display_width(HEADER_PRODUCT);
+    let suffix = (!version.is_empty()).then(|| format!(" {version}"));
+    let suffix_w = suffix.as_deref().map_or(0, display_width);
     let badge = fixture.map(|f| format!(" [FIXTURE: {f}]"));
-    match badge {
-        Some(badge) if fits(display_width("Autobuild 2.0") + display_width(&badge)) => {
-            ("Autobuild 2.0", Some(badge))
+    match (suffix, badge) {
+        (suffix, Some(badge)) if fits(product_w + suffix_w + display_width(&badge)) => {
+            (suffix, Some(badge))
         }
-        _ if fits(display_width("Autobuild 2.0")) => ("Autobuild 2.0", None),
-        _ => ("Autobuild", None),
+        (Some(suffix), _) if fits(product_w + suffix_w) => (Some(suffix), None),
+        _ => (None, None),
     }
 }
 
-fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    let (product, fixture_badge) =
-        header_left_parts(app.fixture_label.as_deref(), area.width as usize);
+fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions, version: &str) {
+    let (version_suffix, fixture_badge) =
+        header_left_parts(version, app.fixture_label.as_deref(), area.width as usize);
     let mut left_spans = vec![Span::styled(
-        product,
+        HEADER_PRODUCT,
         Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD),
     )];
+    let title_w =
+        display_width(HEADER_PRODUCT) + version_suffix.as_deref().map_or(0, display_width);
+    if let Some(suffix) = version_suffix {
+        left_spans.push(Span::styled(suffix, Style::default().fg(Color::DarkGray)));
+    }
+    // The update badge goes right after the title spans, never between `Autobuild` and its version.
+    let title_spans = left_spans.len();
 
     if let Some(badge) = fixture_badge {
         left_spans.push(Span::styled(
@@ -281,11 +305,11 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
         tab_offsets.push((start, seg_w, tab));
     }
 
-    let mut left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
+    let mut left_len: usize = left_spans.iter().map(|s| display_width(&s.content)).sum();
     let right_len: usize = cursor_w;
     let total_w = area.width as usize;
 
-    // The update badge sits right after `Autobuild 2.0`, only when it fits beside the tabs with
+    // The update badge sits right after `Autobuild <version>`, only when it fits beside the tabs with
     // the usual 2-cell gap; otherwise the header keeps exactly its badge-less layout.
     if let Some(badge) = app.update_badge() {
         let label = badge.label();
@@ -293,10 +317,13 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
         if total_w >= left_len + badge_w + right_len + 2 {
             let x = area
                 .x
-                .saturating_add((display_width(product) + display_width(UPDATE_BADGE_GAP)) as u16);
+                .saturating_add((title_w + display_width(UPDATE_BADGE_GAP)) as u16);
             hits.update_badge = Some(Rect::new(x, area.y, display_width(&label) as u16, 1));
-            left_spans.insert(1, Span::raw(UPDATE_BADGE_GAP));
-            left_spans.insert(2, Span::styled(label, update_badge_style(&badge)));
+            left_spans.insert(title_spans, Span::raw(UPDATE_BADGE_GAP));
+            left_spans.insert(
+                title_spans + 1,
+                Span::styled(label, update_badge_style(&badge)),
+            );
             left_len += badge_w;
         }
     }
@@ -4941,6 +4968,43 @@ fn render_receipt_lines(loaded: &LoadedVerifyReceipt, tz: Tz) -> Vec<Line<'stati
 mod tests {
     use super::*;
     use crate::board::queries::parse_mentions;
+
+    #[test]
+    fn header_left_parts_drops_fixture_then_version_under_width_pressure() {
+        let v = "2.0.1-alpha.3";
+        let tabs = header_tabs_width() + 2;
+        let suffix = Some(" 2.0.1-alpha.3".to_string());
+        let fixture = Some(" [FIXTURE: update]".to_string());
+        let full_w = display_width("Autobuild 2.0.1-alpha.3 [FIXTURE: update]") + tabs;
+        let title_w = display_width("Autobuild 2.0.1-alpha.3") + tabs;
+
+        assert_eq!(
+            header_left_parts(v, Some("update"), 200),
+            (suffix.clone(), fixture.clone())
+        );
+        assert_eq!(
+            header_left_parts(v, Some("update"), full_w),
+            (suffix.clone(), fixture.clone())
+        );
+        assert_eq!(
+            header_left_parts(v, Some("update"), full_w - 1),
+            (suffix.clone(), None)
+        );
+        assert_eq!(
+            header_left_parts(v, Some("update"), title_w),
+            (suffix.clone(), None)
+        );
+        assert_eq!(
+            header_left_parts(v, Some("update"), title_w - 1),
+            (None, None)
+        );
+        assert_eq!(header_left_parts(v, None, title_w), (suffix, None));
+        assert_eq!(header_left_parts(v, None, title_w - 1), (None, None));
+
+        // An empty version never yields a stray space; the fixture can still sit after `Autobuild`.
+        assert_eq!(header_left_parts("", None, 200), (None, None));
+        assert_eq!(header_left_parts("", Some("update"), 200), (None, fixture));
+    }
 
     #[test]
     fn agent_rows_mark_resumed_held_and_finished_turns() {

@@ -1091,7 +1091,7 @@ impl Harness {
         }
     }
 
-    /// A left press on the badge's first cell (always right after `Autobuild 2.0`); the
+    /// A left press on the badge's first cell (always right after `Autobuild <version>`); the
     /// next [`Harness::dispatch`] redraws before hit-testing it.
     fn badge_click(&self) -> Event {
         let r = self.hits.update_badge.expect("badge drawn");
