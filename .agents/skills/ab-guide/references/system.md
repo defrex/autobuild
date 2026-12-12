@@ -26,13 +26,15 @@ Everything else is judgment written down in skills.
 - Only the Director (or the user) can approve a merge, grant budget, abort a build or set runner overrides.
 - A Lead never merges on its own: it posts a merge request to `#merges`.
 - A specialist never certifies its own work: review and acceptance testing are separate turns.
-- Each role loads its installed skill from `.agents/skills/ab-<role>/SKILL.md`.
+- Each role loads its installed skill from `ab-<role>/SKILL.md` in the selected skills directory (`.autobuild/skills/` personal, `.agents/skills/` shared, always in the main checkout), falling back to the built-in default when it is missing.
+- Every agent prompt names the layout and the absolute primary config, local overrides, skills and guide paths under `## Autobuild Setup`.
 
 ## Board and Channels
 
 The Board is a SQLite database at `.autobuild/board.db`.
 It holds channels, messages, tickets, builds, leases, receipts, wakes, timers and turn transcripts, plus Board settings such as the user's display timezone (`ab timezone`).
 `.autobuild/` is reserved local state: never commit it and never edit it by hand.
+The exceptions are the files you own in it: `.autobuild/local.toml` and, in a personal setup, the primary `.autobuild/autobuild.toml` and the skills in `.autobuild/skills/`.
 
 | Channel | Purpose |
 |---|---|
@@ -152,10 +154,11 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 
 ## Skills and Upgrades
 
-- `ab init` vendors every Autobuild skill into `.agents/skills/ab-<name>/`: the eight role skills and this non-role `ab-guide` skill (with its `references/`).
-  It does so before loading `autobuild.toml`, so a broken or 1.x config never keeps this guide from being installed; it then prints the `ab doctor` report and, in a human terminal, offers a setup agent (see `cli.md`).
-- It records the exact installed bytes as the pristine baseline in `.agents/skills/.ab-pristine/ab-<name>/`.
-- When `.claude` exists or any role uses the `claude` runner, it also links `.claude/skills/ab-<name>` to `../../.agents/skills/ab-<name>`.
+- `ab init` vendors every Autobuild skill into `ab-<name>/` in the selected skills directory (`.autobuild/skills/` for a personal setup, the default on a fresh checkout; `.agents/skills/` for a shared one, chosen with `ab init --shared` or by an existing `autobuild.toml` or `.agents/skills`): the eight role skills and this non-role `ab-guide` skill (with its `references/`).
+  It does so before loading the primary config, so a broken or 1.x config never keeps this guide from being installed; it then prints the `ab doctor` report and, in a human terminal, offers a setup agent (see `cli.md`).
+- It records the exact installed bytes as the pristine baseline in `.ab-pristine/ab-<name>/` inside that directory.
+- In a shared setup, when `.claude` exists or any role uses the `claude` runner, it also links `.claude/skills/ab-<name>` to `../../.agents/skills/ab-<name>`.
+  A personal setup never creates or syncs these links.
 - An existing live file is never overwritten without `--overwrite-skills`, and its baseline is then not recorded.
 - `ab init --overwrite-skills` replaces every live skill file and resets its baseline, discarding local edits, so save any repository policy first.
 - Put repository policy in the `## Repository Customizations` section at the end of an installed skill.
@@ -163,10 +166,89 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 - `ab skills upgrade` three-way merges new defaults into the installed skills (base = baseline, local = live, incoming = the new default).
   Clean outcomes are applied; conflicts are reported with their inputs for the `reconciler` to resolve.
 - `ab skills upgrade --check` validates the result (no conflict markers, intact frontmatter `name`, baseline equal to the shipped defaults).
-- `ab skills upgrade --ticket-body` prints the full upgrade procedure as a ticket body.
+- `ab skills upgrade --ticket-body` prints the full upgrade procedure as a ticket body (shared setups only).
 - When a new `ab` ships different defaults, `ab up` posts an `Autobuild skill upgrade available` notice to `#intake` and the Director runs the upgrade as an ordinary build.
 - `ab-guide` is distributed, baselined, upgraded and linked like a role skill, but it is not a role.
-- Never edit `.agents/skills/.ab-pristine/` by hand.
+- Never edit the skills directory's `.ab-pristine/` by hand.
+
+### Personal setup: upgrade locally
+
+Personal skills in `.autobuild/skills/` are Git-ignored, so they cannot ship through a build.
+Autobuild makes no automatic edit and files no ticket, build, commit or PR for them.
+
+- When a new `ab` ships different defaults, `ab up` posts `Local skill upgrade available` to `#general` (once per release's defaults) and wakes no one.
+- Run `ab skills upgrade` from the main checkout or any build worktree: it always targets the main checkout's `.autobuild/skills/`.
+  Resolve each `conflicted` file from its `conflict` view (text only inside the hunks, or after an intact `## Repository Customizations` heading), then rerun it.
+- Run `ab skills upgrade --check` until it passes.
+- `ab skills upgrade --ticket-body` prints the full local procedure to stderr and exits 1.
+- Ask the Director (or any agent) for help with conflicts; it works in the main checkout and never opens a build for them.
+- Pending personal merge evidence lives in `.autobuild/skills-upgrade/personal/`, separate from shared evidence.
+
+### Personal setup: back up and recover
+
+Git cannot restore a personal setup.
+Back these up before deleting `.autobuild/` (or the checkout):
+
+| Path | What it is |
+|---|---|
+| `.autobuild/autobuild.toml` | the personal primary config |
+| `.autobuild/local.toml` | local overrides |
+| `.autobuild/skills/` (with `.ab-pristine/`) | your edited skills and their baseline |
+| `.autobuild/skills-upgrade/` | pending personal merge evidence |
+| `.autobuild/promoted/` | personal primaries retired by promotion, with their journals |
+
+```sh
+tar czf ~/ab-personal.tgz -C <repo> .autobuild/autobuild.toml .autobuild/local.toml .autobuild/skills .autobuild/skills-upgrade .autobuild/promoted
+```
+
+(`tar` fails on a missing path: drop `local.toml`, `skills-upgrade` or `promoted` from the list if they do not exist.)
+
+- Disposable: `.autobuild/board.db*`, `.autobuild/artifacts/` (except shared `artifacts/skills-upgrade/` while shared evidence is pending) and hook logs.
+- Runtime cleanup (build worktree teardown, evidence pruning) never deletes the backed-up paths.
+- **Recover** by restoring the files.
+  - A lost baseline (`.ab-pristine/`): `ab skills upgrade` treats your skills as two-way `conflicted` against the defaults; resolve them as usual.
+  - Lost evidence while a conflict was pending: finish resolving, then rerun `ab skills upgrade`.
+    Delete a broken evidence record only as a deliberate operator decision.
+  - `ab init --overwrite-skills` resets every skill to the defaults and discards your edits.
+
+### Share a personal setup
+
+`ab init --shared` on a personal setup promotes it to the shared, committed layout.
+
+1. **Stop `ab up`.** Promotion holds the supervisor lease while it runs, so `ab up` also refuses during a promotion.
+2. **Preview.** `ab init --shared` prints what it exports and what stays private, flags lines that may hold personal values, then asks `Share this setup? [y/N]`.
+   Agents (and `--json`, or no terminal) get the preview and a refusal; re-run with `--yes` once the preview is right.
+3. **Export.** It writes, and never overwrites:
+
+   | Shared file | From |
+   |---|---|
+   | `autobuild.toml` | `.autobuild/autobuild.toml`, verbatim (never the merged settings) |
+   | `.agents/skills/ab-<name>/` | the distributed files of `.autobuild/skills/ab-<name>/`, edits kept |
+   | `.agents/skills/.ab-pristine/ab-<name>/` | their baselines |
+   | `.claude/skills/ab-<name>` | links, when the primary or `local.toml` uses `claude` or `.claude` exists |
+
+   Private and untouched: `.autobuild/local.toml`, extra files in role directories, other skills, the Board, logs, artifacts and upgrade evidence.
+4. **Retire.** The personal primary moves to `.autobuild/promoted/<UTC timestamp>/autobuild.toml`, next to `promotion.json`; `.autobuild/skills/` stays as a recovery copy.
+   The checkout now resolves shared.
+
+**Review before committing**: these files are shared with everyone who clones:
+
+- runner and model choices (`[director]`, `[roles.*]`): move personal preferences to `.autobuild/local.toml`;
+- local paths (your home directory, `~/`), account names and assignees;
+- credentials: keep only `*_env` names, never values;
+- the lines the report lists under review, and its warnings.
+
+Autobuild does not stage, commit or push; use `git status` and `git diff`.
+
+**Restore personal use** with the commands the report prints, from the repository root: remove the exported `ab-*` directories, the links and `autobuild.toml`, then `mv` the backup back to `.autobuild/autobuild.toml` and remove its `.autobuild/promoted/<timestamp>/` directory.
+Edits made to the shared files after promotion are lost.
+After committing, `git rm -r` the shared files first.
+
+**If it fails**, it rolls back what it wrote and the personal setup stays active.
+If a path changed under it, or the process died, every later `ab init` refuses and prints the exact cleanup commands (`rm` of the files that still match, `rmdir` of the directories it created, `rm -r` of the journal directory); review any changed path it names first.
+
+**Team adoption.** If the team commits its own `autobuild.toml` while you are personal, `ab init` and `ab doctor` report a conflict naming both primaries; keep one and move the other aside.
+Promotion never overwrites a team's shared files.
 
 ## Updates, Upgrade Builds and Restart
 
@@ -188,6 +270,7 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 - Restarts happen in place: a native binary re-execs itself (same PID and terminal), and under the npm launcher `ab up` exits with code 75 so the launcher re-resolves the package and respawns it.
   Three rapid restarts in a row stop with a diagnostic instead of looping.
 - Upgrading `ab` by hand still works: the next `ab up` notices the skill drift and posts `Autobuild skill upgrade available` (see Skills and Upgrades).
+- In a personal setup the upgrade build upgrades only `ab` and never merges skills; after the restart, `ab up` posts the local notice (see "Personal setup: upgrade locally").
 
 ## Runners
 
@@ -195,6 +278,16 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 - `[roles.<role>]` and `[roles.default]` choose a runner, model and extra args; `[director]` configures the Director separately.
 - The Director can swap a runner temporarily with `ab runner override <scope> --runner <runner>`; `[director.fallback]` is a deterministic fallback for reactive Director turns.
 - Per-build (`ab runner override --build <slug> ...`, Director / User) and per-spawn (`ab spawn <role> --runner/--model/--arg`, a Lead on its own build) overrides route one build or one job; they are partial, so `--model` alone keeps the resolved runner and args.
+
+## Setting Up or Repairing
+
+When you finish a setup with the user (after the first `ab up` or `ab init`, following the `ab doctor` report):
+
+- Set `[verify].commands` from the project's existing build, lint and test commands (package scripts, Makefile, CI config); don't add tooling.
+- Keep the local ticket source and local forge unless the user explicitly chooses GitHub or Linear.
+- In a personal setup, edit only `.autobuild/autobuild.toml`, `.autobuild/local.toml` and `.autobuild/skills/`; never edit tracked files, `.gitignore`, `AGENTS.md`/`CLAUDE.md`, `.agents/` or `.claude/`, and never stage, commit or change the Git index.
+- Re-running `ab init` on an existing setup is a repair: preserve its settings and every skill's `## Repository Customizations`.
+- Re-run `ab doctor` after each fix until it reports `healthy`.
 
 ## Scratch Experiments
 
@@ -212,4 +305,5 @@ Inside an agent turn, every inherited `AB_*` variable describes the real reposit
 
 - The subshell keeps the unsets and the `cd` from leaking into your session.
 - The scratch directory must be outside any other repository (or `git init`ed, as above), or Git discovers the outer repository and `ab` refuses.
+- A personal `ab init` needs Git; in a non-Git scratch directory use `ab init --shared`.
 - Stop any `ab up` you start there by the PID you recorded, never by a name pattern.

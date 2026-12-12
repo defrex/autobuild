@@ -13,7 +13,7 @@ It drives no build stage and changes no files on its own.
 ## When to Use
 
 - Answering how Autobuild works, or why a build did what it did.
-- Editing `autobuild.toml`, an installed `.agents/skills/ab-*` skill, or a verify script.
+- Editing the primary config, an installed `ab-*` skill, or a verify script.
 - Reproducing a feature that Autobuild 1.x hard-coded (merge consent, generated files, path-scoped verify, optimization nodes, and so on).
 - Upgrading a repository from Autobuild 1.x.
 
@@ -23,7 +23,8 @@ It is never a Board actor and is never spawned: `ab spawn guide`, `[roles.guide]
 ## Ground Rules
 
 1. **The repository decides its own configuration.**
-   For anything repository-specific, read `autobuild.toml`, the installed `.agents/skills/ab-*/SKILL.md` files (which the repository may have customized), and the repository's own `AGENTS.md` / `CLAUDE.md`.
+   For anything repository-specific, read the primary config, the installed `ab-*/SKILL.md` files (which may have been customized), and the repository's own `AGENTS.md` / `CLAUDE.md`.
+   A personal setup keeps them in `.autobuild/autobuild.toml` and `.autobuild/skills/`, a shared one in `autobuild.toml` and `.agents/skills/`; Autobuild agent prompts name the exact paths under `## Autobuild Setup`.
    When this guide and the repository disagree about the repository, the repository wins.
 2. **Answer what was asked.**
    This guide is background knowledge, not a mandate to audit or change anything the user did not ask about.
@@ -33,7 +34,8 @@ It is never a Board actor and is never spawned: `ab spawn guide`, `[roles.guide]
    Repository policy belongs in the `## Repository Customizations` section at the end of the relevant installed skill, where `ab skills upgrade` preserves it.
    Autobuild deliberately keeps opinions out of core code; see `references/cookbook.md` before asking for a new config key.
 5. **Never hand-edit Autobuild's own state.**
-   Do not edit `.agents/skills/.ab-pristine/` (the pristine skill baseline), `.autobuild/board.db`, or anything under `.autobuild/skills-upgrade/`.
+   Do not edit `.ab-pristine/` in the skills directory (the pristine skill baseline), `.autobuild/board.db`, or anything under `.autobuild/skills-upgrade/`.
+   A personal setup's `.autobuild/` holds files Git cannot restore; see "Personal setup: back up and recover" in `references/system.md` before deleting it.
 6. **Scratch experiments with `ab` run in an isolated directory.**
    Use a fresh temporary directory outside any repository (or `git init` it first), unset every inherited `AB_*` variable, then set `AB_REPO_ROOT` to the scratch directory.
    `ab` refuses to run when an inherited `AB_REPO_ROOT` does not match the current repository.
@@ -48,7 +50,7 @@ Read only the file your task needs.
 | File | Read when |
 |---|---|
 | `references/system.md` | You need the 2.0 model: roles and authority, the Board and channels, the build lifecycle, turn budgets, integration branches, ticket and forge adapters, skills and upgrades, and update alerts, upgrade builds and restart. |
-| `references/config.md` | You are reading or editing `autobuild.toml`. |
+| `references/config.md` | You are reading or editing the primary config. |
 | `references/cli.md` | You need an `ab` command or flag. |
 | `references/cookbook.md` | You want a 1.x feature, or a policy that is not a config key, in 2.0. |
 | `references/custom-runners.md` | You are wiring another agent CLI (Pi, OpenCode, Gemini CLI, a wrapper) in as a runner with `cmd:` / `sh:`. |
@@ -57,18 +59,28 @@ Read only the file your task needs.
 ## Quick Start
 
 ```sh
-ab init
-ab doctor
 ab up
 ```
 
-- `ab init` creates `.autobuild/board.db` and a starter `autobuild.toml`, vendors the Autobuild skills into `.agents/skills/ab-*`, records their pristine baseline, and links `.claude/skills/ab-*` when Claude is in use.
+- On a fresh checkout, the first `ab up` prepares a personal setup (as `ab init` does) before it starts anything.
+  In a human terminal it then launches a setup agent (`claude`, `codex` or `agy`) to finish the setup with you, re-checks with `ab doctor`, and starts the supervisor and the terminal UI once the report is clean.
+  From a coding agent, `--json` or a non-terminal it prints the report and exits `1` until the setup is complete; it never launches a setup agent.
+  If you cancel the session or errors remain, nothing starts; your edits stay in `.autobuild/` and the next `ab up` resumes where you left off.
+  A checkout with shared Autobuild files but no `autobuild.toml` is directed to `ab init`, and one with both primaries refuses with the `ab doctor` report.
+- `ab init` sets up a **personal** setup explicitly (and repairs one): `.autobuild/board.db`, a starter `.autobuild/autobuild.toml` and the Autobuild skills in `.autobuild/skills/ab-*` with their pristine baseline, all Git-ignored and yours alone.
+  It needs Git: it first makes sure `/.autobuild/` is excluded (adding it to `.git/info/exclude` when nothing ignores it yet), and refuses with no changes when it cannot, or when those destinations are tracked or are symlinks.
+  It never touches `.gitignore`, `AGENTS.md`/`CLAUDE.md`, `.agents/`, `.claude/` or the Git index.
+- `ab init --shared` chooses the **shared**, committed setup instead: a starter `autobuild.toml`, skills in `.agents/skills/ab-*`, and `.claude/skills/ab-*` links when Claude is in use.
+  A checkout that already has `autobuild.toml` or vendored `.agents/skills` stays shared with plain `ab init`.
+- `ab init --shared` on a personal setup **promotes** it: it previews what becomes shared, asks (or takes `--yes`), exports the primary and skills, and retires the personal primary to a backup under `.autobuild/promoted/`.
+  Review the shared files for personal values before committing; see "Share a personal setup" in `references/system.md`.
+- Re-running `ab init` repairs the selected setup and preserves your config and skill edits.
   It never fails on a broken or 1.x config, and it ends with the `ab doctor` report.
   From a coding agent (or with `--no-agent` / `--json`) it stops there; in a human terminal it launches a setup agent (`claude`, `codex` or `agy`) to finish the setup with you.
-- `ab doctor` is a read-only health report: fix what it flags (empty `[verify].commands`, missing runner CLIs, adapter credentials, 1.x leftovers) and re-run it until it exits `0`.
-  Re-run `ab init` after config changes so the `.claude/skills` links follow the configured runners.
-- `ab up` starts the supervisor and the terminal UI; talk to the Director in `#general`.
-- Commit `autobuild.toml`; committing `.agents/skills/` and `.claude/skills/` is recommended so the team shares the same skills.
+- `ab doctor` is a read-only health report: its `layout:` block names the selected setup's files; fix what it flags (empty `[verify].commands`, missing runner CLIs, adapter credentials, 1.x leftovers) and re-run it until it exits `0`.
+  In a shared setup, re-run `ab init` after config changes so the `.claude/skills` links follow the configured runners.
+- `ab up` on a configured checkout starts the supervisor and the terminal UI; talk to the Director in `#general`.
+- Commit only shared files: `autobuild.toml`, and (recommended, so the team shares the same skills) `.agents/skills/` and `.claude/skills/`. Never commit `.autobuild/`.
 
 ## Repository Customizations
 

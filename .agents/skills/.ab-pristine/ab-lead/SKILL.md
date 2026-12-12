@@ -53,10 +53,10 @@ When your build serves as an **Integration Branch** (child builds target your `a
 
 Two ticket titles start an upgrade build:
 
-- `Upgrade Autobuild to <version>` upgrades the installed `ab` itself, then merges its new skill defaults.
+- `Upgrade Autobuild to <version>` upgrades the installed `ab` itself, then (in a shared layout) merges its new skill defaults.
   Mission Control's **Upgrade** button files it.
-- `Upgrade Autobuild skills to <version>` merges new skill defaults after someone already upgraded `ab` by hand.
-  The Director files it after an `Autobuild skill upgrade available` notice.
+- `Upgrade Autobuild skills to <version>` merges new shared skill defaults after someone already upgraded `ab` by hand.
+  The Director files it after an `Autobuild skill upgrade available` notice; personal skills never get one.
 
 Both are fast-tracked: skip `planner`, `plan-reviewer` and `tester` unless the upgrade breaks repository tests or needs changes outside Autobuild's own files, and use the Default Build Lifecycle for that part.
 `ab skills upgrade` is a deterministic merge that never runs an agent, so every agent in the build is a visible specialist.
@@ -67,31 +67,42 @@ The ticket body is deliberately minimal (current and target version, release not
 Your turns' `PATH` prefers the directory of the running `ab up` binary, so bare `ab` usually still runs the old version until `ab up` restarts.
 Call the new binary by an explicit path, written `<new-ab>` below, and check `<new-ab> --version` before relying on it.
 
+Read the layout in your prompt's `## Autobuild Setup` first.
+In a personal layout the build never touches skills: `.autobuild/skills/` is Git-ignored and lives in the main checkout, so any `ab skills upgrade` run here would edit the user's local files outside the build.
+The user upgrades them locally after the restart, prompted by a local notice.
+
 1. Run `ab build update --stage coding`, then spawn `coder` (with the usual `Forge:` line) to:
    - detect how `ab` is installed here: the Autobuild npm package pinned in `package.json` (with bun, npm or pnpm), a global npm or bun install, Homebrew, a Rust-toolchain binary install, a standalone tarball, or something else;
    - upgrade it to `<version>` with that same method, never switching methods;
    - resolve `<new-ab>` (e.g. `./node_modules/.bin/ab` in the worktree for a pinned install, or the global install's own path) and confirm `<new-ab> --version` prints `<version>`;
-   - run `<new-ab> skills upgrade --json` in the worktree and keep its JSON, even though it exits non-zero for `conflicted` or `blocked` files;
+   - shared layout only: run `<new-ab> skills upgrade --json` in the worktree and keep its JSON, even though it exits non-zero for `conflicted` or `blocked` files;
    - stage the changed manifest, lockfile and skill paths, and commit only if anything is staged, as `Upgrade Autobuild to <version>: <outcome counts>`;
    - report the install method, `<new-ab>`, the outcome counts and `report_path`;
    - escalate to you with a recommendation instead of guessing when the install method is unclear.
 
    Installing a binary and editing lockfiles is environment work, not a mechanical merge, so the skills-only **Workflow exception** below does not apply: `coder` runs the skill merge in the same assignment.
-2. Read `coder`'s report.
+   In a personal layout, tell `coder` it skips `<new-ab> skills upgrade --json`, stages only the changed manifest and lockfile, commits (if anything is staged) as `Upgrade Autobuild to <version>` with no outcome counts, and reports that skills were skipped because the layout is personal.
+2. Read `coder`'s report (in a personal layout there is no skill report, so skip the rest of this step).
    Any `conflicted`: spawn `reconciler` with the `## Reconciler handoff` section of `<new-ab> skills upgrade --ticket-body` pasted verbatim, plus the report's paths, and tell it to run every `ab skills upgrade` and `ab verify` command as `<new-ab>`.
    (`--ticket-body` only prints; it never touches the Board.)
    Any `blocked`: escalate to `@director` in `#escalations` and never delete evidence.
 3. Require a clean, passing `<new-ab> verify` receipt for `HEAD`, never one from bare `ab verify`: verification checks upgraded skills against the defaults embedded in the binary that runs it.
    Give every specialist that verifies the same version-checked `<new-ab>` path.
-4. **Zero-diff global upgrade:** when `ab` is not pinned in the repository, every skill is `current` and `git status` is clean, there is nothing to merge.
+4. **Zero-diff global upgrade:** when `ab` is not pinned in the repository, `git status` is clean, and every skill is `current` or skills were skipped because the layout is personal, there is nothing to merge.
    Confirm `<new-ab> --version` prints `<version>`, run the newer-messages check, then ask `@director` in `#merges` to close the ticket and end the build without opening an empty PR.
 5. Otherwise run `ab build update --stage code_review` and spawn `code-reviewer` with the `## Code review` section of `<new-ab> skills upgrade --ticket-body` pasted verbatim.
    Also ask it to check the dependency diff: only the Autobuild package and its lockfile entries change, to `<version>`.
+   In a personal layout, do not run `--ticket-body` (it exits 1 there); ask `code-reviewer` only to check the dependency diff.
    Skip acceptance testing unless you judge a specific change risky.
 6. Request merge as usual, adding the install method, the `<new-ab> --version` output, the outcome counts, and whether `reconciler` resolved conflicts (and for which roles).
+   In a personal layout, omit outcome counts and `reconciler` notes, and state that skills were skipped because the layout is personal.
    After it lands, the Director syncs the main checkout and restarts `ab up`; take no further action.
 
 ### `Upgrade Autobuild skills to <version>`
+
+Check `## Autobuild Setup` first.
+If the layout is `personal`, run no `ab skills upgrade` command (even from the worktree it would edit the main checkout's `.autobuild/skills/`).
+Instead escalate to `@director` in `#escalations`, recommending the ticket be closed because personal skills upgrade locally.
 
 Here `ab up` already runs the new binary (its startup posted the notice), so bare `ab` commands are correct.
 For a ticket titled `Upgrade Autobuild skills to …`, follow the ticket body's `## Lead procedure` (regenerate it with `ab skills upgrade --ticket-body` if the body is missing or stale).
@@ -113,7 +124,7 @@ In short:
 ## Pull Request Workflow (forge repos)
 
 **Applies when** your prompt has a `## Forge` section (provider ≠ `local`).
-If it is missing (e.g. an interactive session), check `[forge] provider` in `autobuild.toml`; if it is absent or `local`, use the local flow above and never push or open a PR.
+If it is missing (e.g. an interactive session), check `[forge] provider` in the primary config named in your prompt's `## Autobuild Setup`; if it is absent or `local`, use the local flow above and never push or open a PR.
 The `## Forge` section also shows the build's `Linked PR` (or `none yet`) and the repo's `merge_policy`.
 
 - **Hand forge context to specialists.**
@@ -209,7 +220,7 @@ When their request needs a Director or user decision, escalate it as usual.
 - **Route one job to another runner or model when policy says so:** `ab spawn <role> --prompt "..." --model <model>` changes only the model and keeps the resolved runner and args.
   `--runner <spec>` switches the runner and drops inherited model and args, so pass any `--model` or `--arg` the new runner needs.
   `--arg` replaces inherited args.
-  You may only do this on your own build; the default is whatever `autobuild.toml` and Director overrides resolve.
+  You may only do this on your own build; the default is whatever the primary config, `.autobuild/local.toml` and Director overrides resolve.
   Routing policy (by label, path, complexity or task) belongs in `## Repository Customizations`.
   Override flags on a re-spawn replace the previous job's override; restate `--runner` to keep it.
 - **Held turns are an operator decision:** If `ab status` or `ab build show` lists a held turn, reconciliation could not prove a crashed turn's processes dead, and dispatch for the build stays blocked.
