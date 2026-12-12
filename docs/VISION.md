@@ -27,6 +27,8 @@ Meanwhile, unstructured multi-agent swarms sit at the opposite extreme: they are
    Autobuild sits on top of native coding-agent CLIs (`claude`, `codex`, `agy`, etc.) so users run on their existing subscriptions and local developer environments without custom model proxies.
 7. **Humans stay at the steering wheel.**
    Humans set direction, groom work, answer escalations, and can step into any channel to inspect or redirect any agent directly.
+8. **Individual adoption, optional sharing.**
+   A developer can open a repository with `ab up` and use the full workflow without committing setup files or requiring team adoption. Teams can share configuration and skills through ordinary code review ([ADR 023](decisions/023-personal-by-default.md)).
 
 ## Initial Scope (2.0)
 
