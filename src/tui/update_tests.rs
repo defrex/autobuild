@@ -1099,6 +1099,49 @@ fn header_badge_omitted_when_tabs_need_the_room() {
 }
 
 #[test]
+fn badge_width_threshold_tracks_version_length() {
+    let tabs = "   Dashboard   Tickets   Channels";
+    // Short release, a 12-char prerelease (the former 81-column boundary), and longer ones.
+    for v in [
+        "2.0.1",
+        "9.9.9",
+        "2.0.0-beta.4",
+        "2.1.0-beta.12",
+        "10.20.300-rc.1",
+    ] {
+        let mut app = App::new(Some("update".into()));
+        app.available_update = Some(Arc::new(release(v, NOTES)));
+        // `Autobuild 2.0 [FIXTURE: update]` + badge gap + `↑ <v>` + tabs + 2-cell minimum gap.
+        let w = ratatui::text::Span::raw("Autobuild 2.0 [FIXTURE: update]").width()
+            + ratatui::text::Span::raw("  ").width()
+            + ratatui::text::Span::raw(format!("↑ {v}")).width()
+            + ratatui::text::Span::raw(" Dashboard   Tickets   Channels ").width()
+            + 2;
+        let w = u16::try_from(w).unwrap();
+
+        let (hits, frame) = render(&mut app, w, 20);
+        let header = frame.lines().next().unwrap().trim_end();
+        assert!(
+            header.starts_with(&format!("Autobuild 2.0  ↑ {v} [FIXTURE: update]")),
+            "{v} @ {w}: {header}"
+        );
+        assert!(header.ends_with(tabs), "{v} @ {w}: {header}");
+        assert!(hits.update_badge.is_some(), "{v} @ {w}");
+
+        let (hits, frame) = render(&mut app, w - 1, 20);
+        let header = frame.lines().next().unwrap().trim_end();
+        assert!(
+            header.starts_with("Autobuild 2.0 [FIXTURE: update]"),
+            "{v} @ {}: {header}",
+            w - 1
+        );
+        assert!(!header.contains('↑'), "{v} @ {}: {header}", w - 1);
+        assert!(header.ends_with(tabs), "{v} @ {}: {header}", w - 1);
+        assert!(hits.update_badge.is_none(), "{v} @ {}", w - 1);
+    }
+}
+
+#[test]
 fn modal_open_key_is_unaffected_by_modifiers() {
     let mut app = available_app();
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT));

@@ -32,6 +32,11 @@ fn header(frame: &str) -> &str {
     frame.lines().next().unwrap()
 }
 
+/// Display width in cells, measured the same way as the header layout.
+fn cells(s: &str) -> usize {
+    ratatui::text::Span::raw(s).width()
+}
+
 fn next() -> String {
     fixture_next_version(RUNNING_VERSION)
 }
@@ -114,16 +119,29 @@ fn update_fixture_header_shows_the_badge_and_showcase_does_not() {
     let h = header(&frame);
     assert_eq!(h, "Autobuild    Dashboard   Tickets   Channels");
 
-    // The badge needs `Autobuild 2.0 [FIXTURE: update]` (31) + gap and badge (16) + the
-    // `Dashboard`/`Tickets`/`Channels` tabs (32) + a 2-cell gap = 81 columns.
-    let frame = dump(&ws, 81, 20, "");
+    // The badge needs exactly `Autobuild 2.0 [FIXTURE: update]` + the 2-cell badge gap +
+    // `↑ <next>` + the ` Dashboard   Tickets   Channels ` tabs + a 2-cell minimum gap (74
+    // columns for `2.0.1`, 81 for a 12-char prerelease), so it shows at `w` and drops at `w - 1`.
+    let w = cells("Autobuild 2.0 [FIXTURE: update]")
+        + cells("  ")
+        + cells(&format!("↑ {}", next()))
+        + cells(" Dashboard   Tickets   Channels ")
+        + 2;
+    // At `w - 1` the fixture label still fits (65), so only the badge differs.
+    assert!(w > 65, "{w}");
+    let w = u16::try_from(w).unwrap();
+    let frame = dump(&ws, w, 20, "");
     let h = header(&frame);
-    assert!(h.contains('↑'), "{h}");
-    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
-    let frame = dump(&ws, 80, 20, "");
+    assert!(
+        h.starts_with(&format!("Autobuild 2.0  ↑ {} [FIXTURE: update]", next())),
+        "{w}: {h}"
+    );
+    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{w}: {h}");
+    let frame = dump(&ws, w - 1, 20, "");
     let h = header(&frame);
-    assert!(!h.contains('↑'), "{h}");
-    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
+    assert!(h.starts_with("Autobuild 2.0 [FIXTURE: update]"), "{w}: {h}");
+    assert!(!h.contains('↑'), "{w}: {h}");
+    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{w}: {h}");
 }
 
 #[test]
