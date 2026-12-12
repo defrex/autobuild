@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{CONFIG_FILE, Config, ConfigSources, UpdatesConfig};
+use crate::config::{ConfigSources, Layout, UpdatesConfig};
 
 /// The release list the checker polls.
 pub const RELEASES_URL: &str =
@@ -419,10 +419,11 @@ pub(crate) fn revalidate(
 
 // ---- Config reload ----------------------------------------------------------------------------
 
-/// Re-reads `[updates]` from both config layers, keeping the last good value on I/O or
-/// validation errors (the supervisor and CLI already report those).
+/// Re-reads `[updates]` from both config layers of a pinned [`Layout`], keeping the last good
+/// value on I/O, conflict, layout-change or validation errors (the supervisor and CLI already
+/// report those).
 pub(crate) struct LayeredUpdatesConfig {
-    repo_root: PathBuf,
+    layout: Layout,
     last_sources: Option<ConfigSources>,
     last_good: UpdatesConfig,
     #[cfg(test)]
@@ -430,9 +431,9 @@ pub(crate) struct LayeredUpdatesConfig {
 }
 
 impl LayeredUpdatesConfig {
-    pub(crate) fn new(repo_root: PathBuf, initial: UpdatesConfig) -> Self {
+    pub(crate) fn new(layout: Layout, initial: UpdatesConfig) -> Self {
         Self {
-            repo_root,
+            layout,
             last_sources: None,
             last_good: initial,
             #[cfg(test)]
@@ -441,7 +442,7 @@ impl LayeredUpdatesConfig {
     }
 
     pub(crate) fn get(&mut self) -> UpdatesConfig {
-        let Ok(src) = ConfigSources::read(&self.repo_root) else {
+        let Ok(src) = self.layout.read_sources() else {
             return self.last_good.clone();
         };
         if self.last_sources.as_ref() == Some(&src) {
@@ -451,7 +452,7 @@ impl LayeredUpdatesConfig {
         {
             self.parses += 1;
         }
-        if let Ok(cfg) = Config::from_sources_at(&src, &self.repo_root.join(CONFIG_FILE)) {
+        if let Ok(cfg) = crate::config::Config::from_sources_at(&src, &self.layout.primary_path()) {
             self.last_good = cfg.updates;
         }
         self.last_sources = Some(src);
@@ -601,14 +602,14 @@ impl Drop for ExitGuard {
 }
 
 impl UpdateChecker {
-    /// Starts the checker for `repo_root`, or `None` when it is disabled by `cfg(test)` or
-    /// `AB_NO_UPDATE_CHECK`, or the thread fails to spawn. `[updates].check = false` still
+    /// Starts the checker for the pinned `layout`, or `None` when it is disabled by `cfg(test)`
+    /// or `AB_NO_UPDATE_CHECK`, or the thread fails to spawn. `[updates].check = false` still
     /// starts an idle thread so a hot reload can turn checking on.
-    pub fn start(repo_root: &Path, initial: &UpdatesConfig) -> Option<Self> {
+    pub fn start(layout: &Layout, initial: &UpdatesConfig) -> Option<Self> {
         if !should_start(std::env::var_os(NO_UPDATE_CHECK_ENV), cfg!(test)) {
             return None;
         }
-        let mut layered = LayeredUpdatesConfig::new(repo_root.to_path_buf(), initial.clone());
+        let mut layered = LayeredUpdatesConfig::new(layout.clone(), initial.clone());
         Self::spawn_with(CheckerDeps {
             url: RELEASES_URL.to_string(),
             cache_path: default_cache_path(),

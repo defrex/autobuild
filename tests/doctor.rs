@@ -442,6 +442,8 @@ fn healthy_repo_exits_zero_and_stays_untouched() {
     assert_eq!(code, Some(0), "{json:#}\nstderr: {}", stderr(&out));
     assert_eq!(json["state"], "healthy");
     assert_eq!(json["ok"], true);
+    assert_eq!(json["layout"]["kind"], "shared", "{json:#}");
+    assert_eq!(json["layout"]["basis"]["kind"], "shared_primary");
     for id in [
         "setup.board",
         "config.autobuild_toml",
@@ -471,6 +473,64 @@ fn healthy_repo_exits_zero_and_stays_untouched() {
 
     // Read-only, including `.autobuild/board.db` (no `-wal` / `-shm` side files appear).
     support::assert_tree_unchanged(env.root(), &before, "ab doctor (healthy)");
+}
+
+#[test]
+fn personal_primary_and_dual_primary_conflict_report_the_layout() {
+    let env = Env::new();
+    env.fake_bin("claude", "exit 0");
+    env.fake_bin("codex", "exit 0");
+    let personal = env.root().join(".autobuild/autobuild.toml");
+    fs::create_dir_all(personal.parent().unwrap()).unwrap();
+    fs::write(&personal, HEALTHY).unwrap();
+
+    let (_, json, out) = env.doctor_json();
+    assert_eq!(
+        json["layout"]["kind"],
+        "personal",
+        "{json:#}\n{}",
+        stderr(&out)
+    );
+    assert_eq!(json["layout"]["basis"]["kind"], "personal_primary");
+    assert_eq!(
+        json["layout"]["primary"].as_str().unwrap(),
+        personal.display().to_string()
+    );
+    let base = check(&json, "config.autobuild_toml");
+    assert_eq!(base["status"], "ok", "{json:#}");
+    assert_eq!(
+        base["summary"],
+        ".autobuild/autobuild.toml parses and validates"
+    );
+    assert_eq!(status(&json, "config.effective"), "ok");
+    assert!(!env.root().join("autobuild.toml").exists());
+
+    // Both primaries: an error report, never a crash.
+    env.write_config(HEALTHY);
+    let before = support::snapshot_tree(env.root());
+    let (code, json, out) = env.doctor_json();
+    assert_eq!(code, Some(1), "{json:#}\n{}", stderr(&out));
+    assert_eq!(json["ok"], false);
+    assert!(json["layout"]["kind"].is_null(), "{json:#}");
+    assert_eq!(json["layout"]["basis"]["kind"], "conflict");
+    let candidates = json["layout"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().all(|c| c["present"] == true), "{json:#}");
+    let base = check(&json, "config.autobuild_toml");
+    assert_eq!(base["status"], "error");
+    let detail = base["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(&personal.display().to_string())
+            && detail.contains(&env.root().join("autobuild.toml").display().to_string()),
+        "{detail}"
+    );
+    assert_eq!(status(&json, "config.effective"), "skipped");
+    support::assert_tree_unchanged(env.root(), &before, "ab doctor (conflict)");
+
+    // Every other command refuses the conflict.
+    let out = env.ab(&["status"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("never merges"), "{}", stderr(&out));
 }
 
 #[test]

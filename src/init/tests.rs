@@ -334,12 +334,98 @@ fn run_mechanical_never_writes_through_a_dangling_config_symlink() {
     let res = run_mechanical(root, &InitOptions::default()).unwrap();
     assert!(!res.config_created);
     assert!(!root.join("elsewhere.toml").exists());
+    // The broken link is reported, never silently treated as a missing config.
+    let err = res.config_error.expect("a dangling primary does not load");
+    assert!(err.contains("symlink target does not exist"), "{err}");
     assert!(
         fs::symlink_metadata(root.join("autobuild.toml"))
             .unwrap()
             .file_type()
             .is_symlink()
     );
+}
+
+/// Every path under `root` with its kind and (for files) bytes; symlinks are not followed.
+fn tree(root: &Path) -> Vec<(std::path::PathBuf, String)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            let ft = fs::symlink_metadata(&path).unwrap().file_type();
+            if ft.is_dir() {
+                out.push((rel, "dir".to_string()));
+                walk(root, &path, out);
+            } else if ft.is_symlink() {
+                out.push((rel, format!("link {:?}", fs::read_link(&path).unwrap())));
+            } else {
+                out.push((
+                    rel,
+                    String::from_utf8_lossy(&fs::read(&path).unwrap()).into(),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn run_mechanical_refuses_a_dual_primary_conflict_before_any_write() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("autobuild.toml"), "base_branch = \"main\"\n").unwrap();
+    fs::create_dir_all(root.join(".autobuild")).unwrap();
+    fs::write(
+        root.join(".autobuild/autobuild.toml"),
+        "base_branch = \"main\"\n",
+    )
+    .unwrap();
+    let before = tree(root);
+    let err = format!(
+        "{:#}",
+        run_mechanical(root, &InitOptions::default()).unwrap_err()
+    );
+    assert!(
+        err.contains(&root.join("autobuild.toml").display().to_string())
+            && err.contains(&root.join(".autobuild/autobuild.toml").display().to_string())
+            && err.contains("ab doctor"),
+        "{err}"
+    );
+    assert_eq!(tree(root), before, "init wrote despite the conflict");
+    assert!(!root.join(".autobuild/board.db").exists());
+}
+
+#[test]
+fn run_mechanical_never_shadows_a_personal_primary() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join(".autobuild")).unwrap();
+    fs::write(
+        root.join(".autobuild/autobuild.toml"),
+        "base_branch = \"personal\"\n",
+    )
+    .unwrap();
+    let res = run_mechanical(root, &InitOptions::default()).unwrap();
+    assert!(!res.config_created);
+    assert!(!root.join("autobuild.toml").exists());
+    assert!(res.config_error.is_none(), "{:?}", res.config_error);
+    assert_eq!(
+        crate::config::Config::load(root).unwrap().base_branch,
+        "personal"
+    );
+}
+
+#[test]
+fn run_mechanical_writes_the_shared_starter_for_a_shared_repair() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join(".agents/skills/ab-guide")).unwrap();
+    let res = run_mechanical(root, &InitOptions::default()).unwrap();
+    assert!(res.config_created);
+    assert!(root.join("autobuild.toml").is_file());
+    assert!(res.config_error.is_none(), "{:?}", res.config_error);
 }
 
 #[test]

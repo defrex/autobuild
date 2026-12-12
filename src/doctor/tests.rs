@@ -542,6 +542,7 @@ fn unresolved_repo_report_outside_git() {
     assert_eq!(json["checks"][0]["id"], "setup.repo");
     assert_eq!(json["checks"][0]["category"], "setup");
     assert_eq!(json["checks"][0]["status"], "error");
+    assert!(json.get("layout").is_none(), "{json:#}");
 }
 
 #[test]
@@ -612,4 +613,154 @@ fn shell_quote_cases() {
     assert_eq!(shell_quote("a b"), "'a b'");
     assert_eq!(shell_quote("it's"), "'it'\\''s'");
     assert_eq!(shell_quote(""), "''");
+}
+
+// ---- Layout-aware config checks (docs/design/setup.md §1) ------------------------------------
+
+const PERSONAL_TOML: &str = ".autobuild/autobuild.toml";
+
+fn write_rel(root: &Path, rel: &str, body: &str) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+}
+
+#[test]
+fn config_checks_load_the_personal_primary() {
+    let tmp = TempDir::new().unwrap();
+    write_rel(
+        tmp.path(),
+        PERSONAL_TOML,
+        "base_branch = \"main\"\n[verify]\ncommands = [\"true\"]\n",
+    );
+    let out = super::config::checks(tmp.path());
+    let base = find(&out.checks, "config.autobuild_toml");
+    assert_eq!(base.status, Status::Ok, "{base:?}");
+    assert_eq!(
+        base.summary,
+        ".autobuild/autobuild.toml parses and validates"
+    );
+    let effective = find(&out.checks, "config.effective");
+    assert_eq!(effective.status, Status::Ok);
+    assert!(effective.summary.contains(PERSONAL_TOML), "{effective:?}");
+    assert_eq!(
+        find(&out.checks, "config.verify_commands").status,
+        Status::Ok
+    );
+    assert_eq!(out.layout.kind, Some(crate::config::LayoutKind::Personal));
+    assert_eq!(out.config.unwrap().base_branch, "main");
+}
+
+#[test]
+fn config_checks_name_a_broken_personal_primary() {
+    // Invalid value: validation names the personal label.
+    let tmp = TempDir::new().unwrap();
+    write_rel(
+        tmp.path(),
+        PERSONAL_TOML,
+        "[runtime]\nmax_concurrent_turns = 0\n",
+    );
+    let out = super::config::checks(tmp.path());
+    let base = find(&out.checks, "config.autobuild_toml");
+    assert_eq!(base.status, Status::Error);
+    assert_eq!(base.summary, ".autobuild/autobuild.toml does not load");
+    assert!(
+        base.detail
+            .as_deref()
+            .unwrap()
+            .starts_with(".autobuild/autobuild.toml: runtime.max_concurrent_turns"),
+        "{base:?}"
+    );
+    assert!(
+        base.hint
+            .as_deref()
+            .unwrap()
+            .contains("fix .autobuild/autobuild.toml")
+    );
+
+    // Invalid TOML: the parse error names it too.
+    write_rel(tmp.path(), PERSONAL_TOML, "base_branch = [\n");
+    let out = super::config::checks(tmp.path());
+    let base = find(&out.checks, "config.autobuild_toml");
+    assert!(
+        base.detail
+            .as_deref()
+            .unwrap()
+            .contains("failed to parse .autobuild/autobuild.toml"),
+        "{base:?}"
+    );
+
+    // Dangling symlink: unreadable, never "missing".
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join(".autobuild")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join(PERSONAL_TOML)).unwrap();
+    let out = super::config::checks(tmp.path());
+    let base = find(&out.checks, "config.autobuild_toml");
+    assert_eq!(base.status, Status::Error);
+    assert_eq!(base.summary, "cannot read .autobuild/autobuild.toml");
+    assert!(
+        base.detail
+            .as_deref()
+            .unwrap()
+            .contains("symlink target does not exist"),
+        "{base:?}"
+    );
+    assert_eq!(out.layout.kind, Some(crate::config::LayoutKind::Personal));
+}
+
+#[test]
+fn config_checks_report_a_dual_primary_conflict() {
+    let tmp = TempDir::new().unwrap();
+    write_rel(tmp.path(), "autobuild.toml", "base_branch = \"main\"\n");
+    write_rel(tmp.path(), PERSONAL_TOML, "base_branch = \"main\"\n");
+    write_rel(tmp.path(), ".autobuild/local.toml", "base_branch = \"x\"\n");
+    let out = super::config::checks(tmp.path());
+
+    let base = find(&out.checks, "config.autobuild_toml");
+    assert_eq!(base.status, Status::Error);
+    assert_eq!(
+        base.summary,
+        "two primary configs: autobuild.toml and .autobuild/autobuild.toml"
+    );
+    let detail = base.detail.as_deref().unwrap();
+    assert!(
+        detail.contains(&tmp.path().join("autobuild.toml").display().to_string())
+            && detail.contains(&tmp.path().join(PERSONAL_TOML).display().to_string()),
+        "{detail}"
+    );
+    assert!(
+        base.hint
+            .as_deref()
+            .unwrap()
+            .contains("move the unwanted primary aside")
+    );
+
+    // The local layer is still checked, naming either primary.
+    let local = find(&out.checks, "config.local_toml");
+    assert_eq!(local.status, Status::Error);
+    assert!(
+        local.detail.as_deref().unwrap().contains(
+            "can only be set in autobuild.toml or .autobuild/autobuild.toml (the primary config)"
+        ),
+        "{local:?}"
+    );
+    assert!(
+        local
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("autobuild.toml or .autobuild/autobuild.toml"),
+        "{local:?}"
+    );
+
+    let effective = find(&out.checks, "config.effective");
+    assert_eq!(effective.status, Status::Skipped);
+    assert_eq!(effective.summary, "resolve the dual-primary conflict first");
+    assert_eq!(
+        find(&out.checks, "config.verify_commands").status,
+        Status::Skipped
+    );
+    assert!(out.config.is_none());
+    assert!(out.layout.is_conflict());
+    assert!(out.layout.candidates.iter().all(|c| c.present));
 }

@@ -35,17 +35,19 @@ fn build_verify_command(
 }
 
 /// Executes the repository's configured verification commands inside `worktree_dir`
-/// and writes an immutable, commit-bound `VerifyReceipt` to the Board.
+/// and writes an immutable, commit-bound `VerifyReceipt` to the Board. `primary_label` names the
+/// primary config `config` came from (`autobuild.toml` or `.autobuild/autobuild.toml`).
 pub fn run_verify(
     repo_root: &Path,
     config: &Config,
+    primary_label: &str,
     board: &mut Board,
     build: &Build,
     worktree_dir: &Path,
 ) -> Result<VerifyReceipt> {
     let commands = config.verify.resolved_commands();
     if commands.is_empty() {
-        bail!("no verification commands configured in autobuild.toml under [verify]");
+        bail!("no verification commands configured in {primary_label} under [verify]");
     }
 
     let clean_before = git::is_clean(worktree_dir)?;
@@ -192,7 +194,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::config::board_db_path;
+    use crate::config::{CONFIG_FILE, board_db_path};
 
     fn init_git_repo(dir: &Path, branch: &str) {
         for args in [
@@ -312,7 +314,15 @@ mod tests {
             ),
         ];
 
-        let receipt = run_verify(repo_root, &config, &mut board, &build, repo_root).unwrap();
+        let receipt = run_verify(
+            repo_root,
+            &config,
+            CONFIG_FILE,
+            &mut board,
+            &build,
+            repo_root,
+        )
+        .unwrap();
         assert!(receipt.clean, "verify receipt must be clean");
         assert!(receipt.passed, "verify receipt must pass");
 
@@ -392,6 +402,7 @@ mod tests {
             let r = run_verify(
                 &self.root,
                 &self.config,
+                CONFIG_FILE,
                 &mut self.board,
                 &self.build,
                 &self.root,

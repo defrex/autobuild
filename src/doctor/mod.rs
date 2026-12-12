@@ -18,7 +18,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::config::Config;
+use crate::config::{Config, LayoutResolution};
 use crate::service::{ForgeValidateResponse, TicketValidateResponse};
 
 pub use render::render_human;
@@ -185,6 +185,10 @@ pub struct DoctorReport {
     /// Zero `error` checks.
     pub ok: bool,
     pub checks: Vec<Check>,
+    /// The resolved personal/shared layout (docs/design/setup.md §1), with both candidates on a
+    /// conflict. Absent when the main checkout could not be resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutResolution>,
 }
 
 impl DoctorReport {
@@ -193,7 +197,18 @@ impl DoctorReport {
         checks.sort_by_key(|c| c.category);
         let state = classify(&checks);
         let ok = !checks.iter().any(|c| c.status == Status::Error);
-        Self { state, ok, checks }
+        Self {
+            state,
+            ok,
+            checks,
+            layout: None,
+        }
+    }
+
+    /// Attaches the layout resolution the checks ran against.
+    pub fn with_layout(mut self, layout: LayoutResolution) -> Self {
+        self.layout = Some(layout);
+        self
     }
 
     pub fn count(&self, status: Status) -> usize {
@@ -262,6 +277,7 @@ pub fn run(root: &Path, env: &DoctorEnv) -> DoctorRun {
     let board_present = crate::config::board_db_path(root).is_file();
 
     let cfg = config::checks(root);
+    let layout = cfg.layout;
     let config_has_other_1x = cfg.checks.iter().any(|c| c.legacy_1x);
     let ctx = Ctx {
         root,
@@ -278,7 +294,7 @@ pub fn run(root: &Path, env: &DoctorEnv) -> DoctorRun {
     checks.extend(git::checks(&ctx));
 
     DoctorRun {
-        report: DoctorReport::from_checks(checks),
+        report: DoctorReport::from_checks(checks).with_layout(layout),
         ticket_validation: adapters.ticket_validation,
         forge_validation: adapters.forge_validation,
     }

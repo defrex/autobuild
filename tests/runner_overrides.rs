@@ -247,6 +247,73 @@ fn role_and_default_overrides_select_runners_wholesale_and_record_provenance() {
     assert_eq!(last_coder.3, None);
 }
 
+/// A personal primary (docs/design/setup.md §1) layers exactly like `autobuild.toml`: Board
+/// override > `.autobuild/local.toml` > `.autobuild/autobuild.toml`.
+#[test]
+fn personal_primary_sits_below_local_toml_and_board_overrides() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    fs::create_dir_all(root.join(".autobuild")).unwrap();
+    fs::write(root.join(".autobuild/autobuild.toml"), BASE_CONFIG).unwrap();
+    fs::write(
+        root.join(".autobuild/local.toml"),
+        "[roles.coder]\nrunner = \"sh:cat >/dev/null; echo LOCAL\"\nmodel = \"m-local\"\n",
+    )
+    .unwrap();
+    assert!(!root.join("autobuild.toml").exists());
+    open_board(&root);
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
+    assert_eq!(director.layout.primary_label(), ".autobuild/autobuild.toml");
+    assert_eq!(director.config.base_branch, "main-v2");
+
+    let t = director
+        .ticket_create("Personal", "Spec", "ready", None)
+        .unwrap();
+    let b = director.build_start(&t.id, Some("pers"), None).unwrap();
+    let cfg = Config::load(&root).unwrap();
+    let mut sup = Supervisor::new(root.clone(), cfg);
+    wait_until_idle(&mut sup, 60);
+    director
+        .spawn_specialist("coder", "local", None, Some(&b.slug), false)
+        .unwrap();
+    wait_until_idle(&mut sup, 60);
+
+    let rows = turn_rows(&open_board(&root));
+    // The personal primary's default role applies to the lead.
+    let lead = rows.iter().find(|r| r.0 == "lead:pers").expect("lead turn");
+    assert_eq!(lead.1, "sh:cat >/dev/null");
+    assert_eq!(lead.2.as_deref(), Some("cfg-model"));
+    // local.toml > personal primary.
+    let coder = rows
+        .iter()
+        .find(|r| r.0 == "coder:pers")
+        .expect("coder turn");
+    assert_eq!(coder.1, "sh:cat >/dev/null; echo LOCAL");
+    assert_eq!(coder.2.as_deref(), Some("m-local"));
+    assert_eq!(coder.3, None);
+
+    // Board override > local.toml.
+    director
+        .runner_override(
+            "coder",
+            "sh:cat >/dev/null; echo OVR",
+            None,
+            &[],
+            None,
+            Some("coder swap"),
+        )
+        .unwrap();
+    director
+        .spawn_specialist("coder", "override", None, Some(&b.slug), true)
+        .unwrap();
+    wait_until_idle(&mut sup, 60);
+    let rows = turn_rows(&open_board(&root));
+    let last = rows.iter().rev().find(|r| r.0 == "coder:pers").unwrap();
+    assert_eq!(last.1, "sh:cat >/dev/null; echo OVR");
+    assert_eq!(last.2, None);
+    assert_eq!(last.3.as_deref(), Some("coder"));
+}
+
 #[test]
 fn expired_override_is_ignored_then_pruned_by_tick_with_one_wake_free_notice() {
     let tmp = init_temp_repo("main-v2");

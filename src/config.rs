@@ -5,6 +5,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+pub mod layout;
+
+pub use layout::{
+    EITHER_PRIMARY_LABEL, Layout, LayoutKind, LayoutResolution, PERSONAL_CONFIG_LABEL,
+    resolve_layout,
+};
+
 pub const CONFIG_FILE: &str = "autobuild.toml";
 pub const STATE_DIR: &str = ".autobuild";
 pub const BOARD_DB_FILE: &str = "board.db";
@@ -1128,13 +1135,13 @@ pub struct ConfigDiagnostic {
     pub legacy_1x: bool,
 }
 
-/// Every structured config finding across both layers, in order: `autobuild.toml` blocking 1.x
+/// Every structured config finding across both layers, in order: the primary's blocking 1.x
 /// settings, its warnings, then the same for `.autobuild/local.toml`. Never fails; an unreadable
 /// or unparsable layer contributes only what the raw scan can still see.
 pub fn config_diagnostics(src: &ConfigSources) -> Vec<ConfigDiagnostic> {
     let mut out: Vec<ConfigDiagnostic> = Vec::new();
     let layers = [
-        (src.base.as_deref(), CONFIG_FILE),
+        (src.base.as_deref(), src.primary_label),
         (src.local.as_deref(), LOCAL_CONFIG_LABEL),
     ];
     for (bytes, file) in layers {
@@ -1161,13 +1168,14 @@ pub fn config_diagnostics(src: &ConfigSources) -> Vec<ConfigDiagnostic> {
     out
 }
 
-/// Warnings for both config layers: `autobuild.toml` first, then `.autobuild/local.toml`
-/// (attributed to that file), deduplicated. A missing layer contributes nothing.
+/// Warnings for both config layers: the primary first (attributed to
+/// [`ConfigSources::primary_label`]), then `.autobuild/local.toml` (attributed to that file),
+/// deduplicated. A missing layer contributes nothing.
 pub fn config_warnings_from_sources(src: &ConfigSources) -> Vec<String> {
     let mut warnings = src
         .base
         .as_deref()
-        .map(config_warnings_from_bytes)
+        .map(|bytes| messages(structured_warnings_from_bytes(bytes, src.primary_label)))
         .unwrap_or_default();
     if let Some(local) = &src.local {
         for warning in messages(structured_warnings_from_bytes(local, LOCAL_CONFIG_LABEL)) {
@@ -1179,15 +1187,15 @@ pub fn config_warnings_from_sources(src: &ConfigSources) -> Vec<String> {
     warnings
 }
 
-/// Reads `<repo_root>/autobuild.toml` and `<repo_root>/.autobuild/local.toml` (each if present)
-/// and returns any unknown-key, inert-key or 1.x migration warnings (see
-/// [`config_warnings_from_sources`]). A missing or unreadable file contributes no warnings.
+/// Resolves the layout of `repo_root` (the main checkout; docs/design/setup.md §1) and returns
+/// any unknown-key, inert-key or 1.x migration warnings from its primary and
+/// `.autobuild/local.toml` (see [`config_warnings_from_sources`]). A conflict or unreadable file
+/// yields no warnings: loading the config reports those.
 pub fn config_warnings(repo_root: &Path) -> Vec<String> {
-    let src = ConfigSources {
-        base: fs::read(repo_root.join(CONFIG_FILE)).ok(),
-        local: fs::read(local_config_path(repo_root)).ok(),
-    };
-    config_warnings_from_sources(&src)
+    resolve_layout(repo_root)
+        .layout()
+        .map(|layout| layout.warnings())
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1206,28 +1214,37 @@ pub fn local_config_path(repo_root: &Path) -> PathBuf {
 }
 
 /// Raw bytes of both config layers; `None` means the file is missing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigSources {
+    /// The selected primary (`autobuild.toml` or `.autobuild/autobuild.toml`).
     pub base: Option<Vec<u8>>,
     pub local: Option<Vec<u8>>,
+    /// How diagnostics name the primary ([`CONFIG_FILE`] or [`PERSONAL_CONFIG_LABEL`]).
+    pub primary_label: &'static str,
+}
+
+impl Default for ConfigSources {
+    fn default() -> Self {
+        Self {
+            base: None,
+            local: None,
+            primary_label: CONFIG_FILE,
+        }
+    }
 }
 
 impl ConfigSources {
-    /// Reads both layers. A missing file is `None`; any other I/O error names the path.
+    /// Resolves the layout of `repo_root` and reads its primary and local layer
+    /// ([`Layout::read_sources`]). A missing file is `None`; a dual-primary conflict or any other
+    /// I/O error is an error naming the path(s).
     pub fn read(repo_root: &Path) -> Result<Self> {
-        Ok(Self {
-            base: read_optional(&repo_root.join(CONFIG_FILE))?,
-            local: read_optional(&local_config_path(repo_root))?,
-        })
+        resolve_layout(repo_root).layout()?.read_sources()
     }
 }
 
+/// [`layout::read_present`], with the error naming `path`.
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
-    }
+    layout::read_present(path).with_context(|| format!("failed to read {}", path.display()))
 }
 
 /// One segment of a classified TOML key path.
@@ -1251,7 +1268,8 @@ impl Seg {
 enum KeyLayer {
     /// Set in `autobuild.toml`, overridable in `.autobuild/local.toml`.
     Local,
-    /// `autobuild.toml` only (committed repository policy); rejected in `.autobuild/local.toml`.
+    /// The primary config only (`autobuild.toml` or `.autobuild/autobuild.toml`); rejected in
+    /// `.autobuild/local.toml`.
     Committed,
     /// Accepted-and-ignored deprecated key. In `.autobuild/local.toml` it warns and is dropped
     /// before the merge.
@@ -1524,9 +1542,19 @@ fn local_1x_hint(path: &[String]) -> String {
 /// overlay to merge: only `Local` leaves and the interior tables leading to them. `Inert` keys
 /// are dropped; anything else is a violation, and all violations are
 /// reported together, sorted by path.
-fn check_local_table(local: &toml::Table, rules: &[KeyRule]) -> Result<toml::Table> {
+fn check_local_table(
+    local: &toml::Table,
+    rules: &[KeyRule],
+    primary_label: &str,
+) -> Result<toml::Table> {
     let mut violations: Vec<(String, String)> = Vec::new();
-    let overlay = walk_local_table(local, rules, &mut Vec::new(), &mut violations);
+    let overlay = walk_local_table(
+        local,
+        rules,
+        primary_label,
+        &mut Vec::new(),
+        &mut violations,
+    );
     if violations.is_empty() {
         return Ok(overlay);
     }
@@ -1540,6 +1568,7 @@ fn check_local_table(local: &toml::Table, rules: &[KeyRule]) -> Result<toml::Tab
 fn walk_local_table(
     table: &toml::Table,
     rules: &[KeyRule],
+    primary_label: &str,
     path: &mut Vec<String>,
     violations: &mut Vec<(String, String)>,
 ) -> toml::Table {
@@ -1556,7 +1585,7 @@ fn walk_local_table(
                     violations.push((
                         rendered.clone(),
                         format!(
-                            "{LOCAL_CONFIG_LABEL}: `{rendered}` can only be set in {CONFIG_FILE} (committed repository policy)"
+                            "{LOCAL_CONFIG_LABEL}: `{rendered}` can only be set in {primary_label} (the primary config)"
                         ),
                     ));
                 }
@@ -1565,7 +1594,7 @@ fn walk_local_table(
         } else if rules.iter().any(|r| rule_has_strict_prefix(r.path, path)) {
             match value {
                 toml::Value::Table(sub) => {
-                    let sub_overlay = walk_local_table(sub, rules, path, violations);
+                    let sub_overlay = walk_local_table(sub, rules, primary_label, path, violations);
                     if !sub_overlay.is_empty() {
                         overlay.insert(key.to_string(), toml::Value::Table(sub_overlay));
                     }
@@ -1670,13 +1699,14 @@ fn type_check_local_overlay(overlay: &toml::Table) -> Result<()> {
 }
 
 /// Validates `.autobuild/local.toml` bytes on their own (parse, allowlist, types), independently
-/// of `autobuild.toml`, reporting every disallowed key at once. Used by `ab doctor`.
-pub(crate) fn check_local_layer(bytes: &[u8]) -> Result<()> {
-    local_overlay(bytes).map(drop)
+/// of the primary, reporting every disallowed key at once. Primary-only keys are told to move to
+/// `primary_label`. Used by `ab doctor`.
+pub(crate) fn check_local_layer(bytes: &[u8], primary_label: &str) -> Result<()> {
+    local_overlay(bytes, primary_label).map(drop)
 }
 
 /// Parses `.autobuild/local.toml` bytes into the overlay to merge (parse → allowlist → types).
-fn local_overlay(bytes: &[u8]) -> Result<toml::Table> {
+fn local_overlay(bytes: &[u8], primary_label: &str) -> Result<toml::Table> {
     let raw = std::str::from_utf8(bytes)
         .map_err(|err| anyhow!("failed to parse {LOCAL_CONFIG_LABEL}: invalid UTF-8 ({err})"))?;
     let table: toml::Table = toml::from_str(raw).map_err(|err| {
@@ -1685,7 +1715,7 @@ fn local_overlay(bytes: &[u8]) -> Result<toml::Table> {
             toml_error_text(err)
         )
     })?;
-    let overlay = check_local_table(&table, CONFIG_KEY_RULES)?;
+    let overlay = check_local_table(&table, CONFIG_KEY_RULES, primary_label)?;
     type_check_local_overlay(&overlay)?;
     Ok(overlay)
 }
@@ -1753,7 +1783,7 @@ pub struct ResolvedRoleRunner {
 /// problem but never echo the value: a misplaced secret must not reach logs or the Board.
 /// Format rules for `[tickets].scope_label` (tickets.md §1), checked for every source.
 /// Adapter-specific reserved names (e.g. GitHub's `autobuild:` prefix) stay in the adapter.
-fn validate_scope_label_format(scope: &str) -> Result<()> {
+fn validate_scope_label_format(scope: &str, file: &str) -> Result<()> {
     let problem = if scope.is_empty() {
         Some("must be non-empty")
     } else if scope != scope.trim() {
@@ -1769,7 +1799,7 @@ fn validate_scope_label_format(scope: &str) -> Result<()> {
     };
     if let Some(problem) = problem {
         bail!(
-            "autobuild.toml: tickets.scope_label {problem} (got `{}`)",
+            "{file}: tickets.scope_label {problem} (got `{}`)",
             scope.escape_debug()
         );
     }
@@ -1820,12 +1850,12 @@ fn scope_label_warnings(section: &toml::map::Map<String, toml::Value>) -> Vec<St
     Vec::new()
 }
 
-fn validate_github_repo(key: &str, repo: &str) -> Result<()> {
+fn validate_github_repo(file: &str, key: &str, repo: &str) -> Result<()> {
     if repo.is_empty() || repo != repo.trim() {
-        bail!("autobuild.toml: {key} must be a non-empty, trimmed `owner/name`");
+        bail!("{file}: {key} must be a non-empty, trimmed `owner/name`");
     }
     if let Err(problem) = ab_ticket_protocol::repo_slug::split_repo_slug(repo) {
-        bail!("autobuild.toml: {key} is not a valid `owner/name` ({problem})");
+        bail!("{file}: {key} is not a valid `owner/name` ({problem})");
     }
     Ok(())
 }
@@ -1869,7 +1899,15 @@ fn reject_unsupported_hook_keys(root: &toml::Table, file: &str) -> Result<()> {
 }
 
 impl Config {
+    /// Parses and validates one primary's bytes; validation errors name [`CONFIG_FILE`].
+    #[cfg(test)]
     pub(crate) fn from_toml_bytes(bytes: &[u8], path: &Path) -> Result<Self> {
+        Self::from_toml_bytes_as(bytes, path, CONFIG_FILE)
+    }
+
+    /// [`Config::from_toml_bytes`], naming read and parse errors by `path` and validation errors
+    /// by `label` (the primary's repo-relative label).
+    pub(crate) fn from_toml_bytes_as(bytes: &[u8], path: &Path, label: &str) -> Result<Self> {
         let raw = std::str::from_utf8(bytes)
             .with_context(|| format!("failed to read {} as UTF-8", path.display()))?;
         let mut cfg: Self = match toml::from_str(raw) {
@@ -1889,7 +1927,7 @@ impl Config {
             reject_unsupported_hook_keys(&t, &path.display().to_string())?;
         }
         cfg.resolve_source_defaults();
-        cfg.validate()?;
+        cfg.validate_as(label)?;
         Ok(cfg)
     }
 
@@ -1915,11 +1953,12 @@ impl Config {
         }
     }
 
-    /// Loads the effective config: `autobuild.toml` (or defaults) with `.autobuild/local.toml`
-    /// layered on top (docs/design/runtime.md §6 "Local Overrides").
+    /// Loads the effective config of `repo_root` (the main checkout): the selected primary,
+    /// `autobuild.toml` or `.autobuild/autobuild.toml` (or defaults), with `.autobuild/local.toml`
+    /// layered on top (docs/design/setup.md §1, runtime.md §6 "Local Overrides"). Both primaries
+    /// present is an error.
     pub fn load(repo_root: &Path) -> Result<Self> {
-        let src = ConfigSources::read(repo_root)?;
-        Self::from_sources_at(&src, &repo_root.join(CONFIG_FILE))
+        resolve_layout(repo_root).layout()?.load()
     }
 
     /// Builds the effective config from both layers; `autobuild.toml` errors name it, and every
@@ -1929,12 +1968,13 @@ impl Config {
         Self::from_sources_at(src, Path::new(CONFIG_FILE))
     }
 
-    /// [`Config::from_sources`], naming `autobuild.toml` parse errors by `base_path`.
+    /// [`Config::from_sources`], naming primary read and parse errors by `base_path` and its
+    /// validation errors by [`ConfigSources::primary_label`].
     pub(crate) fn from_sources_at(src: &ConfigSources, base_path: &Path) -> Result<Self> {
-        // 1. The base is validated alone, so its errors are attributed to autobuild.toml.
+        // 1. The base is validated alone, so its errors are attributed to the primary.
         let (base_cfg, mut merged) = match &src.base {
             Some(bytes) => {
-                let cfg = Self::from_toml_bytes(bytes, base_path)?;
+                let cfg = Self::from_toml_bytes_as(bytes, base_path, src.primary_label)?;
                 let raw = std::str::from_utf8(bytes)
                     .with_context(|| format!("failed to read {} as UTF-8", base_path.display()))?;
                 let table: toml::Table = toml::from_str(raw)
@@ -1948,7 +1988,7 @@ impl Config {
             return Ok(base_cfg);
         };
         // 3-5. Parse, allowlist and type-check the local layer.
-        let overlay = local_overlay(local)?;
+        let overlay = local_overlay(local, src.primary_label)?;
         if overlay.is_empty() {
             return Ok(base_cfg);
         }
@@ -2019,9 +2059,9 @@ impl Config {
         Ok(())
     }
 
-    /// [`Config::validate`] with errors attributed to `file` (`autobuild.toml`, or
+    /// [`Config::validate`] with errors attributed to `file` (the primary's label, or
     /// `.autobuild/local.toml` when validating the merged layered config).
-    fn validate_as(&self, file: &str) -> Result<()> {
+    pub(crate) fn validate_as(&self, file: &str) -> Result<()> {
         if self.base_branch.trim().is_empty() {
             bail!("{file}: base_branch must not be empty");
         }
@@ -2068,7 +2108,7 @@ impl Config {
             bail!("{file}: tickets.command is required when tickets.source = \"command\"");
         }
         if let Some(scope) = &self.tickets.scope_label {
-            validate_scope_label_format(scope)?;
+            validate_scope_label_format(scope, file)?;
         }
         for label in &self.tickets.create_labels {
             if label.is_empty() || label != label.trim() {
@@ -2095,7 +2135,7 @@ impl Config {
             bail!("{file}: tickets.ready_assignee must be non-empty and trimmed (got `{a}`)");
         }
         if let Some(repo) = &self.tickets.github.repo {
-            validate_github_repo("tickets.github.repo", repo)?;
+            validate_github_repo(file, "tickets.github.repo", repo)?;
         }
         for (state_key, label_val) in &self.tickets.github.state_labels {
             if label_val.is_empty() || label_val != label_val.trim() {
@@ -2236,7 +2276,7 @@ impl Config {
             );
         }
         if let Some(repo) = &forge.github.repo {
-            validate_github_repo("forge.github.repo", repo)?;
+            validate_github_repo(file, "forge.github.repo", repo)?;
         }
         Ok(())
     }
@@ -3050,9 +3090,10 @@ runner = "claude"
         ] {
             let err = local_err(Some(""), local);
             assert!(err.contains(want), "{local}: {err}");
-            check_local_layer(local.as_bytes()).expect_err("local layer alone is rejected too");
+            check_local_layer(local.as_bytes(), CONFIG_FILE)
+                .expect_err("local layer alone is rejected too");
         }
-        check_local_layer(b"[runtime]\nmax_concurrent_turns = 2\n").unwrap();
+        check_local_layer(b"[runtime]\nmax_concurrent_turns = 2\n", CONFIG_FILE).unwrap();
     }
 
     #[test]
@@ -4213,6 +4254,7 @@ health_check_interval_seconds = 60
         ConfigSources {
             base: base.map(|b| b.as_bytes().to_vec()),
             local: local.map(|l| l.as_bytes().to_vec()),
+            ..ConfigSources::default()
         }
     }
 
@@ -4774,6 +4816,7 @@ runner = "codex"
             Config::from_sources(&ConfigSources {
                 base: None,
                 local: Some(vec![0xff, 0xfe]),
+                ..ConfigSources::default()
             })
             .unwrap_err()
         );
@@ -4977,7 +5020,10 @@ enabled = true
         let local: toml::Table =
             toml::from_str("[runtime]\nmax_concurrent_turns = 2\nnew_field = 1\n").unwrap();
         let base_rules = [key_rule!(Local, "runtime", "max_concurrent_turns")];
-        let err = format!("{:#}", check_local_table(&local, &base_rules).unwrap_err());
+        let err = format!(
+            "{:#}",
+            check_local_table(&local, &base_rules, CONFIG_FILE).unwrap_err()
+        );
         assert!(
             err.contains("`runtime.new_field` is not a setting .autobuild/local.toml accepts"),
             "{err}"
@@ -4988,17 +5034,22 @@ enabled = true
         ];
         let err = format!(
             "{:#}",
-            check_local_table(&local, &committed_rules).unwrap_err()
+            check_local_table(&local, &committed_rules, CONFIG_FILE).unwrap_err()
         );
         assert!(
-            err.contains("`runtime.new_field` can only be set in autobuild.toml"),
+            err.contains(
+                "`runtime.new_field` can only be set in autobuild.toml (the primary config)"
+            ),
             "{err}"
         );
         let local_rules = [
             key_rule!(Local, "runtime", "max_concurrent_turns"),
             key_rule!(Local, "runtime", "new_field"),
         ];
-        assert_eq!(check_local_table(&local, &local_rules).unwrap(), local);
+        assert_eq!(
+            check_local_table(&local, &local_rules, CONFIG_FILE).unwrap(),
+            local
+        );
 
         // The overlay never carries a non-Local leaf, so serde never sees one.
         let mixed: toml::Table =
@@ -5009,7 +5060,7 @@ enabled = true
             key_rule!(Inert, "runtime", "old"),
             key_rule!(Inert, "ui", "web"),
         ];
-        let overlay = check_local_table(&mixed, &rules).unwrap();
+        let overlay = check_local_table(&mixed, &rules, CONFIG_FILE).unwrap();
         let expected: toml::Table =
             toml::from_str("[runtime]\nmax_concurrent_turns = 2\n").unwrap();
         assert_eq!(overlay, expected);

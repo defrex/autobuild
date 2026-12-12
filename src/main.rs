@@ -18,7 +18,7 @@ use autobuild::cli::{
     BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, RunnerCmd, SkillsCmd, TicketCmd,
     TimerCmd, TimezoneCmd, UpUiFlags, resolve_up_ui,
 };
-use autobuild::config::{Config, config_warnings, supervisor_log_path};
+use autobuild::config::{Config, Layout, supervisor_log_path};
 use autobuild::fixtures::{FixtureWorkspace, fixture_fixed_now};
 use autobuild::runner::launch_interactive_director;
 use autobuild::runner_overrides::{
@@ -295,11 +295,11 @@ fn render_wait_text(res: &WaitResponse, timeout: u64, repo_root: &Path) -> Strin
     out
 }
 
-fn emit_config_warnings(repo_root: &Path, cli_json: bool) {
+fn emit_config_warnings(layout: &Layout, cli_json: bool) {
     if cli_json {
         return;
     }
-    for warning in config_warnings(repo_root) {
+    for warning in layout.warnings() {
         eprintln!("warning: {warning}");
     }
 }
@@ -833,30 +833,33 @@ fn main() -> Result<()> {
             // renderer so separate processes produce byte-identical frames. Interactive fixture
             // sessions anchor to real time at startup.
             let headless_dump = dump_frame.is_some();
-            let (_fixture, repo_root, fixture_label, fixed_now) = if let Some(scenario) = fixture {
-                let start_sim = !no_sim && dump_frame.is_none();
-                let ws = if headless_dump {
-                    FixtureWorkspace::create_at(scenario, start_sim, fixture_fixed_now())?
+            // `live` carries a non-fixture session's layout and `[updates]` to the update checker.
+            let (_fixture, repo_root, fixture_label, fixed_now, live) =
+                if let Some(scenario) = fixture {
+                    let start_sim = !no_sim && dump_frame.is_none();
+                    let ws = if headless_dump {
+                        FixtureWorkspace::create_at(scenario, start_sim, fixture_fixed_now())?
+                    } else {
+                        FixtureWorkspace::create(scenario, start_sim)?
+                    };
+                    let fixed_now = headless_dump.then(|| ws.now());
+                    let root = ws.repo_root().to_path_buf();
+                    // Fail fast if the fixture's generated `autobuild.toml` is invalid.
+                    Config::load(&root)?;
+                    let label = Some(scenario.as_str().to_string());
+                    (Some(ws), root, label, fixed_now, None)
                 } else {
-                    FixtureWorkspace::create(scenario, start_sim)?
-                };
-                let fixed_now = headless_dump.then(|| ws.now());
-                let root = ws.repo_root().to_path_buf();
-                // Fail fast if the fixture's generated `autobuild.toml` is invalid.
-                Config::load(&root)?;
-                let label = Some(scenario.as_str().to_string());
-                (Some(ws), root, label, fixed_now)
-            } else {
-                let svc = Service::from_env(&cwd)?;
-                let _ = svc.open_board()?;
-                svc.seed_display_timezone()?;
-                if dump_frame.is_none() {
-                    for warning in config_warnings(&svc.repo_root) {
-                        eprintln!("[ab ui] warning: {warning}");
+                    let svc = Service::from_env(&cwd)?;
+                    let _ = svc.open_board()?;
+                    svc.seed_display_timezone()?;
+                    if dump_frame.is_none() {
+                        for warning in svc.layout.warnings() {
+                            eprintln!("[ab ui] warning: {warning}");
+                        }
                     }
-                }
-                (None, svc.repo_root, None, None)
-            };
+                    let live = Some((svc.layout, svc.config.updates));
+                    (None, svc.repo_root, None, None, live)
+                };
 
             let res = if let Some(size_spec) = dump_frame {
                 let (width, height) = parse_frame_size(&size_spec)?;
@@ -883,11 +886,8 @@ fn main() -> Result<()> {
                 }
                 let mut opts = TuiOptions::standalone(repo_root, fixture_label);
                 // Live, non-fixture sessions only; `--fixture` and `--dump-frame` never check.
-                if opts.fixture_label.is_none() {
-                    let initial = Config::load(&opts.repo_root)
-                        .map(|c| c.updates)
-                        .unwrap_or_default();
-                    opts.update_checker = UpdateChecker::start(&opts.repo_root, &initial);
+                if let Some((layout, updates)) = &live {
+                    opts.update_checker = UpdateChecker::start(layout, updates);
                 }
                 run_live(opts).map(|_| ())
             };
@@ -958,6 +958,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     svc.config.runtime.max_concurrent_turns
                 );
                 let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone())
+                    .with_layout(svc.layout.clone())
                     .with_restart(unsent_draft, probe_cmd);
                 sup.run_until_shutdown(shutdown)?;
                 let action = sup.exit_action();
@@ -990,6 +991,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
 
                 let sup_repo_root = svc.repo_root.clone();
                 let sup_config = svc.config.clone();
+                let sup_layout = svc.layout.clone();
                 let sup_sink = log_sink.clone();
                 let sup_unsent_draft = Arc::clone(&unsent_draft);
                 let tui_opts = TuiOptions {
@@ -1000,7 +1002,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     external_shutdown: Some(Arc::clone(&flags.shutdown)),
                     supervisor_finished: Some(Arc::clone(&flags.supervisor_finished)),
                     poll_interval: DEFAULT_POLL_INTERVAL,
-                    update_checker: UpdateChecker::start(&svc.repo_root, &svc.config.updates),
+                    update_checker: UpdateChecker::start(&svc.layout, &svc.config.updates),
                     unsent_draft: Some(unsent_draft),
                 };
 
@@ -1009,6 +1011,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     move |shutdown| {
                         let mut sup =
                             Supervisor::with_log_sink(sup_repo_root, sup_config, sup_sink)
+                                .with_layout(sup_layout)
                                 .with_restart(sup_unsent_draft, probe_cmd);
                         sup.run_until_shutdown(shutdown)?;
                         Ok(sup.exit_action())
@@ -1030,7 +1033,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         }
 
         Commands::Status { all } => {
-            emit_config_warnings(&svc.repo_root, cli_json);
+            emit_config_warnings(&svc.layout, cli_json);
             let res = svc.status(all)?;
             if cli_json {
                 print_json(&res)?;
@@ -1351,7 +1354,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 target,
                 ignore_blockers,
             } => {
-                emit_config_warnings(&svc.repo_root, cli_json);
+                emit_config_warnings(&svc.layout, cli_json);
                 let started = svc.build_start_detailed(
                     &ticket_id,
                     slug.as_deref(),
@@ -1974,7 +1977,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         },
 
         Commands::Verify { build } => {
-            emit_config_warnings(&svc.repo_root, cli_json);
+            emit_config_warnings(&svc.layout, cli_json);
             let cwd = std::env::current_dir()?;
             let receipt = svc.verify_build_in(build.as_deref(), Some(&cwd))?;
             let log_file = svc.verify_log_file(&receipt);

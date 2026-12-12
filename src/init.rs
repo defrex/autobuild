@@ -8,10 +8,9 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::config::{
     CONFIG_FILE, Config, ResolvedRoleRunner, RunnerSpec, artifacts_dir, board_db_path,
@@ -44,36 +43,43 @@ pub struct InitOptions {
 
 /// The mechanical phase only (no doctor, no network).
 ///
-/// Order: state directories and the Board, the starter `autobuild.toml` when absent, the skills
-/// and their baselines, *then* the config (an error is captured in `config_error`, never
-/// returned), the `.claude/skills/ab-*` links, the Git exclude, and the 1.x skill scan. Only I/O
-/// failures (Board, starter config, skill install, `.claude` sync, 1.x skill scan) are fatal; a
-/// failed Git exclude write is a warning.
+/// Order: the layout (a dual-primary conflict refuses before any write), state directories and
+/// the Board, the starter `autobuild.toml` when no primary exists, the skills and their
+/// baselines, *then* the config (an error is captured in `config_error`, never returned), the
+/// `.claude/skills/ab-*` links, the Git exclude, and the 1.x skill scan. Only I/O failures
+/// (Board, starter config, skill install, `.claude` sync, 1.x skill scan) are fatal; a failed Git
+/// exclude write is a warning.
 pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitResponse> {
+    // Presence-based (docs/design/setup.md §1): a dangling symlink or unreadable entry at either
+    // primary counts as present and is never written through.
+    let resolution = crate::config::resolve_layout(repo_root);
+    if let Err(conflict) = resolution.layout() {
+        bail!("{conflict}; run `ab doctor` to inspect");
+    }
+
     let db_path = board_db_path(repo_root);
     fs::create_dir_all(artifacts_dir(repo_root))?;
     let _board = crate::board::Board::open_and_init(&db_path)?;
 
-    // `symlink_metadata`: a dangling symlink is "present" and is never written through.
+    // A personal primary is never shadowed by a shared starter. Fresh and shared-repair
+    // checkouts still get the shared starter until personal scaffolding lands (setup §2).
     let cfg_path = repo_root.join(CONFIG_FILE);
-    let config_created = match fs::symlink_metadata(&cfg_path) {
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let branch = git::current_branch(repo_root).unwrap_or_else(|_| "main".to_string());
-            let verify_cmds: Vec<&str> = if repo_root.join("Cargo.toml").exists() {
-                vec![
-                    "cargo fmt --check",
-                    "cargo clippy --all-targets -- -D warnings",
-                    "cargo test",
-                ]
-            } else {
-                vec![]
-            };
-            fs::write(&cfg_path, Config::default_toml(&branch, &verify_cmds))
-                .with_context(|| format!("failed to write {}", cfg_path.display()))?;
-            true
-        }
-        // Present (or uninspectable): left alone; `Config::load` reports any problem.
-        _ => false,
+    let config_created = if resolution.primary_present {
+        false
+    } else {
+        let branch = git::current_branch(repo_root).unwrap_or_else(|_| "main".to_string());
+        let verify_cmds: Vec<&str> = if repo_root.join("Cargo.toml").exists() {
+            vec![
+                "cargo fmt --check",
+                "cargo clippy --all-targets -- -D warnings",
+                "cargo test",
+            ]
+        } else {
+            vec![]
+        };
+        fs::write(&cfg_path, Config::default_toml(&branch, &verify_cmds))
+            .with_context(|| format!("failed to write {}", cfg_path.display()))?;
+        true
     };
 
     let install = skills::install_skills(

@@ -2572,6 +2572,7 @@ mod tests {
             let sources = crate::config::ConfigSources {
                 base: None,
                 local: Some(body.as_bytes().to_vec()),
+                ..Default::default()
             };
             if let Err(err) = Config::from_sources(&sources) {
                 panic!("ab-guide/{rel}: invalid local.toml example: {err:#}\n{body}");

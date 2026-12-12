@@ -323,6 +323,141 @@ fn commands_work_from_the_main_checkout_for_external_worktrees() {
     exercise_commands(From::MainCheckout);
 }
 
+/// A personal-layout checkout (docs/design/setup.md §1): no root `autobuild.toml`, the full
+/// primary in the ignored `.autobuild/autobuild.toml`, project-relative verify and adapter
+/// commands, and a Board created directly (no `ab init`, so no shared artifacts exist).
+fn personal_repo() -> Repo {
+    let parent = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let root = canon(parent.path()).join("repo");
+    let xdg = canon(state.path());
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.email", "t@example.com"]);
+    git(&root, &["config", "user.name", "T"]);
+    fs::write(root.join("README.md"), "# t\n").unwrap();
+    fs::write(root.join(".gitignore"), ".autobuild/\n").unwrap();
+    fs::write(root.join("scripts/check.sh"), "test -f hello.txt\n").unwrap();
+    for script in ["fake_ticket_adapter.py", "fake_forge_adapter.py"] {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(script);
+        fs::copy(src, root.join("scripts").join(script)).unwrap();
+    }
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+
+    let toml_str = |p: &Path| serde_json::to_string(&p.display().to_string()).unwrap();
+    fs::create_dir_all(root.join(".autobuild")).unwrap();
+    fs::write(
+        root.join(".autobuild/autobuild.toml"),
+        format!(
+            "base_branch = \"main\"\n\n[director]\nmode = \"interactive\"\n\n\
+             [verify]\ncommands = [\"sh scripts/check.sh\"]\n\n\
+             [tickets]\nsource = \"command\"\n\
+             command = [\"python3\", \"scripts/fake_ticket_adapter.py\", \"--state-file\", {}]\n\n\
+             [forge]\nprovider = \"command\"\n\
+             command = [\"python3\", \"scripts/fake_forge_adapter.py\", \"--state-file\", {}]\n",
+            toml_str(&xdg.join("ticket-state.json")),
+            toml_str(&xdg.join("forge-state.json")),
+        ),
+    )
+    .unwrap();
+    Board::open_and_init(&board_db_path(&root)).unwrap();
+    let repo = Repo {
+        _dirs: vec![parent, state],
+        root,
+        xdg,
+    };
+    repo.write_local_toml();
+    assert!(!repo.root.join("autobuild.toml").exists());
+    assert!(!repo.root.join(".agents").exists());
+    repo
+}
+
+/// From inside an external build worktree, every command finds the main checkout's personal
+/// primary and local overrides, and runs project-relative commands from the right place.
+fn exercise_personal(from: From) {
+    let repo = personal_repo();
+    let wt = repo.start("work");
+    assert!(wt.starts_with(&repo.xdg));
+    let run = |args: &[&str]| {
+        let mut cmd = repo.cmd(&wt);
+        if matches!(from, From::InsideUnset) {
+            cmd.env_remove("AB_REPO_ROOT");
+        }
+        cmd.args(args).output().unwrap()
+    };
+
+    let status = run(&["status"]);
+    assert_ok(&status, &format!("ab status ({from:?})"));
+    assert!(
+        stderr(&status).contains(LOCAL_TOML_WARNING),
+        "{from:?}: {}",
+        stderr(&status)
+    );
+
+    commit_hello(&wt);
+    let receipt = run(&["--json", "verify", "--build", "work"]);
+    assert_ok(&receipt, &format!("ab --json verify ({from:?})"));
+    let receipt: Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    assert_eq!(receipt["passed"], Value::Bool(true), "{receipt:#}");
+
+    assert_ok(
+        &run(&["ticket", "validate"]),
+        &format!("ab ticket validate ({from:?})"),
+    );
+
+    let doctor = run(&["--json", "doctor"]);
+    let json: Value = serde_json::from_slice(&doctor.stdout)
+        .unwrap_or_else(|e| panic!("doctor stdout is not JSON ({e}): {}", stdout(&doctor)));
+    assert_eq!(json["layout"]["kind"], "personal", "{json:#}");
+    assert_eq!(json["layout"]["basis"]["kind"], "personal_primary");
+    let check = |id: &str| -> Value {
+        json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no check `{id}` in {json:#}"))
+    };
+    assert_eq!(check("config.autobuild_toml")["status"], "ok", "{json:#}");
+    assert_eq!(check("forge.validate")["status"], "ok", "{json:#}");
+    assert_eq!(check("tickets.validate")["status"], "ok", "{json:#}");
+
+    // An inherited AB_REPO_ROOT naming another repository is still refused.
+    let other = TempDir::new().unwrap();
+    git(other.path(), &["init", "-q"]);
+    let refused = repo
+        .cmd(&wt)
+        .env("AB_REPO_ROOT", other.path())
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{from:?}");
+    assert!(
+        stderr(&refused).contains("refusing to run: inherited AB_REPO_ROOT="),
+        "{from:?}: {}",
+        stderr(&refused)
+    );
+
+    // The personal primary lives only in the main checkout, never in a build worktree.
+    assert!(!wt.join(".autobuild/autobuild.toml").exists());
+    assert!(!wt.join("autobuild.toml").exists());
+    assert!(!repo.root.join("autobuild.toml").exists());
+}
+
+#[test]
+fn personal_layout_commands_work_from_inside_an_external_worktree_pinned() {
+    exercise_personal(From::InsidePinned);
+}
+
+#[test]
+fn personal_layout_commands_work_from_inside_an_external_worktree_unset() {
+    exercise_personal(From::InsideUnset);
+}
+
 /// Specialist turns run with their cwd at the recorded worktree, external or legacy, and `ab`
 /// commands inside the turn work.
 #[cfg(target_os = "linux")]
