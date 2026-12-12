@@ -637,14 +637,24 @@ fn parse_cli() -> Cli {
 }
 
 /// `ab doctor`: resolves the main checkout without loading config (a broken or 1.x config is
-/// exactly what it reports on), prints the full report, and exits non-zero on any `error`.
+/// exactly what it reports on), prints the full report, and exits non-zero on any `error`. When the
+/// main checkout cannot be resolved, `--json` still prints a structured report (`setup.repo`);
+/// human output prints the error.
 fn run_doctor(cwd: &Path, json: bool) -> Result<()> {
-    let root = autobuild::git::resolve_main_repo_root(cwd)?;
+    let root = match autobuild::git::resolve_main_repo_root(cwd) {
+        Ok(root) => root,
+        Err(err) if json => {
+            print_json(&autobuild::doctor::unresolved_repo_report(&err))?;
+            std::io::stdout().flush()?;
+            std::process::exit(1);
+        }
+        Err(err) => return Err(err),
+    };
     let run = autobuild::doctor::run(&root, &autobuild::doctor::DoctorEnv::from_process());
     if json {
         print_json(&run.report)?;
     } else {
-        print!("{}", autobuild::doctor::render_human(&run.report));
+        print!("{}", autobuild::doctor::render_human(&run.report, &root));
     }
     std::io::stdout().flush()?;
     if !run.report.ok {
@@ -713,7 +723,7 @@ fn run_init(cwd: &Path, json: bool, flags: InitFlags) -> Result<()> {
             eprintln!("warning: {warning}");
         }
         println!();
-        print!("{}", autobuild::doctor::render_human(&report));
+        print!("{}", autobuild::doctor::render_human(&report, &root));
         println!();
         match mode {
             InitMode::Interactive if report.state != autobuild::doctor::RepoState::Healthy => {

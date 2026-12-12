@@ -113,6 +113,9 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
         }
     });
 
+    // Shared by checks 3 and 5: the `skills.check` rules cannot see a 1.x guide.
+    let guide_1x = detect_legacy_1x_guide(root);
+
     // 3. `ab skills upgrade --check` rules other than `baseline` (covered by drift above).
     checks.push(if none_installed {
         Check::new(
@@ -130,7 +133,14 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
                     .filter(|v| v.rule != "baseline")
                     .map(|v| format!("{} [{}]: {}", v.path, v.rule, v.problem))
                     .collect();
-                if violations.is_empty() {
+                if violations.is_empty() && matches!(&guide_1x, Ok(found) if !found.is_empty()) {
+                    Check::new(
+                        CAT,
+                        "skills.check",
+                        Status::Info,
+                        "vendored skills pass `ab skills upgrade --check`, but those rules do not detect a 1.x ab-guide (see `skills.ab_guide_1x`)",
+                    )
+                } else if violations.is_empty() {
                     Check::new(
                         CAT,
                         "skills.check",
@@ -190,7 +200,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
     }
 
     // 5. 1.x `ab-guide` content under the 2.0 name.
-    match detect_legacy_1x_guide(root) {
+    match guide_1x {
         Ok(found) if found.is_empty() => {}
         Ok(found) => checks.push(
             Check::new(

@@ -1,13 +1,21 @@
 //! Human-readable `ab doctor` output (ASCII only).
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use super::{Category, DoctorReport, RepoState, Status};
 
 /// Where `ab init` installs the 1.x migration checklist.
 pub const MIGRATE_1X_POINTER: &str = ".agents/skills/ab-guide/references/migrate-1x.md";
 
-pub fn render_human(report: &DoctorReport) -> String {
+/// Whether `ab init` has installed the 1.x migration checklist under `repo_root`.
+pub fn migrate_1x_installed(repo_root: &Path) -> bool {
+    repo_root.join(MIGRATE_1X_POINTER).is_file()
+}
+
+/// Renders `report` for a terminal. `repo_root` is the main checkout the report describes: the
+/// `legacy_1x` footer points at the migration checklist only when it is actually installed there.
+pub fn render_human(report: &DoctorReport, repo_root: &Path) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -48,10 +56,16 @@ pub fn render_human(report: &DoctorReport) -> String {
         }
     }
     match report.state {
+        RepoState::Legacy1x if migrate_1x_installed(repo_root) => {
+            let _ = writeln!(
+                out,
+                "\nAutobuild 1.x artifacts found: follow the migration checklist in {MIGRATE_1X_POINTER}, then re-run `ab doctor`."
+            );
+        }
         RepoState::Legacy1x => {
             let _ = writeln!(
                 out,
-                "\nAutobuild 1.x artifacts found: follow the migration checklist in {MIGRATE_1X_POINTER} (run `ab init` first if it is missing), then re-run `ab doctor`."
+                "\nAutobuild 1.x artifacts found: run `ab init` first to install the migration checklist ({MIGRATE_1X_POINTER}; it never overwrites existing skill files or rewrites your config), then follow it and re-run `ab doctor`."
             );
         }
         RepoState::Uninitialized => {

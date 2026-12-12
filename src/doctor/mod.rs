@@ -284,6 +284,31 @@ pub fn run(root: &Path, env: &DoctorEnv) -> DoctorRun {
     }
 }
 
+/// The `--json` report when the main checkout cannot be resolved (not inside Git, or an inherited
+/// `AB_REPO_ROOT` that does not match the current directory): one `setup.repo` `error` check, so
+/// the state is `uninitialized` and `ok` is `false`. `err` is the resolution error.
+pub fn unresolved_repo_report(err: &anyhow::Error) -> DoctorReport {
+    let (summary, hint) = if err
+        .downcast_ref::<crate::git::RepoRootMismatchError>()
+        .is_some()
+    {
+        (
+            "the inherited AB_REPO_ROOT does not match the current directory",
+            "run `ab doctor` from inside AB_REPO_ROOT, or unset AB_REPO_ROOT",
+        )
+    } else {
+        (
+            "not inside a Git repository",
+            "run `ab doctor` from inside the Git repository to set up (`git init` creates one), then `ab init`",
+        )
+    };
+    let check = Check::new(Category::Setup, "setup.repo", Status::Error, summary)
+        .detail(format!("{err:#}"))
+        .hint(hint)
+        .uninitialized();
+    DoctorReport::from_checks(vec![check])
+}
+
 /// Wraps `s` in single quotes for a copy-pasteable shell command when it is not a plain word.
 pub(crate) fn shell_quote(s: &str) -> String {
     let plain = !s.is_empty()

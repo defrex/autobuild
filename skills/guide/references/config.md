@@ -78,7 +78,7 @@ state_labels = { icebox = "icebox", ready = "ready", in_progress = "in-progress"
   On `github` it defaults to `"autobuild"`, matching 1.x, so human issues without the label stay out of `triage`.
   `scope_label = ""` opts out and manages every issue in the repository.
   Whitespace-only values are rejected; `local` ignores the key with a warning.
-- `ab ticket validate` (also `ab init --validate`) warns, read-only, when a GitHub repository still has 1.x's `autobuild:doing` label while `in_progress` is `autobuild:in-progress`.
+- `ab ticket validate` (also `ab doctor`) warns, read-only, when a GitHub repository still has 1.x's `autobuild:doing` label while `in_progress` is `autobuild:in-progress`.
   Either set `state_labels = { in_progress = "doing" }` to keep 1.x's label, or relabel open issues to `autobuild:in-progress`.
 - `create_assignee = "<login>"` assigns every created ticket.
 

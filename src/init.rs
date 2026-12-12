@@ -327,7 +327,7 @@ pub fn setup_prompt(repo_root: &Path, report: &DoctorReport) -> String {
          - Ask before deleting files, tickets, branches or worktrees.\n\n\
          Current `ab doctor` report:\n\n",
     );
-    let rendered = crate::doctor::render_human(report);
+    let rendered = crate::doctor::render_human(report, repo_root);
     out.push_str(&crate::runner::truncate_utf8_with_notice(
         &rendered,
         SETUP_PROMPT_REPORT_MAX_BYTES,
