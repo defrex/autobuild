@@ -267,7 +267,7 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
         String::from_utf8_lossy(&out_120.stderr)
     );
     let frame_120 = String::from_utf8(out_120.stdout).unwrap();
-    assert!(frame_120.contains("Autobuild 2.0"));
+    assert!(frame_120.contains(&format!("Autobuild {}", env!("CARGO_PKG_VERSION"))));
     assert!(frame_120.contains("[FIXTURE: showcase]"));
     assert!(frame_120.contains(" Builds "));
     assert!(!frame_120.contains("[Web:"));

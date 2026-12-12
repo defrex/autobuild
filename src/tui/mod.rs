@@ -973,7 +973,7 @@ mod tests {
 
         let frame_120 =
             render_frame_to_string(fixture.repo_root(), 120, 40, &[], Some("showcase")).unwrap();
-        assert!(frame_120.contains("Autobuild 2.0"));
+        assert!(frame_120.contains(&format!("Autobuild {}", crate::updates::RUNNING_VERSION)));
         assert!(frame_120.contains("[FIXTURE: showcase]"));
         assert!(frame_120.contains(" Builds "));
         assert!(!frame_120.contains("Builds ("));
@@ -1031,7 +1031,7 @@ mod tests {
         let fixture = FixtureWorkspace::create(FixtureScenario::Empty, false).unwrap();
         let frame =
             render_frame_to_string(fixture.repo_root(), 100, 30, &[], Some("empty")).unwrap();
-        assert!(frame.contains("Autobuild 2.0"));
+        assert!(frame.contains(&format!("Autobuild {}", crate::updates::RUNNING_VERSION)));
         assert!(frame.contains("[FIXTURE: empty]"));
         assert!(frame.contains(" Builds "));
         assert!(!frame.contains("Builds ("));

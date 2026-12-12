@@ -37,6 +37,24 @@ fn cells(s: &str) -> usize {
     ratatui::text::Span::raw(s).width()
 }
 
+/// The full header title, `Autobuild <RUNNING_VERSION>`.
+fn title() -> String {
+    format!("Autobuild {RUNNING_VERSION}")
+}
+
+/// The update badge's first column: the title, then the 2-cell badge gap.
+fn badge_col() -> usize {
+    cells(&title()) + 2
+}
+
+/// `click:<badge_col>:0`, a scripted click on the update badge's first cell.
+fn click_badge() -> String {
+    format!("click:{}:0", badge_col())
+}
+
+/// The top-right navigation tabs, whatever their state.
+const TABS: &str = " Dashboard   Tickets   Channels ";
+
 fn next() -> String {
     fixture_next_version(RUNNING_VERSION)
 }
@@ -89,7 +107,7 @@ fn update_fixture_header_shows_the_badge_and_showcase_does_not() {
     let frame = dump(&ws, 120, 40, "");
     let h = header(&frame);
     assert!(
-        h.starts_with(&format!("Autobuild 2.0  ↑ {} [FIXTURE: update]", next())),
+        h.starts_with(&format!("{}  ↑ {} [FIXTURE: update]", title(), next())),
         "{h}"
     );
     assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
@@ -98,48 +116,72 @@ fn update_fixture_header_shows_the_badge_and_showcase_does_not() {
     let show = workspace(FixtureScenario::Showcase);
     let frame = dump(&show, 120, 40, "");
     let h = header(&frame);
-    assert!(h.starts_with("Autobuild 2.0 [FIXTURE: showcase]"), "{h}");
+    assert!(
+        h.starts_with(&format!("{} [FIXTURE: showcase]", title())),
+        "{h}"
+    );
     assert!(!h.contains('↑') && !h.contains('↻'), "{h}");
 
-    // Narrow frames drop the badge and keep the badge-less layout.
-    let frame = dump(&ws, 65, 20, "");
+    // Narrow frames drop the badge and keep the badge-less layout: at `fixture_w` the
+    // whole left side fits beside the tabs and their 2-cell minimum gap.
+    let fixture_w = cells(&format!("{} [FIXTURE: update]", title())) + cells(TABS) + 2;
+    let frame = dump(&ws, u16::try_from(fixture_w).unwrap(), 20, "");
     let h = header(&frame);
-    assert!(h.starts_with("Autobuild 2.0 [FIXTURE: update]"), "{h}");
+    assert!(
+        h.starts_with(&format!("{} [FIXTURE: update]", title())),
+        "{h}"
+    );
     assert!(!h.contains('↑'), "{h}");
 
     // Narrower still, the fixture label goes, then the version, and the tabs stay whole.
-    let frame = dump(&ws, 64, 20, "");
+    let frame = dump(&ws, u16::try_from(fixture_w - 1).unwrap(), 20, "");
     let h = header(&frame);
     assert!(
-        h.starts_with("Autobuild 2.0 ") && !h.contains("FIXTURE"),
+        h.starts_with(&format!("{} ", title())) && !h.contains("FIXTURE"),
         "{h}"
     );
     assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
+    let title_w = cells(&title()) + cells(TABS) + 2;
+    let frame = dump(&ws, u16::try_from(title_w).unwrap(), 20, "");
+    let h = header(&frame);
+    assert!(h.starts_with(&format!("{} ", title())), "{h}");
+    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
+    let frame = dump(&ws, u16::try_from(title_w - 1).unwrap(), 20, "");
+    let h = header(&frame);
+    assert!(
+        h.starts_with("Autobuild ") && !h.contains(RUNNING_VERSION),
+        "{h}"
+    );
+    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
+    // Any version-bearing title needs at least 45 columns, so 44 always shows bare `Autobuild`.
     let frame = dump(&ws, 44, 20, "");
     let h = header(&frame);
     assert_eq!(h, "Autobuild    Dashboard   Tickets   Channels");
 
-    // The badge needs exactly `Autobuild 2.0 [FIXTURE: update]` + the 2-cell badge gap +
-    // `↑ <next>` + the ` Dashboard   Tickets   Channels ` tabs + a 2-cell minimum gap (74
-    // columns for `2.0.1`, 81 for a 12-char prerelease), so it shows at `w` and drops at `w - 1`.
-    let w = cells("Autobuild 2.0 [FIXTURE: update]")
+    // The badge needs exactly `Autobuild <version> [FIXTURE: update]` + the 2-cell badge gap +
+    // `↑ <next>` + the ` Dashboard   Tickets   Channels ` tabs + a 2-cell minimum gap, so it
+    // shows at `w` and drops at `w - 1`.
+    let w = cells(&format!("{} [FIXTURE: update]", title()))
         + cells("  ")
         + cells(&format!("↑ {}", next()))
-        + cells(" Dashboard   Tickets   Channels ")
+        + cells(TABS)
         + 2;
-    // At `w - 1` the fixture label still fits (65), so only the badge differs.
-    assert!(w > 65, "{w}");
+    // At `w - 1` the fixture label still fits (`fixture_w`), so only the badge differs.
+    assert!(w > fixture_w, "{w}");
     let w = u16::try_from(w).unwrap();
     let frame = dump(&ws, w, 20, "");
     let h = header(&frame);
     assert!(
-        h.starts_with(&format!("Autobuild 2.0  ↑ {} [FIXTURE: update]", next())),
+        h.starts_with(&format!("{}  ↑ {} [FIXTURE: update]", title(), next())),
         "{w}: {h}"
     );
     assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{w}: {h}");
     let frame = dump(&ws, w - 1, 20, "");
     let h = header(&frame);
-    assert!(h.starts_with("Autobuild 2.0 [FIXTURE: update]"), "{w}: {h}");
+    assert!(
+        h.starts_with(&format!("{} [FIXTURE: update]", title())),
+        "{w}: {h}"
+    );
     assert!(!h.contains('↑'), "{w}: {h}");
     assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{w}: {h}");
 }
@@ -147,21 +189,21 @@ fn update_fixture_header_shows_the_badge_and_showcase_does_not() {
 #[test]
 fn upgrading_badge_clicks_through_to_issue_or_build_feed() {
     let ws = workspace(FixtureScenario::Update);
-    let title = format!("Upgrade Autobuild to {}", next());
+    let ticket_title = format!("Upgrade Autobuild to {}", next());
     let t = board(&ws)
-        .create_ticket(&title, "", "ready", "main-v2")
+        .create_ticket(&ticket_title, "", "ready", "main-v2")
         .unwrap();
     let frame = dump(&ws, 120, 40, "");
     assert!(
-        header(&frame).starts_with(&format!("Autobuild 2.0  ↑ Upgrading {}", next())),
+        header(&frame).starts_with(&format!("{}  ↑ Upgrading {}", title(), next())),
         "{}",
         header(&frame)
     );
-    // The badge starts at column 15 (after `Autobuild 2.0` and two spaces).
-    let frame = dump(&ws, 120, 40, "click:15:0");
+    // The badge starts at `badge_col()` (after `Autobuild <version>` and two spaces).
+    let frame = dump(&ws, 120, 40, &click_badge());
     assert!(header(&frame).contains("Tickets"), "{frame}");
     assert!(
-        frame.contains(&title) && frame.contains(&t.id),
+        frame.contains(&ticket_title) && frame.contains(&t.id),
         "Tickets detail shows the ticket:\n{frame}"
     );
 
@@ -176,7 +218,7 @@ fn upgrading_badge_clicks_through_to_issue_or_build_feed() {
             25,
         )
         .unwrap();
-    let frame = dump(&ws, 120, 40, "click:15:0");
+    let frame = dump(&ws, 120, 40, &click_badge());
     assert!(frame.contains("#build-upgrade-ab"), "{frame}");
 }
 
@@ -186,15 +228,15 @@ fn restart_badge_states_and_headless_click_writes_nothing() {
     seed_supervisor(&ws, "9.0.0");
     let frame = dump(&ws, 120, 40, "");
     assert!(
-        header(&frame).starts_with("Autobuild 2.0  ↻ Restart 9.0.0"),
+        header(&frame).starts_with(&format!("{}  ↻ Restart 9.0.0", title())),
         "{}",
         header(&frame)
     );
 
     // A scripted click only shows the admitted request; no `restart_request` is written.
-    let frame = dump(&ws, 120, 40, "click:15:0");
+    let frame = dump(&ws, 120, 40, &click_badge());
     assert!(
-        header(&frame).starts_with("Autobuild 2.0  ↻ Restarting…"),
+        header(&frame).starts_with(&format!("{}  ↻ Restarting…", title())),
         "{}",
         header(&frame)
     );
@@ -206,7 +248,7 @@ fn restart_badge_states_and_headless_click_writes_nothing() {
         .unwrap();
     let frame = dump(&ws, 120, 40, "");
     assert!(
-        header(&frame).starts_with("Autobuild 2.0  ↻ Restarting…"),
+        header(&frame).starts_with(&format!("{}  ↻ Restarting…", title())),
         "{}",
         header(&frame)
     );
@@ -217,7 +259,7 @@ fn restart_badge_states_and_headless_click_writes_nothing() {
         .unwrap();
     let frame = dump(&ws, 120, 40, "");
     assert!(
-        header(&frame).starts_with("Autobuild 2.0  ↻ Restart pending"),
+        header(&frame).starts_with(&format!("{}  ↻ Restart pending", title())),
         "{}",
         header(&frame)
     );
@@ -251,7 +293,12 @@ fn update_modal_renders_scrolls_and_files_read_only_headlessly() {
     let closed = dump(&ws, 120, 40, &format!("u,click:{cx}:{cy}"));
     assert!(!closed.contains("Autobuild Update ·"), "{closed}");
     assert!(header(&closed).contains(&format!("↑ {}", next())));
-    let reopened = dump(&ws, 120, 40, &format!("u,click:{cx}:{cy},click:15:0"));
+    let reopened = dump(
+        &ws,
+        120,
+        40,
+        &format!("u,click:{cx}:{cy},{}", click_badge()),
+    );
     assert!(reopened.contains("Autobuild Update ·"), "{reopened}");
 
     // `[Upgrade]` only shows the admitted filing headlessly; the Board is untouched.

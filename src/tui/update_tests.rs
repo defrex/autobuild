@@ -1,6 +1,7 @@
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::style::{Color, Modifier};
 
 use super::*;
 use crate::board::restart::RESTART_SETTINGS_VERSION;
@@ -125,11 +126,22 @@ fn key(app: &mut App, seq: &str) -> AppAction {
 }
 
 fn render(app: &mut App, w: u16, h: u16) -> (HitRegions, String) {
+    let (hits, _, out) = render_at_version(app, w, h, crate::updates::RUNNING_VERSION);
+    (hits, out)
+}
+
+/// [`render`] with the header showing `version`, also returning the raw buffer for style checks.
+fn render_at_version(
+    app: &mut App,
+    w: u16,
+    h: u16,
+    version: &str,
+) -> (HitRegions, ratatui::buffer::Buffer, String) {
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
     let mut hits = HitRegions::default();
     terminal
         .draw(|frame| {
-            hits = ui::render(frame, app);
+            hits = ui::render_with_version(frame, app, version);
         })
         .unwrap();
     app.sync_layout_metrics(&hits);
@@ -141,7 +153,17 @@ fn render(app: &mut App, w: u16, h: u16) -> (HitRegions, String) {
         }
         out.push('\n');
     }
-    (hits, out)
+    (hits, buf, out)
+}
+
+/// The header title, `Autobuild <RUNNING_VERSION>`.
+fn title() -> String {
+    format!("Autobuild {}", crate::updates::RUNNING_VERSION)
+}
+
+/// Display width in cells, measured the same way as the header layout.
+fn cells(s: &str) -> usize {
+    ratatui::text::Span::raw(s).width()
 }
 
 fn left_down(x: u16, y: u16) -> MouseEvent {
@@ -1076,9 +1098,14 @@ fn header_badge_omitted_when_tabs_need_the_room() {
     let mut app = available_app();
     let (hits, frame) = render(&mut app, 120, 20);
     let header = frame.lines().next().unwrap().to_string();
-    assert!(header.starts_with("Autobuild 2.0  ↑ 9.9.9"), "{header}");
+    let title = title();
+    assert!(header.starts_with(&format!("{title}  ↑ 9.9.9")), "{header}");
     let rect = hits.update_badge.unwrap();
-    assert_eq!((rect.x, rect.width), (15, "↑ 9.9.9".chars().count() as u16));
+    let badge_x = u16::try_from(cells(&title) + 2).unwrap();
+    assert_eq!(
+        (rect.x, rect.width),
+        (badge_x, "↑ 9.9.9".chars().count() as u16)
+    );
 
     // Find the first width where the tabs fit (full layout) but the badge does not.
     let mut plain = App::new(None);
@@ -1102,7 +1129,10 @@ fn header_badge_omitted_when_tabs_need_the_room() {
     let (hits, frame) = render(&mut app, w, 20);
     assert!(!frame.lines().next().unwrap().contains('↑'));
     // A click where the badge would have been does nothing.
-    assert_eq!(app.handle_mouse(left_down(15, 0), &hits), AppAction::None);
+    assert_eq!(
+        app.handle_mouse(left_down(badge_x, 0), &hits),
+        AppAction::None
+    );
     assert!(app.update_modal.is_none());
 }
 
@@ -1119,8 +1149,8 @@ fn badge_width_threshold_tracks_version_length() {
     ] {
         let mut app = App::new(Some("update".into()));
         app.available_update = Some(Arc::new(release(v, NOTES)));
-        // `Autobuild 2.0 [FIXTURE: update]` + badge gap + `↑ <v>` + tabs + 2-cell minimum gap.
-        let w = ratatui::text::Span::raw("Autobuild 2.0 [FIXTURE: update]").width()
+        // `Autobuild <version> [FIXTURE: update]` + badge gap + `↑ <v>` + tabs + 2-cell minimum gap.
+        let w = ratatui::text::Span::raw(format!("{} [FIXTURE: update]", title())).width()
             + ratatui::text::Span::raw("  ").width()
             + ratatui::text::Span::raw(format!("↑ {v}")).width()
             + ratatui::text::Span::raw(" Dashboard   Tickets   Channels ").width()
@@ -1130,7 +1160,7 @@ fn badge_width_threshold_tracks_version_length() {
         let (hits, frame) = render(&mut app, w, 20);
         let header = frame.lines().next().unwrap().trim_end();
         assert!(
-            header.starts_with(&format!("Autobuild 2.0  ↑ {v} [FIXTURE: update]")),
+            header.starts_with(&format!("{}  ↑ {v} [FIXTURE: update]", title())),
             "{v} @ {w}: {header}"
         );
         assert!(header.ends_with(tabs), "{v} @ {w}: {header}");
@@ -1139,7 +1169,7 @@ fn badge_width_threshold_tracks_version_length() {
         let (hits, frame) = render(&mut app, w - 1, 20);
         let header = frame.lines().next().unwrap().trim_end();
         assert!(
-            header.starts_with("Autobuild 2.0 [FIXTURE: update]"),
+            header.starts_with(&format!("{} [FIXTURE: update]", title())),
             "{v} @ {}: {header}",
             w - 1
         );
@@ -1154,4 +1184,95 @@ fn modal_open_key_is_unaffected_by_modifiers() {
     let mut app = available_app();
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT));
     assert!(app.update_modal.is_none());
+}
+
+#[test]
+fn header_title_is_bold_white_and_version_is_muted() {
+    for version in [crate::updates::RUNNING_VERSION, "2.0.1-alpha.3"] {
+        let mut app = App::new(None);
+        let (_, buf, frame) = render_at_version(&mut app, 120, 20, version);
+        let header = frame.lines().next().unwrap();
+        assert!(
+            header.starts_with(&format!("Autobuild {version}   ")),
+            "{version}: {header}"
+        );
+        for x in 0..9u16 {
+            let cell = buf.cell((x, 0)).unwrap();
+            assert_eq!(cell.fg, Color::White, "{version} @ {x}");
+            assert!(cell.modifier.contains(Modifier::BOLD), "{version} @ {x}");
+        }
+        let end = 9 + 1 + u16::try_from(cells(version)).unwrap();
+        for x in 9..end {
+            let cell = buf.cell((x, 0)).unwrap();
+            assert_eq!(cell.fg, Color::DarkGray, "{version} @ {x}");
+            assert!(!cell.modifier.contains(Modifier::BOLD), "{version} @ {x}");
+        }
+    }
+}
+
+#[test]
+fn prerelease_version_renders_intact_and_drives_badge_and_fallback() {
+    let v = "2.0.1-alpha.3";
+    let title = format!("Autobuild {v}");
+    let tabs = "   Dashboard   Tickets   Channels";
+    let tabs_w = cells(" Dashboard   Tickets   Channels ") + 2;
+    let header_of = |frame: &str| frame.lines().next().unwrap().trim_end().to_string();
+
+    // (a) The full prerelease title, then the badge, then the fixture label.
+    let mut app = App::new(Some("update".into()));
+    app.available_update = Some(Arc::new(release("9.9.9", NOTES)));
+    let (hits, _, frame) = render_at_version(&mut app, 120, 20, v);
+    let header = header_of(&frame);
+    assert!(
+        header.starts_with(&format!("{title}  ↑ 9.9.9 [FIXTURE: update]")),
+        "{header}"
+    );
+    let x = hits.update_badge.unwrap().x;
+    assert_eq!(usize::from(x), cells(&title) + 2);
+    // The version's trailing `3` and the gap before the badge are not the badge.
+    for miss in [x - 3, x - 1] {
+        assert_eq!(app.handle_mouse(left_down(miss, 0), &hits), AppAction::None);
+        assert!(app.update_modal.is_none(), "click at {miss}");
+    }
+    app.handle_mouse(left_down(x, 0), &hits);
+    assert!(app.update_modal.is_some());
+
+    // (b) Without the badge: the fixture label goes first, then the version.
+    let mut app = App::new(Some("update".into()));
+    let fixture_w = cells(&format!("{title} [FIXTURE: update]")) + tabs_w;
+    let title_w = cells(&title) + tabs_w;
+    let at = |app: &mut App, w: usize| {
+        let (_, _, frame) = render_at_version(app, u16::try_from(w).unwrap(), 20, v);
+        header_of(&frame)
+    };
+    let header = at(&mut app, fixture_w);
+    assert!(
+        header.starts_with(&format!("{title} [FIXTURE: update]")),
+        "{header}"
+    );
+    assert!(header.ends_with(tabs), "{header}");
+    let header = at(&mut app, fixture_w - 1);
+    assert!(
+        header.starts_with(&format!("{title} ")) && !header.contains("FIXTURE"),
+        "{header}"
+    );
+    assert!(header.ends_with(tabs), "{header}");
+    let header = at(&mut app, title_w);
+    assert!(header.starts_with(&format!("{title} ")), "{header}");
+    assert!(header.ends_with(tabs), "{header}");
+    let header = at(&mut app, title_w - 1);
+    assert!(
+        header.starts_with("Autobuild ") && !header.contains("alpha"),
+        "{header}"
+    );
+    assert!(header.ends_with(tabs), "{header}");
+
+    // (c) With the version dropped, the badge still fits right after bare `Autobuild`.
+    app.available_update = Some(Arc::new(release("9.9.9", NOTES)));
+    let (hits, _, frame) = render_at_version(&mut app, u16::try_from(title_w - 1).unwrap(), 20, v);
+    let header = header_of(&frame);
+    assert!(header.starts_with("Autobuild  ↑ 9.9.9"), "{header}");
+    assert!(!header.contains("alpha"), "{header}");
+    assert!(header.ends_with(tabs), "{header}");
+    assert_eq!(hits.update_badge.unwrap().x, 11);
 }
