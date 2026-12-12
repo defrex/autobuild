@@ -69,9 +69,9 @@ enum ActiveBuilds {
 }
 
 /// Percent-encodes the characters that are special in an SQLite `file:` URI path.
-fn uri_path(path: &Path) -> String {
-    let mut out = String::new();
-    for c in path.to_string_lossy().chars() {
+fn escape_uri_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
         match c {
             '%' => out.push_str("%25"),
             '?' => out.push_str("%3f"),
@@ -80,6 +80,42 @@ fn uri_path(path: &Path) -> String {
         }
     }
     out
+}
+
+/// An absolute drive path with forward slashes (`C:/...`).
+fn is_drive_absolute(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
+}
+
+/// The SQLite `file:` URI (without a query) for the database at `path`.
+///
+/// Off Windows the path is used as is, percent-encoded. On Windows (`windows`), SQLite's
+/// documented absolute form is `file:///C:/...` (sqlite.org/uri.html): the `\\?\` verbatim prefix
+/// `canonicalize` adds is stripped, backslashes become slashes, and a UNC path gets an empty
+/// authority (`file:////srv/share/...`). Other `\\?\` device paths are only percent-encoded.
+pub(super) fn sqlite_file_uri(path: &str, windows: bool) -> String {
+    if !windows {
+        return format!("file:{}", escape_uri_path(path));
+    }
+    let stripped = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if !is_drive_absolute(&rest.replace('\\', "/")) {
+            return format!("file:{}", escape_uri_path(path));
+        }
+        rest.to_string()
+    } else {
+        path.to_string()
+    };
+    let slashed = escape_uri_path(&stripped.replace('\\', "/"));
+    if is_drive_absolute(&slashed) {
+        format!("file:///{slashed}")
+    } else if slashed.starts_with("//") {
+        format!("file://{slashed}")
+    } else {
+        format!("file:{slashed}")
+    }
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -105,7 +141,10 @@ fn read_active_builds(root: &Path) -> ActiveBuilds {
             )?
         } else {
             Connection::open_with_flags(
-                format!("file:{}?immutable=1", uri_path(&db)),
+                format!(
+                    "{}?immutable=1",
+                    sqlite_file_uri(&db.to_string_lossy(), cfg!(windows))
+                ),
                 OpenFlags::SQLITE_OPEN_READ_ONLY
                     | OpenFlags::SQLITE_OPEN_URI
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX,

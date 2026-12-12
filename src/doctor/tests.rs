@@ -5,6 +5,8 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use super::adapters::gh_label_create_commands;
+use super::git::sqlite_file_uri;
+use super::render::MIGRATE_1X_POINTER;
 use super::runners::{
     dotenv_keys, find_on_path, github_env_checks, linear_env_checks, runner_checks,
 };
@@ -487,13 +489,121 @@ fn render_human_lists_every_check_and_legacy_pointer() {
             .legacy(),
         Check::new(Category::Setup, "setup.board", Status::Ok, "fine"),
     ]);
-    let out = render_human(&report);
+    let root = TempDir::new().unwrap();
+
+    // Checklist not installed yet (1.x `ab-guide`): point at `ab init` first.
+    let out = render_human(&report, root.path());
     assert!(out.starts_with("Autobuild doctor: legacy_1x (1 errors, 0 warnings)\n"));
     assert!(out.contains("  [error] config.x  bad\n      line1\n\n      line2\n"));
     assert!(out.contains("      hint: fix it\n      $ do it\n"));
-    assert!(out.contains("migrate-1x.md"));
+    assert!(out.contains("run `ab init` first to install the migration checklist"));
+    assert!(out.contains(MIGRATE_1X_POINTER));
+    assert!(!out.contains("follow the migration checklist in"));
     assert!(out.is_ascii());
     assert!(out.find("setup.board").unwrap() < out.find("config.x").unwrap());
+
+    // Checklist installed: point straight at it.
+    let checklist = root.path().join(MIGRATE_1X_POINTER);
+    fs::create_dir_all(checklist.parent().unwrap()).unwrap();
+    fs::write(&checklist, "# checklist\n").unwrap();
+    let out = render_human(&report, root.path());
+    assert!(out.contains(&format!(
+        "follow the migration checklist in {MIGRATE_1X_POINTER}, then"
+    )));
+    assert!(!out.contains("run `ab init` first"));
+    assert!(out.is_ascii());
+}
+
+#[test]
+fn unresolved_repo_report_outside_git() {
+    let report = unresolved_repo_report(&anyhow::anyhow!(
+        "fatal: not a git repository (or any of the parent directories): .git"
+    ));
+    assert_eq!(report.state, RepoState::Uninitialized);
+    assert!(!report.ok);
+    assert_eq!(report.checks.len(), 1);
+    let check = &report.checks[0];
+    assert_eq!(check.id, "setup.repo");
+    assert_eq!(check.category, Category::Setup);
+    assert_eq!(check.status, Status::Error);
+    assert_eq!(check.summary, "not inside a Git repository");
+    assert!(
+        check
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("not a git repository")
+    );
+    assert!(check.hint.as_deref().unwrap().contains("git init"));
+
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["state"], "uninitialized");
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["checks"][0]["id"], "setup.repo");
+    assert_eq!(json["checks"][0]["category"], "setup");
+    assert_eq!(json["checks"][0]["status"], "error");
+}
+
+#[test]
+fn unresolved_repo_report_for_mismatched_ab_repo_root() {
+    let err: anyhow::Error = crate::git::RepoRootMismatchError {
+        env_root: "/nowhere".into(),
+        cwd: "/tmp/scratch".into(),
+        reason: crate::git::MismatchReason::NotFound,
+    }
+    .into();
+    let report = unresolved_repo_report(&err);
+    assert_eq!(report.state, RepoState::Uninitialized);
+    assert!(!report.ok);
+    let check = &report.checks[0];
+    assert_eq!(check.id, "setup.repo");
+    assert_eq!(check.status, Status::Error);
+    assert!(check.summary.contains("AB_REPO_ROOT"));
+    assert!(check.hint.as_deref().unwrap().contains("AB_REPO_ROOT"));
+    assert!(
+        check
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("AB_REPO_ROOT does not exist")
+    );
+}
+
+#[test]
+fn sqlite_file_uri_cases() {
+    let cases: &[(&str, bool, &str)] = &[
+        (
+            "/home/a b/.autobuild/board.db",
+            false,
+            "file:/home/a b/.autobuild/board.db",
+        ),
+        ("/x/50%?#/b.db", false, "file:/x/50%25%3f%23/b.db"),
+        (
+            r"C:\Users\me\repo\.autobuild\board.db",
+            true,
+            "file:///C:/Users/me/repo/.autobuild/board.db",
+        ),
+        ("c:/fwd/b.db", true, "file:///c:/fwd/b.db"),
+        (r"\\?\C:\r\b.db", true, "file:///C:/r/b.db"),
+        (
+            r"\\?\UNC\srv\share\r\b.db",
+            true,
+            "file:////srv/share/r/b.db",
+        ),
+        (r"\\srv\share\b.db", true, "file:////srv/share/b.db"),
+        (r"C:\50%#\b.db", true, "file:///C:/50%25%23/b.db"),
+        // Unconverted device path: only percent-encoded.
+        (r"\\?\Volume{1}\b.db", true, r"file:\\%3f\Volume{1}\b.db"),
+        // Drive-relative path: never turned into `file:///C:foo`.
+        ("C:foo\\b.db", true, "file:C:foo/b.db"),
+    ];
+    for (input, windows, expected) in cases {
+        assert_eq!(
+            sqlite_file_uri(input, *windows),
+            *expected,
+            "input {input:?} (windows: {windows})"
+        );
+    }
 }
 
 #[test]

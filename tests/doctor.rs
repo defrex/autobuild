@@ -309,12 +309,125 @@ sessionBudgetSeconds = 900
 
     support::assert_tree_unchanged(root, &before, "ab doctor (legacy_1x)");
 
+    // `skills.check` rules pass but cannot see the 1.x guide: `info`, not a reassuring `ok`.
+    let skills_check = check(&json, "skills.check");
+    assert_eq!(skills_check["status"], "info", "{skills_check:#}");
+    assert!(
+        skills_check["summary"]
+            .as_str()
+            .unwrap()
+            .contains("skills.ab_guide_1x"),
+        "{skills_check:#}"
+    );
+
+    // The 1.x guide has no migration checklist yet: point at `ab init` first.
     let human = stdout(&env.ab(&["doctor"]));
     assert!(
         human.starts_with("Autobuild doctor: legacy_1x ("),
         "{human}"
     );
+    assert!(human.contains("[info] skills.check"), "{human}");
+    assert!(
+        human.contains("run `ab init` first to install the migration checklist"),
+        "{human}"
+    );
     assert!(human.contains("references/migrate-1x.md"), "{human}");
+    assert!(
+        !human.contains("follow the migration checklist in"),
+        "{human}"
+    );
+
+    // `ab init` adds the checklist beside the 1.x guide; the footer then points straight at it.
+    let init = env.ab(&["init", "--no-agent"]);
+    assert_eq!(init.status.code(), Some(0), "ab init: {}", stderr(&init));
+    assert!(
+        root.join(".agents/skills/ab-guide/references/migrate-1x.md")
+            .is_file()
+    );
+    let human = stdout(&env.ab(&["doctor"]));
+    assert!(
+        human.contains(
+            "follow the migration checklist in .agents/skills/ab-guide/references/migrate-1x.md, then re-run `ab doctor`"
+        ),
+        "{human}"
+    );
+    assert!(!human.contains("run `ab init` first"), "{human}");
+}
+
+#[test]
+fn json_outside_a_git_repo_is_a_structured_report() {
+    let env = Env::new();
+    let scratch = TempDir::new().unwrap();
+    let dir = fs::canonicalize(scratch.path()).unwrap();
+    let ceiling = dir.parent().unwrap().to_path_buf();
+    let ab = |args: &[&str], ab_repo_root: Option<&Path>| {
+        let mut cmd = support::ab_command(&ab_bin(), &dir);
+        cmd.env_remove("AB_REPO_ROOT")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_CEILING_DIRECTORIES", &ceiling)
+            .env("PATH", env.bin.path())
+            .env("HOME", env.home.path())
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .env_remove("XDG_CONFIG_HOME")
+            .current_dir(&dir);
+        if let Some(r) = ab_repo_root {
+            cmd.env("AB_REPO_ROOT", r);
+        }
+        cmd.args(args).output().unwrap()
+    };
+    let parse = |out: &Output| -> Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "doctor stdout is not JSON ({e}):\n{}\nstderr: {}",
+                stdout(out),
+                stderr(out)
+            )
+        })
+    };
+    let before = support::snapshot_tree(&dir);
+
+    let out = ab(&["--json", "doctor"], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(out.stderr.is_empty(), "stderr: {}", stderr(&out));
+    let json = parse(&out);
+    assert_eq!(json["state"], "uninitialized", "{json:#}");
+    assert_eq!(json["ok"], false);
+    assert_eq!(checks(&json).len(), 1, "{json:#}");
+    let repo = check(&json, "setup.repo");
+    assert_eq!(repo["category"], "setup");
+    assert_eq!(repo["status"], "error");
+    assert!(
+        repo["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not a git repository"),
+        "{repo:#}"
+    );
+    support::assert_tree_unchanged(&dir, &before, "ab --json doctor (outside Git)");
+
+    // An inherited AB_REPO_ROOT naming another repository.
+    let out = ab(&["--json", "doctor"], Some(env.root()));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let json = parse(&out);
+    assert_eq!(json["state"], "uninitialized", "{json:#}");
+    let repo = check(&json, "setup.repo");
+    assert_eq!(repo["status"], "error");
+    assert!(
+        repo["summary"].as_str().unwrap().contains("AB_REPO_ROOT"),
+        "{repo:#}"
+    );
+
+    // Human output keeps the plain error.
+    let out = ab(&["doctor"], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("not a git repository"),
+        "stderr: {}",
+        stderr(&out)
+    );
+    support::assert_tree_unchanged(&dir, &before, "ab doctor (outside Git)");
 }
 
 #[test]
