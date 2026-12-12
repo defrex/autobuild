@@ -57,6 +57,7 @@ ab wait --ack --timeout 0           # an external agent listening, with no deadl
 ab wait --ack --timeout 600
 ab inbox --as <name>                # an external agent's pending mentions (wake-only)
 ab tail <channel> --last 50
+ab --json tail <channel> --last 50  # NDJSON: one message object per line, then live
 ab msg post <channel> "<text>"
 ab msg post <channel> "<text>" --as <name>     # an external AI agent naming itself (posts as external:<name>)
 ab msg post <channel> "<text>" --as user       # a human posting from a shell an agent harness tagged

@@ -331,6 +331,9 @@ pub enum Commands {
     },
 
     /// Stream Board messages live in the terminal
+    ///
+    /// With `--json`, prints one compact JSON message object per line (NDJSON), each the shape of
+    /// an `ab --json msg read` element. Exits cleanly when the reader closes the pipe.
     Tail {
         /// Optional channel filter (e.g. `merges` or `build-foo`); omit for all channels
         channel: Option<String>,

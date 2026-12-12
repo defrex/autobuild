@@ -2120,7 +2120,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             let board = svc.open_board()?;
             let (initial, mut last_id) = tail_initial_window(&board, channel.as_deref(), last)?;
             for m in &initial {
-                println!("{}", tail_line(m));
+                if !write_tail_entry(m, cli_json)? {
+                    return Ok(());
+                }
             }
 
             let shutdown = Arc::new(AtomicBool::new(false));
@@ -2133,7 +2135,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 let b = svc.open_board()?;
                 let next = b.read_messages(channel.as_deref(), None, Some(last_id), 100)?;
                 for m in next {
-                    println!("{}", tail_line(&m));
+                    if !write_tail_entry(&m, cli_json)? {
+                        return Ok(());
+                    }
                     last_id = last_id.max(m.id);
                 }
                 thread::sleep(Duration::from_millis(300));
@@ -2222,6 +2226,29 @@ fn tail_line(m: &Message) -> String {
     )
 }
 
+/// One message in `ab tail` output: the [`tail_line`] text, or with `--json` one compact JSON
+/// object (NDJSON), the same `Message` shape as each `ab --json msg read` element. Serde escapes
+/// newlines inside strings, so a multi-line body still yields a single line.
+fn tail_entry(m: &Message, json: bool) -> Result<String> {
+    Ok(if json {
+        serde_json::to_string(m)?
+    } else {
+        tail_line(m)
+    })
+}
+
+/// Writes one `ab tail` entry plus a newline and flushes it, so a pipe consumer sees each message
+/// immediately. Returns `Ok(false)` when the reader has gone away (EPIPE), so the caller exits
+/// cleanly instead of panicking like `println!` would; other I/O errors are returned.
+fn write_tail_entry(m: &Message, json: bool) -> Result<bool> {
+    let text = tail_entry(m, json)? + "\n";
+    match write_stdout(&text) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(anyhow!("could not write `ab tail` output: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2273,6 +2300,19 @@ mod tests {
             "[#7] (thread #3) user (2026-12-07T00:00:00Z):\nhello\n"
         );
         assert!(!tail_line(&message("director")).contains("[external agent]"));
+    }
+
+    #[test]
+    fn tail_entry_json_is_one_message_object_per_line() {
+        let mut m = message("external:claude");
+        m.body = "a\nb".into();
+        let json = tail_entry(&m, true).unwrap();
+        assert!(!json.contains('\n'), "{json}");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v, serde_json::to_value(&m).unwrap());
+        assert_eq!(v["author"], "external:claude");
+        assert_eq!(v["body"], "a\nb");
+        assert_eq!(tail_entry(&m, false).unwrap(), tail_line(&m));
     }
 
     #[test]
