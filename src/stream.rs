@@ -359,6 +359,10 @@ fn parse_agy_line(line: &str) -> Vec<TurnStreamEvent> {
             let mut recognized_step = true;
             match step_type {
                 "agent_response" => {
+                    // Assistant text comes only from `text_delta`. A full `text` field (never
+                    // observed from agy) is deliberately ignored: this per-line parser is
+                    // stateless, so it cannot tell a standalone answer from a recap of deltas
+                    // already streamed, and the final answer also arrives in `result.response`.
                     if let Some(delta) = su.get("text_delta").and_then(Value::as_str)
                         && !delta.is_empty()
                     {
@@ -2018,6 +2022,21 @@ mod tests {
             serde_json::from_str::<TurnStreamEvent>(&json).unwrap(),
             frag
         );
+    }
+
+    #[test]
+    fn agy_agent_response_full_text_is_ignored_but_its_usage_is_kept() {
+        let line = r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":4,"state":"DONE","step_type":"agent_response","text":"The whole answer","usage":{"input_tokens":10,"output_tokens":2}}}"#;
+        let events = parse_stdout_line("agy", line);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            TurnStreamEvent::Usage { usage, final_total: false, .. }
+                if usage.input_tokens == Some(10) && usage.output_tokens == Some(2)
+        ));
+        // Without usage the frame yields nothing (and never falls back to `Raw`).
+        let bare = r#"{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","text":"The whole answer"}}"#;
+        assert!(parse_stdout_line("agy", bare).is_empty());
     }
 
     #[test]

@@ -1037,7 +1037,6 @@ mod tests {
         assert_ne!(pos.epoch, epoch0);
     }
 
-    /// A display-timezone change reaches the TUI on the normal poll path (no restart).
     fn text(t: &str, delta: bool) -> TurnStreamEvent {
         TurnStreamEvent::Text {
             text: t.to_string(),
@@ -1229,6 +1228,7 @@ mod tests {
         assert_eq!(tokens, Some(42));
     }
 
+    /// A display-timezone change reaches the TUI on the normal poll path (no restart).
     #[test]
     fn poll_updates_reloads_when_the_display_timezone_changes() {
         use crate::timezone::DISPLAY_TIMEZONE_KEY;
