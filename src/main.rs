@@ -1975,9 +1975,21 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
 
         Commands::Verify { build } => {
             emit_config_warnings(&svc.repo_root, cli_json);
-            let receipt = svc.verify_build(build.as_deref())?;
+            let cwd = std::env::current_dir()?;
+            let receipt = svc.verify_build_in(build.as_deref(), Some(&cwd))?;
+            let log_file = svc.verify_log_file(&receipt);
             if cli_json {
-                print_json(&receipt)?;
+                /// The receipt plus the absolute log path (`log_path` stays artifact-relative).
+                #[derive(Serialize)]
+                struct VerifyOutput<'a> {
+                    #[serde(flatten)]
+                    receipt: &'a autobuild::board::VerifyReceipt,
+                    log_file: String,
+                }
+                print_json(&VerifyOutput {
+                    receipt: &receipt,
+                    log_file: log_file.display().to_string(),
+                })?;
             } else {
                 let status = if !receipt.clean {
                     "DIRTY"
@@ -1987,12 +1999,12 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     "FAILED"
                 };
                 println!(
-                    "Verify {} | receipt={} | commit={} | clean={} | log=.autobuild/artifacts/{}",
+                    "Verify {} | receipt={} | commit={} | clean={} | log={}",
                     status,
                     receipt.id,
                     &receipt.commit_sha[..receipt.commit_sha.len().min(10)],
                     receipt.clean,
-                    receipt.log_path
+                    log_file.display()
                 );
             }
             if !receipt.passed || !receipt.clean {

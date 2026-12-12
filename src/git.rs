@@ -55,6 +55,25 @@ impl fmt::Display for DirtyTargetWorktreeError {
 
 impl std::error::Error for DirtyTargetWorktreeError {}
 
+/// Case 3 of a local merge could not resolve or create the root for its temporary merge worktree.
+///
+/// This is an environment fault on the merging host (no usable state home, an unwritable or
+/// non-UTF-8 path), not a problem with the branch, so callers must not ask for a rebase. It is
+/// returned before any Git write. The cause is part of [`Display`](fmt::Display) so plain `{}`
+/// formatting keeps it.
+#[derive(Debug)]
+pub struct TempMergeWorktreeError {
+    pub cause: String,
+}
+
+impl fmt::Display for TempMergeWorktreeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cannot create temporary merge worktree: {}", self.cause)
+    }
+}
+
+impl std::error::Error for TempMergeWorktreeError {}
+
 fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     let output = Command::new("git")
         .current_dir(dir)
@@ -1257,18 +1276,19 @@ fn merge_branch_locally_with(
 
     // Case 3: target_branch is NOT checked out anywhere — merge via short-lived temp worktree.
     // The root is resolved here, before any Git write, so a failure leaves no Git state behind.
-    let root = temp_worktree_root().context("cannot create temporary merge worktree")?;
+    let root = temp_worktree_root().map_err(|e| TempMergeWorktreeError {
+        cause: format!("{e:#}"),
+    })?;
     let tmp_wt = root.join(format!(
         "_merge-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     ));
     // Checked before creating the root so a non-UTF-8 path leaves no empty directory behind.
-    let wt_str = tmp_wt.to_str().context("non-UTF8 temp merge worktree")?;
-    std::fs::create_dir_all(&root).with_context(|| {
-        format!(
-            "cannot create temporary merge worktree: failed to create {}",
-            root.display()
-        )
+    let wt_str = tmp_wt.to_str().ok_or_else(|| TempMergeWorktreeError {
+        cause: format!("non-UTF-8 path {}", root.display()),
+    })?;
+    std::fs::create_dir_all(&root).map_err(|e| TempMergeWorktreeError {
+        cause: format!("failed to create {}: {e}", root.display()),
     })?;
     let add = git.write(repo_root, &["worktree", "add", wt_str, target_branch])?;
     if !add.success() {
@@ -1660,7 +1680,12 @@ bare
             Err(anyhow::anyhow!("no state home"))
         })
         .unwrap_err();
-        let msg = format!("{err:#}");
+        assert!(
+            err.downcast_ref::<TempMergeWorktreeError>().is_some(),
+            "expected TempMergeWorktreeError, got: {err:#}"
+        );
+        // Plain `{}` formatting (what `#merges` uses) keeps the cause.
+        let msg = err.to_string();
         assert!(
             msg.contains("cannot create temporary merge worktree") && msg.contains("no state home"),
             "{msg}"
@@ -1683,8 +1708,14 @@ bare
         let err =
             merge_branch_locally(root, "release", "feat", "Merge", &file.join("sub")).unwrap_err();
         assert!(
-            format!("{err:#}").contains("cannot create temporary merge worktree"),
-            "{err:#}"
+            err.downcast_ref::<TempMergeWorktreeError>().is_some(),
+            "expected TempMergeWorktreeError, got: {err:#}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("cannot create temporary merge worktree")
+                && msg.contains("failed to create"),
+            "{msg}"
         );
         assert_eq!(list_worktrees(root).unwrap(), worktrees_before);
         assert_eq!(

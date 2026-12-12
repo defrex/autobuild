@@ -1,5 +1,5 @@
-//! `setup` (local state) and `git` (base branch, ignore rule, leftover worktrees and branches)
-//! checks.
+//! `setup` (local state) and `git` (base branch, ignore rule, leftover worktrees in the checkout
+//! and the state home, and branches) checks.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -250,30 +250,175 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
         ),
     });
 
-    // 3/4. Leftover worktrees and branches; the Board is read only when there is something to
-    // match.
-    let worktree_entries: Vec<PathBuf> = fs::read_dir(legacy_worktrees_dir(root))
+    // 3/4/5. Leftover worktrees (legacy in-checkout and state-home) and branches; the Board is
+    // read at most once, and only when there is something to match.
+    let worktree_entries = sorted_entries(&legacy_worktrees_dir(root));
+    let state_home =
+        crate::config::state_home_from(|k| (ctx.env.var)(k).map(std::ffi::OsString::from));
+    let state_root = state_home
+        .as_deref()
+        .map(|home| crate::config::isolated_worktrees_root(root, home));
+    let state_entries = state_root
+        .as_deref()
+        .map(sorted_entries)
+        .unwrap_or_default();
+    let branches = git::list_local_branches(root, "ab/").unwrap_or_default();
+    let active =
+        (!worktree_entries.is_empty() || !state_entries.is_empty() || !branches.is_empty())
+            .then(|| read_active_builds(root));
+
+    if let Some(active) = &active
+        && !worktree_entries.is_empty()
+    {
+        checks.push(worktree_check(root, &worktree_entries, active));
+    }
+    match (&state_root, &active) {
+        (None, _) => checks.push(Check::new(
+            cat,
+            "git.worktrees",
+            Status::Skipped,
+            "no state home resolves (XDG_STATE_HOME / HOME unset or not absolute); state-home build worktrees were not inspected",
+        )),
+        (Some(wt_root), Some(active)) if !state_entries.is_empty() => {
+            if let Some(check) = state_worktree_check(root, wt_root, &state_entries, active) {
+                checks.push(check);
+            }
+        }
+        _ => {}
+    }
+    if let Some(active) = &active
+        && !branches.is_empty()
+        && let Some(check) = branch_check(&branches, active)
+    {
+        checks.push(check);
+    }
+    checks
+}
+
+/// The entries of `dir`, sorted; empty when it is missing or unreadable.
+fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
         .map(|rd| {
             let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
             v.sort();
             v
         })
-        .unwrap_or_default();
-    let branches = git::list_local_branches(root, "ab/").unwrap_or_default();
-    if worktree_entries.is_empty() && branches.is_empty() {
-        return checks;
-    }
-    let active = read_active_builds(root);
+        .unwrap_or_default()
+}
 
-    if !worktree_entries.is_empty() {
-        checks.push(worktree_check(root, &worktree_entries, &active));
+/// A `_merge-*` entry: a temporary Case 3 merge worktree (runtime.md §3).
+fn is_temp_merge_entry(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("_merge-"))
+}
+
+/// `git.worktrees`: leftovers under this checkout's state-home worktree root. Silent when every
+/// entry belongs to an active build. Paths are absolute: the root lives outside the checkout.
+fn state_worktree_check(
+    root: &Path,
+    wt_root: &Path,
+    entries: &[PathBuf],
+    active: &ActiveBuilds,
+) -> Option<Check> {
+    let cat = Category::Git;
+    let id = "git.worktrees";
+    let (merges, builds): (Vec<&PathBuf>, Vec<&PathBuf>) =
+        entries.iter().partition(|p| is_temp_merge_entry(p));
+    let active_wts = match active {
+        ActiveBuilds::NoBoard => BTreeSet::new(),
+        ActiveBuilds::Known { worktrees, .. } => worktrees.clone(),
+        ActiveBuilds::Unreadable(err) => {
+            let listed: Vec<String> = entries.iter().map(|p| p.display().to_string()).collect();
+            return Some(
+                Check::new(
+                    cat,
+                    id,
+                    Status::Info,
+                    format!(
+                        "{} entr(y/ies) under {}; cannot tell which belong to active builds",
+                        entries.len(),
+                        wt_root.display()
+                    ),
+                )
+                .detail(format!(
+                    "{}\n(board.db unreadable: {err})",
+                    listed.join("\n")
+                )),
+            );
+        }
+    };
+    let (in_flight, unowned): (Vec<&PathBuf>, Vec<&PathBuf>) = builds
+        .into_iter()
+        .partition(|p| active_wts.contains(&canonical(p)));
+    if unowned.is_empty() && merges.is_empty() {
+        return None;
     }
-    if !branches.is_empty()
-        && let Some(check) = branch_check(&branches, &active)
-    {
-        checks.push(check);
+    let registered: BTreeSet<PathBuf> = git::list_worktrees(root)
+        .map(|wts| wts.into_iter().map(|w| canonical(&w.path)).collect())
+        .unwrap_or_default();
+    let unregistered =
+        "not a registered Git worktree: delete it by hand after checking for unsaved work";
+    let mut commands = Vec::new();
+    let mut lines = Vec::new();
+    for p in &unowned {
+        let shown = p.display().to_string();
+        if registered.contains(&canonical(p)) {
+            commands.push(format!("git worktree remove {}", shell_quote(&shown)));
+            lines.push(format!("{shown} (no active build)"));
+        } else {
+            lines.push(format!("{shown} (no active build; {unregistered})"));
+        }
     }
-    checks
+    for p in &merges {
+        let shown = p.display().to_string();
+        if registered.contains(&canonical(p)) {
+            // A failed merge may leave its temporary worktree dirty; it never holds user work.
+            commands.push(format!(
+                "git worktree remove --force {}",
+                shell_quote(&shown)
+            ));
+            lines.push(format!("{shown} (stray temporary merge worktree)"));
+        } else {
+            lines.push(format!(
+                "{shown} (stray temporary merge worktree; {unregistered})"
+            ));
+        }
+    }
+    if !commands.is_empty() {
+        commands.push("git worktree prune".to_string());
+    }
+    for p in &in_flight {
+        lines.push(format!("{} (active build: keep)", p.display()));
+    }
+    let mut parts = Vec::new();
+    if !unowned.is_empty() {
+        parts.push(format!("{} leftover worktree(s)", unowned.len()));
+    }
+    if !merges.is_empty() {
+        parts.push(format!(
+            "{} stray temporary merge worktree(s)",
+            merges.len()
+        ));
+    }
+    let mut check = Check::new(
+        cat,
+        id,
+        Status::Warn,
+        format!(
+            "{} under {} belong to no active build",
+            parts.join(" and "),
+            wt_root.display()
+        ),
+    )
+    .detail(lines.join("\n"))
+    .commands(commands);
+    if !merges.is_empty() {
+        check = check.hint(
+            "a running local `ab merge approve` owns its `_merge-*` worktree while it merges; rerun `ab doctor` before removing one",
+        );
+    }
+    Some(check)
 }
 
 fn rel(root: &Path, path: &Path) -> String {
