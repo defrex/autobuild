@@ -37,19 +37,13 @@ model = "gemini-4-neon-high"
 runner = "agy"
 model = "gemini-4-neon-high"
 
-# Tickets are this repository's GitHub issues, shared with Autobuild 1.x (the
-# `main-v1` branch). The scope label keeps the two installs apart: 2.0 sees only
-# issues labeled `autobuild-v2` and labels every ticket it files. 1.x has no
-# scope filter, so 2.0 also uses its own state labels (`autobuild:v2-*`); 1.x
-# treats them as triage and never dispatches 2.0 tickets. No create_assignee:
-# 1.x only dispatches issues assigned to its dispatcher's owner.
+# Use the GitHub adapter defaults. The `autobuild` label brings an issue
+# into scope. Unlabeled reports stay outside the dispatch queue.
 [tickets]
 source = "github"
-scope_label = "autobuild-v2"
 
 [tickets.github]
 repo = "defrex/autobuild"
-state_labels = { icebox = "v2-icebox", ready = "v2-ready", in_progress = "v2-in-progress" }
 
 # Builds land through GitHub pull requests against main; the Director merges
 # verified, CI-green PRs with `ab merge approve`.
