@@ -2551,8 +2551,7 @@ mod tests {
         mod t57 {
             use super::super::super::unix_impl::{EXIT_GRACE, leader_exited, run_capped_tracked};
             use super::*;
-            use std::io::Write as _;
-            use std::process::Stdio;
+            use crate::test_support::write_exec;
             use std::sync::Condvar;
             use std::sync::mpsc::{Receiver, RecvTimeoutError};
             use std::thread::JoinHandle;
@@ -2831,25 +2830,6 @@ mod tests {
                 cmd
             }
 
-            /// Writes an executable via a child process, so this process never holds a writable
-            /// fd to it that a concurrently forking test thread could inherit (ETXTBSY,
-            /// rust-lang/rust#114554).
-            fn write_exec(path: &Path, script: &str) {
-                let mut child = Command::new("sh")
-                    .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "_"])
-                    .arg(path)
-                    .stdin(Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                child
-                    .stdin
-                    .take()
-                    .unwrap()
-                    .write_all(script.as_bytes())
-                    .unwrap();
-                assert!(child.wait().unwrap().success());
-            }
-
             fn wait_outcomes_within(
                 worker: &mut IngestWorker,
                 n: usize,
@@ -3083,7 +3063,7 @@ mod tests {
                 let bin = dir.path().join("wl-paste");
                 write_exec(
                     &bin,
-                    &format!(
+                    format!(
                         "#!/bin/sh\ncase \"$*\" in\n  *--list-types*) echo text/plain ;;\n  \
                          *) echo $$ >> '{}'; sleep 2; printf hello ;;\nesac\n",
                         pidfile.path.display()
@@ -3106,7 +3086,7 @@ mod tests {
                 let marker = dir.path().join("text-read-ran");
                 write_exec(
                     &bin,
-                    &format!(
+                    format!(
                         "#!/bin/sh\ncase \"$*\" in\n  \
                          *--list-types*) printf 'image/png\\ntext/plain\\n' ;;\n  \
                          *image/png*) {} ;;\n  \

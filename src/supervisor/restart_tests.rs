@@ -3,7 +3,6 @@
 //! tick, and a failed drain or lease release never re-execs.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -26,8 +25,7 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 fn script(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_support::write_exec(path, format!("#!/bin/sh\n{body}\n"));
 }
 
 struct Env {

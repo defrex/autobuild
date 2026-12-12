@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Mutex;
 
 use tempfile::TempDir;
@@ -9,8 +8,7 @@ use crate::board::lifecycle::SUPERVISOR_LEASE;
 
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let p = dir.join(name);
-    fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_support::write_exec(&p, format!("#!/bin/sh\n{body}\n"));
     p
 }
 

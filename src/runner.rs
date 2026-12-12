@@ -4118,8 +4118,6 @@ mod tests {
 
     #[test]
     fn run_headless_turn_executes_prepared_agy_argv_for_200kib_prompt_without_e2big() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_root = tmp.path().join("repo");
         let worktree = repo_root.join(".autobuild/worktrees/demo");
@@ -4159,7 +4157,7 @@ mod tests {
         // content to a capture file to prove byte-for-byte fidelity and zero E2BIG.
         let fake_agy = tmp.path().join("fake_agy.sh");
         let captured = tmp.path().join("captured_prompt.md");
-        fs::write(
+        crate::test_support::write_exec(
             &fake_agy,
             format!(
                 r#"#!/bin/sh
@@ -4184,11 +4182,7 @@ echo "OK:${{#p_arg}}"
 "#,
                 captured.display()
             ),
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&fake_agy).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_agy, perms).unwrap();
+        );
 
         let mut cmd = Command::new(&fake_agy);
         cmd.args(&prepared_args)
