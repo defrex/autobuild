@@ -6,9 +6,9 @@ Autobuild 1.x hard-coded many policies as config tables and commands.
 Autobuild 2.0 keeps core small and puts policy in skills, so a repository changes behavior by editing an installed skill or adding a small script.
 Each recipe names the 1.x feature, the 2.0 approach, where it lives, and an example.
 
-Customization examples go in the `## Repository Customizations` section at the end of the named installed skill (`.agents/skills/ab-<role>/SKILL.md`).
+Customization examples go in the `## Repository Customizations` section at the end of the named installed skill (`ab-<role>/SKILL.md` in the selected skills directory: `.autobuild/skills/` personal, `.agents/skills/` shared).
 That section takes precedence over the defaults above it, and `ab skills upgrade` preserves it.
-Commit the change like any other repository policy.
+In a shared setup, commit the change like any other repository policy; personal skills stay uncommitted.
 
 ## Conditional Merge Consent, Protected Paths and Holds
 
@@ -175,7 +175,7 @@ ab build budget <slug> --add 25
 ## Per-Ticket Model Routing
 
 - **1.x feature:** declarative `[profiles.<name>]` tables in `autobuild.toml` that picked runners and models per ticket.
-- **2.0 approach:** `autobuild.toml` is the default policy.
+- **2.0 approach:** the primary config is the default policy.
   Agents apply routing rules with per-spawn flags (`ab spawn <role> --model ...`) or per-build overrides (`ab runner override --build <slug> ...`).
   The rules themselves live in skills.
 - **Where:** `ab-lead` customizations for per-job routing, `ab-director` customizations for whole-build routing.
@@ -223,7 +223,7 @@ ab timer set --in 30m --note "<what to check>"
 - **1.x feature:** `[hooks]` webhook notifications (`url`, `secretEnv`).
 - **2.0 approach:** A `[hooks.<name>]` command reads the event envelope from stdin and delivers it however you like.
   There is no built-in `url` delivery yet, so wrap the webhook in a script.
-- **Where:** `[hooks.<name>]` in `autobuild.toml` (or `.autobuild/local.toml` for a personal hook), plus a script in the repository.
+- **Where:** `[hooks.<name>]` in the primary config (or `.autobuild/local.toml` for a hook only this checkout runs), plus a script in the repository.
 
 ```toml
 [hooks.notify]

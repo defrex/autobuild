@@ -21,6 +21,7 @@ Never copy them into a 2.0 repository.
    If you already upgraded, local file tickets (`source = "file"`) are still on disk and can be imported directly with `ab ticket import .autobuild/tickets`.
 3. **Upgrade the package** (for example `npm i -D @defrex/autobuild@<2.0-version>`) and confirm `ab --version`.
 4. **Run `ab init`.**
+   A 1.x repository has `autobuild.toml`, so it stays a shared setup.
    It is mechanical-first: it creates `.autobuild/board.db`, installs the 2.0 skills (including this guide and checklist) and their baseline, links `.claude/skills/ab-*` when `.claude` exists, and warns about leftover 1.x skills without deleting anything, all before it reads `autobuild.toml`, so it succeeds on a 1.x config.
    It then prints the `ab doctor` report, whose state reads `legacy_1x` until every 1.x artifact is gone.
    From a coding agent, or with `ab init --no-agent` / `--json`, it stops there; in a human terminal it offers a setup agent (`claude`, `codex` or `agy`) that works through this checklist with you.

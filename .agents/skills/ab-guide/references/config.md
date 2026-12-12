@@ -2,11 +2,12 @@
 
 # `autobuild.toml` Reference
 
-`autobuild.toml` lives at the repository root and is repository policy: commit it.
-`ab init` writes a starter file when none exists.
+The primary config lives at `autobuild.toml` (shared: repository policy, commit it) or `.autobuild/autobuild.toml` (personal: ignored, yours alone), never both; the schema is the same.
+Both present is an error: Autobuild never merges them, so move the unwanted one aside.
+`ab init` writes a starter file when no primary exists: `.autobuild/autobuild.toml` by default, `autobuild.toml` with `ab init --shared` or in a checkout that already vendors `.agents/skills`.
 Every key is optional and has a default.
-In `autobuild.toml`, an unknown key is a warning, never an error, and many 1.x keys get a targeted migration hint.
-`ab up` reloads `autobuild.toml` and `.autobuild/local.toml` while running; a few settings (such as adapters) apply on the next start.
+In the primary, an unknown key is a warning, never an error, and many 1.x keys get a targeted migration hint.
+`ab up` reloads the primary and `.autobuild/local.toml` while running; a few settings (such as adapters) apply on the next start.
 
 Every example below is a valid 2.0 file on its own.
 
@@ -78,7 +79,7 @@ state_labels = { icebox = "icebox", ready = "ready", in_progress = "in-progress"
   On `github` it defaults to `"autobuild"`, matching 1.x, so human issues without the label stay out of `triage`.
   `scope_label = ""` opts out and manages every issue in the repository.
   Whitespace-only values are rejected; `local` ignores the key with a warning.
-- `ab ticket validate` (also `ab init --validate`) warns, read-only, when a GitHub repository still has 1.x's `autobuild:doing` label while `in_progress` is `autobuild:in-progress`.
+- `ab ticket validate` (also `ab doctor`) warns, read-only, when a GitHub repository still has 1.x's `autobuild:doing` label while `in_progress` is `autobuild:in-progress`.
   Either set `state_labels = { in_progress = "doing" }` to keep 1.x's label, or relabel open issues to `autobuild:in-progress`.
 - `create_assignee = "<login>"` assigns every created ticket.
 
@@ -310,7 +311,7 @@ check_interval_seconds = 21600 # 6h default; 0 or 300..=604800; 0 = check once a
 ```
 
 - Stable binaries see newer stable releases; pre-release binaries also see newer pre-releases on their own track (`beta`, `rc`, ...).
-- Both keys hot-reload from `autobuild.toml` and `.autobuild/local.toml` every 5s.
+- Both keys hot-reload from the primary and `.autobuild/local.toml` every 5s.
 - `AB_NO_UPDATE_CHECK=1` (any non-empty value) disables the checker for that process.
 - Results are cached per user at `$XDG_CACHE_HOME/autobuild/update-check.json` (else `~/.cache/…`, or `~/Library/Caches/…` on macOS) and shared by every repository.
 - Network and cache failures are silent; headless `ab up`, `--fixture` and `--dump-frame` never check.
@@ -318,7 +319,7 @@ check_interval_seconds = 21600 # 6h default; 0 or 300..=604800; 0 = check once a
 
 ## Local Overrides (`.autobuild/local.toml`)
 
-`.autobuild/local.toml` holds personal settings for one checkout, layered over `autobuild.toml`.
+`.autobuild/local.toml` holds personal settings for one checkout, layered over the primary.
 It is never committed (`ab init` excludes `.autobuild/`), and build worktrees read the main checkout's file.
 
 | Allowed | Keys |
@@ -353,12 +354,12 @@ enabled = false
 command = "./scripts/desktop-notify.sh"
 ```
 
-- Every other key is an error, never a warning (except the warned keys below): committed policy (`base_branch`, `[tickets]` source and labels, `[tickets.github]`, `[tickets.linear]`, `[forge]` provider, command and `merge_policy`, `[forge.github]`, `[commands]`, `[verify]`), typos, and 1.x keys.
+- Every other key is an error, never a warning (except the warned keys below): primary-only settings (`base_branch`, `[tickets]` source and labels, `[tickets.github]`, `[tickets.linear]`, `[forge]` provider, command and `merge_policy`, `[forge.github]`, `[commands]`, `[verify]`), typos, and 1.x keys.
 - Tables merge key by key; a scalar or array replaces the whole value (`args = []` clears inherited args, and a local `events` replaces the committed array).
-- A local `[roles.<name>]` with no `[roles]` in `autobuild.toml` replaces the default role map, as if written there.
+- A local `[roles.<name>]` with no `[roles]` in the primary replaces the default role map, as if written there.
 - A local `[hooks.<name>]` adds a personal hook or overrides a committed one key by key; `enabled = false` turns a committed hook off for this checkout.
 - Errors and warnings from the local file name `.autobuild/local.toml`; while `ab up` runs, a bad local file keeps the last good config.
-- Warned, not errors: deprecated `[ui]` keys (`enabled`, `web`, `host`, `port`) are ignored, and unknown role names are kept, as in `autobuild.toml`.
+- Warned, not errors: deprecated `[ui]` keys (`enabled`, `web`, `host`, `port`) are ignored, and unknown role names are kept, as in the primary config.
 
 ## Runners
 
@@ -380,4 +381,4 @@ command = "./scripts/desktop-notify.sh"
 - A disallowed key in `.autobuild/local.toml` fails every command that loads config, naming the key and the file.
 - `tickets.source = "file"` and other non-2.0 sources are errors; see `migrate-1x.md`.
 - `[hooks.<name>]` errors (either file, naming it): `invalid hook name`, ``at most 32 [hooks.<name>] tables are supported``, ``hooks.<name>.command must not be blank``, ``hooks.<name>.command is required (or set `enabled = false`)``, ``hooks.<name>.timeout_seconds must be in 1..=3600``, ``hooks.<name>.events must not be empty (omit it for the default filter, or set enabled = false)``, ``hooks.<name>.events entries must not be blank``, ``hooks.<name>.events entry `<glob>` matches no event (known events: …)``, and the `url` / `secret_env` error above.
-- 1.x hook keys: ``hooks.<name>.timeoutSeconds`` (use `timeout_seconds`) and ``hooks.<name>.secretEnv`` (url hooks are not supported yet) warn in `autobuild.toml` and are errors in `.autobuild/local.toml`.
+- 1.x hook keys: ``hooks.<name>.timeoutSeconds`` (use `timeout_seconds`) and ``hooks.<name>.secretEnv`` (url hooks are not supported yet) warn in the primary config and are errors in `.autobuild/local.toml`.
