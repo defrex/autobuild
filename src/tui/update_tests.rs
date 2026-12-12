@@ -354,6 +354,14 @@ fn open_upgrade_tickets_status_build_and_highest_version_rules() {
     assert_eq!(top.version(), "2.0.10");
     assert_eq!(top.build.map(|b| b.slug.as_str()), Some("live"));
 
+    // Build metadata does not affect precedence: equal versions keep the first in order.
+    let meta = vec![
+        ticket("#a", "Upgrade Autobuild to 2.1.0+a", "ready"),
+        ticket("#b", "Upgrade Autobuild to 2.1.0+b", "ready"),
+    ];
+    let top = highest_open_upgrade(&meta, &[]).unwrap();
+    assert_eq!(top.ticket.id, "#a");
+
     // `build_channel` only when the live build's channel exists.
     let channels = vec![channel("general")];
     let i = inputs(&tickets, &builds, &channels);

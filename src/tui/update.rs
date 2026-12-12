@@ -101,10 +101,10 @@ pub(crate) fn open_upgrade_tickets<'a>(
         .collect()
 }
 
-/// SemVer precedence when both parse, otherwise a lexical comparison.
+/// SemVer precedence (build metadata ignored) when both parse, otherwise a lexical comparison.
 fn compare_versions(a: &str, b: &str) -> Ordering {
-    match (Version::parse(a), Version::parse(b)) {
-        (Some(a), Some(b)) => a.cmp(&b),
+    match (Version::parse(a).ok(), Version::parse(b).ok()) {
+        (Some(a), Some(b)) => a.cmp_precedence(&b),
         _ => a.cmp(b),
     }
 }
