@@ -6484,6 +6484,7 @@ mod tests {
                     ..Default::default()
                 },
                 final_total: false,
+                message_id: None,
             },
             TurnStreamEvent::ToolCall {
                 name: "Read".to_string(),

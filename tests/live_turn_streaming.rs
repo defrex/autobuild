@@ -769,3 +769,144 @@ model = "claude-test"
         }
     )));
 }
+
+/// #1640: a Claude `stream-json` turn that times out before its `result` frame persists
+/// per-message usage once per `message.id` (Claude repeats it on every content-block frame)
+/// and sums distinct messages, instead of multiplying by the frame count.
+#[test]
+fn ab_up_persists_deduped_claude_usage_for_interrupted_turn() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let fake_bin = TempDir::new().unwrap();
+    let first_marker = fake_bin.path().join("first_turn.started");
+    let ready_flag = fake_bin.path().join("frames.emitted");
+
+    // The first invocation emits `msg_1` ×3 and `msg_2` ×2 (output growing 50 → 100), then
+    // blocks with no `result` until the turn timeout kills it. Later turns end at once.
+    let fake_claude = fake_bin.path().join("claude");
+    write_executable(
+        &fake_claude,
+        &format!(
+            r#"#!/bin/sh
+trap 'exit 143' TERM
+cat >/dev/null
+if [ -f '{first}' ]; then
+    echo '{{"type":"result","subtype":"success","is_error":false,"result":"idle"}}'
+    exit 0
+fi
+: > '{first}'
+echo '{{"type":"system","subtype":"init","session_id":"cl_int","model":"claude-test"}}'
+echo '{{"type":"assistant","message":{{"id":"msg_1","content":[{{"type":"thinking","thinking":"Planning"}}],"usage":{{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":800}}}}}}'
+echo '{{"type":"assistant","message":{{"id":"msg_1","content":[{{"type":"text","text":"Running tests."}}],"usage":{{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":800}}}}}}'
+echo '{{"type":"assistant","message":{{"id":"msg_1","content":[{{"type":"tool_use","id":"tu_1","name":"Bash","input":{{"command":"cargo test"}}}}],"usage":{{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":800}}}}}}'
+echo '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"tu_1","content":"ok","is_error":false}}]}}}}'
+echo '{{"type":"assistant","message":{{"id":"msg_2","content":[{{"type":"thinking","thinking":"Next"}}],"usage":{{"input_tokens":400,"output_tokens":50,"cache_read_input_tokens":1500}}}}}}'
+echo '{{"type":"assistant","message":{{"id":"msg_2","content":[{{"type":"tool_use","id":"tu_2","name":"Bash","input":{{"command":"sleep 1000"}}}}],"usage":{{"input_tokens":400,"output_tokens":100,"cache_read_input_tokens":1500}}}}}}'
+: > '{ready}'
+sleep 1000 &
+wait
+"#,
+            first = first_marker.display(),
+            ready = ready_flag.display(),
+        ),
+    );
+    // Failing `agy` / `codex` stubs so a host CLI can never be invoked.
+    for name in ["agy", "codex"] {
+        write_executable(
+            &fake_bin.path().join(name),
+            "#!/bin/sh\necho \"ERROR: real CLI runner '$0' invoked unexpectedly during isolated test\" >&2\nexit 97\n",
+        );
+    }
+
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+
+[director]
+mode = "interactive"
+
+[runtime]
+max_concurrent_turns = 2
+turn_timeout_seconds = 2
+poll_interval_ms = 50
+resume_interrupted = false
+
+[roles.lead]
+runner = "claude"
+model = "claude-test"
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    stage_init_skills(&root);
+    run_git(&root, &["commit", "-m", "commit skills"]);
+
+    let ticket = director
+        .ticket_create(
+            "Interrupted claude usage",
+            "Verify deduped usage on an interrupted claude turn",
+            "ready",
+            None,
+        )
+        .unwrap();
+    let build = director
+        .build_start(&ticket.id, Some("claude-interrupted"), None)
+        .unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", fake_bin.path().display());
+    let ab_bin = env!("CARGO_BIN_EXE_ab");
+    let child = support::ab_command(Path::new(ab_bin), &root)
+        .arg("up")
+        .env("PATH", test_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ab up");
+    let up_guard = ChildGuard::new(child);
+
+    // Wait on the finished first turn rather than catching it while active: with a 2 s
+    // timeout a loaded machine can finalize the turn before any "still running" check.
+    // `list_turn_runs` is newest first and later lead turns may follow, so take the oldest
+    // `claude` row (the one that ran the frame-emitting first invocation).
+    let first_claude_turn = |runs: &[autobuild::board::TurnRun]| {
+        runs.iter()
+            .filter(|r| r.runner == "claude")
+            .min_by(|a, b| a.started_at.cmp(&b.started_at))
+            .cloned()
+    };
+    let db_path = board_db_path(&root);
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            let Ok(board) = Board::open_and_init(&db_path) else {
+                return false;
+            };
+            let Ok(runs) = board.list_turn_runs(Some(&build.id), 1000) else {
+                return false;
+            };
+            first_claude_turn(&runs).is_some_and(|r| r.ended_at.is_some())
+        }),
+        "interrupted claude turn never ended"
+    );
+    drop(up_guard);
+    assert!(
+        ready_flag.exists(),
+        "fake claude was cut off before emitting all of its frames"
+    );
+
+    let board = Board::open_and_init(&db_path).unwrap();
+    let runs = board.list_turn_runs(Some(&build.id), 1000).unwrap();
+    let done = first_claude_turn(&runs).expect("first claude turn");
+    assert!(done.ended_at.is_some(), "{done:?}");
+    assert!(done.resumed_from_turn_id.is_none(), "{done:?}");
+    assert_eq!(done.outcome.as_deref(), Some("timed_out"), "{done:?}");
+    assert_eq!(done.exit_code, Some(124), "{done:?}");
+    // msg_1 (1200/300/800) + msg_2 (400/100/1500), each counted once. Summing every frame
+    // would give 4400/1050/5400.
+    assert_eq!(done.input_tokens, Some(1600), "{done:?}");
+    assert_eq!(done.output_tokens, Some(400), "{done:?}");
+    assert_eq!(done.cached_tokens, Some(2300), "{done:?}");
+    assert_eq!(done.total_tokens, Some(2000), "{done:?}");
+}

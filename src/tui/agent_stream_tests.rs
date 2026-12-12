@@ -366,6 +366,7 @@ fn step_usage_is_omitted_and_final_usage_backfills_its_total() {
             ..Default::default()
         },
         final_total: false,
+        message_id: None,
     };
     assert!(render(&[step], 80).lines.is_empty());
     let claude_final = TurnStreamEvent::Usage {
@@ -375,6 +376,7 @@ fn step_usage_is_omitted_and_final_usage_backfills_its_total() {
             ..Default::default()
         },
         final_total: true,
+        message_id: None,
     };
     assert_eq!(
         texts(&render(&[claude_final], 80)),
@@ -445,6 +447,7 @@ fn long_events() -> Vec<TurnStreamEvent> {
                 total_tokens: None,
             },
             final_total: true,
+            message_id: None,
         },
         TurnStreamEvent::Stderr {
             text: words.clone(),

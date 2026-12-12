@@ -267,6 +267,7 @@ fn render_event(ev: &TurnStreamEvent, names: &HashMap<&str, &str>, width: usize)
         TurnStreamEvent::Usage {
             usage,
             final_total: true,
+            ..
         } => header(
             tag("[usage] ", dim),
             vec![Span::styled(format_usage(usage), dim)],
