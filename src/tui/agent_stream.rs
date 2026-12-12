@@ -11,7 +11,10 @@
 //! - **Preview line** (`- ` / `+ ` / diff marker): a 4-cell gutter, then the marker span, then
 //!   the source line with its indentation preserved; continuation rows hang at 6.
 //!
-//! Tags and markers are copied; hanging indents never are. Truncation markers are decor rows.
+//! Tags and markers are copied; hanging indents never are. Truncation markers are decor rows,
+//! and count in two exact units: **lines** are source lines with no row shown, and **rows** are
+//! the hidden wrapped rows of the one source line a cap split (`… +3 more lines (+2 rows)`,
+//! `… 23 earlier rows`). Lines dropped before wrapping are never wrapped just to be counted.
 //! Every returned row is at most `width` cells wide, and per-frame work is bounded by slicing
 //! each source to [`SOURCE_SLICE_BYTES`] and a line count before wrapping.
 
@@ -144,15 +147,19 @@ pub(crate) fn render_agent_events(
 fn render_event(ev: &TurnStreamEvent, names: &HashMap<&str, &str>, width: usize) -> Vec<Row> {
     let dim = Style::default().fg(Color::DarkGray);
     match ev {
-        TurnStreamEvent::Init { runner, model, .. } => header(
-            tag("[init] ", dim),
-            vec![Span::styled(
-                format!("runner={runner} model={}", model.as_deref().unwrap_or("-")),
-                dim,
-            )],
-            width,
-            1,
-        ),
+        TurnStreamEvent::Init { runner, model, .. } => {
+            // Codex's `thread.started` carries no model, so an unknown model is omitted.
+            let mut detail = format!("runner={}", clean(runner));
+            if let Some(model) = model.as_deref().map(clean).filter(|m| !m.is_empty()) {
+                detail.push_str(&format!(" model={model}"));
+            }
+            header(
+                tag("[init] ", dim),
+                vec![Span::styled(detail, dim)],
+                width,
+                1,
+            )
+        }
         TurnStreamEvent::Thinking { text, .. } => tagged_tail_block(
             tag("[think] ", Style::default().fg(Color::Magenta)),
             text,
@@ -335,7 +342,7 @@ fn render_event(ev: &TurnStreamEvent, names: &HashMap<&str, &str>, width: usize)
                 })
                 .collect();
             let (mut rows, hidden) = head_rows(groups, RAW_HEAD_ROWS);
-            if let Some(m) = marker_text(src.hidden + hidden, src.inexact, Cut::Head) {
+            if let Some(m) = marker_text(hidden.plus_lines(src.hidden), src.inexact, Cut::Head) {
                 rows.push(marker_row(None, 0, &m, width));
             }
             rows
@@ -489,31 +496,84 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// The marker for `hidden` lines (or an unknown amount when `inexact`) cut at `cut`'s far end.
-fn marker_text(hidden: usize, inexact: bool, cut: Cut) -> Option<String> {
-    match (cut, inexact) {
-        (Cut::Head, true) => Some("… more output truncated".to_string()),
-        (Cut::Tail, true) => Some("… earlier output truncated".to_string()),
-        (_, false) if hidden == 0 => None,
-        (Cut::Head, false) => Some(format!("… +{}", plural(hidden, "more line", "more lines"))),
-        (Cut::Tail, false) => Some(format!(
-            "… {}",
-            plural(hidden, "earlier line", "earlier lines")
-        )),
+/// What a cap hid, in the two exact units a truncation marker reports.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Hidden {
+    /// Source lines with no row shown (including lines dropped before wrapping).
+    lines: usize,
+    /// Hidden wrapped rows of a source line the cap split (some of its rows are shown).
+    rows: usize,
+}
+
+impl Hidden {
+    /// Adds `n` whole source lines dropped before wrapping.
+    fn plus_lines(self, n: usize) -> Self {
+        Self {
+            lines: self.lines + n,
+            ..self
+        }
+    }
+
+    /// Accounts for one source line's group of `len` rows of which `shown` are kept: a line
+    /// with no row shown is a hidden line, a split line adds its cut-off rows, and a fully
+    /// shown (or empty) group adds nothing.
+    fn add_group(&mut self, len: usize, shown: usize) {
+        if shown >= len {
+            return;
+        }
+        if shown == 0 {
+            self.lines += 1;
+        } else {
+            self.rows += len - shown;
+        }
     }
 }
 
+/// The marker for `hidden` (or an unknown amount when `inexact`) cut at `cut`'s far end.
+fn marker_text(hidden: Hidden, inexact: bool, cut: Cut) -> Option<String> {
+    if inexact {
+        return Some(
+            match cut {
+                Cut::Head => "… more output truncated",
+                Cut::Tail => "… earlier output truncated",
+            }
+            .to_string(),
+        );
+    }
+    let Hidden { lines, rows } = hidden;
+    let (lines_word, rows_word) = match cut {
+        Cut::Head => (("more line", "more lines"), ("more row", "more rows")),
+        Cut::Tail => (
+            ("earlier line", "earlier lines"),
+            ("earlier row", "earlier rows"),
+        ),
+    };
+    let count = match (lines, rows) {
+        (0, 0) => return None,
+        (0, rows) => plural(rows, rows_word.0, rows_word.1),
+        (lines, 0) => plural(lines, lines_word.0, lines_word.1),
+        (lines, rows) => format!(
+            "{} (+{})",
+            plural(lines, lines_word.0, lines_word.1),
+            plural(rows, "row", "rows")
+        ),
+    };
+    Some(match cut {
+        Cut::Head => format!("… +{count}"),
+        Cut::Tail => format!("… {count}"),
+    })
+}
+
 /// Keeps the first `cap` rows of `groups` (one group per source line), still grouped.
-/// Returns the kept groups and the number of source lines not fully shown.
-fn head_groups(groups: Vec<Vec<Row>>, cap: usize) -> (Vec<Vec<Row>>, usize) {
+/// Returns the kept groups and what was hidden: groups with no row kept count as lines, and
+/// the cut-off rows of the one group the cap split count as rows.
+fn head_groups(groups: Vec<Vec<Row>>, cap: usize) -> (Vec<Vec<Row>>, Hidden) {
     let mut kept = Vec::new();
     let mut used = 0;
-    let mut hidden = 0;
+    let mut hidden = Hidden::default();
     for group in groups {
         let room = cap.saturating_sub(used);
-        if group.len() > room {
-            hidden += 1;
-        }
+        hidden.add_group(group.len(), room.min(group.len()));
         if room > 0 {
             let group: Vec<Row> = group.into_iter().take(room).collect();
             used += group.len();
@@ -524,25 +584,24 @@ fn head_groups(groups: Vec<Vec<Row>>, cap: usize) -> (Vec<Vec<Row>>, usize) {
 }
 
 /// [`head_groups`], flattened to rows.
-fn head_rows(groups: Vec<Vec<Row>>, cap: usize) -> (Vec<Row>, usize) {
+fn head_rows(groups: Vec<Vec<Row>>, cap: usize) -> (Vec<Row>, Hidden) {
     let (kept, hidden) = head_groups(groups, cap);
     (kept.into_iter().flatten().collect(), hidden)
 }
 
 /// Keeps the last `cap` rows of `groups` (one group per source line). Returns the rows and
-/// the number of source lines whose start is hidden. A continuation row left first becomes a
-/// `Hard` row (keeping its gutter), since the row it continued is gone.
-fn tail_rows(groups: Vec<Vec<Row>>, cap: usize) -> (Vec<Row>, usize) {
+/// what was hidden: groups with no row kept count as lines, and the dropped leading rows of the
+/// one group the cap split count as rows. A continuation row left first becomes a `Hard` row
+/// (keeping its gutter), since the row it continued is gone.
+fn tail_rows(groups: Vec<Vec<Row>>, cap: usize) -> (Vec<Row>, Hidden) {
     let total: usize = groups.iter().map(Vec::len).sum();
     let mut skip = total.saturating_sub(cap);
-    let mut hidden = 0;
+    let mut hidden = Hidden::default();
     let mut rows = Vec::new();
     for group in groups {
-        if skip > 0 {
-            hidden += 1;
-        }
         let drop = skip.min(group.len());
         skip -= drop;
+        hidden.add_group(group.len(), group.len() - drop);
         rows.extend(group.into_iter().skip(drop));
     }
     if let Some((_, first)) = rows.first_mut()
@@ -586,7 +645,7 @@ fn tagged_tail_block(
     }
     let (rows, hidden) = tail_rows(groups, cap);
     let mut out = Vec::with_capacity(rows.len() + 1);
-    if let Some(m) = marker_text(src.hidden + hidden, src.inexact, Cut::Tail) {
+    if let Some(m) = marker_text(hidden.plus_lines(src.hidden), src.inexact, Cut::Tail) {
         out.push(marker_row(Some(tag), indent, &m, width));
     }
     out.extend(rows);
@@ -612,7 +671,7 @@ fn body_block(text: &str, style: Style, cap: usize, cut: Cut, width: usize) -> V
         Cut::Head => head_rows(groups, cap),
         Cut::Tail => tail_rows(groups, cap),
     };
-    let marker = marker_text(src.hidden + hidden, src.inexact, cut)
+    let marker = marker_text(hidden.plus_lines(src.hidden), src.inexact, cut)
         .map(|m| marker_row(None, BODY_INDENT, &m, width));
     match (cut, marker) {
         (Cut::Head, Some(m)) => rows.into_iter().chain(std::iter::once(m)).collect(),
@@ -674,7 +733,7 @@ fn preview_side(text: &str, add: bool, cap: usize, width: usize, out: &mut Vec<P
         kept.into_iter()
             .map(|rows| PreviewGroup { rows, decor: false }),
     );
-    if let Some(m) = marker_text(src.hidden + hidden, src.inexact, Cut::Head) {
+    if let Some(m) = marker_text(hidden.plus_lines(src.hidden), src.inexact, Cut::Head) {
         out.push(preview_marker(&m, width));
     }
 }
@@ -784,12 +843,17 @@ fn preview_diff(diff: &str, width: usize, out: &mut Vec<PreviewGroup>) {
             decor: false,
         });
     }
-    if let Some(m) = marker_text(src.hidden, src.inexact, Cut::Head) {
+    let hidden = Hidden {
+        lines: src.hidden,
+        rows: 0,
+    };
+    if let Some(m) = marker_text(hidden, src.inexact, Cut::Head) {
         out.push(preview_marker(&m, width));
     }
 }
 
-/// A single edit, else the first [`PREVIEW_MAX_CHUNKS`] chunks, else a whole-file write.
+/// A single edit, else the first [`PREVIEW_MAX_CHUNKS`] chunks (separated by a decor `@@`
+/// row, as unified-diff hunks are), else a whole-file write.
 fn preview_edit_input(
     obj: &serde_json::Map<String, Value>,
     width: usize,
@@ -803,10 +867,21 @@ fn preview_edit_input(
         .find_map(|k| obj.get(*k).and_then(Value::as_array))
         .filter(|c| !c.is_empty());
     if let Some(chunks) = chunks {
+        let mut rendered_any = false;
         for chunk in chunks.iter().take(PREVIEW_MAX_CHUNKS) {
-            if let Some(c) = chunk.as_object() {
-                preview_edit(c, width, out);
+            let Some(c) = chunk.as_object() else {
+                continue;
+            };
+            let mut groups = Vec::new();
+            preview_edit(c, width, &mut groups);
+            if groups.is_empty() {
+                continue;
             }
+            if rendered_any {
+                out.push(preview_marker("@@", width));
+            }
+            rendered_any = true;
+            out.extend(groups);
         }
         if chunks.len() > PREVIEW_MAX_CHUNKS {
             let more = chunks.len() - PREVIEW_MAX_CHUNKS;
@@ -829,25 +904,22 @@ fn edit_preview(name: &str, input: &Value, width: usize) -> Vec<Row> {
         preview_edit_input(obj, width, &mut groups);
     }
 
-    // Overall cap, counted in rows; the marker counts source lines not fully shown.
+    // Overall cap, counted in rows; the marker counts hidden source lines and split rows
+    // (decor rows cut by it are not counted).
     let total: usize = groups.iter().map(|g| g.rows.len()).sum();
     if total <= PREVIEW_MAX_ROWS {
         return groups.into_iter().flat_map(|g| g.rows).collect();
     }
     let mut rows = Vec::new();
-    let mut hidden = 0;
+    let mut hidden = Hidden::default();
     for g in groups {
         let room = PREVIEW_MAX_ROWS.saturating_sub(rows.len());
-        if g.rows.len() > room && !g.decor {
-            hidden += 1;
+        if !g.decor {
+            hidden.add_group(g.rows.len(), room.min(g.rows.len()));
         }
         rows.extend(g.rows.into_iter().take(room));
     }
-    let text = if hidden > 0 {
-        format!("… +{}", plural(hidden, "more line", "more lines"))
-    } else {
-        "… more".to_string()
-    };
+    let text = marker_text(hidden, false, Cut::Head).unwrap_or_else(|| "… more".to_string());
     rows.push(marker_row(None, PREVIEW_INDENT, &text, width));
     rows
 }
@@ -876,7 +948,7 @@ fn format_usage(usage: &TurnUsage) -> String {
     let total = usage
         .total_tokens
         .or(match (usage.input_tokens, usage.output_tokens) {
-            (Some(i), Some(o)) => Some(i + o),
+            (Some(i), Some(o)) => Some(i.saturating_add(o)),
             _ => None,
         });
     let parts: Vec<String> = [

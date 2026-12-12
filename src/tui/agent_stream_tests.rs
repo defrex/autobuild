@@ -135,6 +135,7 @@ fn edit_previews_cover_claude_agy_and_codex_shapes() {
         vec![
             "    - x",
             "    + y",
+            "    @@",
             "    - p",
             "    + q",
             "    … +2 more edits"
@@ -241,8 +242,11 @@ fn edit_previews_cap_each_side_and_the_whole_preview() {
         "MultiEdit",
         json!({"edits": [chunk.clone(), chunk.clone(), chunk]}),
     );
+    // Chunk 1 is 12 rows and the `@@` separator a 13th, so chunk 2 keeps `o0..o2`: `o3` and
+    // `n0..n5` are hidden (side markers are decor, not counted).
     assert_eq!(rows.len(), PREVIEW_MAX_ROWS + 1);
-    assert_eq!(rows[PREVIEW_MAX_ROWS], "    … +6 more lines");
+    assert_eq!(rows[12], "    @@");
+    assert_eq!(rows[PREVIEW_MAX_ROWS], "    … +7 more lines");
     // Markers are decor (never copied).
     let ll = render(
         &[call("Write", "c", json!({"content": lines("w", 20)}))],
@@ -498,7 +502,18 @@ fn tail_caps_keep_a_tagged_decor_marker_and_a_hard_first_row() {
         .join(" ");
     let ll = render(&[text(&words)], 40);
     assert_eq!(ll.lines.len(), TEXT_TAIL_ROWS + 1);
-    assert_eq!(texts(&ll)[0], "[text] … 1 earlier line");
+    // The marker counts the split line's hidden rows, not one hidden line.
+    let all_rows = wrap_rows(
+        vec![Span::raw("[text] "), Span::raw(words.clone())],
+        0,
+        7,
+        40,
+    )
+    .len();
+    assert_eq!(
+        texts(&ll)[0],
+        format!("[text] … {} earlier rows", all_rows - TEXT_TAIL_ROWS)
+    );
     assert!(ll.meta[0].decor);
     assert_eq!(ll.meta[1].join, RowJoin::Hard);
     assert_eq!(&*ll.meta[1].sep, "");
@@ -595,4 +610,193 @@ fn rows_carry_their_event_block_ids() {
     assert_eq!(ll.meta[0].block, BlockKey::Event(3, 41).id());
     assert_eq!(ll.meta[1].block, BlockKey::Event(3, 42).id());
     assert_eq!(ll.meta[2].block, BlockKey::Event(3, 42).id());
+}
+
+#[test]
+fn init_cleans_its_parts_and_omits_an_unknown_model() {
+    let init = |runner: &str, model: Option<&str>| TurnStreamEvent::Init {
+        runner: runner.to_string(),
+        session_id: None,
+        model: model.map(str::to_string),
+    };
+    // Codex's `thread.started` carries no model.
+    assert_eq!(
+        texts(&render(&[init("codex", None)], 80)),
+        vec!["[init] runner=codex"]
+    );
+    assert_eq!(
+        texts(&render(&[init("codex", Some("  "))], 80)),
+        vec!["[init] runner=codex"]
+    );
+    assert_eq!(
+        texts(&render(&[init("codex", Some("gpt-6"))], 80)),
+        vec!["[init] runner=codex model=gpt-6"]
+    );
+    // ANSI, control characters and later lines never reach the header.
+    let rows = texts(&render(
+        &[init("\x1b[31mcodex\nzzz", Some("gpt\tx\x07"))],
+        80,
+    ));
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].starts_with("[init] runner=codex model=gpt"),
+        "{rows:?}"
+    );
+    assert!(!rows[0].contains(['\x1b', '\x07', '\n', '\t']), "{rows:?}");
+    assert!(!rows[0].contains("zzz"), "{rows:?}");
+}
+
+#[test]
+fn final_usage_total_saturates_instead_of_overflowing() {
+    let usage = TurnStreamEvent::Usage {
+        usage: TurnUsage {
+            input_tokens: Some(i64::MAX),
+            output_tokens: Some(1),
+            ..Default::default()
+        },
+        final_total: true,
+        message_id: None,
+    };
+    let rows = texts(&render(&[usage], 200));
+    assert_eq!(
+        rows,
+        vec![format!("[usage] in={} out=1 total={}", i64::MAX, i64::MAX)]
+    );
+}
+
+/// `n` space-separated words `{prefix}0 ..`, one source line.
+fn words(prefix: &str, n: usize) -> String {
+    (0..n)
+        .map(|i| format!("{prefix}{i}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `n` copies of the 2-cell word `w`, one source line.
+fn repeat_word(w: &str, n: usize) -> String {
+    vec![w; n].join(" ")
+}
+
+#[test]
+fn tail_markers_count_hidden_lines_and_split_rows_separately() {
+    // Width 40 behind the 9-cell `[stderr] ` hang leaves 31 cells: ten 2-cell words per row,
+    // so a 30-word line is exactly 3 rows.
+    let stderr = |text: String| TurnStreamEvent::Stderr { text };
+    let src = ["aa", "bb", "cc", "dd", "ee"]
+        .map(|w| repeat_word(w, 30))
+        .join("\n");
+    let ll = render(&[stderr(src)], 40);
+    let rows = texts(&ll);
+    // 15 rows, 8 kept: `aa` and `bb` are hidden whole, and one row of `cc` is cut.
+    assert_eq!(rows.len(), STDERR_TAIL_ROWS + 1, "{rows:?}");
+    assert_eq!(rows[0], "[stderr] … 2 earlier lines (+1 row)");
+    assert!(ll.meta[0].decor);
+    assert_eq!(rows[1], format!("         {}", repeat_word("cc", 10)));
+    assert_eq!(rows[3], format!("         {}", repeat_word("dd", 10)));
+
+    // Rows only, singular: a 9-row line loses its first row.
+    let ll = render(&[stderr(repeat_word("xx", 90))], 40);
+    assert_eq!(texts(&ll)[0], "[stderr] … 1 earlier row");
+    // Rows only, plural.
+    let ll = render(&[stderr(repeat_word("xx", 100))], 40);
+    assert_eq!(texts(&ll)[0], "[stderr] … 2 earlier rows");
+
+    // Lines only, singular, and the line-only form is unchanged.
+    let src = (0..9)
+        .map(|i| format!("l{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        texts(&render(&[stderr(src)], 40))[0],
+        "[stderr] … 1 earlier line"
+    );
+}
+
+#[test]
+fn head_markers_count_hidden_lines_and_split_rows_separately() {
+    // Width 40 behind the 4-cell body gutter leaves 36 cells: twelve 2-cell words per row, so
+    // a 36-word line is exactly 3 rows.
+    let ok = |output: String| result(Some("run"), None, &output, false);
+    let long = repeat_word("ww", 36);
+    let src = format!("a\nb\nc\n{long}\ne\nf");
+    let rows = texts(&render(&[ok(src)], 40));
+    // `a b c` and the first row of the long line fill the 4-row cap.
+    assert_eq!(
+        rows,
+        vec![
+            "[ok] run".to_string(),
+            "    a".to_string(),
+            "    b".to_string(),
+            "    c".to_string(),
+            format!("    {}", repeat_word("ww", 12)),
+            "    … +2 more lines (+2 rows)".to_string(),
+        ]
+    );
+    // Rows only: one 6-row line keeps 4.
+    let rows = texts(&render(&[ok(repeat_word("ww", 72))], 40));
+    assert_eq!(rows.len(), 1 + OK_OUTPUT_HEAD_ROWS + 1);
+    assert_eq!(rows.last().unwrap(), "    … +2 more rows");
+    // Singular row: one 5-row line keeps 4.
+    let rows = texts(&render(&[ok(repeat_word("ww", 60))], 40));
+    assert_eq!(rows.last().unwrap(), "    … +1 more row");
+}
+
+#[test]
+fn edit_preview_overall_cap_counts_a_split_line_in_rows() {
+    let lines = |prefix: &str, n: usize| {
+        (0..n)
+            .map(|i| format!("{prefix}{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // Chunk 1 is 12 rows and `@@` the 13th. Chunk 2's 3-row old line is split by the overall
+    // cap after 2 rows (at width 30, a preview row holds 24 cells: `wN wN wN wN wN wN`, so 18
+    // words are 3 rows), and its new side is hidden whole.
+    let chunk1 = json!({"old_string": lines("o", 5), "new_string": lines("n", 7)});
+    let chunk2 = json!({"old_string": format!("a\n{}", words("w", 18)), "new_string": "z"});
+    let ll = render(
+        &[call("MultiEdit", "m", json!({"edits": [chunk1, chunk2]}))],
+        30,
+    );
+    let rows = texts(&ll)[1..].to_vec();
+    assert_eq!(rows.len(), PREVIEW_MAX_ROWS + 1, "{rows:?}");
+    assert_eq!(rows[12], "    @@");
+    assert_eq!(rows[13], "    - a");
+    assert_eq!(rows[PREVIEW_MAX_ROWS], "    … +1 more line (+1 row)");
+}
+
+#[test]
+fn chunk_separators_are_decor_and_only_sit_between_rendered_chunks() {
+    let ll = render(
+        &[call(
+            "MultiEdit",
+            "m",
+            json!({"edits": [
+                {"old_string": "a", "new_string": "b"},
+                {"old_string": "c", "new_string": "d"}
+            ]}),
+        )],
+        80,
+    );
+    let rows = texts(&ll);
+    assert_eq!(
+        rows[1..],
+        ["    - a", "    + b", "    @@", "    - c", "    + d"]
+    );
+    assert!(ll.meta[3].decor);
+    assert!(!copy_all(&ll).contains("@@"), "{:?}", copy_all(&ll));
+
+    // An invalid or empty chunk renders nothing, and gets no separator before or after it.
+    let ok = json!({"old_string": "a", "new_string": "b"});
+    for edits in [
+        json!(["not an object", ok.clone()]),
+        json!([{}, ok.clone()]),
+        json!([ok.clone(), {"file_path": "x"}]),
+        json!([ok.clone(), 7]),
+    ] {
+        assert_eq!(
+            preview("MultiEdit", json!({ "edits": edits })),
+            vec!["    - a", "    + b"]
+        );
+    }
 }
