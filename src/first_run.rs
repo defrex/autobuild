@@ -122,6 +122,15 @@ mod tests {
                 LayoutBasis::SharedRepair {
                     indicators: vec![".agents/skills/ab-guide".into()],
                 },
+                false,
+                UpGate::SharedRepair {
+                    indicators: vec![".agents/skills/ab-guide".into()],
+                },
+            ),
+            (
+                LayoutBasis::SharedRepair {
+                    indicators: vec![".agents/skills/ab-guide".into()],
+                },
                 true,
                 UpGate::SharedRepair {
                     indicators: vec![".agents/skills/ab-guide".into()],

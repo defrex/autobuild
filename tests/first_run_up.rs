@@ -13,6 +13,7 @@
 mod support;
 
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
@@ -271,25 +272,47 @@ esac
     }
 }
 
-/// `ab <args>` in the background without a terminal (stdout / stderr to files).
+/// `ab <args>` in the background without a terminal (stdout / stderr to files), in its own
+/// process group. `Drop` kills the group if `ab` is still running (a panicking test).
 struct Background {
     child: Child,
+    /// The child has been waited on; its pid (and so the process-group id) may be reused.
+    reaped: bool,
     out: PathBuf,
     err: PathBuf,
+    _dir: TempDir,
 }
 
 impl Background {
     fn spawn(env: &Env, args: &[&str]) -> Self {
-        let dir = TempDir::new().unwrap().keep();
-        let (out, err) = (dir.join("stdout"), dir.join("stderr"));
+        let dir = TempDir::new().unwrap();
+        let (out, err) = (dir.path().join("stdout"), dir.path().join("stderr"));
         let child = env
             .command(args)
             .stdin(Stdio::null())
             .stdout(fs::File::create(&out).unwrap())
             .stderr(fs::File::create(&err).unwrap())
+            .process_group(0)
             .spawn()
             .expect("spawn ab");
-        Self { child, out, err }
+        Self {
+            child,
+            reaped: false,
+            out,
+            err,
+            _dir: dir,
+        }
+    }
+
+    /// `SIGKILL`s `ab`'s process group and reaps it, unless it was already reaped.
+    fn kill_group(&mut self) {
+        if self.reaped {
+            return;
+        }
+        // SAFETY: plain kill(2) on the process group our unreaped child leads.
+        unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+        let _ = self.child.wait();
+        self.reaped = true;
     }
 
     fn stderr(&self) -> String {
@@ -305,6 +328,7 @@ impl Background {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !self.stderr().contains("[ab up] supervising") {
             if let Some(status) = self.child.try_wait().unwrap() {
+                self.reaped = true;
                 panic!(
                     "`ab up` exited ({status}) before supervising; stdout:\n{}\nstderr:\n{}",
                     self.stdout(),
@@ -312,7 +336,7 @@ impl Background {
                 );
             }
             if Instant::now() > deadline {
-                let _ = self.child.kill();
+                self.kill_group();
                 panic!("`ab up` never supervised; stderr:\n{}", self.stderr());
             }
             thread::sleep(Duration::from_millis(20));
@@ -320,7 +344,14 @@ impl Background {
         // SAFETY: plain kill(2) on our own child's pid.
         unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
         let status = self.child.wait().unwrap();
+        self.reaped = true;
         (status, self.stdout(), self.stderr())
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.kill_group();
     }
 }
 

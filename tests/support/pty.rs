@@ -52,9 +52,14 @@ pub struct PtyRun {
     pub output: String,
 }
 
-/// A child running on a pty.
+/// A child running on a pty, in its own session (and so its own process group).
+///
+/// Timeouts and `Drop` kill the whole process group, not just the direct child, so a panicking
+/// test never orphans the child's descendants (e.g. a stub agent parked in a sleep loop).
 pub struct PtyChild {
     child: Child,
+    /// The child has been waited on; its pid (and so the process-group id) may be reused.
+    reaped: bool,
     buf: Arc<Mutex<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
 }
@@ -98,9 +103,30 @@ impl PtyChild {
         });
         Self {
             child,
+            reaped: false,
             buf,
             reader: Some(reader),
         }
+    }
+
+    /// `try_wait` that records a reaped child.
+    fn try_wait(&mut self) -> Option<ExitStatus> {
+        let status = self.child.try_wait().unwrap();
+        self.reaped |= status.is_some();
+        status
+    }
+
+    /// `SIGKILL`s the child's whole process group and reaps the child, unless it was already
+    /// reaped. The group id is the child's pid (`setsid` in `spawn`), and it cannot have been
+    /// reused while the child is unreaped.
+    fn kill_group(&mut self) {
+        if self.reaped {
+            return;
+        }
+        // SAFETY: plain kill(2) on the process group our unreaped child leads.
+        unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+        let _ = self.child.wait();
+        self.reaped = true;
     }
 
     pub fn pid(&self) -> u32 {
@@ -131,7 +157,7 @@ impl PtyChild {
             if cond(self) {
                 return;
             }
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = self.try_wait() {
                 // One last look: the condition may have become true just before the exit.
                 if cond(self) {
                     return;
@@ -143,7 +169,7 @@ impl PtyChild {
                 );
             }
             if Instant::now() > deadline {
-                let _ = self.child.kill();
+                self.kill_group();
                 panic!("timed out waiting for {what}; output:\n{}", self.output());
             }
             thread::sleep(Duration::from_millis(20));
@@ -155,11 +181,11 @@ impl PtyChild {
     pub fn wait(mut self, timeout: Duration) -> PtyRun {
         let deadline = Instant::now() + timeout;
         let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = self.try_wait() {
                 break status;
             }
             if Instant::now() > deadline {
-                let _ = self.child.kill();
+                self.kill_group();
                 panic!("child did not exit on the pty; output:\n{}", self.output());
             }
             thread::sleep(Duration::from_millis(20));
@@ -178,6 +204,12 @@ impl PtyChild {
             status,
             output: self.output(),
         }
+    }
+}
+
+impl Drop for PtyChild {
+    fn drop(&mut self) {
+        self.kill_group();
     }
 }
 
