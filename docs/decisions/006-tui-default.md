@@ -46,3 +46,20 @@ The Terminal UI is the **sole** interface for the initial Autobuild 2.0 release.
 - **Config:** `[ui]` is just `tui = true`. Legacy `[ui].web`, `[ui].host`, `[ui].port`, and `[ui].enabled` keys are **accepted with any value and ignored**, each emitting a non-fatal warning that the Web UI is not included in Autobuild 2.0, so existing `autobuild.toml` files keep working.
 - **Unchanged:** the real-Board fixture harness (`ab ui --fixture`) and headless frame dumps (`--dump-frame`), file-backed live turn transcripts, and the shared Board primitives (`change_snapshot`, `list_channel_unreads`, `list_build_telemetry`, read cursors, Verify Receipts) that a future Web UI will build on.
 - **Future:** A Web UI with the same semantics (Ticket Overview, Slack-like Channels, live turn streaming, message-first control over a local API) is deferred to a later release; see [`../design/interface.md`](../design/interface.md) §5. ADR 005 and `src/web.rs` at `37816ae4` are the historical reference.
+
+## Amendment 2026-12-15 — macOS launcher
+
+Product: A locally built Autobuild.app embeds Ghostty and runs the bundled
+`ab ui` in a directory chosen through AppKit. The picker belongs in the host
+because Dock launches have no project context. Each window gets its own PTY
+and working directory. This keeps repository resolution, board access and all
+interaction in the existing TUI. The app neither owns a supervisor nor requires
+a separate Ghostty installation. Pin the embedding library and header together
+because the embedding API changes between releases.
+
+## Amendment 2026-12-15 — Linux launcher
+
+Product: On Linux, package Ghostty's GTK runtime with the Autobuild binaries
+and give each launch its own process and desktop application ID. This reuses
+Ghostty's Wayland and X11 support without porting the AppKit host or adding
+desktop dependencies to the Rust CLI. Zenity supplies the GTK folder picker.
