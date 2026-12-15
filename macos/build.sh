@@ -31,7 +31,7 @@ version=$(target/release/ab --version | awk '{print $NF}')
 plutil -insert CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -insert CFBundleVersion -string "${version%%-*}" "$app/Contents/Info.plist"
 cp target/release/{ab,ab-forge-github,ab-tickets-github,ab-tickets-linear} "$bin/"
-cp macos/launch.sh LICENSE "$resources/"
+cp macos/launch.sh macos/Autobuild.icns LICENSE "$resources/"
 cp "$ghostty/LICENSE" "$resources/Ghostty-LICENSE"
 cp -R "$ghostty"/zig-out/share/{ghostty,terminfo} "$resources/"
 

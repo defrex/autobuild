@@ -4,6 +4,7 @@
     <key>CFBundleIdentifier</key><string>run.autobuild.desktop</string>
     <key>CFBundleName</key><string>Autobuild</string>
     <key>CFBundleExecutable</key><string>Autobuild</string>
+    <key>CFBundleIconFile</key><string>Autobuild.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
