@@ -1,6 +1,8 @@
 import { buildFiles } from './build'
 
 const TYPES: Record<string, string> = {
+  'favicon.svg': 'image/svg+xml',
+  'favicon.ico': 'image/x-icon',
   'site.css': 'text/css; charset=utf-8',
   'home.css': 'text/css; charset=utf-8',
   'site.js': 'text/javascript; charset=utf-8',

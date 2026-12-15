@@ -23,6 +23,8 @@ describe('static site', () => {
     expect((await readdir(dir)).sort()).toEqual([
       'assets',
       'docs',
+      'favicon.ico',
+      'favicon.svg',
       'home.css',
       'index.html',
       'og.png',
@@ -42,7 +44,7 @@ describe('static site', () => {
 
   test('every image, stylesheet and script the page names is a built file', async () => {
     const { 'index.html': html } = defaultFiles
-    const local = [...html.matchAll(/(?:src|srcset|href)="\/([^"/][^"]*\.(?:png|css|js))"/g)].map(
+    const local = [...html.matchAll(/(?:src|srcset|href)="\/([^"/][^"]*\.(?:png|css|js|ico|svg))"/g)].map(
       (m) => m[1] as string,
     )
     expect(local.length).toBeGreaterThanOrEqual(9)

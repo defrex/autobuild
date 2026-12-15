@@ -10,6 +10,8 @@ export const DEFAULT_OUT = join(SRC, '..', 'dist')
 export interface SiteFiles {
   [path: `${string}.html`]: string
   'index.html': string
+  'favicon.svg': string
+  'favicon.ico': Uint8Array<ArrayBuffer>
   /** The docs stylesheet. */
   'site.css': string
   /** The landing page stylesheet. */
@@ -47,6 +49,8 @@ export async function buildFiles(docsRoot?: string): Promise<SiteFiles> {
   return {
     ...Object.fromEntries(pages.map((page) => [page.file, renderDocsPage(page, pages)])),
     'index.html': renderPage(),
+    'favicon.svg': await Bun.file(join(SRC, 'favicon.svg')).text(),
+    'favicon.ico': await bytes(join(SRC, 'favicon.ico')),
     'site.css': await Bun.file(join(SRC, 'styles.css')).text(),
     'home.css': await Bun.file(join(SRC, 'home.css')).text(),
     'site.js': await (output as Bun.BuildArtifact).text(),
