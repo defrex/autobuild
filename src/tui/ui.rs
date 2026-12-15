@@ -476,7 +476,7 @@ fn draw_bottom_border_items(
 
     let mut chosen_scroll = scroll_suffix.as_deref();
     if total_width(&chosen_hints, chosen_scroll) > available {
-        // First drop non-badge hints (e.g. "PgUp/PgDn scroll", "↑/↓ scroll", "↑/↓ select").
+        // First drop non-badge hints (e.g. "↑/↓ scroll", "↑/↓ select").
         chosen_hints.retain(|h| track_badge == Some(*h));
         if total_width(&chosen_hints, chosen_scroll) > available {
             // Next keep just the scroll indicator if present, else just the tracked badge.
@@ -1408,7 +1408,7 @@ fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         }
         put_border_cell(frame, div_x, bottom_y, "┴", outer_border_style);
 
-        let chat_metrics = render_general_feed_column(
+        render_general_feed_column(
             frame,
             feed_col,
             app,
@@ -1419,21 +1419,18 @@ fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
             internal_div_style,
         );
         let pinned_metrics = render_general_pinned_content(frame, pinned_col, app, hits, true);
-
-        let mut hints: Vec<&str> = Vec::new();
-        if section_focused && (chat_metrics.max_scroll > 0 || pinned_metrics.max_scroll > 0) {
-            hints.push("PgUp/PgDn scroll");
+        if pinned_metrics.lines_below > 0 {
+            draw_bottom_border_items(
+                frame,
+                bottom_y,
+                pinned_col.x,
+                pinned_col.width,
+                pinned_col.x,
+                &[],
+                None,
+                pinned_metrics.lines_below,
+            );
         }
-        draw_bottom_border_items(
-            frame,
-            bottom_y,
-            pinned_col.x,
-            pinned_col.width,
-            pinned_col.x,
-            &hints,
-            None,
-            pinned_metrics.lines_below,
-        );
     } else {
         let pinned_w = inner.width.saturating_sub(2) as usize;
         let pinned_rows = prewrap_rows(build_general_pinned_lines(app, true, pinned_w), pinned_w)
@@ -1471,7 +1468,7 @@ fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
                 pinned_metrics.lines_below,
             );
         }
-        let chat_metrics = render_general_feed_column(
+        render_general_feed_column(
             frame,
             feed_area,
             app,
@@ -1481,18 +1478,6 @@ fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
             right_border_x,
             outer_border_style,
         );
-        if section_focused && (chat_metrics.max_scroll > 0 || pinned_metrics.max_scroll > 0) {
-            draw_bottom_border_items(
-                frame,
-                bottom_y,
-                area.x.saturating_add(1),
-                area.width.saturating_sub(2),
-                area.x.saturating_add(1),
-                &["PgUp/PgDn scroll"],
-                None,
-                0,
-            );
-        }
     }
 }
 
@@ -1506,7 +1491,7 @@ fn render_general_feed_column(
     left_junction_style: Style,
     right_border_x: u16,
     right_junction_style: Style,
-) -> ScrollRenderMetrics {
+) {
     let input_h = compute_director_input_height(app, area);
     let chat_split = Layout::default()
         .direction(Direction::Vertical)
@@ -1525,7 +1510,6 @@ fn render_general_feed_column(
         right_junction_style,
         metrics.lines_below,
     );
-    metrics
 }
 
 fn render_general_pinned_content(
@@ -3004,7 +2988,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     }
                     put_border_cell(frame, div_x, bottom_y, "┴", outer_border_style);
 
-                    let msg_metrics = render_feed_channel_column(
+                    render_feed_channel_column(
                         frame,
                         feed_col,
                         app,
@@ -3025,18 +3009,13 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                         pinned_text,
                     );
 
-                    let mut hint_parts: Vec<&str> = Vec::new();
-                    if focused && (msg_metrics.max_scroll > 0 || pinned_metrics.max_scroll > 0) {
-                        hint_parts.push("PgUp/PgDn scroll");
-                    }
-                    hint_parts.extend(receipt_badge);
                     hits.receipt_toggle = draw_bottom_border_items(
                         frame,
                         bottom_y,
                         pinned_col.x,
                         pinned_col.width,
                         pinned_col.x,
-                        &hint_parts,
+                        receipt_badge.as_slice(),
                         receipt_badge,
                         pinned_metrics.lines_below,
                     )
@@ -3095,7 +3074,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                             pinned_metrics.lines_below,
                         );
                     }
-                    let msg_metrics = render_feed_channel_column(
+                    render_feed_channel_column(
                         frame,
                         feed_area,
                         app,
@@ -3108,24 +3087,19 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                         outer_border_style,
                     );
 
-                    let mut hint_parts: Vec<&str> = Vec::new();
-                    if focused && (msg_metrics.max_scroll > 0 || pinned_metrics.max_scroll > 0) {
-                        hint_parts.push("PgUp/PgDn scroll");
-                    }
-                    hint_parts.extend(receipt_badge);
                     hits.receipt_toggle = draw_bottom_border_items(
                         frame,
                         bottom_y,
                         area.x.saturating_add(1),
                         area.width.saturating_sub(2),
                         area.x.saturating_add(1),
-                        &hint_parts,
+                        receipt_badge.as_slice(),
                         receipt_badge,
                         0,
                     )
                     .map(|r| (r, cid.clone()));
                 } else {
-                    let msg_metrics = render_feed_channel_column(
+                    render_feed_channel_column(
                         frame,
                         content_area,
                         app,
@@ -3138,18 +3112,13 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                         outer_border_style,
                     );
 
-                    let mut hint_parts: Vec<&str> = Vec::new();
-                    if focused && msg_metrics.max_scroll > 0 {
-                        hint_parts.push("PgUp/PgDn scroll");
-                    }
-                    hint_parts.extend(receipt_badge);
                     hits.receipt_toggle = draw_bottom_border_items(
                         frame,
                         bottom_y,
                         area.x.saturating_add(1),
                         area.width.saturating_sub(2),
                         area.x.saturating_add(1),
-                        &hint_parts,
+                        receipt_badge.as_slice(),
                         receipt_badge,
                         0,
                     )
@@ -3538,7 +3507,7 @@ fn render_feed_channel_column(
     left_junction_style: Style,
     right_border_x: u16,
     right_junction_style: Style,
-) -> ScrollRenderMetrics {
+) {
     let composer = app.active_feed_composer();
     // Records whose draft the chip/cursor regions below belong to (see `HitRegions`).
     hits.composer_owner = match &app.selected_feed {
@@ -3616,7 +3585,6 @@ fn render_feed_channel_column(
         right_junction_style,
         metrics.lines_below,
     );
-    metrics
 }
 
 /// The Channels-tab `Pinned` pane's lines at `width`: the briefing for `#general`, else a
@@ -8661,7 +8629,7 @@ mod tests {
         let (text, _, _) = badge_of(&app);
         assert_eq!(text, "v receipt");
 
-        // Channel composer focused: `^R receipt`; with a scroll hint before it too.
+        // Channel composer focused: `^R receipt`; still the only hint once the feed scrolls.
         app.channels_focus = ChannelsFocus::View;
         assert!(app.is_feed_channel_composer_active());
         let (text, _, _) = badge_of(&app);
@@ -8673,7 +8641,8 @@ mod tests {
         assert_eq!(text, "^R receipt");
         let (buf, _, _) = render_with_hits(&app, 120, 32);
         let row: String = cells_text(&buf, Rect::new(0, r.y, 120, 1));
-        assert!(row.contains("PgUp/PgDn scroll · ^R receipt"), "{row}");
+        assert!(row.contains(" ^R receipt "), "{row}");
+        assert!(!row.contains("PgUp/PgDn"), "{row}");
 
         // Clicking the badge opens the receipt and keeps the draft untouched.
         feed_keys(&mut app, "w,i,p");
@@ -8691,6 +8660,90 @@ mod tests {
         let (_, r, hits) = badge_of(&app);
         left_click(&mut app, (r.x - 1, r.y), &hits);
         assert!(!app.feed_receipt_view);
+    }
+
+    #[test]
+    fn general_frame_omits_pgup_pgdn_hint_but_keeps_scroll_below() {
+        let mut app = App::new(None);
+        app.tabs_focused = false;
+        app.focus = FocusPane::DirectorInput;
+        app.director_messages = (0..25)
+            .map(|i| make_message(&format!("message number {i}")))
+            .collect();
+        let briefing: Vec<String> = (0..40).map(|i| format!("- item {i}")).collect();
+        app.director_briefing = Some(briefing.join("\n"));
+
+        // Side-by-side (>= SIDE_BY_SIDE_MIN_WIDTH): `↓ N lines` stays on the Pinned bottom border.
+        let (buf, hits, _) = render_with_hits(&app, 120, 32);
+        let txt = buffer_to_string(&buf);
+        assert!(hits.director_chat_max_scroll > 0, "{txt}");
+        assert!(hits.briefing_max_scroll > 0, "{txt}");
+        assert!(!txt.contains("PgUp/PgDn"), "{txt}");
+        let (_, y) = find_substring_pos(&buf, "↓ ").expect("Pinned scroll-below indicator");
+        let row = row_text(&buf, y);
+        assert!(row.contains(" line"), "{row}");
+        assert!(
+            row.trim_end().ends_with('┘'),
+            "not the bottom border: {row}"
+        );
+
+        // Stacked (< SIDE_BY_SIDE_MIN_WIDTH): no hint on the bottom border either.
+        let (buf, hits, _) = render_with_hits(&app, 80, 32);
+        let txt = buffer_to_string(&buf);
+        assert!(hits.director_chat_max_scroll > 0, "{txt}");
+        assert!(hits.briefing_max_scroll > 0, "{txt}");
+        assert!(!txt.contains("PgUp/PgDn"), "{txt}");
+        assert!(txt.contains("↓ "), "{txt}");
+    }
+
+    #[test]
+    fn channel_frames_omit_pgup_pgdn_hint_and_keep_receipt_badge_clicks() {
+        let mut app = two_channel_feeds_app();
+        with_receipt(&mut app, "build-a");
+        app.channels_focus = ChannelsFocus::View;
+        app.loaded_channel_messages = (0..25)
+            .map(|i| make_message(&format!("message {i}")))
+            .collect();
+        let pinned: Vec<String> = (0..40).map(|i| format!("- pinned item {i}")).collect();
+        let pinned = pinned.join("\n");
+
+        // (label, terminal width, pinned summary)
+        let cases = [
+            ("side-by-side", 120u16, Some(pinned.clone())),
+            ("stacked", 80, Some(pinned.clone())),
+            ("feed-only", 120, None),
+        ];
+        for (label, width, pinned_summary) in cases {
+            let has_pinned = pinned_summary.is_some();
+            app.loaded_channel_pinned_summary = pinned_summary;
+            app.feed_pinned_scroll = 0;
+            let (buf, hits, _) = render_with_hits(&app, width, 32);
+            let txt = buffer_to_string(&buf);
+            let view = hits.modal_view.expect("feed view rect");
+            match label {
+                "side-by-side" => assert!(view.width >= FEED_SIDE_BY_SIDE_MIN_WIDTH, "{label}"),
+                "stacked" => assert!(view.width < FEED_SIDE_BY_SIDE_MIN_WIDTH, "{label}"),
+                _ => {}
+            }
+            assert!(hits.modal_view_max_scroll > 0, "{label}:\n{txt}");
+            if has_pinned {
+                assert!(hits.modal_pinned_max_scroll > 0, "{label}:\n{txt}");
+            }
+            assert!(!txt.contains("PgUp/PgDn"), "{label}:\n{txt}");
+
+            let (r, cid) = hits.receipt_toggle.clone().expect("badge region");
+            assert_eq!(cid, "build-a", "{label}");
+            assert_eq!(cells_text(&buf, r), "^R receipt", "{label}");
+            if label == "side-by-side" {
+                let row = row_text(&buf, r.y);
+                assert!(row.contains("^R receipt · ↓ "), "{label}: {row}");
+            }
+
+            left_click(&mut app, (r.x, r.y), &hits);
+            assert!(app.feed_receipt_view, "{label}: badge click opens receipt");
+            app.feed_receipt_view = false;
+            assert!(app.is_feed_channel_composer_active(), "{label}");
+        }
     }
 
     #[test]
