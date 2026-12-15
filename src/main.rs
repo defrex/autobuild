@@ -29,6 +29,7 @@ use autobuild::service::{
     BuildStartOptions, InboxChannel, InboxResponse, Service, TicketExportReport,
     TicketImportOptions, TicketImportReport, WaitResponse, parse_duration_seconds,
 };
+use autobuild::supervisor::lifecycle::{SupervisorBusy, supervisor_lease_live};
 use autobuild::supervisor::{
     DEFAULT_LOG_BUFFER_CAPACITY, ExitAction, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
 };
@@ -1171,8 +1172,43 @@ fn prepare_up(cwd: &Path, json: bool) -> Result<()> {
     setup_complete(&root)
 }
 
+fn run_attached(svc: &Service, shutdown: Option<Arc<AtomicBool>>) -> Result<()> {
+    svc.open_board()?;
+    svc.seed_display_timezone()?;
+    let mut opts = TuiOptions::standalone(svc.repo_root.clone(), None);
+    opts.external_shutdown = shutdown;
+    opts.update_checker = UpdateChecker::start(&svc.layout, &svc.config.updates);
+    run_live(opts).map(|_| ())
+}
+
 fn main() -> Result<()> {
-    let cli = parse_cli();
+    let mut cli = parse_cli();
+    if let Commands::Up {
+        choose: Some(direct),
+        tui,
+        ..
+    } = &mut cli.command
+    {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            bail!("--choose requires an interactive terminal");
+        }
+        let Some(folder) = autobuild::tui::chooser::select(direct.take())? else {
+            return Ok(());
+        };
+        std::env::set_current_dir(&folder)?;
+        *tui = true;
+        // Attach before first-run setup. The lease acquisition below remains authoritative
+        // when another launch starts between this read and supervisor startup.
+        let root = autobuild::git::resolve_main_repo_root(&folder)?;
+        let db = autobuild::config::board_db_path(&root);
+        if db.is_file()
+            && autobuild::board::read_supervisor_lease(&db)?
+                .as_ref()
+                .is_some_and(supervisor_lease_live)
+        {
+            return run_attached(&Service::from_env(&folder)?, None);
+        }
+    }
     let cwd = std::env::current_dir()?;
 
     if matches!(cli.command, Commands::Up { .. }) {
@@ -1327,9 +1363,20 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
 
         Commands::Init { .. } => unreachable!("Commands::Init handled before Service::from_env"),
 
-        Commands::Up { tui, no_tui, no_ui } => {
+        Commands::Up {
+            tui,
+            no_tui,
+            no_ui,
+            choose,
+        } => {
+            let desktop = choose.is_some();
             // Before anything can replace the binary on disk (ADR 021 §4).
-            let launch = autobuild::restart::LaunchContext::capture();
+            let mut launch = autobuild::restart::LaunchContext::capture();
+            if desktop {
+                // A restart must return to this repository without reopening the chooser.
+                launch.argv.truncate(1);
+                launch.argv.extend(["up".into(), "--choose=.".into()]);
+            }
             let probe_cmd = autobuild::restart::probe_command(&launch);
             let unsent_draft = Arc::new(AtomicBool::new(false));
             let _ = svc.open_board()?;
@@ -1416,14 +1463,25 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                             Supervisor::with_log_sink(sup_repo_root, sup_config, sup_sink)
                                 .with_layout(sup_layout)
                                 .with_restart(sup_unsent_draft, probe_cmd);
-                        sup.run_until_shutdown(shutdown)?;
+                        let result = sup.run_until_shutdown(Arc::clone(&shutdown));
+                        if desktop && result.as_ref().is_err_and(|e| e.is::<SupervisorBusy>()) {
+                            // Another window won startup. Restore the terminal before
+                            // switching this window to a standalone board session.
+                            shutdown.store(true, Ordering::SeqCst);
+                        }
+                        result?;
                         Ok(sup.exit_action())
                     },
                     || run_live(tui_opts),
                     // TerminalGuard has already dropped and restored the terminal here.
                     || eprintln!("[ab up] shutting down..."),
-                )?;
-                handle_exit(action, &launch);
+                );
+                match action {
+                    Err(err) if desktop && err.is::<SupervisorBusy>() => {
+                        return run_attached(&svc, Some(flags.user_signal));
+                    }
+                    action => handle_exit(action?, &launch),
+                }
             }
         }
 

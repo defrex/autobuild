@@ -50,16 +50,25 @@ The Terminal UI is the **sole** interface for the initial Autobuild 2.0 release.
 ## Amendment 2026-12-15 — macOS launcher
 
 Product: A locally built Autobuild.app embeds Ghostty and runs the bundled
-`ab ui` in a directory chosen through AppKit. The picker belongs in the host
-because Dock launches have no project context. Each window gets its own PTY
-and working directory. This keeps repository resolution, board access and all
-interaction in the existing TUI. The app neither owns a supervisor nor requires
-a separate Ghostty installation. Pin the embedding library and header together
-because the embedding API changes between releases.
+`ab up --choose=<folder>` in a directory chosen through AppKit. The picker
+belongs in the host because Dock launches have no project context. Each
+window gets its own PTY and working directory. Repository resolution and
+board access stay in the existing TUI. Pin the Ghostty embedding library
+and header together because the API changes between releases.
 
 ## Amendment 2026-12-15 — Linux launcher
 
-Product: On Linux, package Ghostty's GTK runtime with the Autobuild binaries
-and give each launch its own process and desktop application ID. This reuses
-Ghostty's Wayland and X11 support without porting the AppKit host or adding
-desktop dependencies to the Rust CLI. Zenity supplies the GTK folder picker.
+Product: Package Ghostty's GTK runtime with the Autobuild binaries and give
+each launch its own process and desktop application ID. This reuses Ghostty's
+Wayland and X11 support. The repository chooser runs in the same terminal as
+the board and shares its rendering and mouse support. Only **Open New…**
+invokes the system folder picker through Zenity. Folder history stays in
+user state outside the board.
+
+## Amendment 2026-12-15 — desktop supervisor ownership
+
+Product: A project selected on the desktop should be ready to process work.
+When a supervisor holds the repository lease, the window attaches to it.
+Otherwise it starts a foreground supervisor and owns shutdown, preserving
+the normal `ab up` lifecycle. Plain `ab ui` remains independent of supervisor
+startup.

@@ -25,8 +25,9 @@ replace the bundle to update its copy of Autobuild.
 Choose a Git working directory in the system picker. Selecting a subdirectory
 uses the same repository discovery as running `ab ui` there. Use **File →
 Open Folder…** (⌘O) for a second window. Cancel leaves open windows alone.
-Use ⌘W to close one window or ⌘Q to quit. To run agents, start `ab up`
-separately in the repository. The app never starts or stops the dispatcher.
+Use ⌘W to close one window or ⌘Q to quit. Each window attaches to the existing
+dispatcher or starts one with normal `ab up` setup. Closing the owner shuts
+the dispatcher down. Attached windows can close independently.
 
 ## Verification
 

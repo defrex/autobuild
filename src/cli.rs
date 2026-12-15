@@ -114,6 +114,11 @@ pub enum Commands {
 
     /// Start the local reactive supervisor daemon (with foreground TUI by default)
     Up {
+        /// Desktop TUI: choose a folder, attach to its supervisor or start one
+        #[arg(long, num_args = 0..=1, require_equals = true, value_name = "FOLDER",
+              conflicts_with_all = ["no_tui", "no_ui"])]
+        choose: Option<Option<PathBuf>>,
+
         /// Force-enable the foreground Terminal UI (fails if stdin/stdout is not a TTY)
         #[arg(long, conflicts_with = "no_tui")]
         tui: bool,
@@ -893,12 +898,21 @@ mod tests {
         // Default `ab up`
         let cli = parse_cli(&["ab", "up"]).unwrap();
         match cli.command {
-            Commands::Up { tui, no_tui, no_ui } => {
+            Commands::Up {
+                tui,
+                no_tui,
+                no_ui,
+                choose,
+            } => {
+                assert!(choose.is_none());
                 assert!(!tui && !no_tui && !no_ui);
             }
             other => panic!("unexpected command: {other:?}"),
         }
 
+        assert!(parse_cli(&["ab", "up", "--choose"]).is_ok());
+        assert!(parse_cli(&["ab", "up", "--choose=/tmp", "--no-ui"]).is_err());
+        assert!(parse_cli(&["ab", "up", "--choose", "--no-tui"]).is_err());
         assert!(parse_cli(&["ab", "up", "--tui"]).is_ok());
         assert!(parse_cli(&["ab", "up", "--no-tui"]).is_ok());
         assert!(parse_cli(&["ab", "up", "--no-ui"]).is_ok());

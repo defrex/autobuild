@@ -922,3 +922,77 @@ fn first_run_then_external_worktree_work_and_verify() {
     assert!(!wt.join(".autobuild/skills").exists());
     assert!(!wt.join("autobuild.toml").exists());
 }
+
+#[test]
+fn desktop_first_run_owns_the_supervisor_and_a_second_window_only_attaches() {
+    let env = Env::new();
+    env.stub_runners();
+    env.go();
+    let timeout = Duration::from_secs(30);
+    let mut owner = env.spawn_pty(&["up", "--choose=."], &[("STUB_MODE", "complete")]);
+    owner.wait_until("first-run setup and foreground supervisor", timeout, |c| {
+        c.output().contains("Builds") && env.supervisor_leases() == 1
+    });
+    assert!(!env.marker().exists());
+    assert!(env.root().join(PRIMARY).is_file());
+    let db = autobuild::config::board_db_path(env.root());
+    let holder = || {
+        autobuild::board::read_supervisor_lease(&db)
+            .unwrap()
+            .unwrap()
+            .holder
+    };
+    let original = holder();
+    assert_eq!(
+        autobuild::supervisor::lifecycle::SupervisorHolder::parse(&original)
+            .unwrap()
+            .pid,
+        owner.pid()
+    );
+
+    // Choose the same folder from history in an independent terminal.
+    let mut second = env.spawn_pty(&["up", "--choose"], &[]);
+    second.wait_until("repository chooser", timeout, |c| {
+        c.output().contains("Open New")
+    });
+    second.send(b"\r");
+    second.wait_until("attached board", timeout, |c| c.output().contains("Builds"));
+    second.send(b"q");
+    let run = second.wait(timeout);
+    assert_eq!(run.code, Some(0), "{}", run.output);
+    assert!(!run.output.contains("shutting down"), "{}", run.output);
+    assert_eq!(holder(), original);
+
+    owner.send(b"q");
+    let run = owner.wait(timeout);
+    assert_eq!(run.code, Some(0), "{}", run.output);
+    assert_eq!(env.supervisor_leases(), 0);
+}
+
+#[test]
+fn desktop_attaches_to_a_headless_supervisor_and_forces_a_tui_when_starting() {
+    let env = Env::new();
+    env.stub_runners();
+    env.write("autobuild.toml", &format!("{HEALTHY}\n[ui]\ntui = false\n"));
+    let timeout = Duration::from_secs(30);
+    let mut headless = env.spawn_pty(&["up", "--no-ui"], &[]);
+    headless.wait_until("headless supervisor", timeout, |_| {
+        env.supervisor_leases() == 1
+    });
+    let mut attached = env.spawn_pty(&["up", "--choose=."], &[]);
+    attached.wait_until("attached board", timeout, |c| c.output().contains("Builds"));
+    attached.send(b"q");
+    assert_eq!(attached.wait(timeout).code, Some(0));
+    assert_eq!(env.supervisor_leases(), 1);
+    headless.signal(libc::SIGTERM);
+    assert_eq!(headless.wait(timeout).code, Some(0));
+    assert_eq!(env.supervisor_leases(), 0);
+
+    let mut owner = env.spawn_pty(&["up", "--choose=."], &[]);
+    owner.wait_until("new foreground supervisor", timeout, |c| {
+        c.output().contains("Builds") && env.supervisor_leases() == 1
+    });
+    owner.send(b"q");
+    assert_eq!(owner.wait(timeout).code, Some(0));
+    assert_eq!(env.supervisor_leases(), 0);
+}

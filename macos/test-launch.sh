@@ -12,7 +12,7 @@ mkdir -p "$AUTOBUILD_FOLDER" "$(dirname "$AUTOBUILD_BINARY")"
 cat > "$AUTOBUILD_BINARY" <<'AB'
 #!/bin/bash
 set -eu
-[[ $# == 1 && $1 == ui ]]
+[[ $# == 2 && $1 == up && $2 == "--choose=$AUTOBUILD_FOLDER" ]]
 pwd -P > "$RESULT"
 AB
 chmod +x "$AUTOBUILD_BINARY"

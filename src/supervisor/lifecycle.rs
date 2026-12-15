@@ -575,6 +575,18 @@ pub fn supervisor_lease_live_with(
     )
 }
 
+/// A supervisor owns the lease. Desktop launches may attach instead of failing.
+#[derive(Debug)]
+pub struct SupervisorBusy(String);
+
+impl fmt::Display for SupervisorBusy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SupervisorBusy {}
+
 /// Result of [`acquire_supervisor_lease`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Acquired {
@@ -604,7 +616,7 @@ pub fn acquire_supervisor_lease_with(
         let (prev, cross_host) = match &observed {
             None => (None, false),
             Some(lease) => match decide_lease(ours, &lease.holder, &lease.expires_at, &probe) {
-                LeaseDecision::Refuse { reason } => bail!("{reason}"),
+                LeaseDecision::Refuse { reason } => return Err(SupervisorBusy(reason).into()),
                 LeaseDecision::TakeOver => (Some(lease.holder.clone()), false),
                 LeaseDecision::TakeOverCrossHost => (Some(lease.holder.clone()), true),
             },

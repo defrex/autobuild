@@ -4,31 +4,27 @@ unset CDPATH
 app=$(dirname "$(realpath -- "$0")")
 
 if (( $# == 0 )); then
-    folder=$(zenity --file-selection --directory --title="Autobuild — Open Repository") || {
-        status=$?
-        if (( status == 1 )); then exit 0; fi
-        exit "$status"
-    }
+    command='exec "$AUTOBUILD_BINARY" up --choose'
 elif (( $# == 1 )); then
-    folder=$1
-    if [[ $folder == - ]]; then folder=./-; fi
+    if [[ ! -d $1 ]]; then
+        echo "Cannot open folder: $1" >&2
+        exit 1
+    fi
+    export AUTOBUILD_FOLDER
+    AUTOBUILD_FOLDER=$(realpath -- "$1")
+    command='exec "$AUTOBUILD_BINARY" up --choose="$AUTOBUILD_FOLDER"'
 else
     echo "Usage: autobuild [directory]" >&2
     exit 2
 fi
 
-if [[ -z $folder ]] || ! cd -P -- "$folder"; then
-    zenity --error --no-markup --title=Autobuild --text="Cannot open folder: $folder"
-    exit 1
-fi
-
 # GTK launches may otherwise start in HOME or reuse an existing Ghostty process.
 # Keep all paths out of the command string, including the bundle's own path.
-export AUTOBUILD_BINARY="$app/bin/ab" AUTOBUILD_FOLDER="$PWD"
+export AUTOBUILD_BINARY="$app/bin/ab"
 export GHOSTTY_RESOURCES_DIR="$app/share/ghostty"
 exec "$app/bin/ghostty" \
     --config-default-files=false --gtk-single-instance=false \
-    --class=run.autobuild.Autobuild --title="Autobuild — ${PWD##*/}" \
+    --class=run.autobuild.Autobuild \
     --gtk-titlebar=false --shell-integration=none \
     --window-padding-x=6 --window-padding-y=6 --window-padding-balance=true \
     --working-directory=inherit --confirm-close-surface=false \
@@ -36,4 +32,4 @@ exec "$app/bin/ghostty" \
     --keybind=ctrl+shift+c=copy_to_clipboard --keybind=ctrl+shift+w=close_window \
     --keybind=ctrl+equal=increase_font_size:1 --keybind=ctrl+minus=decrease_font_size:1 \
     --keybind=ctrl+zero=reset_font_size \
-    --command='shell:cd "$AUTOBUILD_FOLDER" && exec "$AUTOBUILD_BINARY" ui'
+    --command="shell:$command"
