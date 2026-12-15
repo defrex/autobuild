@@ -1342,7 +1342,7 @@ mod tests {
         app.apply_snapshot(snap);
         let (_, buf) = draw(&mut terminal, &app);
         let title_row: String = (0..buf.area.width)
-            .map(|x| buf[(x, 1)].symbol().to_string())
+            .map(|x| buf[(x, 2)].symbol().to_string())
             .collect();
         assert!(
             title_row.contains(&format!("{} {}", done.id, done.title)),

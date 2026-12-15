@@ -61,26 +61,27 @@ pub(super) fn render_with_version(frame: &mut Frame, app: &App, version: &str) -
         return hits;
     }
 
-    let vertical = Layout::default()
+    let [header, _, content, footer] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1), // top status bar + navigation tabs
+            Constraint::Length(u16::from(area.height > 8)), // gap below the tabs
             Constraint::Min(6),    // active tab content
             Constraint::Length(1), // footer hints
         ])
-        .split(area);
+        .areas(area);
 
-    render_header(frame, vertical[0], app, &mut hits, version);
+    render_header(frame, header, app, &mut hits, version);
     match app.active_tab() {
-        ScreenTab::Dashboard => render_body(frame, vertical[1], app, &mut hits),
-        ScreenTab::Channels => render_channels_screen(frame, vertical[1], app, &mut hits),
-        ScreenTab::Tickets => render_tickets_screen(frame, vertical[1], app, &mut hits),
+        ScreenTab::Dashboard => render_body(frame, content, app, &mut hits),
+        ScreenTab::Channels => render_channels_screen(frame, content, app, &mut hits),
+        ScreenTab::Tickets => render_tickets_screen(frame, content, app, &mut hits),
     }
     apply_ticket_link_hover(frame, app, &hits);
     apply_text_selection(frame, app, &mut hits);
     render_update_modal(frame, area, app, &mut hits);
-    render_footer(frame, vertical[2], app);
-    render_toast(frame, vertical[2], app);
+    render_footer(frame, footer, app);
+    render_toast(frame, footer, app);
 
     hits
 }
@@ -6579,6 +6580,24 @@ mod tests {
     }
 
     #[test]
+    fn header_gap_is_shared_by_all_tabs_when_height_permits() {
+        for (tab, _) in HEADER_TABS {
+            let mut app = App::new(None);
+            app.tickets_open = tab == ScreenTab::Tickets;
+            app.channels_open = tab == ScreenTab::Channels;
+            for height in [8, 9, 32] {
+                let text = buffer_to_string(&render_app_buffer(&app, 100, height));
+                let mut rows = text.lines();
+                assert!(rows.next().unwrap().starts_with("Autobuild"));
+                if height > 8 {
+                    assert!(rows.next().unwrap().trim().is_empty(), "{tab:?}\n{text}");
+                }
+                assert!(!rows.next().unwrap().trim().is_empty(), "{tab:?}\n{text}");
+            }
+        }
+    }
+
+    #[test]
     fn render_header_excludes_icebox_tickets_from_pipeline_counts() {
         let mut app = App::new(None);
         let mk_ticket = |id: &str, status: &str| crate::board::Ticket {
@@ -6611,7 +6630,7 @@ mod tests {
             mk_ticket("T-8", "closed"),
         ];
         let txt = buffer_to_string(&render_app_buffer(&app, 120, 24));
-        let builds_top = txt.lines().nth(1).unwrap_or("");
+        let builds_top = txt.lines().nth(2).unwrap_or("");
         assert!(
             builds_top.contains("1 active · 2 queued · 1 triage"),
             "expected Builds top border to exclude icebox/done/closed, got: {builds_top:?}"

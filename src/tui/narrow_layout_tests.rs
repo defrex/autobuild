@@ -31,7 +31,7 @@ const OPEN_BUILD_CHANNEL_LIST: &str = "Esc,3,Enter,j,j,j,j,j,j";
 fn narrow_builds_pane_collapses_status_and_keeps_half_the_width_for_the_timeline() {
     let ws = workspace();
     let frame = dump(&ws, 46, 20, "");
-    let ruler = &frame[2];
+    let ruler = &frame[3];
     assert!(!ruler.contains("STATUS"), "{ruler}");
     // The axis starts at `-10m` (the auto window zooms in when narrow; see below) and ends
     // at `NOW` on the right border.
@@ -43,19 +43,19 @@ fn narrow_builds_pane_collapses_status_and_keeps_half_the_width_for_the_timeline
     );
     assert!(ruler.trim_end().ends_with("NOW│"), "{ruler}");
     // Each build row carries a one-cell status light right before its timeline.
-    assert!(frame[4].contains("… ●"), "{}", frame[4]);
+    assert!(frame[5].contains("… ●"), "{}", frame[5]);
 
     // At 72 columns and wider the full STATUS column comes back.
     let wide = dump(&ws, 74, 20, "");
-    assert!(wide[2].contains("STATUS"), "{}", wide[2]);
-    assert!(wide[3].contains("COLLECTING"), "{}", wide[3]);
+    assert!(wide[3].contains("STATUS"), "{}", wide[3]);
+    assert!(wide[4].contains("COLLECTING"), "{}", wide[4]);
 }
 
 #[test]
 fn narrow_channels_tab_shows_the_list_or_the_channel_never_both() {
     let ws = workspace();
     let list = dump(&ws, 46, 30, OPEN_BUILD_CHANNEL_LIST);
-    assert!(list[1].starts_with("┌ Channels "), "{}", list[1]);
+    assert!(list[2].starts_with("┌ Channels "), "{}", list[2]);
     assert!(
         list.iter()
             .any(|l| l.contains("▸ #build-t-103-webhook-retry-backoff"))
@@ -67,19 +67,19 @@ fn narrow_channels_tab_shows_the_list_or_the_channel_never_both() {
 
     let channel = dump(&ws, 46, 30, &format!("{OPEN_BUILD_CHANNEL_LIST},Enter"));
     assert!(
-        channel[1].starts_with("┌ #build-t-103-webhook-retry-backoff "),
+        channel[2].starts_with("┌ #build-t-103-webhook-retry-backoff "),
         "{}",
-        channel[1]
+        channel[2]
     );
     assert!(!channel.iter().any(|l| l.contains("CHANNELS")));
 
     // Tab returns to the list.
     let back = dump(&ws, 46, 30, &format!("{OPEN_BUILD_CHANNEL_LIST},Enter,Tab"));
-    assert!(back[1].starts_with("┌ Channels "), "{}", back[1]);
+    assert!(back[2].starts_with("┌ Channels "), "{}", back[2]);
 
     // Wide enough, both panes share the row again.
     let wide = dump(&ws, 100, 30, &format!("{OPEN_BUILD_CHANNEL_LIST},Enter"));
-    assert!(wide[1].contains("┐┌ #build-t-103"), "{}", wide[1]);
+    assert!(wide[2].contains("┐┌ #build-t-103"), "{}", wide[2]);
 }
 
 #[test]
@@ -110,11 +110,11 @@ fn auto_gantt_window_zooms_in_on_narrow_timelines_and_keeps_fixed_windows() {
     let ws = workspace();
     // Wide: the auto window fits the whole showcase history.
     let wide = dump(&ws, 141, 20, "");
-    assert!(wide[2].contains("-15m"), "{}", wide[2]);
-    assert!(!wide[3].contains('◀'), "{}", wide[3]);
+    assert!(wide[3].contains("-15m"), "{}", wide[3]);
+    assert!(!wide[4].contains('◀'), "{}", wide[4]);
     // Phone width: at most 30s per column, so 10m; clipped history is marked.
     let narrow = dump(&ws, 44, 20, "");
-    assert!(narrow[2].contains("-10m"), "{}", narrow[2]);
+    assert!(narrow[3].contains("-10m"), "{}", narrow[3]);
     assert!(
         narrow.iter().any(|l| l.contains('◀')),
         "{}",
@@ -122,5 +122,5 @@ fn auto_gantt_window_zooms_in_on_narrow_timelines_and_keeps_fixed_windows() {
     );
     // An explicit window from `]` is kept, even when narrow: auto(10m) → 15m.
     let zoomed_out = dump(&ws, 44, 20, "]");
-    assert!(zoomed_out[2].contains("-15m"), "{}", zoomed_out[2]);
+    assert!(zoomed_out[3].contains("-15m"), "{}", zoomed_out[3]);
 }
