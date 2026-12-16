@@ -121,7 +121,7 @@ const SKILL_LINES: [number, string, boolean?][] = [
 
 const skills = `<section class="stack">
 ${intro('autobuild · skills', 'Skills rule everything around me', 'Each role follows a skill that lives in your repo. Want to change how Autobuild behaves? Ask your agents to update the skills.')}
-<div class="skill"><div class="skill-file"><div class="skill-bar">.agents/skills/ab-lead/SKILL.md</div><div class="skill-lines">${SKILL_LINES.map(
+<div class="skill"><div class="skill-file"><div class="skill-bar">.autobuild/skills/ab-lead/SKILL.md</div><div class="skill-lines">${SKILL_LINES.map(
   ([n, text, hit]) =>
     `<div class="skill-line${hit ? ' hit' : ''}"><span>${n}</span><span>${text}</span></div>`,
 ).join(

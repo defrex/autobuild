@@ -31,4 +31,4 @@ By default, the director can merge locally. With GitHub connected, a human merge
 
 > When a ticket changes the settings screen, try it with a keyboard alone. Record which controls you could reach.
 
-Ask your agent to add this instruction to the tester’s skill under **Repository Customizations**. Commit the change so teammates get the same behavior. [Explore more examples on GitHub →](https://github.com/defrex/autobuild/blob/main/skills/guide/references/cookbook.md)
+Ask your agent to add this instruction to the tester’s skill under **Repository Customizations**. Personal skill changes stay local. In a shared setup, commit the change so teammates get the same behavior. [Explore more examples on GitHub →](https://github.com/defrex/autobuild/blob/main/skills/guide/references/cookbook.md)
