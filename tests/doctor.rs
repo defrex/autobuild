@@ -1089,7 +1089,30 @@ fn personal_state_ignored_errors_when_personal_files_could_be_committed() {
             .unwrap()
             .contains(".gitignore:1:!/.autobuild/")
     );
+    let hint = c["hint"].as_str().unwrap();
+    assert!(hint.starts_with("remove or adjust the overriding rule"));
+    assert!(hint.ends_with("then re-run `ab init`"));
+    assert!(!hint.contains("adds"));
+    assert!(!hint.contains("info/exclude"));
+    let exclude = env.root().join(".git/info/exclude");
+    let exclude_before = fs::read(&exclude).unwrap();
+    assert!(
+        String::from_utf8_lossy(&exclude_before)
+            .lines()
+            .any(|l| l == "/.autobuild/")
+    );
+    let index = env.root().join(".git/index");
+    let index_before = fs::read(&index).unwrap();
+    let out = env.ab(&["doctor"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(hint));
+    assert_eq!(fs::read(&exclude).unwrap(), exclude_before);
+    assert_eq!(fs::read(&index).unwrap(), index_before);
     support::assert_tree_unchanged(env.root(), &before, "doctor (negated)");
+
+    fs::remove_file(env.root().join(".gitignore")).unwrap();
+    let (_, json, _) = env.doctor_json();
+    assert_eq!(status(&json, "git.state_ignored"), "ok");
 }
 
 #[test]

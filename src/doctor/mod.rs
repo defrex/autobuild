@@ -23,6 +23,13 @@ use crate::service::{ForgeValidateResponse, TicketValidateResponse};
 
 pub use render::render_human;
 
+const NON_GIT_INIT_HINT: &str = "run `git init`, then `ab init` for a personal setup; or use `ab init --shared` for a non-Git scratch board";
+
+fn fresh_non_git(root: &Path, layout: &LayoutResolution) -> bool {
+    layout.basis == crate::config::layout::LayoutBasis::Fresh
+        && !crate::git::is_inside_work_tree(root)
+}
+
 /// Severity of one check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]

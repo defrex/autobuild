@@ -87,9 +87,14 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
                 .map(|m| format!("{live_rel}/{m}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-        )
-        .hint("run `ab init` (it never overwrites edited skills)")
-        .commands(vec!["ab init".to_string()]);
+        );
+        let check = if super::fresh_non_git(root, ctx.layout) {
+            check.hint(super::NON_GIT_INIT_HINT)
+        } else {
+            check
+                .hint("run `ab init` (it never overwrites edited skills)")
+                .commands(vec!["ab init".to_string()])
+        };
         if none_installed {
             check.uninitialized()
         } else {

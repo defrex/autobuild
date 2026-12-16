@@ -85,7 +85,11 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
                     Status::Error,
                     format!("{primary_label} is missing"),
                 )
-                .hint(format!("run `ab init` to write a starter {primary_label}")),
+                .hint(if super::fresh_non_git(root, &resolution) {
+                    super::NON_GIT_INIT_HINT.to_string()
+                } else {
+                    format!("run `ab init` to write a starter {primary_label}")
+                }),
             );
             false
         }

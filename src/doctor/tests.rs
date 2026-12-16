@@ -802,3 +802,79 @@ fn render_human_shows_the_personal_layout_block_and_its_checklist() {
         "{out}"
     );
 }
+
+#[test]
+fn fresh_non_git_initialization_hints_offer_supported_paths_without_writes() {
+    let dir = TempDir::new().unwrap();
+    assert!(!crate::git::is_inside_work_tree(dir.path()));
+    let report = run(dir.path(), &env_with(None, &[])).report;
+    let layout = report.layout.as_ref().unwrap();
+    assert_eq!(layout.kind, Some(crate::config::LayoutKind::Personal));
+    assert_eq!(layout.basis, crate::config::layout::LayoutBasis::Fresh);
+    assert!(!layout.primary_present);
+    for id in [
+        "setup.board",
+        "config.autobuild_toml",
+        "skills.installed",
+        "git.state_ignored",
+    ] {
+        let check = find(&report.checks, id);
+        assert_eq!(check.status, Status::Error);
+        let hint = check.hint.as_deref().unwrap();
+        assert!(hint.contains("`git init`, then `ab init`"), "{id}: {hint}");
+        assert!(hint.contains("ab init --shared"), "{id}: {hint}");
+        assert!(!hint.contains("move"), "{id}: {hint}");
+        assert!(check.commands.is_empty(), "{id}: {check:?}");
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn non_git_existing_personal_primary_retains_move_aside_remedy_without_writes() {
+    let dir = TempDir::new().unwrap();
+    let state = dir.path().join(".autobuild");
+    fs::create_dir(&state).unwrap();
+    let primary = state.join("autobuild.toml");
+    // Presence, even with malformed contents, determines the switching remedy.
+    let bytes = b"invalid toml [";
+    fs::write(&primary, bytes).unwrap();
+    let report = run(dir.path(), &env_with(None, &[])).report;
+    assert!(report.layout.as_ref().unwrap().primary_present);
+    let check = find(&report.checks, "git.state_ignored");
+    assert_eq!(check.status, Status::Error);
+    let hint = check.hint.as_deref().unwrap();
+    assert!(hint.contains("`git init`, then `ab init`"));
+    assert!(hint.contains("move .autobuild/autobuild.toml aside"));
+    assert!(hint.contains("ab init --shared"));
+    assert_eq!(fs::read(primary).unwrap(), bytes);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(state).unwrap().count(), 1);
+}
+
+#[test]
+fn fresh_git_initialization_hints_keep_init_commands() {
+    let dir = TempDir::new().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let report = run(dir.path(), &env_with(None, &[])).report;
+    assert_eq!(
+        report.layout.as_ref().unwrap().basis,
+        crate::config::layout::LayoutBasis::Fresh
+    );
+    for id in ["setup.board", "config.autobuild_toml", "skills.installed"] {
+        let check = find(&report.checks, id);
+        let hint = check.hint.as_deref().unwrap();
+        assert!(hint.contains("run `ab init`"));
+        assert!(!hint.contains("git init"));
+        assert!(!hint.contains("--shared"));
+        if id != "config.autobuild_toml" {
+            assert_eq!(check.commands, ["ab init"]);
+        }
+    }
+}
