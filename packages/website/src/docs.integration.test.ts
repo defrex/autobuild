@@ -197,17 +197,15 @@ test('pager boundaries and synthetic additions derive from the same registry', (
   expect(renderPager(extra, pages)).toContain(DOCS_PAGES.at(-1)!.label)
 })
 
-test('guided setup ends with the user opening the dashboard', () => {
+test('guided first run goes from installation to ab up', () => {
   const [human, agent] = DOCS_PAGES.find((p) => p.path === '/docs/getting-started/')!
     .content.split('<h2>For coding agents</h2>')
   expect(human).toBeDefined()
   expect(agent).toBeDefined()
   expect(human!.match(/<pre[^>]*><code[^>]*>[^<]+/g)?.map((s) => s.split('>').pop()!.trim())).toEqual([
     'npm install -D @defrex/autobuild',
-    'npx ab init',
     'npx ab up',
   ])
-  expect(human).not.toContain('autobuild.toml')
   expect(agent).toContain('npx ab --json init')
 })
 

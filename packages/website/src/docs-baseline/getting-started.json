@@ -3,17 +3,15 @@
   "label": "Getting started",
   "title": "Getting started",
   "group": "start",
-  "description": "Install Autobuild, set up your repository with a coding agent and open the dashboard in your terminal.",
-  "textHash": "1df0df0fa1ea0c38748a68831e1e32373c5316fd1929b0cd9b0a55a115fb49f4",
+  "description": "Install Autobuild and run ab up for guided personal setup that continues into the dashboard.",
+  "textHash": "f60577a07b0af80faa3af1b15073ad5d1172c6934fef81a2f7b7e6c3c28422d5",
   "headings": [
     "Install the CLI",
-    "Set up with an agent",
-    "Start Autobuild",
+    "Start with guided setup",
     "For coding agents"
   ],
   "code": [
     "npm install -D @defrex/autobuild",
-    "npx ab init",
     "npx ab up",
     "[commands]\nsetup = \"npm ci\"\n\n[verify]\ncommands = [\"npm test\"]",
     "npx ab init --no-agent\nnpx ab --json doctor"

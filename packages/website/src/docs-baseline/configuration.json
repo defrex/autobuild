@@ -4,7 +4,7 @@
   "title": "Adapt your setup",
   "group": "guides",
   "description": "Ask your coding agent to connect a tracker, change reviewers or reserve merges for a human.",
-  "textHash": "528daeaff9c13cce8ecfa1ac26e14bfc79ed8c007bfcbaf484ea0e115fe4f112",
+  "textHash": "d0463f2ea198b272a5e8ce83b6c0350a69a04b995aabc4fcd15a7dc4aa5ed880",
   "headings": [
     "Coding agents",
     "Ticket sources",
