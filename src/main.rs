@@ -1116,7 +1116,7 @@ fn prepare_up(cwd: &Path, json: bool) -> Result<()> {
     // Next steps (human output only), then exit 1 without starting anything.
     let unfinished = |report: &autobuild::doctor::DoctorReport, extra: &str| -> ! {
         if !json {
-            for line in init::next_steps(report) {
+            for line in init::next_steps_for(report, init::SetupCommand::Up) {
                 println!("{line}");
             }
             println!("{extra}");

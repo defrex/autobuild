@@ -25,7 +25,7 @@ External agent messages use `messages.author` with a dedicated namespace — no 
 - Central classification helpers (`is_external_agent_actor(actor)` and `external_agent_name(actor)`) recognize `external` (name `None`) and `external:<non-empty-name>` (name `Some(<name>)`). `external:` with an empty suffix is invalid.
 - Valid `<name>` characters: ASCII `[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}` (1–48 characters, normalized to lowercase). Whitespace, `:`, control characters, and Markdown metacharacters are rejected.
 
-### 2. Messaging-Scoped Identity Resolution (`ab msg post`)
+### 2. Messaging-Scoped Identity Resolution (`ab msg post`, `ab inbox`, `ab wait`)
 
 `ab msg post` gains an optional `--as <actor>` flag, plus a messaging-only auto-detection fallback for well-known agent harnesses. Author resolution for `ab msg post` follows this exact precedence:
 
@@ -45,12 +45,23 @@ External agent messages use `messages.author` with a dedicated namespace — no 
    - `CURSOR_AGENT` → `external:cursor`
    - `PI_CODING_AGENT` or `PI_AGENT` → `external:pi`
    - `GEMINI_CLI` → `external:gemini`
+   After every explicit detector above, consult generic `AI_AGENT` with the following trimmed value rules:
+
+   | Value | Result |
+   |---|---|
+   | empty, `0`, or case-insensitive `false` | ignored; continue to the default |
+   | valid non-reserved `<name>` | `external:<lowercase-name>` (e.g. `amp`, `no`, `off`) |
+   | any other non-empty value | bare `external` |
+
+   Validate the original trimmed name as ASCII before lowercase normalization using §1's grammar and 48-character limit. Exclude case-insensitive `1`, `true`, `yes`, `on`, `system`, `user`, `external`, and every internal role (including `director`, `lead`, and specialist roles) from named results. Invalid tokens such as `external:amp`, whitespace inside a name, or Unicode lookalikes become bare `external`. Trimming and falsy handling apply only to `AI_AGENT`; explicit harness values retain their non-empty semantics, even `0` or `false`.
+
    Generic terminal/IDE variables (such as `TERM_PROGRAM`) are never inspected.
 5. **Default:** `user`.
 
 **Scope boundaries:**
 
-- Auto-detection applies **only to `ab msg post`**, never globally inside `Service::from_env`. Non-messaging commands (`ab ticket create`, `ab build start`, `ab status`, `ab briefing show`, etc.) keep existing `AB_ACTOR` resolution so an external agent assisting the user does not unexpectedly hit `require_director_or_user` denials unless it explicitly sets `AB_ACTOR=external:<name>`.
+- Messaging identity auto-detection applies to `ab msg post`, `ab inbox`, and `ab wait` (including their `--as` overrides, ADR 019 §3), never globally inside `Service::from_env`. Non-messaging commands (`ab ticket create`, `ab build start`, `ab status`, `ab briefing show`, etc.) keep existing `AB_ACTOR` resolution so an external agent assisting the user does not unexpectedly hit `require_director_or_user` denials unless it explicitly sets `AB_ACTOR=external:<name>`.
+- `ab init` and first-run `ab up` share this detector only to select non-interactive agent setup mode; the generic detector reason is `AI_AGENT`, including when the resolved actor is unnamed. They do not change global Service attribution. Explicit flags, turn-identity and non-TTY rules remain as documented in runtime §7.
 - Mission Control's TUI composer constructs `Service::for_repo(..., "user", None)` directly and never consults auto-detection, so human messages sent from the TUI always post as `user` even if `ab up` or `ab ui` was launched inside an IDE or agent shell.
 - `ab msg post` already prints `Posted [#<id>] to #<channel> as <author>` in text mode and returns `"author"` in `--json` mode, giving callers immediate confirmation of the resolved identity.
 

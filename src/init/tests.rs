@@ -694,7 +694,7 @@ fn setup_prompt_for_shared_only_adds_the_setup_section() {
     assert!(with.contains(
         "- Re-run `ab doctor` after each fix; re-run `ab init` after config changes so `.claude/skills` links sync.\n"
     ));
-    let section = crate::runner::format_setup_section(&crate::config::Layout::new(
+    let section = crate::runner::format_setup_section(&Layout::new(
         root.to_path_buf(),
         crate::config::LayoutKind::Shared,
     ));
@@ -921,4 +921,84 @@ fn init_response_layout_is_the_post_write_resolution() {
         res.layout.skills_dir.as_deref(),
         Some(svc_tmp.path().join(".agents/skills").as_path())
     );
+}
+
+#[test]
+fn generic_agent_mode_matrix() {
+    for raw in ["", "  ", "0", " FaLsE "] {
+        assert_eq!(
+            mode(NO_FLAGS, TTY, &[("AI_AGENT", raw)]),
+            InitMode::Interactive,
+            "{raw:?}"
+        );
+    }
+    for raw in [
+        "1", "true", "yes", "on", "amp", "no", "off", "bad name", "director",
+    ] {
+        assert_eq!(
+            mode(NO_FLAGS, TTY, &[("AI_AGENT", raw)]),
+            InitMode::Agent(AgentReason::Harness("AI_AGENT")),
+            "{raw}"
+        );
+    }
+    for (var, name) in crate::service::EXTERNAL_AGENT_ENV_DETECTORS {
+        assert_eq!(
+            mode(NO_FLAGS, TTY, &[(var, "1"), ("AI_AGENT", "amp")]),
+            InitMode::Agent(AgentReason::Harness(name))
+        );
+    }
+    assert_eq!(
+        mode((true, false, false), TTY, &[("AI_AGENT", "amp")]),
+        InitMode::Agent(AgentReason::NoAgentFlag)
+    );
+    assert_eq!(
+        mode(NO_FLAGS, (false, false), &[("AI_AGENT", "false")]),
+        InitMode::Agent(AgentReason::NotATty)
+    );
+    assert_eq!(
+        mode(
+            NO_FLAGS,
+            TTY,
+            &[("AI_AGENT", "false"), ("AB_ACTOR", "user")]
+        ),
+        InitMode::Agent(AgentReason::TurnEnv("AB_ACTOR"))
+    );
+}
+
+#[test]
+fn retry_hints_follow_command_for_every_state_and_layout() {
+    for mut report in [
+        report(None, vec![]),
+        report(Some(legacy_check()), vec![]),
+        DoctorReport::from_checks(vec![]),
+    ] {
+        for shared in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let primary = if shared {
+                "autobuild.toml"
+            } else {
+                ".autobuild/autobuild.toml"
+            };
+            fs::create_dir_all(tmp.path().join(".autobuild")).unwrap();
+            fs::write(tmp.path().join(primary), "").unwrap();
+            report.layout = Some(crate::config::resolve_layout(tmp.path()));
+            let init = next_steps(&report);
+            let up = next_steps_for(&report, SetupCommand::Up);
+            if report.state == RepoState::Healthy {
+                assert_eq!(init, up);
+            } else {
+                assert_eq!(init.len(), up.len());
+                assert!(
+                    init.last()
+                        .unwrap()
+                        .contains("(re-run `ab init` after config changes)")
+                );
+                assert!(up.last().unwrap().contains("(re-run `ab up` after fixes or config changes to resume setup and start Autobuild once healthy)"));
+                assert!(up.last().unwrap().contains(&guide_pointer(&report)));
+                if report.state == RepoState::Legacy1x {
+                    assert_eq!(init[0], up[0]);
+                }
+            }
+        }
+    }
 }

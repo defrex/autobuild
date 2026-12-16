@@ -24,6 +24,7 @@ pub mod pty;
 pub fn is_sanitized_env_key(key: &OsStr) -> bool {
     let key = key.to_string_lossy();
     key.starts_with("AB_")
+        || key == "AI_AGENT"
         || autobuild::service::EXTERNAL_AGENT_ENV_DETECTORS
             .iter()
             .any(|(var, _)| *var == key)

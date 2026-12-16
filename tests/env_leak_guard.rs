@@ -529,6 +529,8 @@ fn sanitizer_strips_external_agent_harness_detectors() {
         parent.retain(|(k, _)| k != var);
         parent.push(((*var).into(), "1".into()));
     }
+    parent.retain(|(k, _)| k != "AI_AGENT");
+    parent.push(("AI_AGENT".into(), "amp".into()));
     parent.push(("AB_ACTOR".into(), "coder:leak".into()));
     parent.push(("AB_ROLE".into(), "coder".into()));
 
@@ -540,6 +542,7 @@ fn sanitizer_strips_external_agent_harness_detectors() {
     for (var, _) in autobuild::service::EXTERNAL_AGENT_ENV_DETECTORS {
         assert!(!kept.iter().any(|k| k == var), "{var} leaked: {kept:?}");
     }
+    assert!(!kept.iter().any(|k| k == "AI_AGENT"));
     assert!(!kept.iter().any(|k| k.starts_with("AB_")), "{kept:?}");
 
     let scratch = TempDir::new().unwrap();

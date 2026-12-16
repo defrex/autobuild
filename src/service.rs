@@ -596,12 +596,41 @@ pub const EXTERNAL_AGENT_ENV_DETECTORS: &[(&str, &str)] = &[
 /// Environment lookup that treats empty values as unset.
 pub(crate) type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-/// The first detected external agent harness name, if any.
-pub(crate) fn detect_external_agent(env: EnvLookup<'_>) -> Option<&'static str> {
-    EXTERNAL_AGENT_ENV_DETECTORS
+/// A canonical messaging actor and the static detector label used by setup mode.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ExternalAgentDetection {
+    pub actor: String,
+    pub harness: &'static str,
+}
+
+/// Detect explicit harnesses first, then the generic trimmed `AI_AGENT` fallback.
+/// This is shared by messaging identity and setup mode, never global Service identity.
+pub(crate) fn detect_external_agent(env: EnvLookup<'_>) -> Option<ExternalAgentDetection> {
+    if let Some((_, name)) = EXTERNAL_AGENT_ENV_DETECTORS
         .iter()
         .find(|(var, _)| env(var).is_some_and(|v| !v.is_empty()))
-        .map(|(_, name)| *name)
+    {
+        return Some(ExternalAgentDetection {
+            actor: format!("external:{name}"),
+            harness: name,
+        });
+    }
+    let raw = env("AI_AGENT")?;
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "0" || raw.eq_ignore_ascii_case("false") {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let reserved = ["1", "true", "yes", "on", "system", "user", "external"]
+        .contains(&lower.as_str())
+        || crate::skills::ALL_ROLES.contains(&lower.as_str());
+    let name = (!reserved)
+        .then(|| crate::board::validate_external_agent_name(raw).ok())
+        .flatten();
+    Some(ExternalAgentDetection {
+        actor: name.map_or_else(|| "external".to_string(), |name| format!("external:{name}")),
+        harness: "AI_AGENT",
+    })
 }
 
 /// Normalizes an `ab msg post --as <value>` to a Board actor (ADR 018 §2 step 2).
@@ -651,7 +680,7 @@ pub(crate) fn normalize_as_actor(raw: &str) -> Result<String> {
 ///    regular [`resolve_actor`] applies; harness auto-detection is never consulted.
 /// 2. `--as <value>` via [`normalize_as_actor`].
 /// 3. A non-empty `AB_ACTOR`, verbatim.
-/// 4. Harness auto-detection ([`EXTERNAL_AGENT_ENV_DETECTORS`]) → `external:<name>`.
+/// 4. Explicit harness detection, then `AI_AGENT` → named or bare `external`.
 /// 5. `user`.
 pub(crate) fn resolve_msg_post_actor(as_flag: Option<&str>, env: EnvLookup<'_>) -> Result<String> {
     let get = |name: &str| env(name).filter(|v| !v.is_empty());
@@ -677,8 +706,8 @@ pub(crate) fn resolve_msg_post_actor(as_flag: Option<&str>, env: EnvLookup<'_>) 
     if let Some(actor) = ab_actor {
         return Ok(actor);
     }
-    if let Some(name) = detect_external_agent(&get) {
-        return Ok(format!("external:{name}"));
+    if let Some(detection) = detect_external_agent(&get) {
+        return Ok(detection.actor);
     }
     Ok("user".to_string())
 }
@@ -4557,6 +4586,91 @@ mod tests {
                 .collect();
             let env = move |k: &str| map.get(k).cloned();
             resolve_msg_post_actor(as_flag, &env)
+        }
+
+        #[test]
+        fn generic_detector_value_matrix_and_precedence() {
+            let long = "a".repeat(49);
+            let max = "A".repeat(48);
+            for (raw, want) in [
+                ("", "user"),
+                ("  ", "user"),
+                ("0", "user"),
+                (" FaLsE ", "user"),
+                ("1", "external"),
+                (" TRUE ", "external"),
+                ("yes", "external"),
+                ("ON", "external"),
+                (" AmP ", "external:amp"),
+                ("no", "external:no"),
+                ("off", "external:off"),
+                ("9a._-", "external:9a._-"),
+                ("external:amp", "external"),
+                ("bad name", "external"),
+                ("*bad*", "external"),
+                ("a\nb", "external"),
+                ("K", "external"),
+                (long.as_str(), "external"),
+            ] {
+                let env = |key: &str| (key == "AI_AGENT").then(|| raw.to_string());
+                let detection = super::super::detect_external_agent(&env);
+                assert_eq!(
+                    resolve(None, &[("AI_AGENT", raw)]).unwrap(),
+                    want,
+                    "{raw:?}"
+                );
+                assert_eq!(
+                    detection.map(|d| d.harness),
+                    (want != "user").then_some("AI_AGENT")
+                );
+            }
+            assert_eq!(
+                resolve(None, &[("AI_AGENT", &max)]).unwrap(),
+                format!("external:{}", max.to_ascii_lowercase())
+            );
+            for reserved in crate::skills::ALL_ROLES
+                .iter()
+                .copied()
+                .chain(["system", "user", "external"])
+            {
+                assert_eq!(
+                    resolve(None, &[("AI_AGENT", &reserved.to_ascii_uppercase())]).unwrap(),
+                    "external"
+                );
+            }
+            for (var, name) in EXTERNAL_AGENT_ENV_DETECTORS {
+                for value in ["1", "0", "false"] {
+                    assert_eq!(
+                        resolve(None, &[(var, value), ("AI_AGENT", "amp")]).unwrap(),
+                        format!("external:{name}")
+                    );
+                }
+                assert_eq!(
+                    resolve(None, &[(var, ""), ("AI_AGENT", "amp")]).unwrap(),
+                    "external:amp"
+                );
+            }
+            let generic = [("AI_AGENT", "amp")];
+            assert_eq!(resolve(Some("user"), &generic).unwrap(), "user");
+            assert_eq!(resolve(Some("other"), &generic).unwrap(), "external:other");
+            for actor in ["user", "director", "external:My Bot"] {
+                assert_eq!(
+                    resolve(None, &[("AI_AGENT", "amp"), ("AB_ACTOR", actor)]).unwrap(),
+                    actor
+                );
+            }
+            for turn in ["AB_ROLE", "AB_TURN_ID"] {
+                assert!(resolve(Some("user"), &[(turn, "x"), ("AI_AGENT", "amp")]).is_err());
+                assert!(resolve(None, &[(turn, "x"), ("AI_AGENT", "amp")]).is_err());
+                assert_eq!(
+                    resolve(
+                        None,
+                        &[(turn, "x"), ("AI_AGENT", "amp"), ("AB_ACTOR", "coder:x")]
+                    )
+                    .unwrap(),
+                    "coder:x"
+                );
+            }
         }
 
         #[test]

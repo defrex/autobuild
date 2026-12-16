@@ -643,6 +643,18 @@ pub fn guide_pointers(repo_root: &Path, report: &DoctorReport) -> Vec<String> {
 
 /// The `Next:` lines `ab init` prints after the doctor report when it does not launch an agent.
 pub fn next_steps(report: &DoctorReport) -> Vec<String> {
+    next_steps_for(report, SetupCommand::Init)
+}
+
+/// The command whose setup should be resumed after repairs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupCommand {
+    Init,
+    Up,
+}
+
+/// Context-sensitive setup hints, preserving the layout and migration guide ordering.
+pub fn next_steps_for(report: &DoctorReport, command: SetupCommand) -> Vec<String> {
     if report.state == RepoState::Healthy {
         return vec!["Autobuild is healthy; nothing to set up.".to_string()];
     }
@@ -653,8 +665,14 @@ pub fn next_steps(report: &DoctorReport) -> Vec<String> {
             migrate_pointer(report)
         ));
     }
+    let retry = match command {
+        SetupCommand::Init => "re-run `ab init` after config changes",
+        SetupCommand::Up => {
+            "re-run `ab up` after fixes or config changes to resume setup and start Autobuild once healthy"
+        }
+    };
     lines.push(format!(
-        "Next: read {}, fix what `ab doctor` reports, and re-run `ab doctor` until it is healthy (re-run `ab init` after config changes).",
+        "Next: read {}, fix what `ab doctor` reports, and re-run `ab doctor` until it is healthy ({retry}).",
         guide_pointer(report)
     ));
     lines
@@ -667,7 +685,7 @@ pub enum AgentReason {
     NoAgentFlag,
     Json,
     Validate,
-    /// A coding-agent harness variable (ADR 018 detectors), with the harness name.
+    /// A coding-agent harness variable (ADR 018 detectors), with the harness name (`AI_AGENT` for the generic fallback).
     Harness(&'static str),
     /// An inherited Autobuild turn-identity variable ([`TURN_ENV_VARS`]).
     TurnEnv(&'static str),
@@ -700,8 +718,8 @@ pub fn resolve_mode(i: &ModeInputs<'_>) -> InitMode {
         Some(AgentReason::Json)
     } else if i.validate {
         Some(AgentReason::Validate)
-    } else if let Some(name) = crate::service::detect_external_agent(&get) {
-        Some(AgentReason::Harness(name))
+    } else if let Some(detection) = crate::service::detect_external_agent(&get) {
+        Some(AgentReason::Harness(detection.harness))
     } else if let Some(var) = TURN_ENV_VARS.iter().find(|v| get(v).is_some()) {
         Some(AgentReason::TurnEnv(var))
     } else if !i.stdin_tty || !i.stdout_tty {
