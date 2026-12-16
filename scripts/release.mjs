@@ -26,6 +26,8 @@ function printUsage() {
       `  release.mjs --stamp-version <version> [--repo-dir <dir>]\n` +
       `  release.mjs --previous-tag <version-or-tag> [--target <ref>] [--repo-dir <dir>]\n` +
       `  release.mjs --render-notes <tag> [--prev-tag <tag>] [--target <ref>] [--repo <owner/name>] [--repo-dir <dir>]\n\n` +
+      `  release.mjs --should-advance-tag <candidate> [current]\n\n` +
+      `Prints true/false (exit 0); invalid arguments or SemVer exit 1. Empty current advances.\n\n` +
       `Options:\n` +
       `  --notes-file <path>        Markdown file with curated release notes for the annotated tag\n` +
       `  --dry-run                  Preview release changes without modifying files, commits, or tags\n` +
@@ -54,6 +56,8 @@ function fail(message) {
 function parseArgs(argv) {
   const opts = {
     version: null,
+    advanceCandidate: null,
+    advanceCurrent: "",
     notesFile: null,
     dryRun: false,
     push: false,
@@ -96,6 +100,12 @@ function parseArgs(argv) {
       case "--verify-tag":
         if (i + 1 >= argv.length) fail("--verify-tag requires a tag value");
         opts.verifyTag = argv[++i];
+        break;
+      case "--should-advance-tag":
+        if (opts.advanceCandidate !== null) fail("Duplicate --should-advance-tag");
+        if (i + 1 >= argv.length || argv[i + 1].startsWith("-")) fail("--should-advance-tag requires a candidate");
+        opts.advanceCandidate = argv[++i];
+        if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) opts.advanceCurrent = argv[++i];
         break;
       case "--print-version":
         opts.printVersion = true;
@@ -836,6 +846,7 @@ function main() {
   const opts = parseArgs(process.argv.slice(2));
 
   const modeCount =
+    (opts.advanceCandidate !== null ? 1 : 0) +
     (opts.printVersion ? 1 : 0) +
     (opts.verifyTag !== null ? 1 : 0) +
     (opts.nextAlphaVersion ? 1 : 0) +
@@ -850,11 +861,17 @@ function main() {
   }
   if (modeCount > 1) {
     fail(
-      "Specify only one mode: <version>, --verify-tag <tag>, --print-version, --next-alpha-version, --stamp-version <version>, --previous-tag <ver|tag>, or --render-notes <tag>"
+      "Specify only one mode: --should-advance-tag <candidate> [current], <version>, --verify-tag <tag>, --print-version, --next-alpha-version, --stamp-version <version>, --previous-tag <ver|tag>, or --render-notes <tag>"
     );
   }
 
-  if (opts.printVersion) {
+  if (opts.advanceCandidate !== null) {
+    const candidate = parseSemver(opts.advanceCandidate);
+    if (!candidate) fail("Invalid candidate SemVer");
+    const current = opts.advanceCurrent === "" ? null : parseSemver(opts.advanceCurrent);
+    if (opts.advanceCurrent !== "" && !current) fail("Invalid current SemVer");
+    process.stdout.write(`${current === null || compareSemver(candidate, current) > 0}\n`);
+  } else if (opts.printVersion) {
     handlePrintVersion(opts.repoDir);
   } else if (opts.verifyTag !== null) {
     handleVerifyTag(opts.repoDir, opts.verifyTag);

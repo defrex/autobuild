@@ -2153,3 +2153,218 @@ fn wrapper_forwards_signals_after_a_restart() {
     assert_eq!(status.code(), Some(42));
     assert_eq!(f.read("v1.runs").lines().count(), 1);
 }
+
+#[test]
+fn release_should_advance_tag() {
+    let dir = TempDir::new().unwrap();
+    for (args, expected) in [
+        (vec!["2.1.0"], Some("true\n")),
+        (vec!["2.1.0", ""], Some("true\n")),
+        (vec!["2.1.0", "2.0.0-beta.5"], Some("true\n")),
+        (vec!["2.1.0", "2.1.0"], Some("false\n")),
+        (vec!["2.1.1", "2.2.0-beta.1"], Some("false\n")),
+        (vec!["2.1.0", "2.1.0-beta.5"], Some("true\n")),
+        (vec!["2.1.0-beta.10", "2.1.0-beta.2"], Some("true\n")),
+        (vec!["invalid"], None),
+        (vec!["2.1.0", "invalid"], None),
+        (vec![], None),
+        (vec!["2.1.0", "2.0.0", "extra"], None),
+        (vec!["2.1.0", "--print-version"], None),
+    ] {
+        let out = node_cmd()
+            .arg(repo_root().join("scripts/release.mjs"))
+            .arg("--should-advance-tag")
+            .args(&args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            expected.is_some(),
+            "{args:?}: {out:?}"
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected.unwrap_or(""));
+        if expected.is_none() {
+            assert!(!out.stderr.is_empty());
+        }
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn release_workflow_beta_promotion() {
+    require_node();
+    let wf = fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap();
+    let script = workflow_run_block(&wf, "Publish npm packages");
+    for scenario in [
+        "stale",
+        "absent",
+        "equal",
+        "newer",
+        "mixed",
+        "published",
+        "beta",
+        "alpha",
+        "next",
+        "lookup-error",
+        "bad-json",
+        "array",
+        "null",
+        "number",
+        "bad-version",
+        "retry",
+        "exhausted",
+        "publish-error",
+        "no-token",
+    ] {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("scripts")).unwrap();
+        fs::copy(
+            repo_root().join("scripts/release.mjs"),
+            dir.path().join("scripts/release.mjs"),
+        )
+        .unwrap();
+        support::write_exec(
+            &dir.path().join("npm"),
+            r#"#!/usr/bin/env node
+const fs = require("fs");
+const args = process.argv.slice(2);
+fs.appendFileSync("events", JSON.stringify(args) + "\n");
+const scenario = process.env.SCENARIO;
+const registry = "--registry=https://registry.npmjs.org";
+function check(ok) { if (!ok) process.exit(99); }
+if (args[0] === "view" && args[2] === "version") {
+  check(args.length === 4 && args[3] === registry && args[1].endsWith("@2.1.0"));
+  process.exit(scenario === "published" ? 0 : 1);
+}
+if (args[0] === "publish") {
+  check(args.length === 7 && args[2] === "--access" && args[3] === "public" &&
+    args[4] === "--tag" && args[5] === process.env.NPM_TAG && args[6] === "--provenance");
+  process.exit(scenario === "publish-error" ? 1 : 0);
+}
+if (args[0] === "view" && args[2] === "dist-tags") {
+  check(args.length === 5 && args[3] === "--json" && args[4] === registry);
+  if (scenario === "lookup-error") { console.error("registry auth/404 error"); process.exit(1); }
+  const bad = {"bad-json":"{", array:"[]", null:"null", number:'{"beta":42}', "bad-version":'{"beta":"invalid"}'};
+  if (bad[scenario]) { console.log(bad[scenario]); process.exit(0); }
+  let beta = scenario === "equal" ? "2.1.0" : scenario === "newer" ? "2.2.0-beta.1" : "2.0.0-beta.5";
+  if (scenario === "mixed" && args[1].endsWith("darwin-x64")) beta = "2.2.0-beta.1";
+  console.log(JSON.stringify(scenario === "absent" ? {} : {beta}));
+  process.exit(0);
+}
+if (args[0] === "dist-tag") {
+  check(args.length === 5 && args[1] === "add" && args[2].endsWith("@2.1.0") && args[3] === "beta" && args[4] === registry);
+  const n = fs.existsSync("attempts") ? Number(fs.readFileSync("attempts")) : 0;
+  fs.writeFileSync("attempts", String(n+1));
+  process.exit(scenario === "exhausted" || (scenario === "retry" && n < 2) ? 1 : 0);
+}
+process.exit(99);
+"#,
+        );
+        support::write_exec(
+            &dir.path().join("sleep"),
+            "#!/bin/sh\necho \"sleep $*\" >> sleeps\n",
+        );
+        let tag = match scenario {
+            "beta" | "alpha" | "next" => scenario,
+            _ => "latest",
+        };
+        let out = Command::new("bash")
+            .args(["-c", &script])
+            .current_dir(dir.path())
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("SCENARIO", scenario)
+            .env("VERSION", "2.1.0")
+            .env("NPM_TAG", tag)
+            .env(
+                "NODE_AUTH_TOKEN",
+                if scenario == "no-token" { "" } else { "dummy" },
+            )
+            .output()
+            .unwrap();
+        let fails = [
+            "lookup-error",
+            "bad-json",
+            "array",
+            "null",
+            "number",
+            "bad-version",
+            "exhausted",
+            "publish-error",
+            "no-token",
+        ]
+        .contains(&scenario);
+        assert_eq!(out.status.success(), !fails, "{scenario}: {out:?}");
+        let events: Vec<Vec<String>> = fs::read_to_string(dir.path().join("events"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let adds: Vec<_> = events.iter().filter(|args| args[0] == "dist-tag").collect();
+        let reads = events
+            .iter()
+            .filter(|args| args[0] == "view" && args[2] == "dist-tags")
+            .count();
+        let sleeps = fs::read_to_string(dir.path().join("sleeps")).unwrap_or_default();
+        if fails {
+            assert!(
+                !events
+                    .iter()
+                    .any(|args| args[1].contains("darwin-x64") || args[1] == "dist/npm/autobuild")
+            );
+            assert_eq!(adds.len(), if scenario == "exhausted" { 5 } else { 0 });
+            assert_eq!(
+                sleeps.lines().count(),
+                if scenario == "exhausted" { 4 } else { 0 }
+            );
+        } else {
+            assert_eq!(reads, if tag == "latest" { 5 } else { 0 });
+            assert_eq!(
+                adds.len(),
+                match scenario {
+                    "equal" | "newer" | "beta" | "alpha" | "next" => 0,
+                    "mixed" => 4,
+                    "retry" => 7,
+                    _ => 5,
+                }
+            );
+            assert_eq!(
+                sleeps.lines().count(),
+                if scenario == "retry" { 2 } else { 0 }
+            );
+            let packages: Vec<_> = PLATFORM_TARGETS
+                .iter()
+                .map(|p| p.1)
+                .chain(std::iter::once("@defrex/autobuild"))
+                .collect();
+            let mut previous_end = 0;
+            for (i, pkg) in packages.iter().enumerate() {
+                let positions: Vec<_> = events
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, args)| {
+                        args.iter().any(|arg| {
+                            arg == pkg
+                                || arg == &format!("{pkg}@2.1.0")
+                                || arg
+                                    == &format!("dist/npm/{}", pkg.trim_start_matches("@defrex/"))
+                        })
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                assert!(!positions.is_empty(), "{scenario}: {pkg}");
+                if i > 0 {
+                    assert!(positions[0] > previous_end, "{scenario}: {events:?}");
+                }
+                previous_end = *positions.last().unwrap();
+            }
+        }
+    }
+}
