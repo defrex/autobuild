@@ -68,7 +68,7 @@ ab up
   If you cancel the session or errors remain, nothing starts; your edits stay in `.autobuild/` and the next `ab up` resumes where you left off.
   A checkout with shared Autobuild files but no `autobuild.toml` is directed to `ab init`, and one with both primaries refuses with the `ab doctor` report.
 - `ab init` sets up a **personal** setup explicitly (and repairs one): `.autobuild/board.db`, a starter `.autobuild/autobuild.toml` and the Autobuild skills in `.autobuild/skills/ab-*` with their pristine baseline, all Git-ignored and yours alone.
-  It needs Git: it first makes sure `/.autobuild/` is excluded (adding it to `.git/info/exclude` when nothing ignores it yet), and refuses with no changes when it cannot, or when those destinations are tracked or are symlinks.
+  It needs Git: it first makes sure `/.autobuild/` is excluded (adding it to `.git/info/exclude` when nothing ignores it yet), and refuses when it cannot, or when those destinations are tracked or are symlinks. A refusal writes no personal setup files, but a previously appended `/.autobuild/` line in `.git/info/exclude` may remain.
   It never touches `.gitignore`, `AGENTS.md`/`CLAUDE.md`, `.agents/`, `.claude/` or the Git index.
 - `ab init --shared` chooses the **shared**, committed setup instead: a starter `autobuild.toml`, skills in `.agents/skills/ab-*`, and `.claude/skills/ab-*` links when Claude is in use.
   A checkout that already has `autobuild.toml` or vendored `.agents/skills` stays shared with plain `ab init`.
