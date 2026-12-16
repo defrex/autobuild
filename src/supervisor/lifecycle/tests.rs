@@ -192,7 +192,10 @@ fn supervisor_lease_stale_owner_race_one_wins_other_raced() {
     ));
     // Re-observing finds a live winner (this process) and refuses.
     let err = acquire_supervisor_lease(&mut b, &SupervisorHolder::current()).unwrap_err();
-    assert!(err.to_string().contains("already running"), "{err}");
+    assert!(
+        err.to_string().contains("holds the supervisor lease"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -614,4 +617,36 @@ fn supervisor_lease_live_probes_the_real_process() {
     assert!(supervisor_lease_live(&lease(&holder, FUTURE)));
     child.reap();
     assert!(!supervisor_lease_live(&lease(&holder, FUTURE)));
+}
+
+#[test]
+fn lease_refusals_name_process_and_preserve_liveness_context() {
+    let ours = SupervisorHolder::current();
+    let same = holder_with(42, Some(1));
+    for liveness in [
+        HolderLiveness::Alive,
+        HolderLiveness::Unknown("EACCES".into()),
+    ] {
+        let LeaseDecision::Refuse { reason } =
+            decide_lease(&ours, &same.encode(), FUTURE, |_| liveness.clone())
+        else {
+            panic!("must refuse live or unverifiable holder");
+        };
+        assert!(reason.contains("another process (pid 42)"));
+        assert!(reason.contains("supervisor lease"));
+        assert!(!reason.contains("ab up"));
+        if matches!(liveness, HolderLiveness::Unknown(_)) {
+            assert!(reason.contains("could not be verified (EACCES)"));
+        }
+    }
+    let remote = SupervisorHolder {
+        hostname: "elsewhere".into(),
+        ..same
+    };
+    let LeaseDecision::Refuse { reason } =
+        decide_lease(&ours, &remote.encode(), FUTURE, |_| panic!("remote probe"))
+    else {
+        panic!("must refuse unexpired remote holder");
+    };
+    assert!(reason.contains("another process (pid 42) on host `elsewhere`"));
 }

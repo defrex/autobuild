@@ -526,7 +526,7 @@ pub fn decide_lease(
         } else {
             LeaseDecision::Refuse {
                 reason: format!(
-                    "another `ab up` (pid {}) on host `{}` holds the supervisor lease",
+                    "another process (pid {}) on host `{}` holds the supervisor lease",
                     theirs.pid, theirs.hostname
                 ),
             }
@@ -540,14 +540,14 @@ pub fn decide_lease(
     match probe(&theirs) {
         HolderLiveness::Alive => LeaseDecision::Refuse {
             reason: format!(
-                "another `ab up` (pid {}) is already running for this repository",
+                "another process (pid {}) holds the supervisor lease for this repository",
                 theirs.pid
             ),
         },
         HolderLiveness::Dead => LeaseDecision::TakeOver,
         HolderLiveness::Unknown(why) => LeaseDecision::Refuse {
             reason: format!(
-                "another `ab up` (pid {}) may still be running for this repository: its liveness \
+                "another process (pid {}) holds the supervisor lease for this repository: its liveness \
                  could not be verified ({why}); refusing to take over the supervisor lease",
                 theirs.pid
             ),
@@ -555,7 +555,7 @@ pub fn decide_lease(
     }
 }
 
-/// Whether an observed supervisor lease names a live `ab up`, by the rule startup uses to take a
+/// Whether an observed supervisor lease names a live holder, by the rule startup uses to take a
 /// lease over: the holder is stale exactly when a fresh `ab up` would take its lease over
 /// (#1613). Same host: the `/proc` starttime must match; another `boot_id` is dead; cross-host
 /// and unparseable holders stay live until the lease expires; an unverifiable probe is live.
@@ -644,7 +644,7 @@ pub fn acquire_supervisor_lease_with(
         .unwrap_or_default();
     match SupervisorHolder::parse(&holder) {
         Some(h) => bail!(
-            "another `ab up` (pid {}) won the supervisor lease race",
+            "another process (pid {}) won the supervisor lease race",
             h.pid
         ),
         None => bail!("lost the supervisor lease race to `{holder}`"),
