@@ -38,8 +38,8 @@ fn run_git(dir: &Path, args: &[&str]) {
     );
 }
 
-/// Replaces `path` via a rename so hot reload never observes a truncated, half-written file
-/// (a 0-byte `autobuild.toml` parses as a valid config with no hooks). The temp file sits in
+/// Uses rename so ordinary lifecycle tests do not depend on partial-write timing or the
+/// empty-file confirmation window. The temp file sits in
 /// the git-ignored `<root>/.autobuild/`, on the same filesystem as every config file.
 fn write_atomic(root: &Path, path: &Path, contents: &str) {
     let tmp = root.join(".autobuild").join(format!(
@@ -492,4 +492,48 @@ fn lease_loss_kills_an_in_flight_hook_without_a_tick_or_drain() {
     wait_until("hook killed", Duration::from_secs(5), || !alive(leader));
     assert_eq!(repo.cursor("busy").unwrap().1, ev - 1, "not delivered");
     drop(sup);
+}
+
+#[test]
+fn persistent_empty_config_retires_hooks_and_readding_starts_from_now() {
+    for local in [false, true] {
+        let repo = Repo::new("");
+        let hook = repo.sink_hook("sink", "out.jsonl");
+        if local {
+            repo.set_local(&hook);
+        } else {
+            // Keep the supervisor interactive when the primary becomes an empty layer.
+            repo.set_local("[director]\nmode = 'interactive'\n[runtime]\npoll_interval_ms = 50\n");
+            repo.set_hooks(&hook);
+        }
+        let sup = Running::start(&repo);
+        wait_until("cursor", LIMIT, started(&repo, "sink"));
+        let incarnation = repo.cursor("sink").unwrap().0;
+        let before = repo.post("before");
+        wait_until("before delivered", LIMIT, || {
+            repo.cursor("sink").is_some_and(|c| c.1 == before)
+        });
+        let path = repo.root.join(if local {
+            ".autobuild/local.toml"
+        } else {
+            "autobuild.toml"
+        });
+        sup.reload("persistent empty applied", || fs::write(&path, "").unwrap());
+        wait_until("cursor retired", LIMIT, || repo.cursor("sink").is_none());
+        repo.post("while removed");
+        if local {
+            repo.set_local(&hook);
+        } else {
+            repo.set_hooks(&hook);
+        }
+        wait_until("new cursor", LIMIT, started(&repo, "sink"));
+        assert_ne!(repo.cursor("sink").unwrap().0, incarnation);
+        let after = repo.post("after");
+        wait_until("after delivered", LIMIT, || {
+            repo.cursor("sink").is_some_and(|c| c.1 == after)
+        });
+        let (_, log) = sup.stop();
+        assert_eq!(repo.bodies("out.jsonl"), ["before", "after"]);
+        assert!(!log.iter().any(|l| l.contains("detaching")), "{log:?}");
+    }
 }

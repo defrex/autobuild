@@ -214,6 +214,55 @@ impl FileState {
     }
 }
 
+/// Only observed non-empty → empty transitions need confirmation. This history is separate
+/// from the reload/error cache, which also remembers rejected configurations.
+const EMPTY_CONFIG_CONFIRMATION: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+enum ConfigEmptyState {
+    #[default]
+    Unarmed,
+    NonEmpty,
+    Pending(Instant),
+    Confirmed,
+}
+
+impl ConfigEmptyState {
+    fn defer(&mut self, observed: &FileState, now: Instant) -> bool {
+        match observed {
+            FileState::Present(bytes) if bytes.is_empty() => match self {
+                Self::NonEmpty => {
+                    *self = Self::Pending(now);
+                    true
+                }
+                Self::Pending(since) if now.duration_since(*since) < EMPTY_CONFIG_CONFIRMATION => {
+                    true
+                }
+                Self::Pending(_) => {
+                    *self = Self::Confirmed;
+                    false
+                }
+                _ => false,
+            },
+            FileState::Present(_) => {
+                *self = Self::NonEmpty;
+                false
+            }
+            FileState::Missing => {
+                *self = Self::Unarmed;
+                false
+            }
+            FileState::ReadError(_) => unreachable!("read errors precede debounce"),
+        }
+    }
+
+    fn interrupt(&mut self) {
+        if matches!(self, Self::Pending(_)) {
+            *self = Self::NonEmpty;
+        }
+    }
+}
+
 /// The config files of the pinned layout as last observed: its primary, whether the other
 /// layout's primary exists (only probed, never read), and `.autobuild/local.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,6 +413,8 @@ pub struct Supervisor {
     ready: bool,
     /// `None` until the first hot-reload check.
     last_config_state: Option<ConfigFilesState>,
+    primary_empty_state: ConfigEmptyState,
+    local_empty_state: ConfigEmptyState,
     last_config_error: Option<String>,
     last_config_warnings: Vec<String>,
     log_sink: SupervisorLogSink,
@@ -452,6 +503,8 @@ impl Supervisor {
             keeper: None,
             ready: false,
             last_config_state: None,
+            primary_empty_state: ConfigEmptyState::default(),
+            local_empty_state: ConfigEmptyState::default(),
             last_config_error: None,
             last_config_warnings: Vec::new(),
             log_sink,
@@ -782,6 +835,10 @@ impl Supervisor {
     /// appearing (a conflict, or a layout change when the active primary is gone) keeps the last
     /// good config and layout until a restart (docs/design/setup.md §1).
     fn reload_config_if_changed(&mut self) -> ConfigReloadOutcome {
+        self.reload_config_if_changed_at(Instant::now())
+    }
+
+    fn reload_config_if_changed_at(&mut self, now: Instant) -> ConfigReloadOutcome {
         const UI_RESTART_NOTE: &str =
             "[ab up] note: [ui] settings changed; restart `ab up` to apply [ui].tui changes";
         // Unpinned (started on a conflicting checkout): pin once the conflict is resolved.
@@ -806,6 +863,8 @@ impl Supervisor {
         let was_unobserved = self.last_config_state.is_none();
         // The other primary wins over read errors: the config, layout and skill root stay put.
         if observed.other_present {
+            self.primary_empty_state.interrupt();
+            self.local_empty_state.interrupt();
             if self.last_config_state.as_ref() == Some(&observed) {
                 return ConfigReloadOutcome::Unchanged;
             }
@@ -833,13 +892,22 @@ impl Supervisor {
                 FileState::ReadError(msg) => Some(msg.clone()),
                 _ => None,
             });
-        // Read errors re-check every tick (deduplicated by message) so recovery is noticed.
-        if read_error.is_none() && self.last_config_state.as_ref() == Some(&observed) {
-            return ConfigReloadOutcome::Unchanged;
-        }
+        // Errors retain their precedence and invalidate pending confirmation evidence.
         if let Some(msg) = read_error {
+            self.primary_empty_state.interrupt();
+            self.local_empty_state.interrupt();
             self.last_config_state = Some(observed);
             return self.record_config_error(msg);
+        }
+        // Observe both layers even when one blocks. Hold the entire last-good config, and
+        // leave the observation/error/warning cache untouched until all blockers clear.
+        let primary_pending = self.primary_empty_state.defer(&observed.active, now);
+        let local_pending = self.local_empty_state.defer(&observed.local, now);
+        if primary_pending || local_pending {
+            return ConfigReloadOutcome::Unchanged;
+        }
+        if self.last_config_state.as_ref() == Some(&observed) {
+            return ConfigReloadOutcome::Unchanged;
         }
 
         if observed.active == FileState::Missing && observed.local == FileState::Missing {
@@ -3436,6 +3504,358 @@ mod tests {
         match kind {
             LayoutKind::Personal => PERSONAL_TOML,
             LayoutKind::Shared => CONFIG_FILE,
+        }
+    }
+
+    #[test]
+    fn empty_reload_confirms_each_layer_in_both_layouts() {
+        for primary in [CONFIG_FILE, PERSONAL_TOML] {
+            for target in [primary, ".autobuild/local.toml"] {
+                for primary_missing in [false, true] {
+                    if primary_missing && target == primary {
+                        continue;
+                    }
+                    let tmp = TempDir::new().unwrap();
+                    let root = tmp.path();
+                    // Pin the personal layout before optionally removing its primary.
+                    write_rel(
+                        root,
+                        primary,
+                        &format!("unknown_key = true\n{LOCAL_TEST_BASE}"),
+                    );
+                    write_local_toml(root, "[runtime]\nmax_concurrent_turns = 7\n");
+                    let (mut sup, buffer) = buffered_supervisor(root, Config::load(root).unwrap());
+                    if primary_missing {
+                        fs::remove_file(root.join(primary)).unwrap();
+                    }
+                    let t = Instant::now();
+                    sup.reload_config_if_changed_at(t);
+                    let good = sup.config.clone();
+                    let warnings = sup.last_config_warnings.clone();
+                    let state = sup.last_config_state.clone();
+                    let logs = buffer.snapshot().len();
+                    write_rel(root, target, "");
+                    for ms in [0, 0, 249] {
+                        assert_eq!(
+                            sup.reload_config_if_changed_at(t + Duration::from_millis(ms)),
+                            ConfigReloadOutcome::Unchanged
+                        );
+                        assert_eq!(sup.config, good);
+                        assert_eq!(sup.last_config_state, state);
+                        assert_eq!(sup.last_config_warnings, warnings);
+                        assert_eq!(buffer.snapshot().len(), logs);
+                    }
+                    assert_eq!(
+                        sup.reload_config_if_changed_at(t + EMPTY_CONFIG_CONFIRMATION),
+                        ConfigReloadOutcome::Reloaded
+                    );
+                    assert_eq!(sup.config, Config::load(root).unwrap());
+                    assert_eq!(
+                        sup.reload_config_if_changed_at(t + Duration::from_secs(1)),
+                        ConfigReloadOutcome::Unchanged
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_observation_empty_is_valid_even_with_supplied_startup_config() {
+        for primary in [CONFIG_FILE, PERSONAL_TOML] {
+            for target in [primary, ".autobuild/local.toml"] {
+                let tmp = TempDir::new().unwrap();
+                write_rel(tmp.path(), primary, "");
+                write_rel(tmp.path(), target, "");
+                let mut supplied = Config::default();
+                supplied.runtime.max_concurrent_turns = 9;
+                let (mut sup, _) = buffered_supervisor(tmp.path(), supplied);
+                assert_eq!(
+                    sup.reload_config_if_changed_at(Instant::now()),
+                    ConfigReloadOutcome::Reloaded
+                );
+                assert_eq!(sup.config, Config::default());
+            }
+        }
+    }
+
+    #[test]
+    fn empty_reload_cancels_rearms_and_rejects_invalid_recovery() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write_toml(root, LOCAL_TEST_BASE);
+        let (mut sup, _) = buffered_supervisor(root, Config::load(root).unwrap());
+        let t = Instant::now();
+        sup.reload_config_if_changed_at(t);
+        let good = sup.config.clone();
+        for restored in [LOCAL_TEST_BASE, "[runtime]\nmax_concurrent_turns = 8\n"] {
+            write_toml(root, "");
+            assert_eq!(
+                sup.reload_config_if_changed_at(t),
+                ConfigReloadOutcome::Unchanged
+            );
+            write_toml(root, restored);
+            sup.reload_config_if_changed_at(t + Duration::from_millis(100));
+            assert_eq!(sup.config, Config::load(root).unwrap());
+        }
+        write_toml(root, "");
+        assert_eq!(
+            sup.reload_config_if_changed_at(t + Duration::from_secs(10)),
+            ConfigReloadOutcome::Unchanged
+        );
+        let last_good = sup.config.clone();
+        write_toml(root, "[broken");
+        assert!(matches!(
+            sup.reload_config_if_changed_at(t + Duration::from_secs(11)),
+            ConfigReloadOutcome::Error { logged: true, .. }
+        ));
+        assert_eq!(
+            sup.reload_config_if_changed_at(t + Duration::from_secs(12)),
+            ConfigReloadOutcome::Unchanged
+        );
+        let error = sup.last_config_error.clone();
+        write_toml(root, "");
+        assert_eq!(
+            sup.reload_config_if_changed_at(t + Duration::from_secs(13)),
+            ConfigReloadOutcome::Unchanged
+        );
+        assert_eq!(sup.config, last_good);
+        assert_eq!(sup.last_config_error, error);
+        write_toml(root, LOCAL_TEST_BASE);
+        assert_eq!(
+            sup.reload_config_if_changed_at(t + Duration::from_secs(14)),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config, good);
+        // Whitespace/comments are non-empty and apply without confirmation.
+        write_toml(root, " \n# intentional defaults\n");
+        assert_eq!(
+            sup.reload_config_if_changed_at(t + Duration::from_secs(15)),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config, Config::default());
+    }
+
+    #[test]
+    fn empty_layers_have_independent_windows_and_reload_current_snapshot() {
+        for stagger in [0, 200] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            write_toml(root, LOCAL_TEST_BASE);
+            write_local_toml(root, "[runtime]\nmax_concurrent_turns = 7\n");
+            let (mut sup, _) = buffered_supervisor(root, Config::load(root).unwrap());
+            let t = Instant::now();
+            sup.reload_config_if_changed_at(t);
+            let good = sup.config.clone();
+            write_toml(root, "");
+            sup.reload_config_if_changed_at(t);
+            write_local_toml(root, "");
+            sup.reload_config_if_changed_at(t + Duration::from_millis(stagger));
+            assert_eq!(sup.config, good);
+            assert_eq!(
+                sup.reload_config_if_changed_at(t + Duration::from_millis(stagger + 249)),
+                ConfigReloadOutcome::Unchanged
+            );
+            assert_eq!(
+                sup.reload_config_if_changed_at(t + Duration::from_millis(stagger + 250)),
+                ConfigReloadOutcome::Reloaded
+            );
+            assert_eq!(sup.config, Config::default());
+            // Already confirmed primary must not re-arm when the other layer changes.
+            write_local_toml(root, "[runtime]\nmax_concurrent_turns = 9\n");
+            assert_eq!(
+                sup.reload_config_if_changed_at(t + Duration::from_secs(1)),
+                ConfigReloadOutcome::Reloaded
+            );
+            assert_eq!(sup.config.runtime.max_concurrent_turns, 9);
+            write_local_toml(root, "");
+            sup.reload_config_if_changed_at(t + Duration::from_secs(2));
+            write_toml(root, LOCAL_TEST_BASE);
+            sup.reload_config_if_changed_at(t + Duration::from_millis(2249));
+            assert_eq!(sup.config.runtime.max_concurrent_turns, 9);
+            sup.reload_config_if_changed_at(t + Duration::from_millis(2250));
+            assert_eq!(sup.config, Config::load(root).unwrap());
+        }
+    }
+
+    #[test]
+    fn empty_confirmation_is_interrupted_by_conflicts_and_read_errors() {
+        for fault in ["conflict", "directory", "dangling"] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            write_toml(root, LOCAL_TEST_BASE);
+            let (mut sup, _) = buffered_supervisor(root, Config::load(root).unwrap());
+            let t = Instant::now();
+            sup.reload_config_if_changed_at(t);
+            let good = sup.config.clone();
+            write_toml(root, "");
+            sup.reload_config_if_changed_at(t);
+            let rel = if fault == "conflict" {
+                PERSONAL_TOML
+            } else {
+                ".autobuild/local.toml"
+            };
+            match fault {
+                "conflict" => write_rel(root, rel, ""),
+                "directory" => fs::create_dir_all(root.join(rel)).unwrap(),
+                _ => dangle(root, rel),
+            }
+            assert!(matches!(
+                sup.reload_config_if_changed_at(t + Duration::from_secs(1)),
+                ConfigReloadOutcome::Error { logged: true, .. }
+            ));
+            assert_eq!(sup.config, good);
+            if fault == "directory" {
+                fs::remove_dir(root.join(rel)).unwrap();
+            } else {
+                fs::remove_file(root.join(rel)).unwrap();
+            }
+            let recovery = t + Duration::from_secs(2);
+            assert_eq!(
+                sup.reload_config_if_changed_at(recovery),
+                ConfigReloadOutcome::Unchanged
+            );
+            assert_eq!(
+                sup.reload_config_if_changed_at(recovery + Duration::from_millis(249)),
+                ConfigReloadOutcome::Unchanged
+            );
+            assert_eq!(
+                sup.reload_config_if_changed_at(recovery + EMPTY_CONFIG_CONFIRMATION),
+                ConfigReloadOutcome::Reloaded
+            );
+            assert_eq!(sup.config, Config::default());
+        }
+    }
+
+    #[test]
+    fn missing_cancels_empty_confirmation_and_defaults_apply_immediately() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write_toml(root, LOCAL_TEST_BASE);
+        let (mut sup, _) = buffered_supervisor(root, Config::load(root).unwrap());
+        let t = Instant::now();
+        sup.reload_config_if_changed_at(t);
+        write_toml(root, "");
+        sup.reload_config_if_changed_at(t);
+        fs::remove_file(root.join(CONFIG_FILE)).unwrap();
+        assert_eq!(
+            sup.reload_config_if_changed_at(t),
+            ConfigReloadOutcome::ReloadedDefault
+        );
+        write_toml(root, "");
+        assert_eq!(
+            sup.reload_config_if_changed_at(t),
+            ConfigReloadOutcome::Reloaded
+        );
+    }
+
+    #[test]
+    fn transient_empty_reload_keeps_real_hook_worker_and_cursor() {
+        for invalid in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let output = root.join("delivered.jsonl");
+            let text = format!(
+                "[hooks.sink]\ncommand = 'cat >> {}'\nevents = ['message.general']\n",
+                output.display()
+            );
+            write_toml(root, &text);
+            let (mut sup, _) = buffered_supervisor(root, Config::load(root).unwrap());
+            sup.startup().unwrap();
+            let mut board = Board::open_and_init(&board_db_path(root)).unwrap();
+            board.seed_default_channels().unwrap();
+            let t = Instant::now();
+            sup.reload_config_if_changed_at(t);
+            let sync = |sup: &mut Supervisor| {
+                sup.hooks
+                    .sync(&sup.config, sup.holder.as_deref(), sup.is_fenced());
+            };
+            let wait = |sup: &mut Supervisor, condition: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    sync(sup);
+                    if condition() {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "hook condition timed out");
+                    thread::sleep(Duration::from_millis(10));
+                }
+            };
+            wait(&mut sup, &|| {
+                board.get_hook_cursor("sink").unwrap().is_some()
+            });
+            let incarnation = board.get_hook_cursor("sink").unwrap().unwrap().incarnation;
+            write_toml(root, "");
+            assert_eq!(
+                sup.reload_config_if_changed_at(t),
+                ConfigReloadOutcome::Unchanged
+            );
+            sync(&mut sup);
+            assert_eq!(
+                sup.hooks.slot_states()["sink"],
+                crate::hooks::manager::SlotState::Running
+            );
+            assert!(sup.hooks.pending_targets().is_empty());
+            assert!(sup.hooks.outstanding_retire().is_none());
+            let mut seqs = Vec::new();
+            board
+                .post_message("general", None, "user", "during empty", &[])
+                .unwrap();
+            seqs.push(board.latest_event_id().unwrap());
+            wait(&mut sup, &|| {
+                board
+                    .get_hook_cursor("sink")
+                    .unwrap()
+                    .is_some_and(|c| c.last_event_id == seqs[0])
+            });
+            assert_eq!(
+                board.get_hook_cursor("sink").unwrap().unwrap().incarnation,
+                incarnation
+            );
+            if invalid {
+                write_toml(root, "[broken");
+                assert!(matches!(
+                    sup.reload_config_if_changed_at(t + Duration::from_millis(100)),
+                    ConfigReloadOutcome::Error { logged: true, .. }
+                ));
+                assert_eq!(
+                    sup.reload_config_if_changed_at(t + Duration::from_millis(101)),
+                    ConfigReloadOutcome::Unchanged
+                );
+                sync(&mut sup);
+                board
+                    .post_message("general", None, "user", "during invalid", &[])
+                    .unwrap();
+                seqs.push(board.latest_event_id().unwrap());
+            }
+            write_toml(root, &text);
+            sup.reload_config_if_changed_at(t + Duration::from_millis(200));
+            sync(&mut sup);
+            board
+                .post_message("general", None, "user", "restored", &[])
+                .unwrap();
+            seqs.push(board.latest_event_id().unwrap());
+            wait(&mut sup, &|| {
+                board
+                    .get_hook_cursor("sink")
+                    .unwrap()
+                    .is_some_and(|c| c.last_event_id == *seqs.last().unwrap())
+            });
+            assert_eq!(
+                board.get_hook_cursor("sink").unwrap().unwrap().incarnation,
+                incarnation
+            );
+            let delivered: Vec<i64> = fs::read_to_string(output)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"]
+                        .as_i64()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(delivered, seqs);
+            assert!(sup.hooks.sent_retires().is_empty());
+            sup.drain().unwrap();
         }
     }
 
