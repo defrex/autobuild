@@ -61,3 +61,5 @@ Make sure optional dependencies are enabled when installing (do not pass `--no-o
 ## Dist-tags
 
 Stable releases use `latest`. Alpha and beta releases use `alpha` and `beta` respectively. Other prereleases use `next`.
+
+Stable (`latest`) releases also advance `beta` on all five npm packages when the tag is absent or strictly older by SemVer. Equal versions are retry no-ops; newer versions (including newer prereleases) are preserved based on each registry read. Within one workflow run, each platform package finishes publishing (or skipping an existing version) and beta promotion before the wrapper is processed. Cross-release registry read/write races are outside this ordering guarantee. Prerelease publishing is unchanged.

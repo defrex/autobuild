@@ -11,6 +11,10 @@ This repository ships Autobuild 2.0 as a single self-contained Rust binary (`ab`
 
 ## 1. How the Release Pipeline Works
 
+Stable (`latest`) releases also advance `beta` on all five npm packages when the tag is absent or strictly older by SemVer. Equal versions are retry no-ops; newer versions (including newer prereleases) are preserved based on each registry read. Within one workflow run, each platform package finishes publishing (or skipping an existing version) and beta promotion before the wrapper is processed. Cross-release registry read/write races are outside this ordering guarantee. Prerelease publishing is unchanged.
+
+Promotion runs in CI using `secrets.NPM_TOKEN`. Registry lookup, JSON validation, and SemVer errors stop the job. Each beta mutation retries up to five times with two seconds between failures; exhaustion stops subsequent packages.
+
 ### Key Files
 - `Cargo.toml` — Single version source of truth (`[package].version`), `[profile.release]` (`lto = "thin"`, `strip = true`, `codegen-units = 1`), and `[package.metadata.binstall]` metadata.
 - `npm/autobuild/` — Wrapper package template (`@defrex/autobuild`) containing `bin/ab.js` (Node/Bun launcher resolving the matching platform binary via `require.resolve`), `package.json`, and `README.md`.
@@ -178,6 +182,10 @@ gh workflow run release.yml --repo defrex/autobuild --ref main -f dry_run=true
 ---
 
 ## 5. Troubleshooting & Gotchas
+
+For stable releases, check all five beta tags after CI completes. If promotion fails, inspect registry/authentication errors or invalid tag data and rerun the workflow after correcting the cause; already-published packages still receive the beta check. No local NPM_TOKEN is needed.
+
+The read-only helper `node scripts/release.mjs --should-advance-tag <candidate> [current]` prints exactly `true` or `false` with exit 0; missing/empty current advances. Invalid SemVer or arguments exit 1. It needs no repository manifests, Git, or npm.
 
 - **Failed CI run before anything published:** If a build job fails before `Create GitHub Release` or `Publish npm packages` runs (confirm via `gh release view` and `npm view`), fix the issue on `main`, delete the unpublished tag locally and remotely (`git tag -d v<ver> && git push origin :refs/tags/v<ver>`), and re-run `node scripts/release.mjs <ver> --push`.
 - **Never re-tag a version already published to npm:** npm versions are immutable. If a release fails partway through npm publish, re-running the failed workflow job is safe (`publish_if_missing` skips already-published packages); if code needs a fix after publishing, bump to the next version (e.g. `alpha.2`).

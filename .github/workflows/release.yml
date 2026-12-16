@@ -414,10 +414,37 @@ jobs:
             local pkg="$2"
             if npm view "${pkg}@${VERSION}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
               echo "Skipping ${pkg}@${VERSION}: already published on npm."
-              return 0
+            else
+              echo "Publishing ${pkg}@${VERSION} (dist-tag: ${NPM_TAG})..."
+              npm publish "${dir}" --access public --tag "${NPM_TAG}" --provenance
             fi
-            echo "Publishing ${pkg}@${VERSION} (dist-tag: ${NPM_TAG})..."
-            npm publish "${dir}" --access public --tag "${NPM_TAG}" --provenance
+
+            if [[ "${NPM_TAG}" == "latest" ]]; then
+              local tags current advance attempt
+              tags=$(npm view "${pkg}" dist-tags --json --registry=https://registry.npmjs.org)
+              current=$(node -e '
+                const tags = JSON.parse(process.argv[1]);
+                if (tags === null || typeof tags !== "object" || Array.isArray(tags)) {
+                  throw new Error("Expected an npm dist-tag object");
+                }
+                const beta = Object.hasOwn(tags, "beta") ? tags.beta : "";
+                if (typeof beta !== "string") throw new Error("Expected a string beta dist-tag");
+                process.stdout.write(beta);
+              ' "${tags}")
+              advance=$(node scripts/release.mjs --should-advance-tag "${VERSION}" "${current}")
+              if [[ "${advance}" == "true" ]]; then
+                for attempt in 1 2 3 4 5; do
+                  if npm dist-tag add "${pkg}@${VERSION}" beta --registry=https://registry.npmjs.org; then
+                    break
+                  fi
+                  if [[ "${attempt}" == 5 ]]; then
+                    echo "Error: could not advance ${pkg} beta after 5 attempts." >&2
+                    return 1
+                  fi
+                  sleep 2
+                done
+              fi
+            fi
           }
 
           # Publish the 4 platform binary packages first so @defrex/autobuild

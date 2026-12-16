@@ -39,6 +39,8 @@ We keep the existing `@defrex/autobuild` package name and `ab` bin entry, shippi
   - `@defrex/autobuild-linux-arm64` (`"os": ["linux"]`, `"cpu": ["arm64"]`)
 
 **npm dist-tags & consuming-repo pin updates:**
+
+Stable (`latest`) releases also advance `beta` on all five npm packages when the tag is absent or strictly older by SemVer. Equal versions are retry no-ops; newer versions (including newer prereleases) are preserved based on each registry read. Within one workflow run, each platform package finishes publishing (or skipping an existing version) and beta promotion before the wrapper is processed. Cross-release registry read/write races are outside this ordering guarantee. Prerelease publishing is unchanged.
 - Alpha pre-release tags (`-alpha` / `-alpha.*`, e.g. `2.0.0-alpha.3`) publish under dist-tag **`alpha`**; beta pre-release tags (`-beta` / `-beta.*`, e.g. `2.0.0-beta.1`) publish under dist-tag **`beta`**; other pre-release tags containing `-` (e.g. `2.0.0-rc.1`) publish under dist-tag **`next`**, so 1.x users on `latest` are unaffected.
 - Stable `2.x.y` tags publish under **`latest`**.
 - Consuming JS projects pin `@defrex/autobuild` directly in `package.json` (`devDependencies`) and update their pin via normal package-manager commands (e.g. `bun add -D @defrex/autobuild@beta` or pinning an exact version `"2.0.0-beta.1"`). Because `optionalDependencies` are exact-pinned, updating the single `@defrex/autobuild` entry atomically updates the `ab` binary across all developer machines on install.
