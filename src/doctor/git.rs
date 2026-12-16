@@ -33,6 +33,24 @@ pub(super) fn setup_checks(ctx: &Ctx<'_>, config_has_1x: bool) -> Vec<Check> {
         .uninitialized()
     }];
 
+    let promotion = match crate::init::promote::unfinished(ctx.root) {
+        Ok(None) => None,
+        Ok(Some(interrupted)) => {
+            let commands = interrupted.recovery.clone();
+            let refusal = crate::init::InitRefusal::PromotionInterrupted(Box::new(interrupted));
+            Some(
+                Check::new(cat, "setup.promotion", Status::Error, refusal.message())
+                    .hint(refusal.remedy())
+                    .commands(commands),
+            )
+        }
+        Err(refusal) => Some(
+            Check::new(cat, "setup.promotion", Status::Error, refusal.message())
+                .hint(refusal.remedy()),
+        ),
+    };
+    checks.extend(promotion);
+
     if state_dir(ctx.root).join("autobuild.sqlite").exists() {
         let migrated = ctx.config.is_some() && !config_has_1x;
         checks.push(if migrated {

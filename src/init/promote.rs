@@ -171,17 +171,17 @@ impl PromotionPlan {
             let mark = if f.customized { " (customized)" } else { "" };
             out.push_str(&format!("    {}  <-  {}{mark}\n", f.to, f.from));
         }
-        let mut baselines: Vec<(String, String, usize)> = Vec::new();
+        let mut baselines: Vec<(String, usize)> = Vec::new();
         for f in self.files.iter().filter(|f| f.kind == FileKind::Baseline) {
             match baselines.iter_mut().find(|(skill, ..)| *skill == f.skill) {
-                Some(entry) => entry.2 += 1,
-                None => baselines.push((f.skill.clone(), f.from.clone(), 1)),
+                Some(entry) => entry.1 += 1,
+                None => baselines.push((f.skill.clone(), 1)),
             }
         }
         if !baselines.is_empty() {
             out.push_str("  baselines:\n");
             let shared = skills::pristine_root_rel();
-            for (skill, _, n) in &baselines {
+            for (skill, n) in &baselines {
                 let files = if *n == 1 { "file" } else { "files" };
                 out.push_str(&format!(
                     "    {shared}/{skill}/  <-  {PERSONAL_SKILLS_DIR}/{PRISTINE_DIR}/{skill}/ ({n} {files})\n"
@@ -356,8 +356,11 @@ impl PromotionReport {
         for r in &self.review {
             out.push_str(&format!("  {r}\n"));
         }
-        for h in &self.hints {
-            out.push_str(&format!("  {}:{}: {}\n", h.file, h.line, h.reason));
+        if !self.hints.is_empty() {
+            out.push_str("  personal values to review:\n");
+            for h in &self.hints {
+                out.push_str(&format!("    {}:{}: {}\n", h.file, h.line, h.reason));
+            }
         }
         for w in &self.warnings {
             out.push_str(&format!("  warning: {w}\n"));
@@ -1111,6 +1114,11 @@ fn classify_file(root: &Path, rel: &str, sha: &str) -> Found {
 }
 
 fn classify_link(root: &Path, rel: &str, target: &str) -> Found {
+    match skill_fs::probe_dir(root, parent_rel(rel)) {
+        Ok(DirNode::Absent) => return Found::Absent,
+        Err(_) => return Found::Changed,
+        Ok(DirNode::Dir) => {}
+    }
     let full = root.join(rel);
     match fs::symlink_metadata(&full) {
         Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
@@ -1546,15 +1554,17 @@ fn rollback(plan: &PromotionPlan, done: &Done, cause: String) -> PromoteError {
         {
             leftover(&mut left, &format!("{dir}/{JOURNAL_FILE}"), f.to_string());
         }
-        if left.is_empty() {
-            if let Err(err) = fs::remove_dir(root.join(dir)) {
-                leftover(&mut left, dir, format!("not removed: {err}"));
-            } else if done.created_promoted_parent
-                && let Err(err) = fs::remove_dir(root.join(PROMOTED_DIR))
-            {
-                leftover(&mut left, PROMOTED_DIR, format!("not removed: {err}"));
-            }
+        if left.is_empty()
+            && let Err(err) = fs::remove_dir(root.join(dir))
+        {
+            leftover(&mut left, dir, format!("not removed: {err}"));
         }
+    }
+    if left.is_empty()
+        && done.created_promoted_parent
+        && let Err(err) = fs::remove_dir(root.join(PROMOTED_DIR))
+    {
+        leftover(&mut left, PROMOTED_DIR, format!("not removed: {err}"));
     }
     if left.is_empty() {
         return PromoteError::RolledBack { cause };

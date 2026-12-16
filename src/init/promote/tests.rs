@@ -694,6 +694,20 @@ fn execute_exports_and_retires_the_personal_primary() {
                     let lease = lease(root).expect("lease held while exporting");
                     let holder = SupervisorHolder::parse(&lease.holder).unwrap();
                     assert_eq!(holder.pid, std::process::id());
+                    let mut other = Board::open(&board_db_path(root)).unwrap();
+                    let err = crate::supervisor::lifecycle::acquire_supervisor_lease(
+                        &mut other,
+                        &SupervisorHolder::current(),
+                    )
+                    .unwrap_err();
+                    assert!(
+                        err.to_string()
+                            .contains(&format!("another process (pid {})", holder.pid))
+                    );
+                    assert_eq!(
+                        other.observe_supervisor_lease().unwrap().unwrap().holder,
+                        lease.holder
+                    );
                     seen.set(true);
                 }
             })),
@@ -1279,4 +1293,205 @@ fn a_supervisor_started_after_the_preview_refuses_execute() {
     ));
     assert_eq!(snapshot(root, false), before);
     assert_eq!(lease(root).unwrap().holder, "someone-else");
+}
+
+/// Doctor must report the scanner's exact guidance without mutating recovery evidence.
+fn doctor_promotion(root: &Path) {
+    let before = snapshot(root, true);
+    let env = crate::doctor::DoctorEnv {
+        path: Some("".into()),
+        var: Box::new(|_| None),
+    };
+    let report = crate::doctor::run(root, &env).report;
+    let check = report.checks.iter().find(|c| c.id == "setup.promotion");
+    match unfinished(root) {
+        Ok(None) => assert!(check.is_none()),
+        result => {
+            let (refusal, commands) = match result {
+                Ok(Some(i)) => {
+                    let commands = i.recovery.clone();
+                    (InitRefusal::PromotionInterrupted(Box::new(i)), commands)
+                }
+                Err(r) => (r, Vec::new()),
+                _ => unreachable!(),
+            };
+            let check = check.expect("promotion diagnostic");
+            assert_eq!(check.status, crate::doctor::Status::Error);
+            assert_eq!(check.summary, refusal.message());
+            assert_eq!(check.hint.as_deref(), Some(refusal.remedy().as_str()));
+            assert_eq!(check.commands, commands);
+            assert!(!report.ok);
+            assert_ne!(report.state, crate::doctor::RepoState::Healthy);
+        }
+    }
+    assert_eq!(snapshot(root, true), before);
+}
+
+#[test]
+fn doctor_reports_interrupted_export_and_changed_paths_read_only() {
+    let tmp = personal();
+    let root = tmp.path();
+    doctor_promotion(root);
+    let p = plan(root).unwrap();
+    assert_eq!(
+        execute_with(&p, &mut faults(None, Some(Step::Write(1)))),
+        Err(PromoteError::Stopped)
+    );
+    assert!(root.join(".autobuild/autobuild.toml").exists());
+    doctor_promotion(root);
+    write(root, &p.files[0].to, "changed by user");
+    let i = unfinished(root).unwrap().unwrap();
+    assert!(i.changed.contains(&p.files[0].to));
+    assert!(!i.recovery.iter().any(|c| c.contains(&p.files[0].to)));
+    doctor_promotion(root);
+    // Layout conflicts and invalid configuration must not hide the journal.
+    write(root, "autobuild.toml", "invalid = [");
+    doctor_promotion(root);
+    fs::remove_file(root.join("autobuild.toml")).unwrap();
+    write(root, ".autobuild/autobuild.toml", "invalid = [");
+    doctor_promotion(root);
+}
+
+#[test]
+fn doctor_reports_unreadable_journals_and_respects_commit_point() {
+    let tmp = personal();
+    let root = tmp.path();
+    let p = plan(root).unwrap();
+    let dir = ".autobuild/promoted/test";
+    let rel = format!("{dir}/{JOURNAL_FILE}");
+    write(root, &rel, "invalid json");
+    doctor_promotion(root);
+    let mut journal = Journal::new(&p);
+    journal.version += 1;
+    fs::write(root.join(&rel), journal.to_bytes()).unwrap();
+    doctor_promotion(root);
+    journal.version = JOURNAL_VERSION;
+    journal.state = STATE_COMPLETE.into();
+    fs::write(root.join(&rel), journal.to_bytes()).unwrap();
+    doctor_promotion(root);
+    journal.state = STATE_EXPORTING.into();
+    fs::write(root.join(&rel), journal.to_bytes()).unwrap();
+    fs::write(root.join(dir).join(CONFIG_FILE), &p.primary).unwrap();
+    assert!(unfinished(root).unwrap().is_none());
+    doctor_promotion(root);
+    fs::remove_dir_all(root.join(PROMOTED_DIR)).unwrap();
+    let external = TempDir::new().unwrap();
+    symlink(external.path(), root.join(PROMOTED_DIR)).unwrap();
+    doctor_promotion(root);
+}
+
+#[test]
+fn link_classification_rejects_redirected_ancestors_and_preserves_external_leaf() {
+    let rel = ".claude/skills/ab-coder";
+    let target = link_target(rel);
+    for ancestor in [".claude", ".claude/skills"] {
+        let tmp = personal();
+        let root = tmp.path();
+        let p = plan(root).unwrap();
+        assert!(classify_link(root, rel, &target) == Found::Absent);
+        fs::create_dir_all(root.join(".claude/skills")).unwrap();
+        symlink(&target, root.join(rel)).unwrap();
+        assert!(classify_link(root, rel, &target) == Found::Matches);
+        assert!(classify_link(root, rel, "wrong") == Found::Changed);
+
+        let external = TempDir::new().unwrap();
+        let leaf = if ancestor == ".claude" {
+            "skills/ab-coder"
+        } else {
+            "ab-coder"
+        };
+        fs::rename(root.join(ancestor), external.path().join("moved")).unwrap();
+        symlink(external.path().join("moved"), root.join(ancestor)).unwrap();
+        let before = snapshot(external.path(), true);
+        assert!(classify_link(root, rel, &target) == Found::Changed);
+        let mut journal = Journal::new(&p);
+        journal.links = vec![JournalLink {
+            path: rel.into(),
+            target: target.clone(),
+        }];
+        let i = interrupted(root, ".autobuild/promoted/test", &journal);
+        assert!(i.changed.contains(&rel.to_string()));
+        assert!(!i.matching.contains(&rel.to_string()));
+        assert!(
+            !i.recovery
+                .iter()
+                .any(|c| c.starts_with("rm --") && c.contains(rel))
+        );
+        let done = Done {
+            created_links: vec![rel.into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            rollback(&p, &done, "test".into()),
+            PromoteError::Incomplete { .. }
+        ));
+        assert_eq!(snapshot(external.path(), true), before);
+        assert!(external.path().join("moved").join(leaf).is_symlink());
+    }
+}
+
+#[test]
+fn rollback_cleans_only_created_empty_promoted_parent_without_journal_dir() {
+    for (created, nonempty, leftover) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let tmp = personal();
+        let root = tmp.path();
+        let p = plan(root).unwrap();
+        fs::create_dir_all(root.join(PROMOTED_DIR)).unwrap();
+        if nonempty {
+            write(root, ".autobuild/promoted/evidence", "keep");
+        }
+        let mut done = Done {
+            created_promoted_parent: created,
+            ..Default::default()
+        };
+        if leftover {
+            write(root, &p.files[0].to, "changed");
+            done.written_files.push(0);
+        }
+        let result = rollback(&p, &done, "test".into());
+        assert_eq!(
+            matches!(result, PromoteError::Incomplete { .. }),
+            nonempty || leftover
+        );
+        assert_eq!(
+            root.join(PROMOTED_DIR).exists(),
+            !created || nonempty || leftover
+        );
+    }
+}
+
+#[test]
+fn success_report_groups_personal_values_after_review_paths_only_when_present() {
+    let tmp = personal();
+    let root = tmp.path();
+    append(
+        root,
+        ".autobuild/skills/ab-coder/SKILL.md",
+        "\nReview ~/private\n",
+    );
+    let p = plan(root).unwrap();
+    let mut report = execute(&p).unwrap();
+    let rendered = report.render();
+    let heading = rendered.find("  personal values to review:\n").unwrap();
+    for path in &report.review {
+        assert!(rendered.find(&format!("  {path}\n")).unwrap() < heading);
+    }
+    for hint in &report.hints {
+        assert!(
+            rendered
+                .find(&format!(
+                    "    {}:{}: {}\n",
+                    hint.file, hint.line, hint.reason
+                ))
+                .unwrap()
+                > heading
+        );
+    }
+    report.hints.clear();
+    assert!(!report.render().contains("personal values to review:"));
 }

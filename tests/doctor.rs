@@ -1120,3 +1120,55 @@ fn personal_doctor_scans_only_the_selected_tree_and_names_its_primary() {
         "{c}"
     );
 }
+
+#[test]
+fn unfinished_promotion_is_partial_read_only_and_clears_after_explicit_cleanup() {
+    let env = Env::new();
+    init_personal_healthy(&env);
+    let root = env.root();
+    let dir = root.join(".autobuild/promoted/interrupted");
+    fs::create_dir_all(&dir).unwrap();
+    let journal = serde_json::json!({
+        "version": 1, "ab_version": "test", "started_at": "test", "state": "exporting",
+        "backup": "autobuild.toml",
+        "primary": {"path": "autobuild.toml", "sha256": "0".repeat(64)},
+        "files": [], "links": [], "dirs": []
+    });
+    fs::write(dir.join("promotion.json"), journal.to_string()).unwrap();
+    let before = support::snapshot_tree(root);
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let (code, json, _) = env.doctor_json();
+    assert_eq!(code, Some(1));
+    assert_eq!(json["state"], "partial");
+    assert_eq!(json["ok"], false);
+    let check = json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "setup.promotion")
+        .unwrap();
+    assert_eq!(check["status"], "error");
+    assert_eq!(
+        check["commands"],
+        serde_json::json!(["rm -r -- .autobuild/promoted/interrupted"])
+    );
+    let out = env.ab(&["doctor"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("journal .autobuild/promoted/interrupted/promotion.json"));
+    assert!(text.contains("re-run `ab init --shared`"));
+    assert_eq!(support::snapshot_tree(root), before);
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+
+    fs::remove_dir_all(dir).unwrap();
+    let (code, json, _) = env.doctor_json();
+    assert_eq!(code, Some(0));
+    assert_eq!(json["state"], "healthy");
+    assert!(
+        !json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "setup.promotion")
+    );
+}

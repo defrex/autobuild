@@ -237,6 +237,7 @@ fn yes_promotes_reports_and_leaves_git_alone() {
     fs::create_dir_all(root.join(".autobuild/logs")).unwrap();
     fs::write(root.join(".autobuild/logs/run.log"), MARKER).unwrap();
     fs::write(root.join(".autobuild/artifacts/a.txt"), MARKER).unwrap();
+    append(root, PERSONAL_PRIMARY, "\n# Review ~/private\n");
     let head = git(root, &["rev-parse", "HEAD"]);
     let primary = fs::read(root.join(PERSONAL_PRIMARY)).unwrap();
 
@@ -247,6 +248,7 @@ fn yes_promotes_reports_and_leaves_git_alone() {
         "Promoted the personal setup to shared.",
         "backup: .autobuild/promoted/",
         "Review before committing:",
+        "  personal values to review:\n    autobuild.toml:",
         ".agents/skills/ab-coder/",
         "did not stage, commit or push",
         "mv -- .autobuild/promoted/",
