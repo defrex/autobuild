@@ -22,15 +22,20 @@ pub(super) fn setup_checks(ctx: &Ctx<'_>, config_has_1x: bool) -> Vec<Check> {
     let mut checks = vec![if ctx.board_present {
         Check::new(cat, "setup.board", Status::Ok, ".autobuild/board.db exists")
     } else {
-        Check::new(
+        let check = Check::new(
             cat,
             "setup.board",
             Status::Error,
             "Autobuild is not initialized: .autobuild/board.db does not exist",
         )
-        .hint("run `ab init`")
-        .commands(vec!["ab init".to_string()])
-        .uninitialized()
+        .uninitialized();
+        if super::fresh_non_git(ctx.root, ctx.layout) {
+            check.hint(super::NON_GIT_INIT_HINT)
+        } else {
+            check
+                .hint("run `ab init`")
+                .commands(vec!["ab init".to_string()])
+        }
     }];
 
     let promotion = match crate::init::promote::unfinished(ctx.root) {
@@ -184,7 +189,7 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
 
     // 2. `.autobuild/` ignored. A personal setup must be: its files are never committed.
     checks.push(if ctx.layout.kind == Some(LayoutKind::Personal) {
-        personal_state_ignored(root)
+        personal_state_ignored(ctx)
     } else {
         shared_state_ignored(root)
     });
@@ -270,7 +275,8 @@ fn shared_state_ignored(root: &Path) -> Check {
 /// `git.state_ignored` for a personal setup (read-only: the preflight's `ls-files` and
 /// `check-ignore` checks). Tracked destinations are checked even when `.autobuild/` is ignored: a
 /// force-added file under an ignored directory is still committed.
-fn personal_state_ignored(root: &Path) -> Check {
+fn personal_state_ignored(ctx: &Ctx<'_>) -> Check {
+    let root = ctx.root;
     let cat = Category::Git;
     let id = "git.state_ignored";
     if !git::is_inside_work_tree(root) {
@@ -280,7 +286,11 @@ fn personal_state_ignored(root: &Path) -> Check {
             Status::Error,
             "a personal setup needs a Git work tree to keep .autobuild/ out of commits, and this checkout is not one",
         )
-        .hint("run `git init`, or move .autobuild/autobuild.toml aside and use `ab init --shared`");
+        .hint(if ctx.layout.primary_present {
+            "run `git init`, then `ab init` for a personal setup; or move .autobuild/autobuild.toml aside and use `ab init --shared` for a non-Git scratch board"
+        } else {
+            super::NON_GIT_INIT_HINT
+        });
     }
     let status = match crate::init::personal_exclusion_status(root) {
         Ok(status) => status,
@@ -321,10 +331,10 @@ fn personal_state_ignored(root: &Path) -> Check {
         )
         .detail(detail)
         .hint(match &status.rule {
-            Some(rule) => format!(
-                "run `ab init` (adds `/.autobuild/` to .git/info/exclude), or remove the overriding rule `{rule}`"
-            ),
-            None => "run `ab init` (adds `/.autobuild/` to .git/info/exclude), or remove the overriding rule".to_string(),
+            Some(rule) => {
+                format!("remove or adjust the overriding rule `{rule}`, then re-run `ab init`")
+            }
+            None => "run `ab init` (adds `/.autobuild/` to .git/info/exclude)".to_string(),
         });
     }
     Check::new(
