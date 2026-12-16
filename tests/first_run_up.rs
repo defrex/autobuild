@@ -504,6 +504,7 @@ fn signal_killed_session_is_cancellation() {
 fn missing_runner_exits_with_next_steps() {
     let env = Env::new();
     let run = env.run_pty(&["up"], &[]);
+    assert_up_retry_hint(&run.output);
     assert_eq!(run.code, Some(1), "{}", run.output);
     assert!(
         run.output
@@ -531,6 +532,7 @@ fn launch_failure_exits_nonzero() {
         "#!/nonexistent/interpreter\n",
     );
     let run = env.run_pty(&["up"], &[]);
+    assert_up_retry_hint(&run.output);
     assert_eq!(run.code, Some(1), "{}", run.output);
     assert!(
         run.output.contains("warning: failed to launch"),
@@ -553,6 +555,7 @@ fn failed_health_check_after_session() {
     env.stub_runners();
     env.go();
     let run = env.run_pty(&["up"], &[("STUB_MODE", "noop")]);
+    assert_up_retry_hint(&run.output);
     assert_eq!(run.code, Some(1), "{}", run.output);
     let after = run
         .output
@@ -995,4 +998,38 @@ fn desktop_attaches_to_a_headless_supervisor_and_forces_a_tui_when_starting() {
     owner.send(b"q");
     assert_eq!(owner.wait(timeout).code, Some(0));
     assert_eq!(env.supervisor_leases(), 0);
+}
+
+fn assert_up_retry_hint(output: &str) {
+    let next = output
+        .lines()
+        .find(|line| line.starts_with("Next: read"))
+        .unwrap_or_else(|| panic!("{output}"));
+    assert!(next.contains("(re-run `ab up` after fixes or config changes to resume setup and start Autobuild once healthy)"), "{next}");
+    assert!(!next.contains("re-run `ab init`"), "{next}");
+}
+
+#[test]
+fn generic_agent_signal_controls_first_up_on_a_tty() {
+    for raw in [
+        "", "  ", "0", " FaLsE ", "1", "true", "amp", "no", "off", "bad name", "director",
+    ] {
+        let env = Env::new();
+        env.stub_runners();
+        env.go();
+        let run = env.run_pty(&["up"], &[("AI_AGENT", raw), ("STUB_MODE", "edit-cancel")]);
+        assert_eq!(run.code, Some(1), "{raw:?}: {}", run.output);
+        let interactive = ["", "  ", "0", " FaLsE "].contains(&raw);
+        assert_eq!(
+            !env.launches().is_empty(),
+            interactive,
+            "{raw:?}: {}",
+            run.output
+        );
+        if !interactive {
+            assert_up_retry_hint(&run.output);
+        }
+        assert!(env.marker().is_file());
+        env.assert_nothing_dispatched(raw);
+    }
 }

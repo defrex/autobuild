@@ -990,11 +990,13 @@ An untracked, per-checkout layer for personal settings, merged over `autobuild.t
   |---|---|
   | `--no-agent`, then `--json`, then `--validate` | agent |
   | a non-empty external-agent harness variable (ADR 018 detectors, e.g. `CLAUDECODE`, `CODEX_THREAD_ID`) | agent |
+  | generic `AI_AGENT`, after all explicit harness detectors: trimmed non-empty value other than `0` or case-insensitive `false` (ADR 018; reason `AI_AGENT`) | agent |
   | a non-empty turn-identity variable: `AB_TURN_ID`, `AB_ROLE`, `AB_ACTOR`, `AB_BUILD` (not `AB_REPO_ROOT`, `AB_NO_UPDATE_CHECK` or the npm wrapper's `AB_NPM_WRAPPER*`) | agent |
   | stdin or stdout not a terminal | agent |
   | otherwise | interactive |
 
-- **Agent mode:** human output prints the init lines (warnings on stderr), the doctor report, then `Next:` lines: the migration checklist first for `legacy_1x`, then the guide and "re-run `ab doctor` until it is healthy" (or `Autobuild is healthy; nothing to set up.`). `--json` prints exactly one `InitResponse`.
+- The shared detector preserves explicit harness non-empty semantics and precedence. `AI_AGENT` trims values; empty, `0`, and case-insensitive `false` are unset. Valid non-reserved ASCII names become `external:<lowercase-name>` for messaging (including `no`/`off`); booleans `1`/`true`/`yes`/`on`, internal roles, `system`/`user`/`external`, and invalid names become bare `external`. Both named and unnamed affirmative signals select agent setup mode. Identity overrides remain unchanged; `AB_ACTOR=user` is still a turn-identity input for mode selection, not an interactive override. Detection does not change global Service identity.
+- **Agent mode:** human output prints the init lines (warnings on stderr), the doctor report, then `Next:` lines: the migration checklist first for `legacy_1x`, then the guide and "re-run `ab doctor` until it is healthy" (or `Autobuild is healthy; nothing to set up.`). `ab init` retry hints say "re-run `ab init` after config changes". First-run `ab up` unfinished hints instead say "re-run `ab up` after fixes or config changes to resume setup and start Autobuild once healthy". The shared setup prompt still asks for `ab init` after shared config changes to sync `.claude/skills` links. `--json` prints exactly one `InitResponse`.
 - **Interactive mode:** the same output, then:
   - `healthy`: prints `Autobuild is healthy; nothing to set up.` and launches nothing.
   - Otherwise it picks a CLI. The configured `[director].runner` comes first when the config loads, it is `claude` / `codex` / `agy`, and it is on `PATH`; then `claude`, `codex`, `agy` in that order.

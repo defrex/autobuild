@@ -325,6 +325,61 @@ mod pty {
     }
 
     #[test]
+    fn shared_init_keeps_init_retry_hint() {
+        for agent in [false, true] {
+            let env = Env::new();
+            let vars = if agent {
+                vec![("AI_AGENT", "amp")]
+            } else {
+                vec![]
+            };
+            let run = run_on_pty(&env, &["init", "--shared"], &vars);
+            assert_eq!(run.code, Some(0), "{}", run.output);
+            let next = run
+                .output
+                .lines()
+                .find(|line| line.starts_with("Next: read"))
+                .unwrap();
+            assert!(next.contains(".agents/skills/ab-guide/SKILL.md"), "{next}");
+            assert!(
+                next.contains("(re-run `ab init` after config changes)"),
+                "{next}"
+            );
+            assert!(env.launches().is_empty());
+        }
+    }
+
+    #[test]
+    fn generic_agent_signal_controls_tty_setup() {
+        for raw in [
+            "", "  ", "0", " FaLsE ", "1", "true", "amp", "no", "off", "bad name", "director",
+        ] {
+            let env = Env::new();
+            env.stub_cli("claude");
+            let run = run_on_pty(&env, &["init"], &[("AI_AGENT", raw)]);
+            assert_eq!(run.code, Some(0), "{raw:?}: {}", run.output);
+            let interactive = ["", "  ", "0", " FaLsE "].contains(&raw);
+            assert_eq!(
+                env.launches().len(),
+                usize::from(interactive),
+                "{raw:?}: {}",
+                run.output
+            );
+            if !interactive {
+                let next = run
+                    .output
+                    .lines()
+                    .find(|line| line.starts_with("Next: read"))
+                    .unwrap();
+                assert!(
+                    next.contains("(re-run `ab init` after config changes)"),
+                    "{next}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn interactive_tty_launches_the_setup_agent_with_the_report() {
         let env = Env::new();
         env.stub_cli("claude");

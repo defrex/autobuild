@@ -244,3 +244,100 @@ fn text_output_marks_external_agents_and_json_keeps_raw_author() {
     let inbox = repo.json(&["inbox", "--actor", "director"]);
     assert!(!inbox.to_string().contains("[external agent]"), "{inbox}");
 }
+
+#[test]
+fn generic_agent_attribution_matrix_and_overrides() {
+    let repo = Repo::new();
+    for (i, (raw, want)) in [
+        ("", "user"),
+        ("  ", "user"),
+        ("0", "user"),
+        (" FaLsE ", "user"),
+        ("1", "external"),
+        ("true", "external"),
+        ("yes", "external"),
+        ("on", "external"),
+        (" AmP ", "external:amp"),
+        ("no", "external:no"),
+        ("off", "external:off"),
+        ("director", "external"),
+        ("system", "external"),
+        ("user", "external"),
+        ("external:amp", "external"),
+        ("bad name", "external"),
+        ("K", "external"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for json in [false, true] {
+            let body = format!("generic-{i}-{json}");
+            let out = post(
+                &repo,
+                &[("AI_AGENT", raw)],
+                if json { &["--json"] } else { &[] },
+                &body,
+            );
+            assert!(out.status.success(), "{}", stderr(&out));
+            if json {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&out.stdout).unwrap()["author"],
+                    *want
+                );
+            } else {
+                assert!(stdout(&out).contains(&format!(" as {want}")));
+            }
+            assert_eq!(repo.author_of("general", &body).as_deref(), Some(*want));
+        }
+    }
+    for (env, extra, want) in [
+        (
+            vec![("AI_AGENT", "amp"), ("CLAUDECODE", "false")],
+            vec![],
+            "external:claude",
+        ),
+        (vec![("AI_AGENT", "amp")], vec!["--as", "user"], "user"),
+        (
+            vec![("AI_AGENT", "amp"), ("AB_ACTOR", "user")],
+            vec![],
+            "user",
+        ),
+        (
+            vec![
+                ("AI_AGENT", "amp"),
+                ("AB_ROLE", "coder"),
+                ("AB_ACTOR", "coder:x"),
+            ],
+            vec![],
+            "coder:x",
+        ),
+    ] {
+        let out = post(&repo, &env, &extra, "generic-override");
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stdout(&out).contains(&format!(" as {want}")));
+    }
+    let out = post(
+        &repo,
+        &[("AI_AGENT", "amp"), ("AB_ROLE", "coder")],
+        &["--as", "user"],
+        "refused",
+    );
+    assert!(!out.status.success());
+    for raw in ["amp", "true"] {
+        let out = post(&repo, &[("AI_AGENT", raw)], &["--json"], "generic wake");
+        assert!(out.status.success());
+        let posted: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let inbox = repo.json(&["inbox", "--actor", "director"]);
+        assert!(
+            inbox["pending_wakes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["reason"] == "external_agent_message" && w["message_id"] == posted["id"])
+        );
+        for args in [&["status"][..], &["briefing", "show"][..]] {
+            let out = repo.ab(&[("AI_AGENT", raw)], args);
+            assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        }
+    }
+}

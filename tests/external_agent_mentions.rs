@@ -531,3 +531,29 @@ fn json_ack_reports_read_time_status() {
             .contains(&"external:claude".to_string())
     );
 }
+
+#[test]
+fn generic_agent_inbox_and_wait_share_identity() {
+    let repo = Repo::new();
+    for (raw, actor) in [("amp", "external:amp"), ("true", "external")] {
+        let id = repo.post(&[], "general", &format!("@{actor} generic ping"), &[]);
+        let env = [("AI_AGENT", raw)];
+        let inbox = repo.json(&env, &["inbox"]);
+        assert!(
+            inbox["pending_wakes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["message_id"] == id),
+            "{inbox}"
+        );
+        let wait = repo.json(&env, &["wait", "--ack", "--timeout", "1"]);
+        assert_eq!(wait["timed_out"], false, "{wait}");
+        assert_eq!(wait["unread"][0]["messages"][0]["id"], id);
+    }
+    let denied = repo.ab(
+        &[("AI_AGENT", "amp")],
+        &["inbox", "--actor", "external:other", "--ack"],
+    );
+    assert!(!denied.status.success());
+}
