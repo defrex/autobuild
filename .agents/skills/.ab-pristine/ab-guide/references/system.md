@@ -209,6 +209,10 @@ tar czf ~/ab-personal.tgz -C <repo> .autobuild/autobuild.toml .autobuild/local.t
   - A lost baseline (`.ab-pristine/`): `ab skills upgrade` treats your skills as two-way `conflicted` against the defaults; resolve them as usual.
   - Lost evidence while a conflict was pending: finish resolving, then rerun `ab skills upgrade`.
     Delete a broken evidence record only as a deliberate operator decision.
+  - Restoring pending personal upgrade evidence (`.autobuild/skills-upgrade/personal/`) into a checkout at a different path makes `ab skills upgrade` and `ab skills upgrade --check` fail closed because its artifact paths still point to the original checkout (`merge evidence malformed: … is not under <new>/.autobuild/skills-upgrade/personal/artifacts`).
+    Restore at the original checkout path to retain that evidence, or deliberately remove only the affected pending JSON record named in the error from `.autobuild/skills-upgrade/personal/pending/`.
+    Removing the record discards its pending merge validation evidence; preserve your edited skills and their baseline (`.ab-pristine/`).
+    Finish resolving your skills manually, then rerun `ab skills upgrade` and `ab skills upgrade --check`.
   - `ab init --overwrite-skills` resets every skill to the defaults and discards your edits.
 
 ### Share a personal setup
