@@ -359,9 +359,10 @@ pub enum Commands {
 
 #[derive(Debug, Subcommand)]
 pub enum SkillsCmd {
-    /// Three-way merge the embedded default skills into `.agents/skills/ab-*` (base = pristine
-    /// baseline, local = live, incoming = default). Applies clean outcomes, reports conflicts with
-    /// their inputs, and never invokes an agent
+    /// Three-way merge the embedded default skills into the selected skills directory
+    /// (`.autobuild/skills/` for personal setups, `.agents/skills/` for shared setups)
+    /// (base = pristine baseline, local = live, incoming = default). Applies clean outcomes,
+    /// reports conflicts with their inputs, and never invokes an agent
     Upgrade {
         /// Validate instead of upgrading: no conflict markers, intact frontmatter `name`, baseline
         /// equal to the embedded defaults, and unchanged clean regions of any pending merge
