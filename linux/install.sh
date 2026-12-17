@@ -11,7 +11,7 @@ if [[ ! -x $prefix/bin/ghostty || ! -d $prefix/share/ghostty ]]; then
     echo "Set GHOSTTY_PREFIX to a Ghostty installation with bin/ghostty and share/ghostty." >&2
     exit 1
 fi
-cargo build --release --locked --target-dir target
+cargo build --release --locked --target-dir target --features autobuild/desktop-launcher
 install -d "$app/bin" "$app/share" "$data/applications" "$data/icons/hicolor/scalable/apps"
 install -m755 linux/autobuild "$app/"
 install -m755 target/release/{ab,ab-forge-github,ab-tickets-github,ab-tickets-linear} "$prefix/bin/ghostty" "$app/bin/"

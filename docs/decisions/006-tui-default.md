@@ -72,3 +72,14 @@ When a supervisor holds the repository lease, the window attaches to it.
 Otherwise it starts a foreground supervisor and owns shutdown, preserving
 the normal `ab up` lifecycle. Plain `ab ui` remains independent of supervisor
 startup.
+
+## Amendment 2026-12-17 — experimental desktop feature
+
+Product: The standalone macOS/Linux desktop launchers, repository chooser and
+`ab up --choose[=<folder>]` are experimental and require the opt-in Cargo feature
+`desktop-launcher`. It is off by default, including ordinary stable and alpha
+release builds. Default builds compile out the chooser and desktop entry path,
+omit `--choose` from help and reject the argument. The launcher build/install
+scripts explicitly enable the feature, including for their release-optimized
+binaries. The desktop lifecycle described above applies when the feature is on;
+ordinary `ab up` and `ab ui` behavior is unchanged.

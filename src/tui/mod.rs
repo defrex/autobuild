@@ -6,6 +6,7 @@
 pub(crate) mod agent_stream;
 pub mod app;
 pub mod attachments;
+#[cfg(feature = "desktop-launcher")]
 pub mod chooser;
 pub mod clipboard;
 pub mod clipboard_copy;

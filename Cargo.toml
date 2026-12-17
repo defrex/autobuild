@@ -41,6 +41,10 @@ codegen-units = 1
 name = "ab"
 path = "src/main.rs"
 
+[features]
+default = []
+desktop-launcher = []
+
 [dependencies]
 ab-forge-protocol = { path = "crates/ab-forge-protocol" }
 ab-ticket-protocol = { path = "crates/ab-ticket-protocol" }

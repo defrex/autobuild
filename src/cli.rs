@@ -114,6 +114,7 @@ pub enum Commands {
 
     /// Start the local reactive supervisor daemon (with foreground TUI by default)
     Up {
+        #[cfg(feature = "desktop-launcher")]
         /// Desktop TUI: choose a folder, attach to its supervisor or start one
         #[arg(long, num_args = 0..=1, require_equals = true, value_name = "FOLDER",
               conflicts_with_all = ["no_tui", "no_ui"])]
@@ -895,6 +896,42 @@ mod tests {
     }
 
     #[test]
+    fn up_help_matches_desktop_feature() {
+        let err = parse_cli(&["ab", "up", "--help"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert_eq!(
+            err.to_string().contains("--choose"),
+            cfg!(feature = "desktop-launcher")
+        );
+    }
+
+    #[cfg(not(feature = "desktop-launcher"))]
+    #[test]
+    fn up_rejects_desktop_flags() {
+        for flag in ["--choose", "--choose=/tmp"] {
+            let err = parse_cli(&["ab", "up", flag]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
+    }
+
+    #[cfg(feature = "desktop-launcher")]
+    #[test]
+    fn desktop_flag_parsing_and_conflicts() {
+        for (flag, expected) in [
+            ("--choose", None),
+            ("--choose=/tmp", Some(PathBuf::from("/tmp"))),
+        ] {
+            let cli = parse_cli(&["ab", "up", flag]).unwrap();
+            let Commands::Up { choose, .. } = cli.command else {
+                panic!("expected up")
+            };
+            assert_eq!(choose, Some(expected));
+        }
+        assert!(parse_cli(&["ab", "up", "--choose=/tmp", "--no-ui"]).is_err());
+        assert!(parse_cli(&["ab", "up", "--choose", "--no-tui"]).is_err());
+    }
+
+    #[test]
     fn up_flag_parsing_and_conflicts() {
         // Default `ab up`
         let cli = parse_cli(&["ab", "up"]).unwrap();
@@ -903,17 +940,16 @@ mod tests {
                 tui,
                 no_tui,
                 no_ui,
+                #[cfg(feature = "desktop-launcher")]
                 choose,
             } => {
+                #[cfg(feature = "desktop-launcher")]
                 assert!(choose.is_none());
                 assert!(!tui && !no_tui && !no_ui);
             }
             other => panic!("unexpected command: {other:?}"),
         }
 
-        assert!(parse_cli(&["ab", "up", "--choose"]).is_ok());
-        assert!(parse_cli(&["ab", "up", "--choose=/tmp", "--no-ui"]).is_err());
-        assert!(parse_cli(&["ab", "up", "--choose", "--no-tui"]).is_err());
         assert!(parse_cli(&["ab", "up", "--tui"]).is_ok());
         assert!(parse_cli(&["ab", "up", "--no-tui"]).is_ok());
         assert!(parse_cli(&["ab", "up", "--no-ui"]).is_ok());
