@@ -1,5 +1,8 @@
 # Autobuild for macOS
 
+The standalone desktop launcher is experimental and requires the opt-in
+`desktop-launcher` Cargo feature, enabled automatically by `macos/build.sh`.
+
 Product: Autobuild.app opens the existing terminal UI in an embedded Ghostty
 window. It includes the CLI and standard adapters. No separate installation
 of Ghostty or Autobuild is needed.

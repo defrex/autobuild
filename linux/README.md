@@ -1,5 +1,8 @@
 # Autobuild for Linux
 
+The standalone desktop launcher is experimental and requires the opt-in
+`desktop-launcher` Cargo feature, enabled automatically by `linux/install.sh`.
+
 Product: Launch **Autobuild** from the desktop and choose a Git working
 directory in the terminal. Click a recent folder or press Enter to open it
 in the same window. Move the selection with the mouse, arrow keys or j/k.

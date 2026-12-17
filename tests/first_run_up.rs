@@ -926,6 +926,7 @@ fn first_run_then_external_worktree_work_and_verify() {
     assert!(!wt.join("autobuild.toml").exists());
 }
 
+#[cfg(feature = "desktop-launcher")]
 #[test]
 fn desktop_first_run_owns_the_supervisor_and_a_second_window_only_attaches() {
     let env = Env::new();
@@ -972,6 +973,7 @@ fn desktop_first_run_owns_the_supervisor_and_a_second_window_only_attaches() {
     assert_eq!(env.supervisor_leases(), 0);
 }
 
+#[cfg(feature = "desktop-launcher")]
 #[test]
 fn desktop_attaches_to_a_headless_supervisor_and_forces_a_tui_when_starting() {
     let env = Env::new();
@@ -1032,4 +1034,24 @@ fn generic_agent_signal_controls_first_up_on_a_tty() {
         assert!(env.marker().is_file());
         env.assert_nothing_dispatched(raw);
     }
+}
+
+#[cfg(not(feature = "desktop-launcher"))]
+#[test]
+fn desktop_flags_are_rejected_before_setup() {
+    let env = Env::new();
+    let help = env.ab(&["up", "--help"]);
+    assert!(help.status.success(), "{}", stderr(&help));
+    assert!(!stdout(&help).contains("--choose"));
+    for flag in ["--choose", "--choose=."] {
+        let out = env.ab(&["up", flag]);
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("unexpected argument"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    assert!(!env.root().join(PRIMARY).exists());
+    assert!(!env.root().join(".autobuild/board.db").exists());
 }

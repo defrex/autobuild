@@ -18,7 +18,7 @@ fi
     zig build -Doptimize=ReleaseFast -Demit-xcframework=true -Dxcframework-target=native \
         -Demit-macos-app=false -Demit-docs=false -Di18n=false
 )
-cargo build --locked --release --target-dir target
+cargo build --locked --release --target-dir target --features autobuild/desktop-launcher
 
 stage=$(mktemp -d "$PWD/target/app.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT

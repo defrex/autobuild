@@ -29,6 +29,7 @@ use autobuild::service::{
     BuildStartOptions, InboxChannel, InboxResponse, Service, TicketExportReport,
     TicketImportOptions, TicketImportReport, WaitResponse, parse_duration_seconds,
 };
+#[cfg(feature = "desktop-launcher")]
 use autobuild::supervisor::lifecycle::{SupervisorBusy, supervisor_lease_live};
 use autobuild::supervisor::{
     DEFAULT_LOG_BUFFER_CAPACITY, ExitAction, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
@@ -1172,6 +1173,7 @@ fn prepare_up(cwd: &Path, json: bool) -> Result<()> {
     setup_complete(&root)
 }
 
+#[cfg(feature = "desktop-launcher")]
 fn run_attached(svc: &Service, shutdown: Option<Arc<AtomicBool>>) -> Result<()> {
     svc.open_board()?;
     svc.seed_display_timezone()?;
@@ -1182,7 +1184,10 @@ fn run_attached(svc: &Service, shutdown: Option<Arc<AtomicBool>>) -> Result<()> 
 }
 
 fn main() -> Result<()> {
-    let mut cli = parse_cli();
+    let cli = parse_cli();
+    #[cfg(feature = "desktop-launcher")]
+    let mut cli = cli;
+    #[cfg(feature = "desktop-launcher")]
     if let Commands::Up {
         choose: Some(direct),
         tui,
@@ -1367,16 +1372,23 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             tui,
             no_tui,
             no_ui,
+            #[cfg(feature = "desktop-launcher")]
             choose,
         } => {
+            #[cfg(feature = "desktop-launcher")]
             let desktop = choose.is_some();
             // Before anything can replace the binary on disk (ADR 021 §4).
-            let mut launch = autobuild::restart::LaunchContext::capture();
-            if desktop {
-                // A restart must return to this repository without reopening the chooser.
-                launch.argv.truncate(1);
-                launch.argv.extend(["up".into(), "--choose=.".into()]);
-            }
+            let launch = autobuild::restart::LaunchContext::capture();
+            #[cfg(feature = "desktop-launcher")]
+            let launch = {
+                let mut launch = launch;
+                if desktop {
+                    // A restart must return to this repository without reopening the chooser.
+                    launch.argv.truncate(1);
+                    launch.argv.extend(["up".into(), "--choose=.".into()]);
+                }
+                launch
+            };
             let probe_cmd = autobuild::restart::probe_command(&launch);
             let unsent_draft = Arc::new(AtomicBool::new(false));
             let _ = svc.open_board()?;
@@ -1464,6 +1476,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                                 .with_layout(sup_layout)
                                 .with_restart(sup_unsent_draft, probe_cmd);
                         let result = sup.run_until_shutdown(Arc::clone(&shutdown));
+                        #[cfg(feature = "desktop-launcher")]
                         if desktop && result.as_ref().is_err_and(|e| e.is::<SupervisorBusy>()) {
                             // Another window won startup. Restore the terminal before
                             // switching this window to a standalone board session.
@@ -1477,6 +1490,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     || eprintln!("[ab up] shutting down..."),
                 );
                 match action {
+                    #[cfg(feature = "desktop-launcher")]
                     Err(err) if desktop && err.is::<SupervisorBusy>() => {
                         return run_attached(&svc, Some(flags.user_signal));
                     }
