@@ -1098,7 +1098,7 @@ pub(crate) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(10)]
 }
 
-fn notice_options() -> PostOptions {
+fn notice_options() -> PostOptions<'static> {
     PostOptions {
         suppress_lead_wake: true,
         suppress_director_wake: true,

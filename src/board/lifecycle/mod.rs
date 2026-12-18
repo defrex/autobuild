@@ -783,7 +783,7 @@ pub struct HoldRef {
 
 /// Durable, TTL-independent launch exclusion (runtime.md §1 "Held turns"). Build-scoped holds
 /// block every launch for the build (lead, write and read-only specialists); repo-scoped
-/// Director holds block every reactive Director launch.
+/// coordinator holds block only launches for the same actor, independent of configuration.
 pub fn hold_blocks_launch_tx(
     conn: &rusqlite::Connection,
     actor: &str,
@@ -798,17 +798,15 @@ pub fn hold_blocks_launch_tx(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
-    } else if actor == "director" {
+    } else {
         conn.query_row(
             "SELECT id, actor, reconcile_hold FROM turn_runs
-             WHERE actor = 'director' AND ended_at IS NULL AND reconcile_hold IS NOT NULL
+             WHERE actor = ?1 AND build_id IS NULL AND ended_at IS NULL AND reconcile_hold IS NOT NULL
              ORDER BY started_at ASC LIMIT 1",
-            [],
+            params![actor],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
-    } else {
-        None
     };
     Ok(row.map(|(turn_id, actor, reason)| HoldRef {
         turn_id,
@@ -835,6 +833,11 @@ impl Board {
                 "SELECT * FROM turn_runs WHERE ended_at IS NULL AND reconcile_hold IS NOT NULL
                  AND build_id = ?1 ORDER BY started_at ASC, rowid ASC",
                 Some(bid),
+            ),
+            HoldScope::Actor(actor) => (
+                "SELECT * FROM turn_runs WHERE ended_at IS NULL AND reconcile_hold IS NOT NULL
+                 AND build_id IS NULL AND actor = ?1 ORDER BY started_at ASC, rowid ASC",
+                Some(actor),
             ),
             HoldScope::Director => (
                 "SELECT * FROM turn_runs WHERE ended_at IS NULL AND reconcile_hold IS NOT NULL
@@ -928,9 +931,16 @@ impl Board {
                     &now,
                 )?;
             } else {
-                let body = format!(
-                    "Reactive Director turn `{turn_id}` could not be proven dead after a supervisor restart: {hold_reason}. Reactive Director dispatch is held until it is resolved: kill the leftover processes (the next tick re-scans), or run `ab build reconcile --director --assume-dead --reason \"...\"`."
-                );
+                let body = if turn.actor != "director" {
+                    format!(
+                        "Reactive role `{}` turn `{turn_id}` could not be proven dead after a supervisor restart: {hold_reason}. Only this actor's dispatch is held. Kill the leftover processes (the next tick re-scans), or run `ab build reconcile --role {} --assume-dead --reason \"...\"` (a removed role must be restored in configuration first; `enabled = false` is enough).",
+                        turn.actor, turn.actor
+                    )
+                } else {
+                    format!(
+                        "Reactive Director turn `{turn_id}` could not be proven dead after a supervisor restart: {hold_reason}. Reactive Director dispatch is held until it is resolved: kill the leftover processes (the next tick re-scans), or run `ab build reconcile --director --assume-dead --reason \"...\"`."
+                    )
+                };
                 for ch in ["escalations", "general"] {
                     Board::post_message_with_options_tx(
                         &tx,
@@ -978,13 +988,14 @@ impl Board {
 pub enum HoldScope<'a> {
     All,
     Build(&'a str),
+    Actor(&'a str),
     Director,
 }
 
 /// The lease slots a turn may own: its coordinator `turn:` lease and/or the build write lease.
 fn turn_lease_slots(tx: &Transaction<'_>, turn: &TurnRun) -> Result<Vec<(String, Option<String>)>> {
     let mut slots = Vec::new();
-    if turn.actor == "director" || turn.actor.starts_with("lead:") {
+    if turn.build_id.is_none() || turn.actor.starts_with("lead:") {
         slots.push((format!("turn:{}", turn.actor), turn.lease_holder.clone()));
     }
     let job: Option<(String, bool, String)> = tx
@@ -1192,6 +1203,7 @@ pub enum LaunchRefusal {
     RunnerChanged,
     /// The build is `merged` or `aborted` (launch serialization against finalization).
     BuildFinished,
+    RolePaused,
 }
 
 impl fmt::Display for LaunchRefusal {
@@ -1206,6 +1218,7 @@ impl fmt::Display for LaunchRefusal {
                 "claimed wakes changed before launch (stamped {stamped} of {expected})"
             ),
             Self::RunnerChanged => f.write_str("runner override changed before launch"),
+            Self::RolePaused => f.write_str("custom role circuit breaker is paused"),
             Self::BuildFinished => f.write_str("build is merged or aborted"),
         }
     }
@@ -1311,14 +1324,31 @@ impl Board {
         &mut self,
         spec: &LaunchSpec<'_>,
     ) -> Result<std::result::Result<Launched, LaunchRefusal>> {
+        self.launch_turn_captured_with_role_limit(spec, None)
+    }
+
+    /// Custom reactive admission shares the fenced launch transaction with turn insertion.
+    pub fn launch_turn_captured_with_role_limit(
+        &mut self,
+        spec: &LaunchSpec<'_>,
+        role_limit: Option<u16>,
+    ) -> Result<std::result::Result<Launched, LaunchRefusal>> {
+        let tx = self.write_tx()?;
+        // Sample time only once the write lock is held so launch timestamps follow commit order
+        // (the role breaker's strict resume floor partitions on it; ADR 024).
         let launch = Utc::now();
         let now = launch.to_rfc3339();
-        let tx = self.write_tx()?;
         if !supervisor_guard_tx(&tx, spec.supervisor_holder)? {
             return Ok(Err(LaunchRefusal::Fenced));
         }
         if let Some(hold) = hold_blocks_launch_tx(&tx, spec.actor, spec.build_id)? {
             return Ok(Err(LaunchRefusal::Held(hold)));
+        }
+        if let Some(cap) = role_limit
+            && !super::role_circuit_breakers::admit_role_tx(&tx, spec.actor, cap, launch)?
+        {
+            tx.commit()?;
+            return Ok(Err(LaunchRefusal::RolePaused));
         }
         // 1c. Launch serialization (forge.md §5.3): both this tx and the finalization commit are
         // `BEGIN IMMEDIATE`, so either this launch's open row is visible to the cleanup gate or
@@ -1637,7 +1667,7 @@ impl CompletionPlan {
     }
 
     pub fn is_coordinator(&self) -> bool {
-        self.turn.actor == "director" || self.turn.actor.starts_with("lead:")
+        self.job.is_none() && (self.turn.build_id.is_none() || self.turn.actor.starts_with("lead:"))
     }
 }
 
@@ -1873,6 +1903,28 @@ fn apply_coordinator_outcome_tx(
                 &snippet,
             );
             Board::lead_failure_escalation_tx(tx, slug, &body)?;
+        }
+        if adr009_failure && plan.turn.build_id.is_none() && plan.turn.actor != "director" {
+            let (status, snippet) = match &input.coordinator_failure {
+                Some(f) => (f.status.clone(), f.snippet.clone()),
+                None => recovered_failure_status(input),
+            };
+            Board::insert_message_tx(
+                tx,
+                "escalations",
+                None,
+                "system",
+                &format!(
+                    "@director Reactive role `{}` turn `{}` failed ({status}).\n{snippet}",
+                    plan.turn.actor, plan.turn.id
+                ),
+                &[],
+                PostOptions {
+                    suppress_mentions: true,
+                    director_wake_reason: Some("role_turn_failed"),
+                    ..PostOptions::default()
+                },
+            )?;
         }
     }
     if let Some(holder) = plan.turn.lease_holder.as_deref() {

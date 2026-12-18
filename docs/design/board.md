@@ -334,8 +334,10 @@ Every command below is implemented over a clean internal Rust service layer (`au
 | `ab merge complete <slug> [--force]` | `director`, `user` | Manual fallback to run post-merge finalization for a PR already merged externally (confirming via `pr.get` unless `--force`). It never refuses because of held turns; cleanup is deferred instead. On an already-merged build it **resumes** an incomplete finalization journal (`resumed`), or reports a complete one as `already_merged`. It fails with "finalization … is in progress" while another executor holds the claim. See [`design/forge.md`](forge.md) §5.1 and §5.3. |
 | `ab tail [channel] [--last <n>]` | Any | Prints the newest `--last` messages (default 20; `0` prints none), then streams new Board messages live in the terminal (simple polling tail for bootstrap observability). With `--json`, emits one compact JSON object per line (NDJSON), each the `Message` object `ab --json msg read` returns, for the initial window and every streamed message; `author` stays raw. Exits 0 quietly when the reader closes the pipe (e.g. piped into `head -n1`). |
 
-Phase 1 of ADR 024 accepts only `director` as a custom channel responder. Config
-owns descriptions, responders and enabled state; SQLite owns identity and history.
+ADR 024 custom channel routing accepts `director` or a configured reactive role
+as responder, including disabled roles (which receive no new wakes). Enabled
+reactive roles also receive explicit mentions, with self-wakes suppressed.
+Config owns descriptions, responders and enabled state; SQLite owns identity and history.
 Archived custom channels reject Service posts and pinned-summary changes, while
 reads remain available. `channel list --all` includes retained custom history,
 not finished build channels. Disabled channels without history are not provisioned.
@@ -343,4 +345,8 @@ not finished build channels. Disabled channels without history are not provision
 ADR 024 custom specialists use the existing specialist job lifecycle without a
 schema registry of role names. Running-job membership suppresses their mid-turn
 Lead wakes; terminal completion uses the existing coalesced specialist_done wake.
-Custom reactive routing and schedules remain deferred.
+Reactive custom roles are fully implemented: routing, own-responder-channel summary
+authority, supervisor dispatch, lifecycle recovery, `role_circuit_breakers`,
+`ab role resume` and `ab build reconcile --role`. Scheduled messages use the same
+routing snapshot for automatic and manual posts. `ab inbox` for a reactive role
+reads its responder channels plus wake-referenced messages, matching its prompt.

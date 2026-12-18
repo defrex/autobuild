@@ -86,7 +86,7 @@ Running `ab up` after setup starts the local supervisor daemon over `.autobuild/
    - **Scheduled messages (`[schedules.<name>]`):** Evaluated each tick (fenced by the supervisor lease, after `health_check`, paused during `when_idle` restart drains) against `schedule_state` (board.md §2). Uses 5-field cron (plus `@hourly`/`@daily`/`@weekly`/`@monthly`) evaluated with `chrono-tz` in explicit `timezone` or, when omitted, the Board's `display_timezone` (falling back to `UTC`). Spring-forward skipped times fire once at the first valid instant after the gap; fall-back repeated times fire once at the earliest UTC instant. Due schedules post `message` to `channel` with author `schedule:<name>` (mentions parsed normally); schedules targeting a locally disabled channel skip quietly until re-enabled. Missed runs while `ab up` was down follow `missed = "once"` (default: one catch-up post), `"skip"` (advance past `now` without posting), or `"each"` (replay missed slots chronologically, capped at 100 most-recent posts per episode with a single `#escalations` truncation warning). Brand-new, edited, or re-enabled schedules start from `now` (next occurrence strictly after `now`), and removed/disabled schedules drop their `schedule_state` row.
 
 ### Messages Arriving Mid-Turn
-A coordinator (`director` or `lead:<slug>`) can receive a new message while one of its turns is already running. See [`decisions/011-mid-turn-messages.md`](../decisions/011-mid-turn-messages.md).
+A coordinator (`director`, `lead:<slug>`, or a repo-level reactive custom role) can receive a new message while one of its turns is already running. See [`decisions/011-mid-turn-messages.md`](../decisions/011-mid-turn-messages.md).
 
 - **No-loss guarantee (decided).** These messages are never dropped:
   1. Every post that targets an actor enqueues a fresh `pending` wake for it. A running turn completes only the wakes it claimed at launch.
@@ -1106,9 +1106,17 @@ Every unsuccessful exit happens before the Board is opened by `ab up`, so there 
 - **Native CLI session resume (decided):** Limited to interrupted turns (timeout, shutdown, or crash). See §2 and [`decisions/010-interrupted-turn-resume.md`](../decisions/010-interrupted-turn-resume.md). General resume of completed turns as a prompt-cache optimization is not planned.
 - **Mid-turn message staleness (`[OPEN]`):** Deciding whether to add a deterministic unseen-message guard on irreversible commands, or live mid-turn injection, waits on how well the skill-level check works in practice. See §1 "Messages Arriving Mid-Turn" and [`decisions/011-mid-turn-messages.md`](../decisions/011-mid-turn-messages.md).
 
-ADR 024 Phase 1 restricts channel responders to `director`; custom reactive roles
-remain a later phase. Channel provisioning must succeed before a candidate reload
-is published, and failed provisioning is retried even if config bytes are unchanged.
+ADR 024 channel responders may be `director` or a reactive custom role. Channel
+provisioning must succeed before a candidate reload is published, and failed
+provisioning is retried even if config bytes are unchanged.
+
+ADR 024 reactive custom roles are implemented. Each tick validates the role is still an
+enabled `kind = "reactive"` definition; wakes for disabled or removed roles stay pending.
+Breaker pause and actor-scoped holds are checked before claiming wakes and again inside
+the fenced launch transaction, which trips the breaker (one `#escalations` notice plus one
+Director wake) without claiming wakes. Fresh and resumed prompts are both composed before
+launch; the resumed variant refreshes `## Display Timezone`, `## Role Capabilities`,
+`## Pending Timers` and responder channel context after the continuation delta.
 
 ADR 024 specialist foundation is implemented: custom-role validation, selected-layout
 skill/inline sources, capability gates, role discovery, and build-specialist
@@ -1125,3 +1133,12 @@ including messages, wakes and cursor changes. Exact supervisor holder checks run
 at entry and before commit; disk/SQLite stalls are not a real-time guarantee.
 Disabled targets retain due cursors; disabled schedules discard them. Manual runs
 initialize missing state but preserve existing cadence, including overdue cursors.
+
+### Historical custom coordinator recovery
+
+Lifecycle completion identifies repo-level coordinators from persisted turn and job records,
+independent of current role configuration. Removing or disabling a role does not prevent wake
+settlement, interruption requeue, cursor acknowledgement, failure escalation, or holder-checked
+lease release. An unverifiable repo-level turn holds only its own actor, even after lease expiry;
+other reactive roles and the Director remain eligible. Restore a removed role in configuration
+(disabled is sufficient) before operator role reconciliation.

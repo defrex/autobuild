@@ -59,12 +59,8 @@ fn fingerprint(s: &ScheduleConfig, z: Tz) -> Result<String> {
 }
 fn post(tx: &Transaction<'_>, c: &Config, n: &str, s: &ScheduleConfig, now: &str) -> Result<i64> {
     let channel = s.channel.as_deref().context("schedule channel missing")?;
-    let responder = c
-        .channels
-        .get(channel)
-        .and_then(|c| c.responder.as_deref())
-        .filter(|r| *r == "director")
-        .map(|_| "director");
+    let responder = c.active_channel_responder(channel);
+    let reactive_names = c.enabled_reactive_names();
     let id = Board::post_message_with_options_tx(
         tx,
         channel,
@@ -74,6 +70,7 @@ fn post(tx: &Transaction<'_>, c: &Config, n: &str, s: &ScheduleConfig, now: &str
         &[],
         PostOptions {
             custom_responder: responder,
+            enabled_custom_reactive_roles: &reactive_names,
             ..Default::default()
         },
         now,

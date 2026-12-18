@@ -2477,6 +2477,12 @@ fn truncate_tail(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod lifecycle_tests;
 
+pub mod custom_role;
+pub use custom_role::{
+    CustomRolePromptInput, ResponderChannelContext, compose_custom_role_prompt,
+    custom_channels_and_roles_section, custom_role_refresh_sections,
+};
+
 /// Sorted discovery shared by fresh and resumed Build Lead turns.
 pub fn custom_specialists_section(config: &crate::config::Config) -> String {
     let mut section = String::new();

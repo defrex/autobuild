@@ -431,8 +431,8 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     assert!(home.contains("12:00 director"), "{home}");
     assert!(home.contains("-15m"), "{home}");
 
-    // Agent feed for the live coder turn (first AGENTS entry after 17 channels).
-    let agent_keys = format!("f{}", ",j".repeat(17));
+    // Agent feed for the live coder turn (first AGENTS entry after 18 channels).
+    let agent_keys = format!("f{}", ",j".repeat(18));
     let agent = assert_identical(Some(&agent_keys));
     assert!(
         agent.contains("@coder:t-102-streaming-log-tailer [RUNNING · 05:30"),
@@ -462,7 +462,7 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
 
     // The next AGENTS entry is the `claude` `stream-json` coder: `tool_result`s recover their
     // tool names from the calls.
-    let claude_keys = format!("f{}", ",j".repeat(18));
+    let claude_keys = format!("f{}", ",j".repeat(19));
     let claude = assert_identical(Some(&claude_keys));
     assert!(
         claude.contains("@coder:t-109-worktree-gc-sweep [RUNNING · 04:50"),
@@ -521,8 +521,9 @@ fn fixture_ctrl_r_receipt_toggle_and_per_channel_draft_survive_switches() {
         String::from_utf8(out.stdout).unwrap()
     };
 
-    // `#build-t-104-sqlite-wal-checkpoint` (the showcase's ready receipt) is the 8th channel.
-    let to_t104 = format!("f{}", ",j".repeat(7));
+    // `#build-t-104-sqlite-wal-checkpoint` (the showcase's ready receipt) is the 9th channel
+    // (after the repo channels and `#user-feedback`).
+    let to_t104 = format!("f{}", ",j".repeat(8));
     let typed = dump(&format!("{to_t104},i,x,y"));
     assert!(
         typed.contains("┌ #build-t-104-sqlite-wal-checkpoint ─"),

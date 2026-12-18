@@ -137,6 +137,7 @@ pub struct PromotionResult {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusResponse {
+    pub custom_roles: Vec<serde_json::Value>,
     pub schedules: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_channels: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
@@ -827,11 +828,32 @@ impl Service {
         })
     }
 
+    pub fn role_resume(
+        &self,
+        name: &str,
+    ) -> Result<crate::board::role_circuit_breakers::RoleCircuitBreaker> {
+        self.require_director_or_user("resume a reactive role")?;
+        if !self
+            .config
+            .roles
+            .get(name)
+            .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive))
+        {
+            bail!("unknown reactive role `{name}`");
+        }
+        self.open_board()?.resume_role(name, &self.actor)
+    }
+
     pub fn role_list(&self) -> Result<Vec<serde_json::Value>> {
+        let board = self.open_board()?;
         self.config.roles.iter().filter(|(_, r)| r.kind.is_some()).map(|(name, r)| {
             let resolved = self.config.resolve_role(name);
+            let breaker = board.role_circuit_breaker(name)?;
             Ok(serde_json::json!({
                 "name": name, "kind": r.kind, "enabled": r.enabled.unwrap_or(true),
+                "responder_for": self.config.channels.iter().filter(|(_, ch)| ch.enabled && ch.responder.as_deref() == Some(name.as_str())).map(|(name, _)| name).collect::<Vec<_>>(),
+                "paused": breaker.as_ref().is_some_and(|s| s.paused),
+                "circuit_breaker": breaker,
                 "runner": resolved.runner, "model": resolved.model,
                 "skill": skills::custom_skill_path(&self.layout, name, r)?,
                 "prompt": r.prompt.as_ref().is_some_and(|p| !p.trim().is_empty()),
@@ -1066,6 +1088,7 @@ impl Service {
         } = board.live_restart_rows()?;
 
         Ok(StatusResponse {
+            custom_roles: self.role_list()?,
             schedules: self.schedule_list()?,
             custom_channels: self.config.channels.clone(),
             repo_root: self.repo_root.display().to_string(),
@@ -1198,7 +1221,7 @@ impl Service {
     ) -> Result<InboxResponse> {
         let target = self.resolve_board_target(actor, false, ack)?;
         let mut board = self.open_board()?;
-        let (inbox, plan) = Self::inbox_for_target(&board, &target)?;
+        let (inbox, plan) = self.inbox_for_target(&board, &target)?;
         emit(&inbox)?;
         if ack {
             Self::commit_ack(&mut board, &target, &plan)?;
@@ -1209,13 +1232,32 @@ impl Service {
     /// Read-only inbox snapshot for `target`, plus the [`AckPlan`] an `ab inbox --ack` commits:
     /// every returned wake, and each repo channel's cursor moved to its newest raw message
     /// (including the target's own, which the snapshot filters out).
-    fn inbox_for_target(board: &Board, target: &str) -> Result<(InboxResponse, AckPlan)> {
+    /// A reactive custom role's channels are its responder channels (ADR 024), matching what its
+    /// turn prompt delivers; everyone else reads the repo channels.
+    fn inbox_for_target(&self, board: &Board, target: &str) -> Result<(InboxResponse, AckPlan)> {
         if crate::board::is_external_agent_actor(target) {
             return Self::external_inbox(board, target);
         }
+        // Configured (not just active) responder channels, so inspecting a disabled reactive
+        // role still shows its own channels rather than the repo backlog.
+        let is_reactive = self
+            .config
+            .custom_role(target)
+            .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive));
+        let responder_channels: Vec<&str> = if is_reactive {
+            self.config
+                .channels
+                .iter()
+                .filter(|(_, c)| c.enabled && c.responder.as_deref() == Some(target))
+                .map(|(ch, _)| ch.as_str())
+                .collect()
+        } else {
+            REPO_CHANNELS.to_vec()
+        };
+        let covered = responder_channels.as_slice();
         let mut unread = Vec::new();
         let mut cursors = Vec::new();
-        for &ch in REPO_CHANNELS {
+        for &ch in covered {
             let cursor = board.get_cursor(target, ch)?;
             let raw_msgs = board.read_messages(Some(ch), None, Some(cursor), 100)?;
             if let Some(last) = raw_msgs.last() {
@@ -1233,8 +1275,7 @@ impl Service {
             }
         }
         let pending_wakes = board.list_pending_wakes(Some(target))?;
-        let extra_wake_msgs =
-            board.cross_channel_wake_messages(&pending_wakes, target, REPO_CHANNELS)?;
+        let extra_wake_msgs = board.cross_channel_wake_messages(&pending_wakes, target, covered)?;
         unread.extend(group_by_channel(extra_wake_msgs));
         let plan = AckPlan {
             wake_ids: pending_wakes.iter().map(|w| w.id).collect(),
@@ -1321,7 +1362,7 @@ impl Service {
         let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             let mut board = self.open_board()?;
-            let (inbox, _) = Self::inbox_for_target(&board, &target)?;
+            let (inbox, _) = self.inbox_for_target(&board, &target)?;
             let fired = if wake_only {
                 !inbox.pending_wakes.is_empty()
             } else {
@@ -2529,16 +2570,15 @@ impl Service {
         reason: &str,
         poll: std::time::Duration,
     ) -> Result<ReconcileResponse> {
-        use crate::supervisor::orphan::{ProcClassifier, RealProcFs, TurnClass, TurnIdentity};
         self.require_capability("builds", "reconcile held turns", false)?;
         let reason = reason.trim();
         if reason.is_empty() {
             bail!("--reason must not be empty");
         }
-        let mut board = self.open_board()?;
+        let board = self.open_board()?;
         let (target, held) = match (slug, director) {
             (Some(_), true) | (None, false) => {
-                bail!("pass exactly one of <slug> or --director")
+                bail!("pass exactly one of <slug>, --director or --role <name>")
             }
             (Some(slug), false) => {
                 let build = board
@@ -2552,6 +2592,47 @@ impl Service {
                 board.held_turns(HoldScope::Director)?,
             ),
         };
+        self.reconcile_held_turns(board, target, held, reason, poll)
+    }
+
+    /// `ab build reconcile --role <name> --assume-dead --reason ...`: reconciles held orphaned
+    /// turns of a configured reactive custom role. Disabled roles are accepted so cleanup never
+    /// depends on the role being active; a removed role must be restored (disabled suffices).
+    pub fn role_reconcile_assume_dead(
+        &self,
+        role: &str,
+        reason: &str,
+        poll: std::time::Duration,
+    ) -> Result<ReconcileResponse> {
+        self.require_capability("builds", "reconcile held turns", false)?;
+        let reason = reason.trim();
+        if reason.is_empty() {
+            bail!("--reason must not be empty");
+        }
+        if !self
+            .config
+            .roles
+            .get(role)
+            .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive))
+        {
+            bail!(
+                "unknown reactive role `{role}`; restore it in configuration (`enabled = false` is enough) to reconcile its held turns"
+            );
+        }
+        let board = self.open_board()?;
+        let held = board.held_turns(HoldScope::Actor(role))?;
+        self.reconcile_held_turns(board, role.to_string(), held, reason, poll)
+    }
+
+    fn reconcile_held_turns(
+        &self,
+        mut board: Board,
+        target: String,
+        held: Vec<crate::board::TurnRun>,
+        reason: &str,
+        poll: std::time::Duration,
+    ) -> Result<ReconcileResponse> {
+        use crate::supervisor::orphan::{ProcClassifier, RealProcFs, TurnClass, TurnIdentity};
         let mut response = ReconcileResponse {
             target,
             turns: Vec::new(),
@@ -2839,13 +2920,8 @@ impl Service {
     ) -> Result<Message> {
         let mut board = self.open_board()?;
         self.require_writable_channel(&board, channel)?;
-        let responder = self
-            .config
-            .channels
-            .get(channel.trim().trim_start_matches('#'))
-            .filter(|c| c.enabled)
-            .and_then(|c| c.responder.as_deref())
-            .map(|_| "director");
+        let responder = self.config.active_channel_responder(channel);
+        let reactive_names = self.config.enabled_reactive_names();
         board.post_message_with_options(
             channel,
             thread_id,
@@ -2854,6 +2930,7 @@ impl Service {
             attachments,
             crate::board::PostOptions {
                 custom_responder: responder,
+                enabled_custom_reactive_roles: &reactive_names,
                 ..Default::default()
             },
         )
@@ -2891,7 +2968,11 @@ impl Service {
     }
 
     pub fn msg_pin_summary(&self, channel: &str, summary: &str) -> Result<()> {
-        self.require_lead_or_director_or_user("pin a channel summary")?;
+        if self.config.custom_reactive(&self.actor).is_none()
+            || self.config.active_channel_responder(channel) != Some(self.actor.as_str())
+        {
+            self.require_lead_or_director_or_user("pin a channel summary")?;
+        }
         let mut board = self.open_board()?;
         self.require_writable_channel(&board, channel)?;
         board.set_pinned_summary(channel, summary)

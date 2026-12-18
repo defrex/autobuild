@@ -9,6 +9,7 @@ pub mod lifecycle;
 pub mod overrides;
 pub mod queries;
 pub mod restart;
+pub mod role_circuit_breakers;
 pub mod schedules;
 pub mod settings;
 pub mod skill_upgrade;
@@ -889,6 +890,23 @@ impl Board {
     }
 
     fn schema_is_current(conn: &Connection) -> Result<bool> {
+        let breaker_cols = Self::table_columns(conn, "role_circuit_breakers")?;
+        if [
+            "role",
+            "paused",
+            "paused_at",
+            "reason",
+            "turns_in_window",
+            "window_floor_at",
+            "resumed_by",
+            "resumed_at",
+            "updated_at",
+        ]
+        .iter()
+        .any(|c| !breaker_cols.iter().any(|v| v == c))
+        {
+            return Ok(false);
+        }
         let cols = Self::table_columns(conn, "schedule_state")?;
         if [
             "name",
@@ -1187,8 +1205,9 @@ pub struct Channel {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct PostOptions {
-    pub custom_responder: Option<&'static str>,
+pub struct PostOptions<'a> {
+    pub custom_responder: Option<&'a str>,
+    pub enabled_custom_reactive_roles: &'a [String],
     /// Suppress enqueuing any wake targeting `lead:<slug>` for this message.
     pub suppress_lead_wake: bool,
     /// Suppress enqueuing any wake targeting `director` for this message.

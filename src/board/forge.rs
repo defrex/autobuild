@@ -70,7 +70,7 @@ pub struct PrObservationOutcome {
 pub struct ForgePost {
     pub channel: String,
     pub body: String,
-    pub options: PostOptions,
+    pub options: PostOptions<'static>,
 }
 
 /// The PR a build names (`pr_url`, `pr_number`): what a `pr.merge` request was built from, and
@@ -386,7 +386,7 @@ impl Board {
         guard: Option<&str>,
         channel: &str,
         body: &str,
-        options: PostOptions,
+        options: PostOptions<'static>,
     ) -> Result<Guarded<i64>> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;

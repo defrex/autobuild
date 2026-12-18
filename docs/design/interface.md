@@ -258,7 +258,13 @@ Per-build telemetry is computed in a single `GROUP BY build_id` SQL aggregation 
 - **External chat bridges (e.g., Slack):** Deferred until local TUI usage proves whether an external bridge is still needed.
 - **Interactive Director deprecation:** Reactive Director (`[director].mode = "reactive"`) is now the default alongside Mission Control TUI and the `ab briefing` workflow. External interactive Director mode (`mode = "interactive"` + `ab director`) remains retained for backward compatibility and opt-in use until field usage confirms it can be deprecated (while still allowing external agents to post messages to the Board to coordinate with the Director).
 
-ADR 024 Phase 1 custom channels use the same composer, feed, pinned pane and
-channel-scoped reply indicator as repo channels. Standalone UI provisions enabled
-channels and refreshes on config-only changes; disabled selected custom channels
-are removed before finished-build selection stickiness is applied.
+ADR 024 custom channels use the same composer, feed, pinned pane and
+channel-scoped reply indicator as repo channels. The indicator follows the channel's
+*active* responder: `director`, or an enabled reactive custom role (labelled with its
+name); a disabled or removed role leaves the channel without an indicator. Running
+reactive custom role turns appear in the Channels sidebar `AGENTS` list as live
+`@<role>` transcript streams. Standalone UI provisions enabled channels and refreshes
+on config-only changes (including role enable/disable); disabled selected custom
+channels are removed before finished-build selection stickiness is applied. The
+showcase fixture includes `#user-feedback` with a live `@feedback` turn replying to
+its newest report (`● feedback is replying…`).

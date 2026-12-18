@@ -469,7 +469,7 @@ pub struct StepPost {
     pub author: String,
     pub body: String,
     pub attachments: Vec<super::Attachment>,
-    pub options: super::PostOptions,
+    pub options: super::PostOptions<'static>,
 }
 
 impl Board {

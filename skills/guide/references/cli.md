@@ -170,7 +170,13 @@ ab build update --pr <url>
 ab build budget <slug> --add 25
 ab build abort <slug> --reason "<text>"
 ab build reconcile <slug> --assume-dead --reason "<text>"
+ab build reconcile --director --assume-dead --reason "<text>"
+ab build reconcile --role <name> --assume-dead --reason "<text>"
 ```
+
+`--role <name>` reconciles a reactive custom role's held orphaned turn. Only that
+role's dispatch is held meanwhile. The role must still be configured (`enabled = false`
+is enough), so restore a removed role before reconciling it.
 
 ## Specialists and Timers
 
@@ -265,3 +271,15 @@ schedule to its enabled target, and updates actual-fire audit metadata. It
 preserves an existing next cursor exactly, including an overdue cursor. With no
 state yet, it initializes a future cursor. JSON list returns an array; run returns
 the posted message. `ab status` includes a compact schedule summary.
+
+### Reactive role pause controls
+
+`ab role resume <name> [--json]` clears a configured reactive role's durable
+circuit-breaker pause, resets its hourly counting floor and records who resumed
+it. Only `user` and `director` can run this operator action, even when a custom
+role has `allow = ["*"]`. Disabled reactive definitions can be resumed without
+enabling them. Unknown and specialist names are rejected.
+
+`ab role list` and `ab status --json` include `responder_for`, `paused` and
+`circuit_breaker` details for custom roles. A disabled role may still list its
+configured responder channels; `enabled` determines whether it is active.

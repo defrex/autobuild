@@ -2314,12 +2314,15 @@ impl Config {
             {
                 bail!("{file}: invalid or reserved channel name `{name}`");
             }
-            if channel
-                .responder
-                .as_deref()
-                .is_some_and(|r| r != "director")
-            {
-                bail!("{file}: channels.{name}.responder must be director in Phase 1");
+            if channel.responder.as_deref().is_some_and(|r| {
+                r != "director"
+                    && !self
+                        .custom_role(r)
+                        .is_some_and(|role| role.kind == Some(RoleKind::Reactive))
+            }) {
+                bail!(
+                    "{file}: channels.{name}.responder must name director or a configured reactive role"
+                );
             }
         }
         if self.base_branch.trim().is_empty() {
@@ -2578,6 +2581,27 @@ impl Config {
     /// resolves to the `"claude"` runner.
     pub fn custom_role(&self, name: &str) -> Option<&RoleConfig> {
         self.roles.get(name).filter(|r| r.kind.is_some())
+    }
+
+    pub fn custom_reactive(&self, name: &str) -> Option<&RoleConfig> {
+        self.custom_role(name)
+            .filter(|r| r.kind == Some(RoleKind::Reactive) && r.enabled.unwrap_or(true))
+    }
+
+    pub fn active_channel_responder(&self, channel: &str) -> Option<&str> {
+        self.channels
+            .get(channel.trim().trim_start_matches('#'))
+            .filter(|c| c.enabled)
+            .and_then(|c| c.responder.as_deref())
+            .filter(|r| *r == "director" || self.custom_reactive(r).is_some())
+    }
+
+    pub fn enabled_reactive_names(&self) -> Vec<String> {
+        self.roles
+            .keys()
+            .filter(|n| self.custom_reactive(n).is_some())
+            .cloned()
+            .collect()
     }
 
     pub fn custom_specialist(&self, name: &str) -> Option<&RoleConfig> {

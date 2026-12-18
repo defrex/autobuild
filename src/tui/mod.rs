@@ -1054,8 +1054,10 @@ mod tests {
         app.apply_snapshot(snap);
 
         // Select the first running agent inside the Channels tab (`@coder:t-102-streaming-log-tailer`).
+        // 8 build workers + `@director` + the reactive custom role `@feedback`.
         let initial_running = app.active_turn_runs.len();
-        assert_eq!(initial_running, 9);
+        assert_eq!(initial_running, 10);
+        assert!(app.active_turn_runs.iter().any(|t| t.actor == "feedback"));
         let active_id = app.active_turn_runs[0].id.clone();
         app.channels_open = true;
         app.selected_feed = data::FeedLoadTarget::Agent(active_id.clone());

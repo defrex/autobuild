@@ -237,6 +237,13 @@ runner = "codex"
 [roles.code-reviewer]
 runner = "codex"
 "#;
+        // Showcase scenarios also demo a reactive custom role answering a custom channel.
+        let toml = match scenario {
+            FixtureScenario::Empty => toml.to_string(),
+            FixtureScenario::Showcase | FixtureScenario::Update => {
+                format!("{toml}{CUSTOM_ROLE_FIXTURE_TOML}")
+            }
+        };
         fs::write(repo_root.join(CONFIG_FILE), toml)
             .context("failed to write fixture autobuild.toml")?;
 
@@ -1434,6 +1441,8 @@ fn populate_showcase(
         &b_ready.id,
     )?;
 
+    populate_custom_reactive_role(repo_root, board, now)?;
+
     // Every channel starts with its inline reply indicator quiet (must run after all seed posts).
     complete_unanswered_reply_wakes(board)?;
 
@@ -2324,6 +2333,96 @@ fn populate_extra_running_builds(
     Ok(())
 }
 
+/// `[channels.user-feedback]` answered by the reactive custom role `feedback` (ADR 024).
+const CUSTOM_ROLE_FIXTURE_TOML: &str = r#"
+[channels.user-feedback]
+description = "Product feedback from users"
+responder = "feedback"
+
+[roles.feedback]
+kind = "reactive"
+description = "Triages user feedback into tickets"
+prompt = "Triage incoming feedback in #user-feedback into tickets."
+runner = "agy"
+"#;
+
+/// Seeded, never-finished `feedback` turn streaming live as `@feedback`.
+const FEEDBACK_LIVE_TURN_ID: &str = "trn_fix_feedback_live";
+
+/// A short `#user-feedback` exchange already answered by `feedback`, plus its live turn (started
+/// after every other seeded turn so existing AGENTS rows keep their order).
+fn populate_custom_reactive_role(
+    repo_root: &Path,
+    board: &mut Board,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let config = crate::config::Config::load(repo_root)?;
+    board.ensure_custom_channels(&config.channels)?;
+    board.set_pinned_summary(
+        "user-feedback",
+        "Open themes: Gantt contrast on light terminals (1 report).",
+    )?;
+    board.post_message(
+        "user-feedback",
+        None,
+        "user",
+        "The Gantt bars are hard to read on a light terminal theme.",
+        &[],
+    )?;
+    board.post_message(
+        "user-feedback",
+        None,
+        "feedback",
+        "Thanks! Grouped with the theming request and noted it in the pinned summary.",
+        &[],
+    )?;
+    // A newer user report the live `feedback` turn has claimed, so `#user-feedback` shows
+    // `● feedback is replying…` like the real Board (custom channels are outside the reply
+    // simulator, which never settles this wake).
+    let follow_up = board.post_message(
+        "user-feedback",
+        None,
+        "user",
+        "Same here, and the selected row is hard to spot too.",
+        &[],
+    )?;
+    board.set_cursor("user", "user-feedback", follow_up.id)?;
+
+    let rel = turn_transcript_rel_path(FEEDBACK_LIVE_TURN_ID);
+    write_v2_transcript(
+        now,
+        &artifacts_dir(repo_root).join(&rel),
+        FEEDBACK_LIVE_TURN_ID,
+        "feedback",
+        "agy",
+        "gemini-2.5-pro",
+        &[
+            r#"{"event":"init","conversation_id":"conv_fix_feedback_live","init":{"model":"gemini-2.5-pro"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","state":"ACTIVE","text":"Checking #user-feedback for themes to file as tickets..."}}"#,
+        ],
+        None,
+    )?;
+    board.start_turn_run(
+        Some(FEEDBACK_LIVE_TURN_ID),
+        "feedback",
+        None,
+        "agy",
+        Some("gemini-2.5-pro"),
+        Some(&rel),
+    )?;
+    let wake = board.enqueue_wake(
+        "feedback",
+        "user_message",
+        Some("user-feedback"),
+        Some(follow_up.id),
+    )?;
+    board.conn().execute(
+        "UPDATE wakes SET status = 'running', claimed_by_turn_id = ?1 WHERE id = ?2",
+        params![FEEDBACK_LIVE_TURN_ID, wake.id],
+    )?;
+    Ok(())
+}
+
 /// Seeded, never-finished Director turn that claims simulated repo-channel replies.
 const DIRECTOR_LIVE_TURN_ID: &str = "trn_fix_director_live";
 /// Simulator ticks between claiming a reply wake and posting the fixture reply.
@@ -2751,9 +2850,23 @@ mod tests {
         // Fixture logs follow the runtime.md contract: verify/<receipt_id>.log.
         assert_eq!(receipt.log_path, format!("verify/{receipt_id}.log"));
 
-        // Active in-flight turn runs exist (8/8 build slots + 1 active director) with valid v2 transcripts.
+        // Active in-flight turn runs exist (8/8 build slots + active director + `feedback`
+        // reactive custom role) with valid v2 transcripts.
         let active_runs = board.list_active_turn_runs().unwrap();
-        assert_eq!(active_runs.len(), 9);
+        assert_eq!(active_runs.len(), 10);
+        assert!(
+            active_runs
+                .iter()
+                .any(|t| t.actor == "feedback" && t.build_id.is_none())
+        );
+        // The live `feedback` turn holds the claimed `#user-feedback` wake (reply indicator).
+        let feedback_wakes = board.list_active_wakes("feedback").unwrap();
+        assert!(
+            feedback_wakes.iter().any(|w| w.status == "running"
+                && w.channel_id.as_deref() == Some("user-feedback")
+                && w.claimed_by_turn_id.as_deref() == Some(FEEDBACK_LIVE_TURN_ID)),
+            "{feedback_wakes:?}"
+        );
         let active = &active_runs[0];
         assert_eq!(active.id, "trn_fix_coding_live");
         assert!(active.ended_at.is_none());
@@ -2917,7 +3030,7 @@ mod tests {
         for keys in ["", "[,Left,Left", "]"] {
             assert_eq!(render(&a, keys), render(&b, keys), "keys {keys:?}");
         }
-        let agent_keys = format!("f{}", ",j".repeat(17));
+        let agent_keys = format!("f{}", ",j".repeat(18));
         let agent = render(&a, &agent_keys);
         assert!(agent.contains("[RUNNING · 05:30"), "{agent}");
         assert_eq!(agent, render(&b, &agent_keys));

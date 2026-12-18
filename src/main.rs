@@ -549,6 +549,47 @@ fn format_held_turn_line(t: &TurnRun) -> String {
     )
 }
 
+/// One `ab build reconcile` command per distinct held-turn target, in first-seen order: a build
+/// turn names its slug, a `director` turn `--director`, and any other actor (a reactive custom
+/// role) `--role <name>`.
+fn held_turn_reconcile_hints(held: &[TurnRun], builds: &[autobuild::board::Build]) -> Vec<String> {
+    let mut hints: Vec<String> = Vec::new();
+    for t in held {
+        let target = match &t.build_id {
+            Some(id) => builds
+                .iter()
+                .find(|b| &b.id == id)
+                .map(|b| b.slug.clone())
+                .unwrap_or_else(|| "<slug>".to_string()),
+            None if t.actor == "director" => "--director".to_string(),
+            None => format!("--role {}", t.actor),
+        };
+        let hint = format!("ab build reconcile {target} --assume-dead --reason <text>");
+        if !hints.contains(&hint) {
+            hints.push(hint);
+        }
+    }
+    hints
+}
+
+/// The `[...]` state of a reactive role in `ab status` text: `active`, `disabled`, or the breaker
+/// pause, which keeps a `disabled; ` prefix so a paused disabled role shows both states.
+fn format_reactive_role_state(r: &serde_json::Value) -> String {
+    let enabled = r["enabled"] == true;
+    if r["paused"] == true {
+        format!(
+            "{}PAUSED ({}; run `ab role resume {}`)",
+            if enabled { "" } else { "disabled; " },
+            r["circuit_breaker"]["reason"].as_str().unwrap_or("paused"),
+            r["name"].as_str().unwrap_or_default()
+        )
+    } else if enabled {
+        "active".to_string()
+    } else {
+        "disabled".to_string()
+    }
+}
+
 /// `<id> <role> [<status>] exit=..[ <lineage marker>]` for `ab build show`.
 fn format_job_line(j: &SpecialistJob) -> String {
     let lineage = j
@@ -1508,6 +1549,16 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         }
 
         Commands::Role {
+            cmd: autobuild::cli::RoleCommands::Resume { name, json },
+        } => {
+            let state = svc.role_resume(&name)?;
+            if json || cli_json {
+                print_json(&state)?;
+            } else {
+                println!("Resumed reactive role `{name}`");
+            }
+        }
+        Commands::Role {
             cmd: autobuild::cli::RoleCommands::List { json },
         } => {
             let roles = svc.role_list()?;
@@ -1516,7 +1567,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             } else {
                 for r in roles {
                     println!(
-                        "{} {} runner={} enabled={} model={} skill={} inline={} write_access={} allow={}",
+                        "{} {} runner={} enabled={} model={} skill={} inline={} write_access={} allow={} responder_for={} paused={}",
                         r["name"].as_str().unwrap_or_default(),
                         r["kind"].as_str().unwrap_or_default(),
                         r["runner"].as_str().unwrap_or_default(),
@@ -1525,7 +1576,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         r["skill"],
                         r["prompt"],
                         r["write_access"],
-                        r["allow"]
+                        r["allow"],
+                        r["responder_for"],
+                        r["paused"]
                     );
                 }
             }
@@ -1599,6 +1652,30 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             emit_config_warnings(&svc.layout, cli_json);
             let res = svc.status(all)?;
             if !cli_json {
+                let reactive: Vec<_> = res
+                    .custom_roles
+                    .iter()
+                    .filter(|r| r["kind"] == "reactive")
+                    .collect();
+                if !reactive.is_empty() {
+                    println!("Reactive roles:");
+                    for r in reactive {
+                        let channels: Vec<&str> = r["responder_for"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|c| c.as_str()).collect())
+                            .unwrap_or_default();
+                        let state = format_reactive_role_state(r);
+                        println!(
+                            "  {} [{state}] responder_for={}",
+                            r["name"].as_str().unwrap_or_default(),
+                            if channels.is_empty() {
+                                "—".to_string()
+                            } else {
+                                channels.join(",")
+                            }
+                        );
+                    }
+                }
                 if !res.schedules.is_empty() {
                     println!("Schedules:");
                     for s in &res.schedules {
@@ -1671,9 +1748,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     for t in &res.held_turns {
                         println!("  - {}", format_held_turn_line(t));
                     }
-                    println!(
-                        "  (resolve with `ab build reconcile <slug>|--director --assume-dead --reason <text>` once no member is alive)"
-                    );
+                    for hint in held_turn_reconcile_hints(&res.held_turns, &res.builds) {
+                        println!("  (resolve with `{hint}` once no member is alive)");
+                    }
                 }
                 let now = chrono::Utc::now();
                 println!("\nRunner overrides ({}):", res.runner_overrides.len());
@@ -2128,16 +2205,18 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             BuildCmd::Reconcile {
                 slug,
                 director,
+                role,
                 assume_dead: _,
                 reason,
             } => {
                 use autobuild::service::ReconcileStatus;
-                let res = svc.build_reconcile_assume_dead(
-                    slug.as_deref(),
-                    director,
-                    &reason,
-                    std::time::Duration::from_secs(20),
-                )?;
+                let poll = std::time::Duration::from_secs(20);
+                let res = match role.as_deref() {
+                    Some(role) => svc.role_reconcile_assume_dead(role, &reason, poll)?,
+                    None => {
+                        svc.build_reconcile_assume_dead(slug.as_deref(), director, &reason, poll)?
+                    }
+                };
                 if cli_json {
                     print_json(&res)?;
                 } else {
@@ -3072,6 +3151,52 @@ mod tests {
             format_status_build_line(&none),
             "feat [active | active | verify:passed | turns:1/25] Working"
         );
+    }
+
+    #[test]
+    fn held_turn_hints_name_each_target() {
+        let b = build("active", "Working", None);
+        let turn = |actor: &str, build_id: Option<&str>| TurnRun {
+            actor: actor.into(),
+            build_id: build_id.map(Into::into),
+            ..Default::default()
+        };
+        let held = vec![
+            turn("feedback", None),
+            turn("lead:feat", Some(&b.id)),
+            turn("director", None),
+            turn("feedback", None),
+            turn("lead:gone", Some("bld_missing")),
+        ];
+        assert_eq!(
+            held_turn_reconcile_hints(&held, std::slice::from_ref(&b)),
+            vec![
+                "ab build reconcile --role feedback --assume-dead --reason <text>",
+                "ab build reconcile feat --assume-dead --reason <text>",
+                "ab build reconcile --director --assume-dead --reason <text>",
+                "ab build reconcile <slug> --assume-dead --reason <text>",
+            ]
+        );
+    }
+
+    #[test]
+    fn reactive_role_state_shows_disabled_and_paused() {
+        let role = |enabled: bool, paused: bool| {
+            serde_json::json!({
+                "name": "feedback",
+                "enabled": enabled,
+                "paused": paused,
+                "circuit_breaker": {"reason": "3/3 turns in the last hour"},
+            })
+        };
+        let paused = "PAUSED (3/3 turns in the last hour; run `ab role resume feedback`)";
+        assert_eq!(format_reactive_role_state(&role(true, true)), paused);
+        assert_eq!(
+            format_reactive_role_state(&role(false, true)),
+            format!("disabled; {paused}")
+        );
+        assert_eq!(format_reactive_role_state(&role(true, false)), "active");
+        assert_eq!(format_reactive_role_state(&role(false, false)), "disabled");
     }
 
     #[test]
