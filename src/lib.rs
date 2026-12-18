@@ -33,3 +33,5 @@ pub mod tui;
 pub mod updates;
 pub mod verify;
 pub mod worktree_lock;
+
+pub mod schedule;

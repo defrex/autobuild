@@ -4219,6 +4219,12 @@ fn fit_footer_hints(hints: &str, width: usize) -> String {
 /// `<name>` (or `agent`) plus a non-bold ` [external]` badge; everyone else is one bold span.
 fn author_header_spans(author: &str) -> Vec<Span<'static>> {
     let color = author_color(author);
+    if let Some(name) = author.strip_prefix("schedule:") {
+        return vec![Span::styled(
+            format!("{name} [schedule]"),
+            Style::default().fg(Color::DarkGray),
+        )];
+    }
     if !is_external_agent_actor(author) {
         return vec![Span::styled(
             author.to_string(),
@@ -4239,7 +4245,9 @@ fn author_header_spans(author: &str) -> Vec<Span<'static>> {
 }
 
 fn author_color(author: &str) -> Color {
-    if is_external_agent_actor(author) {
+    if author.starts_with("schedule:") {
+        Color::DarkGray
+    } else if is_external_agent_actor(author) {
         Color::LightMagenta
     } else if author == "director" {
         Color::Cyan
@@ -9604,5 +9612,17 @@ mod tests {
         assert!(txt.contains("┌ Ticket ─"), "{txt}");
         assert!(txt.contains("(no open tickets)"), "{txt}");
         assert!(!txt.to_lowercase().contains("issue"), "{txt}");
+    }
+}
+
+#[cfg(test)]
+mod schedule_author_tests {
+    use super::*;
+    #[test]
+    fn scheduled_author_uses_muted_badge() {
+        let spans = author_header_spans("schedule:check-feedback");
+        assert_eq!(spans[0].content, "check-feedback [schedule]");
+        assert_eq!(spans[0].style.fg, Some(Color::DarkGray));
+        assert_eq!(author_header_spans("director")[0].content, "director");
     }
 }

@@ -2908,14 +2908,13 @@ impl Board {
         let mentions_json = serde_json::to_string(&mentions)?;
         let attachments_json = serde_json::to_string(attachments)?;
 
-        tx.execute(
-            "INSERT INTO messages (channel_id, thread_id, author, body, mentions_json, attachments_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![cid, thread_id, author, body, mentions_json, attachments_json, now],
+        tx.prepare_cached("INSERT INTO messages (channel_id, thread_id, author, body, mentions_json, attachments_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?.execute(params![cid, thread_id, author, body, mentions_json, attachments_json, now],
         )?;
         let msg_id = tx.last_insert_rowid();
 
-        if author != "system" {
+        // Schedule authors never consume an inbox or hold an actor cursor.
+        if author != "system" && !author.starts_with("schedule:") {
             Self::advance_cursor_past_own_messages_tx(tx, author, &cid)?;
         }
 
@@ -3024,6 +3023,11 @@ impl Board {
         // still call `enqueue_wake` (`specialist_done`), which `Supervisor::dispatch_reactive_lead`
         // drains without launching a turn.
         for (target, reason) in wake_targets {
+            let reason = if author.starts_with("schedule:") {
+                "schedule".to_string()
+            } else {
+                reason
+            };
             if let Some(slug) = target.strip_prefix("lead:") {
                 let build_status: Option<String> = tx
                     .query_row(
@@ -3036,11 +3040,11 @@ impl Board {
                     continue;
                 }
             }
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
                  VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
-                params![target, reason, cid, msg_id, now],
-            )?;
+            )?
+            .execute(params![target, reason, cid, msg_id, now])?;
         }
 
         Ok(msg_id)

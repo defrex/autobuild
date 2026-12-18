@@ -51,6 +51,9 @@ ab-ticket-protocol = { path = "crates/ab-ticket-protocol" }
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = { version = "0.10", features = ["case-insensitive"] }
+# Transition inspection uses the same pinned IANA release as chrono-tz.
+jiff = { version = "0.2.23", default-features = false, features = ["std"] }
+jiff-tzdb = "=0.1.4"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 ctrlc = { version = "3", features = ["termination"] }

@@ -1565,6 +1565,17 @@ impl Supervisor {
             }
         }
 
+        if !self.is_fenced()
+            && let Some(holder) = self.holder.as_deref()
+            && let Err(err) =
+                board.tick_schedules(&self.config, holder, chrono::Utc::now(), &|| {
+                    self.is_fenced() || self.shutdown.is_set()
+                })
+        {
+            self.log_sink
+                .log(format!("[ab up] schedule tick skipped: {err:#}"));
+        }
+
         let mut launched = 0;
 
         // 2. Queued specialist jobs
