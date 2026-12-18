@@ -448,3 +448,39 @@ only their own build's PR linkage without a builds grant.
 `kind = "reactive"` definitions are accepted for future use, with reactive-only
 `max_turns_per_hour` (default 20, range 0–1000). Reactive dispatch, mention
 routing and circuit breakers are deferred. `write_access` is specialist-only.
+
+### Scheduled messages
+
+`[schedules.<name>]` declares recurring channel messages (64 definitions maximum;
+1–64 ASCII letters, digits, underscores or hyphens). Enabled definitions require
+`cron`, `channel`, and nonblank Markdown `message`:
+
+```toml
+[schedules.check-feedback]
+cron = "0 9,15 * * MON-FRI"
+channel = "general"
+message = "@director Check feedback."
+# timezone = "America/Toronto"
+missed = "once"
+enabled = true
+```
+
+All six fields support local overrides and hot reload. Disabled definitions may
+omit required fields; supplied values still validate. Targets are declared custom
+channels or built-in repo channels, never build channels. Disabling a schedule
+clears its cursor; disabling its target pauses delivery while retaining backlog.
+The optional IANA timezone is case insensitive; omission follows the Board display
+timezone (UTC fallback). Cron, effective timezone, or channel edits reset cadence
+from now. Message and missed-policy edits preserve cadence.
+
+Cron has five fields (minute/hour/day-of-month/month/day-of-week), lists, ranges,
+positive steps (`n/s` continues through the field maximum), JAN–DEC and SUN–SAT
+names, and Sunday 0/7. Aliases are @hourly, @daily, @weekly, @monthly. If either
+day field uses wildcard syntax (including `*/n`), both expanded day constraints
+must match; when both are restricted, either may match. Spring gaps fire at the
+first valid instant once; autumn folds fire at the earlier instant once.
+
+`missed = "once"` posts once on observing an overdue cursor; `"skip"` advances
+without posting; `"each"` replays the newest 100 occurrences chronologically and
+escalates the exact earlier count dropped. Posts use author `schedule:<name>` and
+wake responders and mentions with reason `schedule`.

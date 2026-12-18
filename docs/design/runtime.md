@@ -1116,3 +1116,12 @@ execution share existing budgets, write locks, overrides and interruption lineag
 Queued admission retains persisted write access; disabled/removed queued roles
 fail terminally, and running jobs drain. Reactive dispatch and circuit breakers
 remain deferred.
+
+### Schedule execution boundaries
+
+Product: Schedule ticks share a one-second cooperative application budget. Budget
+exhaustion, shutdown, fencing, or posting failures roll back the whole tick,
+including messages, wakes and cursor changes. Exact supervisor holder checks run
+at entry and before commit; disk/SQLite stalls are not a real-time guarantee.
+Disabled targets retain due cursors; disabled schedules discard them. Manual runs
+initialize missing state but preserve existing cadence, including overdue cursors.

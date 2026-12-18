@@ -137,6 +137,7 @@ pub struct PromotionResult {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusResponse {
+    pub schedules: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_channels: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
     pub repo_root: String,
@@ -1065,6 +1066,7 @@ impl Service {
         } = board.live_restart_rows()?;
 
         Ok(StatusResponse {
+            schedules: self.schedule_list()?,
             custom_channels: self.config.channels.clone(),
             repo_root: self.repo_root.display().to_string(),
             base_branch: self.config.base_branch.clone(),
@@ -2764,6 +2766,24 @@ impl Service {
     }
 
     // --- Messages ---
+
+    pub fn schedule_list(&self) -> Result<Vec<serde_json::Value>> {
+        let board = self.open_board()?;
+        let states = board.list_schedule_states()?;
+        self.config.schedules.iter().map(|(name,s)| {
+            let state=states.iter().find(|r|r.name==*name);
+            let zone=crate::board::schedules::effective_zone(board.conn(),s)?;
+            Ok(serde_json::json!({"name":name,"enabled":s.enabled,"cron":s.cron,
+                "configured_timezone":s.timezone.as_deref().map(crate::timezone::parse_zone).transpose()?.map(|z|z.name()),
+                "effective_timezone":zone.name(),"channel":s.channel,"missed":s.missed,
+                "next_fire_at":state.map(|s|&s.next_fire_at),"last_fired_at":state.and_then(|s|s.last_fired_at.as_ref()),"fire_count":state.map_or(0,|s|s.fire_count)}))
+        }).collect()
+    }
+    pub fn schedule_run(&self, name: &str) -> Result<Message> {
+        self.require_director_or_user("run a schedule")?;
+        self.open_board()?
+            .run_schedule(&self.config, name, chrono::Utc::now())
+    }
 
     pub fn channel_list(&self, all: bool) -> Result<Vec<serde_json::Value>> {
         let board = self.open_board()?;

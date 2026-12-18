@@ -41,6 +41,7 @@ pub struct Config {
     /// `[hooks.<name>]` command hooks (runtime.md §1 "Command hooks").
     pub hooks: BTreeMap<String, HookConfig>,
     pub channels: BTreeMap<String, ChannelConfig>,
+    pub schedules: BTreeMap<String, ScheduleConfig>,
     /// `[updates]` GitHub Releases update checker (runtime.md §1 "Update checker", ADR 021).
     pub updates: UpdatesConfig,
 }
@@ -87,7 +88,39 @@ impl Default for Config {
             roles,
             hooks: BTreeMap::new(),
             channels: BTreeMap::new(),
+            schedules: BTreeMap::new(),
             updates: UpdatesConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MissedPolicy {
+    #[default]
+    Once,
+    Skip,
+    Each,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScheduleConfig {
+    pub cron: Option<String>,
+    pub channel: Option<String>,
+    pub message: Option<String>,
+    pub timezone: Option<String>,
+    pub missed: MissedPolicy,
+    pub enabled: bool,
+}
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self {
+            cron: None,
+            channel: None,
+            message: None,
+            timezone: None,
+            missed: MissedPolicy::Once,
+            enabled: true,
         }
     }
 }
@@ -520,6 +553,7 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "roles",
     "hooks",
     "channels",
+    "schedules",
     "updates",
 ];
 const KNOWN_UPDATES_KEYS: &[&str] = &["check", "check_interval_seconds"];
@@ -993,6 +1027,24 @@ fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning
                     acc.push(format!("verify.{subkey}"), msg);
                 }
             }
+            "schedules" => {
+                for (name, value) in sorted_table_entries(section) {
+                    if let Some(table) = value.as_table() {
+                        for (field, _) in sorted_table_entries(table) {
+                            if ![
+                                "cron", "channel", "message", "timezone", "missed", "enabled",
+                            ]
+                            .contains(&field)
+                            {
+                                acc.push(
+                                    format!("schedules.{name}.{field}"),
+                                    format!("unknown key `schedules.{name}.{field}` in {file}"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             "channels" => {
                 for (name, value) in sorted_table_entries(section) {
                     if let Some(table) = value.as_table() {
@@ -1421,6 +1473,12 @@ const CONFIG_KEY_RULES: &[KeyRule] = &[
     key_rule!(Local, "channels", *, "description"),
     key_rule!(Local, "channels", *, "responder"),
     key_rule!(Local, "channels", *, "enabled"),
+    key_rule!(Local, "schedules", *, "cron"),
+    key_rule!(Local, "schedules", *, "channel"),
+    key_rule!(Local, "schedules", *, "message"),
+    key_rule!(Local, "schedules", *, "timezone"),
+    key_rule!(Local, "schedules", *, "missed"),
+    key_rule!(Local, "schedules", *, "enabled"),
     key_rule!(Local, "hooks", *, "command"),
     key_rule!(Local, "hooks", *, "events"),
     key_rule!(Local, "hooks", *, "timeout_seconds"),
@@ -1657,7 +1715,9 @@ fn walk_local_table(
                 toml::Value::Table(sub) => {
                     let sub_overlay = walk_local_table(sub, rules, primary_label, path, violations);
                     if !sub_overlay.is_empty()
-                        || (path.len() == 2 && path[0] == "channels" && sub.is_empty())
+                        || (path.len() == 2
+                            && ["channels", "schedules"].contains(&path[0].as_str())
+                            && sub.is_empty())
                     {
                         overlay.insert(key.to_string(), toml::Value::Table(sub_overlay));
                     }
@@ -2198,6 +2258,45 @@ impl Config {
             }
         }
 
+
+        if self.schedules.len() > 64 {
+            bail!("{file}: at most 64 schedules are allowed");
+        }
+        for (name, schedule) in &self.schedules {
+            if name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            {
+                bail!("{file}: invalid schedule name {name}");
+            }
+            if schedule.enabled
+                && (schedule.cron.is_none()
+                    || schedule.channel.is_none()
+                    || schedule.message.is_none())
+            {
+                bail!("{file}: schedules.{name} requires cron, channel and message");
+            }
+            if let Some(cron) = &schedule.cron {
+                crate::schedule::CronSchedule::parse(cron)?;
+            }
+            if let Some(zone) = &schedule.timezone {
+                crate::timezone::parse_zone(zone)?;
+            }
+            if let Some(message) = &schedule.message
+                && message.trim().is_empty()
+            {
+                bail!("{file}: schedules.{name}.message must not be blank");
+            }
+            if let Some(channel) = &schedule.channel
+                && (channel.starts_with("build-")
+                    || (!crate::board::REPO_CHANNELS.contains(&channel.as_str())
+                        && !self.channels.contains_key(channel)))
+            {
+                bail!("{file}: schedules.{name} has unknown target channel {channel}");
+            }
+        }
         if self.channels.len() > 64 {
             bail!("{file}: at most 64 channels are allowed");
         }
@@ -3156,6 +3255,17 @@ mod tests {
                 commands: vec!["cargo fmt --check".to_string(), "cargo test".to_string()],
             },
             roles,
+            schedules: BTreeMap::from([(
+                "daily".into(),
+                ScheduleConfig {
+                    cron: Some("@daily".into()),
+                    channel: Some("general".into()),
+                    message: Some("hello".into()),
+                    timezone: Some("UTC".into()),
+                    missed: MissedPolicy::Each,
+                    enabled: true,
+                },
+            )]),
             channels: BTreeMap::from([(
                 "feedback".into(),
                 ChannelConfig {
@@ -4607,6 +4717,18 @@ health_check_interval_seconds = 60
                     },
                 ),
             ]),
+
+            schedules: BTreeMap::from([(
+                "daily".into(),
+                ScheduleConfig {
+                    cron: Some("@daily".into()),
+                    channel: Some("general".into()),
+                    message: Some("hello".into()),
+                    timezone: Some("UTC".into()),
+                    missed: MissedPolicy::Each,
+                    enabled: true,
+                },
+            )]),
             channels: BTreeMap::from([(
                 "feedback".into(),
                 ChannelConfig {
@@ -4638,6 +4760,7 @@ health_check_interval_seconds = 60
         &["tickets", "linear", "state_map"],
         &["hooks"],
         &["channels"],
+        &["schedules"],
     ];
 
     /// Leaf paths (real segments) and values of a serialized table; arrays are leaf values.

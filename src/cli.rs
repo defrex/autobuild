@@ -188,6 +188,13 @@ pub enum Commands {
         cmd: RoleCommands,
     },
 
+
+    /// Inspect or immediately trigger declarative schedules
+    Schedule {
+        #[command(subcommand)]
+        cmd: ScheduleCommands,
+    },
+
     /// Inspect declarative channels and retained history
     Channel {
         #[command(subcommand)]
@@ -1943,4 +1950,11 @@ pub enum RoleCommands {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, clap::Subcommand)]
+
+pub enum ScheduleCommands {
+    List,
+    Run { name: String },
 }

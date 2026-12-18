@@ -9,6 +9,7 @@ pub mod lifecycle;
 pub mod overrides;
 pub mod queries;
 pub mod restart;
+pub mod schedules;
 pub mod settings;
 pub mod skill_upgrade;
 
@@ -888,6 +889,21 @@ impl Board {
     }
 
     fn schema_is_current(conn: &Connection) -> Result<bool> {
+        let cols = Self::table_columns(conn, "schedule_state")?;
+        if [
+            "name",
+            "config_fingerprint",
+            "next_fire_at",
+            "last_fired_at",
+            "last_message_id",
+            "fire_count",
+            "updated_at",
+        ]
+        .iter()
+        .any(|c| !cols.iter().any(|v| v == c))
+        {
+            return Ok(false);
+        }
         let channels_current: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'channels' AND sql LIKE '%''custom''%')", [], |r| r.get(0))?;
         if !channels_current {
             return Ok(false);

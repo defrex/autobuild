@@ -240,3 +240,9 @@ CREATE TABLE IF NOT EXISTS board_settings (
     set_by TEXT,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS schedule_state (
+ name TEXT PRIMARY KEY, config_fingerprint TEXT NOT NULL, next_fire_at TEXT NOT NULL,
+ last_fired_at TEXT, last_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+ fire_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+);

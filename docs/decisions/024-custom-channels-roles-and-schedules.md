@@ -117,7 +117,7 @@ enabled = true                # default true
 ```
 
 - **Names & caps:** `^[A-Za-z0-9_-]{1,64}$`; at most 64 tables.
-- **Cron syntax:** Standard 5-field cron (`minute hour dom mon dow`) plus `@hourly`, `@daily`, `@weekly`, `@monthly`, supporting `*`, `,`, `-`, `/`, 3-letter month (`JAN`–`DEC`) and weekday (`SUN`–`SAT`, `0`/`7` = Sunday) names, and standard POSIX DOM+DOW OR semantics when both are restricted.
+- **Cron syntax:** Standard 5-field cron (`minute hour dom mon dow`) plus `@hourly`, `@daily`, `@weekly`, `@monthly`, supporting `*`, `,`, `-`, `/`, 3-letter month (`JAN`–`DEC`) and weekday (`SUN`–`SAT`, `0`/`7` = Sunday) names, and standard POSIX DOM+DOW OR semantics when both are restricted. When either day field uses wildcard syntax (including `*/n`), both expanded day constraints must match.
 - **Timezone & DST:**
   - Explicit `timezone` is validated case-insensitively via `chrono-tz` and stored/resolved canonically.
   - When `timezone` is omitted, the schedule evaluates in the Board's stored `display_timezone` (`board_settings`, falling back to `UTC` if unset), aligning scheduled times with Mission Control and the user's local day. Changing `display_timezone` via `ab timezone set` recomputes `next_fire_at` from `now` for schedules without an explicit zone.

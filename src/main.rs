@@ -1530,6 +1530,43 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 }
             }
         }
+
+        Commands::Schedule { cmd } => match cmd {
+            autobuild::cli::ScheduleCommands::List => {
+                let entries = svc.schedule_list()?;
+                if cli_json {
+                    print_json(&entries)?;
+                } else {
+                    for e in entries {
+                        println!(
+                            "{} [{}] {} #{} timezone={} (configured={}) missed={} next={} last={} count={}",
+                            e["name"].as_str().unwrap_or_default(),
+                            if e["enabled"] == true {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            },
+                            e["cron"].as_str().unwrap_or("—"),
+                            e["channel"].as_str().unwrap_or("—"),
+                            e["effective_timezone"].as_str().unwrap_or("UTC"),
+                            e["configured_timezone"].as_str().unwrap_or("inherited"),
+                            e["missed"].as_str().unwrap_or("once"),
+                            e["next_fire_at"].as_str().unwrap_or("—"),
+                            e["last_fired_at"].as_str().unwrap_or("—"),
+                            e["fire_count"]
+                        );
+                    }
+                }
+            }
+            autobuild::cli::ScheduleCommands::Run { name } => {
+                let message = svc.schedule_run(&name)?;
+                if cli_json {
+                    print_json(&message)?;
+                } else {
+                    println!("Posted schedule:{name} message {}", message.id);
+                }
+            }
+        },
         Commands::Channel {
             cmd: autobuild::cli::ChannelCommands::List { all },
         } => {
@@ -1562,6 +1599,22 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             emit_config_warnings(&svc.layout, cli_json);
             let res = svc.status(all)?;
             if !cli_json {
+                if !res.schedules.is_empty() {
+                    println!("Schedules:");
+                    for s in &res.schedules {
+                        println!(
+                            "  {} [{}] next={} count={}",
+                            s["name"].as_str().unwrap_or_default(),
+                            if s["enabled"] == true {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            },
+                            s["next_fire_at"].as_str().unwrap_or("—"),
+                            s["fire_count"]
+                        );
+                    }
+                }
                 for (name, c) in &res.custom_channels {
                     println!(
                         "#{name}{}{}",

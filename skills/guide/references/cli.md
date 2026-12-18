@@ -254,3 +254,14 @@ capabilities. Listing does not open source files.
 `ab spawn <custom-specialist> --prompt "..."` supports the same per-spawn
 runner flags and interrupted continuation options as built-in specialists.
 Custom specialists also support repository and per-build runner overrides.
+
+### `ab schedule list` / `ab schedule run <name>`
+
+`list [--json]` shows configured definitions, enabled state, cron, configured and
+effective timezone, channel, missed policy, next/last fire, and fire count.
+Uninitialized definitions have no next timestamp; listing does not start them.
+`run <name> [--json]` requires user or director, immediately posts an enabled
+schedule to its enabled target, and updates actual-fire audit metadata. It
+preserves an existing next cursor exactly, including an overdue cursor. With no
+state yet, it initializes a future cursor. JSON list returns an array; run returns
+the posted message. `ab status` includes a compact schedule summary.
