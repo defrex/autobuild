@@ -1945,6 +1945,12 @@ pub enum ChannelCommands {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum RoleCommands {
+    /// Clear a reactive role's durable pause and reset its hourly window.
+    Resume {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
     List {
         #[arg(long)]
         json: bool,

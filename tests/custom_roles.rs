@@ -380,3 +380,30 @@ fn reactive_routing_and_summary_authority_follow_active_configuration() {
             .is_err()
     );
 }
+
+#[test]
+fn reactive_resume_is_operator_only_and_preserves_disabled_role_configuration() {
+    let dir = repo(
+        "[channels.feedback]\nresponder='feedback'\n[roles.feedback]\nkind='reactive'\nenabled=false\nprompt='Feedback'\nallow=['*']\n[roles.audit]\nkind='specialist'\nprompt='Audit'\n",
+    );
+    let service = |actor: &str| Service::for_repo(dir.path().into(), actor.into(), None).unwrap();
+    for actor in ["feedback", "feedback:build", "audit:build"] {
+        assert!(service(actor).role_resume("feedback").is_err());
+    }
+    for actor in ["director", "user"] {
+        let state = service(actor).role_resume("feedback").unwrap();
+        assert!(!state.paused);
+        assert_eq!(state.resumed_by.as_deref(), Some(actor));
+        assert!(state.window_floor_at.is_some());
+        assert!(service(actor).role_resume("missing").is_err());
+        assert!(service(actor).role_resume("audit").is_err());
+    }
+    let roles = service("user").role_list().unwrap();
+    let feedback = roles.iter().find(|r| r["name"] == "feedback").unwrap();
+    assert_eq!(feedback["enabled"], false);
+    assert_eq!(feedback["paused"], false);
+    assert_eq!(feedback["responder_for"], serde_json::json!(["feedback"]));
+    assert_eq!(feedback["circuit_breaker"]["resumed_by"], "user");
+    let status = service("user").status(false).unwrap();
+    assert_eq!(status.custom_roles, roles);
+}

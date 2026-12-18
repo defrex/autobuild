@@ -246,3 +246,16 @@ CREATE TABLE IF NOT EXISTS schedule_state (
  last_fired_at TEXT, last_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
  fire_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
 );
+
+-- ADR 024: pauses survive configuration changes and supervisor restarts.
+CREATE TABLE IF NOT EXISTS role_circuit_breakers (
+ role TEXT PRIMARY KEY,
+ paused INTEGER NOT NULL DEFAULT 0,
+ paused_at TEXT,
+ reason TEXT,
+ turns_in_window INTEGER NOT NULL DEFAULT 0,
+ window_floor_at TEXT,
+ resumed_by TEXT,
+ resumed_at TEXT,
+ updated_at TEXT NOT NULL
+);

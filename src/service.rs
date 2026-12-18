@@ -137,6 +137,7 @@ pub struct PromotionResult {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusResponse {
+    pub custom_roles: Vec<serde_json::Value>,
     pub schedules: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_channels: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
@@ -827,11 +828,32 @@ impl Service {
         })
     }
 
+    pub fn role_resume(
+        &self,
+        name: &str,
+    ) -> Result<crate::board::role_circuit_breakers::RoleCircuitBreaker> {
+        self.require_director_or_user("resume a reactive role")?;
+        if !self
+            .config
+            .roles
+            .get(name)
+            .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive))
+        {
+            bail!("unknown reactive role `{name}`");
+        }
+        self.open_board()?.resume_role(name, &self.actor)
+    }
+
     pub fn role_list(&self) -> Result<Vec<serde_json::Value>> {
+        let board = self.open_board()?;
         self.config.roles.iter().filter(|(_, r)| r.kind.is_some()).map(|(name, r)| {
             let resolved = self.config.resolve_role(name);
+            let breaker = board.role_circuit_breaker(name)?;
             Ok(serde_json::json!({
                 "name": name, "kind": r.kind, "enabled": r.enabled.unwrap_or(true),
+                "responder_for": self.config.channels.iter().filter(|(_, ch)| ch.enabled && ch.responder.as_deref() == Some(name.as_str())).map(|(name, _)| name).collect::<Vec<_>>(),
+                "paused": breaker.as_ref().is_some_and(|s| s.paused),
+                "circuit_breaker": breaker,
                 "runner": resolved.runner, "model": resolved.model,
                 "skill": skills::custom_skill_path(&self.layout, name, r)?,
                 "prompt": r.prompt.as_ref().is_some_and(|p| !p.trim().is_empty()),
@@ -1066,6 +1088,7 @@ impl Service {
         } = board.live_restart_rows()?;
 
         Ok(StatusResponse {
+            custom_roles: self.role_list()?,
             schedules: self.schedule_list()?,
             custom_channels: self.config.channels.clone(),
             repo_root: self.repo_root.display().to_string(),

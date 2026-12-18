@@ -1192,6 +1192,7 @@ pub enum LaunchRefusal {
     RunnerChanged,
     /// The build is `merged` or `aborted` (launch serialization against finalization).
     BuildFinished,
+    RolePaused,
 }
 
 impl fmt::Display for LaunchRefusal {
@@ -1206,6 +1207,7 @@ impl fmt::Display for LaunchRefusal {
                 "claimed wakes changed before launch (stamped {stamped} of {expected})"
             ),
             Self::RunnerChanged => f.write_str("runner override changed before launch"),
+            Self::RolePaused => f.write_str("custom role circuit breaker is paused"),
             Self::BuildFinished => f.write_str("build is merged or aborted"),
         }
     }
@@ -1311,6 +1313,15 @@ impl Board {
         &mut self,
         spec: &LaunchSpec<'_>,
     ) -> Result<std::result::Result<Launched, LaunchRefusal>> {
+        self.launch_turn_captured_with_role_limit(spec, None)
+    }
+
+    /// Custom reactive admission shares the fenced launch transaction with turn insertion.
+    pub fn launch_turn_captured_with_role_limit(
+        &mut self,
+        spec: &LaunchSpec<'_>,
+        role_limit: Option<u16>,
+    ) -> Result<std::result::Result<Launched, LaunchRefusal>> {
         let launch = Utc::now();
         let now = launch.to_rfc3339();
         let tx = self.write_tx()?;
@@ -1319,6 +1330,12 @@ impl Board {
         }
         if let Some(hold) = hold_blocks_launch_tx(&tx, spec.actor, spec.build_id)? {
             return Ok(Err(LaunchRefusal::Held(hold)));
+        }
+        if let Some(cap) = role_limit
+            && !super::role_circuit_breakers::admit_role_tx(&tx, spec.actor, cap, launch)?
+        {
+            tx.commit()?;
+            return Ok(Err(LaunchRefusal::RolePaused));
         }
         // 1c. Launch serialization (forge.md §5.3): both this tx and the finalization commit are
         // `BEGIN IMMEDIATE`, so either this launch's open row is visible to the cleanup gate or

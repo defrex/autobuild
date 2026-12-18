@@ -9,6 +9,7 @@ pub mod lifecycle;
 pub mod overrides;
 pub mod queries;
 pub mod restart;
+pub mod role_circuit_breakers;
 pub mod schedules;
 pub mod settings;
 pub mod skill_upgrade;
@@ -889,6 +890,23 @@ impl Board {
     }
 
     fn schema_is_current(conn: &Connection) -> Result<bool> {
+        let breaker_cols = Self::table_columns(conn, "role_circuit_breakers")?;
+        if [
+            "role",
+            "paused",
+            "paused_at",
+            "reason",
+            "turns_in_window",
+            "window_floor_at",
+            "resumed_by",
+            "resumed_at",
+            "updated_at",
+        ]
+        .iter()
+        .any(|c| !breaker_cols.iter().any(|v| v == c))
+        {
+            return Ok(false);
+        }
         let cols = Self::table_columns(conn, "schedule_state")?;
         if [
             "name",

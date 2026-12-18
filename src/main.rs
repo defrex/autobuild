@@ -1508,6 +1508,16 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         }
 
         Commands::Role {
+            cmd: autobuild::cli::RoleCommands::Resume { name, json },
+        } => {
+            let state = svc.role_resume(&name)?;
+            if json || cli_json {
+                print_json(&state)?;
+            } else {
+                println!("Resumed reactive role `{name}`");
+            }
+        }
+        Commands::Role {
             cmd: autobuild::cli::RoleCommands::List { json },
         } => {
             let roles = svc.role_list()?;
@@ -1516,7 +1526,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             } else {
                 for r in roles {
                     println!(
-                        "{} {} runner={} enabled={} model={} skill={} inline={} write_access={} allow={}",
+                        "{} {} runner={} enabled={} model={} skill={} inline={} write_access={} allow={} responder_for={} paused={}",
                         r["name"].as_str().unwrap_or_default(),
                         r["kind"].as_str().unwrap_or_default(),
                         r["runner"].as_str().unwrap_or_default(),
@@ -1525,7 +1535,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         r["skill"],
                         r["prompt"],
                         r["write_access"],
-                        r["allow"]
+                        r["allow"],
+                        r["responder_for"],
+                        r["paused"]
                     );
                 }
             }
