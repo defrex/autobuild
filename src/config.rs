@@ -2258,7 +2258,6 @@ impl Config {
             }
         }
 
-
         if self.schedules.len() > 64 {
             bail!("{file}: at most 64 schedules are allowed");
         }

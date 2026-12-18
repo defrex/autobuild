@@ -188,7 +188,6 @@ pub enum Commands {
         cmd: RoleCommands,
     },
 
-
     /// Inspect or immediately trigger declarative schedules
     Schedule {
         #[command(subcommand)]
