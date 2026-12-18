@@ -826,10 +826,35 @@ impl Service {
         })
     }
 
+    pub fn role_list(&self) -> Result<Vec<serde_json::Value>> {
+        self.config.roles.iter().filter(|(_, r)| r.kind.is_some()).map(|(name, r)| {
+            let resolved = self.config.resolve_role(name);
+            Ok(serde_json::json!({
+                "name": name, "kind": r.kind, "enabled": r.enabled.unwrap_or(true),
+                "runner": resolved.runner, "model": resolved.model,
+                "skill": skills::custom_skill_path(&self.layout, name, r)?,
+                "prompt": r.prompt.as_ref().is_some_and(|p| !p.trim().is_empty()),
+                "write_access": r.write_access.unwrap_or(false), "allow": r.allow.clone().unwrap_or_default()
+            }))
+        }).collect()
+    }
+
     pub fn open_board(&self) -> Result<Board> {
         let mut board = Board::open_and_init(&board_db_path(&self.repo_root))?;
         board.ensure_custom_channels(&self.config.channels)?;
         Ok(board)
+    }
+
+    fn require_capability(&self, capability: &str, action: &str, lead: bool) -> Result<()> {
+        if self.config.actor_has_capability(&self.actor, capability) {
+            return Ok(());
+        }
+        let result = if lead {
+            self.require_lead_or_director_or_user(action)
+        } else {
+            self.require_director_or_user(action)
+        };
+        result.map_err(|err| anyhow::anyhow!("{err}; required capability: {capability}"))
     }
 
     fn require_director_or_user(&self, action: &str) -> Result<()> {
@@ -1069,7 +1094,7 @@ impl Service {
         reason: Option<&str>,
     ) -> Result<RestartResponse> {
         use crate::board::restart::RestartMode;
-        self.require_director_or_user("restart the supervisor")?;
+        self.require_capability("restart", "restart the supervisor", false)?;
         let mut board = self.open_board()?;
         let supervisor_runtime = board.live_restart_rows()?.supervisor_runtime;
         if cancel {
@@ -2013,7 +2038,7 @@ impl Service {
         target_branch: Option<&str>,
         opts: &BuildStartOptions,
     ) -> Result<BuildStartOutcome> {
-        self.require_director_or_user("start a build")?;
+        self.require_capability("builds", "start a build", false)?;
         let mut board = self.open_board()?;
         let external_client = if self.uses_external_ticket_source() {
             Some(self.ticket_adapter_client()?)
@@ -2402,10 +2427,19 @@ impl Service {
         let write_specialist = self
             .actor
             .split_once(':')
-            .filter(|(role, _)| matches!(*role, "coder" | "reconciler"))
+            .filter(|(role, slug)| {
+                !slug.is_empty()
+                    && !slug.contains(':')
+                    && (matches!(*role, "coder" | "reconciler")
+                        || self
+                            .config
+                            .custom_specialist(role)
+                            .is_some_and(|r| r.write_access.unwrap_or(false)))
+            })
             .map(|(_, s)| s.to_string());
         let resolved = self.resolve_build_slug(slug)?;
         match &write_specialist {
+            _ if self.config.actor_has_capability(&self.actor, "builds") => {}
             Some(own) if pr.is_some() => {
                 if protected {
                     bail!(
@@ -2420,7 +2454,7 @@ impl Service {
                     );
                 }
             }
-            _ => self.require_lead_or_director_or_user("update build status")?,
+            _ => self.require_capability("builds", "update build status", true)?,
         }
         let mut board = self.open_board()?;
         let existing = board
@@ -2466,7 +2500,7 @@ impl Service {
     }
 
     pub fn build_budget(&self, slug: &str, add_turns: i64) -> Result<Build> {
-        self.require_director_or_user("increase build budget")?;
+        self.require_capability("builds", "increase build budget", false)?;
         let mut board = self.open_board()?;
         let updated = board.add_build_budget(slug, add_turns)?;
         let ch = build_channel_id(&updated.slug);
@@ -2494,7 +2528,7 @@ impl Service {
         poll: std::time::Duration,
     ) -> Result<ReconcileResponse> {
         use crate::supervisor::orphan::{ProcClassifier, RealProcFs, TurnClass, TurnIdentity};
-        self.require_director_or_user("reconcile held turns")?;
+        self.require_capability("builds", "reconcile held turns", false)?;
         let reason = reason.trim();
         if reason.is_empty() {
             bail!("--reason must not be empty");
@@ -2602,7 +2636,7 @@ impl Service {
     }
 
     pub fn build_abort(&self, slug: &str, reason: Option<&str>) -> Result<BuildAbortResponse> {
-        self.require_director_or_user("abort a build")?;
+        self.require_capability("builds", "abort a build", false)?;
         let mut board = self.open_board()?;
         let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
         let stats = board.abort_build(slug, &self.actor, clean_reason)?;
@@ -2858,7 +2892,7 @@ impl Service {
     }
 
     pub fn briefing_set(&self, text: Option<&str>) -> Result<BriefingResponse> {
-        self.require_director_or_user("update the Director briefing")?;
+        self.require_capability("briefing", "update the Director briefing", false)?;
         let mut board = self.open_board()?;
         let normalized = text
             .map(|s| s.trim_end_matches(['\r', '\n']))
@@ -2882,7 +2916,7 @@ impl Service {
     }
 
     pub fn briefing_set_from_file(&self, path: &Path) -> Result<BriefingResponse> {
-        self.require_director_or_user("update the Director briefing")?;
+        self.require_capability("briefing", "update the Director briefing", false)?;
         let contents = fs::read_to_string(path)
             .with_context(|| format!("failed to read briefing file {}", path.display()))?;
         self.briefing_set(Some(&contents))
@@ -2892,7 +2926,7 @@ impl Service {
         &self,
         mut reader: R,
     ) -> Result<BriefingResponse> {
-        self.require_director_or_user("update the Director briefing")?;
+        self.require_capability("briefing", "update the Director briefing", false)?;
         let mut contents = String::new();
         reader
             .read_to_string(&mut contents)
@@ -2952,8 +2986,8 @@ impl Service {
         role: &str,
         opts: &SpawnOptions<'_>,
     ) -> Result<SpecialistJob> {
-        self.require_lead_or_director_or_user("spawn a specialist")?;
-        if !skills::is_valid_specialist(role) {
+        self.require_capability("spawn", "spawn a specialist", true)?;
+        if !skills::is_valid_specialist(role) && self.config.custom_specialist(role).is_none() {
             bail!(
                 "invalid specialist role `{role}`; expected one of: {}",
                 skills::SPECIALIST_ROLES.join(", ")
@@ -2972,7 +3006,12 @@ impl Service {
         if opts.runner_override.is_some() {
             self.require_spawn_override_authority(&build)?;
         }
-        let write_access = skills::specialist_requires_write_access(role);
+        let write_access = if let Some(custom) = self.config.custom_specialist(role) {
+            skills::load_custom_skill(&self.layout, role, custom)?;
+            custom.write_access.unwrap_or(false)
+        } else {
+            skills::specialist_requires_write_access(role)
+        };
         let latest = board.latest_job_for_role(&build.id, role)?;
         let mut override_note = String::new();
         let (job, note) = match latest.filter(|l| l.status == "interrupted") {
@@ -3011,7 +3050,7 @@ impl Service {
                     role,
                     thread,
                     &assignment,
-                    write_access,
+                    prev.write_access,
                     force,
                     Some((&prev.id, mode)),
                     prompt.is_some(),
@@ -3067,7 +3106,10 @@ impl Service {
     /// Per-spawn override authority (ADR 009 amendment): Director / User anywhere; a Lead only on
     /// its own build. Runs after build resolution and before any spawn-related write.
     fn require_spawn_override_authority(&self, build: &Build) -> Result<()> {
-        if self.actor == "director" || self.actor == "user" {
+        if self.actor == "director"
+            || self.actor == "user"
+            || self.config.actor_has_capability(&self.actor, "spawn")
+        {
             return Ok(());
         }
         if let Some(slug) = self.actor.strip_prefix("lead:") {
@@ -3236,7 +3278,7 @@ impl Service {
     /// `ab timezone set <zone>`: Director / User only. Validates before any write and stores the
     /// canonical IANA name.
     pub fn timezone_set(&self, zone: &str) -> Result<TimezoneResponse> {
-        self.require_director_or_user("set the display timezone")?;
+        self.require_capability("timezone", "set the display timezone", false)?;
         let tz = crate::timezone::parse_zone(zone)?;
         let mut board = self.open_board()?;
         board.set_setting(
@@ -3260,8 +3302,10 @@ impl Service {
         ttl: Option<&str>,
         reason: Option<&str>,
     ) -> Result<SetOverrideOutcome> {
-        self.require_director_or_user("set runner overrides")?;
-        validate_override_scope(scope)?;
+        self.require_capability("runners", "set runner overrides", false)?;
+        if self.config.custom_role(scope).is_none() {
+            validate_override_scope(scope)?;
+        }
         validate_runner_spec(runner)?;
         if let Some(m) = model
             && m.trim().is_empty()
@@ -3296,8 +3340,10 @@ impl Service {
         ttl: Option<&str>,
         reason: Option<&str>,
     ) -> Result<SetBuildOverrideOutcome> {
-        self.require_director_or_user("set runner overrides")?;
-        validate_build_override_scope(scope)?;
+        self.require_capability("runners", "set runner overrides", false)?;
+        if self.config.custom_specialist(scope).is_none() {
+            validate_build_override_scope(scope)?;
+        }
         let partial = PartialRunnerOverride::from_flags(runner, model, args)
             .context("a per-build override needs at least one of --runner, --model or --arg")?;
         partial.validate()?;
@@ -3313,7 +3359,7 @@ impl Service {
                 b.status
             );
         }
-        board.set_build_runner_override(
+        board.set_build_runner_override_config(
             &NewBuildRunnerOverride {
                 build_id: b.id,
                 scope: scope.to_string(),
@@ -3322,6 +3368,7 @@ impl Service {
                 reason: reason.unwrap_or("").trim().to_string(),
             },
             &self.actor,
+            &self.config,
         )
     }
 
@@ -3334,7 +3381,7 @@ impl Service {
         all: bool,
         build: Option<&str>,
     ) -> Result<ClearOverrideOutcome> {
-        self.require_director_or_user("clear runner overrides")?;
+        self.require_capability("runners", "clear runner overrides", false)?;
         let build_id = match build {
             Some(slug) => Some(
                 self.open_board()?
@@ -3344,30 +3391,43 @@ impl Service {
             ),
             None => None,
         };
+        let mut board = self.open_board()?;
+        if let Some(sc) = scope {
+            if let Some(id) = build_id.as_deref() {
+                if self.config.custom_specialist(sc).is_none()
+                    && !board
+                        .list_build_runner_overrides(Some(id), true)?
+                        .iter()
+                        .any(|r| r.scope == sc)
+                {
+                    validate_build_override_scope(sc)?;
+                }
+            } else if self.config.custom_role(sc).is_none()
+                && !board
+                    .list_runner_overrides(true)?
+                    .iter()
+                    .any(|r| r.scope == sc)
+            {
+                validate_override_scope(sc)?;
+            }
+        }
         let target = match (build_id, scope, all) {
             (Some(build_id), _, true) => ClearOverrides::BuildAll { build_id },
-            (Some(build_id), Some(sc), false) => {
-                validate_build_override_scope(sc)?;
-                ClearOverrides::BuildScopes {
-                    build_id,
-                    scopes: vec![sc.to_string()],
-                }
-            }
+            (Some(build_id), Some(sc), false) => ClearOverrides::BuildScopes {
+                build_id,
+                scopes: vec![sc.to_string()],
+            },
             (None, _, true) => ClearOverrides::All,
-            (None, Some(sc), false) => {
-                validate_override_scope(sc)?;
-                ClearOverrides::Scopes(vec![sc.to_string()])
-            }
+            (None, Some(sc), false) => ClearOverrides::Scopes(vec![sc.to_string()]),
             (_, None, false) => bail!("pass a scope or --all"),
         };
-        let mut board = self.open_board()?;
         board.clear_runner_overrides(&target, &self.actor)
     }
 
     /// `ab runner list [--build <slug>]`: repo-wide rows (always: they apply to every build), then
     /// per-build rows, then active per-spawn jobs (both limited to `--build` when given).
     pub fn runner_list(&self, build: Option<&str>) -> Result<Vec<RunnerListEntry>> {
-        self.require_director_or_user("list runner overrides")?;
+        self.require_capability("runners", "list runner overrides", false)?;
         let board = self.open_board()?;
         let build_id = match build {
             Some(slug) => Some(
@@ -3519,7 +3579,7 @@ impl Service {
     ) -> Result<MergeApproveResponse> {
         let waive_verify = opts.waive_verify.as_deref();
         let allow_active_children = opts.allow_active_children;
-        self.require_director_or_user("approve and execute a merge")?;
+        self.require_capability("merge", "approve and execute a merge", false)?;
         let mut board = self.open_board()?;
         let build = board
             .get_build_by_slug(slug)?
@@ -4031,7 +4091,7 @@ impl Service {
         hooks: Option<crate::finalize::FinalizeHooks>,
     ) -> Result<MergeCompleteResponse> {
         use crate::board::finalize::{FinalizeSource, ShaKind};
-        self.require_director_or_user("complete a merge")?;
+        self.require_capability("merge", "complete a merge", false)?;
         let mut board = self.open_board()?;
         let build = board
             .get_build_by_slug(slug)?

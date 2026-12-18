@@ -738,7 +738,18 @@ impl Board {
         new: &NewBuildRunnerOverride,
         actor: &str,
     ) -> Result<SetBuildOverrideOutcome> {
-        crate::runner_overrides::validate_build_override_scope(&new.scope)?;
+        self.set_build_runner_override_config(new, actor, &crate::config::Config::default())
+    }
+
+    pub fn set_build_runner_override_config(
+        &mut self,
+        new: &NewBuildRunnerOverride,
+        actor: &str,
+        config: &crate::config::Config,
+    ) -> Result<SetBuildOverrideOutcome> {
+        if config.custom_specialist(&new.scope).is_none() {
+            crate::runner_overrides::validate_build_override_scope(&new.scope)?;
+        }
         new.partial.validate()?;
         let now_dt = Utc::now();
         let now = now_dt.to_rfc3339();

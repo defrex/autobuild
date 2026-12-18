@@ -1507,6 +1507,29 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             }
         }
 
+        Commands::Role {
+            cmd: autobuild::cli::RoleCommands::List { json },
+        } => {
+            let roles = svc.role_list()?;
+            if json || cli_json {
+                print_json(&roles)?;
+            } else {
+                for r in roles {
+                    println!(
+                        "{} {} runner={} enabled={} model={} skill={} inline={} write_access={} allow={}",
+                        r["name"].as_str().unwrap_or_default(),
+                        r["kind"].as_str().unwrap_or_default(),
+                        r["runner"].as_str().unwrap_or_default(),
+                        r["enabled"],
+                        r["model"],
+                        r["skill"],
+                        r["prompt"],
+                        r["write_access"],
+                        r["allow"]
+                    );
+                }
+            }
+        }
         Commands::Channel {
             cmd: autobuild::cli::ChannelCommands::List { all },
         } => {

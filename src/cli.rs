@@ -182,6 +182,12 @@ pub enum Commands {
     /// Launch an interactive native CLI session in the Director role
     Director,
 
+    /// Inspect configured custom roles
+    Role {
+        #[command(subcommand)]
+        cmd: RoleCommands,
+    },
+
     /// Inspect declarative channels and retained history
     Channel {
         #[command(subcommand)]
@@ -1928,5 +1934,13 @@ pub enum ChannelCommands {
     List {
         #[arg(long)]
         all: bool,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum RoleCommands {
+    List {
+        #[arg(long)]
+        json: bool,
     },
 }

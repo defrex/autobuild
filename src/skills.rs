@@ -947,6 +947,68 @@ pub fn format_legacy_1x_skills_warning(legacy_entries: &[String]) -> Option<Stri
     ))
 }
 
+/// Validate syntax before accessing disk, including on disabled definitions.
+pub fn validate_custom_skill(skill: &str) -> Result<()> {
+    let normalized = skill.replace('\\', "/");
+    let path = Path::new(&normalized);
+    if skill.is_empty()
+        || path.is_absolute()
+        || normalized.contains(':')
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || (!normalized.contains('/') && (normalized.starts_with("ab-") || normalized == "."))
+    {
+        bail!("unsafe custom skill source `{skill}`");
+    }
+    Ok(())
+}
+
+pub fn custom_skill_path(
+    layout: &crate::config::Layout,
+    name: &str,
+    role: &crate::config::RoleConfig,
+) -> Result<Option<PathBuf>> {
+    match &role.skill {
+        Some(skill) => {
+            validate_custom_skill(skill)?;
+            let normalized = skill.replace('\\', "/");
+            Ok(Some(if normalized.contains('/') {
+                layout.repo_root().join(normalized)
+            } else {
+                layout.skills_dir().join(normalized).join("SKILL.md")
+            }))
+        }
+        None if role.prompt.is_none() => Ok(Some(layout.skills_dir().join(name).join("SKILL.md"))),
+        None => Ok(None),
+    }
+}
+
+pub fn load_custom_skill(
+    layout: &crate::config::Layout,
+    name: &str,
+    role: &crate::config::RoleConfig,
+) -> Result<String> {
+    let mut parts = Vec::new();
+    if let Some(path) = custom_skill_path(layout, name, role)?
+        && let Ok(canonical) = path.canonicalize()
+    {
+        if !canonical.starts_with(layout.repo_root().canonicalize()?) {
+            bail!("custom skill escapes repository: {}", path.display());
+        }
+        if let Ok(content) = fs::read_to_string(canonical) {
+            parts.push(content);
+        }
+    }
+    if let Some(prompt) = role.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
+        parts.push(prompt.clone());
+    }
+    if parts.is_empty() {
+        bail!("custom role {name} needs a readable skill or nonblank prompt");
+    }
+    Ok(parts.join("\n\n---\n\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
