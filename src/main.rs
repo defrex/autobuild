@@ -1507,9 +1507,49 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             }
         }
 
+        Commands::Channel {
+            cmd: autobuild::cli::ChannelCommands::List { all },
+        } => {
+            let channels = svc.channel_list(all)?;
+            if cli_json {
+                print_json(&channels)?;
+            } else {
+                for c in channels {
+                    println!(
+                        "#{}{}{}{}",
+                        c["id"].as_str().unwrap_or_default(),
+                        if c["archived"] == true {
+                            " (archived)"
+                        } else {
+                            ""
+                        },
+                        c["description"]
+                            .as_str()
+                            .map(|s| format!(" — {s}"))
+                            .unwrap_or_default(),
+                        c["responder"]
+                            .as_str()
+                            .map(|s| format!(" [responder: {s}]"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+        }
         Commands::Status { all } => {
             emit_config_warnings(&svc.layout, cli_json);
             let res = svc.status(all)?;
+            if !cli_json {
+                for (name, c) in &res.custom_channels {
+                    println!(
+                        "#{name}{}{}",
+                        if c.enabled { "" } else { " (disabled)" },
+                        c.description
+                            .as_ref()
+                            .map(|s| format!(" — {s}"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
             if cli_json {
                 print_json(&res)?;
             } else {

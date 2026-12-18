@@ -939,6 +939,17 @@ impl Supervisor {
         self.last_config_state = Some(observed);
         match Config::from_sources_at(&sources, &primary_path) {
             Ok(new_cfg) => {
+                let sync = if new_cfg.channels.values().any(|c| c.enabled) {
+                    Board::open_and_init(&board_db_path(&self.repo_root))
+                        .and_then(|mut b| b.ensure_custom_channels(&new_cfg.channels))
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = sync {
+                    self.last_config_state = None;
+                    return self
+                        .record_config_error(format!("failed to provision channels: {err:#}"));
+                }
                 let warnings = config_warnings_from_sources(&sources);
                 self.last_config_error = None;
                 if was_unobserved && new_cfg == self.config {
@@ -996,6 +1007,7 @@ impl Supervisor {
         }
         let db_path = board_db_path(&self.repo_root);
         let mut board = Board::open_and_init(&db_path)?;
+        board.ensure_custom_channels(&self.config.channels)?;
         let ours = SupervisorHolder::current();
         match acquire_supervisor_lease(&mut board, &ours)? {
             Acquired::Fresh => {}
@@ -3445,6 +3457,37 @@ mod tests {
         s.begin_tick(["b1", "b2"]);
         assert!(s.refused("b2"));
         assert!(!s.refused("b1"));
+    }
+
+    #[test]
+    fn custom_channel_reload_retries_provisioning_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
+        write_toml(dir.path(), "[channels.feedback]\nresponder='director'\n");
+        board
+            .conn()
+            .execute(
+                "INSERT INTO channels (id, kind, created_at) VALUES ('feedback', 'repo', 'now')",
+                [],
+            )
+            .unwrap();
+        let (mut sup, _) = buffered_supervisor(dir.path(), Config::default());
+        sup.reload_config_if_changed();
+        assert!(sup.config.channels.is_empty());
+        board
+            .conn()
+            .execute("DELETE FROM channels WHERE id='feedback'", [])
+            .unwrap();
+        sup.reload_config_if_changed();
+        assert!(sup.config.channels["feedback"].enabled);
+        assert_eq!(
+            board.get_channel("feedback").unwrap().unwrap().kind,
+            "custom"
+        );
+        write_toml(dir.path(), "[channels.feedback]\nenabled=false\n");
+        sup.reload_config_if_changed();
+        assert!(!sup.config.channels["feedback"].enabled);
+        assert!(board.get_channel("feedback").unwrap().is_some());
     }
 
     fn write_toml(dir: &Path, contents: &str) {

@@ -1425,7 +1425,7 @@ impl App {
         self.channels
             .iter()
             .filter(|c| {
-                if c.kind == "repo" {
+                if c.kind == "repo" || c.kind == "custom" {
                     return true;
                 }
                 if self.channels_open

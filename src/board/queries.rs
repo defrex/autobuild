@@ -1803,6 +1803,7 @@ impl Board {
                 suppress_director_wake: !intake_wake,
                 suppress_mentions: true,
                 director_wake_reason: Some("ticket_ready"),
+                custom_responder: None,
             },
             now,
         )?;
@@ -2669,6 +2670,25 @@ impl Board {
             .map_err(Into::into)
     }
 
+    pub fn ensure_custom_channels(
+        &mut self,
+        channels: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,
+    ) -> Result<()> {
+        let tx = self.write_tx()?;
+        for (name, _) in channels.iter().filter(|(_, c)| c.enabled) {
+            tx.execute("INSERT INTO channels (id, kind, created_at) VALUES (?1, 'custom', ?2) ON CONFLICT(id) DO NOTHING", params![name, now_rfc3339()])?;
+            let kind: String =
+                tx.query_row("SELECT kind FROM channels WHERE id = ?1", [name], |r| {
+                    r.get(0)
+                })?;
+            if kind != "custom" {
+                anyhow::bail!("channel {name} already exists with kind {kind}");
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_channels(&self) -> Result<Vec<Channel>> {
         let mut stmt = self
             .conn()
@@ -2950,6 +2970,13 @@ impl Board {
             wake_targets.push(("director".to_string(), reason.to_string()));
         }
 
+        if channel.kind == "custom"
+            && options.custom_responder == Some("director")
+            && author != "director"
+            && !wake_targets.iter().any(|(t, _)| t == "director")
+        {
+            wake_targets.push(("director".to_string(), default_reason.to_string()));
+        }
         if options.suppress_director_wake {
             wake_targets.retain(|(t, _)| t != "director");
         }
@@ -7929,5 +7956,96 @@ Unquoted prose @lead:recovered\r\n";
         assert_eq!(forward, merges_ids[5..10].to_vec());
         let oldest = ids(board.read_messages(Some("merges"), None, None, 3).unwrap());
         assert_eq!(oldest, merges_ids[..3].to_vec());
+    }
+}
+
+#[cfg(test)]
+mod declarative_channel_tests {
+    use super::*;
+    #[test]
+    fn provisioning_and_routing_preserve_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        let mut channels = std::collections::BTreeMap::from([(
+            "feedback".into(),
+            crate::config::ChannelConfig::default(),
+        )]);
+        board.ensure_custom_channels(&channels).unwrap();
+        let original = board.get_channel("feedback").unwrap().unwrap();
+        board.set_pinned_summary("feedback", "keep").unwrap();
+        for (author, reason) in [
+            ("user", "user_message"),
+            ("external:bot", "external_agent_message"),
+            ("system", "channel_activity"),
+        ] {
+            let msg = board
+                .post_message_with_options(
+                    "feedback",
+                    None,
+                    author,
+                    "hello",
+                    &[],
+                    PostOptions {
+                        custom_responder: Some("director"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(
+                board
+                    .list_pending_wakes(Some("director"))
+                    .unwrap()
+                    .iter()
+                    .any(|w| w.message_id == Some(msg.id) && w.reason == reason)
+            );
+        }
+        let count = board.list_pending_wakes(Some("director")).unwrap().len();
+        board
+            .post_message_with_options(
+                "feedback",
+                None,
+                "director",
+                "reply",
+                &[],
+                PostOptions {
+                    custom_responder: Some("director"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        board
+            .post_message_with_options(
+                "feedback",
+                None,
+                "user",
+                "@director quiet",
+                &[],
+                PostOptions {
+                    custom_responder: Some("director"),
+                    suppress_director_wake: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            board.list_pending_wakes(Some("director")).unwrap().len(),
+            count
+        );
+        channels.get_mut("feedback").unwrap().enabled = false;
+        board.ensure_custom_channels(&channels).unwrap();
+        channels.clear();
+        board.ensure_custom_channels(&channels).unwrap();
+        channels.insert("feedback".into(), Default::default());
+        board.ensure_custom_channels(&channels).unwrap();
+        let retained = board.get_channel("feedback").unwrap().unwrap();
+        assert_eq!(retained.created_at, original.created_at);
+        assert_eq!(retained.pinned_summary.as_deref(), Some("keep"));
+        assert_eq!(
+            board
+                .read_recent_messages(Some("feedback"), None, 100)
+                .unwrap()
+                .len(),
+            5
+        );
     }
 }

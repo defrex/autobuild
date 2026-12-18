@@ -137,6 +137,8 @@ pub struct PromotionResult {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusResponse {
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_channels: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
     pub repo_root: String,
     pub base_branch: String,
     pub director_mode: String,
@@ -825,7 +827,9 @@ impl Service {
     }
 
     pub fn open_board(&self) -> Result<Board> {
-        Board::open_and_init(&board_db_path(&self.repo_root))
+        let mut board = Board::open_and_init(&board_db_path(&self.repo_root))?;
+        board.ensure_custom_channels(&self.config.channels)?;
+        Ok(board)
     }
 
     fn require_director_or_user(&self, action: &str) -> Result<()> {
@@ -1036,6 +1040,7 @@ impl Service {
         } = board.live_restart_rows()?;
 
         Ok(StatusResponse {
+            custom_channels: self.config.channels.clone(),
             repo_root: self.repo_root.display().to_string(),
             base_branch: self.config.base_branch.clone(),
             director_mode,
@@ -2726,6 +2731,51 @@ impl Service {
 
     // --- Messages ---
 
+    pub fn channel_list(&self, all: bool) -> Result<Vec<serde_json::Value>> {
+        let board = self.open_board()?;
+        let active: std::collections::HashSet<_> = board
+            .list_builds(false)?
+            .into_iter()
+            .filter(|b| !matches!(b.status.as_str(), "merged" | "aborted"))
+            .map(|b| b.id)
+            .collect();
+        let mut channels = board.list_channels()?;
+        channels.sort_by_key(|c| {
+            (
+                match c.kind.as_str() {
+                    "repo" => 0,
+                    "custom" => 1,
+                    _ => 2,
+                },
+                ["general", "intake", "merges", "escalations"]
+                    .iter()
+                    .position(|n| *n == c.id)
+                    .unwrap_or(4),
+                c.id.clone(),
+            )
+        });
+        Ok(channels
+            .into_iter()
+            .filter_map(|c| {
+                let config = self.config.channels.get(&c.id);
+                let enabled = c.kind != "custom" || config.is_some_and(|c| c.enabled);
+                if (c.kind == "custom" && !enabled && !all)
+                    || (c.kind == "build"
+                        && !c.build_id.as_ref().is_some_and(|id| active.contains(id)))
+                {
+                    return None;
+                }
+                let mut value = serde_json::to_value(&c).expect("channel serialization");
+                value["description"] =
+                    serde_json::json!(config.and_then(|c| c.description.as_ref()));
+                value["responder"] = serde_json::json!(config.and_then(|c| c.responder.as_ref()));
+                value["enabled"] = serde_json::json!(enabled);
+                value["archived"] = serde_json::json!(!enabled);
+                Some(value)
+            })
+            .collect())
+    }
+
     pub fn msg_post(
         &self,
         channel: &str,
@@ -2734,7 +2784,40 @@ impl Service {
         attachments: &[Attachment],
     ) -> Result<Message> {
         let mut board = self.open_board()?;
-        board.post_message(channel, thread_id, &self.actor, body, attachments)
+        self.require_writable_channel(&board, channel)?;
+        let responder = self
+            .config
+            .channels
+            .get(channel.trim().trim_start_matches('#'))
+            .filter(|c| c.enabled)
+            .and_then(|c| c.responder.as_deref())
+            .map(|_| "director");
+        board.post_message_with_options(
+            channel,
+            thread_id,
+            &self.actor,
+            body,
+            attachments,
+            crate::board::PostOptions {
+                custom_responder: responder,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn require_writable_channel(&self, board: &Board, channel: &str) -> Result<()> {
+        if board
+            .get_channel(channel)?
+            .is_some_and(|c| c.kind == "custom")
+            && !self
+                .config
+                .channels
+                .get(channel.trim().trim_start_matches('#'))
+                .is_some_and(|c| c.enabled)
+        {
+            bail!("channel {channel} is disabled or archived; history is read-only");
+        }
+        Ok(())
     }
 
     pub fn msg_read(
@@ -2756,6 +2839,7 @@ impl Service {
     pub fn msg_pin_summary(&self, channel: &str, summary: &str) -> Result<()> {
         self.require_lead_or_director_or_user("pin a channel summary")?;
         let mut board = self.open_board()?;
+        self.require_writable_channel(&board, channel)?;
         board.set_pinned_summary(channel, summary)
     }
 

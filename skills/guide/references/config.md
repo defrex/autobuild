@@ -382,3 +382,26 @@ command = "./scripts/desktop-notify.sh"
 - `tickets.source = "file"` and other non-2.0 sources are errors; see `migrate-1x.md`.
 - `[hooks.<name>]` errors (either file, naming it): `invalid hook name`, ``at most 32 [hooks.<name>] tables are supported``, ``hooks.<name>.command must not be blank``, ``hooks.<name>.command is required (or set `enabled = false`)``, ``hooks.<name>.timeout_seconds must be in 1..=3600``, ``hooks.<name>.events must not be empty (omit it for the default filter, or set enabled = false)``, ``hooks.<name>.events entries must not be blank``, ``hooks.<name>.events entry `<glob>` matches no event (known events: …)``, and the `url` / `secret_env` error above.
 - 1.x hook keys: ``hooks.<name>.timeoutSeconds`` (use `timeout_seconds`) and ``hooks.<name>.secretEnv`` (url hooks are not supported yet) warn in the primary config and are errors in `.autobuild/local.toml`.
+
+### Declarative custom channels (Product)
+
+```toml
+[channels.user-feedback]
+description = "Incoming user feedback"
+responder = "director" # optional; Phase 1 supports only director
+# enabled = true
+```
+
+Names use lowercase ASCII letters, digits, underscores and hyphens, start with a
+letter or digit, and contain 1–64 characters. At most 64 channels may be declared,
+including disabled entries. `general`, `intake`, `merges`, `escalations`, and the
+`build-` prefix are reserved. All three channel keys may be overridden locally;
+local config may also introduce personal channels. Invalid channel configuration
+is a hard error, including for disabled entries, and is reported by `ab doctor`.
+
+Enabled channels are provisioned by the supervisor, Service commands and standalone
+TUI. Config changes hot-reload. Omitting `responder` makes a channel mention-only;
+`director` never wakes itself. Disabling or removing a channel hides it from active
+lists and leaves its messages and pinned summary as read-only history. Re-enabling
+it restores the same channel. Use `ab channel list --all` and `ab msg read <name>`
+to inspect archived history.

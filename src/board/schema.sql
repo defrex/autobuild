@@ -2,7 +2,7 @@
 
 CREATE TABLE IF NOT EXISTS channels (
     id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('repo', 'build')),
+    kind TEXT NOT NULL CHECK (kind IN ('repo', 'build', 'custom')),
     build_id TEXT REFERENCES builds(id) ON DELETE CASCADE,
     pinned_summary TEXT,
     created_at TEXT NOT NULL
