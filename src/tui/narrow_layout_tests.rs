@@ -24,8 +24,9 @@ fn dump(ws: &FixtureWorkspace, w: u16, h: u16, script: &str) -> Vec<String> {
     .collect()
 }
 
-/// Keys that open the Channels tab with its list focused, then select `#build-t-103-…`.
-const OPEN_BUILD_CHANNEL_LIST: &str = "Esc,3,Enter,j,j,j,j,j,j";
+/// Keys that open the Channels tab with its list focused, then select `#build-t-103-…` (after
+/// the repo channels and the custom `#user-feedback`).
+const OPEN_BUILD_CHANNEL_LIST: &str = "Esc,3,Enter,j,j,j,j,j,j,j";
 
 #[test]
 fn narrow_builds_pane_collapses_status_and_keeps_half_the_width_for_the_timeline() {

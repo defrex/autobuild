@@ -3544,7 +3544,7 @@ fn render_feed_channel_column(
         let reply_line = match &app.selected_feed {
             FeedLoadTarget::Channel(cid) => reply_responder_for_channel(cid, &app.channel_config)
                 .and_then(|r| {
-                    channel_reply_indicator(app.active_channel_reply_state(), r.label, app)
+                    channel_reply_indicator(app.active_channel_reply_state(), &r.label, app)
                 }),
             FeedLoadTarget::Agent(_) => None,
         };
@@ -6111,6 +6111,65 @@ mod tests {
             assert!(!txt.contains("waiting for director"), "{txt}");
             assert!(!txt.contains("director is replying"), "{txt}");
         }
+    }
+
+    #[test]
+    fn custom_role_responder_reply_indicator_and_live_feed() {
+        use super::super::data::TuiDataLoader;
+        use crate::board::Board;
+        use crate::config::board_db_path;
+        use crate::service::Service;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("autobuild.toml");
+        let active = "[channels.user-feedback]\nresponder='feedback'\n[roles.feedback]\nkind='reactive'\nprompt='Triage'\n";
+        std::fs::write(&config_path, active).unwrap();
+        let mut board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
+        let service = Service::for_repo(dir.path().into(), "user".into(), None).unwrap();
+        service
+            .msg_post("user-feedback", "It is slow", None, &[])
+            .unwrap();
+        // An unrelated timer wake for the role keeps the channel quiet on its own.
+        board
+            .enqueue_wake("feedback", "timer", Some("general"), None)
+            .unwrap();
+        let mut loader = TuiDataLoader::new(dir.path().into());
+        let mut app = feeds_channel_app("user-feedback", ChannelReplyState::Idle);
+        let target = FeedLoadTarget::Channel("user-feedback".into());
+        app.apply_snapshot(loader.load_full(Some(&target)).unwrap());
+        let txt = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(txt.contains("○ waiting for feedback…"), "{txt}");
+
+        let turn = board
+            .start_turn_run(None, "feedback", None, "codex", None, None)
+            .unwrap();
+        board
+            .conn()
+            .execute(
+                "UPDATE wakes SET status='running', claimed_by_turn_id=?1 WHERE target='feedback'",
+                [&turn.id],
+            )
+            .unwrap();
+        app.apply_snapshot(loader.load_full(Some(&target)).unwrap());
+        let buf = render_app_buffer(&app, 120, 32);
+        let (x, y) = find_substring_pos(&buf, "● feedback is replying…")
+            .unwrap_or_else(|| panic!("{}", buffer_to_string(&buf)));
+        assert_eq!(buf.cell((x + 2, y)).unwrap().fg, Color::Cyan);
+        assert!(
+            app.visible_agents()
+                .iter()
+                .any(|(t, running)| t.actor == "feedback" && *running),
+            "running reactive role is a live @feedback stream"
+        );
+        let txt = buffer_to_string(&buf);
+        assert!(txt.contains("@feedback"), "{txt}");
+
+        // Disabling the role leaves the channel without an active responder.
+        std::fs::write(&config_path, format!("{active}enabled=false\n")).unwrap();
+        app.apply_snapshot(loader.load_full(Some(&target)).unwrap());
+        let txt = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(!txt.contains("feedback is replying"), "{txt}");
+        assert!(!txt.contains("waiting for feedback"), "{txt}");
     }
 
     #[test]
