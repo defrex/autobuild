@@ -2477,6 +2477,30 @@ fn truncate_tail(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod lifecycle_tests;
 
+/// Sorted discovery shared by fresh and resumed Build Lead turns.
+pub fn custom_specialists_section(config: &crate::config::Config) -> String {
+    let mut section = String::new();
+    for (name, role) in &config.roles {
+        if config.custom_specialist(name).is_none() {
+            continue;
+        }
+        if section.is_empty() {
+            section.push_str("## Custom Specialists\n");
+        }
+        section.push_str(&format!(
+            "- {} ({}): {}\n",
+            name,
+            if role.write_access.unwrap_or(false) {
+                "write-access"
+            } else {
+                "read-only"
+            },
+            role.description.as_deref().unwrap_or("")
+        ));
+    }
+    section
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5924,28 +5948,4 @@ echo "OK:${{#p_arg}}"
             "{director}"
         );
     }
-}
-
-/// Sorted discovery shared by fresh and resumed Build Lead turns.
-pub fn custom_specialists_section(config: &crate::config::Config) -> String {
-    let mut section = String::new();
-    for (name, role) in &config.roles {
-        if config.custom_specialist(name).is_none() {
-            continue;
-        }
-        if section.is_empty() {
-            section.push_str("## Custom Specialists\n");
-        }
-        section.push_str(&format!(
-            "- {} ({}): {}\n",
-            name,
-            if role.write_access.unwrap_or(false) {
-                "write-access"
-            } else {
-                "read-only"
-            },
-            role.description.as_deref().unwrap_or("")
-        ));
-    }
-    section
 }

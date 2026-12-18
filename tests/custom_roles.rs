@@ -101,3 +101,101 @@ fn service_gates_do_not_grant_unrelated_actions_or_pin_summary() {
     assert_eq!(list[0]["name"], "audit");
     assert_eq!(list[0]["write_access"], false);
 }
+
+#[test]
+fn all_capabilities_require_the_exact_configured_actor_and_token() {
+    let mut cfg = Config::default();
+    for kind in [
+        autobuild::config::RoleKind::Reactive,
+        autobuild::config::RoleKind::Specialist,
+    ] {
+        for token in [
+            "briefing", "builds", "merge", "spawn", "runners", "restart", "timezone", "*",
+        ] {
+            cfg.roles.insert(
+                "audit".into(),
+                autobuild::config::RoleConfig {
+                    kind: Some(kind),
+                    allow: Some(vec![token.into()]),
+                    ..Default::default()
+                },
+            );
+            let actor = if kind == autobuild::config::RoleKind::Reactive {
+                "audit"
+            } else {
+                "audit:build"
+            };
+            for requested in [
+                "briefing", "builds", "merge", "spawn", "runners", "restart", "timezone",
+            ] {
+                assert_eq!(
+                    cfg.actor_has_capability(actor, requested),
+                    token == "*" || token == requested
+                );
+            }
+            cfg.roles.get_mut("audit").unwrap().enabled = Some(false);
+            assert!(!cfg.actor_has_capability(actor, "spawn"));
+        }
+    }
+}
+
+#[test]
+fn custom_role_count_and_name_boundaries() {
+    let dir = repo("");
+    for count in [64, 65] {
+        let body: String = (0..count)
+            .map(|n| format!("[roles.r{n}]\nkind='specialist'\nprompt='run'\n"))
+            .collect();
+        fs::write(dir.path().join("autobuild.toml"), body).unwrap();
+        assert_eq!(Config::load(dir.path()).is_ok(), count == 64);
+    }
+    for length in [48, 49] {
+        fs::write(
+            dir.path().join("autobuild.toml"),
+            format!("[roles.{}]\nkind='specialist'", "a".repeat(length)),
+        )
+        .unwrap();
+        assert_eq!(Config::load(dir.path()).is_ok(), length == 48);
+    }
+}
+
+#[test]
+fn custom_running_job_suppresses_only_its_own_build_lead_wakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut board = autobuild::board::Board::open_and_init(&dir.path().join("board.db")).unwrap();
+    let build = board
+        .create_build("demo", None, "main", "ab/demo", "/tmp/demo", None, 10)
+        .unwrap();
+    let job = board
+        .enqueue_specialist_job(&build.id, "audit", None, "inspect", false, false)
+        .unwrap();
+    assert!(board.mark_specialist_running(&job.id).unwrap());
+    for body in ["progress", "@lead @lead:demo progress"] {
+        board
+            .post_message("build-demo", None, "audit:demo", body, &[])
+            .unwrap();
+        assert!(
+            board
+                .list_pending_wakes(Some("lead:demo"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    board
+        .post_message("general", None, "audit:demo", "@lead:demo decision", &[])
+        .unwrap();
+    assert_eq!(
+        board.list_pending_wakes(Some("lead:demo")).unwrap().len(),
+        1
+    );
+    board
+        .finish_specialist_job(&job.id, true, Some(0), None, None)
+        .unwrap();
+    board
+        .post_message("build-demo", None, "audit:demo", "done", &[])
+        .unwrap();
+    assert_eq!(
+        board.list_pending_wakes(Some("lead:demo")).unwrap().len(),
+        2
+    );
+}

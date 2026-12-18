@@ -1516,11 +1516,16 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             } else {
                 for r in roles {
                     println!(
-                        "{} {} runner={} enabled={}",
+                        "{} {} runner={} enabled={} model={} skill={} inline={} write_access={} allow={}",
                         r["name"].as_str().unwrap_or_default(),
                         r["kind"].as_str().unwrap_or_default(),
                         r["runner"].as_str().unwrap_or_default(),
-                        r["enabled"]
+                        r["enabled"],
+                        r["model"],
+                        r["skill"],
+                        r["prompt"],
+                        r["write_access"],
+                        r["allow"]
                     );
                 }
             }
