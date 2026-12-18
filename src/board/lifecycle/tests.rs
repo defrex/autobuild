@@ -902,71 +902,98 @@ fn wake_states(board: &Board) -> Vec<(i64, String, Option<String>)> {
 
 #[test]
 fn coordinator_outcome_table_and_owned_wakes() {
-    for (outcome, resumed, requeue, ack) in [
-        (TurnOutcome::Succeeded, false, false, true),
-        (TurnOutcome::Failed, false, false, true),
-        (TurnOutcome::TimedOut, true, false, true),
-        (TurnOutcome::Interrupted, false, true, false),
-        (TurnOutcome::Failed, true, true, false),
-    ] {
-        let mut f = fixture();
-        f.board
-            .post_message("build-alpha", None, "user", "hello", &[])
-            .unwrap();
-        // The user post enqueued a mention/user_message wake; add a timer wake (no message).
-        f.board
-            .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
-            .unwrap();
-        let claimed = claim(&mut f.board, "lead:alpha");
-        assert_eq!(claimed.len(), 2);
-        let through = f.board.latest_message_id("build-alpha").unwrap();
-        if resumed {
-            insert_turn(&f.board, "t_prev", None);
-        }
-        f.board
-            .acquire_lease("turn:lead:alpha", "supervisor:abc", 120)
-            .unwrap();
-        launch_lead(
-            &mut f,
-            "t_lead",
-            &claimed,
-            resumed.then_some("t_prev"),
-            through,
-        )
-        .unwrap();
-        // A wake arriving after launch is never owned by the older turn.
-        let late = f
-            .board
-            .enqueue_wake("lead:alpha", "mention", Some("build-alpha"), None)
-            .unwrap();
-        let CompletionResult::Completed(s) = complete(&mut f, "t_lead", outcome, None) else {
-            panic!()
-        };
-        let states = wake_states(&f.board);
-        for (id, status, owner) in &states {
-            if *id == late.id {
-                assert_eq!(status, "pending");
-                assert!(owner.is_none());
-            } else if requeue {
-                assert_eq!(status, "pending", "{outcome:?}");
-                assert!(owner.is_none());
-            } else {
-                assert_eq!(status, "done", "{outcome:?}");
-                assert_eq!(owner.as_deref(), Some("t_lead"));
-            }
-        }
-        assert_eq!(s.cursors_acked, ack, "{outcome:?}");
-        let cursor = f.board.get_cursor("lead:alpha", "build-alpha").unwrap();
-        assert_eq!(cursor == through, ack, "{outcome:?}");
-        assert!(
+    for actor in ["lead:alpha", "feedback"] {
+        for (outcome, resumed, requeue, ack) in [
+            (TurnOutcome::Succeeded, false, false, true),
+            (TurnOutcome::Failed, false, false, true),
+            (TurnOutcome::TimedOut, true, false, true),
+            (TurnOutcome::Interrupted, false, true, false),
+            (TurnOutcome::Failed, true, true, false),
+        ] {
+            let mut f = fixture();
             f.board
-                .get_active_lease("turn:lead:alpha")
-                .unwrap()
-                .is_none()
-        );
+                .post_message("build-alpha", None, "user", "hello", &[])
+                .unwrap();
+            // The user post enqueued a mention/user_message wake; add a timer wake (no message).
+            f.board
+                .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+                .unwrap();
+            let claimed = claim(&mut f.board, "lead:alpha");
+            assert_eq!(claimed.len(), 2);
+            let through = f.board.latest_message_id("build-alpha").unwrap();
+            if resumed {
+                insert_turn(&f.board, "t_prev", None);
+            }
+            f.board
+                .acquire_lease("turn:lead:alpha", "supervisor:abc", 120)
+                .unwrap();
+            launch_lead(
+                &mut f,
+                "t_lead",
+                &claimed,
+                resumed.then_some("t_prev"),
+                through,
+            )
+            .unwrap();
+            if actor == "feedback" {
+                // No role config exists: recovery must use persisted turn/job shape.
+                f.board.conn().execute(
+                "UPDATE turn_runs SET actor = 'feedback', build_id = NULL WHERE id = 't_lead'",
+                [],
+            ).unwrap();
+                f.board
+                    .conn()
+                    .execute("UPDATE wakes SET target = 'feedback'", [])
+                    .unwrap();
+                f.board.conn().execute("UPDATE leases SET resource = 'turn:feedback' WHERE resource = 'turn:lead:alpha'", []).unwrap();
+            }
+            // A wake arriving after launch is never owned by the older turn.
+            let late = f
+                .board
+                .enqueue_wake(actor, "mention", Some("build-alpha"), None)
+                .unwrap();
+            let CompletionResult::Completed(s) = complete(&mut f, "t_lead", outcome, None) else {
+                panic!()
+            };
+            let states: Vec<(i64, String, Option<String>)> = f.board.conn()
+                .prepare("SELECT id, status, claimed_by_turn_id FROM wakes WHERE target = ?1 ORDER BY id")
+                .unwrap().query_map(params![actor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            if actor == "feedback" {
+                let notices: i64 = f.board.conn().query_row(
+                    "SELECT count(*) FROM wakes WHERE target = 'director' AND reason = 'role_turn_failed'",
+                    [], |r| r.get(0)).unwrap();
+                assert_eq!(
+                    notices,
+                    i64::from(
+                        matches!(outcome, TurnOutcome::Failed | TurnOutcome::TimedOut) && !requeue
+                    )
+                );
+            }
+            for (id, status, owner) in &states {
+                if *id == late.id {
+                    assert_eq!(status, "pending");
+                    assert!(owner.is_none());
+                } else if requeue {
+                    assert_eq!(status, "pending", "{outcome:?}");
+                    assert!(owner.is_none());
+                } else {
+                    assert_eq!(status, "done", "{outcome:?}");
+                    assert_eq!(owner.as_deref(), Some("t_lead"));
+                }
+            }
+            assert_eq!(s.cursors_acked, ack, "{outcome:?}");
+            let cursor = f.board.get_cursor(actor, "build-alpha").unwrap();
+            assert_eq!(cursor == through, ack, "{outcome:?}");
+            assert!(
+                f.board
+                    .get_active_lease(&format!("turn:{actor}"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }
-
 #[test]
 fn launch_rolls_back_on_stamp_mismatch_hold_or_fence() {
     let mut f = fixture();
@@ -2512,4 +2539,28 @@ fn launch_capture_refuses_build_layer_races_and_records_provenance_from_the_capt
             assert_eq!(launched.effective.unwrap().layers(), Some(layers));
         }
     }
+}
+
+#[test]
+fn repo_role_hold_is_actor_scoped_without_configuration() {
+    let mut f = fixture();
+    f.board
+        .conn()
+        .execute(
+            "INSERT INTO turn_runs (id, actor, runner, started_at, reconcile_hold, lease_holder)
+         VALUES ('t_custom', 'feedback', 'claude', ?1, 'unverifiable', 'supervisor:old')",
+            params![now_rfc3339()],
+        )
+        .unwrap();
+    assert!(f.board.launch_hold("feedback", None).unwrap().is_some());
+    for actor in ["director", "other"] {
+        assert!(f.board.launch_hold(actor, None).unwrap().is_none());
+    }
+    let held = f.board.held_turns(HoldScope::Actor("feedback")).unwrap();
+    assert_eq!(held.len(), 1);
+    let tx = f.board.write_tx().unwrap();
+    assert_eq!(
+        turn_lease_slots(&tx, &held[0]).unwrap(),
+        vec![("turn:feedback".into(), Some("supervisor:old".into()))]
+    );
 }

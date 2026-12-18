@@ -458,7 +458,8 @@ impl Reconciler<'_> {
         ) {
             return (String::new(), String::new());
         }
-        if turn.actor.starts_with("lead:") {
+        if turn.actor.starts_with("lead:") || (turn.build_id.is_none() && turn.actor != "director")
+        {
             // Mirrors the completion transaction's resume-failure gate (no escalation).
             if turn.resumed_from_turn_id.is_some() && classified.outcome == TurnOutcome::Failed {
                 return (String::new(), String::new());
