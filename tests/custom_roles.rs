@@ -199,3 +199,99 @@ fn custom_running_job_suppresses_only_its_own_build_lead_wakes() {
         2
     );
 }
+
+#[test]
+fn service_capability_action_matrix() {
+    for capability in [
+        "briefing", "builds", "merge", "spawn", "runners", "restart", "timezone",
+    ] {
+        for (token, enabled, actor, admitted) in [
+            (capability, true, "audit:b", true),
+            ("*", true, "audit:b", true),
+            ("", true, "audit:b", false),
+            ("unrelated", true, "audit:b", false),
+            (capability, false, "audit:b", false),
+            (capability, true, "audit", false),
+            (capability, true, "audit:b:extra", false),
+        ] {
+            let allow = if token.is_empty() {
+                String::new()
+            } else if token == "unrelated" {
+                if capability == "timezone" {
+                    "'briefing'".into()
+                } else {
+                    "'timezone'".into()
+                }
+            } else {
+                format!("'{token}'")
+            };
+            let dir = repo(&format!(
+                "[roles.audit]\nkind='specialist'\nprompt='Audit'\nenabled={enabled}\nallow=[{allow}]\n"
+            ));
+            let s = Service::for_repo(dir.path().into(), actor.into(), None).unwrap();
+            let mut results = Vec::new();
+            if capability == "builds" {
+                results.extend([
+                    s.build_start("missing", Some("missing"), None).map(|_| ()),
+                    s.build_abort("missing", None).map(|_| ()),
+                    s.build_update(Some("missing"), None, None, Some("test"), None)
+                        .map(|_| ()),
+                    s.build_reconcile_assume_dead(
+                        Some("missing"),
+                        false,
+                        "test",
+                        std::time::Duration::ZERO,
+                    )
+                    .map(|_| ()),
+                ]);
+            }
+            if capability == "merge" {
+                results.push(s.merge_complete("missing", false).map(|_| ()));
+            }
+            if capability == "runners" {
+                results.extend([
+                    s.runner_override("audit", "sh:true", None, &[], None, None)
+                        .map(|_| ()),
+                    s.runner_build_override(
+                        "missing",
+                        "audit",
+                        Some("sh:true"),
+                        None,
+                        &[],
+                        None,
+                        None,
+                    )
+                    .map(|_| ()),
+                    s.runner_clear(Some("audit"), false, None).map(|_| ()),
+                ]);
+            }
+            results.push(match capability {
+                "briefing" => s.briefing_set(Some("matrix")).map(|_| ()),
+                "builds" => s.build_budget("missing", 1).map(|_| ()),
+                "merge" => s.merge_approve("missing", None, false).map(|_| ()),
+                "spawn" => s
+                    .spawn_specialist("audit", "test", None, Some("missing"), false)
+                    .map(|_| ()),
+                "runners" => s.runner_list(None).map(|_| ()),
+                "restart" => s.restart(false, true, None).map(|_| ()),
+                "timezone" => s.timezone_set("UTC").map(|_| ()),
+                _ => unreachable!(),
+            });
+            for result in results {
+                // Missing-build errors demonstrate that authorized calls reached resource lookup;
+                // denied calls must stop at the Service gate before opening/mutating Board state.
+                let denied = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("permission denied"));
+                assert_eq!(
+                    denied, !admitted,
+                    "{capability}/{token}/{actor}/{enabled}: {result:?}"
+                );
+            }
+            if !admitted {
+                assert!(!dir.path().join(".autobuild/board.db").exists());
+            }
+        }
+    }
+}

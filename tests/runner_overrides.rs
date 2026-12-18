@@ -3086,6 +3086,13 @@ fn custom_specialists_launch_and_reject_removed_sources_terminally() {
         let job = user
             .spawn_specialist("audit", "inspect again", None, Some(&b.slug), false)
             .unwrap();
+        let terminal_wakes = |board: &Board| {
+            wakes(board, "lead:audit")
+                .iter()
+                .filter(|(r, _)| r == "specialist_done")
+                .count()
+        };
+        let before = terminal_wakes(&open_board(&root));
         sup.config.roles.get_mut("audit").unwrap().enabled = Some(false);
         wait_until_idle(&mut sup, 60);
         let done = open_board(&root)
@@ -3095,6 +3102,22 @@ fn custom_specialists_launch_and_reject_removed_sources_terminally() {
             done.iter().find(|j| j.id == job.id).unwrap().status,
             "failed"
         );
+        assert_eq!(terminal_wakes(&open_board(&root)), before + 1);
+        sup.config.roles.get_mut("audit").unwrap().enabled = Some(true);
+        let missing = user
+            .spawn_specialist("audit", "missing source", None, Some(&b.slug), false)
+            .unwrap();
+        sup.config.roles.get_mut("audit").unwrap().prompt = Some(String::new());
+        wait_until_idle(&mut sup, 60);
+        assert_eq!(
+            open_board(&root)
+                .get_specialist_job(&missing.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert_eq!(terminal_wakes(&open_board(&root)), before + 2);
         fs::write(root.join("autobuild.toml"), BASE_CONFIG).unwrap();
         let removed = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
         removed
@@ -3106,4 +3129,247 @@ fn custom_specialists_launch_and_reject_removed_sources_terminally() {
                 .is_err()
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_admission_survives_config_flips_and_interruption() {
+    use autobuild::worktree_lock::WorktreeLock;
+    for writer in [false, true] {
+        for mode in ["queued", "continue", "fresh", "recovery"] {
+            let tmp = init_temp_repo("main-v2");
+            let root = tmp.path().to_path_buf();
+            let config = |write| {
+                format!(
+                    "{BASE_CONFIG}\n[roles.audit]\nkind='specialist'\nprompt='Audit'\nwrite_access={write}\nrunner='sh:cat >/dev/null; sleep 1'\n"
+                )
+            };
+            write_config(&root, &config(writer));
+            let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
+            user.init(false).unwrap();
+            let t = user
+                .ticket_create("Admission", "Spec", "ready", None)
+                .unwrap();
+            let b = user.build_start(&t.id, Some("admission"), None).unwrap();
+            let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+            wait_until_idle(&mut sup, 60);
+            let job = user
+                .spawn_specialist("audit", "inspect", None, Some(&b.slug), false)
+                .unwrap();
+            let board = open_board(&root);
+            let done_count = || {
+                wakes(&board, "lead:admission")
+                    .iter()
+                    .filter(|(r, _)| r == "specialist_done")
+                    .count()
+            };
+            let baseline = done_count();
+            if mode != "queued" {
+                if mode == "recovery" {
+                    board.conn().execute("INSERT INTO turn_runs (id, actor, build_id, runner, started_at, ended_at, outcome, outcome_cause) VALUES ('interrupted-audit', 'audit:admission', ?1, 'sh:cat >/dev/null; sleep 1', datetime('now'), datetime('now'), 'interrupted', 'shutdown')", [&b.id]).unwrap();
+                    board.conn().execute("UPDATE specialist_jobs SET status='running', turn_id='interrupted-audit' WHERE id=?1", [&job.id]).unwrap();
+                } else {
+                    board
+                        .conn()
+                        .execute(
+                            "UPDATE specialist_jobs SET status='interrupted' WHERE id=?1",
+                            [&job.id],
+                        )
+                        .unwrap();
+                }
+            }
+            fs::write(root.join("autobuild.toml"), config(!writer)).unwrap();
+            sup.config = Config::load(&root).unwrap();
+            let updated = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
+            let expected_id = if mode == "continue" || mode == "fresh" {
+                let next = updated
+                    .spawn_specialist_with(
+                        "audit",
+                        None,
+                        None,
+                        Some(&b.slug),
+                        false,
+                        mode == "fresh",
+                    )
+                    .unwrap();
+                assert_eq!(next.write_access, writer, "{mode}");
+                assert_eq!(next.retry_of_job_id.as_deref(), Some(job.id.as_str()));
+                Some(next.id)
+            } else if mode == "queued" {
+                Some(job.id.clone())
+            } else {
+                None
+            };
+            assert_eq!(done_count(), baseline, "interruption must not wake Lead");
+            if mode == "recovery" {
+                let mut repair = open_board(&root);
+                let ctx = autobuild::supervisor::reconcile::resume_context_for(
+                    &sup.config,
+                    &sup.config.resolve_role("audit"),
+                    std::path::Path::new(&b.worktree_path),
+                );
+                repair
+                    .repair_job_for_ended_turn(&job.id, Some(ctx), None)
+                    .unwrap();
+                repair
+                    .repair_job_for_ended_turn(&job.id, None, None)
+                    .unwrap();
+                assert_eq!(done_count(), baseline);
+            }
+            let lock = WorktreeLock::try_acquire(&root, &b.slug).unwrap().unwrap();
+            sup.tick_once().unwrap();
+            let active = board
+                .list_specialist_jobs(Some(&b.id), None)
+                .unwrap()
+                .into_iter()
+                .find(|j| {
+                    expected_id.as_ref().map_or(
+                        j.retry_of_job_id.as_deref() == Some(job.id.as_str()),
+                        |id| &j.id == id,
+                    )
+                })
+                .expect("admitted job or recovery successor");
+            assert_eq!(active.write_access, writer, "{mode}");
+            assert_eq!(
+                active.status,
+                if writer { "queued" } else { "running" },
+                "flock admission: {mode}"
+            );
+            assert_eq!(done_count(), baseline);
+            drop(lock);
+            if writer {
+                sup.tick_once().unwrap();
+            }
+            assert_eq!(
+                board
+                    .get_active_lease(&format!("worktree-write:{}", b.slug))
+                    .unwrap()
+                    .is_some(),
+                writer,
+                "lease: {mode}"
+            );
+            // flock excludes admission while held above; the live turn is serialized by
+            // its Board write lease after the admission probe is released.
+            wait_until_idle(&mut sup, 100);
+            assert_eq!(
+                board
+                    .get_specialist_job(&active.id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "completed"
+            );
+            assert_eq!(
+                done_count(),
+                baseline + 1,
+                "exactly one terminal wake: {mode}"
+            );
+            assert!(
+                board
+                    .get_active_lease(&format!("worktree-write:{}", b.slug))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(WorktreeLock::try_acquire(&root, &b.slug).unwrap().is_some());
+        }
+    }
+}
+
+#[test]
+fn custom_writer_pr_boundary_and_spawn_override() {
+    use autobuild::runner_overrides::PartialRunnerOverride;
+    use autobuild::service::{PrLinkArg, SpawnOptions};
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(
+        &root,
+        &format!(
+            "{BASE_CONFIG}\n[roles.audit]\nkind='specialist'\nprompt='Audit'\nwrite_access=true\nallow=['spawn']\n"
+        ),
+    );
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
+    user.init(false).unwrap();
+    for slug in ["own", "foreign"] {
+        let t = user.ticket_create(slug, "Spec", "ready", None).unwrap();
+        user.build_start(&t.id, Some(slug), None).unwrap();
+    }
+    let audit = support::service_for_repo(root.clone(), "audit:own".into(), None).unwrap();
+    audit
+        .build_update_detailed(
+            Some("own"),
+            None,
+            None,
+            None,
+            None,
+            Some(PrLinkArg::Set {
+                url: Some("https://example.com/pr/1".into()),
+                number: Some(1),
+            }),
+        )
+        .unwrap();
+    assert!(
+        audit
+            .build_update_detailed(
+                Some("foreign"),
+                None,
+                None,
+                None,
+                None,
+                Some(PrLinkArg::Clear)
+            )
+            .is_err()
+    );
+    assert!(
+        audit
+            .build_update_detailed(
+                Some("own"),
+                None,
+                None,
+                Some("forbidden"),
+                None,
+                Some(PrLinkArg::Clear)
+            )
+            .is_err()
+    );
+    assert!(audit.runner_list(None).is_err());
+    let job = audit
+        .spawn_specialist_opts(
+            "audit",
+            &SpawnOptions {
+                prompt: Some("inspect"),
+                thread_id: None,
+                build: Some("own"),
+                force: false,
+                fresh: false,
+                runner_override: PartialRunnerOverride::from_flags(Some("sh:true"), None, &[]),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        job.spawn_override.unwrap().runner.as_deref(),
+        Some("sh:true")
+    );
+    let cfg = fs::read_to_string(root.join("autobuild.toml")).unwrap();
+    for change in ["write_access=false", "write_access=true\nenabled=false"] {
+        fs::write(
+            root.join("autobuild.toml"),
+            cfg.replace("write_access=true", change),
+        )
+        .unwrap();
+        let denied = support::service_for_repo(root.clone(), "audit:own".into(), None).unwrap();
+        assert!(
+            denied
+                .build_update_detailed(Some("own"), None, None, None, None, Some(PrLinkArg::Clear))
+                .is_err()
+        );
+    }
+    fs::write(
+        root.join("autobuild.toml"),
+        cfg.replace("allow=['spawn']", "allow=['builds']"),
+    )
+    .unwrap();
+    let granted = support::service_for_repo(root.clone(), "audit:own".into(), None).unwrap();
+    granted
+        .build_update(Some("foreign"), None, None, Some("permitted"), None)
+        .unwrap();
 }
