@@ -854,7 +854,7 @@ impl Service {
         } else {
             self.require_director_or_user(action)
         };
-        result.with_context(|| format!("required capability: {capability}"))
+        result.map_err(|err| anyhow::anyhow!("{err}; required capability: {capability}"))
     }
 
     fn require_director_or_user(&self, action: &str) -> Result<()> {
