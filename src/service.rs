@@ -2839,13 +2839,8 @@ impl Service {
     ) -> Result<Message> {
         let mut board = self.open_board()?;
         self.require_writable_channel(&board, channel)?;
-        let responder = self
-            .config
-            .channels
-            .get(channel.trim().trim_start_matches('#'))
-            .filter(|c| c.enabled)
-            .and_then(|c| c.responder.as_deref())
-            .map(|_| "director");
+        let responder = self.config.active_channel_responder(channel);
+        let reactive_names = self.config.enabled_reactive_names();
         board.post_message_with_options(
             channel,
             thread_id,
@@ -2854,6 +2849,7 @@ impl Service {
             attachments,
             crate::board::PostOptions {
                 custom_responder: responder,
+                enabled_custom_reactive_roles: &reactive_names,
                 ..Default::default()
             },
         )
@@ -2891,7 +2887,11 @@ impl Service {
     }
 
     pub fn msg_pin_summary(&self, channel: &str, summary: &str) -> Result<()> {
-        self.require_lead_or_director_or_user("pin a channel summary")?;
+        if self.config.custom_reactive(&self.actor).is_none()
+            || self.config.active_channel_responder(channel) != Some(self.actor.as_str())
+        {
+            self.require_lead_or_director_or_user("pin a channel summary")?;
+        }
         let mut board = self.open_board()?;
         self.require_writable_channel(&board, channel)?;
         board.set_pinned_summary(channel, summary)

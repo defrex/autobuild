@@ -295,3 +295,88 @@ fn service_capability_action_matrix() {
         }
     }
 }
+
+#[test]
+fn reactive_routing_and_summary_authority_follow_active_configuration() {
+    let dir = repo(
+        "[roles.feedback]\nkind='reactive'\nprompt='Respond'\n[channels.feedback]\nresponder='feedback'\n[channels.other]\n",
+    );
+    let service = |actor: &str| Service::for_repo(dir.path().into(), actor.into(), None).unwrap();
+    let user = service("user");
+    for (author, body, reason) in [
+        ("user", "hello", "user_message"),
+        ("external:bot", "hello", "external_agent_message"),
+        ("system", "hello", "channel_activity"),
+        ("user", "@feedback hello", "mention"),
+        ("schedule:daily", "@feedback hello", "schedule"),
+    ] {
+        let msg = service(author)
+            .msg_post("feedback", body, None, &[])
+            .unwrap();
+        let wakes = user
+            .open_board()
+            .unwrap()
+            .list_pending_wakes(Some("feedback"))
+            .unwrap();
+        let matching: Vec<_> = wakes
+            .iter()
+            .filter(|w| w.message_id == Some(msg.id))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].reason, reason);
+    }
+    for (author, body, expected) in [
+        ("user", "@feedback", 1),
+        ("feedback", "@feedback", 0),
+        ("user", "`@feedback`", 0),
+        ("user", "\\@feedback", 0),
+        ("user", "@unknown", 0),
+    ] {
+        let msg = service(author).msg_post("other", body, None, &[]).unwrap();
+        let wakes = user
+            .open_board()
+            .unwrap()
+            .list_pending_wakes(Some("feedback"))
+            .unwrap();
+        assert_eq!(
+            wakes
+                .iter()
+                .filter(|w| w.message_id == Some(msg.id))
+                .count(),
+            expected
+        );
+    }
+    service("feedback")
+        .msg_pin_summary("#feedback", "triaged")
+        .unwrap();
+    assert!(service("feedback").msg_pin_summary("other", "no").is_err());
+    assert!(
+        service("feedback:forged")
+            .msg_pin_summary("feedback", "no")
+            .is_err()
+    );
+    fs::create_dir_all(dir.path().join(".autobuild")).unwrap();
+    fs::write(
+        dir.path().join(".autobuild/local.toml"),
+        "[roles.feedback]\nenabled=false\n",
+    )
+    .unwrap();
+    let disabled = service("user");
+    let msg = disabled
+        .msg_post("feedback", "@feedback quiet", None, &[])
+        .unwrap();
+    assert!(
+        !disabled
+            .open_board()
+            .unwrap()
+            .list_pending_wakes(Some("feedback"))
+            .unwrap()
+            .iter()
+            .any(|w| w.message_id == Some(msg.id))
+    );
+    assert!(
+        service("feedback")
+            .msg_pin_summary("feedback", "no")
+            .is_err()
+    );
+}

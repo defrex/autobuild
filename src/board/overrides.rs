@@ -48,7 +48,7 @@ pub fn runner_override_rev_counter(scope: &str) -> String {
 
 /// Notice options: wake-suppressed for Director and mention-free (runner output, reasons, and
 /// transcript text must never inject wakes).
-pub fn override_notice_options() -> PostOptions {
+pub fn override_notice_options() -> PostOptions<'static> {
     PostOptions {
         suppress_director_wake: true,
         suppress_mentions: true,

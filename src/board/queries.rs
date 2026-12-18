@@ -1804,6 +1804,7 @@ impl Board {
                 suppress_mentions: true,
                 director_wake_reason: Some("ticket_ready"),
                 custom_responder: None,
+                enabled_custom_reactive_roles: &[],
             },
             now,
         )?;
@@ -2823,7 +2824,7 @@ impl Board {
         author: &str,
         body: &str,
         attachments: &[Attachment],
-        options: PostOptions,
+        options: PostOptions<'_>,
     ) -> Result<Message> {
         let tx = self.write_tx()?;
         let msg = Self::insert_message_tx(
@@ -2868,7 +2869,7 @@ impl Board {
         author: &str,
         body: &str,
         attachments: &[Attachment],
-        options: PostOptions,
+        options: PostOptions<'_>,
     ) -> Result<Message> {
         let now = now_rfc3339();
         let msg_id = Self::post_message_with_options_tx(
@@ -2894,7 +2895,7 @@ impl Board {
         author: &str,
         body: &str,
         attachments: &[Attachment],
-        options: PostOptions,
+        options: PostOptions<'_>,
         now: &str,
     ) -> Result<i64> {
         let cid = normalize_channel_id(channel_id);
@@ -2933,6 +2934,10 @@ impl Board {
                 }
             } else if m.starts_with("lead:") && m != author {
                 wake_targets.push((m.clone(), "mention".to_string()));
+            } else if m != author && options.enabled_custom_reactive_roles.contains(m) {
+                if !wake_targets.iter().any(|(t, _)| t == m) {
+                    wake_targets.push((m.clone(), "mention".to_string()));
+                }
             } else if let Some(target) = super::external_mention_target(m) {
                 // ADR 019 §1: wake the mentioned external agent (never dispatched; it acks via
                 // `ab wait --ack`). Case-insensitive self check: an `AB_ACTOR` author is verbatim.
@@ -2970,11 +2975,11 @@ impl Board {
         }
 
         if channel.kind == "custom"
-            && options.custom_responder == Some("director")
-            && author != "director"
-            && !wake_targets.iter().any(|(t, _)| t == "director")
+            && let Some(responder) = options.custom_responder
+            && author != responder
+            && !wake_targets.iter().any(|(t, _)| t == responder)
         {
-            wake_targets.push(("director".to_string(), default_reason.to_string()));
+            wake_targets.push((responder.to_string(), default_reason.to_string()));
         }
         if options.suppress_director_wake {
             wake_targets.retain(|(t, _)| t != "director");

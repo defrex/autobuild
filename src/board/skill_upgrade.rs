@@ -61,7 +61,7 @@ impl NoticeScope {
         }
     }
 
-    fn post_options(self) -> PostOptions {
+    fn post_options(self) -> PostOptions<'static> {
         match self {
             Self::Shared => PostOptions {
                 suppress_mentions: true,

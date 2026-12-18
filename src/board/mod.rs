@@ -1187,8 +1187,9 @@ pub struct Channel {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct PostOptions {
-    pub custom_responder: Option<&'static str>,
+pub struct PostOptions<'a> {
+    pub custom_responder: Option<&'a str>,
+    pub enabled_custom_reactive_roles: &'a [String],
     /// Suppress enqueuing any wake targeting `lead:<slug>` for this message.
     pub suppress_lead_wake: bool,
     /// Suppress enqueuing any wake targeting `director` for this message.
