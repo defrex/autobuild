@@ -1333,9 +1333,11 @@ impl Board {
         spec: &LaunchSpec<'_>,
         role_limit: Option<u16>,
     ) -> Result<std::result::Result<Launched, LaunchRefusal>> {
+        let tx = self.write_tx()?;
+        // Sample time only once the write lock is held so launch timestamps follow commit order
+        // (the role breaker's strict resume floor partitions on it; ADR 024).
         let launch = Utc::now();
         let now = launch.to_rfc3339();
-        let tx = self.write_tx()?;
         if !supervisor_guard_tx(&tx, spec.supervisor_holder)? {
             return Ok(Err(LaunchRefusal::Fenced));
         }

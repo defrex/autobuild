@@ -43,32 +43,46 @@ impl Board {
             .optional()?)
     }
 
+    /// Samples the floor only after taking the write lock, so it is ordered against launch
+    /// commits: every launch committed before this resume has `started_at <= floor` and every
+    /// later launch has `started_at > floor` (both sides sample inside `BEGIN IMMEDIATE`).
     pub fn resume_role(&mut self, role: &str, actor: &str) -> Result<RoleCircuitBreaker> {
-        self.resume_role_at(role, actor, Utc::now())
+        let tx = self.write_tx()?;
+        resume_role_tx(&tx, role, actor, Utc::now())?;
+        tx.commit()?;
+        Ok(self
+            .role_circuit_breaker(role)?
+            .expect("resume persists state"))
     }
 
+    #[cfg(test)]
     fn resume_role_at(
         &mut self,
         role: &str,
         actor: &str,
         now: DateTime<Utc>,
     ) -> Result<RoleCircuitBreaker> {
-        let now = now.to_rfc3339();
         let tx = self.write_tx()?;
-        tx.execute(
-            "INSERT INTO role_circuit_breakers
-            (role, window_floor_at, resumed_by, resumed_at, updated_at)
-            VALUES (?1, ?2, ?3, ?2, ?2) ON CONFLICT(role) DO UPDATE SET
-            paused = 0, paused_at = NULL, reason = NULL, turns_in_window = 0,
-            window_floor_at = excluded.window_floor_at, resumed_by = excluded.resumed_by,
-            resumed_at = excluded.resumed_at, updated_at = excluded.updated_at",
-            params![role, now, actor],
-        )?;
+        resume_role_tx(&tx, role, actor, now)?;
         tx.commit()?;
         Ok(self
             .role_circuit_breaker(role)?
             .expect("resume persists state"))
     }
+}
+
+fn resume_role_tx(tx: &Transaction<'_>, role: &str, actor: &str, now: DateTime<Utc>) -> Result<()> {
+    let now = now.to_rfc3339();
+    tx.execute(
+        "INSERT INTO role_circuit_breakers
+            (role, window_floor_at, resumed_by, resumed_at, updated_at)
+            VALUES (?1, ?2, ?3, ?2, ?2) ON CONFLICT(role) DO UPDATE SET
+            paused = 0, paused_at = NULL, reason = NULL, turns_in_window = 0,
+            window_floor_at = excluded.window_floor_at, resumed_by = excluded.resumed_by,
+            resumed_at = excluded.resumed_at, updated_at = excluded.updated_at",
+        params![role, now, actor],
+    )?;
+    Ok(())
 }
 
 /// Run inside the supervisor-fenced launch transaction, before inserting the turn.
@@ -122,7 +136,7 @@ pub(crate) fn admit_role_tx(
         turns_in_window = excluded.turns_in_window, updated_at = excluded.updated_at",
         params![role, timestamp, reason, count],
     )?;
-    let message = Board::insert_message_tx(
+    let message_id = Board::post_message_with_options_tx(
         tx,
         "escalations",
         None,
@@ -136,11 +150,12 @@ pub(crate) fn admit_role_tx(
             suppress_director_wake: true,
             ..Default::default()
         },
+        &timestamp,
     )?;
     tx.execute(
         "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
         VALUES ('director', 'channel_activity', 'escalations', ?1, 'pending', ?2)",
-        params![message.id, timestamp],
+        params![message_id, timestamp],
     )?;
     Ok(false)
 }
@@ -201,6 +216,31 @@ mod tests {
     }
 
     #[test]
+    fn resume_samples_its_floor_after_taking_the_write_lock() {
+        let (dir, mut board) = board();
+        let mut other = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        // A launch holds the write lock; a concurrent resume blocks on `BEGIN IMMEDIATE`.
+        let tx = board.write_tx().unwrap();
+        let resumer = std::thread::spawn(move || other.resume_role("feedback", "user").unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let launched = Utc::now();
+        tx.execute(
+            "INSERT INTO turn_runs (id, actor, runner, started_at) VALUES ('pre', 'feedback', 'test', ?1)",
+            [launched.to_rfc3339()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let resumed = resumer.join().unwrap();
+        let floor: DateTime<Utc> = resumed.window_floor_at.unwrap().parse().unwrap();
+        assert!(
+            floor >= launched,
+            "floor {floor} precedes committed launch {launched}"
+        );
+        // The pre-resume launch is excluded, so cap=1 admits the next turn.
+        assert!(admit(&mut board, 1, Utc::now()));
+    }
+
+    #[test]
     fn rolling_boundary_includes_null_and_failures_excludes_operator_interruptions() {
         let (_dir, mut board) = board();
         turn(
@@ -214,7 +254,12 @@ mod tests {
         assert!(admit(&mut board, 1, at()));
         turn(&board, "boundary", at() - Duration::hours(1), None);
         assert!(admit(&mut board, 2, at()));
-        turn(&board, "failed", at(), Some("assumed_dead"));
+        turn(
+            &board,
+            "failed",
+            at(),
+            Some(crate::board::lifecycle::OutcomeCause::AssumedDead.as_str()),
+        );
         assert!(!admit(&mut board, 2, at()));
         assert_eq!(
             board

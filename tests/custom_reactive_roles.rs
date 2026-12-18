@@ -267,6 +267,18 @@ fn own_timer_and_disabled_role_routing() {
             .len(),
         1
     );
+    // Inspecting the disabled role still reads its configured responder channel.
+    let quiet = user
+        .msg_post("user-feedback", "while disabled", None, &[])
+        .unwrap();
+    // (`#general` also appears: it carries the still-pending cross-channel @feedback wake.)
+    let inbox = svc(&root, "feedback").inbox(None, false).unwrap();
+    let own = inbox
+        .unread
+        .iter()
+        .find(|c| c.channel_id == "user-feedback")
+        .expect("disabled role inbox covers its responder channel");
+    assert!(own.messages.iter().any(|m| m.id == quiet.id));
     fs::write(
         root.join("autobuild.toml"),
         base_config("sh:cat >/dev/null", ""),

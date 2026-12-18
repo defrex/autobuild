@@ -1238,12 +1238,18 @@ impl Service {
         if crate::board::is_external_agent_actor(target) {
             return Self::external_inbox(board, target);
         }
-        let responder_channels: Vec<&str> = if self.config.custom_reactive(target).is_some() {
+        // Configured (not just active) responder channels, so inspecting a disabled reactive
+        // role still shows its own channels rather than the repo backlog.
+        let is_reactive = self
+            .config
+            .custom_role(target)
+            .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive));
+        let responder_channels: Vec<&str> = if is_reactive {
             self.config
                 .channels
-                .keys()
-                .map(String::as_str)
-                .filter(|ch| self.config.active_channel_responder(ch) == Some(target))
+                .iter()
+                .filter(|(_, c)| c.enabled && c.responder.as_deref() == Some(target))
+                .map(|(ch, _)| ch.as_str())
                 .collect()
         } else {
             REPO_CHANNELS.to_vec()
