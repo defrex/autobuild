@@ -3391,6 +3391,26 @@ impl Service {
             ),
             None => None,
         };
+        let mut board = self.open_board()?;
+        if let Some(sc) = scope {
+            if let Some(id) = build_id.as_deref() {
+                if self.config.custom_specialist(sc).is_none()
+                    && !board
+                        .list_build_runner_overrides(Some(id), true)?
+                        .iter()
+                        .any(|r| r.scope == sc)
+                {
+                    validate_build_override_scope(sc)?;
+                }
+            } else if self.config.custom_role(sc).is_none()
+                && !board
+                    .list_runner_overrides(true)?
+                    .iter()
+                    .any(|r| r.scope == sc)
+            {
+                validate_override_scope(sc)?;
+            }
+        }
         let target = match (build_id, scope, all) {
             (Some(build_id), _, true) => ClearOverrides::BuildAll { build_id },
             (Some(build_id), Some(sc), false) => ClearOverrides::BuildScopes {
@@ -3401,7 +3421,6 @@ impl Service {
             (None, Some(sc), false) => ClearOverrides::Scopes(vec![sc.to_string()]),
             (_, None, false) => bail!("pass a scope or --all"),
         };
-        let mut board = self.open_board()?;
         board.clear_runner_overrides(&target, &self.actor)
     }
 

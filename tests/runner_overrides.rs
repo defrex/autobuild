@@ -3095,5 +3095,15 @@ fn custom_specialists_launch_and_reject_removed_sources_terminally() {
             done.iter().find(|j| j.id == job.id).unwrap().status,
             "failed"
         );
+        fs::write(root.join("autobuild.toml"), BASE_CONFIG).unwrap();
+        let removed = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
+        removed
+            .runner_clear(Some("audit"), false, Some(&b.slug))
+            .unwrap();
+        assert!(
+            removed
+                .runner_clear(Some("bogus"), false, Some(&b.slug))
+                .is_err()
+        );
     }
 }
