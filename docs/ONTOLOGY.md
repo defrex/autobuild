@@ -53,6 +53,12 @@ Ephemeral, task-focused agents spawned by a Build Lead inside a build's worktree
 
 > **Separation of duties:** The Build Lead may choose different models/CLIs for producing roles (`planner`, `coder`) versus judging roles (`plan-reviewer`, `code-reviewer`, `tester`) to reduce blind spots.
 
+### Custom Roles (`[roles.<name>]`)
+Declarative, repository-defined roles configured in `autobuild.toml` or `.autobuild/local.toml` and backed by user-authored skills outside the `ab-*` namespace ([ADR 024](decisions/024-custom-channels-roles-and-schedules.md)):
+- **Reactive custom roles (`kind = "reactive"`):** Repository-wide agents (handle `<name>`, running in the main checkout) that wake on messages in channels where they are configured as `responder`, on `@<name>` mentions in any channel, or on self-scheduled timers. Bounded to one concurrent turn per role (uncapped by `max_concurrent_turns`) and protected by a per-role `max_turns_per_hour` loop backstop.
+- **Custom build specialists (`kind = "specialist"`):** Domain-specific specialists (handle `<name>:<slug>`, running in a build's worktree) spawned by a Build Lead via `ab spawn <name>`, with configurable `write_access` (default `false`) and full parity with built-in specialists.
+- **Permissions:** Open by default for reading, messaging, ticket management, timers, and pinning summaries on channels they respond to; Director/Lead-gated commands (`merge`, `builds`, `briefing`, `spawn`, `runners`, `restart`, `timezone`) are denied by default and granted explicitly per role via `allow`.
+
 ---
 
 ## 2. Core System Nouns
@@ -60,7 +66,7 @@ Ephemeral, task-focused agents spawned by a Build Lead inside a build's worktree
 | Noun | Meaning |
 |---|---|
 | **Board** | The durable local-first messaging and coordination store for a repository. Holds channels, messages, builds, leases, receipts, wakes, and transcripts. |
-| **Channel** | A named, append-only message stream. Standard repo-wide channels include `#general` (user ↔ `director`), `#intake` (ticket events), `#merges` (merge queue coordination), and `#escalations`. Each build gets its own `#build-<slug>` channel. |
+| **Channel** | A named, append-only message stream. Standard repo-wide channels include `#general` (user ↔ `director`), `#intake` (ticket events), `#merges` (merge queue coordination), and `#escalations`. Each build gets its own `#build-<slug>` channel. Repositories may also declare custom channels (`[channels.<name>]`) with at most one optional auto-`responder` role ([ADR 024](decisions/024-custom-channels-roles-and-schedules.md)). |
 | **Thread** | A scoped sub-conversation under a message in a channel (e.g., a plan-review round, a code-review discussion, or an acceptance investigation). |
 | **Ticket** | A unit of work tracked in the repository's ticket source (e.g., GitHub Issues, local files, Linear — adapter-defined). |
 | **Build** | One active attempt to deliver a Ticket onto a target branch. A Build combines a structured **Build record** (`status`, `stage`, `summary`, `ticket`, `target_branch`, `branch`, `pr`, `verify_sha`, `verify_status`, `blocked_reason`, `budget`), a Git branch + worktree, a `#build-<slug>` channel, and a Build Lead. Structured fields on the Build record power ticket-centric UIs directly without event-sourced reducers. |
@@ -71,6 +77,7 @@ Ephemeral, task-focused agents spawned by a Build Lead inside a build's worktree
 | **Lease** | A deterministic, time-bounded lock enforced by the Board to prevent races — e.g., claiming a Ticket so two builds cannot start for it, or holding the merge lock on a target branch. |
 | **Wake** | A durable trigger queued by the Board that starts or resumes an agent turn. Wakes come from `@mentions`/messages, specialist completions, ticket triggers, or **Timers**. |
 | **Timer** | A self-scheduled future Wake set by an agent (e.g., "wake me in 10 minutes to check whether `#build-39` has landed"). |
+| **Schedule** | A declarative cron rule (`[schedules.<name>]`) that posts a message as `schedule:<name>` to a configured channel on a recurring calendar cadence, waking that channel's responder or any `@mentioned` role ([ADR 024](decisions/024-custom-channels-roles-and-schedules.md)). |
 | **Skill** | A markdown Standard Operating Procedure (SOP) loaded by a role to govern its judgment, workflow, and communication habits. |
 
 ---
