@@ -1571,7 +1571,8 @@ fn responder_message_wakes(
     let mut out = Vec::new();
     for row in rows {
         let wake = row?;
-        if reply_responder_for_channel(&wake.channel_id).is_some_and(|r| r.actor == wake.responder)
+        if reply_responder_for_channel(&wake.channel_id, &Default::default())
+            .is_some_and(|r| r.actor == wake.responder)
         {
             out.push(wake);
         }
@@ -3098,7 +3099,7 @@ mod tests {
             let channels = h.board.list_channels().unwrap();
             let mut checked = 0;
             for ch in channels {
-                if reply_responder_for_channel(&ch.id).is_none() {
+                if reply_responder_for_channel(&ch.id, &Default::default()).is_none() {
                     continue;
                 }
                 let snap = h

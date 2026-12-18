@@ -98,6 +98,7 @@ pub struct TuiDataSnapshot {
     pub loaded_channel_receipt: Option<LoadedVerifyReceipt>,
     /// Wake-backed reply state of the loaded channel (Idle when it has no responder).
     pub loaded_channel_reply_state: ChannelReplyState,
+    pub channel_config: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
     pub loaded_agent_turn: Option<TurnRun>,
     pub loaded_agent_events: Vec<TurnStreamEvent>,
     pub loaded_agent_raw_lines: Vec<String>,
@@ -447,15 +448,9 @@ impl TuiDataLoader {
                         };
                         loaded_channel_reply_state = if ch.id == "general" {
                             general_reply_state
-                        } else if let Some(r) = reply_responder_for_channel(&ch.id).or_else(|| {
-                            self.channel_config
-                                .get(&ch.id)
-                                .filter(|c| c.enabled && c.responder.as_deref() == Some("director"))
-                                .map(|_| ReplyResponder {
-                                    actor: "director".into(),
-                                    label: "director",
-                                })
-                        }) {
+                        } else if let Some(r) =
+                            reply_responder_for_channel(&ch.id, &self.channel_config)
+                        {
                             let owned_wakes;
                             let wakes = if r.actor == "director" {
                                 &director_wakes
@@ -567,6 +562,7 @@ impl TuiDataLoader {
             loaded_channel_build,
             loaded_channel_receipt,
             loaded_channel_reply_state,
+            channel_config: self.channel_config.clone(),
             loaded_agent_turn: self.tailed_turn.clone().or(target_agent_turn),
             loaded_agent_events: self.live_events.iter().cloned().collect(),
             loaded_agent_raw_lines: self.raw_lines.clone(),
@@ -763,11 +759,24 @@ pub(crate) struct ReplyResponder {
 }
 
 /// Maps a channel to its responder: repo channels (`#general`, `#intake`, `#merges`,
-/// `#escalations`) → Director; `#build-<slug>` → `lead:<slug>`; anything else → `None`.
-pub(crate) fn reply_responder_for_channel(channel_id: &str) -> Option<ReplyResponder> {
+/// `#escalations`) and enabled custom director channels → Director;
+/// `#build-<slug>` → `lead:<slug>`; anything else → `None`.
+pub(crate) fn reply_responder_for_channel(
+    channel_id: &str,
+    configured: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,
+) -> Option<ReplyResponder> {
     if REPO_CHANNELS.contains(&channel_id) {
         return Some(ReplyResponder {
             actor: "director".to_string(),
+            label: "director",
+        });
+    }
+    if configured
+        .get(channel_id)
+        .is_some_and(|c| c.enabled && c.responder.as_deref() == Some("director"))
+    {
+        return Some(ReplyResponder {
+            actor: "director".into(),
             label: "director",
         });
     }
@@ -1856,7 +1865,7 @@ mod tests {
     fn reply_responder_maps_repo_channels_to_director_and_build_channels_to_lead() {
         for ch in ["general", "intake", "merges", "escalations"] {
             assert_eq!(
-                reply_responder_for_channel(ch),
+                reply_responder_for_channel(ch, &Default::default()),
                 Some(ReplyResponder {
                     actor: "director".to_string(),
                     label: "director",
@@ -1865,14 +1874,20 @@ mod tests {
             );
         }
         assert_eq!(
-            reply_responder_for_channel("build-foo"),
+            reply_responder_for_channel("build-foo", &Default::default()),
             Some(ReplyResponder {
                 actor: "lead:foo".to_string(),
                 label: "lead",
             })
         );
-        assert_eq!(reply_responder_for_channel("build-"), None);
-        assert_eq!(reply_responder_for_channel("random"), None);
+        assert_eq!(
+            reply_responder_for_channel("build-", &Default::default()),
+            None
+        );
+        assert_eq!(
+            reply_responder_for_channel("random", &Default::default()),
+            None
+        );
     }
 
     #[test]

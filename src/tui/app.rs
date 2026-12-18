@@ -445,6 +445,7 @@ pub struct App {
     pub loaded_channel_build: Option<Build>,
     pub loaded_channel_receipt: Option<LoadedVerifyReceipt>,
     pub loaded_channel_reply_state: ChannelReplyState,
+    pub channel_config: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
     pub loaded_agent_turn: Option<TurnRun>,
     pub loaded_agent_events: Vec<TurnStreamEvent>,
     pub loaded_agent_raw_lines: Vec<String>,
@@ -613,6 +614,7 @@ impl App {
             loaded_channel_build: None,
             loaded_channel_receipt: None,
             loaded_channel_reply_state: ChannelReplyState::Idle,
+            channel_config: Default::default(),
             loaded_agent_turn: None,
             loaded_agent_events: Vec::new(),
             loaded_agent_raw_lines: Vec::new(),
@@ -755,6 +757,7 @@ impl App {
         self.loaded_channel_build = snap.loaded_channel_build;
         self.loaded_channel_receipt = snap.loaded_channel_receipt;
         self.loaded_channel_reply_state = snap.loaded_channel_reply_state;
+        self.channel_config = snap.channel_config;
         let prev_turn = self.loaded_agent_turn.as_ref().map(|t| t.id.clone());
         let prev_epoch = self.loaded_agent_epoch;
         self.loaded_agent_turn = snap.loaded_agent_turn.clone();
@@ -4186,6 +4189,7 @@ mod tests {
             loaded_channel_build: None,
             loaded_channel_receipt: None,
             loaded_channel_reply_state: ChannelReplyState::Idle,
+            channel_config: Default::default(),
             loaded_agent_turn: None,
             loaded_agent_events: Vec::new(),
             loaded_agent_raw_lines: Vec::new(),

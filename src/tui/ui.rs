@@ -3542,9 +3542,10 @@ fn render_feed_channel_column(
             FeedLoadTarget::Agent(_) => None,
         };
         let reply_line = match &app.selected_feed {
-            FeedLoadTarget::Channel(cid) => reply_responder_for_channel(cid).and_then(|r| {
-                channel_reply_indicator(app.active_channel_reply_state(), r.label, app)
-            }),
+            FeedLoadTarget::Channel(cid) => reply_responder_for_channel(cid, &app.channel_config)
+                .and_then(|r| {
+                    channel_reply_indicator(app.active_channel_reply_state(), r.label, app)
+                }),
             FeedLoadTarget::Agent(_) => None,
         };
         if let Some(reply_line) = reply_line {
@@ -6053,6 +6054,55 @@ mod tests {
         app.loaded_channel_messages = vec![make_message("Hello")];
         app.loaded_channel_reply_state = state;
         app
+    }
+
+    #[test]
+    fn custom_channel_reply_indicator_renders_loaded_wakes_and_config() {
+        use super::super::data::TuiDataLoader;
+        use crate::board::Board;
+        use crate::config::board_db_path;
+        use crate::service::Service;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("autobuild.toml");
+        std::fs::write(&config_path, "[channels.feedback]\nresponder='director'\n").unwrap();
+        let mut board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
+        let service = Service::for_repo(dir.path().into(), "user".into(), None).unwrap();
+        service
+            .msg_post("feedback", "Please review", None, &[])
+            .unwrap();
+        let mut loader = TuiDataLoader::new(dir.path().into());
+        let mut app = feeds_channel_app("feedback", ChannelReplyState::Idle);
+        let target = FeedLoadTarget::Channel("feedback".into());
+        app.apply_snapshot(loader.load_full(Some(&target)).unwrap());
+        let txt = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(txt.contains("○ waiting for director…"), "{txt}");
+
+        let turn = board
+            .start_turn_run(None, "director", None, "codex", None, None)
+            .unwrap();
+        board
+            .conn()
+            .execute(
+                "UPDATE wakes SET status='running', claimed_by_turn_id=?1 WHERE target='director'",
+                [&turn.id],
+            )
+            .unwrap();
+        app.apply_snapshot(loader.load_full(Some(&target)).unwrap());
+        let txt = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(txt.contains("● director is replying…"), "{txt}");
+
+        // Retained wakes must not render indicators after routing is removed or disabled.
+        for config in [
+            "[channels.feedback]\n",
+            "[channels.feedback]\nresponder='director'\nenabled=false\n",
+        ] {
+            std::fs::write(&config_path, config).unwrap();
+            app.apply_snapshot(loader.load_full(Some(&target)).unwrap());
+            let txt = buffer_to_string(&render_app_buffer(&app, 120, 32));
+            assert!(!txt.contains("waiting for director"), "{txt}");
+            assert!(!txt.contains("director is replying"), "{txt}");
+        }
     }
 
     #[test]
