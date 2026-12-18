@@ -42,6 +42,7 @@ use crate::tickets::adapter::{
 use crate::tickets::protocol::AdapterEvent;
 use crate::tickets::{READY_ASSIGNEE_ME, convert_snapshot_tickets, wire_ticket_to_board};
 
+pub mod custom_role;
 pub mod finalizer;
 pub mod forge_watch;
 pub mod health_check;
@@ -1924,7 +1925,8 @@ impl Supervisor {
             launched += 1;
         }
 
-        // 3. Pending wakes for reactive coordinators (`lead:<slug>` and reactive `director`)
+        // 3. Pending wakes for reactive coordinators (`lead:<slug>`, reactive `director`, and
+        // reactive custom roles)
         let pending_wakes = board.list_pending_wakes(None)?;
         let mut seen_targets = HashSet::new();
         // Coordinator turns are not capped by `max_concurrent_turns` (ADR 016 §1).
@@ -1943,8 +1945,14 @@ impl Supervisor {
                 if self.dispatch_reactive_director(&mut board, &db_path)? {
                     launched += 1;
                 }
-            } else if let Some(slug) = w.target.strip_prefix("lead:")
-                && self.dispatch_reactive_lead(&mut board, &db_path, slug)?
+            } else if let Some(slug) = w.target.strip_prefix("lead:") {
+                if self.dispatch_reactive_lead(&mut board, &db_path, slug)? {
+                    launched += 1;
+                }
+            } else if self.config.custom_reactive(&w.target).is_some()
+                // Reactive custom roles are uncapped too (ADR 024); disabled or removed roles
+                // keep their pending wakes until they are enabled again.
+                && self.dispatch_reactive_custom_role(&mut board, &db_path, &w.target)?
             {
                 launched += 1;
             }
@@ -2519,6 +2527,10 @@ impl Supervisor {
                 if let Some(section) = &restart_section {
                     push_prompt_section(&mut prompt, section);
                 }
+                push_prompt_section(
+                    &mut prompt,
+                    &crate::runner::custom_channels_and_roles_section(&self.config),
+                );
                 Some((prompt, delivery, plan))
             }
             _ => None,
@@ -2561,6 +2573,10 @@ impl Supervisor {
             if let Some(section) = &restart_section {
                 push_prompt_section(&mut prompt, section);
             }
+            push_prompt_section(
+                &mut prompt,
+                &crate::runner::custom_channels_and_roles_section(&self.config),
+            );
             prompt.push_str(&fresh_notices);
             Ok::<_, anyhow::Error>(prompt)
         })();

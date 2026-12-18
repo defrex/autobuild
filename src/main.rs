@@ -2140,16 +2140,18 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             BuildCmd::Reconcile {
                 slug,
                 director,
+                role,
                 assume_dead: _,
                 reason,
             } => {
                 use autobuild::service::ReconcileStatus;
-                let res = svc.build_reconcile_assume_dead(
-                    slug.as_deref(),
-                    director,
-                    &reason,
-                    std::time::Duration::from_secs(20),
-                )?;
+                let poll = std::time::Duration::from_secs(20);
+                let res = match role.as_deref() {
+                    Some(role) => svc.role_reconcile_assume_dead(role, &reason, poll)?,
+                    None => {
+                        svc.build_reconcile_assume_dead(slug.as_deref(), director, &reason, poll)?
+                    }
+                };
                 if cli_json {
                     print_json(&res)?;
                 } else {

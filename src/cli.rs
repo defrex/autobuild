@@ -608,8 +608,11 @@ pub enum BuildCmd {
     Reconcile {
         slug: Option<String>,
         /// Target the held reactive Director turn instead of a build
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["slug", "role"])]
         director: bool,
+        /// Target a reactive custom role's held turn instead of a build
+        #[arg(long, value_name = "NAME", conflicts_with = "slug")]
+        role: Option<String>,
         /// Required: declare the held turns dead (there is no bare form)
         #[arg(long, required = true)]
         assume_dead: bool,

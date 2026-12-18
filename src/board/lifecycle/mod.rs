@@ -933,8 +933,8 @@ impl Board {
             } else {
                 let body = if turn.actor != "director" {
                     format!(
-                        "Reactive role `{}` turn `{turn_id}` could not be proven dead after a supervisor restart: {hold_reason}. Only this actor's dispatch is held. Kill the leftover processes so the next tick can re-scan. Keep or restore the role in configuration (disabled is sufficient) for operator reconciliation.",
-                        turn.actor
+                        "Reactive role `{}` turn `{turn_id}` could not be proven dead after a supervisor restart: {hold_reason}. Only this actor's dispatch is held. Kill the leftover processes (the next tick re-scans), or run `ab build reconcile --role {} --assume-dead --reason \"...\"` (a removed role must be restored in configuration first; `enabled = false` is enough).",
+                        turn.actor, turn.actor
                     )
                 } else {
                     format!(
