@@ -568,6 +568,18 @@ impl Board {
         // recreate them last, so every rebuild below runs with no trigger referencing the rebuilt
         // table. One immediate transaction, so no other connection's write lands in between.
         hooks::drop_event_triggers_tx(&tx)?;
+        let channels_sql: Option<String> = tx
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'channels' AND type = 'table'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if channels_sql.is_some_and(|s| !s.contains("'custom'")) {
+            tx.execute_batch("CREATE TABLE channels_new (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('repo', 'build', 'custom')), build_id TEXT REFERENCES builds(id) ON DELETE CASCADE, pinned_summary TEXT, created_at TEXT NOT NULL);
+                INSERT INTO channels_new SELECT id, kind, build_id, pinned_summary, created_at FROM channels;
+                DROP TABLE channels; ALTER TABLE channels_new RENAME TO channels;")?;
+        }
         // Detect whether `ticket_intake_announcements` is being added for the first time
         // BEFORE `SCHEMA_SQL` creates it so pre-upgrade ready tickets can be backfilled once.
         let announcements_table_missing: bool = !tx.query_row(
@@ -876,6 +888,10 @@ impl Board {
     }
 
     fn schema_is_current(conn: &Connection) -> Result<bool> {
+        let channels_current: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'channels' AND sql LIKE '%''custom''%')", [], |r| r.get(0))?;
+        if !channels_current {
+            return Ok(false);
+        }
         let has_core_schema: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'counters')
                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ticket_intake_announcements')
@@ -1156,6 +1172,7 @@ pub struct Channel {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PostOptions {
+    pub custom_responder: Option<&'static str>,
     /// Suppress enqueuing any wake targeting `lead:<slug>` for this message.
     pub suppress_lead_wake: bool,
     /// Suppress enqueuing any wake targeting `director` for this message.

@@ -98,6 +98,7 @@ pub struct TuiDataSnapshot {
     pub loaded_channel_receipt: Option<LoadedVerifyReceipt>,
     /// Wake-backed reply state of the loaded channel (Idle when it has no responder).
     pub loaded_channel_reply_state: ChannelReplyState,
+    pub channel_config: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
     pub loaded_agent_turn: Option<TurnRun>,
     pub loaded_agent_events: Vec<TurnStreamEvent>,
     pub loaded_agent_raw_lines: Vec<String>,
@@ -139,6 +140,7 @@ pub enum TuiPollUpdate {
 pub struct TuiDataLoader {
     repo_root: PathBuf,
     db_path: PathBuf,
+    channel_config: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
     last_snapshot: Option<BoardChangeSnapshot>,
     last_feed_target: Option<FeedLoadTarget>,
     tailed_turn: Option<TurnRun>,
@@ -167,6 +169,7 @@ impl TuiDataLoader {
         Self {
             repo_root,
             db_path,
+            channel_config: Default::default(),
             last_snapshot: None,
             last_feed_target: None,
             tailed_turn: None,
@@ -289,6 +292,11 @@ impl TuiDataLoader {
     }
 
     pub fn load_full(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiDataSnapshot> {
+        let config = crate::config::Config::load(&self.repo_root)?;
+        let mut board = Board::open_and_init(&self.db_path)?;
+        board.ensure_custom_channels(&config.channels)?;
+        self.channel_config = config.channels;
+        drop(board);
         let board = Board::open(&self.db_path)?;
         let snapshot_token = board.change_snapshot("user")?;
 
@@ -331,6 +339,9 @@ impl TuiDataLoader {
         let tickets = board.list_tickets(None)?;
 
         let mut raw_channels = board.list_channels()?;
+        raw_channels.retain(|c| {
+            c.kind != "custom" || self.channel_config.get(&c.id).is_some_and(|c| c.enabled)
+        });
         raw_channels.sort_by(|a, b| channel_sort_key(a).cmp(&channel_sort_key(b)));
         let channels: Vec<TuiChannelSummary> = raw_channels
             .into_iter()
@@ -437,7 +448,9 @@ impl TuiDataLoader {
                         };
                         loaded_channel_reply_state = if ch.id == "general" {
                             general_reply_state
-                        } else if let Some(r) = reply_responder_for_channel(&ch.id) {
+                        } else if let Some(r) =
+                            reply_responder_for_channel(&ch.id, &self.channel_config)
+                        {
                             let owned_wakes;
                             let wakes = if r.actor == "director" {
                                 &director_wakes
@@ -549,6 +562,7 @@ impl TuiDataLoader {
             loaded_channel_build,
             loaded_channel_receipt,
             loaded_channel_reply_state,
+            channel_config: self.channel_config.clone(),
             loaded_agent_turn: self.tailed_turn.clone().or(target_agent_turn),
             loaded_agent_events: self.live_events.iter().cloned().collect(),
             loaded_agent_raw_lines: self.raw_lines.clone(),
@@ -563,7 +577,9 @@ impl TuiDataLoader {
         let board = Board::open(&self.db_path)?;
         let curr_snapshot = board.change_snapshot("user")?;
 
-        let target_changed = self.last_feed_target.as_ref() != feed_target;
+        let config_changed =
+            crate::config::Config::load(&self.repo_root)?.channels != self.channel_config;
+        let target_changed = self.last_feed_target.as_ref() != feed_target || config_changed;
         let board_changed = self.last_snapshot.as_ref() != Some(&curr_snapshot);
         // Checked before the transcript tail, so a streaming `@agent` never masks a supervisor
         // dying (which changes no Board row) behind `AgentStreamOnly` (#1613).
@@ -667,6 +683,8 @@ fn channel_sort_key(ch: &Channel) -> (u8, usize, &str) {
         } else {
             (1, 0, ch.id.as_str())
         }
+    } else if ch.kind == "custom" {
+        (1, 0, ch.id.as_str())
     } else {
         (2, 0, ch.id.as_str())
     }
@@ -741,11 +759,24 @@ pub(crate) struct ReplyResponder {
 }
 
 /// Maps a channel to its responder: repo channels (`#general`, `#intake`, `#merges`,
-/// `#escalations`) → Director; `#build-<slug>` → `lead:<slug>`; anything else → `None`.
-pub(crate) fn reply_responder_for_channel(channel_id: &str) -> Option<ReplyResponder> {
+/// `#escalations`) and enabled custom director channels → Director;
+/// `#build-<slug>` → `lead:<slug>`; anything else → `None`.
+pub(crate) fn reply_responder_for_channel(
+    channel_id: &str,
+    configured: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,
+) -> Option<ReplyResponder> {
     if REPO_CHANNELS.contains(&channel_id) {
         return Some(ReplyResponder {
             actor: "director".to_string(),
+            label: "director",
+        });
+    }
+    if configured
+        .get(channel_id)
+        .is_some_and(|c| c.enabled && c.responder.as_deref() == Some("director"))
+    {
+        return Some(ReplyResponder {
+            actor: "director".into(),
             label: "director",
         });
     }
@@ -966,6 +997,65 @@ mod tests {
     use crate::board::CommandResultRecord;
     use crate::config::artifacts_dir;
     use tempfile::TempDir;
+
+    #[test]
+    fn custom_channels_refresh_without_database_change() {
+        let (dir, _) = setup_board();
+        fs::write(
+            dir.path().join("autobuild.toml"),
+            "[channels.zebra]\n[channels.feedback]\nresponder='director'\n",
+        )
+        .unwrap();
+        let mut loader = TuiDataLoader::new(dir.path().into());
+        let snapshot = loader.load_full(None).unwrap();
+        let custom: Vec<_> = snapshot
+            .channels
+            .iter()
+            .filter(|c| c.kind == "custom")
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(custom, ["feedback", "zebra"]);
+        let service = Service::for_repo(dir.path().into(), "user".into(), None).unwrap();
+        service
+            .msg_pin_summary("feedback", "Pinned feedback")
+            .unwrap();
+        service
+            .msg_post("feedback", "Please review", None, &[])
+            .unwrap();
+        let target = FeedLoadTarget::Channel("feedback".into());
+        let snapshot = loader.load_full(Some(&target)).unwrap();
+        assert_eq!(
+            snapshot.loaded_channel_reply_state,
+            ChannelReplyState::Queued
+        );
+        assert_eq!(
+            snapshot.loaded_channel_pinned_summary.as_deref(),
+            Some("Pinned feedback")
+        );
+        assert_eq!(
+            snapshot.loaded_channel_messages.last().unwrap().author,
+            "user"
+        );
+        service
+            .msg_post("zebra", "Mention only", None, &[])
+            .unwrap();
+        let snapshot = loader
+            .load_full(Some(&FeedLoadTarget::Channel("zebra".into())))
+            .unwrap();
+        assert_eq!(snapshot.loaded_channel_reply_state, ChannelReplyState::Idle);
+        fs::write(
+            dir.path().join("autobuild.toml"),
+            "[channels.feedback]\nenabled=false\n[channels.zebra]\ndescription='changed'\n",
+        )
+        .unwrap();
+        let TuiPollUpdate::Full(snapshot) = loader.poll_updates(None).unwrap() else {
+            panic!("config-only refresh required")
+        };
+        assert!(!snapshot.channels.iter().any(|c| c.id == "feedback"));
+        fs::write(dir.path().join("autobuild.toml"), "[channels.INVALID]\n").unwrap();
+        assert!(loader.load_full(None).is_err());
+        assert!(loader.channel_config.contains_key("zebra"));
+    }
 
     fn setup_board() -> (TempDir, Board) {
         let dir = TempDir::new().unwrap();
@@ -1775,7 +1865,7 @@ mod tests {
     fn reply_responder_maps_repo_channels_to_director_and_build_channels_to_lead() {
         for ch in ["general", "intake", "merges", "escalations"] {
             assert_eq!(
-                reply_responder_for_channel(ch),
+                reply_responder_for_channel(ch, &Default::default()),
                 Some(ReplyResponder {
                     actor: "director".to_string(),
                     label: "director",
@@ -1784,14 +1874,20 @@ mod tests {
             );
         }
         assert_eq!(
-            reply_responder_for_channel("build-foo"),
+            reply_responder_for_channel("build-foo", &Default::default()),
             Some(ReplyResponder {
                 actor: "lead:foo".to_string(),
                 label: "lead",
             })
         );
-        assert_eq!(reply_responder_for_channel("build-"), None);
-        assert_eq!(reply_responder_for_channel("random"), None);
+        assert_eq!(
+            reply_responder_for_channel("build-", &Default::default()),
+            None
+        );
+        assert_eq!(
+            reply_responder_for_channel("random", &Default::default()),
+            None
+        );
     }
 
     #[test]

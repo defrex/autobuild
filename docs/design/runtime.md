@@ -1105,3 +1105,7 @@ Every unsuccessful exit happens before the Board is opened by `ab up`, so there 
 - **Out-of-process custom runners (decided):** Specified in §2 ("Custom Runner Adapters") via `cmd:` / `cmd+resume:` / `sh:` / `sh+resume:` with `AB_MODEL`, `AB_RUNNER`, forwarded `args`, and optional stdout `ab_event` NDJSON streaming/session/usage reporting, validated by a reference customer-style Pi adapter smoke test.
 - **Native CLI session resume (decided):** Limited to interrupted turns (timeout, shutdown, or crash). See §2 and [`decisions/010-interrupted-turn-resume.md`](../decisions/010-interrupted-turn-resume.md). General resume of completed turns as a prompt-cache optimization is not planned.
 - **Mid-turn message staleness (`[OPEN]`):** Deciding whether to add a deterministic unseen-message guard on irreversible commands, or live mid-turn injection, waits on how well the skill-level check works in practice. See §1 "Messages Arriving Mid-Turn" and [`decisions/011-mid-turn-messages.md`](../decisions/011-mid-turn-messages.md).
+
+ADR 024 Phase 1 restricts channel responders to `director`; custom reactive roles
+remain a later phase. Channel provisioning must succeed before a candidate reload
+is published, and failed provisioning is retried even if config bytes are unchanged.

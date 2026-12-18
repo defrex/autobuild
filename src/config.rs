@@ -40,6 +40,7 @@ pub struct Config {
     pub roles: BTreeMap<String, RoleConfig>,
     /// `[hooks.<name>]` command hooks (runtime.md §1 "Command hooks").
     pub hooks: BTreeMap<String, HookConfig>,
+    pub channels: BTreeMap<String, ChannelConfig>,
     /// `[updates]` GitHub Releases update checker (runtime.md §1 "Update checker", ADR 021).
     pub updates: UpdatesConfig,
 }
@@ -82,7 +83,26 @@ impl Default for Config {
             verify: VerifyConfig::default(),
             roles,
             hooks: BTreeMap::new(),
+            channels: BTreeMap::new(),
             updates: UpdatesConfig::default(),
+        }
+    }
+}
+
+/// Declarative channel metadata; durable history remains on the Board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelConfig {
+    pub description: Option<String>,
+    pub responder: Option<String>,
+    pub enabled: bool,
+}
+impl Default for ChannelConfig {
+    fn default() -> Self {
+        Self {
+            description: None,
+            responder: None,
+            enabled: true,
         }
     }
 }
@@ -496,6 +516,7 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "verify",
     "roles",
     "hooks",
+    "channels",
     "updates",
 ];
 const KNOWN_UPDATES_KEYS: &[&str] = &["check", "check_interval_seconds"];
@@ -957,6 +978,20 @@ fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning
                     acc.push(format!("verify.{subkey}"), msg);
                 }
             }
+            "channels" => {
+                for (name, value) in sorted_table_entries(section) {
+                    if let Some(table) = value.as_table() {
+                        for (field, _) in sorted_table_entries(table) {
+                            if !["description", "responder", "enabled"].contains(&field) {
+                                acc.push(
+                                    format!("channels.{name}.{field}"),
+                                    format!("unknown key `channels.{name}.{field}` in {file}"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             "hooks" => {
                 for (name, hook_val) in sorted_table_entries(section) {
                     let Some(hook_table) = hook_val.as_table() else {
@@ -1360,6 +1395,9 @@ const CONFIG_KEY_RULES: &[KeyRule] = &[
     key_rule!(Local, "roles", *, "runner"),
     key_rule!(Local, "roles", *, "model"),
     key_rule!(Local, "roles", *, "args"),
+    key_rule!(Local, "channels", *, "description"),
+    key_rule!(Local, "channels", *, "responder"),
+    key_rule!(Local, "channels", *, "enabled"),
     key_rule!(Local, "hooks", *, "command"),
     key_rule!(Local, "hooks", *, "events"),
     key_rule!(Local, "hooks", *, "timeout_seconds"),
@@ -1595,7 +1633,9 @@ fn walk_local_table(
             match value {
                 toml::Value::Table(sub) => {
                     let sub_overlay = walk_local_table(sub, rules, primary_label, path, violations);
-                    if !sub_overlay.is_empty() {
+                    if !sub_overlay.is_empty()
+                        || (path.len() == 2 && path[0] == "channels" && sub.is_empty())
+                    {
                         overlay.insert(key.to_string(), toml::Value::Table(sub_overlay));
                     }
                 }
@@ -2062,6 +2102,32 @@ impl Config {
     /// [`Config::validate`] with errors attributed to `file` (the primary's label, or
     /// `.autobuild/local.toml` when validating the merged layered config).
     pub(crate) fn validate_as(&self, file: &str) -> Result<()> {
+        if self.channels.len() > 64 {
+            bail!("{file}: at most 64 channels are allowed");
+        }
+        for (name, channel) in &self.channels {
+            if name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+                || ["general", "intake", "merges", "escalations"].contains(&name.as_str())
+                || name.starts_with("build-")
+            {
+                bail!("{file}: invalid or reserved channel name `{name}`");
+            }
+            if channel
+                .responder
+                .as_deref()
+                .is_some_and(|r| r != "director")
+            {
+                bail!("{file}: channels.{name}.responder must be director in Phase 1");
+            }
+        }
         if self.base_branch.trim().is_empty() {
             bail!("{file}: base_branch must not be empty");
         }
@@ -2960,6 +3026,14 @@ mod tests {
                 commands: vec!["cargo fmt --check".to_string(), "cargo test".to_string()],
             },
             roles,
+            channels: BTreeMap::from([(
+                "feedback".into(),
+                ChannelConfig {
+                    description: Some("Feedback".into()),
+                    responder: Some("director".into()),
+                    enabled: true,
+                },
+            )]),
             hooks: BTreeMap::from([(
                 "notify".to_string(),
                 HookConfig {
@@ -4377,6 +4451,14 @@ health_check_interval_seconds = 60
                     args: Some(vec!["--role".to_string()]),
                 },
             )]),
+            channels: BTreeMap::from([(
+                "feedback".into(),
+                ChannelConfig {
+                    description: Some("Feedback".into()),
+                    responder: Some("director".into()),
+                    enabled: true,
+                },
+            )]),
             hooks: BTreeMap::from([(
                 "notify".to_string(),
                 HookConfig {
@@ -4399,6 +4481,7 @@ health_check_interval_seconds = 60
         &["tickets", "github", "state_labels"],
         &["tickets", "linear", "state_map"],
         &["hooks"],
+        &["channels"],
     ];
 
     /// Leaf paths (real segments) and values of a serialized table; arrays are leaf values.
@@ -5339,6 +5422,87 @@ enabled = true
                 ".autobuild/local.toml: `updates.foo` is not a setting .autobuild/local.toml accepts"
             ),
             "{err}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod declarative_channel_tests {
+    use super::*;
+    #[test]
+    fn custom_channel_validation_and_layers() {
+        for name in ["a", &"a".repeat(64), "user-feedback", "a_0"] {
+            let raw = format!("[channels.{name}]\nresponder = 'director'\n");
+            let cfg = Config::from_sources_at(
+                &ConfigSources {
+                    base: Some(raw.as_bytes().to_vec()),
+                    local: Some(b"[channels.personal]\ndescription='mine'\n".to_vec()),
+                    primary_label: CONFIG_FILE,
+                },
+                Path::new(CONFIG_FILE),
+            )
+            .unwrap();
+            assert!(cfg.channels[name].enabled);
+            assert!(cfg.channels["personal"].enabled);
+            assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
+        }
+        for name in [
+            "",
+            "A",
+            "é",
+            "-a",
+            "general",
+            "intake",
+            "merges",
+            "escalations",
+            "build-a",
+            &"a".repeat(65),
+        ] {
+            let mut cfg = Config::default();
+            cfg.channels.insert(name.into(), ChannelConfig::default());
+            assert!(cfg.validate().is_err(), "{name}");
+        }
+        for responder in ["lead", "user", "external:x", "unknown", ""] {
+            let mut cfg = Config::default();
+            cfg.channels.insert(
+                "a".into(),
+                ChannelConfig {
+                    responder: Some(responder.into()),
+                    enabled: false,
+                    ..Default::default()
+                },
+            );
+            assert!(cfg.validate().is_err());
+        }
+        let mut cfg = Config::default();
+        for n in 0..64 {
+            cfg.channels
+                .insert(format!("a{n}"), ChannelConfig::default());
+        }
+        cfg.validate().unwrap();
+        cfg.channels.insert(
+            "overflow".into(),
+            ChannelConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        assert!(cfg.validate().is_err());
+        let cfg = Config::from_sources_at(
+            &ConfigSources {
+                base: Some(
+                    b"[channels.feedback]\ndescription='hello'\nresponder='director'\n".to_vec(),
+                ),
+                local: Some(b"[channels.feedback]\nenabled=false\n".to_vec()),
+                primary_label: CONFIG_FILE,
+            },
+            Path::new(CONFIG_FILE),
+        )
+        .unwrap();
+        assert!(!cfg.channels["feedback"].enabled);
+        assert_eq!(
+            cfg.channels["feedback"].description.as_deref(),
+            Some("hello")
         );
     }
 }

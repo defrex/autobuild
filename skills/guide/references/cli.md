@@ -234,3 +234,12 @@ ab skills upgrade --ticket-body     # print the full upgrade procedure (shared s
 
 Shared setups upgrade the `.agents/skills/` of the current checkout or build worktree.
 Personal setups always upgrade the main checkout's `.autobuild/skills/`, from any directory; there `--ticket-body` prints the local procedure to stderr and exits 1.
+
+### `ab channel list [--all] [--json]`
+
+Lists built-in repo channels, enabled custom channels alphabetically (including
+description and responder), then active build channels. `--all` also includes
+retained custom channels disabled or removed from configuration; finished build
+channels remain excluded. JSON entries include channel identity, durable metadata,
+`description`, `responder`, `enabled` and `archived`. `ab status --json` includes
+`custom_channels` when any channels are configured, including disabled entries.

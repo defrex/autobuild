@@ -182,6 +182,12 @@ pub enum Commands {
     /// Launch an interactive native CLI session in the Director role
     Director,
 
+    /// Inspect declarative channels and retained history
+    Channel {
+        #[command(subcommand)]
+        cmd: ChannelCommands,
+    },
+
     /// Overview of active builds, running turns, pending wakes, and tickets
     Status {
         /// Include merged and aborted builds
@@ -1914,4 +1920,13 @@ mod tests {
             );
         }
     }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ChannelCommands {
+    /// List active channels, optionally including archived custom history
+    List {
+        #[arg(long)]
+        all: bool,
+    },
 }
