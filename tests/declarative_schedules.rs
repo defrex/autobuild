@@ -377,3 +377,38 @@ fn sixty_four_toronto_backlogs_do_not_starve() {
             .all(|s| s.fire_count == 100)
     );
 }
+
+#[test]
+fn each_replays_skipped_date_once_including_later_windows() {
+    for (rule, now, expected) in [
+        ("0 0 30 DEC *", "2011-12-30T10:00:00Z", 1),
+        ("0 0 30 DEC *", "2012-01-02T00:00:00Z", 1),
+        ("0 0 30,31 DEC *", "2011-12-30T10:00:00Z", 1),
+        ("0 0 * * *", "2012-01-01T10:00:00Z", 3),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.db");
+        let mut b = Board::open_and_init(&path).unwrap();
+        b.take_over_supervisor_lease(None, "test", 30).unwrap();
+        let mut c = config(1);
+        let schedule = c.schedules.get_mut("test0").unwrap();
+        schedule.cron = Some(rule.into());
+        schedule.timezone = Some("Pacific/Apia".into());
+        b.tick_schedules(&c, "test", t("2011-12-29T10:00:00Z"), &|| false)
+            .unwrap();
+        b.tick_schedules(&c, "test", t(now), &|| false).unwrap();
+        let state = b.list_schedule_states().unwrap();
+        assert_eq!(state[0].fire_count, expected, "{rule}");
+        assert!(t(&state[0].next_fire_at) > t(now));
+        assert_eq!(
+            b.read_messages(Some("general"), None, None, 100)
+                .unwrap()
+                .len() as i64,
+            expected
+        );
+        drop(b);
+        let mut b = Board::open_and_init(&path).unwrap();
+        b.tick_schedules(&c, "test", t(now), &|| false).unwrap();
+        assert_eq!(b.list_schedule_states().unwrap()[0].fire_count, expected);
+    }
+}

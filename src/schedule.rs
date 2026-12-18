@@ -213,7 +213,16 @@ impl CronSchedule {
         } else {
             None
         };
-        let start = first.with_timezone(&tz).date_naive();
+        let first_date = first.with_timezone(&tz).date_naive();
+        // A gap maps its originating slots to the transition instant. Every
+        // chrono timezone offset is strictly within +/-24 hours, so any slot
+        // mapping at or after first has a civil timestamp after first UTC -24h.
+        // This includes skipped dates without depending on the TZif fast path.
+        let start = first
+            .naive_utc()
+            .checked_sub_signed(chrono::Duration::days(1))
+            .ok_or_else(|| anyhow!("calendar overflow"))?
+            .date();
         let mut d = now.with_timezone(&tz).date_naive();
         let mut total = 0;
         let mut tail = Vec::new();
@@ -221,13 +230,22 @@ impl CronSchedule {
         while d >= start {
             b.check()?;
             if self.matches(d) {
-                let constant_start = if d > start && d < now.with_timezone(&tz).date_naive() {
+                let constant_start = if d > first_date && d < now.with_timezone(&tz).date_naive() {
                     constant_day_start(d, tz, transitions.as_ref())
                 } else {
                     None
                 };
                 if let Some(day_start) = constant_start {
                     total += (self.hour.values.len() * self.minute.values.len()) as u64;
+                    // The preceding civil date may contain gap slots shifted to
+                    // this day's first slot. Keep the same boundary deduplication
+                    // as the enumerated path, even once the tail is full.
+                    previous = Some(
+                        day_start
+                            + chrono::Duration::minutes(
+                                (self.hour.values[0] * 60 + self.minute.values[0]) as i64,
+                            ),
+                    );
                     if tail.len() < 100 {
                         for h in self.hour.values.iter().rev() {
                             for m in self.minute.values.iter().rev() {
@@ -359,6 +377,27 @@ mod tests {
         );
     }
     #[test]
+    fn skipped_date_collision_with_optimized_destination_day() {
+        let c = CronSchedule::parse("0 0 * * *").unwrap();
+        let m = c
+            .missed_between(
+                t("2011-12-29T10:00:00Z"),
+                t("2012-01-01T10:00:00Z"),
+                "Pacific/Apia".parse().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(m.total, 4);
+        assert_eq!(
+            m.tail,
+            vec![
+                t("2011-12-29T10:00:00Z"),
+                t("2011-12-30T10:00:00Z"),
+                t("2011-12-31T10:00:00Z"),
+                t("2012-01-01T10:00:00Z"),
+            ]
+        );
+    }
+    #[test]
     fn syntax_and_feasibility() {
         for s in [
             "",
@@ -381,6 +420,47 @@ mod tests {
             "0 0 29 FEB *",
         ] {
             assert!(CronSchedule::parse(s).is_ok(), "{s}");
+        }
+    }
+    #[test]
+    fn skipped_date_replay_and_destination_collisions() {
+        let zone = "Pacific/Apia".parse().unwrap();
+        let first = t("2011-12-30T10:00:00Z");
+        for (rule, end, expected, next) in [
+            (
+                "0 0 30 DEC *",
+                first,
+                vec![first],
+                t("2012-12-29T10:00:00Z"),
+            ),
+            (
+                "0 0 30 DEC *",
+                t("2012-01-02T00:00:00Z"),
+                vec![first],
+                t("2012-12-29T10:00:00Z"),
+            ),
+            (
+                "0 0 30,31 DEC *",
+                first,
+                vec![first],
+                t("2012-12-29T10:00:00Z"),
+            ),
+            (
+                "0 0 * * *",
+                t("2012-01-01T10:00:00Z"),
+                vec![first, t("2011-12-31T10:00:00Z"), t("2012-01-01T10:00:00Z")],
+                t("2012-01-02T10:00:00Z"),
+            ),
+        ] {
+            let c = CronSchedule::parse(rule).unwrap();
+            assert_eq!(
+                c.next_after(t("2011-12-29T10:00:00Z"), zone).unwrap(),
+                first
+            );
+            let m = c.missed_between(first, end, zone).unwrap();
+            assert_eq!(m.total, expected.len() as u64, "{rule}");
+            assert_eq!(m.tail, expected, "{rule}");
+            assert_eq!(m.next, next, "{rule}");
         }
     }
     #[test]
