@@ -388,7 +388,7 @@ command = "./scripts/desktop-notify.sh"
 ```toml
 [channels.user-feedback]
 description = "Incoming user feedback"
-responder = "director" # optional; Phase 1 supports only director
+responder = "director" # optional; "director" or a kind = "reactive" custom role
 # enabled = true
 ```
 
@@ -401,7 +401,8 @@ is a hard error, including for disabled entries, and is reported by `ab doctor`.
 
 Enabled channels are provisioned by the supervisor, Service commands and standalone
 TUI. Config changes hot-reload. Omitting `responder` makes a channel mention-only;
-`director` never wakes itself. Disabling or removing a channel hides it from active
+a responder never wakes itself. A responder naming a disabled reactive role stays
+valid, but the channel has no active auto-responder until the role is re-enabled. Disabling or removing a channel hides it from active
 lists and leaves its messages and pinned summary as read-only history. Re-enabling
 it restores the same channel. Use `ab channel list --all` and `ab msg read <name>`
 to inspect archived history.
@@ -445,9 +446,47 @@ removed or disabled roles fail at launch, while running turns drain normally.
 Each grants the corresponding gated commands. Writer specialists can update
 only their own build's PR linkage without a builds grant.
 
-`kind = "reactive"` definitions are accepted for future use, with reactive-only
-`max_turns_per_hour` (default 20, range 0–1000). Reactive dispatch, mention
-routing and circuit breakers are deferred. `write_access` is specialist-only.
+#### Reactive custom roles
+
+```toml
+[channels.user-feedback]
+description = "Incoming user feedback"
+responder = "feedback"
+
+[roles.feedback]
+kind = "reactive"
+description = "Triages user feedback into tickets"
+skill = "feedback"            # or prompt = "...", or both
+allow = ["briefing"]          # optional Director-protected grants
+max_turns_per_hour = 20       # loop backstop; default 20, 0..=1000, 0 disables
+# enabled = true
+```
+
+An enabled reactive role wakes on non-self posts in channels it is the `responder`
+for (users, external agents, other agents and schedules), on `@<name>` mentions in
+any channel, and on its own `ab timer set` timers. `ab up` runs at most one turn per
+role, in the main checkout with `AB_ACTOR` and `AB_ROLE` set to the role name. These
+turns never wait for `[runtime].max_concurrent_turns`.
+
+Each prompt carries the role's skill and prompt, `## Autobuild Setup`,
+`## Display Timezone`, `## Role Capabilities` (actor, responder channels, `allow`
+grants), pending timers, each responder channel's description and pinned summary
+(capped at 8 KiB) with bounded unread messages, and wake-referenced messages from
+other channels. A role may run `ab msg pin-summary` on its own responder channels.
+
+Interrupted turns resume natively, mid-turn posts are never lost, and
+`ab runner override <name>` applies. A failed turn posts a snippet to
+`#escalations` for `@director`; there is no fallback runner.
+
+When `max_turns_per_hour` is positive and the role has started that many turns
+since `max(now - 1h, last resume)`, ignoring `shutdown`/`orphaned` interruptions,
+dispatch pauses and one `@director` notice is posted to `#escalations`. The pause is
+durable across reloads and restarts, and pending wakes are kept. Run
+`ab role resume <name>` (`user` or `director`) to continue.
+
+Disabling or removing a reactive role stops new routing; already pending wakes wait
+until it is enabled again and running turns finish normally. `write_access` is
+specialist-only.
 
 ### Scheduled messages
 

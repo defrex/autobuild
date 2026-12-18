@@ -170,7 +170,13 @@ ab build update --pr <url>
 ab build budget <slug> --add 25
 ab build abort <slug> --reason "<text>"
 ab build reconcile <slug> --assume-dead --reason "<text>"
+ab build reconcile --director --assume-dead --reason "<text>"
+ab build reconcile --role <name> --assume-dead --reason "<text>"
 ```
+
+`--role <name>` reconciles a reactive custom role's held orphaned turn. Only that
+role's dispatch is held meanwhile. The role must still be configured (`enabled = false`
+is enough), so restore a removed role before reconciling it.
 
 ## Specialists and Timers
 

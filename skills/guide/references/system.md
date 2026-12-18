@@ -21,8 +21,10 @@ Everything else is judgment written down in skills.
 | Tester | `tester` | Acceptance-tests the change end-to-end as a real user or caller would. |
 | Reconciler | `reconciler` | Rebases onto a moved target and resolves conflicts, including skill-upgrade conflicts. |
 | External agent | `external:<name>` / `external` | An AI coding agent outside Autobuild posting with `ab msg post`; not the user and holds no Autobuild authority. |
+| Custom role | `<name>` (reactive) / `<name>:<slug>` (specialist) | Declared under `[roles.<name>]` (`config.md`). Reactive roles answer their responder channels, `@<name>` mentions and their own timers; specialists are spawned by a Lead. |
 
 - The Director and the Lead are coordinators; the other six are specialists that a Lead queues with `ab spawn <role>`.
+- Reactive custom roles run like small coordinators: one turn at a time per role, in the main checkout, never waiting for a specialist slot. A `max_turns_per_hour` circuit breaker pauses a runaway role until `ab role resume <name>`; a held orphaned turn reconciles with `ab build reconcile --role <name> --assume-dead --reason "..."`.
 - Only the Director (or the user) can approve a merge, grant budget, abort a build or set runner overrides.
 - A Lead never merges on its own: it posts a merge request to `#merges`.
 - A specialist never certifies its own work: review and acceptance testing are separate turns.
@@ -43,6 +45,7 @@ The exceptions are the files you own in it: `.autobuild/local.toml` and, in a pe
 | `#merges` | Merge requests from Leads and the Director's landing decisions. |
 | `#escalations` | Problems a Lead cannot resolve inside its build. |
 | `#build-<slug>` | One channel per build: plans, reports, reviews and status. |
+| `#<name>` | A declarative custom channel (`[channels.<name>]`), answered by its `responder` (`director` or a reactive custom role) when one is set. |
 
 - A **wake** is a durable trigger that starts an agent turn: an `@mention`, a message in a watched channel, a specialist completion, a ticket event, a timer or a health check.
 - The **Briefing** (`ab briefing show` / `ab briefing set`) has a `NEEDS YOUR INPUT` section for decisions the user owes and an optional `FYI` section for high-signal news.

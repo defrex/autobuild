@@ -345,6 +345,8 @@ not finished build channels. Disabled channels without history are not provision
 ADR 024 custom specialists use the existing specialist job lifecycle without a
 schema registry of role names. Running-job membership suppresses their mid-turn
 Lead wakes; terminal completion uses the existing coalesced specialist_done wake.
-Custom reactive dispatch, lifecycle and circuit breakers remain deferred; routing
-and own-responder-channel summary authority are implemented. Scheduled messages
-use the same routing snapshot for automatic and manual posts.
+Reactive custom roles are fully implemented: routing, own-responder-channel summary
+authority, supervisor dispatch, lifecycle recovery, `role_circuit_breakers`,
+`ab role resume` and `ab build reconcile --role`. Scheduled messages use the same
+routing snapshot for automatic and manual posts. `ab inbox` for a reactive role
+reads its responder channels plus wake-referenced messages, matching its prompt.

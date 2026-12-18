@@ -1106,9 +1106,17 @@ Every unsuccessful exit happens before the Board is opened by `ab up`, so there 
 - **Native CLI session resume (decided):** Limited to interrupted turns (timeout, shutdown, or crash). See §2 and [`decisions/010-interrupted-turn-resume.md`](../decisions/010-interrupted-turn-resume.md). General resume of completed turns as a prompt-cache optimization is not planned.
 - **Mid-turn message staleness (`[OPEN]`):** Deciding whether to add a deterministic unseen-message guard on irreversible commands, or live mid-turn injection, waits on how well the skill-level check works in practice. See §1 "Messages Arriving Mid-Turn" and [`decisions/011-mid-turn-messages.md`](../decisions/011-mid-turn-messages.md).
 
-ADR 024 Phase 1 restricts channel responders to `director`; custom reactive roles
-remain a later phase. Channel provisioning must succeed before a candidate reload
-is published, and failed provisioning is retried even if config bytes are unchanged.
+ADR 024 channel responders may be `director` or a reactive custom role. Channel
+provisioning must succeed before a candidate reload is published, and failed
+provisioning is retried even if config bytes are unchanged.
+
+ADR 024 reactive custom roles are implemented. Each tick validates the role is still an
+enabled `kind = "reactive"` definition; wakes for disabled or removed roles stay pending.
+Breaker pause and actor-scoped holds are checked before claiming wakes and again inside
+the fenced launch transaction, which trips the breaker (one `#escalations` notice plus one
+Director wake) without claiming wakes. Fresh and resumed prompts are both composed before
+launch; the resumed variant refreshes `## Display Timezone`, `## Role Capabilities`,
+`## Pending Timers` and responder channel context after the continuation delta.
 
 ADR 024 specialist foundation is implemented: custom-role validation, selected-layout
 skill/inline sources, capability gates, role discovery, and build-specialist
