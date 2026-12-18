@@ -101,6 +101,7 @@ impl Board {
         let old = states(&tx)?;
         let stamp = now.to_rfc3339();
         let mut posted = 0;
+        let mut evaluations = std::collections::BTreeMap::new();
         for row in &old {
             if !c.schedules.get(&row.name).is_some_and(|s| s.enabled) {
                 tx.prepare_cached("DELETE FROM schedule_state WHERE name=?1")?
@@ -133,13 +134,20 @@ impl Board {
             if due > now {
                 continue;
             }
-            let (count, dropped, next) = match s.missed {
-                MissedPolicy::Each => {
-                    let m = cron.missed_with_budget(due, now, z, &b)?;
-                    (m.tail.len(), m.total.saturating_sub(100), m.next)
-                }
-                MissedPolicy::Once => (1, 0, cron.next_with_budget(now, z, &b)?),
-                MissedPolicy::Skip => (0, 0, cron.next_with_budget(now, z, &b)?),
+            let key = (s.cron.clone(), z.name(), due, format!("{:?}", s.missed));
+            let (count, dropped, next) = if let Some(result) = evaluations.get(&key) {
+                *result
+            } else {
+                let result = match s.missed {
+                    MissedPolicy::Each => {
+                        let m = cron.missed_with_budget(due, now, z, &b)?;
+                        (m.tail.len(), m.total.saturating_sub(100), m.next)
+                    }
+                    MissedPolicy::Once => (1, 0, cron.next_with_budget(now, z, &b)?),
+                    MissedPolicy::Skip => (0, 0, cron.next_with_budget(now, z, &b)?),
+                };
+                evaluations.insert(key, result);
+                result
             };
             for _ in 0..count {
                 b.check()?;

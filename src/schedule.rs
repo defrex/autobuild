@@ -205,6 +205,14 @@ impl CronSchedule {
         tz: Tz,
         b: &EvaluationBudget<'_>,
     ) -> Result<MissedOccurrences> {
+        // Only optimize with identical source databases. A dependency update that changes
+        // either version safely falls back to slot enumeration until the pair is updated.
+        let transitions = if jiff_tzdb::VERSION == Some(chrono_tz::IANA_TZDB_VERSION) {
+            jiff_tzdb::get(tz.name())
+                .and_then(|(name, data)| jiff::tz::TimeZone::tzif(name, data).ok())
+        } else {
+            None
+        };
         let start = first.with_timezone(&tz).date_naive();
         let mut d = now.with_timezone(&tz).date_naive();
         let mut total = 0;
@@ -213,13 +221,21 @@ impl CronSchedule {
         while d >= start {
             b.check()?;
             if self.matches(d) {
-                if tz == Tz::UTC && d > first.date_naive() && d < now.date_naive() {
+                let constant_start = if d > start && d < now.with_timezone(&tz).date_naive() {
+                    constant_day_start(d, tz, transitions.as_ref())
+                } else {
+                    None
+                };
+                if let Some(day_start) = constant_start {
                     total += (self.hour.values.len() * self.minute.values.len()) as u64;
                     if tail.len() < 100 {
                         for h in self.hour.values.iter().rev() {
                             for m in self.minute.values.iter().rev() {
                                 if tail.len() < 100 {
-                                    tail.push(d.and_hms_opt(*h, *m, 0).unwrap().and_utc());
+                                    tail.push(
+                                        day_start
+                                            + chrono::Duration::minutes((*h * 60 + *m) as i64),
+                                    );
                                 }
                             }
                         }
@@ -245,6 +261,35 @@ impl CronSchedule {
             next: self.next_with_budget(now, tz, b)?,
         })
     }
+}
+
+/// Proves the civil day is a single 24-hour offset span using actual transition
+/// timestamps, rather than assuming equal endpoint offsets imply no transition.
+fn constant_day_start(
+    d: NaiveDate,
+    tz: Tz,
+    transitions: Option<&jiff::tz::TimeZone>,
+) -> Option<DateTime<Utc>> {
+    let start = tz
+        .from_local_datetime(&d.and_hms_opt(0, 0, 0)?)
+        .single()?
+        .with_timezone(&Utc);
+    if tz == Tz::UTC {
+        return Some(start);
+    }
+    let end = tz
+        .from_local_datetime(&d.succ_opt()?.and_hms_opt(0, 0, 0)?)
+        .single()?
+        .with_timezone(&Utc);
+    if end - start != chrono::Duration::days(1) {
+        return None;
+    }
+    let timestamp = jiff::Timestamp::from_second(start.timestamp().checked_sub(1)?).ok()?;
+    let next = transitions?.following(timestamp).next();
+    if next.is_some_and(|t| t.timestamp().as_second() < end.timestamp()) {
+        return None;
+    }
+    Some(start)
 }
 
 #[cfg(test)]

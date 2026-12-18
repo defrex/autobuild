@@ -351,3 +351,29 @@ fn schedule_cap_and_name_grammar() {
         assert!(c.validate().is_err(), "{name}");
     }
 }
+
+#[test]
+fn sixty_four_toronto_backlogs_do_not_starve() {
+    assert_eq!(
+        jiff_tzdb::VERSION,
+        Some(chrono_tz::IANA_TZDB_VERSION),
+        "update the paired TZif dependency with chrono-tz"
+    );
+    let (_dir, mut b) = setup();
+    let mut c = config(64);
+    for s in c.schedules.values_mut() {
+        s.timezone = Some("America/Toronto".into());
+    }
+    b.tick_schedules(&c, "test", t("2019-12-31T23:59:00Z"), &|| false)
+        .unwrap();
+    let start = std::time::Instant::now();
+    b.tick_schedules(&c, "test", t("2030-01-01T00:00:00Z"), &|| false)
+        .unwrap();
+    eprintln!("64 Toronto ten-year schedules {:?}", start.elapsed());
+    assert!(
+        b.list_schedule_states()
+            .unwrap()
+            .iter()
+            .all(|s| s.fire_count == 100)
+    );
+}
