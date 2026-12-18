@@ -2997,7 +2997,6 @@ impl Board {
                 false
             } else if let Some((role, author_slug)) = author.split_once(':')
                 && author_slug == slug
-                && crate::skills::is_valid_specialist(role)
                 && let Some(build_id) = channel.build_id.as_deref()
             {
                 let running: Option<i64> = tx

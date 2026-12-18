@@ -29,7 +29,7 @@ use crate::config::{
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
     CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, compose_lead_prompt_with,
-    compose_reactive_director_prompt_with, compose_specialist_prompt,
+    compose_reactive_director_prompt_with, compose_specialist_prompt_config,
     format_pending_timers_section, fresh_launch_mode, is_shutdown_interruption,
     run_headless_turn_with,
 };
@@ -1697,13 +1697,20 @@ impl Supervisor {
                 }
                 None => None,
             };
-            let mut fresh_prompt = compose_specialist_prompt(
+            let mut fresh_prompt = match compose_specialist_prompt_config(
                 &self.prompt_layout()?,
                 &build,
                 &job,
                 channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
                 &recent,
-            )?;
+                &self.config,
+            ) {
+                Ok(prompt) => prompt,
+                Err(err) => {
+                    self.abandon_specialist_launch(&mut board, &build, &job, &err);
+                    continue;
+                }
+            };
             if fallback_note.is_none()
                 && let Some(prev_job_id) = job.resume_of_job_id.as_deref()
             {
@@ -2182,6 +2189,10 @@ impl Supervisor {
                 )
             })
             .map(|mut p| {
+                push_prompt_section(
+                    &mut p,
+                    &crate::runner::custom_specialists_section(&self.config),
+                );
                 p.push_str(&more_unread_notice(&ch, last_seen, fresh_more));
                 p
             });
@@ -2213,6 +2224,10 @@ impl Supervisor {
                         cross_new: &new_cross,
                         cross_already_delivered: &already_ids,
                     });
+                push_prompt_section(
+                    &mut prompt,
+                    &crate::runner::custom_specialists_section(&self.config),
+                );
                 push_prompt_section(&mut prompt, &format_pending_timers_section(&pending_timers));
                 Some((prompt, delivery, plan))
             }

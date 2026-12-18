@@ -1109,3 +1109,10 @@ Every unsuccessful exit happens before the Board is opened by `ab up`, so there 
 ADR 024 Phase 1 restricts channel responders to `director`; custom reactive roles
 remain a later phase. Channel provisioning must succeed before a candidate reload
 is published, and failed provisioning is retried even if config bytes are unchanged.
+
+ADR 024 specialist foundation is implemented: custom-role validation, selected-layout
+skill/inline sources, capability gates, role discovery, and build-specialist
+execution share existing budgets, write locks, overrides and interruption lineage.
+Queued admission retains persisted write access; disabled/removed queued roles
+fail terminally, and running jobs drain. Reactive dispatch and circuit breakers
+remain deferred.

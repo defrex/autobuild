@@ -54,6 +54,7 @@ impl Default for Config {
                 runner: Some("claude".to_string()),
                 model: None,
                 args: None,
+                ..Default::default()
             },
         );
         roles.insert(
@@ -62,6 +63,7 @@ impl Default for Config {
                 runner: Some("codex".to_string()),
                 model: None,
                 args: None,
+                ..Default::default()
             },
         );
         roles.insert(
@@ -70,6 +72,7 @@ impl Default for Config {
                 runner: Some("codex".to_string()),
                 model: None,
                 args: None,
+                ..Default::default()
             },
         );
         Self {
@@ -586,7 +589,19 @@ const KNOWN_ROLE_KEYS: &[&str] = &[
     "tester",
     "reconciler",
 ];
-const KNOWN_ROLE_FIELD_KEYS: &[&str] = &["runner", "model", "args"];
+const KNOWN_ROLE_FIELD_KEYS: &[&str] = &[
+    "runner",
+    "model",
+    "args",
+    "kind",
+    "description",
+    "skill",
+    "prompt",
+    "write_access",
+    "allow",
+    "max_turns_per_hour",
+    "enabled",
+];
 
 /// 1.x role-field migration hints, shared by the `autobuild.toml` warnings and the
 /// `.autobuild/local.toml` rejections.
@@ -1019,7 +1034,7 @@ fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning
             }
             "roles" => {
                 for (role, role_val) in sorted_table_entries(section) {
-                    if !KNOWN_ROLE_KEYS.contains(&role) {
+                    if !KNOWN_ROLE_KEYS.contains(&role) && role_val.get("kind").is_none() {
                         let role_msg = match legacy_1x_role_hint(role) {
                             Some(hint) => {
                                 format!("unknown role `roles.{role}` in {file} (1.x); {hint}")
@@ -1395,6 +1410,14 @@ const CONFIG_KEY_RULES: &[KeyRule] = &[
     key_rule!(Local, "roles", *, "runner"),
     key_rule!(Local, "roles", *, "model"),
     key_rule!(Local, "roles", *, "args"),
+    key_rule!(Local, "roles", *, "kind"),
+    key_rule!(Local, "roles", *, "description"),
+    key_rule!(Local, "roles", *, "skill"),
+    key_rule!(Local, "roles", *, "prompt"),
+    key_rule!(Local, "roles", *, "write_access"),
+    key_rule!(Local, "roles", *, "allow"),
+    key_rule!(Local, "roles", *, "max_turns_per_hour"),
+    key_rule!(Local, "roles", *, "enabled"),
     key_rule!(Local, "channels", *, "description"),
     key_rule!(Local, "channels", *, "responder"),
     key_rule!(Local, "channels", *, "enabled"),
@@ -1803,9 +1826,24 @@ impl VerifyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoleKind {
+    Reactive,
+    Specialist,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoleConfig {
+    pub kind: Option<RoleKind>,
+    pub description: Option<String>,
+    pub skill: Option<String>,
+    pub prompt: Option<String>,
+    pub write_access: Option<bool>,
+    pub allow: Option<Vec<String>>,
+    pub max_turns_per_hour: Option<u16>,
+    pub enabled: Option<bool>,
     pub runner: Option<String>,
     pub model: Option<String>,
     pub args: Option<Vec<String>>,
@@ -2102,6 +2140,64 @@ impl Config {
     /// [`Config::validate`] with errors attributed to `file` (the primary's label, or
     /// `.autobuild/local.toml` when validating the merged layered config).
     pub(crate) fn validate_as(&self, file: &str) -> Result<()> {
+        if self.roles.values().filter(|r| r.kind.is_some()).count() > 64 {
+            bail!("{file}: at most 64 custom roles are allowed");
+        }
+        for (name, role) in &self.roles {
+            let builtin = KNOWN_ROLE_KEYS.contains(&name.as_str());
+            if builtin
+                && (role.kind.is_some()
+                    || role.description.is_some()
+                    || role.skill.is_some()
+                    || role.prompt.is_some()
+                    || role.write_access.is_some()
+                    || role.allow.is_some()
+                    || role.max_turns_per_hour.is_some()
+                    || role.enabled.is_some())
+            {
+                bail!("{file}: custom role fields are forbidden on built-in role {name}");
+            }
+            if let Some(kind) = role.kind {
+                if name.is_empty()
+                    || name.len() > 48
+                    || !name
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    || !name.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                    })
+                    || [
+                        "user", "system", "external", "guide", "schedule", "all", "here", "channel",
+                    ]
+                    .contains(&name.as_str())
+                {
+                    bail!("{file}: invalid or reserved role name {name}");
+                }
+                if kind == RoleKind::Reactive && role.write_access.is_some()
+                    || kind == RoleKind::Specialist && role.max_turns_per_hour.is_some()
+                {
+                    bail!("{file}: invalid kind-specific fields for role {name}");
+                }
+                if role.max_turns_per_hour.is_some_and(|n| n > 1000) {
+                    bail!("{file}: max_turns_per_hour must be in 0..=1000");
+                }
+                for token in role.allow.iter().flatten() {
+                    if ![
+                        "briefing", "builds", "merge", "spawn", "runners", "restart", "timezone",
+                        "*",
+                    ]
+                    .contains(&token.as_str())
+                    {
+                        bail!("{file}: unknown capability {token}");
+                    }
+                }
+                if let Some(skill) = &role.skill {
+                    crate::skills::validate_custom_skill(skill)?;
+                }
+            }
+        }
+
         if self.channels.len() > 64 {
             bail!("{file}: at most 64 channels are allowed");
         }
@@ -2382,8 +2478,41 @@ impl Config {
 
     /// Returns `true` if any canonical Autobuild 2.0 role (including `director`)
     /// resolves to the `"claude"` runner.
+    pub fn custom_role(&self, name: &str) -> Option<&RoleConfig> {
+        self.roles.get(name).filter(|r| r.kind.is_some())
+    }
+
+    pub fn custom_specialist(&self, name: &str) -> Option<&RoleConfig> {
+        self.custom_role(name)
+            .filter(|r| r.kind == Some(RoleKind::Specialist) && r.enabled.unwrap_or(true))
+    }
+
+    pub fn actor_has_capability(&self, actor: &str, capability: &str) -> bool {
+        let (name, slug) = actor
+            .split_once(':')
+            .map_or((actor, None), |(n, s)| (n, Some(s)));
+        self.custom_role(name).is_some_and(|r| {
+            r.enabled.unwrap_or(true)
+                && match r.kind {
+                    Some(RoleKind::Reactive) => slug.is_none(),
+                    Some(RoleKind::Specialist) => {
+                        slug.is_some_and(|s| !s.is_empty() && !s.contains(':'))
+                    }
+                    None => false,
+                }
+                && r.allow
+                    .iter()
+                    .flatten()
+                    .any(|c| c == capability || c == "*")
+        })
+    }
+
     pub fn uses_claude_runner(&self) -> bool {
-        crate::skills::ALL_ROLES
+        self.roles.iter().any(|(name, r)| {
+            r.kind.is_some()
+                && r.enabled.unwrap_or(true)
+                && self.resolve_role(name).runner == "claude"
+        }) || crate::skills::ALL_ROLES
             .iter()
             .any(|&role| self.resolve_role(role).runner == "claude")
             || self
@@ -2968,6 +3097,7 @@ mod tests {
                     runner: Some("claude".to_string()),
                     model: Some("claude-opus-4-5".to_string()),
                     args: Some(vec!["--verbose".to_string()]),
+                    ..Default::default()
                 },
             );
         }
@@ -4443,14 +4573,40 @@ health_check_interval_seconds = 60
                 command: Some("make check".to_string()),
                 commands: vec!["make test".to_string()],
             },
-            roles: BTreeMap::from([(
-                "coder".to_string(),
-                RoleConfig {
-                    runner: Some("agy".to_string()),
-                    model: Some("role-model".to_string()),
-                    args: Some(vec!["--role".to_string()]),
-                },
-            )]),
+            roles: BTreeMap::from([
+                (
+                    "audit".into(),
+                    RoleConfig {
+                        runner: Some("agy".into()),
+                        model: Some("role-model".into()),
+                        args: Some(vec!["--role".into()]),
+                        kind: Some(RoleKind::Reactive),
+                        description: Some("Audit".into()),
+                        skill: Some("audit".into()),
+                        prompt: Some("Inspect".into()),
+                        write_access: None,
+                        allow: Some(vec!["builds".into()]),
+                        max_turns_per_hour: Some(20),
+                        enabled: Some(true),
+                    },
+                ),
+                (
+                    "writer".into(),
+                    RoleConfig {
+                        runner: None,
+                        model: None,
+                        args: None,
+                        kind: Some(RoleKind::Specialist),
+                        description: None,
+                        skill: None,
+                        prompt: Some("Write".into()),
+                        write_access: Some(true),
+                        allow: None,
+                        max_turns_per_hour: None,
+                        enabled: None,
+                    },
+                ),
+            ]),
             channels: BTreeMap::from([(
                 "feedback".into(),
                 ChannelConfig {
@@ -4709,7 +4865,14 @@ runner = "codex"
             .iter()
             .filter(|r| r.layer == KeyLayer::Local)
             .count();
-        assert_eq!(local_leaves.len(), rule_count);
+        assert_eq!(
+            local_leaves
+                .iter()
+                .map(|(p, _)| normalize_schema_path(p))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            rule_count
+        );
         let cfg = load_layers(Some(""), Some(&toml_for_leaves(&local_leaves))).unwrap();
         let exhaustive = exhaustive_config();
         assert_eq!(cfg.director, exhaustive.director);
@@ -4743,7 +4906,7 @@ runner = "codex"
             "director.{mode,runner,model,args,fallback_after_seconds,fallback_cooldown_seconds,health_check_interval_seconds}",
             "director.fallback.{runner,model,args}",
             "ui.tui",
-            "roles.<name>.{runner,model,args}",
+            "roles.<name>.{runner,model,args,kind,description,skill,prompt,write_access,allow,max_turns_per_hour,enabled}",
             "forge.poll_interval_seconds",
             "updates.{check,check_interval_seconds}",
         ] {
@@ -4960,6 +5123,7 @@ enabled = true
                         runner: Some("codex".to_string()),
                         model: None,
                         args: None,
+                        ..Default::default()
                     },
                 );
             }

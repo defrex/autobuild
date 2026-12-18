@@ -33,6 +33,13 @@ fn configured_runners(config: &Config) -> Vec<(String, String)> {
         .iter()
         .map(|role| (role.to_string(), config.resolve_role(role).runner))
         .collect();
+    out.extend(
+        config
+            .roles
+            .iter()
+            .filter(|(_, r)| r.kind.is_some() && r.enabled.unwrap_or(true))
+            .map(|(name, _)| (name.clone(), config.resolve_role(name).runner)),
+    );
     if let Some(fb) = &config.director.fallback {
         out.push(("director.fallback".to_string(), fb.runner.clone()));
     }

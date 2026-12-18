@@ -405,3 +405,46 @@ TUI. Config changes hot-reload. Omitting `responder` makes a channel mention-onl
 lists and leaves its messages and pinned summary as read-only history. Re-enabling
 it restores the same channel. Use `ab channel list --all` and `ab msg read <name>`
 to inspect archived history.
+
+### Custom roles
+
+Product: declare custom roles alongside built-ins. Runner, model and args inherit
+field by field from `roles.default`.
+
+```toml
+[roles.security-reviewer]
+kind = "specialist"
+description = "Reviews security boundaries"
+skill = "security-reviewer"
+write_access = false
+# prompt = "Additional instructions"
+# allow = ["spawn"]
+# enabled = true
+```
+
+Names use lowercase ASCII letters, digits, underscores or hyphens, begin with a
+letter or digit, and contain at most 48 characters. At most 64 custom roles are
+allowed; built-in names and reserved actor handles cannot be custom roles.
+Custom fields are forbidden on built-in roles.
+
+Omitting both skill and prompt selects `<skills_dir>/<name>/SKILL.md`.
+The selected directory is `.agents/skills` for shared setup or
+`.autobuild/skills` for personal setup. Bare skill names cannot start with
+`ab-`. A skill containing a slash is a repository-relative file path;
+parent traversal and symlink escapes are rejected. A nonblank inline prompt
+can stand alone or append to a readable skill. Enabled roles require at least
+one usable source.
+
+Specialists default to read-only; `write_access = true` acquires the build
+write lease and worktree lock. Disabled specialists cannot be spawned.
+Queued jobs retain their admitted write access across config reloads;
+removed or disabled roles fail at launch, while running turns drain normally.
+
+`allow` defaults to an empty array. Tokens are `briefing`, `builds`,
+`merge`, `spawn`, `runners`, `restart`, `timezone`, or `*`.
+Each grants the corresponding gated commands. Writer specialists can update
+only their own build's PR linkage without a builds grant.
+
+`kind = "reactive"` definitions are accepted for future use, with reactive-only
+`max_turns_per_hour` (default 20, range 0–1000). Reactive dispatch, mention
+routing and circuit breakers are deferred. `write_access` is specialist-only.

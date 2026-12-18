@@ -3036,3 +3036,64 @@ fn sigterm_to_ab_up_tears_down_turn_groups_and_requeues_lead_turn() {
 fn shared_layout(root: &std::path::Path) -> autobuild::config::Layout {
     autobuild::config::Layout::new(root.to_path_buf(), autobuild::config::LayoutKind::Shared)
 }
+
+#[test]
+fn custom_specialists_launch_and_reject_removed_sources_terminally() {
+    for writer in [false, true] {
+        let tmp = init_temp_repo("main-v2");
+        let root = tmp.path().to_path_buf();
+        write_config(
+            &root,
+            &format!(
+                "{BASE_CONFIG}\n[roles.audit]\nkind='specialist'\nprompt='Audit'\nwrite_access={writer}\n"
+            ),
+        );
+        let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
+        user.init(false).unwrap();
+        let t = user
+            .ticket_create("Custom audit", "Spec", "ready", None)
+            .unwrap();
+        let b = user.build_start(&t.id, Some("audit"), None).unwrap();
+        let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+        wait_until_idle(&mut sup, 60);
+        let job = user
+            .spawn_specialist("audit", "inspect", None, Some(&b.slug), false)
+            .unwrap();
+        assert_eq!(job.write_access, writer);
+        assert!(
+            user.spawn_specialist("audit", "duplicate", None, Some(&b.slug), false)
+                .is_err()
+        );
+        user.runner_build_override(
+            &b.slug,
+            "audit",
+            Some("sh:cat >/dev/null"),
+            None,
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        wait_until_idle(&mut sup, 60);
+        let board = open_board(&root);
+        let done = board.list_specialist_jobs(Some(&b.id), None).unwrap();
+        assert_eq!(
+            done.iter().find(|j| j.id == job.id).unwrap().status,
+            "completed"
+        );
+        assert!(turn_rows(&board).iter().any(|r| r.0 == "audit:audit"));
+        drop(board);
+        let job = user
+            .spawn_specialist("audit", "inspect again", None, Some(&b.slug), false)
+            .unwrap();
+        sup.config.roles.get_mut("audit").unwrap().enabled = Some(false);
+        wait_until_idle(&mut sup, 60);
+        let done = open_board(&root)
+            .list_specialist_jobs(Some(&b.id), None)
+            .unwrap();
+        assert_eq!(
+            done.iter().find(|j| j.id == job.id).unwrap().status,
+            "failed"
+        );
+    }
+}

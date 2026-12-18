@@ -2146,7 +2146,32 @@ pub fn compose_specialist_prompt(
     pinned_summary: Option<&str>,
     recent_messages: &[Message],
 ) -> Result<String> {
-    let skill = skills::load_skill(layout, &job.role)?;
+    compose_specialist_prompt_config(
+        layout,
+        build,
+        job,
+        pinned_summary,
+        recent_messages,
+        &crate::config::Config::default(),
+    )
+}
+
+pub fn compose_specialist_prompt_config(
+    layout: &Layout,
+    build: &Build,
+    job: &SpecialistJob,
+    pinned_summary: Option<&str>,
+    recent_messages: &[Message],
+    config: &crate::config::Config,
+) -> Result<String> {
+    let skill = if skills::is_valid_specialist(&job.role) {
+        skills::load_skill(layout, &job.role)?
+    } else {
+        let role = config
+            .custom_specialist(&job.role)
+            .with_context(|| format!("custom specialist {} removed or disabled", job.role))?;
+        skills::load_custom_skill(layout, &job.role, role)?
+    };
     let setup_section = format_setup_section(layout);
     let ch = build_channel_id(&build.slug);
     let thread_hint = job
@@ -5899,4 +5924,28 @@ echo "OK:${{#p_arg}}"
             "{director}"
         );
     }
+}
+
+/// Sorted discovery shared by fresh and resumed Build Lead turns.
+pub fn custom_specialists_section(config: &crate::config::Config) -> String {
+    let mut section = String::new();
+    for (name, role) in &config.roles {
+        if config.custom_specialist(name).is_none() {
+            continue;
+        }
+        if section.is_empty() {
+            section.push_str("## Custom Specialists\n");
+        }
+        section.push_str(&format!(
+            "- {} ({}): {}\n",
+            name,
+            if role.write_access.unwrap_or(false) {
+                "write-access"
+            } else {
+                "read-only"
+            },
+            role.description.as_deref().unwrap_or("")
+        ));
+    }
+    section
 }

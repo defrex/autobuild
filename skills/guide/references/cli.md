@@ -243,3 +243,14 @@ retained custom channels disabled or removed from configuration; finished build
 channels remain excluded. JSON entries include channel identity, durable metadata,
 `description`, `responder`, `enabled` and `archived`. `ab status --json` includes
 `custom_channels` when any channels are configured, including disabled entries.
+
+### Custom role discovery
+
+`ab role list [--json]` lists configured custom roles, including disabled and
+reactive definitions, in name order. Entries include kind, enabled status,
+inherited runner/model, skill path, inline prompt presence, write access and
+capabilities. Listing does not open source files.
+
+`ab spawn <custom-specialist> --prompt "..."` supports the same per-spawn
+runner flags and interrupted continuation options as built-in specialists.
+Custom specialists also support repository and per-build runner overrides.

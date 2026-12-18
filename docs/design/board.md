@@ -339,3 +339,8 @@ owns descriptions, responders and enabled state; SQLite owns identity and histor
 Archived custom channels reject Service posts and pinned-summary changes, while
 reads remain available. `channel list --all` includes retained custom history,
 not finished build channels. Disabled channels without history are not provisioned.
+
+ADR 024 custom specialists use the existing specialist job lifecycle without a
+schema registry of role names. Running-job membership suppresses their mid-turn
+Lead wakes; terminal completion uses the existing coalesced specialist_done wake.
+Custom reactive routing and schedules remain deferred.

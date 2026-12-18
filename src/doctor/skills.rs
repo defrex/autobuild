@@ -46,6 +46,36 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
     let live_rel = tree.live_rel();
     let live = tree.live_dir();
     let mut checks = Vec::new();
+    if let Some(config) = &ctx.config {
+        for (name, role) in &config.roles {
+            if role.kind.is_some() && role.enabled.unwrap_or(true) {
+                if let Ok(Some(path)) = crate::skills::custom_skill_path(&layout, name, role)
+                    && let Err(err) = fs::read_to_string(&path)
+                {
+                    checks.push(Check::new(
+                        CAT,
+                        format!("skills.custom.{name}.file"),
+                        Status::Warn,
+                        format!("{}: {err}", path.display()),
+                    ));
+                }
+                let result = crate::skills::load_custom_skill(&layout, name, role);
+                checks.push(Check::new(
+                    CAT,
+                    format!("skills.custom.{name}"),
+                    if result.is_ok() {
+                        Status::Ok
+                    } else {
+                        Status::Error
+                    },
+                    match result {
+                        Ok(_) => format!("custom role {name} source readable"),
+                        Err(e) => e.to_string(),
+                    },
+                ));
+            }
+        }
+    }
     let dist = SkillDistribution::embedded();
 
     // 1. Installation.
