@@ -1611,6 +1611,40 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             emit_config_warnings(&svc.layout, cli_json);
             let res = svc.status(all)?;
             if !cli_json {
+                let reactive: Vec<_> = res
+                    .custom_roles
+                    .iter()
+                    .filter(|r| r["kind"] == "reactive")
+                    .collect();
+                if !reactive.is_empty() {
+                    println!("Reactive roles:");
+                    for r in reactive {
+                        let channels: Vec<&str> = r["responder_for"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|c| c.as_str()).collect())
+                            .unwrap_or_default();
+                        let state = if r["paused"] == true {
+                            format!(
+                                "PAUSED ({}; run `ab role resume {}`)",
+                                r["circuit_breaker"]["reason"].as_str().unwrap_or("paused"),
+                                r["name"].as_str().unwrap_or_default()
+                            )
+                        } else if r["enabled"] == true {
+                            "active".to_string()
+                        } else {
+                            "disabled".to_string()
+                        };
+                        println!(
+                            "  {} [{state}] responder_for={}",
+                            r["name"].as_str().unwrap_or_default(),
+                            if channels.is_empty() {
+                                "—".to_string()
+                            } else {
+                                channels.join(",")
+                            }
+                        );
+                    }
+                }
                 if !res.schedules.is_empty() {
                     println!("Schedules:");
                     for s in &res.schedules {

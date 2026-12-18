@@ -597,21 +597,22 @@ pub enum BuildCmd {
         #[arg(long)]
         add: i64,
     },
-    /// Resolve held (unverifiable) orphaned turns of a build, or the Director's, as assumed dead
-    /// (Director / User). Refuses (exit 3) if any held turn has a verified live process.
+    /// Resolve held (unverifiable) orphaned turns of a build, the Director's, or a reactive custom
+    /// role's, as assumed dead (Director / User). Refuses (exit 3) if any held turn has a verified
+    /// live process.
     #[command(group(
         clap::ArgGroup::new("reconcile_target")
             .required(true)
             .multiple(false)
-            .args(["slug", "director"])
+            .args(["slug", "director", "role"])
     ))]
     Reconcile {
         slug: Option<String>,
         /// Target the held reactive Director turn instead of a build
-        #[arg(long, conflicts_with_all = ["slug", "role"])]
+        #[arg(long)]
         director: bool,
         /// Target a reactive custom role's held turn instead of a build
-        #[arg(long, value_name = "NAME", conflicts_with = "slug")]
+        #[arg(long, value_name = "NAME")]
         role: Option<String>,
         /// Required: declare the held turns dead (there is no bare form)
         #[arg(long, required = true)]
@@ -1073,6 +1074,27 @@ mod tests {
                 non_tty_fallback_notice: None,
             }
         );
+    }
+
+    #[test]
+    fn build_reconcile_takes_exactly_one_target() {
+        let base = ["ab", "build", "reconcile"];
+        let tail = ["--assume-dead", "--reason", "gone"];
+        let parse = |target: &[&str]| {
+            let args: Vec<&str> = base.iter().chain(target).chain(&tail).copied().collect();
+            parse_cli(&args)
+        };
+        for ok in [&["held"][..], &["--director"], &["--role", "feedback"]] {
+            assert!(parse(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            &[][..],
+            &["held", "--director"],
+            &["held", "--role", "feedback"],
+            &["--director", "--role", "feedback"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
