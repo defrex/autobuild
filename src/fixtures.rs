@@ -2369,14 +2369,24 @@ fn populate_custom_reactive_role(
         "The Gantt bars are hard to read on a light terminal theme.",
         &[],
     )?;
-    let reply = board.post_message(
+    board.post_message(
         "user-feedback",
         None,
         "feedback",
         "Thanks! Grouped with the theming request and noted it in the pinned summary.",
         &[],
     )?;
-    board.set_cursor("user", "user-feedback", reply.id)?;
+    // A newer user report the live `feedback` turn has claimed, so `#user-feedback` shows
+    // `● feedback is replying…` like the real Board (custom channels are outside the reply
+    // simulator, which never settles this wake).
+    let follow_up = board.post_message(
+        "user-feedback",
+        None,
+        "user",
+        "Same here, and the selected row is hard to spot too.",
+        &[],
+    )?;
+    board.set_cursor("user", "user-feedback", follow_up.id)?;
 
     let rel = turn_transcript_rel_path(FEEDBACK_LIVE_TURN_ID);
     write_v2_transcript(
@@ -2399,6 +2409,16 @@ fn populate_custom_reactive_role(
         "agy",
         Some("gemini-2.5-pro"),
         Some(&rel),
+    )?;
+    let wake = board.enqueue_wake(
+        "feedback",
+        "user_message",
+        Some("user-feedback"),
+        Some(follow_up.id),
+    )?;
+    board.conn().execute(
+        "UPDATE wakes SET status = 'running', claimed_by_turn_id = ?1 WHERE id = ?2",
+        params![FEEDBACK_LIVE_TURN_ID, wake.id],
     )?;
     Ok(())
 }
@@ -2838,6 +2858,14 @@ mod tests {
             active_runs
                 .iter()
                 .any(|t| t.actor == "feedback" && t.build_id.is_none())
+        );
+        // The live `feedback` turn holds the claimed `#user-feedback` wake (reply indicator).
+        let feedback_wakes = board.list_active_wakes("feedback").unwrap();
+        assert!(
+            feedback_wakes.iter().any(|w| w.status == "running"
+                && w.channel_id.as_deref() == Some("user-feedback")
+                && w.claimed_by_turn_id.as_deref() == Some(FEEDBACK_LIVE_TURN_ID)),
+            "{feedback_wakes:?}"
         );
         let active = &active_runs[0];
         assert_eq!(active.id, "trn_fix_coding_live");

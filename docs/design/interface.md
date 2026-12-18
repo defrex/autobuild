@@ -266,4 +266,5 @@ reactive custom role turns appear in the Channels sidebar `AGENTS` list as live
 `@<role>` transcript streams. Standalone UI provisions enabled channels and refreshes
 on config-only changes (including role enable/disable); disabled selected custom
 channels are removed before finished-build selection stickiness is applied. The
-showcase fixture includes `#user-feedback` answered by a live `@feedback` turn.
+showcase fixture includes `#user-feedback` with a live `@feedback` turn replying to
+its newest report (`● feedback is replying…`).
