@@ -631,12 +631,16 @@ fn resumed_director_prompt(set_override: bool) -> String {
 #[test]
 fn resumed_director_turn_lists_active_runner_overrides_only_when_present() {
     let without = resumed_director_prompt(false);
-    assert!(!without.contains("## Active Runner Overrides"), "{without}");
+    // The heading line, not the skill text that mentions it.
+    assert!(
+        !without.contains("\n## Active Runner Overrides\n"),
+        "{without}"
+    );
 
     let with = resumed_director_prompt(true);
     assert!(
         with.contains(
-            "## Active Runner Overrides\n- repo coder → codex (model gpt-x) by director, expires in "
+            "\n## Active Runner Overrides\n- repo coder → codex (model gpt-x) by director, expires in "
         ),
         "{with}"
     );

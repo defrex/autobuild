@@ -3556,7 +3556,8 @@ fn fresh_reactive_director_prompt_lists_active_runner_overrides_only_when_presen
     );
     let before = director_turns(&open_board(&root));
     let first = prompt_for(before.last().unwrap());
-    assert!(!first.contains("## Active Runner Overrides"), "{first}");
+    // The heading line, not the skill text that mentions it.
+    assert!(!first.contains("\n## Active Runner Overrides\n"), "{first}");
 
     let t = user.ticket_create("T", "S", "ready", None).unwrap();
     user.build_start(&t.id, Some("ovb"), None).unwrap();
@@ -3612,7 +3613,7 @@ fn fresh_reactive_director_prompt_lists_active_runner_overrides_only_when_presen
         .expect("a prompt carrying the second message");
     assert!(
         second.contains(
-            "## Active Runner Overrides\n- repo coder → sh:cat >/dev/null by user, expires in "
+            "\n## Active Runner Overrides\n- repo coder → sh:cat >/dev/null by user, expires in "
         ),
         "{second}"
     );
