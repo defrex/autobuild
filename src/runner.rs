@@ -2477,6 +2477,11 @@ fn truncate_tail(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod lifecycle_tests;
 
+pub mod direct_messages;
+pub use direct_messages::{
+    DmPromptContext, direct_messages_refresh_section, format_direct_messages_section,
+};
+
 pub mod custom_role;
 pub use custom_role::{
     CustomRolePromptInput, ResponderChannelContext, compose_custom_role_prompt,

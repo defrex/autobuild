@@ -108,7 +108,12 @@ impl Supervisor {
             let resume_ctx = self.resume_context(&runner_cfg, &self.repo_root);
             let resume_plan =
                 crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?.ok();
-            let cross = board.cross_channel_wake_messages(&claimed, &target, &covered)?;
+            let dm = DmTurnRead::load(board, &target)?;
+            let cross = board.cross_channel_wake_messages(
+                &claimed,
+                &target,
+                &cross_excluding_dm(&covered, dm.as_ref()),
+            )?;
 
             let mut unread_blocks = Vec::new();
             let mut fresh_delivery = PromptDelivery::new();
@@ -135,6 +140,15 @@ impl Supervisor {
                 }
             }
             fresh_delivery.add_cross(cross.iter().map(|m| m.id));
+            let dm_fresh_section = dm
+                .as_ref()
+                .map(|dm| dm.fresh_section(&mut fresh_delivery, &self.repo_root));
+            if let (Some(dm), Some(plan), Some(delivery)) =
+                (&dm, &resume_plan, resume_delivery.as_mut())
+            {
+                deltas.push(dm.resume_delta(board, &target, &plan.prev_delivery, delivery)?);
+            }
+            let dm_refresh_section = dm.as_ref().map(DmTurnRead::refresh_section);
 
             let mut fresh_prompt = compose_custom_role_prompt(&CustomRolePromptInput {
                 layout: &self.prompt_layout()?,
@@ -147,6 +161,9 @@ impl Supervisor {
                 display_timezone: &display_tz_section,
             })?;
             fresh_prompt.push_str(&fresh_notices);
+            if let Some(section) = &dm_fresh_section {
+                push_prompt_section(&mut fresh_prompt, section);
+            }
             Ok::<_, anyhow::Error>((
                 runner_cfg,
                 resume_ctx,
@@ -156,6 +173,7 @@ impl Supervisor {
                 cross,
                 fresh_prompt,
                 fresh_delivery,
+                dm_refresh_section,
             ))
         })();
         let (
@@ -167,6 +185,7 @@ impl Supervisor {
             cross,
             fresh_prompt,
             fresh_delivery,
+            dm_refresh_section,
         ) = match composed {
             Ok(v) => v,
             Err(err) => {
@@ -206,6 +225,9 @@ impl Supervisor {
                     &display_tz_section,
                 ) {
                     push_prompt_section(&mut prompt, &section);
+                }
+                if let Some(section) = &dm_refresh_section {
+                    push_prompt_section(&mut prompt, section);
                 }
                 Some((prompt, delivery, plan))
             }

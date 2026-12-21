@@ -2173,7 +2173,12 @@ impl Supervisor {
 
         let ch = build_channel_id(slug);
         let cursor = board.get_cursor(&target, &ch)?;
-        let cross_channel_msgs = board.cross_channel_wake_messages(&claimed, &target, &[&ch])?;
+        let dm = DmTurnRead::load(board, &target)?;
+        let cross_channel_msgs = board.cross_channel_wake_messages(
+            &claimed,
+            &target,
+            &cross_excluding_dm(&[&ch], dm.as_ref()),
+        )?;
         let config_runner = self.config.resolve_role("lead");
         let runner_target = RunnerTarget::build("lead", &build.id, None);
         let runner_cfg = board
@@ -2193,6 +2198,10 @@ impl Supervisor {
         let channel = board.get_channel(&ch)?;
         let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
         let forge_ctx = crate::forge::prompt_context(&self.config);
+        let mut fresh_delivery = PromptDelivery::new();
+        let dm_fresh_section = dm
+            .as_ref()
+            .map(|dm| dm.fresh_section(&mut fresh_delivery, &self.repo_root));
         let fresh_composed = self
             .prompt_layout()
             .and_then(|layout| {
@@ -2213,9 +2222,11 @@ impl Supervisor {
                     &crate::runner::custom_specialists_section(&self.config),
                 );
                 p.push_str(&more_unread_notice(&ch, last_seen, fresh_more));
+                if let Some(section) = &dm_fresh_section {
+                    push_prompt_section(&mut p, section);
+                }
                 p
             });
-        let mut fresh_delivery = PromptDelivery::new();
         fresh_delivery.set_through(&ch, last_seen);
         fresh_delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
 
@@ -2225,6 +2236,15 @@ impl Supervisor {
                 let read = crate::resume::read_channel(board, &target, &ch, since)?;
                 let mut delivery = plan.prev_delivery.clone();
                 delivery.set_through(&ch, read.through);
+                let mut deltas = vec![read.delta];
+                if let Some(dm) = &dm {
+                    deltas.push(dm.resume_delta(
+                        board,
+                        &target,
+                        &plan.prev_delivery,
+                        &mut delivery,
+                    )?);
+                }
                 let (already, new_cross): (Vec<_>, Vec<_>) = cross_channel_msgs
                     .iter()
                     .cloned()
@@ -2239,7 +2259,7 @@ impl Supervisor {
                         ended_at: plan.candidate.ended_at.as_deref(),
                         new_turn_id: &turn_id,
                         updated_assignment: None,
-                        deltas: &[read.delta],
+                        deltas: &deltas,
                         cross_new: &new_cross,
                         cross_already_delivered: &already_ids,
                     });
@@ -2248,6 +2268,9 @@ impl Supervisor {
                     &crate::runner::custom_specialists_section(&self.config),
                 );
                 push_prompt_section(&mut prompt, &format_pending_timers_section(&pending_timers));
+                if let Some(dm) = &dm {
+                    push_prompt_section(&mut prompt, &dm.refresh_section());
+                }
                 Some((prompt, delivery, plan))
             }
             Err(_) => None,
@@ -2469,8 +2492,12 @@ impl Supervisor {
         let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?.ok();
         let turn_id = new_turn_id();
         let transcript_rel = turn_transcript_rel_path(&turn_id);
-        let cross_channel_msgs =
-            board.cross_channel_wake_messages(&claimed, &target, REPO_CHANNELS)?;
+        let dm = DmTurnRead::load(board, &target)?;
+        let cross_channel_msgs = board.cross_channel_wake_messages(
+            &claimed,
+            &target,
+            &cross_excluding_dm(REPO_CHANNELS, dm.as_ref()),
+        )?;
 
         // Both prompts are composed before the launch tx; the tx re-validates the resume
         // candidate and picks one.
@@ -2497,6 +2524,14 @@ impl Supervisor {
                 delivery.set_through(ch, read.through);
                 deltas.push(read.delta);
             }
+        }
+        let dm_fresh_section = dm
+            .as_ref()
+            .map(|dm| dm.fresh_section(&mut fresh_delivery, &self.repo_root));
+        if let (Some(dm), Some(plan), Some(delivery)) =
+            (&dm, &resume_plan, resume_delivery.as_mut())
+        {
+            deltas.push(dm.resume_delta(board, &target, &plan.prev_delivery, delivery)?);
         }
 
         let resume_variant = match (resume_plan, resume_delivery) {
@@ -2531,6 +2566,9 @@ impl Supervisor {
                     &mut prompt,
                     &crate::runner::custom_channels_and_roles_section(&self.config),
                 );
+                if let Some(dm) = &dm {
+                    push_prompt_section(&mut prompt, &dm.refresh_section());
+                }
                 Some((prompt, delivery, plan))
             }
             _ => None,
@@ -2578,6 +2616,9 @@ impl Supervisor {
                 &crate::runner::custom_channels_and_roles_section(&self.config),
             );
             prompt.push_str(&fresh_notices);
+            if let Some(section) = &dm_fresh_section {
+                push_prompt_section(&mut prompt, section);
+            }
             Ok::<_, anyhow::Error>(prompt)
         })();
         fresh_delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
@@ -3341,6 +3382,79 @@ pub(crate) fn pending_prompt_timers(board: &Board, target: &str) -> Result<Vec<T
         .filter(|e| e.kind == TimerKind::Scheduled)
         .map(|e| e.timer)
         .collect())
+}
+
+/// A DM peer's DM read for one turn (ADR 025 §5): the DM channel, the peer's cursor on it and
+/// the bounded fresh read. DM messages are delivered only through the `## Direct Messages`
+/// section (fresh) or a `### #dm-…` delta (resumed), never as unread or cross-channel messages.
+struct DmTurnRead {
+    channel: crate::board::Channel,
+    cursor: i64,
+    fresh: crate::resume::ChannelRead,
+}
+
+impl DmTurnRead {
+    /// `None` until the user has opened a DM with `target`.
+    fn load(board: &Board, target: &str) -> Result<Option<Self>> {
+        let Some(channel) = board.dm_channel_for_peer(target)? else {
+            return Ok(None);
+        };
+        let cursor = board.get_cursor(target, &channel.id)?;
+        let fresh = crate::resume::read_channel(board, target, &channel.id, cursor)?;
+        Ok(Some(Self {
+            channel,
+            cursor,
+            fresh,
+        }))
+    }
+
+    fn id(&self) -> &str {
+        &self.channel.id
+    }
+
+    fn prompt_context(&self) -> crate::runner::DmPromptContext<'_> {
+        crate::runner::DmPromptContext {
+            channel_id: &self.channel.id,
+            pinned_summary: self.channel.pinned_summary.as_deref(),
+            unread: &self.fresh.delta.messages,
+            through: self.fresh.through,
+            more_unread: self.fresh.delta.more_unread,
+        }
+    }
+
+    /// Records the fresh read in `delivery` and returns the fresh-prompt section.
+    fn fresh_section(&self, delivery: &mut PromptDelivery, repo_root: &Path) -> String {
+        delivery.set_through(self.id(), self.fresh.through);
+        crate::runner::format_direct_messages_section(&self.prompt_context(), repo_root)
+    }
+
+    /// Reads the DM delta a resumed turn has not seen yet and records it in `delivery`.
+    fn resume_delta(
+        &self,
+        board: &Board,
+        target: &str,
+        prev: &PromptDelivery,
+        delivery: &mut PromptDelivery,
+    ) -> Result<crate::resume::ChannelDelta> {
+        let since = crate::resume::delta_since(self.cursor, prev, self.id());
+        let read = crate::resume::read_channel(board, target, self.id(), since)?;
+        delivery.set_through(self.id(), read.through);
+        Ok(read.delta)
+    }
+
+    /// The continuation-prompt section (guidance and pinned summary, no messages).
+    fn refresh_section(&self) -> String {
+        crate::runner::direct_messages_refresh_section(&self.prompt_context())
+    }
+}
+
+/// `covered` plus the peer's DM, for `cross_channel_wake_messages` exclusion only.
+fn cross_excluding_dm<'a>(covered: &[&'a str], dm: Option<&'a DmTurnRead>) -> Vec<&'a str> {
+    let mut out = covered.to_vec();
+    if let Some(dm) = dm {
+        out.push(dm.id());
+    }
+    out
 }
 
 /// Appends a prompt `section` (no-op when empty) to a continuation prompt on its own lines.

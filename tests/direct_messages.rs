@@ -4,13 +4,20 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use autobuild::board::Board;
-use autobuild::config::board_db_path;
+use autobuild::config::{Config, board_db_path};
+use autobuild::runner::CancelReason;
 use autobuild::service::Service;
+use autobuild::supervisor::Supervisor;
 use tempfile::TempDir;
 
 mod support;
+
+const WAIT: Duration = Duration::from_secs(60);
 
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -42,7 +49,7 @@ fn board(root: &Path) -> Board {
 
 fn base_config(runner: &str, extra: &str) -> String {
     format!(
-        "base_branch = \"main\"\n\n[runtime]\nmax_concurrent_turns = 1\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"sh:cat >/dev/null\"\n\n[roles.director]\nrunner = \"{runner}\"\n\n[roles.lead]\nrunner = \"{runner}\"\n\n[channels.user-feedback]\ndescription = \"Feedback inbox\"\nresponder = \"feedback\"\n\n[roles.feedback]\nkind = \"reactive\"\nprompt = \"You triage feedback.\"\nrunner = \"{runner}\"\n{extra}"
+        "base_branch = \"main\"\n\n[director]\nmode = \"reactive\"\nhealth_check_interval_seconds = 0\nrunner = \"{runner}\"\n\n[runtime]\nmax_concurrent_turns = 1\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"sh:cat >/dev/null\"\n\n[roles.lead]\nrunner = \"{runner}\"\n\n[channels.user-feedback]\ndescription = \"Feedback inbox\"\nresponder = \"feedback\"\n\n[roles.feedback]\nkind = \"reactive\"\nprompt = \"You triage feedback.\"\nrunner = \"{runner}\"\n{extra}"
     )
 }
 
@@ -248,4 +255,379 @@ fn pin_summary_on_a_dm_is_user_and_peer_only() {
             .as_deref(),
         Some("user notes")
     );
+}
+
+// --- Dispatch (fake runners) ---------------------------------------------------------------
+
+fn wait_until(desc: &str, mut pred: impl FnMut() -> bool) {
+    let t0 = Instant::now();
+    while !pred() {
+        assert!(t0.elapsed() < WAIT, "timed out waiting for {desc}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_idle(sup: &mut Supervisor) {
+    let mut streak = 0;
+    for _ in 0..1000 {
+        if sup.tick_once().unwrap() == 0 && sup.active_count() == 0 {
+            streak += 1;
+            if streak >= 3 {
+                return;
+            }
+        } else {
+            streak = 0;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    panic!("supervisor never became idle");
+}
+
+fn count(root: &Path, sql: &str) -> i64 {
+    board(root).conn().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// Every recorded prompt (one file per turn) that contains `needle`.
+fn prompts_with(side: &Path, needle: &str) -> Vec<String> {
+    let mut out: Vec<(std::time::SystemTime, String)> = fs::read_dir(side)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "prompt"))
+        .filter_map(|e| {
+            let body = fs::read_to_string(e.path()).ok()?;
+            let t = e.metadata().ok()?.modified().ok()?;
+            body.contains(needle).then_some((t, body))
+        })
+        .collect();
+    out.sort_by_key(|(t, _)| *t);
+    out.into_iter().map(|(_, b)| b).collect()
+}
+
+/// A runner that records its prompt and, when the prompt carries unread messages from its own
+/// DM, replies there with the real `ab msg post` as the peer.
+fn replying_runner(side: &Path) -> PathBuf {
+    let d = side.display();
+    let bin = env!("CARGO_BIN_EXE_ab");
+    let script = side.join("fake-peer.sh");
+    support::write_exec(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             p={d}/$AB_TURN_ID.prompt\n\
+             cat > $p.tmp && mv $p.tmp $p\n\
+             dm=dm-$(printf %s \"$AB_ACTOR\" | tr : -)\n\
+             if grep -q \"^### #$dm\\$\" $p; then\n\
+               \"{bin}\" msg post \"$dm\" \"reply from $AB_ACTOR\" >/dev/null || exit 3\n\
+             fi\n"
+        ),
+    );
+    script
+}
+
+/// A runner that records its prompt, then blocks until `release-<turn>` exists.
+fn blocking_runner(side: &Path) -> PathBuf {
+    let d = side.display();
+    let script = side.join("fake-block.sh");
+    support::write_exec(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 143' TERM\n\
+             p={d}/$AB_TURN_ID.prompt\n\
+             cat > $p.tmp && mv $p.tmp $p\n\
+             echo \"$AB_TURN_ID\" > {d}/running.tmp && mv {d}/running.tmp {d}/running\n\
+             while [ ! -e {d}/release-$AB_TURN_ID ]; do sleep 0.05; done\n"
+        ),
+    );
+    script
+}
+
+fn assert_reply_landed_without_wakes(root: &Path, dm: &str, peer: &str) {
+    let b = board(root);
+    let msgs = b.read_recent_messages(Some(dm), None, 50).unwrap();
+    let reply = msgs
+        .iter()
+        .find(|m| m.author == peer)
+        .unwrap_or_else(|| panic!("no reply from {peer} in #{dm}: {msgs:?}"));
+    assert_eq!(reply.body, format!("reply from {peer}"));
+    assert!(
+        b.list_pending_wakes(None)
+            .unwrap()
+            .iter()
+            .all(|w| w.message_id != Some(reply.id)),
+        "a peer reply wakes nobody"
+    );
+}
+
+#[test]
+fn director_dm_wakes_the_director_who_replies_in_the_dm() {
+    let side = TempDir::new().unwrap();
+    let script = replying_runner(side.path());
+    let (_repo, root) = setup(&format!("cmd:{}", script.display()), "");
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    wait_idle(&mut sup);
+    let user = svc(&root, "user");
+    user.dm_open("director").unwrap();
+    user.msg_post("general", "general chatter", None, &[])
+        .unwrap();
+    user.msg_post("dm-director", "dm body alpha @director", None, &[])
+        .unwrap();
+    wait_idle(&mut sup);
+
+    let prompts = prompts_with(side.path(), "dm body alpha");
+    assert_eq!(prompts.len(), 1, "one turn delivers the DM");
+    let prompt = &prompts[0];
+    for needle in [
+        "## Direct Messages\n",
+        "ab msg post dm-director \"...\"",
+        "### #dm-director\n",
+        "general chatter",
+    ] {
+        assert!(prompt.contains(needle), "missing {needle:?}:\n{prompt}");
+    }
+    assert_eq!(prompt.matches("dm body alpha").count(), 1, "{prompt}");
+    let dm_at = prompt.find("## Direct Messages").unwrap();
+    assert!(prompt.find("dm body alpha").unwrap() > dm_at, "{prompt}");
+    assert!(!prompt.contains("## Cross-Channel Mentions"), "{prompt}");
+    assert_reply_landed_without_wakes(&root, "dm-director", "director");
+    assert!(
+        board(&root).get_cursor("director", "dm-director").unwrap() > 0,
+        "the delivered DM advances the Director's cursor"
+    );
+}
+
+#[test]
+fn reactive_role_dm_is_delivered_once_beside_its_responder_channel() {
+    let side = TempDir::new().unwrap();
+    let script = replying_runner(side.path());
+    let (_repo, root) = setup(&format!("cmd:{}", script.display()), "");
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    wait_idle(&mut sup);
+    let user = svc(&root, "user");
+    user.dm_open("feedback").unwrap();
+    user.msg_post("user-feedback", "channel body", None, &[])
+        .unwrap();
+    user.msg_post("dm-feedback", "dm body beta", None, &[])
+        .unwrap();
+    wait_idle(&mut sup);
+
+    let prompts = prompts_with(side.path(), "dm body beta");
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0];
+    assert!(prompt.contains("You triage feedback."), "{prompt}");
+    assert!(prompt.contains("channel body"), "{prompt}");
+    assert!(prompt.contains("## Direct Messages\n"), "{prompt}");
+    assert!(prompt.contains("ab msg post dm-feedback"), "{prompt}");
+    assert_eq!(prompt.matches("dm body beta").count(), 1, "{prompt}");
+    let unread = prompt.split("## Unread Messages").nth(1).unwrap();
+    let unread = unread.split("## Direct Messages").next().unwrap();
+    assert!(!unread.contains("dm body beta"), "{prompt}");
+    assert_reply_landed_without_wakes(&root, "dm-feedback", "feedback");
+}
+
+#[test]
+fn active_lead_dm_carries_both_the_dm_and_its_build_channel() {
+    let side = TempDir::new().unwrap();
+    let script = replying_runner(side.path());
+    let (_repo, root) = setup(&format!("cmd:{}", script.display()), "");
+    let director = svc(&root, "director");
+    let ticket = director
+        .ticket_create("DM lead", "Talk to the Lead", "ready", None)
+        .unwrap();
+    director.build_start(&ticket.id, Some("dmx"), None).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    wait_idle(&mut sup);
+    let user = svc(&root, "user");
+    assert_eq!(user.dm_open("lead:dmx").unwrap().id, "dm-lead-dmx");
+    user.msg_post("dm-lead-dmx", "dm body gamma", None, &[])
+        .unwrap();
+    wait_idle(&mut sup);
+
+    let prompts = prompts_with(side.path(), "dm body gamma");
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0];
+    assert!(prompt.contains("## Direct Messages\n"), "{prompt}");
+    assert!(prompt.contains("ab msg post dm-lead-dmx"), "{prompt}");
+    assert!(prompt.contains("build-dmx"), "{prompt}");
+    assert_eq!(prompt.matches("dm body gamma").count(), 1, "{prompt}");
+    assert_reply_landed_without_wakes(&root, "dm-lead-dmx", "lead:dmx");
+}
+
+#[test]
+fn dm_overflow_points_at_msg_read_exactly_once() {
+    let side = TempDir::new().unwrap();
+    let script = replying_runner(side.path());
+    let (_repo, root) = setup(&format!("cmd:{}", script.display()), "");
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    wait_idle(&mut sup);
+    let user = svc(&root, "user");
+    user.dm_open("director").unwrap();
+    for i in 0..105 {
+        user.msg_post("dm-director", &format!("flood {i}"), None, &[])
+            .unwrap();
+    }
+    wait_idle(&mut sup);
+    let prompts = prompts_with(side.path(), "flood 0");
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0];
+    assert_eq!(
+        prompt.matches("more unread in #dm-director").count(),
+        1,
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("ab msg read dm-director --since"),
+        "{prompt}"
+    );
+    let notice = prompt
+        .lines()
+        .find(|l| l.contains("more unread in #dm-director"))
+        .unwrap();
+    assert!(!notice.contains("ab inbox"), "{notice}");
+}
+
+#[test]
+fn reactive_role_dm_turns_count_toward_max_turns_per_hour() {
+    let (_repo, root) = setup("sh:cat >/dev/null", "");
+    let cfg = fs::read_to_string(root.join("autobuild.toml"))
+        .unwrap()
+        .replace(
+            "prompt = \"You triage feedback.\"",
+            "prompt = \"You triage feedback.\"\nmax_turns_per_hour = 1",
+        );
+    fs::write(root.join("autobuild.toml"), cfg).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    wait_idle(&mut sup);
+    let user = svc(&root, "user");
+    user.dm_open("feedback").unwrap();
+    user.msg_post("dm-feedback", "one", None, &[]).unwrap();
+    wait_idle(&mut sup);
+    assert_eq!(
+        count(
+            &root,
+            "SELECT COUNT(*) FROM turn_runs WHERE actor = 'feedback'"
+        ),
+        1
+    );
+    user.msg_post("dm-feedback", "two", None, &[]).unwrap();
+    wait_idle(&mut sup);
+    assert_eq!(
+        count(
+            &root,
+            "SELECT COUNT(*) FROM turn_runs WHERE actor = 'feedback'"
+        ),
+        1,
+        "the breaker refuses the second DM turn"
+    );
+    let b = board(&root);
+    assert!(b.role_circuit_breaker("feedback").unwrap().unwrap().paused);
+    assert_eq!(b.list_pending_wakes(Some("feedback")).unwrap().len(), 1);
+}
+
+#[test]
+fn a_dm_posted_mid_turn_is_delivered_in_the_next_turn() {
+    let side = TempDir::new().unwrap();
+    let script = blocking_runner(side.path());
+    let (_repo, root) = setup(&format!("cmd:{}", script.display()), "");
+    let user = svc(&root, "user");
+    // Drain init-time Director wakes so the first launch is the DM turn.
+    board(&root)
+        .conn()
+        .execute("UPDATE wakes SET status = 'done'", [])
+        .unwrap();
+    user.dm_open("director").unwrap();
+    user.msg_post("dm-director", "first dm", None, &[]).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    assert_eq!(sup.tick_once().unwrap(), 1);
+    let running = side.path().join("running");
+    wait_until("first turn", || running.exists());
+    let first = fs::read_to_string(&running).unwrap().trim().to_string();
+    user.msg_post("dm-director", "second dm", None, &[])
+        .unwrap();
+    assert_eq!(sup.tick_once().unwrap(), 0, "no overlapping Director turn");
+    fs::remove_file(&running).unwrap();
+    fs::write(side.path().join(format!("release-{first}")), "").unwrap();
+    wait_until("follow-up turn", || {
+        sup.tick_once().unwrap();
+        running.exists()
+    });
+    let second = fs::read_to_string(&running).unwrap().trim().to_string();
+    assert_ne!(first, second);
+    let prompt = fs::read_to_string(side.path().join(format!("{second}.prompt"))).unwrap();
+    assert!(prompt.contains("second dm"), "{prompt}");
+    assert!(!prompt.contains("first dm"), "already delivered:\n{prompt}");
+    fs::write(side.path().join(format!("release-{second}")), "").unwrap();
+    wait_idle(&mut sup);
+}
+
+#[test]
+fn an_interrupted_dm_turn_resumes_with_the_dm_delta_once() {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let d = side.path().display().to_string();
+    let script = side.path().join("fake-resume.sh");
+    support::write_exec(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 143' TERM\n\
+             if [ -n \"$AB_RESUME_SESSION_ID\" ]; then\n\
+               cat > {d}/r.prompt && mv {d}/r.prompt {d}/resumed.prompt\n\
+               exit 0\n\
+             fi\n\
+             cat > {d}/f.prompt\n\
+             if ! grep -q 'first dm' {d}/f.prompt; then exit 0; fi\n\
+             echo 'ab-session-id: D1'\n\
+             echo go > {d}/r.tmp && mv {d}/r.tmp {d}/first.ready\n\
+             sleep 1000 &\nwait\n"
+        ),
+    );
+    init_repo(
+        &root,
+        &base_config(&format!("cmd+resume:{}", script.display()), ""),
+    );
+    svc(&root, "director").init(false).unwrap();
+    board(&root)
+        .conn()
+        .execute("UPDATE wakes SET status = 'done'", [])
+        .unwrap();
+    let user = svc(&root, "user");
+    user.dm_open("director").unwrap();
+    user.msg_post("dm-director", "first dm", None, &[]).unwrap();
+    let run = |root: PathBuf| {
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+            tx.send(sup.shutdown_signal()).unwrap();
+            sup.run()
+        });
+        (rx.recv().unwrap(), handle)
+    };
+    let (signal, handle) = run(root.clone());
+    wait_until("first turn", || side.path().join("first.ready").exists());
+    wait_until("session capture", || {
+        count(
+            &root,
+            "SELECT COUNT(*) FROM turn_runs WHERE actor = 'director' AND runner_session_id = 'D1'",
+        ) == 1
+    });
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+    user.msg_post("dm-director", "posted while stopped", None, &[])
+        .unwrap();
+
+    let (signal, handle) = run(root.clone());
+    let resumed = side.path().join("resumed.prompt");
+    wait_until("resumed turn", || resumed.exists());
+    let prompt = fs::read_to_string(&resumed).unwrap();
+    assert!(prompt.contains("session resumed"), "{prompt}");
+    assert_eq!(prompt.matches("### #dm-director").count(), 1, "{prompt}");
+    assert_eq!(
+        prompt.matches("posted while stopped").count(),
+        1,
+        "{prompt}"
+    );
+    assert!(prompt.contains("## Direct Messages\n"), "{prompt}");
+    assert!(!prompt.contains("first dm"), "already delivered:\n{prompt}");
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
 }
