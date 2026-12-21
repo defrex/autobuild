@@ -61,3 +61,24 @@ Repo-wide overrides route every build at once. Neither the Director nor a Build 
 - Per-build rows of merged or aborted builds are pruned silently. Expired per-build rows get an expiry notice. Per-build rows have no revision counter, because only the Director has a failover CAS.
 - `ab runner list --json` is an array of objects discriminated by `kind` (`repo` | `build` | `job`). Repo objects keep every earlier field, so consumers must select on `kind` before `scope`.
 - **Version skew:** a dispatcher running an older binary tolerates the new table and columns but does **not** honour per-build or per-spawn overrides. It launches the repo-wide or config runner. Restart `ab up` after upgrading.
+
+## Amendment (2026-12-21): required expiry for repo-wide overrides & Director prompt visibility
+
+### Context
+
+Repo-wide overrides (`ab runner override <scope> ...` without `--build`) previously allowed omitting `--ttl`, creating indefinite Board rows (`expires_at IS NULL`) that silently shadowed `autobuild.toml` and `.autobuild/local.toml` until someone noticed and ran `ab runner clear`. In addition, fresh reactive Director turns never saw active overrides in their prompt, so the Director had no ambient reminder across turns that an override was still in effect.
+
+### Decision
+
+1. **Repo-wide overrides require `--ttl <duration>` (> 0).** Enforced across the CLI (`ab runner override <scope>` without `--build`), `Service::runner_override`, and `Board::set_runner_override` (`NewRunnerOverride.ttl_seconds: i64`). No hard upper TTL cap is imposed in core — the goal is to force a conscious expiry decision; permanent role/model changes belong in `autobuild.toml` (shared) or `.autobuild/local.toml` (local), both of which hot-reload. The missing-`--ttl` error points to `--ttl` for temporary overrides and `autobuild.toml` / `.autobuild/local.toml` for permanent changes.
+2. **Per-build overrides keep `--ttl` optional.** `ab runner override --build <slug> <scope> ...` is already bounded by its build's lifetime (rows are deleted automatically when the build is `merged` or `aborted`), so per-ticket model routing does not need a wall-clock TTL. `--ttl` remains optional on `--build` for shorter windows (such as a quota reset affecting one build).
+3. **Expiry format stays strictly `--ttl <duration>`.** Uses the existing duration parser (`s`, `m`, `h`, or bare seconds); no `--until` timestamp flag.
+4. **Backward compatibility for legacy rows.** `runner_overrides.expires_at` stays nullable in SQLite (pending system failover rows also have `expires_at IS NULL` until activation, and no destructive migration drops pre-existing manual rows). Pre-existing activated rows with `expires_at IS NULL` remain readable and clearable via `ab runner clear`, and render as `no expiry (legacy)` in human output.
+5. **Director prompt visibility (`## Active Runner Overrides`).** Reactive Director turns (both fresh and resumed/continuation prompts) include a `## Active Runner Overrides` section whenever at least one active repo-wide override, active per-build override, or active Director fallback hold exists — and omit it when none exist (matching `## Pending Timers` and `## Restart Ready`). The section lists each active repo-wide override (scope, runner/model/args, actor, remaining expiry or pending state, and reason), any active per-build overrides, and any active Director fallback hold, along with a short reminder to clear overrides early with `ab runner clear` once no longer needed. A read error omits the section rather than blocking Director dispatch.
+6. **Skills & guide.** Canonical `skills/director/SKILL.md` and `skills/guide/` document `--ttl` as required for repo-wide overrides, steer permanent changes to `autobuild.toml` / `.autobuild/local.toml`, and reference `## Active Runner Overrides`.
+
+### Consequences
+
+- Invoking `ab runner override <scope>` without `--build` and without `--ttl` now fails instead of setting an indefinite override.
+- Existing tests or scripts that set repo-wide overrides without `--ttl` must supply an explicit `--ttl`.
+- No SQLite schema migration or version-skew breakage: existing databases open cleanly and legacy `NULL`-expiry rows remain clearable.

@@ -200,7 +200,7 @@ Execution queue for Specialists spawned by a Build Lead, plus full telemetry for
 Ephemeral Director-driven runner overrides; see [`runtime.md`](runtime.md) §2 for resolution and failover semantics.
 - `scope TEXT PRIMARY KEY` (`director`, `default`, or a build-scoped role)
 - `runner TEXT NOT NULL`, `model TEXT`, `args_json TEXT` (replace config wholesale)
-- `expires_at TEXT` (`NULL` = no expiry for an activated row)
+- `expires_at TEXT` (always populated on new non-pending writes — `Board::set_runner_override` requires `ttl_seconds > 0` per [ADR 009 amendment (2026-12-21)](../decisions/009-director-runner-overrides.md#amendment-2026-12-21-required-expiry-for-repo-wide-overrides--director-prompt-visibility); nullable in SQLite for pending system failover rows and backward compatibility with legacy pre-enforcement rows)
 - `set_by TEXT NOT NULL` (`director` | `user` | `system`), `reason TEXT NOT NULL DEFAULT ''`, `created_at TEXT NOT NULL`
 - `source_turn_id TEXT`: for a system Director failover row, the failed primary turn (its transcript supplies the primary snippet if the fallback also fails)
 - `activated_at TEXT`: `NULL` **only** while a system failover row is pending its first fallback launch; human/Director rows are activated at creation
