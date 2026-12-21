@@ -2,8 +2,10 @@
 
 CREATE TABLE IF NOT EXISTS channels (
     id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('repo', 'build', 'custom')),
+    kind TEXT NOT NULL CHECK (kind IN ('repo', 'build', 'custom', 'dm')),
     build_id TEXT REFERENCES builds(id) ON DELETE CASCADE,
+    -- The actor the user talks to in a `dm` channel (ADR 025); NULL for every other kind.
+    peer TEXT,
     pinned_summary TEXT,
     created_at TEXT NOT NULL
 );

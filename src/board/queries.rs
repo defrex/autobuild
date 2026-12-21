@@ -585,6 +585,7 @@ fn row_to_channel(row: &Row<'_>) -> rusqlite::Result<Channel> {
         id: row.get("id")?,
         kind: row.get("kind")?,
         build_id: row.get("build_id")?,
+        peer: row.get("peer")?,
         pinned_summary: row.get("pinned_summary")?,
         created_at: row.get("created_at")?,
     })
@@ -2690,6 +2691,64 @@ impl Board {
         Ok(())
     }
 
+    /// Creates the DM channel with `peer` if it does not exist yet and returns its id
+    /// (`dm-<peer>`, ADR 025). Idempotent. Fails loudly when the id is already taken by a
+    /// non-DM channel or by a DM with a different peer (an id collision such as a role
+    /// `lead-x` versus `lead:x`). Peer validity is the caller's job (`Service::dm_open`).
+    pub fn ensure_dm_channel(&mut self, peer: &str) -> Result<String> {
+        let id = super::dm_channel_id(peer);
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO channels (id, kind, peer, created_at) VALUES (?1, 'dm', ?2, ?3)
+             ON CONFLICT(id) DO NOTHING",
+            params![id, peer, now_rfc3339()],
+        )?;
+        let (kind, stored_peer): (String, Option<String>) = tx.query_row(
+            "SELECT kind, peer FROM channels WHERE id = ?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if kind != "dm" {
+            anyhow::bail!("channel {id} already exists with kind {kind}");
+        }
+        if stored_peer.as_deref() != Some(peer) {
+            anyhow::bail!(
+                "channel {id} is already the DM with {}; cannot open a DM with {peer}",
+                stored_peer.as_deref().unwrap_or("(no peer)")
+            );
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// The DM channel whose peer is `peer`, if the user has opened one (ADR 025).
+    pub fn dm_channel_for_peer(&self, peer: &str) -> Result<Option<Channel>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM channels WHERE kind = 'dm' AND peer = ?1",
+                params![peer],
+                row_to_channel,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Every DM channel with the `created_at` of its latest message, ordered by id.
+    pub fn list_dm_channels(&self) -> Result<Vec<(Channel, Option<String>)>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT c.*, (SELECT MAX(m.created_at) FROM messages m WHERE m.channel_id = c.id)
+                 AS last_message_at
+             FROM channels c
+             WHERE c.kind = 'dm'
+             ORDER BY c.id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row_to_channel(row)?, row.get("last_message_at")?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     pub fn list_channels(&self) -> Result<Vec<Channel>> {
         let mut stmt = self
             .conn()
@@ -2901,6 +2960,20 @@ impl Board {
         let cid = normalize_channel_id(channel_id);
         let channel = Self::get_channel_tx(tx, &cid)?
             .with_context(|| format!("channel not found: #{cid}"))?;
+        // ADR 025 §4: a DM is one-to-one. Only `user` and the peer may post; refuse anyone
+        // else before any row is written, so a refused post leaves no message or event.
+        let dm_peer = if channel.kind == "dm" {
+            let peer = channel
+                .peer
+                .clone()
+                .with_context(|| format!("DM channel #{cid} has no peer"))?;
+            if author != "user" && author != peer {
+                anyhow::bail!("permission denied: only `user` and `{peer}` may post in #{cid}");
+            }
+            Some(peer)
+        } else {
+            None
+        };
         let mentions = if options.suppress_mentions {
             Vec::new()
         } else {
@@ -2921,6 +2994,16 @@ impl Board {
 
         // Determine wake targets triggered by this message.
         let mut wake_targets: Vec<(String, String)> = Vec::new();
+
+        // ADR 025 §4: in a DM only a `user` post wakes the peer; the peer's own posts and any
+        // `@mentions` wake nobody. Mentions are still stored on the message.
+        if let Some(peer) = dm_peer {
+            if author == "user" {
+                wake_targets.push((peer, "user_message".to_string()));
+            }
+            Self::insert_message_wakes_tx(tx, wake_targets, author, &cid, msg_id, now)?;
+            return Ok(msg_id);
+        }
 
         for m in &mentions {
             if m == "director" && author != "director" {
@@ -3022,11 +3105,25 @@ impl Board {
             }
         }
 
-        // Suppress message-triggered wakes for finished (`merged` or `aborted`) builds so
-        // audit posts or later comments do not enqueue zombie lead wakes. Note: this covers
-        // `post_message` routing only; an already-running specialist finishing after abort may
-        // still call `enqueue_wake` (`specialist_done`), which `Supervisor::dispatch_reactive_lead`
-        // drains without launching a turn.
+        Self::insert_message_wakes_tx(tx, wake_targets, author, &cid, msg_id, now)?;
+        Ok(msg_id)
+    }
+
+    /// Enqueues the message-triggered wakes for `msg_id`.
+    ///
+    /// Suppresses wakes for finished (`merged` or `aborted`) builds so audit posts or later
+    /// comments do not enqueue zombie lead wakes. Note: this covers `post_message` routing only;
+    /// an already-running specialist finishing after abort may still call `enqueue_wake`
+    /// (`specialist_done`), which `Supervisor::dispatch_reactive_lead` drains without launching
+    /// a turn.
+    fn insert_message_wakes_tx(
+        tx: &Transaction<'_>,
+        wake_targets: Vec<(String, String)>,
+        author: &str,
+        cid: &str,
+        msg_id: i64,
+        now: &str,
+    ) -> Result<()> {
         for (target, reason) in wake_targets {
             let reason = if author.starts_with("schedule:") {
                 "schedule".to_string()
@@ -3051,8 +3148,7 @@ impl Board {
             )?
             .execute(params![target, reason, cid, msg_id, now])?;
         }
-
-        Ok(msg_id)
+        Ok(())
     }
 
     pub fn get_message(&self, id: i64) -> Result<Option<Message>> {
@@ -4117,7 +4213,7 @@ impl Board {
         let mut channels_h = Fnv1a128::new();
         {
             let mut stmt = self.conn().prepare(
-                "SELECT id, kind, build_id, pinned_summary, created_at
+                "SELECT id, kind, build_id, pinned_summary, created_at, peer
                  FROM channels
                  ORDER BY id ASC",
             )?;
@@ -4128,6 +4224,7 @@ impl Board {
                 channels_h.hash_opt_str(row.get::<_, Option<String>>(2)?.as_deref());
                 channels_h.hash_opt_str(row.get::<_, Option<String>>(3)?.as_deref());
                 channels_h.hash_str(&row.get::<_, String>(4)?);
+                channels_h.hash_opt_str(row.get::<_, Option<String>>(5)?.as_deref());
             }
         }
 
@@ -8054,6 +8151,325 @@ mod declarative_channel_tests {
                 .unwrap()
                 .len(),
             5
+        );
+    }
+}
+
+#[cfg(test)]
+mod dm_channel_tests {
+    //! ADR 025: DM channels (schema, idempotent open, routing and the peer-only post guard).
+    use super::*;
+    use crate::board::hooks;
+
+    fn temp_board() -> (tempfile::TempDir, Board) {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        (dir, board)
+    }
+
+    fn wakes(board: &Board) -> Vec<(String, String)> {
+        board
+            .list_pending_wakes(None)
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.target, w.reason))
+            .collect()
+    }
+
+    fn clear_wakes(board: &mut Board) {
+        board.conn().execute("DELETE FROM wakes", []).unwrap();
+    }
+
+    fn post(board: &mut Board, channel: &str, author: &str, body: &str) -> Result<i64> {
+        let roles = vec!["feedback".to_string(), "triage".to_string()];
+        board
+            .post_message_with_options(
+                channel,
+                None,
+                author,
+                body,
+                &[],
+                PostOptions {
+                    enabled_custom_reactive_roles: &roles,
+                    ..Default::default()
+                },
+            )
+            .map(|m| m.id)
+    }
+
+    #[test]
+    fn ensure_dm_channel_is_idempotent_and_records_the_peer() {
+        let (_dir, mut board) = temp_board();
+        assert_eq!(board.ensure_dm_channel("director").unwrap(), "dm-director");
+        assert_eq!(board.ensure_dm_channel("director").unwrap(), "dm-director");
+        let n: i64 = board
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM channels WHERE id = 'dm-director'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        let id = board.ensure_dm_channel("lead:t-1-x").unwrap();
+        assert_eq!(id, "dm-lead-t-1-x");
+        let ch = board.get_channel(&id).unwrap().unwrap();
+        assert_eq!(ch.kind, "dm");
+        assert_eq!(ch.peer.as_deref(), Some("lead:t-1-x"));
+        assert_eq!(
+            board.dm_channel_for_peer("lead:t-1-x").unwrap().unwrap().id,
+            id
+        );
+        assert!(board.dm_channel_for_peer("feedback").unwrap().is_none());
+        // Repo channels carry no peer.
+        assert!(
+            board
+                .get_channel("general")
+                .unwrap()
+                .unwrap()
+                .peer
+                .is_none()
+        );
+        // An id collision (role `lead-t-1-x` vs `lead:t-1-x`) fails loudly.
+        let err = board.ensure_dm_channel("lead-t-1-x").unwrap_err();
+        assert!(
+            err.to_string().contains("already the DM with lead:t-1-x"),
+            "{err}"
+        );
+        let listed = board.list_dm_channels().unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|(c, _)| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["dm-director", "dm-lead-t-1-x"]
+        );
+        assert!(listed.iter().all(|(_, last)| last.is_none()));
+        post(&mut board, "dm-director", "user", "hi").unwrap();
+        let listed = board.list_dm_channels().unwrap();
+        assert!(listed[0].1.is_some());
+    }
+
+    #[test]
+    fn user_posts_wake_only_the_peer_and_peer_posts_wake_nobody() {
+        let (_dir, mut board) = temp_board();
+        board
+            .create_build("x", None, "main", "ab/x", "/tmp/x", None, 10)
+            .unwrap();
+        board.ensure_dm_channel("director").unwrap();
+        board.ensure_dm_channel("feedback").unwrap();
+        clear_wakes(&mut board);
+
+        post(&mut board, "dm-director", "user", "hi").unwrap();
+        assert_eq!(wakes(&board), [("director".into(), "user_message".into())]);
+        clear_wakes(&mut board);
+
+        post(&mut board, "dm-director", "director", "hello @user @lead:x").unwrap();
+        assert!(wakes(&board).is_empty());
+
+        // Mentions inside a DM wake nobody but the peer's own `user_message` wake.
+        let id = post(
+            &mut board,
+            "dm-feedback",
+            "user",
+            "@director @lead:x @triage @external:bot look",
+        )
+        .unwrap();
+        assert_eq!(wakes(&board), [("feedback".into(), "user_message".into())]);
+        // Mentions are still stored on the message.
+        let msg = board.get_message(id).unwrap().unwrap();
+        assert!(msg.mentions.iter().any(|m| m == "director"), "{msg:?}");
+        clear_wakes(&mut board);
+        post(&mut board, "dm-feedback", "feedback", "@director ping").unwrap();
+        assert!(wakes(&board).is_empty());
+    }
+
+    #[test]
+    fn dm_wakes_for_finished_builds_are_suppressed() {
+        let (_dir, mut board) = temp_board();
+        let build = board
+            .create_build("done", None, "main", "ab/done", "/tmp/done", None, 10)
+            .unwrap();
+        let id = board.ensure_dm_channel("lead:done").unwrap();
+        clear_wakes(&mut board);
+        post(&mut board, &id, "user", "still there?").unwrap();
+        assert_eq!(wakes(&board), [("lead:done".into(), "user_message".into())]);
+        clear_wakes(&mut board);
+        board
+            .mark_build_merged(&build.id, "director", "sha_x")
+            .unwrap();
+        clear_wakes(&mut board);
+        post(&mut board, &id, "user", "after merge").unwrap();
+        assert!(wakes(&board).is_empty());
+    }
+
+    #[test]
+    fn only_user_and_the_peer_may_post_and_refusals_write_nothing() {
+        let (_dir, mut board) = temp_board();
+        board.ensure_dm_channel("feedback").unwrap();
+        let before = board.change_snapshot("user").unwrap();
+        let events_before: i64 = board
+            .conn()
+            .query_row("SELECT COUNT(*) FROM board_events", [], |r| r.get(0))
+            .unwrap();
+        for author in [
+            "director",
+            "coder:x",
+            "lead:x",
+            "external",
+            "external:bot",
+            "system",
+            "triage",
+        ] {
+            let err = post(&mut board, "dm-feedback", author, "nope").unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("only `user` and `feedback` may post in #dm-feedback"),
+                "{author}: {err}"
+            );
+        }
+        let after = board.change_snapshot("user").unwrap();
+        assert_eq!(before.message_count, after.message_count);
+        let events_after: i64 = board
+            .conn()
+            .query_row("SELECT COUNT(*) FROM board_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(events_before, events_after);
+        post(&mut board, "dm-feedback", "user", "ok").unwrap();
+        post(&mut board, "dm-feedback", "feedback", "ok").unwrap();
+
+        // A malformed DM row with no peer refuses every post.
+        board
+            .conn()
+            .execute(
+                "INSERT INTO channels (id, kind, created_at) VALUES ('dm-ghost', 'dm', 'now')",
+                [],
+            )
+            .unwrap();
+        let err = post(&mut board, "dm-ghost", "user", "hi").unwrap_err();
+        assert!(err.to_string().contains("has no peer"), "{err}");
+    }
+
+    #[test]
+    fn change_snapshot_tracks_the_dm_peer() {
+        let (_dir, mut board) = temp_board();
+        board.ensure_dm_channel("director").unwrap();
+        let before = board.change_snapshot("user").unwrap();
+        board
+            .conn()
+            .execute(
+                "UPDATE channels SET peer = 'other' WHERE id = 'dm-director'",
+                [],
+            )
+            .unwrap();
+        let after = board.change_snapshot("user").unwrap();
+        assert_ne!(before.channels_digest, after.channels_digest);
+    }
+
+    #[test]
+    fn pre_dm_channels_table_migrates_in_place_and_keeps_event_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("board.db");
+        {
+            let mut board = Board::open_and_init(&db).unwrap();
+            board
+                .create_build("alpha", None, "main", "ab/alpha", "/tmp/alpha", None, 10)
+                .unwrap();
+            board
+                .ensure_custom_channels(&std::collections::BTreeMap::from([(
+                    "feedback".into(),
+                    crate::config::ChannelConfig::default(),
+                )]))
+                .unwrap();
+            board.set_pinned_summary("feedback", "keep").unwrap();
+            post(&mut board, "general", "user", "before").unwrap();
+            // Rewind `channels` to the pre-ADR-025 shape (no `dm`, no `peer`) and leave a stale
+            // `channels_new` behind as a crashed migration would.
+            board
+                .conn()
+                .pragma_update(None, "foreign_keys", "OFF")
+                .unwrap();
+            let tx = board.write_tx().unwrap();
+            hooks::drop_event_triggers_tx(&tx).unwrap();
+            tx.execute_batch(
+                "CREATE TABLE channels_old (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('repo', 'build', 'custom')), build_id TEXT REFERENCES builds(id) ON DELETE CASCADE, pinned_summary TEXT, created_at TEXT NOT NULL);
+                 INSERT INTO channels_old SELECT id, kind, build_id, pinned_summary, created_at FROM channels;
+                 DROP TABLE channels; ALTER TABLE channels_old RENAME TO channels;
+                 CREATE TABLE channels_new (junk TEXT);",
+            )
+            .unwrap();
+            hooks::create_event_log_tx(&tx).unwrap();
+            tx.commit().unwrap();
+            board
+                .conn()
+                .pragma_update(None, "foreign_keys", "ON")
+                .unwrap();
+            assert!(!Board::schema_is_current(board.conn()).unwrap());
+        }
+        let mut board = Board::open_and_init(&db).unwrap();
+        assert!(Board::schema_is_current(board.conn()).unwrap());
+        let channels = board.list_channels().unwrap();
+        for (id, kind) in [
+            ("general", "repo"),
+            ("build-alpha", "build"),
+            ("feedback", "custom"),
+        ] {
+            let ch = channels.iter().find(|c| c.id == id).unwrap();
+            assert_eq!(ch.kind, kind);
+            assert!(ch.peer.is_none());
+        }
+        assert_eq!(
+            board
+                .get_channel("feedback")
+                .unwrap()
+                .unwrap()
+                .pinned_summary
+                .as_deref(),
+            Some("keep")
+        );
+        assert!(
+            channels
+                .iter()
+                .find(|c| c.id == "build-alpha")
+                .unwrap()
+                .build_id
+                .is_some()
+        );
+        let stale: bool = board
+            .conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'channels_new')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!stale);
+        for name in hooks::EVENT_TRIGGER_NAMES {
+            let present: bool = board
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1)",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(present, "{name}");
+        }
+        let events = |b: &Board| -> i64 {
+            b.conn()
+                .query_row("SELECT COUNT(*) FROM board_events", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = events(&board);
+        let id = board.ensure_dm_channel("director").unwrap();
+        post(&mut board, &id, "user", "after").unwrap();
+        assert!(events(&board) > before);
+        assert_eq!(
+            board
+                .read_recent_messages(Some("general"), None, 10)
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

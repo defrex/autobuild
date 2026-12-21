@@ -2311,6 +2311,7 @@ impl Config {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
                 || ["general", "intake", "merges", "escalations"].contains(&name.as_str())
                 || name.starts_with("build-")
+                || name.starts_with("dm-")
             {
                 bail!("{file}: invalid or reserved channel name `{name}`");
             }

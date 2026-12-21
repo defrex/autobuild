@@ -408,8 +408,15 @@ fn fixture_db(dir: &Path, sql: &str) -> std::path::PathBuf {
 }
 
 fn table_rows(conn: &Connection, table: &str) -> Vec<String> {
+    // `channels` gains the nullable `peer` column (ADR 025) in migration; compare the columns
+    // the fixture had (callers assert `peer IS NULL` separately).
+    let cols = if table == "channels" {
+        "id, kind, build_id, pinned_summary, created_at"
+    } else {
+        "*"
+    };
     let mut stmt = conn
-        .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+        .prepare(&format!("SELECT {cols} FROM {table} ORDER BY rowid"))
         .unwrap();
     let n = stmt.column_count();
     stmt.query_map([], |r| {
@@ -445,6 +452,15 @@ fn migrates_a_real_pre_hooks_board() {
         .map(|t| table_rows(board.conn(), t))
         .collect();
     assert_eq!(before, after, "existing data is untouched");
+    let with_peer: i64 = board
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM channels WHERE peer IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(with_peer, 0, "migrated channels carry no peer");
     // Nothing is backfilled: the journal starts empty.
     assert!(events(&board).is_empty());
 }
