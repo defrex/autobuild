@@ -149,8 +149,9 @@ pub struct NewRunnerOverride {
     pub runner: String,
     pub model: Option<String>,
     pub args: Vec<String>,
-    /// `None` = no expiry.
-    pub ttl_seconds: Option<i64>,
+    /// Required, > 0: repo-wide Board overrides are always temporary (ADR 009 amendment
+    /// 2026-12-21). Permanent role/model changes belong in config.
+    pub ttl_seconds: i64,
     pub reason: String,
 }
 
@@ -246,7 +247,8 @@ pub fn describe_expiry(o: &RunnerOverride) -> String {
     }
     match &o.expires_at {
         Some(e) => format!("expires {e}"),
-        None => "no expiry".to_string(),
+        // Only pre-enforcement rows (ADR 009 amendment 2026-12-21) reach here.
+        None => "no expiry (legacy)".to_string(),
     }
 }
 
@@ -655,11 +657,10 @@ impl Board {
     ) -> Result<SetOverrideOutcome> {
         let now_dt = Utc::now();
         let now = now_dt.to_rfc3339();
-        let expires_at = match new.ttl_seconds {
-            Some(ttl) if ttl <= 0 => bail!("override ttl must be > 0 seconds, got {ttl}"),
-            Some(ttl) => Some(rfc3339_plus_seconds(now_dt, ttl)?),
-            None => None,
-        };
+        if new.ttl_seconds <= 0 {
+            bail!("override ttl must be > 0 seconds, got {}", new.ttl_seconds);
+        }
+        let expires_at = Some(rfc3339_plus_seconds(now_dt, new.ttl_seconds)?);
         let args_json = if new.args.is_empty() {
             None
         } else {
@@ -1344,7 +1345,7 @@ mod tests {
         }
     }
 
-    fn new_override(scope: &str, runner: &str, ttl: Option<i64>) -> NewRunnerOverride {
+    fn new_override(scope: &str, runner: &str, ttl: i64) -> NewRunnerOverride {
         NewRunnerOverride {
             scope: scope.into(),
             runner: runner.into(),
@@ -1412,7 +1413,7 @@ mod tests {
         let (_d, mut board) = temp_board();
         assert_eq!(board.runner_override_rev("coder").unwrap(), 0);
         let first = board
-            .set_runner_override(&new_override("coder", "codex", Some(600)), "director")
+            .set_runner_override(&new_override("coder", "codex", 600), "director")
             .unwrap();
         assert!(first.previous.is_none());
         assert!(!first.superseded_pending);
@@ -1431,7 +1432,7 @@ mod tests {
                 &NewRunnerOverride {
                     model: Some("m2".into()),
                     args: vec!["-x".into()],
-                    ..new_override("coder", "agy", None)
+                    ..new_override("coder", "agy", 3600)
                 },
                 "user",
             )
@@ -1443,7 +1444,8 @@ mod tests {
         assert_eq!(active.runner, "agy");
         assert_eq!(active.model.as_deref(), Some("m2"));
         assert_eq!(active.args, vec!["-x".to_string()]);
-        assert_eq!(active.expires_at, None);
+        let exp = parse(active.expires_at.as_deref().unwrap());
+        assert_eq!((exp - parse(&active.created_at)).num_seconds(), 3600);
         assert_eq!(board.runner_override_rev("coder").unwrap(), 2);
 
         let notices = general_system_messages(&board);
@@ -1452,17 +1454,45 @@ mod tests {
         assert!(notices[1].contains("set by `director`"));
         assert!(wakes_for(&board, "director").is_empty());
 
-        assert!(
-            board
-                .set_runner_override(&new_override("coder", "codex", Some(0)), "user")
-                .is_err()
+        for ttl in [0, -1] {
+            let err = board
+                .set_runner_override(&new_override("coder", "codex", ttl), "user")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("ttl must be > 0"), "{err}");
+        }
+        assert_eq!(board.runner_override_rev("coder").unwrap(), 2);
+    }
+
+    #[test]
+    fn describe_expiry_labels_activated_null_rows_legacy_but_not_pending_rows() {
+        let (_d, mut board) = temp_board();
+        board
+            .conn()
+            .execute(
+                "INSERT INTO runner_overrides (scope, runner, set_by, created_at, activated_at)
+                 VALUES ('lead', 'codex', 'user', '2020-01-01T00:00:00+00:00',
+                         '2020-01-01T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+        let legacy = board.active_runner_override("lead").unwrap().unwrap();
+        assert_eq!(legacy.expires_at, None);
+        assert_eq!(describe_expiry(&legacy), "no expiry (legacy)");
+
+        insert_pending_director(&mut board, "codex", 1800, "turn_x");
+        let pending = board.active_runner_override("director").unwrap().unwrap();
+        assert!(pending.is_pending());
+        assert_eq!(
+            describe_expiry(&pending),
+            "pending (TTL 1800s from first fallback launch)"
         );
     }
 
     #[test]
     fn notice_text_cannot_inject_mentions_or_wakes() {
         let (_d, mut board) = temp_board();
-        let mut o = new_override("lead", "codex", None);
+        let mut o = new_override("lead", "codex", 3600);
         o.reason = "@director @lead:foo please".into();
         board.set_runner_override(&o, "user").unwrap();
         assert!(wakes_for(&board, "director").is_empty());
@@ -1569,7 +1599,7 @@ mod tests {
                 (out.superseded_pending, general_system_messages(&board))
             } else {
                 let out = board
-                    .set_runner_override(&new_override("director", "sh:echo USER", None), "user")
+                    .set_runner_override(&new_override("director", "sh:echo USER", 3600), "user")
                     .unwrap();
                 let row = board.get_runner_override("director").unwrap().unwrap();
                 assert_eq!(row.set_by, "user");
@@ -1635,7 +1665,7 @@ mod tests {
         let (_d, mut board) = temp_board();
         let timer = install_hold(&mut board);
         let out = board
-            .set_runner_override(&new_override("director", "codex", None), "user")
+            .set_runner_override(&new_override("director", "codex", 3600), "user")
             .unwrap();
         assert!(out.hold_lifted);
         assert_eq!(
@@ -1680,7 +1710,7 @@ mod tests {
         let (_d, mut board) = temp_board();
         install_hold(&mut board);
         let out = board
-            .set_runner_override(&new_override("coder", "codex", None), "user")
+            .set_runner_override(&new_override("coder", "codex", 3600), "user")
             .unwrap();
         assert!(!out.hold_lifted);
         assert!(board.director_fallback_hold().unwrap().is_some());
@@ -1722,7 +1752,7 @@ mod tests {
         let (_d, mut board) = temp_board();
         install_hold(&mut board);
         board
-            .set_runner_override(&new_override("director", "codex", None), "user")
+            .set_runner_override(&new_override("director", "codex", 3600), "user")
             .unwrap();
         // The set lifted that hold; reinstall one so the clear lifts a hold too.
         install_hold(&mut board);
@@ -1735,7 +1765,7 @@ mod tests {
         // --all with a coder row and a hold but no director row: coder +1, director +1.
         let (_d, mut board) = temp_board();
         board
-            .set_runner_override(&new_override("coder", "codex", None), "user")
+            .set_runner_override(&new_override("coder", "codex", 3600), "user")
             .unwrap();
         install_hold(&mut board);
         let out = board
@@ -1763,7 +1793,7 @@ mod tests {
         let (_d, mut board) = temp_board();
         let d0 = board.change_snapshot("user").unwrap().overrides_digest;
         board
-            .set_runner_override(&new_override("coder", "codex", None), "user")
+            .set_runner_override(&new_override("coder", "codex", 3600), "user")
             .unwrap();
         let d1 = board.change_snapshot("user").unwrap().overrides_digest;
         assert_ne!(d0, d1);
@@ -1803,13 +1833,13 @@ mod tests {
         assert_eq!(cap.turn_run.model.as_deref(), Some("m1"));
 
         board
-            .set_runner_override(&new_override("default", "sh:echo DEF", None), "user")
+            .set_runner_override(&new_override("default", "sh:echo DEF", 3600), "user")
             .unwrap();
         board
-            .set_runner_override(&new_override("coder", "codex", None), "director")
+            .set_runner_override(&new_override("coder", "codex", 3600), "director")
             .unwrap();
         board
-            .set_runner_override(&new_override("director", "agy", None), "user")
+            .set_runner_override(&new_override("director", "agy", 3600), "user")
             .unwrap();
 
         let coder = launch(&mut board, "t2", "coder", &cfg).unwrap();
@@ -2204,7 +2234,7 @@ mod tests {
 
         // Repo default (wholesale) < repo role (wholesale).
         board
-            .set_runner_override(&new_override("default", "agy", None), "user")
+            .set_runner_override(&new_override("default", "agy", 3600), "user")
             .unwrap();
         assert_eq!(
             resolve(&board, "coder", Some(&a), None).runner.runner,
@@ -2215,7 +2245,7 @@ mod tests {
                 &NewRunnerOverride {
                     model: Some("repo-m".into()),
                     args: vec!["--repo".into()],
-                    ..new_override("coder", "codex", None)
+                    ..new_override("coder", "codex", 3600)
                 },
                 "user",
             )
@@ -2518,7 +2548,7 @@ mod tests {
         let a = mk_build(&mut board, "a");
         let b = mk_build(&mut board, "b");
         board
-            .set_runner_override(&new_override("coder", "codex", None), "user")
+            .set_runner_override(&new_override("coder", "codex", 3600), "user")
             .unwrap();
         set_build(&mut board, &a, "lead", partial(None, Some("m"), None));
         set_build(&mut board, &b, "default", partial(Some("agy"), None, None));
@@ -2571,7 +2601,7 @@ mod tests {
         let (_d, mut board) = temp_board();
         let a = mk_build(&mut board, "a");
         board
-            .set_runner_override(&new_override("coder", "codex", None), "user")
+            .set_runner_override(&new_override("coder", "codex", 3600), "user")
             .unwrap();
         set_build(&mut board, &a, "lead", partial(None, Some("m"), None));
         install_hold(&mut board);
@@ -2612,7 +2642,7 @@ mod tests {
         let a = mk_build(&mut board, "a");
         let b = mk_build(&mut board, "b");
         board
-            .set_runner_override(&new_override("lead", "codex", None), "user")
+            .set_runner_override(&new_override("lead", "codex", 3600), "user")
             .unwrap();
         set_build(&mut board, &a, "lead", partial(None, Some("m"), None));
         set_build(&mut board, &a, "coder", partial(None, Some("m"), None));
@@ -2955,7 +2985,7 @@ mod tests {
             let a = mk_build(&mut board, "a");
             set_build(&mut board, &a, "coder", partial(None, Some("m2"), None));
             board
-                .set_runner_override(&new_override("lead", "codex", None), "user")
+                .set_runner_override(&new_override("lead", "codex", 3600), "user")
                 .unwrap();
             let req = partial(Some("codex"), None, Some(&["-q"]));
             let job = board

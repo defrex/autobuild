@@ -373,14 +373,15 @@ pub fn describe_override_expiry(o: &RunnerOverride, now: DateTime<Utc>) -> Strin
             format_duration_short(o.pending_ttl_seconds.unwrap_or(0) as i64)
         );
     }
-    match o
-        .expires_at
-        .as_deref()
-        .and_then(|e| secs_until_ceil(e, now))
-    {
-        Some(left) if left <= 0 => "expired".to_string(),
-        Some(left) => format!("expires in {}", format_duration_short(left)),
-        None => "no expiry".to_string(),
+    match o.expires_at.as_deref() {
+        // Activated rows without an expiry predate required repo-wide TTLs (ADR 009 amendment
+        // 2026-12-21); they stay active until cleared.
+        None => "no expiry (legacy)".to_string(),
+        Some(e) => match secs_until_ceil(e, now) {
+            Some(left) if left <= 0 => "expired".to_string(),
+            Some(left) => format!("expires in {}", format_duration_short(left)),
+            None => format!("expires {e}"),
+        },
     }
 }
 
@@ -757,7 +758,13 @@ mod tests {
             "coder → codex (model gpt) by director, expires in 42m — quota"
         );
         o.expires_at = None;
-        assert!(format_override_line(&o, now).contains("no expiry"));
+        assert_eq!(describe_override_expiry(&o, now), "no expiry (legacy)");
+        assert_eq!(
+            format_override_line(&o, now),
+            "coder → codex (model gpt) by director, no expiry (legacy) — quota"
+        );
+        o.expires_at = Some("not-a-timestamp".into());
+        assert_eq!(describe_override_expiry(&o, now), "expires not-a-timestamp");
         let mut p = ovr("director", "codex", "system");
         p.activated_at = None;
         p.pending_ttl_seconds = Some(1800);

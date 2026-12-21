@@ -532,6 +532,122 @@ fn resumed_director_turn_gets_health_check_section() {
     handle.join().unwrap().unwrap();
 }
 
+/// Interrupts a resumable Director turn, optionally sets a repo-wide `coder` override (a
+/// non-Director scope, so the Director's resolved runner stays resume-eligible), wakes it, and
+/// returns the resumed continuation prompt.
+#[cfg(target_os = "linux")]
+fn resumed_director_prompt(set_override: bool) -> String {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    let d = side.path().display().to_string();
+    let script = side.path().join("fake-director.sh");
+    support::write_exec(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 143' TERM\n\
+             if [ -n \"$AB_RESUME_SESSION_ID\" ]; then\n\
+               cat > {d}/resumed.prompt\n\
+               echo \"$AB_RESUME_SESSION_ID\" > {d}/resumed.tmp && mv {d}/resumed.tmp {d}/resumed.env\n\
+               exit 0\n\
+             fi\n\
+             cat >/dev/null\n\
+             echo 'ab-session-id: D1'\n\
+             echo \"$$\" > {d}/director.tmp && mv {d}/director.tmp {d}/director.ready\n\
+             sleep 1000 &\nwait\n"
+        ),
+    );
+    init_repo(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[director]\nrunner = \"cmd+resume:{}\"\nhealth_check_interval_seconds = 0\n\n[runtime]\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"sh:cat >/dev/null\"\n",
+            script.display()
+        ),
+    );
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
+    user.msg_post("general", "hello director", None, &[])
+        .unwrap();
+
+    let run_supervisor = |root: std::path::PathBuf| {
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+            tx.send(sup.shutdown_signal()).unwrap();
+            sup.run()
+        });
+        (rx.recv().unwrap(), handle)
+    };
+
+    let (signal, handle) = run_supervisor(root.clone());
+    wait_for(&side.path().join("director.ready"), Duration::from_secs(30));
+    let db = board_db_path(&root);
+    let t0 = Instant::now();
+    loop {
+        let b = Board::open_and_init(&db).unwrap();
+        let session: Option<Option<String>> = b
+            .conn()
+            .query_row(
+                "SELECT runner_session_id FROM turn_runs WHERE actor = 'director'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(Some(s)) = session {
+            assert_eq!(s, "D1");
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "session never captured"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+
+    if set_override {
+        director
+            .runner_override("coder", "codex", Some("gpt-x"), &[], "1h", Some("quota"))
+            .unwrap();
+    }
+    Board::open_and_init(&db)
+        .unwrap()
+        .enqueue_wake("director", "health_check", None, None)
+        .unwrap();
+
+    let (signal, handle) = run_supervisor(root.clone());
+    let env = wait_for(&side.path().join("resumed.env"), Duration::from_secs(30));
+    assert_eq!(env.trim(), "D1");
+    let prompt = fs::read_to_string(side.path().join("resumed.prompt")).unwrap();
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+    assert!(prompt.contains("session resumed"), "{prompt}");
+    prompt
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resumed_director_turn_lists_active_runner_overrides_only_when_present() {
+    let without = resumed_director_prompt(false);
+    // The heading line, not the skill text that mentions it.
+    assert!(
+        !without.contains("\n## Active Runner Overrides\n"),
+        "{without}"
+    );
+
+    let with = resumed_director_prompt(true);
+    assert!(
+        with.contains(
+            "\n## Active Runner Overrides\n- repo coder → codex (model gpt-x) by director, expires in "
+        ),
+        "{with}"
+    );
+    assert!(with.contains("— quota\n"), "{with}");
+    assert!(with.contains("`ab runner clear <scope>`"), "{with}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn interrupted_specialist_resume_successor_resumes_its_session() {
@@ -2134,7 +2250,7 @@ fn ab_spawn_resume_precheck_honours_board_runner_overrides() {
                 case.override_now.0,
                 case.override_now.1,
                 &[],
-                None,
+                "1h",
                 Some("test"),
             )
             .unwrap();

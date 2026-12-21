@@ -37,7 +37,7 @@ mode = "reactive"
 runner = "sh:exec my-agent --headless"
 ```
 
-Per role, per build or per job:
+Per role, per build or per job (`--ttl` is required repo-wide, optional with `--build`):
 
 ```sh
 ab runner override coder --runner cmd+resume:/usr/local/bin/ab-pi-runner --model <provider>/<id> --ttl 2h --reason "<text>"

@@ -40,6 +40,9 @@ use autobuild::tui::{
 };
 use autobuild::updates::UpdateChecker;
 
+/// Error for a repo-wide `ab runner override` without `--ttl` (ADR 009 amendment 2026-12-21).
+const MISSING_REPO_OVERRIDE_TTL: &str = "`--ttl <duration>` is required for repo-wide runner overrides (e.g. `--ttl 30m`, `--ttl 2h`); Board overrides are temporary. For a permanent role/model change, edit `autobuild.toml` (shared) or `.autobuild/local.toml` (local); both hot-reload. Per-build overrides (`--build <slug>`) may omit `--ttl`.";
+
 /// Acts on the supervisor's [`ExitAction`] once it returned `Ok` and the TUI (if any) restored
 /// the terminal: re-exec for a restart, exit 1 for an aborted one.
 fn handle_exit(action: ExitAction, launch: &autobuild::restart::LaunchContext) {
@@ -2544,12 +2547,15 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         "`--runner` is required for repo-wide overrides (per-build overrides with `--build <slug>` may set only --model or --arg)"
                     );
                 };
+                let Some(ttl) = ttl else {
+                    anyhow::bail!(MISSING_REPO_OVERRIDE_TTL);
+                };
                 let out = svc.runner_override(
                     &scope,
                     &runner,
                     model.as_deref(),
                     &args,
-                    ttl.as_deref(),
+                    &ttl,
                     reason.as_deref(),
                 )?;
                 if cli_json {

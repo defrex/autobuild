@@ -405,7 +405,7 @@ fn reconcile_successor_precheck_honours_board_runner_overrides() {
                     runner: o_runner.into(),
                     model: o_model.map(str::to_string),
                     args: Vec::new(),
-                    ttl_seconds: None,
+                    ttl_seconds: 3600,
                     reason: "test".into(),
                 },
                 "user",

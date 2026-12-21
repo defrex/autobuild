@@ -2353,6 +2353,56 @@ pub fn format_restart_section(
     Some(out)
 }
 
+/// Max repo-wide plus per-build entries listed in `## Active Runner Overrides`.
+pub const ACTIVE_OVERRIDES_PROMPT_MAX_ITEMS: usize = 20;
+
+/// The reactive Director's `## Active Runner Overrides` section (ADR 009 amendment 2026-12-21):
+/// active repo-wide rows (including pending system failover and legacy no-expiry rows), active
+/// per-build rows, and any Director fallback hold, plus a reminder to clear them early. `None`
+/// when nothing is active. Every line is whitespace-collapsed so free text cannot add headings.
+pub fn format_active_runner_overrides_section(
+    repo: &[crate::board::RunnerOverride],
+    builds: &[crate::board::BuildRunnerOverride],
+    hold: Option<&crate::runner_overrides::DirectorFallbackHold>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    use crate::board::collapse_whitespace;
+    use crate::runner_overrides::{
+        format_build_override_line, format_hold_line, format_override_line,
+    };
+    if repo.is_empty() && builds.is_empty() && hold.is_none() {
+        return None;
+    }
+    let entries: Vec<String> = repo
+        .iter()
+        .map(|o| format!("repo {}", format_override_line(o, now)))
+        .chain(
+            builds
+                .iter()
+                .map(|o| format!("build {}", format_build_override_line(o, now))),
+        )
+        .collect();
+    let mut lines: Vec<String> = entries
+        .iter()
+        .take(ACTIVE_OVERRIDES_PROMPT_MAX_ITEMS)
+        .map(|e| format!("- {}", collapse_whitespace(e)))
+        .collect();
+    if entries.len() > ACTIVE_OVERRIDES_PROMPT_MAX_ITEMS {
+        let omitted = entries.len() - ACTIVE_OVERRIDES_PROMPT_MAX_ITEMS;
+        lines.push(format!("- (... {omitted} more; run `ab runner list`)"));
+    }
+    if let Some(h) = hold {
+        lines.push(format!(
+            "- {} — lift early with `ab runner clear director`",
+            collapse_whitespace(&format_hold_line(h, now))
+        ));
+    }
+    Some(format!(
+        "## Active Runner Overrides\n{}\n\nThese shadow `autobuild.toml` / `.autobuild/local.toml` until they expire. Clear any you no longer need early with `ab runner clear <scope>` (or `ab runner clear --build <slug> <scope>`); put permanent role/model changes in config.",
+        lines.join("\n")
+    ))
+}
+
 /// The interactive Director's `- Display timezone:` Live Session Context bullet (#1599).
 pub fn format_display_timezone_bullet(
     dt: &crate::timezone::DisplayTimezone,
@@ -5823,6 +5873,106 @@ echo "OK:${{#p_arg}}"
             pending.starts_with("## Restart Ready\nA when_idle restart"),
             "{pending}"
         );
+    }
+
+    #[test]
+    fn active_runner_overrides_section_lists_repo_build_and_hold_rows() {
+        use crate::board::{BuildRunnerOverride, RunnerOverride};
+        use crate::runner_overrides::DirectorFallbackHold;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let repo = |scope: &str, set_by: &str, expires: Option<&str>| RunnerOverride {
+            scope: scope.into(),
+            runner: "codex".into(),
+            model: None,
+            args: Vec::new(),
+            expires_at: expires.map(str::to_string),
+            set_by: set_by.into(),
+            reason: String::new(),
+            created_at: "2026-01-01T00:00:00+00:00".into(),
+            source_turn_id: None,
+            activated_at: Some("2026-01-01T00:00:00+00:00".into()),
+            pending_ttl_seconds: None,
+        };
+        let timed = RunnerOverride {
+            model: Some("gpt".into()),
+            reason: "quota\n## Injected heading".into(),
+            ..repo("coder", "director", Some("2026-01-01T00:42:00+00:00"))
+        };
+        let legacy = repo("lead", "user", None);
+        let pending = RunnerOverride {
+            activated_at: None,
+            pending_ttl_seconds: Some(1800),
+            ..repo("director", "system", None)
+        };
+        let build = BuildRunnerOverride {
+            build: "foo".into(),
+            build_id: "b1".into(),
+            scope: "lead".into(),
+            runner: None,
+            model: Some("m".into()),
+            args: None,
+            expires_at: None,
+            set_by: "director".into(),
+            reason: String::new(),
+            created_at: "2026-01-01T00:00:00+00:00".into(),
+        };
+        let hold = DirectorFallbackHold {
+            until: "2026-01-01T00:28:00+00:00".into(),
+            timer_id: Some("tmr_x".into()),
+        };
+
+        assert_eq!(
+            format_active_runner_overrides_section(&[], &[], None, now),
+            None
+        );
+        let only = |r: &[RunnerOverride], b: &[BuildRunnerOverride], h| {
+            format_active_runner_overrides_section(r, b, h, now).unwrap()
+        };
+        for section in [
+            only(std::slice::from_ref(&timed), &[], None),
+            only(std::slice::from_ref(&legacy), &[], None),
+            only(std::slice::from_ref(&pending), &[], None),
+            only(&[], std::slice::from_ref(&build), None),
+            only(&[], &[], Some(&hold)),
+        ] {
+            assert!(
+                section.starts_with("## Active Runner Overrides\n- "),
+                "{section}"
+            );
+            assert!(section.contains("`ab runner clear <scope>`"), "{section}");
+        }
+
+        let all = only(
+            &[timed.clone(), legacy.clone(), pending.clone()],
+            std::slice::from_ref(&build),
+            Some(&hold),
+        );
+        assert_eq!(
+            all,
+            "## Active Runner Overrides\n\
+             - repo coder → codex (model gpt) by director, expires in 42m — quota ## Injected heading\n\
+             - repo lead → codex by user, no expiry (legacy)\n\
+             - repo director → codex (system, pending — cooldown 30m starts at first fallback launch)\n\
+             - build foo/lead → model `m` (set by `director`, no expiry)\n\
+             - Director fallback hold until 2026-01-01T00:28:00+00:00 (timer tmr_x), retry in 28m — lift early with `ab runner clear director`\n\
+             \n\
+             These shadow `autobuild.toml` / `.autobuild/local.toml` until they expire. Clear any you no longer need early with `ab runner clear <scope>` (or `ab runner clear --build <slug> <scope>`); put permanent role/model changes in config."
+        );
+        assert!(!all.contains("\n## Injected"), "{all}");
+
+        let many: Vec<RunnerOverride> = (0..25)
+            .map(|i| repo(&format!("r{i}"), "user", None))
+            .collect();
+        let capped = only(&many, &[], Some(&hold));
+        let entries = capped.lines().filter(|l| l.starts_with("- repo ")).count();
+        assert_eq!(entries, ACTIVE_OVERRIDES_PROMPT_MAX_ITEMS);
+        assert!(
+            capped.contains("- (... 5 more; run `ab runner list`)"),
+            "{capped}"
+        );
+        assert!(capped.contains("Director fallback hold"), "{capped}");
     }
 
     #[test]
