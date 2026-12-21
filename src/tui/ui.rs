@@ -80,6 +80,7 @@ pub(super) fn render_with_version(frame: &mut Frame, app: &App, version: &str) -
     apply_ticket_link_hover(frame, app, &hits);
     apply_text_selection(frame, app, &mut hits);
     render_update_modal(frame, area, app, &mut hits);
+    render_dm_picker(frame, area, app, &mut hits);
     render_footer(frame, footer, app);
     render_toast(frame, footer, app);
 
@@ -1819,6 +1820,163 @@ fn push_reply_indicator(lines: &mut LinkedLines, reply_line: Line<'static>, gap:
     );
 }
 
+/// The centered `New message` DM picker (ADR 025, `interface.md` §2 "Direct messages").
+fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+    let Some(picker) = &app.dm_picker else {
+        return;
+    };
+    let candidates = app.filtered_dm_candidates();
+    let w = area.width.saturating_sub(4).min(64);
+    let list_rows = {
+        let mut groups = 0;
+        let mut last = None;
+        for c in &candidates {
+            if last != Some(c.group) {
+                groups += 1;
+                last = Some(c.group);
+            }
+        }
+        candidates.len() + groups * 2
+    };
+    let h = ((list_rows as u16) + 6)
+        .max(9)
+        .min(area.height.saturating_sub(2));
+    if w < 24 || h < 7 {
+        return;
+    }
+    let rect = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height.saturating_sub(h)) / 3,
+        w,
+        h,
+    );
+    hits.dm_picker.area = Some(rect);
+    frame.render_widget(ratatui::widgets::Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(Span::styled(
+            " New message ",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let iw = inner.width as usize;
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(" To: ", Style::default().fg(Color::DarkGray)),
+        Span::styled("@", Style::default().fg(Color::Cyan)),
+        Span::styled(picker.query.clone(), Style::default().fg(Color::White)),
+        Span::styled("█", Style::default().fg(Color::Cyan)),
+    ]));
+    lines.push(Line::from(Span::styled(
+        "─".repeat(iw),
+        Style::default().fg(Color::Rgb(45, 50, 60)),
+    )));
+
+    let mut row_lines: Vec<(usize, usize)> = Vec::new();
+    if candidates.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No agent matches.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    let mut last_group = None;
+    let handle_w = candidates
+        .iter()
+        .map(|c| c.peer.chars().count() + 1)
+        .max()
+        .unwrap_or(8)
+        .min(iw / 2)
+        .max(8);
+    for (idx, c) in candidates.iter().enumerate() {
+        if last_group != Some(c.group) {
+            if last_group.is_some() {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(Span::styled(
+                format!(" {}", c.group.label()),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            last_group = Some(c.group);
+        }
+        let sel = idx == picker.selected;
+        let bg = sel.then_some(Color::Rgb(35, 45, 60));
+        let with_bg = |mut s: Style| {
+            if let Some(c) = bg {
+                s = s.bg(c);
+            }
+            s
+        };
+        let (tag, tag_color) = if c.running {
+            ("● live ", Color::Green)
+        } else if c.existing {
+            ("open ", Color::DarkGray)
+        } else {
+            ("", Color::DarkGray)
+        };
+        let handle = truncate_ellipsis(&format!("@{}", c.peer), handle_w);
+        let handle_pad = handle_w.saturating_sub(handle.chars().count()) + 2;
+        let detail_budget = iw.saturating_sub(3 + handle_w + 2 + tag.chars().count() + 1);
+        let detail = truncate_ellipsis(&c.detail, detail_budget.max(1));
+        let pad =
+            iw.saturating_sub(3 + handle_w + 2 + detail.chars().count() + tag.chars().count());
+        row_lines.push((lines.len(), idx));
+        lines.push(Line::from(vec![
+            Span::styled(
+                if sel { " ▸ " } else { "   " },
+                with_bg(Style::default().fg(Color::Cyan)),
+            ),
+            Span::styled(
+                handle,
+                with_bg(if sel {
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Gray)
+                }),
+            ),
+            Span::styled(" ".repeat(handle_pad), with_bg(Style::default())),
+            Span::styled(detail, with_bg(Style::default().fg(Color::DarkGray))),
+            Span::styled(" ".repeat(pad), with_bg(Style::default())),
+            Span::styled(tag, with_bg(Style::default().fg(tag_color))),
+        ]));
+    }
+
+    let visible_h = inner.height as usize;
+    let sel_line = row_lines
+        .iter()
+        .find(|(_, i)| *i == picker.selected)
+        .map(|(l, _)| *l)
+        .unwrap_or(0);
+    let scroll = (sel_line + 1).saturating_sub(visible_h);
+    for (line, idx) in &row_lines {
+        if *line >= scroll && *line < scroll + visible_h {
+            hits.dm_picker.rows.push((
+                Rect::new(inner.x, inner.y + (*line - scroll) as u16, inner.width, 1),
+                *idx,
+            ));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), inner);
+    draw_bottom_border_items(
+        frame,
+        rect.bottom() - 1,
+        rect.x.saturating_add(1),
+        rect.width.saturating_sub(2),
+        rect.x.saturating_add(1),
+        &["↑/↓ select", "enter open", "esc cancel"],
+        None,
+        0,
+    );
+}
+
 #[cfg(test)]
 fn render_message_lines(messages: &[Message], width: usize) -> Vec<Line<'static>> {
     render_message_lines_inner(messages, width, true, Tz::UTC).lines
@@ -2682,6 +2840,83 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         ]));
     }
 
+    // DIRECT section (ADR 025): one `@<peer>` row per visible DM, then `+ New message`.
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " DIRECT",
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for ch in app.visible_dms() {
+        let item = FeedItem::Channel(ch.id.clone());
+        let is_selected =
+            matches!(&app.selected_feed, FeedLoadTarget::Channel(sel) if *sel == ch.id);
+        let is_hovered = app.hovered_feed_item.as_ref() == Some(&item);
+        if is_selected {
+            selected_row = Some(lines.len());
+        }
+        row_items.push((lines.len(), item));
+        let peer = ch.peer.as_deref().unwrap_or_default();
+        let running = app.active_turn_runs.iter().any(|t| t.actor == peer);
+        let name_budget = inner_w.saturating_sub(4).max(4);
+        let display_name = truncate_ellipsis(&format!("@{peer}"), name_budget);
+        let pad_len = inner_w.saturating_sub(4 + display_name.chars().count());
+        let bg = if is_selected && focused {
+            Some(Color::Rgb(35, 45, 60))
+        } else if is_selected {
+            Some(Color::Rgb(28, 32, 40))
+        } else if is_hovered {
+            Some(Color::Rgb(22, 27, 35))
+        } else {
+            None
+        };
+        let with_bg = |mut s: Style| {
+            if let Some(c) = bg {
+                s = s.bg(c);
+            }
+            s
+        };
+        let pointer = if is_selected { "▸ " } else { "  " };
+        let name_style = if is_selected {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let (dot, dot_color) = if running {
+            ("● ", GanttPhase::from_actor(peer).color())
+        } else {
+            ("○ ", Color::DarkGray)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                pointer,
+                with_bg(Style::default().fg(if is_selected && focused {
+                    Color::Cyan
+                } else {
+                    Color::DarkGray
+                })),
+            ),
+            Span::styled(dot, with_bg(Style::default().fg(dot_color))),
+            Span::styled(display_name, with_bg(name_style)),
+            Span::styled(" ".repeat(pad_len), with_bg(Style::default())),
+        ]));
+    }
+    let new_dm_line = lines.len();
+    {
+        let label = "+ New message";
+        let key = "^N ";
+        let pad_len = inner_w.saturating_sub(2 + label.chars().count() + key.chars().count());
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(label, Style::default().fg(Color::Cyan)),
+            Span::raw(" ".repeat(pad_len)),
+            Span::styled(key, Style::default().fg(Color::DarkGray)),
+        ]));
+    }
+
     // AGENTS section (running agents only, plus sticky focused agent if just finished)
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
@@ -2789,6 +3024,13 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
             hits.modal_feed_rows.push((screen_y, item));
         }
     }
+    {
+        let scroll = scroll_y as usize;
+        if new_dm_line >= scroll && new_dm_line < scroll + visible_h {
+            let y = inner.y + (new_dm_line - scroll) as u16;
+            hits.new_dm_button = Some(Rect::new(inner.x, y, inner.width, 1));
+        }
+    }
 
     let lines_below = lines
         .len()
@@ -2829,6 +3071,8 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     let prefix_budget = title_budget.saturating_sub(display_width(suffix)).max(6);
                     format!("{}{suffix}", truncate_display_width(&prefix, prefix_budget))
                 }
+            } else if let Some(peer) = app.selected_dm_peer() {
+                format!("@{peer} · direct message")
             } else {
                 format!("#{cid}")
             };
@@ -3542,10 +3786,15 @@ fn render_feed_channel_column(
             FeedLoadTarget::Agent(_) => None,
         };
         let reply_line = match &app.selected_feed {
-            FeedLoadTarget::Channel(cid) => reply_responder_for_channel(cid, &app.channel_config)
-                .and_then(|r| {
-                    channel_reply_indicator(app.active_channel_reply_state(), &r.label, app)
-                }),
+            FeedLoadTarget::Channel(cid) => reply_responder_for_channel(
+                cid,
+                app.channels
+                    .iter()
+                    .find(|c| c.id == *cid)
+                    .and_then(|c| c.peer.as_deref()),
+                &app.channel_config,
+            )
+            .and_then(|r| channel_reply_indicator(app.active_channel_reply_state(), &r.label, app)),
             FeedLoadTarget::Agent(_) => None,
         };
         if let Some(reply_line) = reply_line {
@@ -5638,6 +5887,7 @@ mod tests {
             kind: "build".to_string(),
             build_id: None,
             pinned_summary: Some("Stage: **coding** | see [plan](https://example.com)".to_string()),
+            peer: None,
         }];
         app.selected_feed = FeedLoadTarget::Channel("build-demo".to_string());
         app.loaded_channel_id = Some("build-demo".to_string());
@@ -6456,12 +6706,14 @@ mod tests {
                 kind: "repo".to_string(),
                 build_id: None,
                 pinned_summary: None,
+                peer: None,
             },
             TuiChannelSummary {
                 id: "build-t-10-focus".to_string(),
                 kind: "build".to_string(),
                 build_id: Some("bld_t-10-focus".to_string()),
                 pinned_summary: None,
+                peer: None,
             },
         ];
 
@@ -8642,6 +8894,7 @@ mod tests {
                 kind: kind.to_string(),
                 build_id: build_id.map(str::to_string),
                 pinned_summary: None,
+                peer: None,
             })
             .collect();
         app.channels_open = true;
@@ -9504,12 +9757,14 @@ mod tests {
                 kind: "repo".to_string(),
                 build_id: None,
                 pinned_summary: None,
+                peer: None,
             },
             TuiChannelSummary {
                 id: ch_id.clone(),
                 kind: "build".to_string(),
                 build_id: Some(build.id.clone()),
                 pinned_summary: None,
+                peer: None,
             },
         ];
         app.tickets = vec![mk_ticket("T-42", "Auth flow")];
@@ -9610,6 +9865,7 @@ mod tests {
             kind: "build".to_string(),
             build_id: Some(build.id.clone()),
             pinned_summary: None,
+            peer: None,
         }];
         app.tickets = vec![mk_ticket("T-42", "Auth flow")];
         app.open_channel_link(&ch_id);

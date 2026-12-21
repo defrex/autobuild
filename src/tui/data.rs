@@ -39,6 +39,8 @@ pub struct TuiChannelSummary {
     pub kind: String,
     pub build_id: Option<String>,
     pub pinned_summary: Option<String>,
+    /// The DM peer for `kind = "dm"` (ADR 025), read from `channels.peer`.
+    pub peer: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +72,8 @@ pub struct TuiDataSnapshot {
     pub tickets: Vec<Ticket>,
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
+    /// Enabled reactive custom roles `(name, description)` the user can DM (ADR 025 §2).
+    pub dm_reactive_roles: Vec<(String, String)>,
 
     // Always-available Director Briefing & `#general` conversation for Build mode
     pub director_briefing: Option<String>,
@@ -141,6 +145,7 @@ pub struct TuiDataLoader {
     repo_root: PathBuf,
     db_path: PathBuf,
     channel_config: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
+    dm_reactive_roles: Vec<(String, String)>,
     last_snapshot: Option<BoardChangeSnapshot>,
     last_feed_target: Option<FeedLoadTarget>,
     tailed_turn: Option<TurnRun>,
@@ -170,6 +175,7 @@ impl TuiDataLoader {
             repo_root,
             db_path,
             channel_config: Default::default(),
+            dm_reactive_roles: Vec::new(),
             last_snapshot: None,
             last_feed_target: None,
             tailed_turn: None,
@@ -291,11 +297,19 @@ impl TuiDataLoader {
         }
     }
 
+    /// Opens (creating if needed) the user's DM with `peer` (`ab dm open` semantics, ADR 025)
+    /// and returns its channel id. Record mode only: the live loop runs [`open_dm`] off the UI
+    /// thread.
+    pub fn open_dm(&self, peer: &str) -> Result<String> {
+        open_dm(&self.repo_root, peer)
+    }
+
     pub fn load_full(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiDataSnapshot> {
         let config = crate::config::Config::load(&self.repo_root)?;
         let mut board = Board::open_and_init(&self.db_path)?;
         board.ensure_custom_channels(&config.channels)?;
         self.channel_config = active_channel_config(&config);
+        self.dm_reactive_roles = dm_reactive_roles(&config);
         drop(board);
         let board = Board::open(&self.db_path)?;
         let snapshot_token = board.change_snapshot("user")?;
@@ -350,6 +364,7 @@ impl TuiDataLoader {
                 kind: ch.kind,
                 build_id: ch.build_id,
                 pinned_summary: ch.pinned_summary,
+                peer: ch.peer,
             })
             .collect();
 
@@ -448,9 +463,11 @@ impl TuiDataLoader {
                         };
                         loaded_channel_reply_state = if ch.id == "general" {
                             general_reply_state
-                        } else if let Some(r) =
-                            reply_responder_for_channel(&ch.id, &self.channel_config)
-                        {
+                        } else if let Some(r) = reply_responder_for_channel(
+                            &ch.id,
+                            ch.peer.as_deref(),
+                            &self.channel_config,
+                        ) {
                             let owned_wakes;
                             let wakes = if r.actor == "director" {
                                 &director_wakes
@@ -563,6 +580,7 @@ impl TuiDataLoader {
             loaded_channel_receipt,
             loaded_channel_reply_state,
             channel_config: self.channel_config.clone(),
+            dm_reactive_roles: self.dm_reactive_roles.clone(),
             loaded_agent_turn: self.tailed_turn.clone().or(target_agent_turn),
             loaded_agent_events: self.live_events.iter().cloned().collect(),
             loaded_agent_raw_lines: self.raw_lines.clone(),
@@ -577,8 +595,9 @@ impl TuiDataLoader {
         let board = Board::open(&self.db_path)?;
         let curr_snapshot = board.change_snapshot("user")?;
 
-        let config_changed = active_channel_config(&crate::config::Config::load(&self.repo_root)?)
-            != self.channel_config;
+        let config = crate::config::Config::load(&self.repo_root)?;
+        let config_changed = active_channel_config(&config) != self.channel_config
+            || dm_reactive_roles(&config) != self.dm_reactive_roles;
         let target_changed = self.last_feed_target.as_ref() != feed_target || config_changed;
         let board_changed = self.last_snapshot.as_ref() != Some(&curr_snapshot);
         // Checked before the transcript tail, so a streaming `@agent` never masks a supervisor
@@ -685,6 +704,8 @@ fn channel_sort_key(ch: &Channel) -> (u8, usize, &str) {
         }
     } else if ch.kind == "custom" {
         (1, 0, ch.id.as_str())
+    } else if ch.kind == "dm" {
+        (3, 0, ch.id.as_str())
     } else {
         (2, 0, ch.id.as_str())
     }
@@ -758,6 +779,30 @@ pub(crate) struct ReplyResponder {
     pub label: String,
 }
 
+/// `Service::dm_open` as `user` for the repository at `repo_root`; returns the DM channel id.
+pub(crate) fn open_dm(repo_root: &Path, peer: &str) -> Result<String> {
+    let svc = Service::for_repo(repo_root.to_path_buf(), "user".to_string(), None)?;
+    Ok(svc.dm_open(peer)?.id)
+}
+
+/// Enabled reactive custom roles as `(name, description)`, in name order: the DM-able roles of
+/// the New message picker (ADR 025 §2).
+pub(crate) fn dm_reactive_roles(config: &crate::config::Config) -> Vec<(String, String)> {
+    config
+        .enabled_reactive_names()
+        .into_iter()
+        .map(|name| {
+            let description = config
+                .custom_reactive(&name)
+                .and_then(|r| r.description.as_deref())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            (name, description)
+        })
+        .collect()
+}
+
 /// Configured channels with each `responder` narrowed to the *active* one: a disabled or removed
 /// reactive custom role responder becomes `None` (no auto-responder while disabled, ADR 024).
 pub(crate) fn active_channel_config(
@@ -777,11 +822,23 @@ pub(crate) fn active_channel_config(
 /// Maps a channel to its responder: repo channels (`#general`, `#intake`, `#merges`,
 /// `#escalations`) and enabled custom director channels → Director; enabled custom channels with
 /// an active reactive custom role responder → that role; `#build-<slug>` → `lead:<slug>`;
+/// a DM (`peer` = its `channels.peer`, ADR 025) → the peer (`lead` label for `lead:<slug>`);
 /// anything else → `None`. `configured` holds [`active_channel_config`] responders.
 pub(crate) fn reply_responder_for_channel(
     channel_id: &str,
+    peer: Option<&str>,
     configured: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,
 ) -> Option<ReplyResponder> {
+    if let Some(peer) = peer {
+        return Some(ReplyResponder {
+            actor: peer.to_string(),
+            label: if peer.starts_with("lead:") {
+                "lead".to_string()
+            } else {
+                peer.to_string()
+            },
+        });
+    }
     if REPO_CHANNELS.contains(&channel_id) {
         return Some(ReplyResponder {
             actor: "director".to_string(),
@@ -1883,7 +1940,7 @@ mod tests {
     fn reply_responder_maps_repo_channels_to_director_and_build_channels_to_lead() {
         for ch in ["general", "intake", "merges", "escalations"] {
             assert_eq!(
-                reply_responder_for_channel(ch, &Default::default()),
+                reply_responder_for_channel(ch, None, &Default::default()),
                 Some(ReplyResponder {
                     actor: "director".to_string(),
                     label: "director".to_string(),
@@ -1892,18 +1949,18 @@ mod tests {
             );
         }
         assert_eq!(
-            reply_responder_for_channel("build-foo", &Default::default()),
+            reply_responder_for_channel("build-foo", None, &Default::default()),
             Some(ReplyResponder {
                 actor: "lead:foo".to_string(),
                 label: "lead".to_string(),
             })
         );
         assert_eq!(
-            reply_responder_for_channel("build-", &Default::default()),
+            reply_responder_for_channel("build-", None, &Default::default()),
             None
         );
         assert_eq!(
-            reply_responder_for_channel("random", &Default::default()),
+            reply_responder_for_channel("random", None, &Default::default()),
             None
         );
     }
@@ -1932,15 +1989,15 @@ mod tests {
         }
         let active = active_channel_config(&config);
         assert_eq!(
-            reply_responder_for_channel("user-feedback", &active),
+            reply_responder_for_channel("user-feedback", None, &active),
             Some(ReplyResponder {
                 actor: "feedback".into(),
                 label: "feedback".into(),
             })
         );
-        assert_eq!(reply_responder_for_channel("quiet", &active), None);
+        assert_eq!(reply_responder_for_channel("quiet", None, &active), None);
         // A raw (unnormalized) map would wrongly attribute the disabled role.
-        assert!(reply_responder_for_channel("quiet", &config.channels).is_some());
+        assert!(reply_responder_for_channel("quiet", None, &config.channels).is_some());
     }
 
     #[test]
