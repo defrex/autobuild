@@ -466,7 +466,7 @@ fn recovered_failed_director_superseded_by_override_change() {
                 runner: "sh:human".into(),
                 model: None,
                 args: vec![],
-                ttl_seconds: None,
+                ttl_seconds: 3600,
                 reason: String::new(),
             },
             "user",

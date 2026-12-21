@@ -685,9 +685,16 @@ fn guide_is_rejected_as_a_specialist_role() {
     let out = ab(
         &root,
         &root,
-        &["runner", "override", "guide", "--runner", "claude"],
+        &[
+            "runner", "override", "guide", "--runner", "claude", "--ttl", "1h",
+        ],
     );
     assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("invalid override scope `guide`"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 const P_LIVE: &str = ".autobuild/skills/ab-coder/SKILL.md";

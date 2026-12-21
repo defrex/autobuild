@@ -302,7 +302,9 @@ fn spawn_flags_route_one_job_and_record_runner_args_and_layers() {
     let repo_err = ab_err(
         root,
         "user",
-        &["runner", "override", "coder", "--runner", "gpt"],
+        &[
+            "runner", "override", "coder", "--runner", "gpt", "--ttl", "1h",
+        ],
     );
     let first_line = |s: &str| s.lines().last().unwrap_or("").to_string();
     assert_eq!(first_line(&err), first_line(&repo_err));
@@ -540,7 +542,9 @@ fn runner_list_reports_spawn_only_jobs_with_a_discriminated_filtered_shape() {
     ab_ok(
         root,
         "user",
-        &["runner", "override", "lead", "--runner", "codex"],
+        &[
+            "runner", "override", "lead", "--runner", "codex", "--ttl", "1h",
+        ],
     );
     let mut expected_repo_keys: Vec<String> = REPO_KEYS.iter().map(|s| s.to_string()).collect();
     expected_repo_keys.push("kind".into());
@@ -678,7 +682,9 @@ fn running_job_reports_launch_facts_even_after_a_later_override() {
     ab_ok(
         root,
         "user",
-        &["runner", "override", "tester", "--runner", "codex"],
+        &[
+            "runner", "override", "tester", "--runner", "codex", "--ttl", "1h",
+        ],
     );
     let j = entry(&ab_json(root, "user", &["runner", "list"]));
     assert_eq!(j["effective"]["source"], "launch");
@@ -735,7 +741,9 @@ fn build_scoped_clear_leaves_siblings_and_the_hold_while_bare_all_clears_everyth
     ab_ok(
         root,
         "user",
-        &["runner", "override", "coder", "--runner", "codex"],
+        &[
+            "runner", "override", "coder", "--runner", "codex", "--ttl", "1h",
+        ],
     );
     let timer = install_hold(&mut open_board(root));
 

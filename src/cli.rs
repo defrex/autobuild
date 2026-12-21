@@ -773,7 +773,8 @@ pub enum RunnerCmd {
         /// omitted; --build: replaces inherited args)
         #[arg(long = "arg", allow_hyphen_values = true, value_name = "ARG")]
         args: Vec<String>,
-        /// Optional time-to-live (e.g. `30m`, `2h`); omit for no expiry
+        /// Time-to-live (e.g. `30m`, `2h`, or bare seconds). Required for repo-wide overrides;
+        /// optional with --build
         #[arg(long)]
         ttl: Option<String>,
         /// Why the override is being set (shown in the `#general` notice)
@@ -888,6 +889,10 @@ mod tests {
                 "missing `{form}`: {help}"
             );
         }
+        assert!(
+            help.contains("Required for repo-wide overrides; optional with --build"),
+            "{help}"
+        );
     }
 
     #[test]

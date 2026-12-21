@@ -3400,7 +3400,7 @@ impl Service {
         runner: &str,
         model: Option<&str>,
         args: &[String],
-        ttl: Option<&str>,
+        ttl: &str,
         reason: Option<&str>,
     ) -> Result<SetOverrideOutcome> {
         self.require_capability("runners", "set runner overrides", false)?;
@@ -3413,7 +3413,7 @@ impl Service {
         {
             bail!("--model must not be empty");
         }
-        let ttl_seconds = parse_override_ttl(ttl)?;
+        let ttl_seconds = parse_required_override_ttl(ttl)?;
         let mut board = self.open_board()?;
         board.set_runner_override(
             &NewRunnerOverride {
@@ -4547,18 +4547,19 @@ fn resolve_unique_implicit_slug(board: &Board, base_slug: &str) -> Result<String
     bail!("could not allocate a unique build slug derived from `{base_slug}`");
 }
 
-/// `--ttl` for `ab runner override` (repo-wide and per-build): `None` = no expiry.
-fn parse_override_ttl(ttl: Option<&str>) -> Result<Option<i64>> {
-    match ttl {
-        Some(raw) => {
-            let secs = parse_duration_seconds(raw)?;
-            if secs <= 0 {
-                bail!("--ttl must be greater than zero (got `{raw}`)");
-            }
-            Ok(Some(secs))
-        }
-        None => Ok(None),
+/// Required `--ttl` for a repo-wide `ab runner override` (ADR 009 amendment 2026-12-21):
+/// parsed seconds, > 0.
+fn parse_required_override_ttl(raw: &str) -> Result<i64> {
+    let secs = parse_duration_seconds(raw)?;
+    if secs <= 0 {
+        bail!("--ttl must be greater than zero (got `{raw}`)");
     }
+    Ok(secs)
+}
+
+/// Optional `--ttl` for a per-build `ab runner override --build`: `None` = no expiry.
+fn parse_override_ttl(ttl: Option<&str>) -> Result<Option<i64>> {
+    ttl.map(parse_required_override_ttl).transpose()
 }
 
 pub fn parse_duration_seconds(input: &str) -> Result<i64> {

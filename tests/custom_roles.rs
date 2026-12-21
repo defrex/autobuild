@@ -250,7 +250,7 @@ fn service_capability_action_matrix() {
             }
             if capability == "runners" {
                 results.extend([
-                    s.runner_override("audit", "sh:true", None, &[], None, None)
+                    s.runner_override("audit", "sh:true", None, &[], "1h", None)
                         .map(|_| ()),
                     s.runner_build_override(
                         "missing",

@@ -2461,6 +2461,22 @@ impl Supervisor {
             board.restart_request().ok().flatten().as_ref(),
         );
 
+        // One `## Active Runner Overrides` snapshot (ADR 009 amendment 2026-12-21) feeds both
+        // prompt variants. A read error omits it rather than blocking the Director turn.
+        let overrides_section = (|| -> Result<Option<String>> {
+            let hold = board
+                .director_fallback_hold()?
+                .map(|l| crate::runner_overrides::DirectorFallbackHold::from_lease(&l));
+            Ok(crate::runner::format_active_runner_overrides_section(
+                &board.list_runner_overrides(false)?,
+                &board.list_build_runner_overrides(None, false)?,
+                hold.as_ref(),
+                chrono::Utc::now(),
+            ))
+        })()
+        .ok()
+        .flatten();
+
         let config_runner = self.config.resolve_role("director");
         let runner_cfg = board
             .preview_effective_runner(&RunnerTarget::director(), &config_runner)?
@@ -2527,6 +2543,9 @@ impl Supervisor {
                 if let Some(section) = &restart_section {
                     push_prompt_section(&mut prompt, section);
                 }
+                if let Some(section) = &overrides_section {
+                    push_prompt_section(&mut prompt, section);
+                }
                 push_prompt_section(
                     &mut prompt,
                     &crate::runner::custom_channels_and_roles_section(&self.config),
@@ -2571,6 +2590,9 @@ impl Supervisor {
                 Some(&display_tz_section),
             )?;
             if let Some(section) = &restart_section {
+                push_prompt_section(&mut prompt, section);
+            }
+            if let Some(section) = &overrides_section {
                 push_prompt_section(&mut prompt, section);
             }
             push_prompt_section(

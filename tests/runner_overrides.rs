@@ -178,7 +178,7 @@ fn role_and_default_overrides_select_runners_wholesale_and_record_provenance() {
             "sh:cat >/dev/null; echo OVR",
             None,
             &[],
-            None,
+            "1h",
             Some("coder swap"),
         )
         .unwrap();
@@ -188,7 +188,7 @@ fn role_and_default_overrides_select_runners_wholesale_and_record_provenance() {
             "sh:cat >/dev/null; echo DEF",
             None,
             &[],
-            Some("1h"),
+            "1h",
             None,
         )
         .unwrap();
@@ -299,7 +299,7 @@ fn personal_primary_sits_below_local_toml_and_board_overrides() {
             "sh:cat >/dev/null; echo OVR",
             None,
             &[],
-            None,
+            "1h",
             Some("coder swap"),
         )
         .unwrap();
@@ -321,7 +321,7 @@ fn expired_override_is_ignored_then_pruned_by_tick_with_one_wake_free_notice() {
     write_config(&root, BASE_CONFIG);
     let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.init(false).unwrap();
-    user.runner_override("coder", "codex", None, &[], Some("1s"), None)
+    user.runner_override("coder", "codex", None, &[], "1s", None)
         .unwrap();
     let board = open_board(&root);
     assert_eq!(general_system_notices(&board).len(), 1);
@@ -353,7 +353,9 @@ fn runner_cli_enforces_authority_validates_input_and_emits_json() {
 
     for actor in ["coder:x", "lead:x", "planner:x"] {
         for args in [
-            vec!["runner", "override", "coder", "--runner", "codex"],
+            vec![
+                "runner", "override", "coder", "--runner", "codex", "--ttl", "30m",
+            ],
             vec!["runner", "clear", "coder"],
             vec!["runner", "list"],
         ] {
@@ -401,9 +403,17 @@ fn runner_cli_enforces_authority_validates_input_and_emits_json() {
     let set2 = ab_json(
         &root,
         "director",
-        &["runner", "override", "default", "--runner", "sh:echo hi"],
+        &[
+            "runner",
+            "override",
+            "default",
+            "--runner",
+            "sh:echo hi",
+            "--ttl",
+            "30m",
+        ],
     );
-    assert!(set2["override"]["expires_at"].is_null());
+    assert!(set2["override"]["expires_at"].is_string());
 
     let list = ab_json(&root, "director", &["runner", "list"]);
     assert_eq!(list.as_array().unwrap().len(), 2);
@@ -418,10 +428,18 @@ fn runner_cli_enforces_authority_validates_input_and_emits_json() {
     assert_eq!(cleared["hold_lifted"], false);
 
     for bad in [
-        vec!["runner", "override", "bogus", "--runner", "codex"],
-        vec!["runner", "override", "lead:x", "--runner", "codex"],
-        vec!["runner", "override", "coder", "--runner", "gpt"],
-        vec!["runner", "override", "coder", "--runner", "sh:"],
+        vec![
+            "runner", "override", "bogus", "--runner", "codex", "--ttl", "30m",
+        ],
+        vec![
+            "runner", "override", "lead:x", "--runner", "codex", "--ttl", "30m",
+        ],
+        vec![
+            "runner", "override", "coder", "--runner", "gpt", "--ttl", "30m",
+        ],
+        vec![
+            "runner", "override", "coder", "--runner", "sh:", "--ttl", "30m",
+        ],
         vec![
             "runner", "override", "coder", "--runner", "codex", "--ttl", "0",
         ],
@@ -459,12 +477,12 @@ fn runner_override_accepts_resume_shell_forms_and_rounds_countdowns_up() {
     let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.init(false).unwrap();
 
-    user.runner_override("coder", "sh+resume:echo hi", None, &[], Some("30m"), None)
+    user.runner_override("coder", "sh+resume:echo hi", None, &[], "30m", None)
         .unwrap();
-    user.runner_override("lead", "cmd+resume:/bin/true", None, &[], None, None)
+    user.runner_override("lead", "cmd+resume:/bin/true", None, &[], "1h", None)
         .unwrap();
     let err = user
-        .runner_override("default", "bogus", None, &[], None, None)
+        .runner_override("default", "bogus", None, &[], "1h", None)
         .unwrap_err()
         .to_string();
     assert!(
@@ -480,7 +498,7 @@ fn runner_override_accepts_resume_shell_forms_and_rounds_countdowns_up() {
         "{human}"
     );
     assert!(
-        human.contains("lead → cmd+resume:/bin/true by user, no expiry"),
+        human.contains("lead → cmd+resume:/bin/true by user, expires in 1h"),
         "{human}"
     );
     let status = ab(&root, "user", &["status"]);
@@ -1320,7 +1338,7 @@ fn human_set_lifts_hold_and_the_new_runner_handles_queued_wakes() {
         .unwrap();
     let human = format!("sh:cat > {}", h.display());
     let set = user
-        .runner_override("director", &human, None, &[], None, Some("manual"))
+        .runner_override("director", &human, None, &[], "1h", Some("manual"))
         .unwrap();
     assert!(set.hold_lifted);
     tick_until(
@@ -1398,7 +1416,7 @@ fn failing_human_director_override_is_replaced_by_system_failover() {
         "",
     ));
     let human = "sh:cat >/dev/null; echo HUMAN_DOWN >&2; exit 4";
-    user.runner_override("director", human, None, &[], Some("2h"), Some("try it"))
+    user.runner_override("director", human, None, &[], "2h", Some("try it"))
         .unwrap();
     user.msg_post("general", "go", None, &[]).unwrap();
     let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
@@ -1573,15 +1591,15 @@ fn human_override_set_or_clear_during_failing_turn_supersedes_failover() {
             )),
             "",
         ));
-        user.runner_override("lead", "codex", None, &[], None, None)
+        user.runner_override("lead", "codex", None, &[], "1h", None)
             .unwrap();
         match change {
             ClearRow => {
-                user.runner_override("director", &primary, None, &[], None, None)
+                user.runner_override("director", &primary, None, &[], "1h", None)
                     .unwrap();
             }
             ClearAfterPrune => {
-                user.runner_override("director", "codex", None, &[], Some("1s"), None)
+                user.runner_override("director", "codex", None, &[], "1s", None)
                     .unwrap();
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
@@ -1612,7 +1630,7 @@ fn human_override_set_or_clear_during_failing_turn_supersedes_failover() {
         let human = format!("sh:cat > {}", h.display());
         match change {
             Set => {
-                user.runner_override("director", &human, None, &[], None, None)
+                user.runner_override("director", &human, None, &[], "1h", None)
                     .unwrap();
             }
             ClearAllNoRow => {
@@ -1783,7 +1801,7 @@ fn human_set_or_clear_before_fallback_dispatch_wins_over_pending_row() {
             fs::write(&ok, "").unwrap();
         } else {
             let out = user
-                .runner_override("director", &human, None, &[], None, None)
+                .runner_override("director", &human, None, &[], "1h", None)
                 .unwrap();
             assert!(out.superseded_pending);
         }
@@ -2560,7 +2578,7 @@ fn status_surfaces_active_overrides_pending_rows_and_fallback_hold() {
     assert_eq!(js["runner_overrides"], serde_json::json!([]));
     assert!(js["director_fallback_hold"].is_null());
 
-    user.runner_override("coder", "codex", None, &[], Some("1h"), Some("quota"))
+    user.runner_override("coder", "codex", None, &[], "1h", Some("quota"))
         .unwrap();
     let board = open_board(&root);
     board
@@ -3372,4 +3390,235 @@ fn custom_writer_pr_boundary_and_spawn_override() {
     granted
         .build_update(Some("foreign"), None, None, Some("permitted"), None)
         .unwrap();
+}
+
+// --- Required repo-wide TTL + Director prompt visibility (ADR 009 amendment 2026-12-21) -------
+
+#[test]
+fn repo_wide_override_requires_ttl_but_per_build_override_does_not() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(&root, BASE_CONFIG);
+    let director = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+
+    let out = ab(
+        &root,
+        "user",
+        &["runner", "override", "coder", "--runner", "codex"],
+    );
+    assert!(!out.status.success(), "missing --ttl must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    for needle in [
+        "--ttl <duration>",
+        "autobuild.toml",
+        ".autobuild/local.toml",
+    ] {
+        assert!(err.contains(needle), "missing `{needle}`: {err}");
+    }
+    let list = ab_json(&root, "user", &["runner", "list"]);
+    assert!(list.as_array().unwrap().is_empty(), "{list}");
+
+    // Service and Board reject non-positive TTLs too.
+    for bad in ["0", "-5m", "abc"] {
+        assert!(
+            director
+                .runner_override("coder", "codex", None, &[], bad, None)
+                .is_err(),
+            "{bad}"
+        );
+    }
+
+    let ok = ab(
+        &root,
+        "user",
+        &[
+            "runner", "override", "coder", "--runner", "codex", "--ttl", "30m", "--reason", "quota",
+        ],
+    );
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(
+        stdout.contains("coder → codex by user, expires in 30m — quota"),
+        "{stdout}"
+    );
+
+    let t = director.ticket_create("T", "S", "ready", None).unwrap();
+    director.build_start(&t.id, Some("ttlb"), None).unwrap();
+    let no_ttl = ab_json(
+        &root,
+        "user",
+        &[
+            "runner", "override", "--build", "ttlb", "default", "--model", "m",
+        ],
+    );
+    assert!(no_ttl["override"]["expires_at"].is_null(), "{no_ttl}");
+    let with_ttl = ab_json(
+        &root,
+        "user",
+        &[
+            "runner", "override", "--build", "ttlb", "lead", "--model", "m", "--ttl", "1h",
+        ],
+    );
+    assert!(with_ttl["override"]["expires_at"].is_string(), "{with_ttl}");
+    let svc_none = director
+        .runner_build_override("ttlb", "coder", None, Some("m2"), &[], None, None)
+        .unwrap();
+    assert_eq!(svc_none.override_row.expires_at, None);
+    let svc_some = director
+        .runner_build_override("ttlb", "coder", None, Some("m2"), &[], Some("2h"), None)
+        .unwrap();
+    assert!(svc_some.override_row.expires_at.is_some());
+}
+
+#[test]
+fn legacy_no_expiry_override_stays_active_readable_and_clearable() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(&root, BASE_CONFIG);
+    let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
+    user.init(false).unwrap();
+    // A pre-enforcement activated row: no expiry.
+    open_board(&root)
+        .conn()
+        .execute(
+            "INSERT INTO runner_overrides (scope, runner, set_by, created_at, activated_at)
+             VALUES ('lead', 'codex', 'user', '2026-01-01T00:00:00+00:00',
+                     '2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+
+    let active = open_board(&root)
+        .active_runner_override("lead")
+        .unwrap()
+        .expect("legacy row stays active");
+    assert_eq!(active.expires_at, None);
+
+    let human = ab(&root, "user", &["runner", "list"]);
+    let human = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        human.contains("lead → codex by user, no expiry (legacy)"),
+        "{human}"
+    );
+    let json = ab_json(&root, "user", &["runner", "list"]);
+    let rows = json.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{json}");
+    assert!(rows[0]["expires_at"].is_null(), "{json}");
+    let status = ab(&root, "user", &["status"]);
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(status.contains("no expiry (legacy)"), "{status}");
+
+    let cleared = ab_json(&root, "user", &["runner", "clear", "lead"]);
+    assert_eq!(cleared["cleared"].as_array().unwrap().len(), 1);
+    assert!(
+        ab_json(&root, "user", &["runner", "list"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        open_board(&root)
+            .active_runner_override("lead")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn fresh_reactive_director_prompt_lists_active_runner_overrides_only_when_present() {
+    let capture = TempDir::new().unwrap();
+    let runner = format!(
+        "sh:cat > {}/director-$AB_TURN_ID.prompt.txt",
+        capture.path().display()
+    );
+    let (_tmp, root, user) = setup_repo(&reactive_config(&runner, None, ""));
+    let prompt_for = |turn: &DirTurn| {
+        fs::read_to_string(
+            capture
+                .path()
+                .join(format!("director-{}.prompt.txt", turn.id)),
+        )
+        .unwrap()
+    };
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+
+    user.msg_post("general", "first", None, &[]).unwrap();
+    tick_until(
+        &mut sup,
+        &root,
+        |b| director_turns(b).iter().any(|t| t.ended_at.is_some()),
+        "first Director turn",
+    );
+    let before = director_turns(&open_board(&root));
+    let first = prompt_for(before.last().unwrap());
+    assert!(!first.contains("## Active Runner Overrides"), "{first}");
+
+    let t = user.ticket_create("T", "S", "ready", None).unwrap();
+    user.build_start(&t.id, Some("ovb"), None).unwrap();
+    let set = ab(
+        &root,
+        "user",
+        &[
+            "runner",
+            "override",
+            "coder",
+            "--runner",
+            "sh:cat >/dev/null",
+            "--ttl",
+            "1h",
+            "--reason",
+            "quota",
+        ],
+    );
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let set = ab(
+        &root,
+        "user",
+        &[
+            "runner", "override", "--build", "ovb", "lead", "--model", "m",
+        ],
+    );
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+
+    user.msg_post("general", "second", None, &[]).unwrap();
+    let n = before.len();
+    tick_until(
+        &mut sup,
+        &root,
+        |b| {
+            let turns = director_turns(b);
+            turns.len() > n && turns.iter().all(|t| t.ended_at.is_some())
+        },
+        "second Director turn",
+    );
+    let turns = director_turns(&open_board(&root));
+    let second = turns[n..]
+        .iter()
+        .map(prompt_for)
+        .find(|p| p.contains("second"))
+        .expect("a prompt carrying the second message");
+    assert!(
+        second.contains(
+            "## Active Runner Overrides\n- repo coder → sh:cat >/dev/null by user, expires in "
+        ),
+        "{second}"
+    );
+    assert!(
+        second.contains("- build ovb/lead → model `m` (set by `user`, no expiry)"),
+        "{second}"
+    );
+    assert!(second.contains("`ab runner clear <scope>`"), "{second}");
 }

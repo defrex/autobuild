@@ -283,7 +283,8 @@ Promotion never overwrites a team's shared files.
 
 - Each role runs through a local CLI runner: `claude`, `codex`, `agy`, or a shell or executable form (`sh:<cmd>`, `cmd:<path>` and their `+resume` variants) that wraps any other agent CLI (see `custom-runners.md`).
 - `[roles.<role>]` and `[roles.default]` choose a runner, model and extra args; `[director]` configures the Director separately.
-- The Director can swap a runner temporarily with `ab runner override <scope> --runner <runner>`; `[director.fallback]` is a deterministic fallback for reactive Director turns.
+- The Director can swap a runner temporarily with `ab runner override <scope> --runner <runner> --ttl <duration>`; `[director.fallback]` is a deterministic fallback for reactive Director turns.
+- Repo-wide overrides always expire (`--ttl` is required); permanent changes go in `autobuild.toml` or `.autobuild/local.toml`. Reactive Director prompts list active overrides and any fallback hold under `## Active Runner Overrides`.
 - Per-build (`ab runner override --build <slug> ...`, Director / User) and per-spawn (`ab spawn <role> --runner/--model/--arg`, a Lead on its own build) overrides route one build or one job; they are partial, so `--model` alone keeps the resolved runner and args.
 
 ## Setting Up or Repairing
