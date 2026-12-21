@@ -258,8 +258,13 @@ impl InitRefusal {
                         i.changed.join(", ")
                     )
                 };
+                let note = i
+                    .note
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default();
                 format!(
-                    "{review}from the repository root run `{}`, then re-run `ab init --shared` to promote again (or `ab init` to stay personal)",
+                    "{review}from the repository root run `{}`{note}, then re-run `ab init --shared` to promote again (or `ab init` to stay personal)",
                     i.recovery.join(" && ")
                 )
             }

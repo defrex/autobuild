@@ -599,6 +599,28 @@ pub fn remove_info_exclude_lines(dir: &Path, patterns: &[&str]) -> Result<Vec<St
     Ok(removed)
 }
 
+/// Which of `patterns` are lines of the local exclude file (exact, a trailing `\r` tolerated), in
+/// `patterns` order. A missing file has none.
+pub fn info_exclude_lines_present(dir: &Path, patterns: &[&str]) -> Result<Vec<String>> {
+    let exclude_path = info_exclude_path(dir)?;
+    let existing = match std::fs::read(&exclude_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {}", exclude_path.display()));
+        }
+    };
+    let lines: Vec<&[u8]> = existing
+        .split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .collect();
+    Ok(patterns
+        .iter()
+        .filter(|p| lines.contains(&p.as_bytes()))
+        .map(|p| p.to_string())
+        .collect())
+}
+
 /// Whether the rule deciding `rel` (`git check-ignore -v --no-index`, read NUL-separated) is one
 /// of `patterns` in the local exclude file. Any failure to run or parse the check, a rule from
 /// another source (a `.gitignore`, `core.excludesFile`) or another pattern is `false`.

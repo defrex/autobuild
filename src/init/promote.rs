@@ -3,7 +3,8 @@
 //! [`plan`] is read-only: it validates the personal setup, preflights every shared destination
 //! and returns the preview. [`execute`] holds the supervisor lease, re-plans, and exports the
 //! primary (verbatim), the distributed skill files and their baselines, and the shared
-//! `.claude/skills/ab-*` links. Its commit point retires the personal primary into
+//! `.claude/skills/ab-*` links, after retiring any personal `ab skills install --local` discovery
+//! links (and their `.git/info/exclude` lines) in the way. Its commit point retires the personal primary into
 //! `.autobuild/promoted/<UTC stamp>/autobuild.toml`, next to the `promotion.json` journal. A
 //! failure before that point rolls back exactly what this run wrote; anything it cannot remove
 //! safely is reported, and [`unfinished`] makes every later `ab init` refuse with the recovery
@@ -114,6 +115,10 @@ pub struct PromotionPlan {
     /// `.claude/skills/ab-<n>` links that are already exact; never touched.
     pub kept_links: Vec<String>,
     pub claude: ClaudeLinks,
+    /// Personal `ab skills install --local` discovery links removed before exporting (setup §5).
+    pub retired_links: Vec<JournalLink>,
+    /// Their managed `.git/info/exclude` lines present now, removed with them.
+    pub retired_excludes: Vec<String>,
     /// Absent directories to create, shallowest first.
     pub dirs_to_create: Vec<String>,
     /// Personal paths that stay private (never exported).
@@ -131,6 +136,8 @@ struct PlanIdentity<'a> {
     files: Vec<(&'a str, &'a str, &'a [u8])>,
     links: &'a [String],
     dirs: &'a [String],
+    retired_links: &'a [JournalLink],
+    retired_excludes: &'a [String],
 }
 
 impl PromotionPlan {
@@ -144,6 +151,8 @@ impl PromotionPlan {
                 .collect(),
             links: &self.links,
             dirs: &self.dirs_to_create,
+            retired_links: &self.retired_links,
+            retired_excludes: &self.retired_excludes,
         }
     }
 
@@ -212,6 +221,20 @@ impl PromotionPlan {
                 self.kept_links.join(", ")
             ));
         }
+        if !self.retired_links.is_empty() || !self.retired_excludes.is_empty() {
+            let links: Vec<&str> = self.retired_links.iter().map(|l| l.path.as_str()).collect();
+            out.push_str("  retire personal discovery links (`ab skills install --local`):");
+            if !links.is_empty() {
+                out.push_str(&format!(" {}", links.join(", ")));
+            }
+            if !self.retired_excludes.is_empty() {
+                out.push_str(&format!(
+                    "; .git/info/exclude lines {}",
+                    self.retired_excludes.join(", ")
+                ));
+            }
+            out.push('\n');
+        }
         let skill_dir = |d: &str| {
             self.skills().iter().any(|s| {
                 [
@@ -276,6 +299,9 @@ pub struct Interrupted {
     pub dirs: Vec<String>,
     /// Shell commands (run from the repository root) that undo it.
     pub recovery: Vec<String>,
+    /// Prose about the last recovery command, never part of a command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// A path rollback could not remove safely.
@@ -336,6 +362,8 @@ pub struct PromotionReport {
     pub exported: Vec<String>,
     pub skills: Vec<String>,
     pub claude_links: Vec<String>,
+    /// Personal `--local` discovery links removed before exporting.
+    pub retired_links: Vec<String>,
     pub private: Vec<String>,
     /// What to review before committing.
     pub review: Vec<String>,
@@ -352,6 +380,12 @@ impl PromotionReport {
         out.push_str("  layout: shared\n");
         out.push_str(&format!("  backup: {}\n", self.backup));
         out.push_str(&format!("  journal: {}\n", self.journal));
+        if !self.retired_links.is_empty() {
+            out.push_str(&format!(
+                "  retired personal discovery links: {}\n",
+                self.retired_links.join(", ")
+            ));
+        }
         out.push_str("Review before committing:\n");
         for r in &self.review {
             out.push_str(&format!("  {r}\n"));
@@ -435,6 +469,13 @@ fn unsafe_file(rel: &str) -> impl Fn(PathFault) -> InitRefusal + '_ {
 fn link_target(link: &str) -> String {
     let name = link.rsplit('/').next().unwrap_or(link);
     skills::claude_skill_link_target(name)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// The exact `--local` link target (`../../.autobuild/skills/<name>`), `/`-separated.
+fn local_target(name: &str) -> String {
+    skills::local_link_target(name)
         .to_string_lossy()
         .replace('\\', "/")
 }
@@ -621,6 +662,34 @@ fn plan_inner(root: &Path, sup: SupervisorCheck) -> Result<PromotionPlan, InitRe
     }
     private.extend(private_entries(root, &personal_pristine));
 
+    // Personal `--local` discovery links (setup §5): retired, never collisions. Every
+    // non-role skill and both locations, so a dangling link for an unexported skill goes too.
+    let mut retired_links = Vec::new();
+    for dir in skills::LOCAL_LINK_DIRS {
+        for name in skills::non_role_skill_names() {
+            let rel = format!("{dir}/{name}");
+            if skills::is_local_discovery_link(root, &rel) {
+                retired_links.push(JournalLink {
+                    target: local_target(&name),
+                    path: rel,
+                });
+            }
+        }
+    }
+    let managed = crate::external_skills::local::managed_exclude_lines();
+    let managed: Vec<&str> = managed.iter().map(String::as_str).collect();
+    let retired_excludes = git::info_exclude_lines_present(root, &managed).map_err(|err| {
+        InitRefusal::GitCheckFailed {
+            err: format!("{err:#}"),
+        }
+    })?;
+    let retired_paths: Vec<&str> = retired_links.iter().map(|l| l.path.as_str()).collect();
+    let under_retired = |p: &str| {
+        retired_paths
+            .iter()
+            .any(|r| p == *r || p.starts_with(&format!("{r}/")))
+    };
+
     // Destinations: real directories or absent; nothing present at any exported path.
     for dir in [".agents", LIVE_SKILLS_DIR, shared_pristine.as_str()] {
         skill_fs::probe_dir(root, dir).map_err(unsafe_dir)?;
@@ -634,7 +703,7 @@ fn plan_inner(root: &Path, sup: SupervisorCheck) -> Result<PromotionPlan, InitRe
             format!("{LIVE_SKILLS_DIR}/{skill}"),
             format!("{shared_pristine}/{skill}"),
         ] {
-            if is_present(&root.join(&dir)) {
+            if is_present(&root.join(&dir)) && !under_retired(&dir) {
                 collisions.push(format!("{dir} (already exists)"));
             }
         }
@@ -655,6 +724,7 @@ fn plan_inner(root: &Path, sup: SupervisorCheck) -> Result<PromotionPlan, InitRe
                 kept: &mut kept_links,
                 collisions: &mut collisions,
                 dirs: &mut claude_dirs,
+                retired: &retired_paths,
             },
         )?
     } else {
@@ -671,6 +741,7 @@ fn plan_inner(root: &Path, sup: SupervisorCheck) -> Result<PromotionPlan, InitRe
         specs.push(format!("{shared_pristine}/{skill}"));
     }
     specs.extend(links.iter().cloned());
+    specs.extend(retired_paths.iter().map(|p| p.to_string()));
     let spec_refs: Vec<&str> = specs.iter().map(String::as_str).collect();
     let tracked =
         git::tracked_paths(root, &spec_refs).map_err(|err| InitRefusal::GitCheckFailed {
@@ -688,7 +759,9 @@ fn plan_inner(root: &Path, sup: SupervisorCheck) -> Result<PromotionPlan, InitRe
         let parts: Vec<&str> = f.to.split('/').collect();
         for n in 1..parts.len() {
             let dir = parts[..n].join("/");
-            if !dirs_to_create.contains(&dir) && !is_present(&root.join(&dir)) {
+            // Under a retired link the path only exists through it: created after it goes.
+            let absent = !is_present(&root.join(&dir)) || under_retired(&dir);
+            if !dirs_to_create.contains(&dir) && absent {
                 dirs_to_create.push(dir);
             }
         }
@@ -697,15 +770,38 @@ fn plan_inner(root: &Path, sup: SupervisorCheck) -> Result<PromotionPlan, InitRe
     dirs_to_create.sort_by(|a, b| depth(a).cmp(&depth(b)).then_with(|| a.cmp(b)));
     dirs_to_create.dedup();
 
+    // Git refuses to look beyond a symbolic link, so a path at or under a retired link is checked
+    // as the link itself; an ignore decided by a retired exclude line goes away with it.
     let mut check: Vec<&str> = vec![SHARED_PRIMARY];
-    check.extend(files.iter().map(|f| f.to.as_str()));
-    check.extend(links.iter().map(String::as_str));
+    for p in files
+        .iter()
+        .map(|f| f.to.as_str())
+        .chain(links.iter().map(String::as_str))
+    {
+        let p = retired_paths
+            .iter()
+            .copied()
+            .find(|r| p == *r || p.starts_with(&format!("{r}/")))
+            .unwrap_or(p);
+        if !check.contains(&p) {
+            check.push(p);
+        }
+    }
     match git::ignored_paths(root, &check) {
-        Ok(ignored) if !ignored.is_empty() => warnings.push(format!(
-            "Git ignores {}, so it will not show up in `git status`; un-ignore it before committing",
-            ignored.join(", ")
-        )),
-        Ok(_) => {}
+        Ok(ignored) => {
+            let ignored: Vec<String> = ignored
+                .into_iter()
+                .filter(|p| {
+                    !(under_retired(p) && git::info_exclude_decides(root, p, &retired_excludes))
+                })
+                .collect();
+            if !ignored.is_empty() {
+                warnings.push(format!(
+                    "Git ignores {}, so it will not show up in `git status`; un-ignore it before committing",
+                    ignored.join(", ")
+                ));
+            }
+        }
         Err(err) => warnings.push(format!(
             "could not check whether Git ignores the shared files: {err:#}"
         )),
@@ -729,6 +825,8 @@ fn plan_inner(root: &Path, sup: SupervisorCheck) -> Result<PromotionPlan, InitRe
         links,
         kept_links,
         claude,
+        retired_links,
+        retired_excludes,
         dirs_to_create,
         private,
         hints,
@@ -777,6 +875,8 @@ struct ClaudePlan<'a> {
     kept: &'a mut Vec<String>,
     collisions: &'a mut Vec<String>,
     dirs: &'a mut Vec<String>,
+    /// Retired `--local` links: replaced by the shared link, never collisions.
+    retired: &'a [&'a str],
 }
 
 enum EntryKind {
@@ -843,6 +943,10 @@ fn classify_claude(
                 for link in want {
                     let full = root.join(&link);
                     let target = link_target(&link);
+                    if plan.retired.contains(&link.as_str()) {
+                        plan.links.push(link);
+                        continue;
+                    }
                     match fs::symlink_metadata(&full) {
                         Err(err) if err.kind() == ErrorKind::NotFound => plan.links.push(link),
                         Err(err) => {
@@ -961,10 +1065,11 @@ struct JournalFile {
     sha256: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct JournalLink {
-    path: String,
-    target: String,
+/// A link a promotion created or retired: repo-relative path and its exact target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalLink {
+    pub path: String,
+    pub target: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -979,6 +1084,12 @@ struct Journal {
     files: Vec<JournalFile>,
     links: Vec<JournalLink>,
     dirs: Vec<String>,
+    /// Personal `--local` links retired before exporting (absent in older journals).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_links: Vec<JournalLink>,
+    /// Their `.git/info/exclude` lines removed with them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_excludes: Vec<String>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1015,6 +1126,8 @@ impl Journal {
                 })
                 .collect(),
             dirs: plan.dirs_to_create.clone(),
+            retired_links: plan.retired_links.clone(),
+            retired_excludes: plan.retired_excludes.clone(),
         }
     }
 
@@ -1054,10 +1167,20 @@ fn parse_journal(bytes: &[u8]) -> Result<Journal, String> {
                 .iter()
                 .map(|l| (l.path.as_str(), !l.target.is_empty())),
         )
-        .chain(j.dirs.iter().map(|d| (d.as_str(), true)));
+        .chain(j.dirs.iter().map(|d| (d.as_str(), true)))
+        .chain(
+            j.retired_links
+                .iter()
+                .map(|l| (l.path.as_str(), !l.target.is_empty())),
+        );
     for (path, ok) in paths {
         if !valid_rel(path) || !ok {
             return Err(format!("invalid entry `{path}`"));
+        }
+    }
+    for line in &j.retired_excludes {
+        if !line.starts_with('/') || line.contains('\n') {
+            return Err(format!("invalid exclude line `{line}`"));
         }
     }
     Ok(j)
@@ -1109,16 +1232,29 @@ fn quoted(paths: &[String]) -> String {
 }
 
 fn interrupted(root: &Path, dir: &str, journal: &Journal) -> Interrupted {
+    // Retired links still in place (a crash mid-retirement): everything at or under one is seen
+    // through it, so it is neither the promotion's output nor a change.
+    let still_retired: Vec<&str> = journal
+        .retired_links
+        .iter()
+        .filter(|l| classify_link(root, &l.path, &l.target) == Found::Matches)
+        .map(|l| l.path.as_str())
+        .collect();
+    let masked = |p: &str| {
+        still_retired
+            .iter()
+            .any(|r| p == *r || p.starts_with(&format!("{r}/")))
+    };
     let mut matching = Vec::new();
     let mut changed = Vec::new();
-    for f in &journal.files {
+    for f in journal.files.iter().filter(|f| !masked(&f.path)) {
         match classify_file(root, &f.path, &f.sha256) {
             Found::Matches => matching.push(f.path.clone()),
             Found::Changed => changed.push(f.path.clone()),
             Found::Absent => {}
         }
     }
-    for l in &journal.links {
+    for l in journal.links.iter().filter(|l| !masked(&l.path)) {
         match classify_link(root, &l.path, &l.target) {
             Found::Matches => matching.push(l.path.clone()),
             Found::Changed => changed.push(l.path.clone()),
@@ -1132,7 +1268,7 @@ fn interrupted(root: &Path, dir: &str, journal: &Journal) -> Interrupted {
     let mut dirs: Vec<String> = journal
         .dirs
         .iter()
-        .filter(|d| skill_fs::probe_dir(root, d) == Ok(DirNode::Dir))
+        .filter(|d| !masked(d) && skill_fs::probe_dir(root, d) == Ok(DirNode::Dir))
         .cloned()
         .collect();
     dirs.sort_by(|a, b| depth(b).cmp(&depth(a)).then_with(|| b.cmp(a)));
@@ -1148,6 +1284,15 @@ fn interrupted(root: &Path, dir: &str, journal: &Journal) -> Interrupted {
         recovery.push(format!("rmdir -- {}", quoted(&dirs)));
     }
     recovery.push(format!("rm -r -- {}", shell_quote(dir)));
+    let note = if journal.retired_links.is_empty() {
+        None
+    } else {
+        recovery.push("ab skills install --local".to_string());
+        Some(
+            "the last command recreates the retired personal discovery links and their exclude lines"
+                .to_string(),
+        )
+    };
     Interrupted {
         journal: format!("{dir}/{JOURNAL_FILE}"),
         dir: dir.to_string(),
@@ -1156,6 +1301,7 @@ fn interrupted(root: &Path, dir: &str, journal: &Journal) -> Interrupted {
         primary_matches: primary == Found::Matches,
         dirs,
         recovery,
+        note,
     }
 }
 
@@ -1219,6 +1365,7 @@ pub fn unfinished(root: &Path) -> Result<Option<Interrupted>, InitRefusal> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
     Journal,
+    RetireLocal,
     Dirs,
     Write(usize),
     Links,
@@ -1276,6 +1423,8 @@ struct Done {
     written_files: Vec<usize>,
     created_links: Vec<String>,
     wrote_primary: bool,
+    retired_links: Vec<JournalLink>,
+    removed_excludes: Vec<String>,
 }
 
 /// Releases the supervisor lease when dropped.
@@ -1385,6 +1534,28 @@ fn export(plan: &PromotionPlan, faults: &mut Faults<'_>, done: &mut Done) -> Res
     let bytes = journal.to_bytes();
     skill_fs::create_file(root, &format!("{dir}/{JOURNAL_FILE}"), &bytes).map_err(fault)?;
     done.journal = Some((journal, bytes));
+
+    // 1b. Retire personal `--local` discovery links and their exclude lines: every link is
+    // verified before any is removed.
+    checkpoint(faults, Step::RetireLocal, root)?;
+    for l in &plan.retired_links {
+        if classify_link(root, &l.path, &l.target) != Found::Matches {
+            return Err(Abort::Fail(format!(
+                "{} changed during the promotion",
+                l.path
+            )));
+        }
+    }
+    for l in &plan.retired_links {
+        skills::remove_symlink(&root.join(&l.path))
+            .map_err(|err| Abort::Fail(format!("{err:#}")))?;
+        done.retired_links.push(l.clone());
+    }
+    if !plan.retired_excludes.is_empty() {
+        let lines: Vec<&str> = plan.retired_excludes.iter().map(String::as_str).collect();
+        done.removed_excludes = git::remove_info_exclude_lines(root, &lines)
+            .map_err(|err| Abort::Fail(format!("{err:#}")))?;
+    }
 
     // 2. Directories, shallowest first; each must not exist yet.
     checkpoint(faults, Step::Dirs, root)?;
@@ -1505,6 +1676,32 @@ fn rollback(plan: &PromotionPlan, done: &Done, cause: String) -> PromoteError {
             Err(f) => leftover(&mut left, d, f.to_string()),
         }
     }
+    // Restore the retired `--local` links and their exclude lines (ignored again; a line that was
+    // not the file's last LF-terminated line comes back at the end).
+    for l in done.retired_links.iter().rev() {
+        let full = root.join(&l.path);
+        let parent_ok = skill_fs::probe_dir(root, parent_rel(&l.path)) == Ok(DirNode::Dir);
+        if !parent_ok || is_present(&full) {
+            leftover(
+                &mut left,
+                &l.path,
+                "could not restore the personal discovery link".to_string(),
+            );
+            continue;
+        }
+        if let Err(err) = skills::create_dir_symlink(Path::new(&l.target), &full) {
+            leftover(&mut left, &l.path, format!("{err:#}"));
+        }
+    }
+    for line in &done.removed_excludes {
+        if let Err(err) = git::ensure_info_exclude(root, line) {
+            leftover(
+                &mut left,
+                ".git/info/exclude",
+                format!("could not restore `{line}`: {err:#}"),
+            );
+        }
+    }
     // The journal goes last, and only when everything above was undone.
     if left.is_empty()
         && let Some(dir) = &done.journal_dir
@@ -1596,6 +1793,10 @@ fn report(plan: &PromotionPlan, done: &Done, warnings: Vec<String>) -> Promotion
         shell_quote(PERSONAL_CONFIG_LABEL)
     ));
     restore.push(format!("rm -r -- {}", shell_quote(&dir)));
+    let retired_links: Vec<String> = done.retired_links.iter().map(|l| l.path.clone()).collect();
+    if !retired_links.is_empty() {
+        restore.push("ab skills install --local".to_string());
+    }
 
     PromotionReport {
         backup,
@@ -1603,6 +1804,7 @@ fn report(plan: &PromotionPlan, done: &Done, warnings: Vec<String>) -> Promotion
         exported,
         skills,
         claude_links: done.created_links.clone(),
+        retired_links,
         private: plan.private.clone(),
         review,
         restore,

@@ -42,9 +42,11 @@ pub(super) fn setup_checks(ctx: &Ctx<'_>, config_has_1x: bool) -> Vec<Check> {
         Ok(None) => None,
         Ok(Some(interrupted)) => {
             let commands = interrupted.recovery.clone();
+            let note = interrupted.note.clone().unwrap_or_default();
             let refusal = crate::init::InitRefusal::PromotionInterrupted(Box::new(interrupted));
             Some(
                 Check::new(cat, "setup.promotion", Status::Error, refusal.message())
+                    .detail(note)
                     .hint(refusal.remedy())
                     .commands(commands),
             )
