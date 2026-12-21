@@ -842,9 +842,19 @@ pub fn setup_prompt(repo_root: &Path, report: &DoctorReport, repair: bool) -> St
     ));
     if layout.kind() == LayoutKind::Personal {
         out.push_str(&format!(
-            "- Personal setup: edit only `{PERSONAL_CONFIG_LABEL}`, `.autobuild/local.toml` and `{}/`. Never edit tracked files, `.gitignore`, `AGENTS.md`/`CLAUDE.md`, `.agents/` or `.claude/`. Never stage, commit or change the Git index.\n",
+            "- Personal setup: edit only `{PERSONAL_CONFIG_LABEL}`, `.autobuild/local.toml` and `{}/`. Never edit tracked files, `.gitignore`, `AGENTS.md`/`CLAUDE.md`, `.agents/` or `.claude/`, except by running the discovery command the user chooses. Never stage, commit or change the Git index.\n",
             layout.skills_rel()
         ));
+        // `info` is emitted only when external discovery is unconfigured (ADR 026 §3).
+        let unconfigured = report
+            .checks
+            .iter()
+            .any(|c| c.id == "skills.user_skills" && c.status == crate::doctor::Status::Info);
+        if unconfigured {
+            out.push_str(
+                "- Ask the user how outside coding agents should discover the `ab-guide` and `ab-tickets` skills, then run only the command they choose:\n  1. `ab skills install --user` (recommended): a user-level copy in `~/.agents/skills/` that works in every repository.\n  2. `ab init --shared`: commit the whole setup for the team (it previews and asks first).\n  3. `ab skills install --local`: Git-ignored links in this repository only.\n  4. Skip for now (they can run one of these later).\n",
+            );
+        }
     }
     if repair {
         out.push_str(
