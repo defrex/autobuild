@@ -1,18 +1,23 @@
 //! `skills` checks against the selected layout's tree (`.autobuild/skills` personal,
 //! `.agents/skills` shared): installation, baseline drift, `ab skills upgrade --check` rules,
 //! leftover 1.x skills, 1.x `ab-guide` and `ab-tickets` content, and (shared only) `.claude/skills/ab-*` link
-//! health. On a dual-primary conflict every check is `skipped`.
+//! health. On a dual-primary conflict every check is `skipped`. Outside the tree:
+//! `skills.user_skills` (the `ab skills install --user` copy under `$HOME`) and, in a personal
+//! setup, `skills.local_links` (`ab skills install --local` links) (setup §5).
 
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use super::{Category, Check, Ctx, Status};
+use crate::config::LayoutKind;
+use crate::external_skills::{self, ClaudeDir, claude_dir, claude_present};
+use crate::skill_fs;
 use crate::skill_upgrade;
 use crate::skills::{
-    LIVE_SKILLS_DIR, SkillDistribution, claude_skill_link_target,
+    self as skills_mod, LIVE_SKILLS_DIR, SkillDistribution, SkillTree, claude_skill_link_target,
     claude_skills_aliases_agents_skills, detect_legacy_1x_guide_in, detect_legacy_1x_skills_in,
-    detect_legacy_1x_tickets_in, distributed_skill_names,
+    detect_legacy_1x_tickets_in, distributed_skill_names, non_role_skill_names,
 };
 
 const CAT: Category = Category::Skills;
@@ -25,6 +30,7 @@ const CONFLICT_SKIPPED: &[&str] = &[
     "skills.legacy_1x",
     "skills.ab_guide_1x",
     "skills.ab_tickets_1x",
+    "skills.user_skills",
     "skills.claude_links",
 ];
 
@@ -334,6 +340,12 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
         ),
     }
 
+    // 5c. External-agent discovery (setup §5).
+    let personal = layout.kind() == LayoutKind::Personal;
+    let local = if personal { local_links(ctx) } else { None };
+    checks.extend(user_skills(ctx, personal, local.is_some()));
+    checks.extend(local);
+
     // 6. `.claude/skills/ab-*` links: shared only (never part of a personal setup).
     if !layout.claude_links() {
         return checks;
@@ -385,64 +397,9 @@ pub(super) fn claude_links(root: &Path) -> Check {
 
     let mut worst = Status::Ok;
     let mut lines = Vec::new();
-    let mut bump = |status: Status, line: String, worst: &mut Status| {
-        *worst = (*worst).max(status);
+    for (status, line) in link_findings(root, &distributed_skill_names()) {
+        worst = worst.max(status);
         lines.push(line);
-    };
-    for name in distributed_skill_names() {
-        let link = claude_skills.join(&name);
-        let agents_entry = root.join(LIVE_SKILLS_DIR).join(&name);
-        match fs::symlink_metadata(&link) {
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                bump(
-                    Status::Warn,
-                    format!(".claude/skills/{name}: missing"),
-                    &mut worst,
-                );
-            }
-            Err(err) => bump(
-                Status::Warn,
-                format!(".claude/skills/{name}: cannot inspect ({err})"),
-                &mut worst,
-            ),
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let target = fs::read_link(&link).ok();
-                let resolves_same = matches!(
-                    (fs::canonicalize(&link), fs::canonicalize(&agents_entry)),
-                    (Ok(a), Ok(b)) if a == b
-                );
-                if target.as_deref() == Some(claude_skill_link_target(&name).as_path()) {
-                    if fs::metadata(&link).is_err() {
-                        bump(
-                            Status::Warn,
-                            format!(
-                                ".claude/skills/{name}: dangling (the vendored skill is missing)"
-                            ),
-                            &mut worst,
-                        );
-                    }
-                } else if !resolves_same {
-                    bump(
-                        Status::Warn,
-                        format!(
-                            ".claude/skills/{name}: points to {} instead of {}",
-                            target
-                                .map(|t| t.display().to_string())
-                                .unwrap_or_else(|| "?".to_string()),
-                            claude_skill_link_target(&name).display()
-                        ),
-                        &mut worst,
-                    );
-                }
-            }
-            Ok(_) => bump(
-                Status::Info,
-                format!(
-                    ".claude/skills/{name}: a preserved non-symlink entry; it won't receive skill upgrades"
-                ),
-                &mut worst,
-            ),
-        }
     }
     let check = match worst {
         Status::Ok => Check::new(
@@ -468,4 +425,280 @@ pub(super) fn claude_links(root: &Path) -> Check {
         .commands(vec!["ab init".to_string()]),
     };
     check.detail(lines.join("\n"))
+}
+
+/// Per-entry findings for `.claude/skills/<name>` → `../../.agents/skills/<name>` links under
+/// `root` (a checkout or `$HOME`): missing, dangling or wrong links `warn`; a non-symlink entry
+/// `info`. Exact, resolving links have no finding.
+fn link_findings(root: &Path, names: &[String]) -> Vec<(Status, String)> {
+    let claude_skills = root.join(".claude").join("skills");
+    let mut out = Vec::new();
+    for name in names {
+        let link = claude_skills.join(name);
+        let agents_entry = root.join(LIVE_SKILLS_DIR).join(name);
+        match fs::symlink_metadata(&link) {
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                out.push((Status::Warn, format!(".claude/skills/{name}: missing")));
+            }
+            Err(err) => out.push((
+                Status::Warn,
+                format!(".claude/skills/{name}: cannot inspect ({err})"),
+            )),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&link).ok();
+                let resolves_same = matches!(
+                    (fs::canonicalize(&link), fs::canonicalize(&agents_entry)),
+                    (Ok(a), Ok(b)) if a == b
+                );
+                if target.as_deref() == Some(claude_skill_link_target(name).as_path()) {
+                    if fs::metadata(&link).is_err() {
+                        out.push((
+                            Status::Warn,
+                            format!(
+                                ".claude/skills/{name}: dangling (the vendored skill is missing)"
+                            ),
+                        ));
+                    }
+                } else if !resolves_same {
+                    out.push((
+                        Status::Warn,
+                        format!(
+                            ".claude/skills/{name}: points to {} instead of {}",
+                            target
+                                .map(|t| t.display().to_string())
+                                .unwrap_or_else(|| "?".to_string()),
+                            claude_skill_link_target(name).display()
+                        ),
+                    ));
+                }
+            }
+            Ok(_) => out.push((
+                Status::Info,
+                format!(
+                    ".claude/skills/{name}: a preserved non-symlink entry; it won't receive skill upgrades"
+                ),
+            )),
+        }
+    }
+    out
+}
+
+const USER_INSTALL: &str = "ab skills install --user";
+const LOCAL_INSTALL: &str = "ab skills install --local";
+
+/// `skills.user_skills`: the `ab skills install --user` copy in `$HOME/.agents/skills/`. Installed:
+/// `ok`, or `warn` on drift, a missing live file, or unhealthy `$HOME/.claude/skills/` links
+/// (never `error`, never `info`). Not installed: `info` with the choices in a personal setup
+/// without `--local` links (the only `info`, which the setup prompt keys on), else not emitted.
+/// `skipped` without a usable `HOME`.
+fn user_skills(ctx: &Ctx<'_>, personal: bool, local_links: bool) -> Option<Check> {
+    let id = "skills.user_skills";
+    let home = match external_skills::home_dir((ctx.env.var)("HOME").map(Into::into)) {
+        Ok(home) => home,
+        Err(err) => {
+            return Some(Check::new(
+                CAT,
+                id,
+                Status::Skipped,
+                format!("cannot check user-level skills: {err}"),
+            ));
+        }
+    };
+    let dist = SkillDistribution::non_role();
+    let names = non_role_skill_names();
+    let tree = SkillTree::shared(&home);
+    let installed = names.iter().any(|n| {
+        crate::config::layout::is_present(&home.join(LIVE_SKILLS_DIR).join(n))
+            || crate::config::layout::is_present(&home.join(tree.pristine_rel()).join(n))
+    });
+    if !installed {
+        if !personal || local_links {
+            return None;
+        }
+        return Some(
+            Check::new(
+                CAT,
+                id,
+                Status::Info,
+                "outside coding agents cannot discover ab-guide and ab-tickets in this personal setup",
+            )
+            .hint(format!(
+                "choose one (or skip): `{USER_INSTALL}` (recommended: a user-level copy for every repository), `ab init --shared` (commit the setup for the team), or `{LOCAL_INSTALL}` (Git-ignored links in this repository only)"
+            ))
+            .commands(vec![USER_INSTALL.to_string()]),
+        );
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut fixable = false;
+    match skill_upgrade::pending_upgrade(&tree, &dist) {
+        Ok(drift) => {
+            for d in &drift {
+                lines.push(format!(
+                    "~/{LIVE_SKILLS_DIR}/{} ({})",
+                    d.skill,
+                    d.kind.label()
+                ));
+                fixable = true;
+            }
+        }
+        Err(err) => {
+            lines.push(format!("cannot inspect the baselines: {err:#}"));
+            fixable = true;
+        }
+    }
+    for skill in dist.skills() {
+        for rel in dist.files(skill).expect("distributed skill").keys() {
+            let path = format!("{LIVE_SKILLS_DIR}/{skill}/{rel}");
+            match skill_fs::probe_file(&home, &path) {
+                Ok(true) => {}
+                Ok(false) => {
+                    lines.push(format!("~/{path}: missing live file"));
+                    fixable = true;
+                }
+                Err(fault) => {
+                    lines.push(format!("~/{fault}"));
+                    fixable = true;
+                }
+            }
+        }
+    }
+    if claude_present(&home) {
+        match claude_dir(&home) {
+            Ok(ClaudeDir::Aliased | ClaudeDir::Absent) => {}
+            Ok(ClaudeDir::Foreign(rel)) | Ok(ClaudeDir::NotADir(rel)) => {
+                lines.push(format!(
+                    "~/{rel} is not a directory aliasing or holding links to ~/{LIVE_SKILLS_DIR}; Claude Code links are not managed"
+                ));
+            }
+            Ok(ClaudeDir::Real) => {
+                for (status, line) in link_findings(&home, &names) {
+                    if status == Status::Info {
+                        lines.push(format!("~/{line} (remove it, then run `{USER_INSTALL}`)"));
+                    } else {
+                        lines.push(format!("~/{line}"));
+                        fixable = true;
+                    }
+                }
+            }
+            Err(err) => {
+                lines.push(format!("cannot inspect ~/.claude: {err}"));
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Some(Check::new(
+            CAT,
+            id,
+            Status::Ok,
+            format!("ab-guide and ab-tickets are installed and current in ~/{LIVE_SKILLS_DIR}/"),
+        ));
+    }
+    let check = Check::new(
+        CAT,
+        id,
+        Status::Warn,
+        format!("the user-level skills in ~/{LIVE_SKILLS_DIR}/ need attention"),
+    )
+    .detail(lines.join("\n"));
+    Some(if fixable {
+        check
+            .hint(format!(
+                "run `{USER_INSTALL}` to refresh them (edited files are kept unless you pass `--force`)"
+            ))
+            .commands(vec![USER_INSTALL.to_string()])
+    } else {
+        check.hint("fix the listed entries by hand; Autobuild never writes through them")
+    })
+}
+
+/// `skills.local_links` (personal only): emitted when any exact `ab skills install --local` link
+/// exists. `ok` when every expected link is exact, resolves, is ignored and untracked; else `warn`.
+fn local_links(ctx: &Ctx<'_>) -> Option<Check> {
+    let id = "skills.local_links";
+    let root = ctx.root;
+    let names = non_role_skill_names();
+    let present: Vec<String> = skills_mod::LOCAL_LINK_DIRS
+        .iter()
+        .flat_map(|dir| names.iter().map(move |n| format!("{dir}/{n}")))
+        .filter(|rel| skills_mod::is_local_discovery_link(root, rel))
+        .collect();
+    if present.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut expected: Vec<String> = names
+        .iter()
+        .map(|n| format!("{LIVE_SKILLS_DIR}/{n}"))
+        .collect();
+    let claude_wanted = claude_present(root)
+        || ctx.config.as_ref().is_some_and(|c| c.uses_claude_runner())
+        || present.iter().any(|p| p.starts_with(".claude/"));
+    if claude_wanted {
+        match claude_dir(root) {
+            Ok(ClaudeDir::Absent | ClaudeDir::Real) => {
+                expected.extend(names.iter().map(|n| format!(".claude/skills/{n}")));
+            }
+            Ok(ClaudeDir::Aliased) => {}
+            Ok(ClaudeDir::Foreign(rel) | ClaudeDir::NotADir(rel)) => lines.push(format!(
+                "`{rel}` is a symlink (or not a directory) not aliasing `.agents/skills`; Claude Code links are not managed"
+            )),
+            Err(err) => lines.push(format!("cannot inspect .claude: {err}")),
+        }
+    }
+    let informational = lines.len();
+    let refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+    let tracked = crate::git::tracked_paths(root, &refs);
+    for rel in &expected {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if !skills_mod::is_local_discovery_link(root, rel) {
+            lines.push(format!(
+                "{rel}: missing or not an exact link to {}",
+                skills_mod::local_link_target(name).display()
+            ));
+            continue;
+        }
+        if fs::metadata(root.join(rel)).is_err() {
+            lines.push(format!(
+                "{rel}: dangling (.autobuild/skills/{name} is missing)"
+            ));
+        }
+        if crate::git::is_ignored(root, rel) != Some(true) {
+            lines.push(format!("{rel}: not ignored by Git"));
+        }
+        match &tracked {
+            Ok(t) if t.iter().any(|p| p == rel) => lines.push(format!("{rel}: tracked by Git")),
+            Ok(_) => {}
+            Err(err) => lines.push(format!(
+                "{rel}: cannot check whether Git tracks it ({err:#})"
+            )),
+        }
+    }
+    if lines.len() == informational {
+        return Some(
+            Check::new(
+                CAT,
+                id,
+                Status::Ok,
+                format!(
+                    "{} `--local` discovery link(s) into .autobuild/skills/ are intact and ignored",
+                    expected.len()
+                ),
+            )
+            .detail(lines.join("\n")),
+        );
+    }
+    Some(
+        Check::new(
+            CAT,
+            id,
+            Status::Warn,
+            "the `--local` discovery links are broken, incomplete or not ignored",
+        )
+        .detail(lines.join("\n"))
+        .hint(format!(
+            "re-run `{LOCAL_INSTALL}` (or `ab skills uninstall --local` to remove them)"
+        ))
+        .commands(vec![LOCAL_INSTALL.to_string()]),
+    )
 }
