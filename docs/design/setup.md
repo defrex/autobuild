@@ -41,7 +41,7 @@ Use [runtime §4](runtime.md) merge, evidence and check rules for both layouts. 
 ## 4. Share an existing personal setup
 
 1. Stop the supervisor before promotion. `ab init --shared` previews source and destination files, including customized skills and baseline, warns about personal values in the primary and skills, and asks for confirmation. Allow explicit `--yes` for unattended promotion. Without confirmation leave the setup intact. Do not combine promotion with `--overwrite-skills`.
-2. Validate the source and preflight the entire destination. Refuse unsafe paths, collisions, invalid configuration or unresolved skill upgrades with recovery instructions. Personal repo-local ignored symlinks targeting `.autobuild/skills/` (§5) are recognized and scheduled for clean retirement (along with their `.git/info/exclude` lines) rather than treated as collisions. Export the primary itself, never the merged settings. Copy distributed skill files and their matching baselines, preserving edits. Leave overrides, unrelated files, Board, logs and runtime data private. Apply shared Claude link rules.
+2. Validate the source and preflight the entire destination. Refuse unsafe paths, collisions, invalid configuration or unresolved skill upgrades with recovery instructions. Personal repo-local ignored symlinks targeting `.autobuild/skills/` (§5) are recognized and scheduled for clean retirement (along with their `.git/info/exclude` lines) rather than treated as collisions; a tracked one is still a collision. Paths under a retired link are planned as absent, and the "Git ignores" preview warning checks the link path itself and drops only matches decided by a retired `info/exclude` line. Export the primary itself, never the merged settings. Copy distributed skill files and their matching baselines, preserving edits. Leave overrides, unrelated files, Board, logs and runtime data private. Apply shared Claude link rules.
 3. Retire the personal primary to a reported, non-discoverable backup under `.autobuild/`. Retain the personal skill tree for recovery. On failure roll back only this operation's writes or report explicit recovery paths after interruption. Never silently activate a partial export. Read-only `ab doctor` surfaces unfinished or unreadable promotion journals with recovery guidance even when configuration cannot load.
 4. Show the files to review and how to restore personal use before committing. Do not stage, commit, push or create a PR. Subsequent commands resolve shared. A fresh clone with the shared setup uses it directly.
 
@@ -57,3 +57,36 @@ If a team independently introduces a shared primary, use the conflict procedure 
 4. **Skip:** Leave external discovery unconfigured; Autobuild's own agents still receive `Guide:` and `Tickets:` in `## Autobuild Setup`.
 
 Neither `ab init` nor `ab up` silently writes to `$HOME` or `.agents/skills/` in personal mode. During interactive personal setup, when neither user-level nor `--local` non-role skills are installed, the setup prompt asks the user to choose among these options (recommending `ab skills install --user`). `ab doctor` reports `skills.user_skills` (`ok` when installed and current, `warn` when drifted or links are stale, `info` when absent in personal mode without `--local` links) and artifact-only `skills.local_links` in personal mode.
+
+**`ab skills install|uninstall (--user | --local) [--force] [--json]`** (implemented). Exactly one scope is required. The CLI handles both before `Service::from_env`, so neither needs a Board or a loadable config. Output lists every non-`current` file and non-`kept` link, then warnings and a summary; `--json` prints the report (`ok`, `scope`, `action`, `root`, `skills_dir`, `files`, `links`, `excludes_added`, `excludes_removed`, `warnings`). The command exits `1` when the report is not `ok` (a `preserved` or `blocked` file) and on any refusal (an error naming its remedy).
+
+- **`--user` install.** `HOME` must be set, non-empty and absolute. Inside a repository the config is read best effort, only to decide whether the `claude` runner wants links. A read-only preflight probes `~/.agents`, `~/.agents/skills`, its `.ab-pristine/`, and every live and baseline leaf of both skills. Any symlink, non-file or I/O fault refuses the whole run with nothing written. Per file (L live, P baseline, I this release):
+
+  | Case | Outcome | Writes |
+  |---|---|---|
+  | L absent | `installed` | L, P |
+  | L = I, P ≠ I | `baselined` | P |
+  | L = I = P | `current` | — |
+  | L = P ≠ I | `updated` | L, P |
+  | L ≠ I, P = I (edited, baseline current) | `current`; `--force`: `overwritten` | `--force`: L |
+  | L ≠ I, P absent or L ≠ P ≠ I | `preserved` (not ok); `--force`: `overwritten` | `--force`: L, P |
+  | dropped upstream, L = P or absent | `removed` | delete L, P |
+  | dropped upstream, L edited | `released` | delete P |
+
+  A leaf that changes or is redirected mid-run is `blocked` (not ok). Live-only extra files are never touched. Claude links follow the repository rules (whole-directory aliases need none; a non-aliasing symlinked `~/.claude` or `~/.claude/skills` is skipped with a warning). A non-symlink `~/.claude/skills/ab-<name>` entry is always preserved, even with `--force`.
+- **`--user` uninstall.** Same preflight; already absent is an `ok` no-op. A file is deleted with its baseline when it is unedited (L = P, L absent, or L = I without P); an edited one is `preserved` (not ok) unless `--force`. Empty skill and baseline directories are pruned, never `~/.agents/skills` or `~/.agents`; unmanaged extras stay, with a warning. A `~/.claude/skills/ab-<name>` link is removed only when `~/.claude/skills` is a real directory, its target is exactly `../../.agents/skills/ab-<name>`, and the skill directory is gone.
+- **`--local` install.** It resolves the main checkout (the inherited-`AB_REPO_ROOT` guard applies). Each refusal is read-only and names a remedy:
+  - not a Git work tree;
+  - an unfinished promotion (its recovery steps, as for `ab init`);
+  - a shared layout (its `.agents/skills/` already exposes the skills);
+  - a dual-primary conflict;
+  - a fresh checkout (`ab init` first);
+  - a missing `.autobuild/skills/ab-<name>`;
+  - a symlinked or non-directory parent;
+  - an existing entry that is not the exact link (a foreign symlink only under `--force`, which `replaced`s it);
+  - a tracked target;
+  - a target still not ignored after adding the exact `/<path>` lines. The lines this run added are removed again and the deciding rule is named.
+
+  `.claude/skills/ab-<name>` is a target when `.claude` exists or the config uses `claude`, unless `.claude` or `.claude/skills` aliases `.agents/skills`. The alias is checked canonically, or lexically before `.agents/skills` exists. A non-aliasing link is skipped with a warning. Only after every check passes does it create the real parent directories, then the links.
+- **`--local` uninstall.** It needs a Git work tree and a non-conflict layout. It removes only exact links (real parents, byte-exact `../../.autobuild/skills/ab-<name>` target) and leaves a tracked one alone with a warning. It then removes the four managed exclude lines (the file is rewritten atomically, keeping every other byte and its mode, and only when a line matched). Finally it removes `.agents/skills`, `.agents` and `.claude/skills` when each is a real, empty directory, never `.claude`. `--force` has no effect.
+- **Doctor.** `skills.user_skills` is `skipped` when `HOME` is unusable or on a conflict. It is `ok` or `warn` when installed, never `error`. It is `info` only when unconfigured in a personal layout without `--local` links, which is the signal the setup prompt keys on. `skills.local_links` is emitted only when an exact link exists (runtime §7).
