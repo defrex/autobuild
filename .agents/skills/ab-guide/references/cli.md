@@ -170,7 +170,13 @@ ab build update --pr <url>
 ab build budget <slug> --add 25
 ab build abort <slug> --reason "<text>"
 ab build reconcile <slug> --assume-dead --reason "<text>"
+ab build reconcile --director --assume-dead --reason "<text>"
+ab build reconcile --role <name> --assume-dead --reason "<text>"
 ```
+
+`--role <name>` reconciles a reactive custom role's held orphaned turn. Only that
+role's dispatch is held meanwhile. The role must still be configured (`enabled = false`
+is enough), so restore a removed role before reconciling it.
 
 ## Specialists and Timers
 
@@ -207,8 +213,10 @@ ab runner clear --build <slug> lead
 ab runner clear --build <slug> --all
 ```
 
-Repo-wide overrides replace runner, model and args wholesale and need `--runner`.
-`--build <slug>` overrides are partial, apply only to that build, and never accept `director`.
+Repo-wide overrides replace runner, model and args wholesale and need `--runner` and `--ttl <duration>` (`s`, `m`, `h` or bare seconds, > 0).
+Board overrides are temporary; put permanent role/model changes in `autobuild.toml` or `.autobuild/local.toml` (both hot-reload).
+Rows set before `--ttl` was required show `no expiry (legacy)` until cleared.
+`--build <slug>` overrides are partial, apply only to that build, never accept `director`, and may omit `--ttl`.
 Precedence is per-spawn, then per-build role, per-build `default`, repo-wide role, repo-wide `default`, `.autobuild/local.toml`, and the primary config.
 Bare `ab runner clear --all` also clears every per-build override.
 
@@ -234,3 +242,63 @@ ab skills upgrade --ticket-body     # print the full upgrade procedure (shared s
 
 Shared setups upgrade the `.agents/skills/` of the current checkout or build worktree.
 Personal setups always upgrade the main checkout's `.autobuild/skills/`, from any directory; there `--ticket-body` prints the local procedure to stderr and exits 1.
+
+### `ab channel list [--all] [--json]`
+
+Lists built-in repo channels, enabled custom channels alphabetically (including
+description and responder), then active build channels, then active direct
+messages (`kind = dm`, shown as `[dm: <peer>]`). `--all` also includes
+retained custom channels disabled or removed from configuration and read-only
+DMs; finished build channels remain excluded. JSON entries include channel
+identity, durable metadata (`kind`, `peer` for DMs), `description`, `responder`
+(never set on DMs), `enabled` and `archived`. `ab status --json` includes
+`custom_channels` when any channels are configured, including disabled entries.
+
+### `ab dm open <peer>` / `ab dm list` (user only)
+
+```sh
+ab dm open director            # prints dm-director (creates it on first use)
+ab dm open feedback            # an enabled reactive custom role
+ab dm open lead:<slug>         # the Lead of a build that is not merged/aborted
+ab dm list                     # id, @peer, active | read-only (reason), last message time
+ab msg post dm-director "..."  # a user post wakes the peer; its reply wakes nobody
+```
+
+A DM is one-to-one: only `user` and the peer may post or pin, and `@mentions`
+inside it wake nobody. Ids are `dm-<peer>` with `:` replaced by `-`. Once the
+peer is gone (build ended, role removed or disabled) the DM is read-only and
+keeps its history. Both commands accept `--json`.
+
+### Custom role discovery
+
+`ab role list [--json]` lists configured custom roles, including disabled and
+reactive definitions, in name order. Entries include kind, enabled status,
+inherited runner/model, skill path, inline prompt presence, write access and
+capabilities. Listing does not open source files.
+
+`ab spawn <custom-specialist> --prompt "..."` supports the same per-spawn
+runner flags and interrupted continuation options as built-in specialists.
+Custom specialists also support repository and per-build runner overrides.
+
+### `ab schedule list` / `ab schedule run <name>`
+
+`list [--json]` shows configured definitions, enabled state, cron, configured and
+effective timezone, channel, missed policy, next/last fire, and fire count.
+Uninitialized definitions have no next timestamp; listing does not start them.
+`run <name> [--json]` requires user or director, immediately posts an enabled
+schedule to its enabled target, and updates actual-fire audit metadata. It
+preserves an existing next cursor exactly, including an overdue cursor. With no
+state yet, it initializes a future cursor. JSON list returns an array; run returns
+the posted message. `ab status` includes a compact schedule summary.
+
+### Reactive role pause controls
+
+`ab role resume <name> [--json]` clears a configured reactive role's durable
+circuit-breaker pause, resets its hourly counting floor and records who resumed
+it. Only `user` and `director` can run this operator action, even when a custom
+role has `allow = ["*"]`. Disabled reactive definitions can be resumed without
+enabling them. Unknown and specialist names are rejected.
+
+`ab role list` and `ab status --json` include `responder_for`, `paused` and
+`circuit_breaker` details for custom roles. A disabled role may still list its
+configured responder channels; `enabled` determines whether it is active.

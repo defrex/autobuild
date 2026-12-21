@@ -382,3 +382,144 @@ command = "./scripts/desktop-notify.sh"
 - `tickets.source = "file"` and other non-2.0 sources are errors; see `migrate-1x.md`.
 - `[hooks.<name>]` errors (either file, naming it): `invalid hook name`, ``at most 32 [hooks.<name>] tables are supported``, ``hooks.<name>.command must not be blank``, ``hooks.<name>.command is required (or set `enabled = false`)``, ``hooks.<name>.timeout_seconds must be in 1..=3600``, ``hooks.<name>.events must not be empty (omit it for the default filter, or set enabled = false)``, ``hooks.<name>.events entries must not be blank``, ``hooks.<name>.events entry `<glob>` matches no event (known events: …)``, and the `url` / `secret_env` error above.
 - 1.x hook keys: ``hooks.<name>.timeoutSeconds`` (use `timeout_seconds`) and ``hooks.<name>.secretEnv`` (url hooks are not supported yet) warn in the primary config and are errors in `.autobuild/local.toml`.
+
+### Declarative custom channels (Product)
+
+```toml
+[channels.user-feedback]
+description = "Incoming user feedback"
+responder = "director" # optional; "director" or a kind = "reactive" custom role
+# enabled = true
+```
+
+Names use lowercase ASCII letters, digits, underscores and hyphens, start with a
+letter or digit, and contain 1–64 characters. At most 64 channels may be declared,
+including disabled entries. `general`, `intake`, `merges`, `escalations`, and the
+`build-` prefix are reserved. All three channel keys may be overridden locally;
+local config may also introduce personal channels. Invalid channel configuration
+is a hard error, including for disabled entries, and is reported by `ab doctor`.
+
+Enabled channels are provisioned by the supervisor, Service commands and standalone
+TUI. Config changes hot-reload. Omitting `responder` makes a channel mention-only;
+a responder never wakes itself. A responder naming a disabled reactive role stays
+valid, but the channel has no active auto-responder until the role is re-enabled. Disabling or removing a channel hides it from active
+lists and leaves its messages and pinned summary as read-only history. Re-enabling
+it restores the same channel. Use `ab channel list --all` and `ab msg read <name>`
+to inspect archived history.
+
+### Custom roles
+
+Product: declare custom roles alongside built-ins. Runner, model and args inherit
+field by field from `roles.default`.
+
+```toml
+[roles.security-reviewer]
+kind = "specialist"
+description = "Reviews security boundaries"
+skill = "security-reviewer"
+write_access = false
+# prompt = "Additional instructions"
+# allow = ["spawn"]
+# enabled = true
+```
+
+Names use lowercase ASCII letters, digits, underscores or hyphens, begin with a
+letter or digit, and contain at most 48 characters. At most 64 custom roles are
+allowed; built-in names and reserved actor handles cannot be custom roles.
+Custom fields are forbidden on built-in roles.
+
+Omitting both skill and prompt selects `<skills_dir>/<name>/SKILL.md`.
+The selected directory is `.agents/skills` for shared setup or
+`.autobuild/skills` for personal setup. Bare skill names cannot start with
+`ab-`. A skill containing a slash is a repository-relative file path;
+parent traversal and symlink escapes are rejected. A nonblank inline prompt
+can stand alone or append to a readable skill. Enabled roles require at least
+one usable source.
+
+Specialists default to read-only; `write_access = true` acquires the build
+write lease and worktree lock. Disabled specialists cannot be spawned.
+Queued jobs retain their admitted write access across config reloads;
+removed or disabled roles fail at launch, while running turns drain normally.
+
+`allow` defaults to an empty array. Tokens are `briefing`, `builds`,
+`merge`, `spawn`, `runners`, `restart`, `timezone`, or `*`.
+Each grants the corresponding gated commands. Writer specialists can update
+only their own build's PR linkage without a builds grant.
+
+#### Reactive custom roles
+
+```toml
+[channels.user-feedback]
+description = "Incoming user feedback"
+responder = "feedback"
+
+[roles.feedback]
+kind = "reactive"
+description = "Triages user feedback into tickets"
+skill = "feedback"            # or prompt = "...", or both
+allow = ["briefing"]          # optional Director-protected grants
+max_turns_per_hour = 20       # loop backstop; default 20, 0..=1000, 0 disables
+# enabled = true
+```
+
+An enabled reactive role wakes on non-self posts in channels it is the `responder`
+for (users, external agents, other agents and schedules), on `@<name>` mentions in
+any channel, and on its own `ab timer set` timers. `ab up` runs at most one turn per
+role, in the main checkout with `AB_ACTOR` and `AB_ROLE` set to the role name. These
+turns never wait for `[runtime].max_concurrent_turns`.
+
+Each prompt carries the role's skill and prompt, `## Autobuild Setup`,
+`## Display Timezone`, `## Role Capabilities` (actor, responder channels, `allow`
+grants), pending timers, each responder channel's description and pinned summary
+(capped at 8 KiB) with bounded unread messages, and wake-referenced messages from
+other channels. A role may run `ab msg pin-summary` on its own responder channels.
+
+Interrupted turns resume natively, mid-turn posts are never lost, and
+`ab runner override <name>` applies. A failed turn posts a snippet to
+`#escalations` for `@director`; there is no fallback runner.
+
+When `max_turns_per_hour` is positive and the role has started that many turns
+since `max(now - 1h, last resume)`, ignoring `shutdown`/`orphaned` interruptions,
+dispatch pauses and one `@director` notice is posted to `#escalations`. The pause is
+durable across reloads and restarts, and pending wakes are kept. Run
+`ab role resume <name>` (`user` or `director`) to continue.
+
+Disabling or removing a reactive role stops new routing; already pending wakes wait
+until it is enabled again and running turns finish normally. `write_access` is
+specialist-only.
+
+### Scheduled messages
+
+`[schedules.<name>]` declares recurring channel messages (64 definitions maximum;
+1–64 ASCII letters, digits, underscores or hyphens). Enabled definitions require
+`cron`, `channel`, and nonblank Markdown `message`:
+
+```toml
+[schedules.check-feedback]
+cron = "0 9,15 * * MON-FRI"
+channel = "general"
+message = "@director Check feedback."
+# timezone = "America/Toronto"
+missed = "once"
+enabled = true
+```
+
+All six fields support local overrides and hot reload. Disabled definitions may
+omit required fields; supplied values still validate. Targets are declared custom
+channels or built-in repo channels, never build channels. Disabling a schedule
+clears its cursor; disabling its target pauses delivery while retaining backlog.
+The optional IANA timezone is case insensitive; omission follows the Board display
+timezone (UTC fallback). Cron, effective timezone, or channel edits reset cadence
+from now. Message and missed-policy edits preserve cadence.
+
+Cron has five fields (minute/hour/day-of-month/month/day-of-week), lists, ranges,
+positive steps (`n/s` continues through the field maximum), JAN–DEC and SUN–SAT
+names, and Sunday 0/7. Aliases are @hourly, @daily, @weekly, @monthly. If either
+day field uses wildcard syntax (including `*/n`), both expanded day constraints
+must match; when both are restricted, either may match. Spring gaps fire at the
+first valid instant once; autumn folds fire at the earlier instant once.
+
+`missed = "once"` posts once on observing an overdue cursor; `"skip"` advances
+without posting; `"each"` replays the newest 100 occurrences chronologically and
+escalates the exact earlier count dropped. Posts use author `schedule:<name>` and
+wake responders and mentions with reason `schedule`.
