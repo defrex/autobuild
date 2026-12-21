@@ -40,7 +40,7 @@ responder = "feedback" # optional: at most one role auto-wakes on non-self posts
 enabled = true         # default true
 ```
 
-- **Names:** `^[a-z0-9][a-z0-9_-]{0,63}$`; at most 64 tables. Reserved names (`general`, `intake`, `merges`, `escalations`, and any `build-*` prefix) are rejected.
+- **Names:** `^[a-z0-9][a-z0-9_-]{0,63}$`; at most 64 tables. Reserved names (`general`, `intake`, `merges`, `escalations`, and any `build-*` or `dm-*` prefix ([ADR 025](025-direct-messages.md))) are rejected.
 - **At most one auto-responder per channel:** Putting scalar `responder` on `[channels.<name>]` makes the rule structural in TOML.
   - `responder` may name `"director"` or any configured `kind = "reactive"` custom role (never a specialist or built-in non-director actor).
   - If `responder` names a custom role whose `enabled = false`, the config stays valid and the channel simply has no active auto-responder while that role is disabled.
