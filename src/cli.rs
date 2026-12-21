@@ -200,6 +200,12 @@ pub enum Commands {
         cmd: ChannelCommands,
     },
 
+    /// Direct messages between the user and one agent (user only)
+    Dm {
+        #[command(subcommand)]
+        cmd: DmCommands,
+    },
+
     /// Overview of active builds, running turns, pending wakes, and tickets
     Status {
         /// Include merged and aborted builds
@@ -1971,6 +1977,17 @@ pub enum ChannelCommands {
         #[arg(long)]
         all: bool,
     },
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum DmCommands {
+    /// Open (creating if needed) the DM with a peer and print its channel id
+    Open {
+        /// `director`, an enabled reactive custom role, or `lead:<slug>` for an active build
+        peer: String,
+    },
+    /// List DMs with their peer, active/read-only state and last message time
+    List,
 }
 
 #[derive(Debug, clap::Subcommand)]

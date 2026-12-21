@@ -429,6 +429,12 @@ fn apply_record_action(app: &mut App, loader: &TuiDataLoader, action: AppAction)
             app.note_copy_simulated(&text);
             false
         }
+        // Record mode posts for real, so it opens DMs for real too (synchronously).
+        AppAction::OpenDm { peer } => {
+            let id = loader.open_dm(&peer)?;
+            app.focus_dm_channel(&id, &peer);
+            true
+        }
         AppAction::Quit
         | AppAction::FileUpgradeTicket { .. }
         | AppAction::RequestRestartNow { .. }

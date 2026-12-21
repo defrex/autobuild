@@ -431,8 +431,9 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     assert!(home.contains("12:00 director"), "{home}");
     assert!(home.contains("-15m"), "{home}");
 
-    // Agent feed for the live coder turn (first AGENTS entry after 18 channels).
-    let agent_keys = format!("f{}", ",j".repeat(18));
+    // Agent feed for the live coder turn (first AGENTS entry after 18 channels and the
+    // `@director` DM).
+    let agent_keys = format!("f{}", ",j".repeat(19));
     let agent = assert_identical(Some(&agent_keys));
     assert!(
         agent.contains("@coder:t-102-streaming-log-tailer [RUNNING · 05:30"),
@@ -462,7 +463,7 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
 
     // The next AGENTS entry is the `claude` `stream-json` coder: `tool_result`s recover their
     // tool names from the calls.
-    let claude_keys = format!("f{}", ",j".repeat(19));
+    let claude_keys = format!("f{}", ",j".repeat(20));
     let claude = assert_identical(Some(&claude_keys));
     assert!(
         claude.contains("@coder:t-109-worktree-gc-sweep [RUNNING · 04:50"),
@@ -478,6 +479,18 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     assert!(!claude.contains("error[E0425]"), "{claude}");
     assert!(!claude.contains("✓ tool"), "{claude}");
     assert!(!claude.contains("[usage]"), "{claude}");
+
+    // Opening the seeded `@director` DM from the New message picker (ADR 025).
+    let dm = assert_identical(Some("ctrl+n,d,i,r,e,Enter"));
+    assert!(dm.contains("@director · direct message"), "{dm}");
+    assert!(dm.contains("Only the T-6 merge window"), "{dm}");
+    assert!(dm.contains(" DIRECT"), "{dm}");
+    let picker = assert_identical(Some("ctrl+n"));
+    assert!(picker.contains("New message"), "{picker}");
+    assert!(
+        picker.contains("REPO AGENTS") && picker.contains("BUILD LEADS"),
+        "{picker}"
+    );
 
     // Clock-sensitive key replay: zoom in to 5m then pan left twice (window -7m..-2m).
     let zoomed = assert_identical(Some("[,Left,Left"));

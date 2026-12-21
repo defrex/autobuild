@@ -74,6 +74,7 @@ fn channel(id: &str) -> TuiChannelSummary {
         .to_string(),
         build_id: None,
         pinned_summary: None,
+        peer: None,
     }
 }
 
@@ -1285,4 +1286,25 @@ fn prerelease_version_renders_intact_and_drives_badge_and_fallback() {
     assert!(!header.contains("alpha"), "{header}");
     assert!(header.ends_with(tabs), "{header}");
     assert_eq!(hits.update_badge.unwrap().x, 11);
+}
+
+// ---- DM picker vs update hotkey (ADR 025) -----------------------------------------------------
+
+#[test]
+fn dm_picker_takes_u_and_ctrl_n_respects_the_update_modal() {
+    // With an update available, `u` types into the open picker instead of opening the modal.
+    let mut app = available_app();
+    key(&mut app, "Ctrl+n");
+    assert!(app.dm_picker.is_some());
+    key(&mut app, "u");
+    assert!(app.update_modal.is_none());
+    assert_eq!(app.dm_picker.as_ref().unwrap().query, "u");
+
+    // Picker closed on the Dashboard: `u` still opens the Update modal (regression guard).
+    let mut app = available_app();
+    key(&mut app, "u");
+    assert!(app.update_modal.is_some());
+    // Ctrl+N with the Update modal open never opens the picker.
+    key(&mut app, "Ctrl+n");
+    assert!(app.dm_picker.is_none());
 }

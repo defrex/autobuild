@@ -66,6 +66,14 @@ const _: () = assert!(
     FORGE_MERGE_LEASE_TTL_SECS > crate::forge::client::PR_MERGE_RPC_TIMEOUT.as_secs() as i64
 );
 
+/// Whether a DM peer can be DM'd right now (ADR 025 §2, §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DmPeerState {
+    Active,
+    /// No longer DM-able; the DM keeps its history and refuses posts.
+    ReadOnly(&'static str),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TicketValidateResponse {
     pub source: String,
@@ -2866,6 +2874,80 @@ impl Service {
             .run_schedule(&self.config, name, chrono::Utc::now())
     }
 
+    // --- Direct messages (ADR 025) ---
+
+    /// Whether `peer` can be DM'd right now (ADR 025 §2): the Director, an enabled reactive
+    /// custom role, or the Lead of a build that is not `merged`/`aborted`. Anything else is
+    /// read-only, with the reason shown to the user.
+    fn dm_peer_state(&self, board: &Board, peer: &str) -> Result<DmPeerState> {
+        if peer == "director" || self.config.custom_reactive(peer).is_some() {
+            return Ok(DmPeerState::Active);
+        }
+        if let Some(slug) = peer.strip_prefix("lead:") {
+            return Ok(match board.get_build_by_slug(slug)? {
+                Some(b) if !matches!(b.status.as_str(), "merged" | "aborted") => {
+                    DmPeerState::Active
+                }
+                Some(_) => DmPeerState::ReadOnly("build ended"),
+                None => DmPeerState::ReadOnly("unknown build"),
+            });
+        }
+        Ok(DmPeerState::ReadOnly("role removed or disabled"))
+    }
+
+    fn require_user(&self, action: &str) -> Result<()> {
+        if self.actor == "user" {
+            Ok(())
+        } else {
+            bail!(
+                "permission denied: `{}` is not authorized to {action} (requires `user`)",
+                self.actor
+            );
+        }
+    }
+
+    /// Opens (creating if needed) the user's DM with `peer` and returns its channel
+    /// (`ab dm open`, ADR 025 §3). Idempotent. A leading `@` on the peer is ignored.
+    pub fn dm_open(&self, peer: &str) -> Result<Channel> {
+        self.require_user("open a direct message")?;
+        let peer = peer.trim().trim_start_matches('@');
+        let mut board = self.open_board()?;
+        if let DmPeerState::ReadOnly(reason) = self.dm_peer_state(&board, peer)? {
+            bail!(
+                "cannot open a DM with `{peer}` ({reason}); valid peers are `director`, an enabled reactive custom role, or `lead:<slug>` for an active build"
+            );
+        }
+        let id = board.ensure_dm_channel(peer)?;
+        board
+            .get_channel(&id)?
+            .with_context(|| format!("DM channel #{id} vanished after creation"))
+    }
+
+    /// Every DM with its peer, active/read-only state and last message time (`ab dm list`).
+    pub fn dm_list(&self) -> Result<Vec<serde_json::Value>> {
+        self.require_user("list direct messages")?;
+        let board = self.open_board()?;
+        board
+            .list_dm_channels()?
+            .into_iter()
+            .map(|(c, last_message_at)| {
+                let peer = c.peer.clone().unwrap_or_default();
+                let (state, reason) = match self.dm_peer_state(&board, &peer)? {
+                    DmPeerState::Active => ("active", None),
+                    DmPeerState::ReadOnly(r) => ("read-only", Some(r)),
+                };
+                Ok(serde_json::json!({
+                    "id": c.id,
+                    "peer": c.peer,
+                    "state": state,
+                    "reason": reason,
+                    "last_message_at": last_message_at,
+                    "created_at": c.created_at,
+                }))
+            })
+            .collect()
+    }
+
     pub fn channel_list(&self, all: bool) -> Result<Vec<serde_json::Value>> {
         let board = self.open_board()?;
         let active: std::collections::HashSet<_> = board
@@ -2880,6 +2962,7 @@ impl Service {
                 match c.kind.as_str() {
                     "repo" => 0,
                     "custom" => 1,
+                    "dm" => 3,
                     _ => 2,
                 },
                 ["general", "intake", "merges", "escalations"]
@@ -2889,26 +2972,39 @@ impl Service {
                 c.id.clone(),
             )
         });
-        Ok(channels
-            .into_iter()
-            .filter_map(|c| {
-                let config = self.config.channels.get(&c.id);
-                let enabled = c.kind != "custom" || config.is_some_and(|c| c.enabled);
-                if (c.kind == "custom" && !enabled && !all)
-                    || (c.kind == "build"
-                        && !c.build_id.as_ref().is_some_and(|id| active.contains(id)))
-                {
-                    return None;
+        let mut out = Vec::new();
+        for c in channels {
+            if c.kind == "dm" {
+                // DMs carry their `peer` and no `responder`; read-only ones are history only.
+                let enabled = match c.peer.as_deref() {
+                    Some(peer) => self.dm_peer_state(&board, peer)? == DmPeerState::Active,
+                    None => false,
+                };
+                if !enabled && !all {
+                    continue;
                 }
                 let mut value = serde_json::to_value(&c).expect("channel serialization");
-                value["description"] =
-                    serde_json::json!(config.and_then(|c| c.description.as_ref()));
-                value["responder"] = serde_json::json!(config.and_then(|c| c.responder.as_ref()));
+                value["description"] = serde_json::Value::Null;
                 value["enabled"] = serde_json::json!(enabled);
                 value["archived"] = serde_json::json!(!enabled);
-                Some(value)
-            })
-            .collect())
+                out.push(value);
+                continue;
+            }
+            let config = self.config.channels.get(&c.id);
+            let enabled = c.kind != "custom" || config.is_some_and(|c| c.enabled);
+            if (c.kind == "custom" && !enabled && !all)
+                || (c.kind == "build" && !c.build_id.as_ref().is_some_and(|id| active.contains(id)))
+            {
+                continue;
+            }
+            let mut value = serde_json::to_value(&c).expect("channel serialization");
+            value["description"] = serde_json::json!(config.and_then(|c| c.description.as_ref()));
+            value["responder"] = serde_json::json!(config.and_then(|c| c.responder.as_ref()));
+            value["enabled"] = serde_json::json!(enabled);
+            value["archived"] = serde_json::json!(!enabled);
+            out.push(value);
+        }
+        Ok(out)
     }
 
     pub fn msg_post(
@@ -2937,9 +3033,19 @@ impl Service {
     }
 
     fn require_writable_channel(&self, board: &Board, channel: &str) -> Result<()> {
-        if board
-            .get_channel(channel)?
-            .is_some_and(|c| c.kind == "custom")
+        let ch = board.get_channel(channel)?;
+        if let Some(ch) = ch.as_ref().filter(|c| c.kind == "dm") {
+            // ADR 025 §4: a DM is read-only once its peer is no longer DM-able.
+            let peer = ch.peer.as_deref().unwrap_or_default();
+            if let DmPeerState::ReadOnly(reason) = self.dm_peer_state(board, peer)? {
+                bail!(
+                    "DM with {peer} is read-only ({reason}); history is kept in #{}",
+                    ch.id
+                );
+            }
+            return Ok(());
+        }
+        if ch.is_some_and(|c| c.kind == "custom")
             && !self
                 .config
                 .channels
@@ -2968,12 +3074,23 @@ impl Service {
     }
 
     pub fn msg_pin_summary(&self, channel: &str, summary: &str) -> Result<()> {
-        if self.config.custom_reactive(&self.actor).is_none()
+        let mut board = self.open_board()?;
+        let ch = board.get_channel(channel)?;
+        if let Some(ch) = ch.as_ref().filter(|c| c.kind == "dm") {
+            // ADR 025 §5: only the user and the peer may pin a DM (checked before the generic
+            // gate, so a reactive-role peer can pin its own DM).
+            let peer = ch.peer.as_deref().unwrap_or_default();
+            if self.actor != "user" && self.actor != peer {
+                bail!(
+                    "permission denied: only `user` and `{peer}` may pin #{}",
+                    ch.id
+                );
+            }
+        } else if self.config.custom_reactive(&self.actor).is_none()
             || self.config.active_channel_responder(channel) != Some(self.actor.as_str())
         {
             self.require_lead_or_director_or_user("pin a channel summary")?;
         }
-        let mut board = self.open_board()?;
         self.require_writable_channel(&board, channel)?;
         board.set_pinned_summary(channel, summary)
     }

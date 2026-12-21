@@ -246,11 +246,28 @@ Personal setups always upgrade the main checkout's `.autobuild/skills/`, from an
 ### `ab channel list [--all] [--json]`
 
 Lists built-in repo channels, enabled custom channels alphabetically (including
-description and responder), then active build channels. `--all` also includes
-retained custom channels disabled or removed from configuration; finished build
-channels remain excluded. JSON entries include channel identity, durable metadata,
-`description`, `responder`, `enabled` and `archived`. `ab status --json` includes
+description and responder), then active build channels, then active direct
+messages (`kind = dm`, shown as `[dm: <peer>]`). `--all` also includes
+retained custom channels disabled or removed from configuration and read-only
+DMs; finished build channels remain excluded. JSON entries include channel
+identity, durable metadata (`kind`, `peer` for DMs), `description`, `responder`
+(never set on DMs), `enabled` and `archived`. `ab status --json` includes
 `custom_channels` when any channels are configured, including disabled entries.
+
+### `ab dm open <peer>` / `ab dm list` (user only)
+
+```sh
+ab dm open director            # prints dm-director (creates it on first use)
+ab dm open feedback            # an enabled reactive custom role
+ab dm open lead:<slug>         # the Lead of a build that is not merged/aborted
+ab dm list                     # id, @peer, active | read-only (reason), last message time
+ab msg post dm-director "..."  # a user post wakes the peer; its reply wakes nobody
+```
+
+A DM is one-to-one: only `user` and the peer may post or pin, and `@mentions`
+inside it wake nobody. Ids are `dm-<peer>` with `:` replaced by `-`. Once the
+peer is gone (build ended, role removed or disabled) the DM is read-only and
+keeps its history. Both commands accept `--json`.
 
 ### Custom role discovery
 

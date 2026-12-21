@@ -1442,6 +1442,7 @@ fn populate_showcase(
     )?;
 
     populate_custom_reactive_role(repo_root, board, now)?;
+    populate_dm_director(board)?;
 
     // Every channel starts with its inline reply indicator quiet (must run after all seed posts).
     complete_unanswered_reply_wakes(board)?;
@@ -1580,7 +1581,8 @@ fn responder_message_wakes(
     let mut out = Vec::new();
     for row in rows {
         let wake = row?;
-        if reply_responder_for_channel(&wake.channel_id, &Default::default())
+        let peer = board.get_channel(&wake.channel_id)?.and_then(|c| c.peer);
+        if reply_responder_for_channel(&wake.channel_id, peer.as_deref(), &Default::default())
             .is_some_and(|r| r.actor == wake.responder)
         {
             out.push(wake);
@@ -2423,6 +2425,27 @@ fn populate_custom_reactive_role(
     Ok(())
 }
 
+/// A short, already answered DM with the Director (ADR 025), so the showcase's `DIRECT` section
+/// has a row.
+fn populate_dm_director(board: &mut Board) -> Result<()> {
+    let id = board.ensure_dm_channel("director")?;
+    board.post_message(
+        &id,
+        None,
+        "user",
+        "Quick one: is anything waiting on me besides t-103?",
+        &[],
+    )?;
+    board.post_message(
+        &id,
+        None,
+        "director",
+        "Only the T-6 merge window. Everything else is moving on its own.",
+        &[],
+    )?;
+    Ok(())
+}
+
 /// Seeded, never-finished Director turn that claims simulated repo-channel replies.
 const DIRECTOR_LIVE_TURN_ID: &str = "trn_fix_director_live";
 /// Simulator ticks between claiming a reply wake and posting the fixture reply.
@@ -2442,8 +2465,11 @@ fn phase_switch_candidates(active: Vec<TurnRun>) -> Vec<TurnRun> {
 struct InFlightReply {
     responder: String,
     wake_ids: Vec<i64>,
-    /// Lead turn started for this reply (finished with it); `None` for the Director.
+    /// Lead or reactive-role turn started for this reply (finished with it); `None` for the
+    /// Director.
     sim_turn_id: Option<String>,
+    /// The reply goes to a DM (answered as its peer).
+    dm: bool,
     started_tick: usize,
 }
 
@@ -2452,7 +2478,9 @@ struct InFlightReply {
 /// (`● … is replying…`) → fixture reply posted and wake completed.
 ///
 /// Director answers `#general`/`#intake`/`#merges`/`#escalations` via the seeded live
-/// Director turn; `lead:<slug>` answers `#build-<slug>` via a short-lived lead turn.
+/// Director turn; `lead:<slug>` answers `#build-<slug>` via a short-lived lead turn. A DM is
+/// answered by its peer (ADR 025): the Director via its live turn, a Lead or reactive role via
+/// a short-lived turn of its own.
 /// Only wakes created after construction are handled, so seeded state stays intact.
 #[derive(Debug)]
 struct ReplySimulator {
@@ -2491,15 +2519,15 @@ impl ReplySimulator {
                 .get_mut(&channel)
                 .and_then(VecDeque::pop_front);
             let reply = &self.in_flight[&channel];
-            let body = scripted
-                .as_deref()
-                .unwrap_or(if reply.responder == "director" {
-                    "Got it — noted and routing that now *(fixture reply)*."
-                } else {
-                    "Ack — folding that into the build plan *(fixture reply)*."
-                });
-            // Director posts in repo channels and a lead's posts in its own build channel
-            // wake no one, so the reply does not re-trigger the simulator.
+            let body = scripted.as_deref().unwrap_or(if reply.dm {
+                "Got it — replying here in our DM *(fixture reply)*."
+            } else if reply.responder == "director" {
+                "Got it — noted and routing that now *(fixture reply)*."
+            } else {
+                "Ack — folding that into the build plan *(fixture reply)*."
+            });
+            // Director posts in repo channels, a lead's posts in its own build channel and a
+            // peer's posts in its DM wake no one, so the reply does not re-trigger the simulator.
             board.post_message(&channel, None, &reply.responder, body, &[])?;
             board.complete_wakes(&reply.wake_ids)?;
             if let Some(tid) = reply.sim_turn_id.as_deref() {
@@ -2527,8 +2555,22 @@ impl ReplySimulator {
                 board.complete_wakes(&wake_ids)?;
                 continue;
             }
+            let dm = board.get_channel(&channel)?.is_some_and(|c| c.kind == "dm");
             let (claim_turn_id, sim_turn_id) = if responder == "director" {
                 (DIRECTOR_LIVE_TURN_ID.to_string(), None)
+            } else if !responder.starts_with("lead:") {
+                // A reactive role answering its DM: a short-lived repo-level turn.
+                let tid = format!("trn_fix_role_reply_{}", self.lead_turn_seq);
+                self.lead_turn_seq += 1;
+                board.start_turn_run(
+                    Some(&tid),
+                    &responder,
+                    None,
+                    "agy",
+                    Some("gemini-2.5-pro"),
+                    None,
+                )?;
+                (tid.clone(), Some(tid))
             } else {
                 let slug = responder.strip_prefix("lead:").unwrap_or_default();
                 let Some(build) = board.get_build_by_slug(slug)? else {
@@ -2562,6 +2604,7 @@ impl ReplySimulator {
                     responder,
                     wake_ids,
                     sim_turn_id,
+                    dm,
                     started_tick: tick,
                 },
             );
@@ -3030,7 +3073,8 @@ mod tests {
         for keys in ["", "[,Left,Left", "]"] {
             assert_eq!(render(&a, keys), render(&b, keys), "keys {keys:?}");
         }
-        let agent_keys = format!("f{}", ",j".repeat(18));
+        // 18 channels and the `@director` DM precede the first AGENTS row.
+        let agent_keys = format!("f{}", ",j".repeat(19));
         let agent = render(&a, &agent_keys);
         assert!(agent.contains("[RUNNING · 05:30"), "{agent}");
         assert_eq!(agent, render(&b, &agent_keys));
@@ -3212,7 +3256,7 @@ mod tests {
             let channels = h.board.list_channels().unwrap();
             let mut checked = 0;
             for ch in channels {
-                if reply_responder_for_channel(&ch.id, &Default::default()).is_none() {
+                if reply_responder_for_channel(&ch.id, None, &Default::default()).is_none() {
                     continue;
                 }
                 let snap = h
@@ -3236,6 +3280,68 @@ mod tests {
                     .unwrap()
                     .iter()
                     .any(|w| w.message_id.is_some())
+            );
+        }
+
+        #[test]
+        fn showcase_seeds_an_answered_director_dm() {
+            let h = Harness::new();
+            let dm = h.board.get_channel("dm-director").unwrap().unwrap();
+            assert_eq!(dm.kind, "dm");
+            assert_eq!(dm.peer.as_deref(), Some("director"));
+            assert_eq!(h.latest_author("dm-director"), "director");
+        }
+
+        #[test]
+        fn dm_posts_are_answered_by_the_peer() {
+            let mut h = Harness::new();
+            // The Director answers its DM through its live turn.
+            let msg = h
+                .board
+                .post_message("dm-director", None, "user", "ping", &[])
+                .unwrap();
+            let wid = h.wake_for_message("director", msg.id);
+            assert_eq!(h.state("dm-director"), ChannelReplyState::Queued);
+            h.sim.step(&mut h.board, 1).unwrap();
+            assert_eq!(h.wake(wid).0, "running");
+            assert_eq!(h.state("dm-director"), ChannelReplyState::Replying);
+            h.sim.step(&mut h.board, 1 + SIM_REPLY_TICKS).unwrap();
+            assert_eq!(h.latest_author("dm-director"), "director");
+            assert_eq!(h.wake(wid).0, "done");
+            assert_eq!(h.state("dm-director"), ChannelReplyState::Idle);
+            let reply = h
+                .board
+                .read_recent_messages(Some("dm-director"), None, 1)
+                .unwrap();
+            assert!(reply[0].body.contains("our DM"), "{reply:?}");
+
+            // A reactive role answers its DM through a short-lived turn of its own.
+            let id = h.board.ensure_dm_channel("feedback").unwrap();
+            let msg = h.board.post_message(&id, None, "user", "hi", &[]).unwrap();
+            let wid = h.wake_for_message("feedback", msg.id);
+            h.sim.step(&mut h.board, 10).unwrap();
+            let (status, turn) = h.wake(wid);
+            assert_eq!(status, "running");
+            let turn = h.board.get_turn_run(&turn.unwrap()).unwrap().unwrap();
+            assert_eq!(turn.actor, "feedback");
+            assert!(turn.build_id.is_none());
+            h.sim.step(&mut h.board, 10 + SIM_REPLY_TICKS).unwrap();
+            assert_eq!(h.latest_author(&id), "feedback");
+            assert!(
+                h.board
+                    .get_turn_run(&turn.id)
+                    .unwrap()
+                    .unwrap()
+                    .ended_at
+                    .is_some()
+            );
+            // The peer's reply wakes nobody, so the simulator settles.
+            assert!(
+                h.board
+                    .list_pending_wakes(Some("feedback"))
+                    .unwrap()
+                    .iter()
+                    .all(|w| w.channel_id.as_deref() != Some(id.as_str()))
             );
         }
 

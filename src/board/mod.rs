@@ -577,9 +577,17 @@ impl Board {
                 |r| r.get(0),
             )
             .optional()?;
-        if channels_sql.is_some_and(|s| !s.contains("'custom'")) {
-            tx.execute_batch("CREATE TABLE channels_new (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('repo', 'build', 'custom')), build_id TEXT REFERENCES builds(id) ON DELETE CASCADE, pinned_summary TEXT, created_at TEXT NOT NULL);
-                INSERT INTO channels_new SELECT id, kind, build_id, pinned_summary, created_at FROM channels;
+        // Rebuild `channels` when its `kind` CHECK lacks any current kind (`custom`, ADR 024;
+        // `dm`, ADR 025) or it lacks the `peer` column. The copy names its columns so `peer`
+        // stays NULL on every existing row.
+        if let Some(sql) = channels_sql
+            && (!sql.contains("'custom'")
+                || !sql.contains("'dm'")
+                || !Self::table_columns(&tx, "channels")?.contains("peer"))
+        {
+            tx.execute_batch("DROP TABLE IF EXISTS channels_new;
+                CREATE TABLE channels_new (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('repo', 'build', 'custom', 'dm')), build_id TEXT REFERENCES builds(id) ON DELETE CASCADE, peer TEXT, pinned_summary TEXT, created_at TEXT NOT NULL);
+                INSERT INTO channels_new (id, kind, build_id, pinned_summary, created_at) SELECT id, kind, build_id, pinned_summary, created_at FROM channels;
                 DROP TABLE channels; ALTER TABLE channels_new RENAME TO channels;")?;
         }
         // Detect whether `ticket_intake_announcements` is being added for the first time
@@ -922,8 +930,8 @@ impl Board {
         {
             return Ok(false);
         }
-        let channels_current: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'channels' AND sql LIKE '%''custom''%')", [], |r| r.get(0))?;
-        if !channels_current {
+        let channels_current: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'channels' AND sql LIKE '%''custom''%' AND sql LIKE '%''dm''%')", [], |r| r.get(0))?;
+        if !channels_current || !Self::table_columns(conn, "channels")?.contains("peer") {
             return Ok(false);
         }
         let has_core_schema: bool = conn.query_row(
@@ -1169,6 +1177,12 @@ pub fn build_channel_id(slug: &str) -> String {
     format!("build-{slug}")
 }
 
+/// The channel id of the DM with `peer` (ADR 025): `dm-<peer>` with `:` replaced by `-`.
+/// This is the only id builder; code reads the peer from `channels.peer` and never parses it.
+pub fn dm_channel_id(peer: &str) -> String {
+    format!("dm-{}", peer.replace(':', "-"))
+}
+
 pub fn normalize_channel_id(input: &str) -> String {
     input.trim().trim_start_matches('#').to_string()
 }
@@ -1200,6 +1214,9 @@ pub struct Channel {
     pub id: String,
     pub kind: String,
     pub build_id: Option<String>,
+    /// The DM peer for `kind = "dm"` (ADR 025); `None` for every other kind.
+    #[serde(default)]
+    pub peer: Option<String>,
     pub pinned_summary: Option<String>,
     pub created_at: String,
 }

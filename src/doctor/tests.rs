@@ -654,6 +654,23 @@ fn config_checks_load_the_personal_primary() {
 }
 
 #[test]
+fn config_checks_report_a_reserved_dm_channel_name() {
+    // ADR 025 §1: `dm-*` is reserved for DM channels, like `build-*`.
+    let tmp = TempDir::new().unwrap();
+    write_rel(tmp.path(), PERSONAL_TOML, "[channels.dm-x]\n");
+    let out = super::config::checks(tmp.path());
+    let base = find(&out.checks, "config.autobuild_toml");
+    assert_eq!(base.status, Status::Error, "{base:?}");
+    assert!(
+        base.detail
+            .as_deref()
+            .unwrap()
+            .contains("invalid or reserved channel name `dm-x`"),
+        "{base:?}"
+    );
+}
+
+#[test]
 fn config_checks_name_a_broken_personal_primary() {
     // Invalid value: validation names the personal label.
     let tmp = TempDir::new().unwrap();

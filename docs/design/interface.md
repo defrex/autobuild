@@ -96,7 +96,7 @@ The default native TUI (`src/tui/`) treats the **Director** as the primary human
     - **Keys:** typing filters by case-insensitive subsequence match on the handle or detail and resets the selection. `↑`/`↓`, `Tab`, `Ctrl+P`/`Ctrl+N` and the scroll wheel move the selection, `Enter` opens it, `Esc` cancels.
     - **Mouse:** hover selects, a click opens, and a click outside cancels.
     - The modal counts in `App::modal_open`.
-  - **Opening a DM** runs `ab dm open` semantics off the UI thread, switches to the Channels tab, selects the DM and focuses its composer.
+  - **Opening a DM** runs `ab dm open` semantics off the UI thread, switches to the Channels tab, selects the DM and focuses its composer. A second open while one is pending is ignored. A failed open (for example, the build ended after the picker opened) shows a warning toast and can be retried. Headless `--dump-frame` never writes to the Board: it opens an existing DM normally and shows a DM that does not exist yet as an empty local feed.
   - **The DM feed** is titled `@<peer> · direct message`. It uses the unified channel frame, composer and per-channel drafts, and its inline reply indicator follows the peer.
   - **Fixtures:** the showcase seeds a short `@director` DM, and the fixture reply simulator answers DM posts as the peer.
 - **Zero passive unread/attention badges:** Internal channels carry no unread numbers or `!` indicators in the TUI — the Director owns triaging channel activity and surfacing anything that genuinely needs human input in `#general`'s `Pinned` briefing.

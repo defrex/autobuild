@@ -35,7 +35,7 @@ Named append-only message streams. Repo-wide channels (`general`, `intake`, `mer
 - `kind TEXT NOT NULL` (`repo` | `build` | `custom` | `dm`; migrated online in `migrate_inner` after dropping event triggers and before recreating them)
 - `peer TEXT` (`kind = 'dm'` only: the one actor the user talks to, `director`, a reactive custom role or `lead:<slug>`; [ADR 025](../decisions/025-direct-messages.md))
 - `build_id TEXT REFERENCES builds(id)`
-- `pinned_summary TEXT` (rolling concise summary maintained by `lead`, `director`, or a custom channel's configured `responder` to bound fresh-turn context)
+- `pinned_summary TEXT` (rolling concise summary maintained by `lead`, `director`, a custom channel's configured `responder`, or a DM's `user`/`peer` to bound fresh-turn context)
 - `created_at TEXT NOT NULL`
 
 ### `messages`
@@ -315,8 +315,10 @@ Every command below is implemented over a clean internal Rust service layer (`au
 | `ab build abort <slug> [--reason <text>]` | `director`, `user` | Marks an active or blocked Build `aborted`, cancels queued specialist jobs, drains pending `lead:<slug>` wakes, cancels pending build timers, releases its ticket lease, resets an `in_progress` ticket to `ready`, removes its worktree and `ab/<slug>` branch, and posts audit notices to `#build-<slug>` and `#general`. |
 | `ab msg post <channel> <body...> [--as <actor>] [--thread <id>] [--attach <kind:ref>]` | Any | Appends a message to a channel/thread, parses `@mentions`, and enqueues appropriate Wakes. Resolves external agent identity via `--as`, `AB_ACTOR`, or messaging-only harness env auto-detection ([ADR 018](../decisions/018-external-agent-identity.md)); refuses `--as` inside Autobuild turns and rejects reserved internal role names. |
 | `ab msg read <channel> [--thread <id>] [--since <id>] [--limit <n>]` | Any | Reads messages from a channel or thread, always in chronological (ascending id) order. Without `--since` it returns the newest `<n>` (default 50) and drops older ones. With `--since <id>` it pages forward: the oldest `<n>` messages with id greater than `<id>`. |
-| `ab msg pin-summary <channel> <text>` | `lead`, `director`, `user`, or channel's configured `responder` | Updates the channel's rolling summary used to seed fresh reactive turns. A custom reactive role may pin the summary on any custom channel where it is the configured `responder` ([ADR 024](../decisions/024-custom-channels-roles-and-schedules.md)). Remains backward-compatible for `general` (sharing `#general`'s `pinned_summary` column with `ab briefing`; note that `lead:*` retains legacy write access via `pin-summary`, whereas `ab briefing set` strictly enforces `director`/`user` or `briefing` capability authority). |
-| `ab channel list [--all]` | Any | Lists active channels (built-in repo channels, enabled declarative custom channels with description and `responder`, and active build channels). `--all` includes disabled/archived historical custom channels still in `board.db` ([ADR 024](../decisions/024-custom-channels-roles-and-schedules.md)). |
+| `ab msg pin-summary <channel> <text>` | `lead`, `director`, `user`, or channel's configured `responder`; on a DM only `user` and its `peer` | Updates the channel's rolling summary used to seed fresh reactive turns. A custom reactive role may pin the summary on any custom channel where it is the configured `responder` ([ADR 024](../decisions/024-custom-channels-roles-and-schedules.md)). On a DM (`kind = 'dm'`) only the user and the peer may pin, and a read-only DM refuses ([ADR 025](../decisions/025-direct-messages.md)). Remains backward-compatible for `general` (sharing `#general`'s `pinned_summary` column with `ab briefing`; note that `lead:*` retains legacy write access via `pin-summary`, whereas `ab briefing set` strictly enforces `director`/`user` or `briefing` capability authority). |
+| `ab channel list [--all]` | Any | Lists active channels (built-in repo channels, enabled declarative custom channels with description and `responder`, active build channels, then active DMs with `kind = dm` and their `peer` and no `responder`; text shows `[dm: <peer>]`). `--all` includes disabled/archived historical custom channels still in `board.db` ([ADR 024](../decisions/024-custom-channels-roles-and-schedules.md)) and read-only DMs (`archived: true`, text `(read-only)`). |
+| `ab dm open <peer>` | `user` | Creates the DM with `peer` if needed (idempotent) and prints its channel id `dm-<peer>` (`:` → `-`); `--json` prints `{id, peer, kind, created_at}`. Valid peers: `director`, an enabled reactive custom role, or `lead:<slug>` for a build that is not `merged`/`aborted`; a leading `@` is ignored ([ADR 025](../decisions/025-direct-messages.md)). |
+| `ab dm list` | `user` | Lists DMs: `id`, `peer`, `state` (`active` \| `read-only`), `reason` (`build ended`, `role removed or disabled`), `last_message_at` and `created_at`. |
 | `ab role list` | Any | Lists configured custom roles (`kind`, `enabled`, resolved runner/model, skill source, `responder_for` channels or `write_access`, `allow` capabilities, and circuit-breaker pause state; [ADR 024](../decisions/024-custom-channels-roles-and-schedules.md)). |
 | `ab role resume <name>` | `director`, `user` | Clears a tripped `role_circuit_breakers` pause on a custom reactive role, sets `window_floor_at = now`, and lets pending/new wakes dispatch ([ADR 024](../decisions/024-custom-channels-roles-and-schedules.md)). |
 | `ab schedule list` | Any | Lists configured `[schedules.<name>]` entries (`enabled`, `cron`, configured and effective timezone, `channel`, `missed`, `next_fire_at`, `last_fired_at`, `fire_count`; [ADR 024](../decisions/024-custom-channels-roles-and-schedules.md)). |
@@ -342,6 +344,15 @@ Config owns descriptions, responders and enabled state; SQLite owns identity and
 Archived custom channels reject Service posts and pinned-summary changes, while
 reads remain available. `channel list --all` includes retained custom history,
 not finished build channels. Disabled channels without history are not provisioned.
+
+ADR 025 DM routing (`kind = 'dm'`): the Board refuses any author other than
+`user` and the channel's `peer`, before writing the message. A `user` post wakes
+the peer with reason `user_message` (dropped for the Lead of a finished build); a
+peer post wakes nobody, and `@mentions` are stored but wake nobody. The Service
+refuses posts and pins once the peer is no longer DM-able (`DM with <peer> is
+read-only (<reason>)`), like an archived custom channel. `ab inbox` and `ab wait`
+list DM wakes and their messages like any wake-referenced message; DM cursors
+advance only through the peer's turn delivery.
 
 ADR 024 custom specialists use the existing specialist job lifecycle without a
 schema registry of role names. Running-job membership suppresses their mid-turn

@@ -238,6 +238,9 @@ pub struct HitRegions {
     pub tab_regions: Vec<(Rect, ScreenTab)>,
     pub modal_sidebar: Option<Rect>,
     pub modal_feed_rows: Vec<(u16, FeedItem)>,
+    /// The `+ New message` row of the Channels sidebar's `DIRECT` section (ADR 025).
+    pub new_dm_button: Option<Rect>,
+    pub dm_picker: super::dm::DmPickerHits,
     pub modal_view: Option<Rect>,
     pub modal_view_max_scroll: u16,
     pub modal_pinned_pane: Option<Rect>,
@@ -413,6 +416,11 @@ pub enum AppAction {
         job_id: u64,
         version: Option<String>,
     },
+    /// Open (creating if needed) the DM with `peer` (`ab dm open` semantics, ADR 025), then
+    /// select it with its composer focused. Live mode runs it off the UI thread.
+    OpenDm {
+        peer: String,
+    },
     Quit,
 }
 
@@ -576,6 +584,13 @@ pub struct App {
     /// The foreground `ab up` TUI, whose draft flag the supervisor reads.
     pub restart_foreground: bool,
 
+    /// The open `New message` DM picker (ADR 025, interface.md §2).
+    pub dm_picker: Option<super::dm::DmPicker>,
+    /// Enabled reactive custom roles `(name, description)` the user can DM.
+    pub dm_reactive_roles: Vec<(String, String)>,
+    /// The peer of a DM open running off the UI thread; a second open is ignored meanwhile.
+    pub dm_open_pending: Option<String>,
+
     /// Test override standing in for an open overlay modal in [`App::modal_open`].
     #[cfg(test)]
     pub test_modal_open: bool,
@@ -690,6 +705,9 @@ impl App {
             restart_clicked: false,
             restart_click_holder: None,
             restart_foreground: false,
+            dm_picker: None,
+            dm_reactive_roles: Vec::new(),
+            dm_open_pending: None,
             #[cfg(test)]
             test_modal_open: false,
         }
@@ -698,13 +716,13 @@ impl App {
     /// Whether a centered overlay modal is open. This is the single list of overlay modals:
     /// every overlay must be added here, because an open modal defers a `when_idle` restart
     /// through [`App::has_unsent_draft`]. The Channels and Tickets tabs are top-level tabs, not
-    /// modals, and never count. Overlays: the Update modal.
+    /// modals, and never count. Overlays: the Update modal and the `New message` DM picker.
     pub fn modal_open(&self) -> bool {
         #[cfg(test)]
         if self.test_modal_open {
             return true;
         }
-        self.update_modal.is_some()
+        self.update_modal.is_some() || self.dm_picker.is_some()
     }
 
     /// Whether a restart now could lose user input (ADR 021 §4): a non-empty draft or pending
@@ -758,6 +776,7 @@ impl App {
         self.loaded_channel_receipt = snap.loaded_channel_receipt;
         self.loaded_channel_reply_state = snap.loaded_channel_reply_state;
         self.channel_config = snap.channel_config;
+        self.dm_reactive_roles = snap.dm_reactive_roles;
         let prev_turn = self.loaded_agent_turn.as_ref().map(|t| t.id.clone());
         let prev_epoch = self.loaded_agent_epoch;
         self.loaded_agent_turn = snap.loaded_agent_turn.clone();
@@ -1428,6 +1447,10 @@ impl App {
         self.channels
             .iter()
             .filter(|c| {
+                if c.kind == "dm" {
+                    // DMs render in their own `DIRECT` section (`visible_dms`).
+                    return false;
+                }
                 if c.kind == "repo" || c.kind == "custom" {
                     return true;
                 }
@@ -1472,7 +1495,10 @@ impl App {
         }
 
         let target_visible = match &self.selected_feed {
-            FeedLoadTarget::Channel(cid) => self.visible_channels().iter().any(|c| c.id == *cid),
+            FeedLoadTarget::Channel(cid) => {
+                self.visible_channels().iter().any(|c| c.id == *cid)
+                    || self.visible_dms().iter().any(|c| c.id == *cid)
+            }
             FeedLoadTarget::Agent(tid) => self.visible_agents().iter().any(|(t, _)| t.id == *tid),
         };
 
@@ -1729,7 +1755,7 @@ impl App {
         }
     }
 
-    fn switch_tab(&mut self, tab: ScreenTab) -> AppAction {
+    pub(super) fn switch_tab(&mut self, tab: ScreenTab) -> AppAction {
         if tab != self.active_tab() {
             self.bump_view_epoch();
         }
@@ -1823,6 +1849,11 @@ impl App {
             .into_iter()
             .map(|c| FeedItem::Channel(c.id.clone()))
             .collect();
+        items.extend(
+            self.visible_dms()
+                .into_iter()
+                .map(|c| FeedItem::Channel(c.id.clone())),
+        );
 
         for (turn, running) in self.visible_agents() {
             items.push(FeedItem::Agent {
@@ -1886,8 +1917,19 @@ impl App {
         if self.update_modal.is_some() {
             return self.handle_update_modal_key(key);
         }
+        // The DM picker takes every other key while open (so `u` types into `To: @…`).
+        if self.dm_picker.is_some() {
+            return self.handle_dm_picker_key(key);
+        }
         if let Some(action) = self.update_hotkey(key) {
             return action;
+        }
+        // `Ctrl+N` opens the DM picker from any screen, including inside composers.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N'))
+            && !self.modal_open()
+        {
+            return self.open_dm_picker();
         }
 
         if self.tabs_focused {
@@ -2065,6 +2107,9 @@ impl App {
                 KeyCode::Char('v') => {
                     self.toggle_feed_receipt_view();
                     return AppAction::None;
+                }
+                KeyCode::Char('n') if self.channels_focus == ChannelsFocus::List => {
+                    return self.open_dm_picker();
                 }
                 KeyCode::Char('r') => {
                     if matches!(self.selected_feed, FeedLoadTarget::Agent(_)) {
@@ -2720,7 +2765,7 @@ impl App {
         }
     }
 
-    fn select_feed_item(&mut self, item: &FeedItem) -> AppAction {
+    pub(super) fn select_feed_item(&mut self, item: &FeedItem) -> AppAction {
         let next_target = match item {
             FeedItem::Channel(cid) => FeedLoadTarget::Channel(cid.clone()),
             FeedItem::Agent { turn_id, .. } => FeedLoadTarget::Agent(turn_id.clone()),
@@ -2754,6 +2799,16 @@ impl App {
         // The Update modal swallows every mouse event it does not handle.
         if self.update_modal.is_some() {
             return self.handle_update_modal_mouse(mouse, hits);
+        }
+        // The DM picker swallows every mouse event too: hover selects, a click opens, and a
+        // click outside cancels.
+        if self.dm_picker.is_some() {
+            return self.handle_dm_picker_mouse(mouse, hits);
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && hits.new_dm_button.is_some_and(|r| r.contains(pos))
+        {
+            return self.open_dm_picker();
         }
         // The top-bar update badge is clickable from any screen, including while typing.
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
@@ -4151,6 +4206,7 @@ mod tests {
             kind: "repo".to_string(),
             build_id: None,
             pinned_summary: None,
+            peer: None,
         }];
         for slug in build_slugs {
             chs.push(TuiChannelSummary {
@@ -4158,6 +4214,7 @@ mod tests {
                 kind: "build".to_string(),
                 build_id: Some(format!("bld_{slug}")),
                 pinned_summary: None,
+                peer: None,
             });
         }
         chs
@@ -4171,6 +4228,7 @@ mod tests {
             tickets: Vec::new(),
             channels,
             active_turn_runs: Vec::new(),
+            dm_reactive_roles: Vec::new(),
             director_briefing: None,
             director_messages: Vec::new(),
             director_active: false,

@@ -12,6 +12,7 @@ pub mod clipboard;
 pub mod clipboard_copy;
 pub mod composer;
 pub mod data;
+pub mod dm;
 pub mod markdown;
 pub mod palette;
 pub(crate) mod probe;
@@ -27,8 +28,8 @@ pub mod update_worker;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -186,6 +187,16 @@ impl LiveCopy {
 struct LoopFlags {
     force_refresh: bool,
     quit_now: bool,
+    /// A DM to open off the UI thread (`AppAction::OpenDm`), started by the run loop.
+    open_dm: Option<String>,
+}
+
+/// Runs `ab dm open` semantics for `peer` on a one-shot thread and sends the result to `tx`.
+fn spawn_dm_open(repo_root: PathBuf, peer: String, tx: mpsc::Sender<dm::DmOpenDone>) {
+    std::thread::spawn(move || {
+        let result = data::open_dm(&repo_root, &peer);
+        let _ = tx.send(dm::DmOpenDone { peer, result });
+    });
 }
 
 /// Routes one terminal input event to the app and performs the resulting [`AppAction`].
@@ -220,6 +231,11 @@ fn dispatch_event(
         }
         AppAction::Quit => flags.quit_now = true,
         AppAction::SelectionChanged => flags.force_refresh = true,
+        AppAction::OpenDm { peer } => {
+            if app.begin_dm_open(&peer) {
+                flags.open_dm = Some(peer);
+            }
+        }
         AppAction::SendDirectorMessage(draft) => {
             flags.force_refresh |= dispatch_director_send(app, &draft, |d| {
                 loader.post_director_message(&d.text, &d.attachments)
@@ -491,6 +507,8 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
     let mut copy = LiveCopy::new();
     // Upgrade ticket filing and restart requests (ADR 021 §2); live mode only.
     let mut jobs = UpdateWorker::new(opts.repo_root.clone());
+    // Off-thread DM opens (ADR 025): one-shot threads report back here.
+    let (dm_tx, dm_rx) = mpsc::channel::<dm::DmOpenDone>();
 
     let exit = loop {
         if let Some(shutdown) = &opts.external_shutdown
@@ -532,8 +550,8 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
             ..LoopFlags::default()
         };
         let mut base = event_poll_timeout(app.visible_channel_replying());
-        if ingest.busy() || copy.active() || jobs.busy() {
-            // Surface ingest and copy results promptly without raising idle redraw cost.
+        if ingest.busy() || copy.active() || jobs.busy() || app.dm_open_pending.is_some() {
+            // Surface ingest, copy and DM-open results promptly without raising idle redraw cost.
             base = base.min(INGEST_POLL_TIMEOUT);
         }
         let now = Instant::now();
@@ -568,6 +586,15 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
         let now = Instant::now();
         app.tick_autoscroll(&last_hits, now);
         copy.service(&mut app, &mut guard, now);
+
+        if let Some(peer) = flags.open_dm.take() {
+            spawn_dm_open(opts.repo_root.clone(), peer, dm_tx.clone());
+        }
+        // Drained right before the poll, so a just-opened DM is selected and loaded in the same
+        // iteration and the previous channel's messages never render under its title.
+        while let Ok(done) = dm_rx.try_recv() {
+            flags.force_refresh |= app.finish_dm_open(done);
+        }
 
         if flags.force_refresh || last_poll.elapsed() >= opts.poll_interval {
             last_poll = Instant::now();
@@ -729,6 +756,26 @@ fn apply_headless_action(
             app.finish_channel_send(&channel_id, Ok(draft.attachments.len()));
         }
         AppAction::CopySelection { text } => app.note_copy_simulated(&text),
+        AppAction::OpenDm { peer } => {
+            if let Some(id) = app
+                .channels
+                .iter()
+                .find(|c| c.kind == "dm" && c.peer.as_deref() == Some(peer.as_str()))
+                .map(|c| c.id.clone())
+            {
+                // Already on the Board: focus it, then load its real messages.
+                app.focus_dm_channel(&id, &peer);
+                let target = app.active_feed_load_target().cloned();
+                let snap = loader.load_full(target.as_ref())?;
+                app.apply_snapshot(snap);
+            } else {
+                // Headless mode never writes to the Board: show a local, empty DM. No load, since
+                // a snapshot would replace `app.channels` and drop the local row.
+                let id = crate::board::dm_channel_id(&peer);
+                app.focus_dm_channel(&id, &peer);
+                app.reset_loaded_channel(&id);
+            }
+        }
         AppAction::FileUpgradeTicket { .. } | AppAction::RequestRestartNow { .. } => {
             // The App already admitted the job (`[Filing…]` / `↻ Restarting…` show); headless
             // mode never writes to the Board.
@@ -759,6 +806,18 @@ pub fn render_frame_to_buffer_at(
     fixture_label: Option<&str>,
     now: Option<DateTime<Utc>>,
 ) -> Result<ratatui::buffer::Buffer> {
+    render_headless(repo_root, width, height, events, fixture_label, now).map(|(_, b)| b)
+}
+
+/// [`render_frame_to_buffer_at`] that also returns the final [`App`] (for tests).
+pub(crate) fn render_headless(
+    repo_root: &Path,
+    width: u16,
+    height: u16,
+    events: &[ScriptEvent],
+    fixture_label: Option<&str>,
+    now: Option<DateTime<Utc>>,
+) -> Result<(App, ratatui::buffer::Buffer)> {
     let mut loader = TuiDataLoader::new(repo_root.to_path_buf());
     let mut app = App::new(fixture_label.map(str::to_string));
     app.available_update = fixture_update(fixture_label);
@@ -808,7 +867,8 @@ pub fn render_frame_to_buffer_at(
             let _ = ui::render(frame, &app);
         })?;
     }
-    Ok(terminal.backend().buffer().clone())
+    let buffer = terminal.backend().buffer().clone();
+    Ok((app, buffer))
 }
 
 #[cfg(test)]
@@ -818,6 +878,10 @@ mod selection_flow_tests;
 #[cfg(test)]
 #[path = "update_frame_tests.rs"]
 mod update_frame_tests;
+
+#[cfg(test)]
+#[path = "dm_tests.rs"]
+mod dm_tests;
 
 #[cfg(test)]
 #[path = "narrow_layout_tests.rs"]
