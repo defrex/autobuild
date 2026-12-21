@@ -1628,22 +1628,74 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 print_json(&channels)?;
             } else {
                 for c in channels {
+                    let dm = c["kind"] == "dm";
+                    // A DM shows its peer once and never a responder tag.
+                    let tag = if dm {
+                        c["peer"]
+                            .as_str()
+                            .map(|s| format!(" [dm: {s}]"))
+                            .unwrap_or_default()
+                    } else {
+                        c["responder"]
+                            .as_str()
+                            .map(|s| format!(" [responder: {s}]"))
+                            .unwrap_or_default()
+                    };
                     println!(
                         "#{}{}{}{}",
                         c["id"].as_str().unwrap_or_default(),
-                        if c["archived"] == true {
-                            " (archived)"
-                        } else {
-                            ""
+                        match (c["archived"] == true, dm) {
+                            (true, true) => " (read-only)",
+                            (true, false) => " (archived)",
+                            _ => "",
                         },
                         c["description"]
                             .as_str()
                             .map(|s| format!(" — {s}"))
                             .unwrap_or_default(),
-                        c["responder"]
+                        tag
+                    );
+                }
+            }
+        }
+        Commands::Dm {
+            cmd: autobuild::cli::DmCommands::Open { peer },
+        } => {
+            let channel = svc.dm_open(&peer)?;
+            if cli_json {
+                print_json(&serde_json::json!({
+                    "id": channel.id,
+                    "peer": channel.peer,
+                    "kind": channel.kind,
+                    "created_at": channel.created_at,
+                }))?;
+            } else {
+                println!("{}", channel.id);
+            }
+        }
+        Commands::Dm {
+            cmd: autobuild::cli::DmCommands::List,
+        } => {
+            let dms = svc.dm_list()?;
+            if cli_json {
+                print_json(&dms)?;
+            } else if dms.is_empty() {
+                println!("No direct messages. Open one with `ab dm open <peer>`.");
+            } else {
+                for d in dms {
+                    println!(
+                        "{}  @{}  {}{}  {}",
+                        d["id"].as_str().unwrap_or_default(),
+                        d["peer"].as_str().unwrap_or_default(),
+                        d["state"].as_str().unwrap_or_default(),
+                        d["reason"]
                             .as_str()
-                            .map(|s| format!(" [responder: {s}]"))
-                            .unwrap_or_default()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default(),
+                        d["last_message_at"]
+                            .as_str()
+                            .map(|t| format!("last {t}"))
+                            .unwrap_or_else(|| "no messages".to_string()),
                     );
                 }
             }
