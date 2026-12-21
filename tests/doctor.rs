@@ -944,7 +944,8 @@ fn init_personal_healthy(env: &Env) {
 }
 
 /// Check ids of a healthy shared repository (`Env::init_healthy`); personal drops only
-/// `skills.claude_links`.
+/// `skills.claude_links` and adds `skills.user_skills` (`info`: external-agent discovery is not
+/// configured under the temp `HOME`).
 const HEALTHY_SHARED_IDS: &[&str] = &[
     "setup.board",
     "config.autobuild_toml",
@@ -1027,7 +1028,11 @@ fn doctor_check_ids_are_stable() {
     init_personal_healthy(&personal);
     let (_, json, _) = personal.doctor_json();
     expected.retain(|id| id != "skills.claude_links");
+    expected.push("skills.user_skills".to_string());
+    expected.sort();
     assert_eq!(ids(&json), expected, "{json:#}");
+    assert_eq!(status(&json, "skills.user_skills"), "info", "{json:#}");
+    assert_eq!(json["state"], "healthy", "{json:#}");
 }
 
 #[test]
