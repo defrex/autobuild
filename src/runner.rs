@@ -1975,8 +1975,9 @@ pub fn format_setup_section(layout: &Layout) -> String {
     let local = layout.local_path();
     let skills_dir = layout.skills_dir();
     let guide = layout.guide_path();
+    let tickets = layout.tickets_path();
     format!(
-        "## Autobuild Setup\n- Layout: `{kind}` — {describe}.\n- Main checkout: `{root}`\n- Primary config: `{primary}`{primary_note}\n- Local overrides: `{local}`{local_note}\n- Skills: `{skills}`{skills_note}\n- Guide: `{guide}`{guide_note}",
+        "## Autobuild Setup\n- Layout: `{kind}` — {describe}.\n- Main checkout: `{root}`\n- Primary config: `{primary}`{primary_note}\n- Local overrides: `{local}`{local_note}\n- Skills: `{skills}`{skills_note}\n- Guide: `{guide}`{guide_note}\n- Tickets: `{tickets}`{tickets_note}",
         kind = layout.kind(),
         root = layout.repo_root().display(),
         primary = primary.display(),
@@ -1987,6 +1988,8 @@ pub fn format_setup_section(layout: &Layout) -> String {
         skills_note = note(&skills_dir, "not installed; embedded defaults apply"),
         guide = guide.display(),
         guide_note = note(&guide, "not installed"),
+        tickets = tickets.display(),
+        tickets_note = note(&tickets, "not installed"),
     )
 }
 
@@ -4927,8 +4930,12 @@ echo "OK:${{#p_arg}}"
                     ),
                     format!("- Skills: `{}`\n", skills_dir.display()),
                     format!(
-                        "- Guide: `{}` (not installed)",
+                        "- Guide: `{}` (not installed)\n",
                         layout.guide_path().display()
+                    ),
+                    format!(
+                        "- Tickets: `{}` (not installed)",
+                        layout.tickets_path().display()
                     ),
                 ] {
                     assert!(
@@ -4957,12 +4964,14 @@ echo "OK:${{#p_arg}}"
                  - Primary config: `{}` (not present; defaults apply)\n\
                  - Local overrides: `{}` (not present)\n\
                  - Skills: `{}` (not installed; embedded defaults apply)\n\
-                 - Guide: `{}` (not installed)",
+                 - Guide: `{}` (not installed)\n\
+                 - Tickets: `{}` (not installed)",
                 root.display(),
                 abs(".autobuild/autobuild.toml"),
                 abs(".autobuild/local.toml"),
                 abs(".autobuild/skills"),
                 abs(".autobuild/skills/ab-guide/SKILL.md"),
+                abs(".autobuild/skills/ab-tickets/SKILL.md"),
             )
         );
         // Shared: everything present (a directory counts as present, like config probing).
@@ -4980,12 +4989,14 @@ echo "OK:${{#p_arg}}"
                  - Primary config: `{}`\n\
                  - Local overrides: `{}`\n\
                  - Skills: `{}`\n\
-                 - Guide: `{}`",
+                 - Guide: `{}`\n\
+                 - Tickets: `{}`",
                 root.display(),
                 abs("autobuild.toml"),
                 abs(".autobuild/local.toml"),
                 abs(".agents/skills"),
                 abs(".agents/skills/ab-guide/SKILL.md"),
+                abs(".agents/skills/ab-tickets/SKILL.md"),
             )
         );
     }

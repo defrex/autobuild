@@ -192,7 +192,11 @@ fn build_start_dirty_checkout_roots_on_origin_with_warning() {
         before,
         "local left behind"
     );
-    assert!(kickoff(&fx, "feat").contains("> **Warning:**"));
+    let body = kickoff(&fx, "feat");
+    assert!(body.contains("> **Warning:**"));
+    // ADR 026: the ticket body is posted under a domain-neutral heading.
+    assert!(body.contains("\n### Ticket\n"), "{body}");
+    assert!(!body.contains("Ticket Spec"), "{body}");
 }
 
 #[test]

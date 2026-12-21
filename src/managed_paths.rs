@@ -438,6 +438,36 @@ mod tests {
         }
     }
 
+    /// `ab-tickets` (ADR 026) is a non-role distributed skill too: its pristine `SKILL.md` is
+    /// exempt live, in the baseline and through the `.claude/skills` link; an edit blocks.
+    #[test]
+    fn tickets_skill_is_exempt_only_when_pristine() {
+        let tmp = installed();
+        let root = tmp.path();
+        let live = ".agents/skills/ab-tickets/SKILL.md";
+        let base = ".agents/skills/.ab-pristine/ab-tickets/SKILL.md";
+        for rel in [live, base, ".claude/skills/ab-tickets"] {
+            assert!(check(root, rel), "{rel}");
+        }
+        for rel in [live, base] {
+            let path = root.join(rel);
+            let pristine = fs::read(&path).unwrap();
+            let mut bytes = pristine.clone();
+            bytes.extend_from_slice(b"local edit\n");
+            fs::write(&path, &bytes).unwrap();
+            assert!(!check(root, rel), "{rel}");
+            fs::write(&path, &pristine).unwrap();
+            assert!(check(root, rel), "{rel}");
+        }
+        for rel in [
+            ".agents/skills/tickets/SKILL.md",
+            ".agents/skills/ab-ticketsx/SKILL.md",
+            ".agents/skills/ab-tickets/extra.md",
+        ] {
+            assert!(!check(root, rel), "{rel}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn guide_reference_symlinks_block_live_and_baseline() {

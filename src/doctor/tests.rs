@@ -434,7 +434,10 @@ fn claude_links_cases() {
     // Nothing linked yet: warn, one line per skill.
     let c = claude_links(root);
     assert_eq!(c.status, Status::Warn);
-    assert_eq!(c.detail.as_deref().unwrap().lines().count(), 9);
+    assert_eq!(
+        c.detail.as_deref().unwrap().lines().count(),
+        distributed_skill_names().len()
+    );
     assert_eq!(c.commands, ["ab init"]);
 
     // All managed links: ok.
@@ -797,7 +800,7 @@ fn render_human_shows_the_personal_layout_block_and_its_checklist() {
     let r = root.path().display();
     assert!(
         out.starts_with(&format!(
-            "Autobuild doctor: legacy_1x (0 errors, 1 warnings)\nlayout: personal (personal primary)\n  primary: {r}/.autobuild/autobuild.toml\n  local:   {r}/.autobuild/local.toml (not present)\n  skills:  {r}/.autobuild/skills\n  guide:   {r}/.autobuild/skills/ab-guide/SKILL.md\n\nconfig\n"
+            "Autobuild doctor: legacy_1x (0 errors, 1 warnings)\nlayout: personal (personal primary)\n  primary: {r}/.autobuild/autobuild.toml\n  local:   {r}/.autobuild/local.toml (not present)\n  skills:  {r}/.autobuild/skills\n  guide:   {r}/.autobuild/skills/ab-guide/SKILL.md\n  tickets: {r}/.autobuild/skills/ab-tickets/SKILL.md\n\nconfig\n"
         )),
         "{out}"
     );

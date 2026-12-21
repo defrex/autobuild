@@ -790,6 +790,10 @@ pub fn setup_prompt(repo_root: &Path, report: &DoctorReport, repair: bool) -> St
         .checks
         .iter()
         .any(|c| c.id == "skills.ab_guide_1x" && c.status == crate::doctor::Status::Error);
+    let tickets_1x = report
+        .checks
+        .iter()
+        .any(|c| c.id == "skills.ab_tickets_1x" && c.status == crate::doctor::Status::Error);
     let mut out = format!(
         "You are helping the user set up Autobuild 2.0 in `{}`.\n\n{}\n\n",
         repo_root.display(),
@@ -805,6 +809,12 @@ pub fn setup_prompt(repo_root: &Path, report: &DoctorReport, repair: bool) -> St
             ));
         } else {
             out.push_str(&format!(" Then read `{guide}`."));
+        }
+        if tickets_1x {
+            let tickets = layout.tickets_rel();
+            out.push_str(&format!(
+                " `ab doctor` reports that `{tickets}` is still the 1.x `ab-tickets` skill: replace it as the checklist describes (\"Replace a 1.x `ab-tickets`\")."
+            ));
         }
         out.push_str("\n\n");
     } else {

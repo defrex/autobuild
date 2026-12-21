@@ -2228,9 +2228,10 @@ impl Config {
                         b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
                     })
                     || [
-                        "user", "system", "external", "guide", "schedule", "all", "here", "channel",
+                        "user", "system", "external", "schedule", "all", "here", "channel",
                     ]
                     .contains(&name.as_str())
+                    || crate::skills::NON_ROLE_SKILLS.contains(&name.as_str())
                 {
                     bail!("{file}: invalid or reserved role name {name}");
                 }

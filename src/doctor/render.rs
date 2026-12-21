@@ -67,6 +67,9 @@ fn render_layout(out: &mut String, res: &LayoutResolution) {
     if let Some(guide) = &res.guide {
         let _ = writeln!(out, "  guide:   {}", guide.display());
     }
+    if let Some(tickets) = &res.tickets {
+        let _ = writeln!(out, "  tickets: {}", tickets.display());
+    }
 }
 
 /// Renders `report` for a terminal. `repo_root` is the main checkout the report describes: the

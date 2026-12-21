@@ -172,6 +172,16 @@ impl Layout {
         format!("{}/ab-guide/SKILL.md", self.skills_rel())
     }
 
+    /// The installed `ab-tickets` skill's entry point inside [`Layout::skills_dir`].
+    pub fn tickets_path(&self) -> PathBuf {
+        self.skills_dir().join("ab-tickets").join("SKILL.md")
+    }
+
+    /// The installed `ab-tickets` skill's entry point, repo-relative.
+    pub fn tickets_rel(&self) -> String {
+        format!("{}/ab-tickets/SKILL.md", self.skills_rel())
+    }
+
     /// The installed 1.x migration checklist, repo-relative.
     pub fn migrate_1x_rel(&self) -> String {
         format!("{}/ab-guide/references/migrate-1x.md", self.skills_rel())
@@ -304,6 +314,7 @@ pub struct LayoutResolution {
     pub skills_dir: Option<PathBuf>,
     pub pristine_dir: Option<PathBuf>,
     pub guide: Option<PathBuf>,
+    pub tickets: Option<PathBuf>,
     pub claude_links: Option<bool>,
 }
 
@@ -376,6 +387,7 @@ pub fn resolve_layout(main_root: &Path) -> LayoutResolution {
         skills_dir: layout.as_ref().map(Layout::skills_dir),
         pristine_dir: layout.as_ref().map(Layout::pristine_dir),
         guide: layout.as_ref().map(Layout::guide_path),
+        tickets: layout.as_ref().map(Layout::tickets_path),
         claude_links: layout.as_ref().map(Layout::claude_links),
     }
 }

@@ -128,7 +128,8 @@ pub struct Check {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
     /// An unambiguous Autobuild 1.x artifact: drives the `legacy_1x` state. Not serialized (the
-    /// ADR fixes the JSON shape); the ids (`*.legacy_1x*`, `skills.ab_guide_1x`) show it.
+    /// ADR fixes the JSON shape); the ids (`*.legacy_1x*`, `skills.ab_guide_1x`,
+    /// `skills.ab_tickets_1x`) show it.
     #[serde(skip)]
     pub legacy_1x: bool,
     /// A missing-initialization finding: drives the `uninitialized` state.

@@ -20,7 +20,6 @@ pub const LEGACY_1X_SKILL_NAMES: &[&str] = &[
     "ab-propose",
     "ab-reconcile",
     "ab-spec",
-    "ab-tickets",
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,7 +52,7 @@ pub const SPECIALIST_ROLES: &[&str] = &[
 /// upgraded and linked from `.claude/skills/` exactly like role skills, but never actors. They are
 /// absent from [`ALL_ROLES`], [`SPECIALIST_ROLES`], `[roles.*]` and runner-override scopes, so
 /// `ab spawn <name>`, `[roles.<name>]` and `ab runner override <name>` stay rejected.
-pub const NON_ROLE_SKILLS: &[&str] = &["guide"];
+pub const NON_ROLE_SKILLS: &[&str] = &["guide", "tickets"];
 
 /// Every file of a non-role skill (`/`-separated path relative to the skill dir, bytes).
 fn non_role_skill_files(name: &str) -> &'static [(&'static str, &'static str)] {
@@ -85,6 +84,7 @@ fn non_role_skill_files(name: &str) -> &'static [(&'static str, &'static str)] {
                 include_str!("../skills/guide/references/system.md"),
             ),
         ],
+        "tickets" => &[("SKILL.md", include_str!("../skills/tickets/SKILL.md"))],
         _ => &[],
     }
 }
@@ -871,6 +871,52 @@ fn frontmatter_description(text: &str) -> Option<&str> {
     None
 }
 
+/// Commands and paths only the Autobuild 1.x `ab-tickets` skill used; the 2.0 skill never
+/// mentions them above its `## Repository Customizations` section.
+pub const LEGACY_1X_TICKETS_MARKERS: &[&str] = &[
+    "ab ticket move",
+    "ab ticket states",
+    "ab answer",
+    ".autobuild/tickets/",
+];
+
+/// Why an `ab-tickets` directory's content is the Autobuild 1.x tickets skill (`None` for 2.0
+/// content, including a 2.0 skill whose `## Repository Customizations` mention 1.x paths).
+///
+/// 1.x content is recognized by either: the first H1 of `SKILL.md` is `# /tickets` (any case),
+/// which every 1.x revision on `main-v1` opens with; or the text before the first
+/// `## Repository Customizations` line (the whole file when there is none, as in every 1.x copy)
+/// mentions a 1.x-only command or path ([`LEGACY_1X_TICKETS_MARKERS`]).
+fn legacy_1x_tickets_reason(dir: &Path) -> Result<Option<String>> {
+    let skill_md = dir.join("SKILL.md");
+    let text = match fs::read(&skill_md) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {}", skill_md.display()));
+        }
+    };
+    if let Some(original) = text.lines().find_map(|l| l.strip_prefix("# ")) {
+        let original = original.trim();
+        if original.eq_ignore_ascii_case("/tickets") {
+            return Ok(Some(format!("SKILL.md heading `# {original}`")));
+        }
+    }
+    // Whole-line match: the merge note on line 1 of every 2.0 skill quotes the heading.
+    let defaults: Vec<&str> = text
+        .lines()
+        .take_while(|line| line.trim_end() != "## Repository Customizations")
+        .collect();
+    for marker in LEGACY_1X_TICKETS_MARKERS {
+        if defaults.iter().any(|line| line.contains(marker)) {
+            return Ok(Some(format!("SKILL.md mentions 1.x-only `{marker}`")));
+        }
+    }
+    Ok(None)
+}
+
 /// Detects Autobuild 1.x `ab-guide` content, which shares its name with the 2.0 guide (so it is
 /// invisible to [`detect_legacy_1x_skills`]) and would misguide agents. Checks
 /// `.agents/skills/ab-guide/`, its pristine baseline `.agents/skills/.ab-pristine/ab-guide/`, and
@@ -884,15 +930,38 @@ pub fn detect_legacy_1x_guide(repo_root: &Path) -> Result<Vec<String>> {
 /// [`detect_legacy_1x_guide`] for the selected layout's tree: its live and pristine `ab-guide`,
 /// plus `.claude/skills/ab-guide/` only when the tree uses discovery links (shared).
 pub fn detect_legacy_1x_guide_in(tree: &SkillTree) -> Result<Vec<String>> {
+    detect_legacy_1x_content_in(tree, "ab-guide", legacy_1x_guide_reason)
+}
+
+/// Detects Autobuild 1.x `ab-tickets` content, which shares its name with the 2.0 tickets skill,
+/// exactly as [`detect_legacy_1x_guide`] does for `ab-guide`. Read-only.
+pub fn detect_legacy_1x_tickets(repo_root: &Path) -> Result<Vec<String>> {
+    detect_legacy_1x_tickets_in(&SkillTree::shared(repo_root))
+}
+
+/// [`detect_legacy_1x_tickets`] for the selected layout's tree: its live and pristine
+/// `ab-tickets`, plus `.claude/skills/ab-tickets/` only when the tree uses discovery links.
+pub fn detect_legacy_1x_tickets_in(tree: &SkillTree) -> Result<Vec<String>> {
+    detect_legacy_1x_content_in(tree, "ab-tickets", legacy_1x_tickets_reason)
+}
+
+/// Runs `reason` over the selected tree's live and pristine `skill` directories, plus a
+/// non-managed `.claude/skills/<skill>` when the tree uses discovery links. Returns
+/// `<repo-relative path> (<reason>)` entries in that order.
+fn detect_legacy_1x_content_in(
+    tree: &SkillTree,
+    skill: &str,
+    reason: fn(&Path) -> Result<Option<String>>,
+) -> Result<Vec<String>> {
     let repo_root = tree.root();
     let live_rel = tree.live_rel();
     let mut found = Vec::new();
     let mut candidates = vec![
-        format!("{live_rel}/ab-guide"),
-        format!("{live_rel}/{PRISTINE_DIR}/ab-guide"),
+        format!("{live_rel}/{skill}"),
+        format!("{live_rel}/{PRISTINE_DIR}/{skill}"),
     ];
     if tree.claude_links() {
-        push_claude_guide_candidate(repo_root, &mut candidates);
+        push_claude_skill_candidate(repo_root, skill, &mut candidates);
     }
     for rel in candidates {
         let dir = repo_root.join(&rel);
@@ -906,33 +975,33 @@ pub fn detect_legacy_1x_guide_in(tree: &SkillTree) -> Result<Vec<String>> {
                 return Err(err).with_context(|| format!("failed to inspect {}", dir.display()));
             }
         }
-        if let Some(reason) = legacy_1x_guide_reason(&dir)? {
+        if let Some(reason) = reason(&dir)? {
             found.push(format!("{rel} ({reason})"));
         }
     }
     Ok(found)
 }
 
-/// Adds `.claude/skills/ab-guide` unless it is the managed link or resolves to the `.agents` guide.
-fn push_claude_guide_candidate(repo_root: &Path, candidates: &mut Vec<String>) {
-    let claude_guide = repo_root.join(".claude").join("skills").join("ab-guide");
-    let claude_is_managed_link = fs::symlink_metadata(&claude_guide)
+/// Adds `.claude/skills/<skill>` unless it is the managed link or resolves to the `.agents` copy.
+fn push_claude_skill_candidate(repo_root: &Path, skill: &str, candidates: &mut Vec<String>) {
+    let claude_skill = repo_root.join(".claude").join("skills").join(skill);
+    let claude_is_managed_link = fs::symlink_metadata(&claude_skill)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
-        && fs::read_link(&claude_guide).ok() == Some(claude_skill_link_target("ab-guide"));
-    // A link (or aliased directory) that resolves to the `.agents` guide is already covered.
-    let resolves_to_agents_guide = matches!(
+        && fs::read_link(&claude_skill).ok() == Some(claude_skill_link_target(skill));
+    // A link (or aliased directory) that resolves to the `.agents` copy is already covered.
+    let resolves_to_agents_skill = matches!(
         (
-            fs::canonicalize(&claude_guide),
-            fs::canonicalize(repo_root.join(LIVE_SKILLS_DIR).join("ab-guide")),
+            fs::canonicalize(&claude_skill),
+            fs::canonicalize(repo_root.join(LIVE_SKILLS_DIR).join(skill)),
         ),
         (Ok(a), Ok(b)) if a == b
     );
     if !claude_is_managed_link
-        && !resolves_to_agents_guide
+        && !resolves_to_agents_skill
         && !claude_skills_aliases_agents_skills(repo_root)
     {
-        candidates.push(".claude/skills/ab-guide".to_string());
+        candidates.push(format!(".claude/skills/{skill}"));
     }
 }
 
@@ -1504,6 +1573,7 @@ mod tests {
             }
         }
         assert_eq!(checked, ALL_ROLES.len() + NON_ROLE_SKILLS.len());
+        assert_eq!(checked, 10);
     }
 
     /// ADR 017 §4 and ADR 021 §3–4: the Director, Lead, reconciler and code-reviewer document
@@ -1682,7 +1752,7 @@ mod tests {
 
     #[test]
     fn legacy_1x_skill_names_do_not_overlap_canonical_2x_roles() {
-        assert_eq!(LEGACY_1X_SKILL_NAMES.len(), 13);
+        assert_eq!(LEGACY_1X_SKILL_NAMES.len(), 12);
         let canonical_2x = distributed_skill_names();
         for &legacy in LEGACY_1X_SKILL_NAMES {
             assert!(
@@ -1690,8 +1760,10 @@ mod tests {
                 "legacy 1.x skill `{legacy}` must not overlap distributed 2.0 skills"
             );
         }
-        // `ab-guide` exists in both versions; it is a distributed 2.0 skill, never a leftover.
+        // `ab-guide` and `ab-tickets` exist in both versions; they are distributed 2.0 skills,
+        // never leftovers (content detection flags their 1.x copies instead).
         assert!(!LEGACY_1X_SKILL_NAMES.contains(&"ab-guide"));
+        assert!(!LEGACY_1X_SKILL_NAMES.contains(&"ab-tickets"));
     }
 
     #[test]
@@ -2093,8 +2165,8 @@ mod tests {
         fs::create_dir_all(agents_skills.join("verify-acceptance")).unwrap();
         fs::create_dir_all(&claude_skills).unwrap();
         create_dir_symlink(
-            Path::new("../../.agents/skills/ab-tickets"),
-            &claude_skills.join("ab-tickets"),
+            Path::new("../../.agents/skills/ab-spec"),
+            &claude_skills.join("ab-spec"),
         )
         .unwrap();
 
@@ -2105,20 +2177,20 @@ mod tests {
                 ".agents/skills/.ab-pristine/ab-plan",
                 ".agents/skills/.ab-pristine/notes.txt",
                 ".agents/skills/ab-plan",
-                ".claude/skills/ab-tickets",
+                ".claude/skills/ab-spec",
             ]
         );
 
         let warning = format_legacy_1x_skills_warning(&detected).unwrap();
         assert!(warning.contains(".agents/skills/.ab-pristine/ab-plan"));
         assert!(warning.contains(".agents/skills/ab-plan"));
-        assert!(warning.contains(".claude/skills/ab-tickets"));
+        assert!(warning.contains(".claude/skills/ab-spec"));
         assert!(warning.contains("not deleted automatically"));
 
         // Verify nothing was deleted.
         assert!(agents_skills.join(".ab-pristine").exists());
         assert!(agents_skills.join("ab-plan").exists());
-        assert!(fs::symlink_metadata(claude_skills.join("ab-tickets")).is_ok());
+        assert!(fs::symlink_metadata(claude_skills.join("ab-spec")).is_ok());
         assert!(agents_skills.join("verify-acceptance").exists());
         assert!(agents_skills.join("ab-director").exists());
 
@@ -2366,6 +2438,19 @@ mod tests {
         String::from_utf8(guide_files()[rel].clone()).unwrap()
     }
 
+    /// Every file of every non-role skill, keyed `ab-<name>/<rel>`.
+    fn non_role_files() -> BTreeMap<String, Vec<u8>> {
+        let dist = SkillDistribution::embedded();
+        let mut out = BTreeMap::new();
+        for name in NON_ROLE_SKILLS {
+            let skill = format!("ab-{name}");
+            for (rel, bytes) in dist.files(&skill).expect("distributed") {
+                out.insert(format!("{skill}/{rel}"), bytes.clone());
+            }
+        }
+        out
+    }
+
     fn walk_disk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) {
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
@@ -2390,14 +2475,25 @@ mod tests {
         assert_eq!(names, distributed_skill_names());
         let roles: Vec<String> = ALL_ROLES.iter().map(|r| format!("ab-{r}")).collect();
         assert_eq!(&names[..ALL_ROLES.len()], roles.as_slice(), "roles first");
-        assert_eq!(&names[ALL_ROLES.len()..], ["ab-guide"]);
+        assert_eq!(&names[ALL_ROLES.len()..], ["ab-guide", "ab-tickets"]);
 
         // The include_str! list is complete: the embedded file set equals the on-disk tree.
         let skills_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+        for name in NON_ROLE_SKILLS {
+            let mut on_disk = BTreeMap::new();
+            walk_disk(&skills_root.join(name), "", &mut on_disk);
+            assert_eq!(
+                &on_disk,
+                dist.files(&format!("ab-{name}")).unwrap(),
+                "skills/{name}/"
+            );
+            assert!(on_disk.contains_key("SKILL.md"), "skills/{name}/");
+        }
+        let mut tickets = BTreeMap::new();
+        walk_disk(&skills_root.join("tickets"), "", &mut tickets);
+        assert_eq!(tickets.keys().collect::<Vec<_>>(), ["SKILL.md"]);
         let mut on_disk = BTreeMap::new();
         walk_disk(&skills_root.join("guide"), "", &mut on_disk);
-        assert_eq!(&on_disk, dist.files("ab-guide").unwrap());
-        assert!(on_disk.contains_key("SKILL.md"));
         assert!(
             on_disk
                 .keys()
@@ -2434,39 +2530,58 @@ mod tests {
 
     #[test]
     fn guide_is_not_an_actor() {
-        assert!(!ALL_ROLES.contains(&"guide"));
-        assert!(!SPECIALIST_ROLES.contains(&"guide"));
-        assert!(!is_valid_specialist("guide"));
-        assert!(!specialist_requires_write_access("guide"));
-        assert!(!crate::runner_overrides::valid_override_scope("guide"));
-        assert!(default_skill_content("guide").is_none());
-        // Unknown-role failure of the loader, in an empty root only: once installed, the loader
-        // reads any vendored SKILL.md (actor eligibility is enforced elsewhere).
-        let empty = TempDir::new().unwrap();
-        let err = load_skill(
-            &crate::config::Layout::new(
-                empty.path().to_path_buf(),
-                crate::config::LayoutKind::Shared,
-            ),
-            "guide",
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("unknown Autobuild role"), "{err}");
-        let warnings =
-            crate::config::config_warnings_from_bytes(b"[roles.guide]\nrunner = \"claude\"\n");
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("unknown role `roles.guide`")),
-            "{warnings:?}"
-        );
+        assert_eq!(NON_ROLE_SKILLS, ["guide", "tickets"]);
+        for &name in NON_ROLE_SKILLS {
+            assert!(!ALL_ROLES.contains(&name), "{name}");
+            assert!(!SPECIALIST_ROLES.contains(&name), "{name}");
+            assert!(!is_valid_specialist(name), "{name}");
+            assert!(!specialist_requires_write_access(name), "{name}");
+            assert!(
+                !crate::runner_overrides::valid_override_scope(name),
+                "{name}"
+            );
+            assert!(default_skill_content(name).is_none(), "{name}");
+            // Unknown-role failure of the loader, in an empty root only: once installed, the
+            // loader reads any vendored SKILL.md (actor eligibility is enforced elsewhere).
+            let empty = TempDir::new().unwrap();
+            let err = load_skill(
+                &crate::config::Layout::new(
+                    empty.path().to_path_buf(),
+                    crate::config::LayoutKind::Shared,
+                ),
+                name,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("unknown Autobuild role"), "{err}");
+            let warnings = crate::config::config_warnings_from_bytes(
+                format!("[roles.{name}]\nrunner = \"claude\"\n").as_bytes(),
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains(&format!("unknown role `roles.{name}`"))),
+                "{warnings:?}"
+            );
+            // Nor can it be declared as a custom role.
+            let err = Config::from_toml_bytes(
+                format!("[roles.{name}]\nkind = \"reactive\"\n").as_bytes(),
+                Path::new("autobuild.toml"),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("invalid or reserved role name"),
+                "{name}: {err:#}"
+            );
+            assert!(is_distributed_skill(&format!("ab-{name}")), "{name}");
+        }
 
-        assert!(is_distributed_skill("ab-guide"));
         for not in [
             "guide",
+            "tickets",
             "ab-",
             "ab-guidex",
             "ab-guide/",
+            "ab-ticketsx",
             "ab-plan",
             "ab-.ab-pristine",
         ] {
@@ -2479,7 +2594,7 @@ mod tests {
 
     #[test]
     fn guide_skill_is_repo_agnostic_and_covers_the_ticket() {
-        for (rel, bytes) in guide_files() {
+        for (rel, bytes) in non_role_files() {
             let text = std::str::from_utf8(&bytes).unwrap();
             for needle in [
                 "main-v2",
@@ -2493,13 +2608,13 @@ mod tests {
             ] {
                 assert!(
                     !text.contains(needle),
-                    "ab-guide/{rel} must stay repo-agnostic; found `{needle}`"
+                    "{rel} must stay repo-agnostic; found `{needle}`"
                 );
             }
             // `ab skills upgrade --check` would read these as conflict markers.
             for line in text.lines() {
                 for marker in ["<<<<<<<", "=======", ">>>>>>>", "|||||||"] {
-                    assert!(!line.starts_with(marker), "ab-guide/{rel}: `{line}`");
+                    assert!(!line.starts_with(marker), "{rel}: `{line}`");
                 }
             }
         }
@@ -2560,7 +2675,7 @@ mod tests {
             "## Out-of-Scope Observations and Follow-Up Harvesting",
             "## Open-PR Backpressure",
             "## PR Templates, Issue-Closing Links and Post-PR Checks",
-            "## Spec Standard Enforcement and Grooming",
+            "## Ticket Standard Enforcement and Grooming",
             "## Tighter Review and Stall Caps",
             "## Mid-Build Waits and Steering",
             "## Soft Optimization Loops",
@@ -2720,11 +2835,11 @@ mod tests {
 
     fn guide_blocks(lang: &str) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        for (rel, bytes) in guide_files() {
+        for (rel, bytes) in non_role_files() {
             for (info, body) in fenced_blocks(std::str::from_utf8(&bytes).unwrap()) {
                 assert!(
                     GUIDE_FENCES.contains(&info.as_str()),
-                    "ab-guide/{rel}: unsupported fence language `{info}`"
+                    "{rel}: unsupported fence language `{info}`"
                 );
                 if info == lang {
                     out.push((rel.clone(), body));
@@ -2743,12 +2858,12 @@ mod tests {
         let valid = guide_blocks("toml");
         for (rel, body) in &valid {
             if let Err(err) = Config::from_toml_bytes(body.as_bytes(), path) {
-                panic!("ab-guide/{rel}: invalid 2.0 example: {err:#}\n{body}");
+                panic!("{rel}: invalid 2.0 example: {err:#}\n{body}");
             }
             let warnings = crate::config::config_warnings_from_bytes(body.as_bytes());
             assert!(
                 warnings.is_empty(),
-                "ab-guide/{rel}: example warns {warnings:?}\n{body}"
+                "{rel}: example warns {warnings:?}\n{body}"
             );
         }
         assert!(valid.len() >= 15, "only {} toml examples", valid.len());
@@ -2759,7 +2874,7 @@ mod tests {
             let warned = !crate::config::config_warnings_from_bytes(body.as_bytes()).is_empty();
             assert!(
                 rejected || warned,
-                "ab-guide/{rel}: a toml-1x example must be rejected or warned by 2.0\n{body}"
+                "{rel}: a toml-1x example must be rejected or warned by 2.0\n{body}"
             );
         }
         assert!(!legacy.is_empty());
@@ -2776,12 +2891,12 @@ mod tests {
                 ..Default::default()
             };
             if let Err(err) = Config::from_sources(&sources) {
-                panic!("ab-guide/{rel}: invalid local.toml example: {err:#}\n{body}");
+                panic!("{rel}: invalid local.toml example: {err:#}\n{body}");
             }
             let warnings = crate::config::config_warnings_from_sources(&sources);
             assert!(
                 warnings.is_empty(),
-                "ab-guide/{rel}: local.toml example warns {warnings:?}\n{body}"
+                "{rel}: local.toml example warns {warnings:?}\n{body}"
             );
         }
         assert!(!local.is_empty());
@@ -2892,15 +3007,16 @@ mod tests {
         let valid = guide_ab_invocations("sh");
         for (rel, line, words) in &valid {
             if let Err(err) = crate::cli::Cli::try_parse_from(words) {
-                panic!("ab-guide/{rel}: `{line}` does not parse ({words:?}):\n{err}");
+                panic!("{rel}: `{line}` does not parse ({words:?}):\n{err}");
             }
         }
         assert!(valid.len() >= 80, "only {} ab examples", valid.len());
         for file in [
-            "SKILL.md",
-            "references/cli.md",
-            "references/cookbook.md",
-            "references/migrate-1x.md",
+            "ab-guide/SKILL.md",
+            "ab-guide/references/cli.md",
+            "ab-guide/references/cookbook.md",
+            "ab-guide/references/migrate-1x.md",
+            "ab-tickets/SKILL.md",
         ] {
             assert!(
                 valid.iter().any(|(rel, _, _)| rel == file),
@@ -2912,13 +3028,13 @@ mod tests {
         for (rel, line, words) in &legacy {
             let err = crate::cli::Cli::try_parse_from(words)
                 .err()
-                .unwrap_or_else(|| panic!("ab-guide/{rel}: 1.x example `{line}` parses in 2.0"));
+                .unwrap_or_else(|| panic!("{rel}: 1.x example `{line}` parses in 2.0"));
             assert!(
                 !matches!(
                     err.kind(),
                     ClapErrorKind::DisplayHelp | ClapErrorKind::DisplayVersion
                 ),
-                "ab-guide/{rel}: `{line}`"
+                "{rel}: `{line}`"
             );
         }
         assert!(legacy.len() >= 6, "only {} 1.x examples", legacy.len());
@@ -3148,6 +3264,186 @@ mod tests {
         fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         sync_claude_skills(tmp.path(), false).unwrap();
         assert_eq!(detect_legacy_1x_guide(tmp.path()).unwrap().len(), 1);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // `ab-tickets`: a non-role distributed skill (ADR 026 §1)
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn ab_tickets_skill_is_domain_neutral_and_never_trips_1x_detection() {
+        let dist = SkillDistribution::embedded();
+        let files = dist.files("ab-tickets").expect("ab-tickets is distributed");
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["SKILL.md"]);
+        let skill = std::str::from_utf8(&files["SKILL.md"]).unwrap();
+        assert!(skill.contains("\n# Tickets (`ab-tickets`)\n"));
+        for marker in ["# /tickets"].iter().chain(LEGACY_1X_TICKETS_MARKERS) {
+            assert!(
+                !skill.contains(marker),
+                "ab-tickets mentions 1.x `{marker}`"
+            );
+        }
+        for phrase in [
+            "`~/.agents/skills/ab-tickets/`",
+            "`.autobuild/skills/ab-tickets/SKILL.md`",
+            "`ab spawn tickets`",
+            "## What a Ticket Needs",
+            "## Metadata and Linking",
+            "## Software Specifications",
+            "non-goals",
+            "acceptance criteria",
+            "--blocked-by",
+            "ab ticket block <id> --by <id>",
+            "ab ticket search",
+            "--kind node",
+            "--parent <id>",
+            "(ticket:<id>)",
+            "`triage`",
+            "`icebox`",
+            "`ready`",
+            "scope_label",
+            "create_labels",
+            "--body-file <path>",
+            "--body -",
+        ] {
+            assert!(skill.contains(phrase), "ab-tickets lacks `{phrase}`");
+        }
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("ab-tickets");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), skill).unwrap();
+        assert_eq!(legacy_1x_tickets_reason(&dir).unwrap(), None);
+
+        let guide = guide_text("SKILL.md");
+        for phrase in [
+            "`~/.agents/skills/ab-guide/`",
+            "`.autobuild/skills/ab-guide/SKILL.md`",
+            "sibling `ab-tickets` skill",
+        ] {
+            assert!(guide.contains(phrase), "ab-guide lacks `{phrase}`");
+        }
+    }
+
+    #[test]
+    fn detect_legacy_1x_tickets_flags_1x_content_only() {
+        let tickets_1x = "---\nname: tickets\ndescription: Work this repo's local ticket tracker.\n---\n\n# /tickets\n\nUse `ab ticket move` and `.autobuild/tickets/`.\n";
+        let write = |root: &Path, rel: &str, body: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+
+        // The embedded 2.0 skill is never flagged, also with customizations that mention 1.x
+        // paths and commands, and the managed `.claude` symlink does not double-report.
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        install_skills(
+            &SkillTree::shared(root),
+            &SkillDistribution::embedded(),
+            false,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        sync_claude_skills(root, false).unwrap();
+        assert!(detect_legacy_1x_tickets(root).unwrap().is_empty());
+        let live = root.join(".agents/skills/ab-tickets/SKILL.md");
+        let mut text = fs::read_to_string(&live).unwrap();
+        text.push_str(
+            "\nWe imported with `ab ticket import .autobuild/tickets/` and used `ab answer`, `ab ticket move` and `ab ticket states` in 1.x.\n",
+        );
+        fs::write(&live, text).unwrap();
+        assert!(detect_legacy_1x_tickets(root).unwrap().is_empty());
+
+        // Each 1.x signal, in the live dir, the baseline and a non-managed `.claude` copy.
+        let skill_2x = std::str::from_utf8(
+            &SkillDistribution::embedded().files("ab-tickets").unwrap()["SKILL.md"],
+        )
+        .unwrap()
+        .to_string();
+        let above_slot = |line: &str| {
+            skill_2x.replacen(
+                "\n## Repository Customizations\n",
+                &format!("\n{line}\n\n## Repository Customizations\n"),
+                1,
+            )
+        };
+        let cases: Vec<(String, &str)> = vec![
+            (tickets_1x.to_string(), "heading `# /tickets`"),
+            (
+                "---\nname: tickets\n---\n\n# /Tickets\n".to_string(),
+                "heading `# /Tickets`",
+            ),
+            (
+                "---\nname: tickets\n---\n\n# Tickets\n\nFiles live in `.autobuild/tickets/ready/`.\n"
+                    .to_string(),
+                "`.autobuild/tickets/`",
+            ),
+            (above_slot("Run `ab ticket move 7 ready`."), "`ab ticket move`"),
+            (above_slot("Run `ab ticket states`."), "`ab ticket states`"),
+            (above_slot("Run `ab answer <node>`."), "`ab answer`"),
+        ];
+        for (body, reason) in &cases {
+            for rel in [
+                ".agents/skills/ab-tickets",
+                ".agents/skills/.ab-pristine/ab-tickets",
+                ".claude/skills/ab-tickets",
+            ] {
+                let tmp = TempDir::new().unwrap();
+                write(tmp.path(), &format!("{rel}/SKILL.md"), body);
+                let found = detect_legacy_1x_tickets(tmp.path()).unwrap();
+                assert_eq!(found.len(), 1, "{rel} {reason}: {found:?}");
+                assert!(found[0].starts_with(&format!("{rel} (")), "{found:?}");
+                assert!(found[0].contains(reason), "{found:?}");
+            }
+        }
+
+        // A 1.x live skill reached through the managed symlink is reported once.
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), ".agents/skills/ab-tickets/SKILL.md", tickets_1x);
+        fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        sync_claude_skills(tmp.path(), false).unwrap();
+        assert!(
+            fs::symlink_metadata(tmp.path().join(".claude/skills/ab-tickets"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(detect_legacy_1x_tickets(tmp.path()).unwrap().len(), 1);
+
+        // A personal tree checks its own live and baseline dirs, never `.claude/skills`.
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            ".autobuild/skills/ab-tickets/SKILL.md",
+            tickets_1x,
+        );
+        write(
+            tmp.path(),
+            ".autobuild/skills/.ab-pristine/ab-tickets/SKILL.md",
+            tickets_1x,
+        );
+        write(tmp.path(), ".claude/skills/ab-tickets/SKILL.md", tickets_1x);
+        write(tmp.path(), ".agents/skills/ab-tickets/SKILL.md", tickets_1x);
+        assert_eq!(
+            detect_legacy_1x_tickets_in(&SkillTree::personal(tmp.path()))
+                .unwrap()
+                .iter()
+                .map(|f| f.split(' ').next().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                ".autobuild/skills/ab-tickets",
+                ".autobuild/skills/.ab-pristine/ab-tickets"
+            ]
+        );
+
+        // A missing or non-directory entry is not 1.x content.
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), ".agents/skills/ab-tickets", "a file");
+        assert!(detect_legacy_1x_tickets(tmp.path()).unwrap().is_empty());
+        assert_eq!(
+            legacy_1x_tickets_reason(&tmp.path().join("nowhere")).unwrap(),
+            None
+        );
     }
 
     // -----------------------------------------------------------------------------------------
