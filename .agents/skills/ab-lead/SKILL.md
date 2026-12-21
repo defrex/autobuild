@@ -209,6 +209,8 @@ When their request needs a Director or user decision, escalate it as usual.
 
 - **Maintain durable memory:** After each major milestone (plan approved, code review passed, etc.), update the channel summary with `ab msg pin-summary build-<slug> "..."` so future fresh turns stay crisp.
 - **Keep Build status accurate:** Always call `ab build update` when your stage, status, or blocker changes.
+- **Answer DMs in the DM:** When the user DMs you, your prompt has a `## Direct Messages` section; reply with `ab msg post dm-lead-<slug> "..."` (the exact id is in that section).
+  Keep it one-to-one (`@mentions` there wake nobody) and carry decisions that affect the build into `#build-<slug>` (or `#merges` / `#escalations`), updating build state as usual.
 - **Use timers when waiting:** If you are waiting on a merge hold or external event, set a self-wake (`ab timer set --in 10m --note "..."`).
   Your prompt lists your pending timers under `## Pending Timers`; check it before arming another so you don't duplicate one.
   When a timer's reason resolves early (the merge landed, the reply arrived), cancel it with `ab timer cancel <id>`.
