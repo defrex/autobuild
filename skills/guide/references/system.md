@@ -174,6 +174,22 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 - `ab-guide` is distributed, baselined, upgraded and linked like a role skill, but it is not a role; so is `ab-tickets`, the ticket-authoring skill.
 - Never edit the skills directory's `.ab-pristine/` by hand.
 
+### Outside coding agents
+
+Agent harnesses discover skills in a repository's `.agents/skills/` (and Claude Code in `.claude/skills/`), or in the same directories under `~`.
+A shared setup already exposes every skill.
+A personal setup keeps skills in the Git-ignored `.autobuild/skills/`, so choose one way to expose the non-role skills (`ab-guide`, `ab-tickets`; never the role skills):
+
+| Choice | Command | Effect |
+|---|---|---|
+| User-level (recommended) | `ab skills install --user` | a copy in `~/.agents/skills/` for every repository; in a personal repository it points agents at `.autobuild/skills/ab-<name>/SKILL.md` for repository customizations |
+| Shared | `ab init --shared` | commits the whole setup for the team (see "Share a personal setup") |
+| This repository only | `ab skills install --local` | Git-ignored links into `.autobuild/skills/`; your edits stay in one place |
+| Skip | — | Autobuild's own agents still get `Guide:` and `Tickets:` |
+
+`ab init` and `ab up` never install these on their own: the setup agent asks, and `ab doctor` reports `skills.user_skills` (`info` while unconfigured) and `skills.local_links`.
+Rerun `ab skills install --user` after upgrading `ab` to refresh the user-level copy.
+
 ### Personal setup: upgrade locally
 
 Personal skills in `.autobuild/skills/` are Git-ignored, so they cannot ship through a build.
@@ -235,6 +251,7 @@ tar czf ~/ab-personal.tgz -C <repo> .autobuild/autobuild.toml .autobuild/local.t
    | `.claude/skills/ab-<name>` | links, when the primary or `local.toml` uses `claude` or `.claude` exists |
 
    Private and untouched: `.autobuild/local.toml`, extra files in role directories, other skills, the Board, logs, artifacts and upgrade evidence.
+   `ab skills install --local` links in the way are retired first, with their `.git/info/exclude` lines.
 4. **Retire.** The personal primary moves to `.autobuild/promoted/<UTC timestamp>/autobuild.toml`, next to `promotion.json`; `.autobuild/skills/` stays as a recovery copy.
    The checkout now resolves shared.
 

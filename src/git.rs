@@ -504,11 +504,7 @@ fn summarize_entries(entries: &[StatusEntry]) -> String {
 pub fn ensure_info_exclude(dir: &Path, pattern: &str) -> Result<bool> {
     use std::io::Write;
 
-    let raw = git_stdout(dir, &["rev-parse", "--git-path", "info/exclude"])?;
-    let exclude_path = {
-        let p = PathBuf::from(raw);
-        if p.is_absolute() { p } else { dir.join(p) }
-    };
+    let exclude_path = info_exclude_path(dir)?;
     let existing = match std::fs::read(&exclude_path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -540,6 +536,140 @@ pub fn ensure_info_exclude(dir: &Path, pattern: &str) -> Result<bool> {
     file.write_all(line.as_bytes())
         .with_context(|| format!("failed to append to {}", exclude_path.display()))?;
     Ok(true)
+}
+
+/// The repository's local exclude file (`git rev-parse --git-path info/exclude`), absolute.
+fn info_exclude_path(dir: &Path) -> Result<PathBuf> {
+    let raw = git_stdout(dir, &["rev-parse", "--git-path", "info/exclude"])?;
+    let p = PathBuf::from(raw);
+    Ok(if p.is_absolute() { p } else { dir.join(p) })
+}
+
+/// Removes every line of the local exclude file ([`ensure_info_exclude`]'s file) that equals one
+/// of `patterns` exactly (a trailing `\r` is tolerated), returning the patterns removed in file
+/// order (deduplicated). Every other byte, line ending and comment is kept. A missing file or no
+/// matching line returns `Ok([])` without rewriting anything; otherwise the file is replaced
+/// atomically (a temp file in the same directory, the original permissions, then a rename). A
+/// symlinked exclude file is rewritten at its target.
+pub fn remove_info_exclude_lines(dir: &Path, patterns: &[&str]) -> Result<Vec<String>> {
+    use std::io::Write;
+
+    let exclude_path = info_exclude_path(dir)?;
+    let existing = match std::fs::read(&exclude_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {}", exclude_path.display()));
+        }
+    };
+    let mut kept = Vec::with_capacity(existing.len());
+    let mut removed: Vec<String> = Vec::new();
+    for line in existing.split_inclusive(|b| *b == b'\n') {
+        let body = line.strip_suffix(b"\n").unwrap_or(line);
+        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        if let Some(p) = patterns.iter().find(|p| p.as_bytes() == body) {
+            if !removed.iter().any(|r| r == p) {
+                removed.push(p.to_string());
+            }
+            continue;
+        }
+        kept.extend_from_slice(line);
+    }
+    if removed.is_empty() {
+        return Ok(removed);
+    }
+    let target = std::fs::canonicalize(&exclude_path)
+        .with_context(|| format!("failed to resolve {}", exclude_path.display()))?;
+    let parent = target
+        .parent()
+        .with_context(|| format!("{} has no parent directory", target.display()))?;
+    let perms = std::fs::metadata(&target)
+        .with_context(|| format!("failed to inspect {}", target.display()))?
+        .permissions();
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create a temp file in {}", parent.display()))?;
+    tmp.write_all(&kept)
+        .and_then(|()| tmp.as_file().sync_all())
+        .with_context(|| format!("failed to write {}", tmp.path().display()))?;
+    std::fs::set_permissions(tmp.path(), perms)
+        .with_context(|| format!("failed to set permissions on {}", tmp.path().display()))?;
+    tmp.persist(&target)
+        .map_err(|err| err.error)
+        .with_context(|| format!("failed to replace {}", target.display()))?;
+    Ok(removed)
+}
+
+/// Which of `patterns` are lines of the local exclude file (exact, a trailing `\r` tolerated), in
+/// `patterns` order. A missing file has none.
+pub fn info_exclude_lines_present(dir: &Path, patterns: &[&str]) -> Result<Vec<String>> {
+    let exclude_path = info_exclude_path(dir)?;
+    let existing = match std::fs::read(&exclude_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {}", exclude_path.display()));
+        }
+    };
+    let lines: Vec<&[u8]> = existing
+        .split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .collect();
+    Ok(patterns
+        .iter()
+        .filter(|p| lines.contains(&p.as_bytes()))
+        .map(|p| p.to_string())
+        .collect())
+}
+
+/// Whether the rule deciding `rel` (`git check-ignore -v --no-index`, read NUL-separated) is one
+/// of `patterns` in the local exclude file. Any failure to run or parse the check, a rule from
+/// another source (a `.gitignore`, `core.excludesFile`) or another pattern is `false`.
+pub fn info_exclude_decides(dir: &Path, rel: &str, patterns: &[String]) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let run = || -> Option<Vec<u8>> {
+        let mut child = Command::new("git")
+            .current_dir(dir)
+            .args(["check-ignore", "-v", "-z", "--stdin", "--no-index"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        {
+            let mut stdin = child.stdin.take()?;
+            stdin.write_all(rel.as_bytes()).ok()?;
+            stdin.write_all(b"\0").ok()?;
+        }
+        Some(child.wait_with_output().ok()?.stdout)
+    };
+    let Some(stdout) = run() else {
+        return false;
+    };
+    // `<source>\0<line>\0<pattern>\0<path>\0`; no match prints nothing.
+    let mut fields = stdout.split(|b| *b == 0);
+    let (Some(source), Some(_line), Some(pattern)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    if source.is_empty() || !patterns.iter().any(|p| p.as_bytes() == pattern) {
+        return false;
+    }
+    let Ok(source) = std::str::from_utf8(source) else {
+        return false;
+    };
+    let source = {
+        let p = PathBuf::from(source);
+        if p.is_absolute() { p } else { dir.join(p) }
+    };
+    match (
+        std::fs::canonicalize(source),
+        info_exclude_path(dir).and_then(|p| Ok(std::fs::canonicalize(p)?)),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Returns `true` if `dir` is inside a Git working tree.
@@ -2196,6 +2326,83 @@ bare
             "keep-me\n/.autobuild/\n"
         );
         assert!(!ensure_info_exclude(root, "/.autobuild/").unwrap());
+    }
+
+    #[test]
+    fn remove_info_exclude_lines_drops_exact_lines_only() {
+        let repo = init_repo();
+        let root = repo.path();
+        let path = exclude_file(root);
+        fs::write(
+            &path,
+            "# keep\r\n/.agents/skills/ab-guide\r\n*.swp\n/.agents/skills/ab-guide/\n/.claude/skills/ab-guide\n/.agents/skills/ab-guide\n/tail",
+        )
+        .unwrap();
+        let removed = remove_info_exclude_lines(
+            root,
+            &["/.agents/skills/ab-guide", "/.claude/skills/ab-guide", "/x"],
+        )
+        .unwrap();
+        assert_eq!(
+            removed,
+            vec!["/.agents/skills/ab-guide", "/.claude/skills/ab-guide"]
+        );
+        // Comments, other lines, CRLF endings and the missing final newline are kept.
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# keep\r\n*.swp\n/.agents/skills/ab-guide/\n/tail"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_info_exclude_lines_keeps_mode_and_skips_rewrite_without_a_match() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = init_repo();
+        let root = repo.path();
+        let path = exclude_file(root);
+        fs::write(&path, "/a\n/b\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::symlink_metadata(&path).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert!(remove_info_exclude_lines(root, &["/c"]).unwrap().is_empty());
+        let after = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(before.ino(), after.ino(), "no match must not rewrite");
+        assert_eq!(fs::read(&path).unwrap(), b"/a\n/b\n");
+
+        assert_eq!(
+            remove_info_exclude_lines(root, &["/a"]).unwrap(),
+            vec!["/a"]
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"/b\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        fs::remove_file(&path).unwrap();
+        assert!(remove_info_exclude_lines(root, &["/b"]).unwrap().is_empty());
+        assert!(!path.exists(), "a missing file is never created");
+    }
+
+    #[test]
+    fn info_exclude_decides_only_for_listed_info_exclude_rules() {
+        let repo = init_repo();
+        let root = repo.path();
+        let mine = vec!["/.agents/skills/ab-guide".to_string()];
+        fs::write(exclude_file(root), "/.agents/skills/ab-guide\n/other\n").unwrap();
+        assert!(info_exclude_decides(root, ".agents/skills/ab-guide", &mine));
+        // A pattern this run does not own.
+        assert!(!info_exclude_decides(root, "other", &mine));
+        // Not ignored at all.
+        assert!(!info_exclude_decides(root, "nothing", &mine));
+        // The same pattern in a `.gitignore` decides first: not the exclude file.
+        fs::write(root.join(".gitignore"), "/.agents/skills/ab-guide\n").unwrap();
+        assert!(!info_exclude_decides(
+            root,
+            ".agents/skills/ab-guide",
+            &mine
+        ));
     }
 
     #[test]

@@ -398,6 +398,39 @@ pub enum SkillsCmd {
         #[arg(long, conflicts_with = "check")]
         ticket_body: bool,
     },
+
+    /// Expose the non-role skills (`ab-guide`, `ab-tickets`) to outside coding agents: a
+    /// user-level copy in `$HOME/.agents/skills/` (`--user`, recommended; works anywhere) or
+    /// Git-ignored links into a personal setup's `.autobuild/skills/` (`--local`). Never installs
+    /// role skills
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["user", "local"])))]
+    Install {
+        /// Install into `$HOME/.agents/skills/` (with baselines) and link `$HOME/.claude/skills/`
+        #[arg(long)]
+        user: bool,
+        /// Link `.agents/skills/ab-*` (and `.claude/skills/ab-*`) to `.autobuild/skills/` in this
+        /// personal repository, ignored through `.git/info/exclude`
+        #[arg(long)]
+        local: bool,
+        /// `--user`: replace edited skill files; `--local`: replace foreign symlinks
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Remove what `ab skills install` added: unmodified user-level files, baselines and exact
+    /// links (`--user`), or exact `--local` links and their exclude lines (`--local`)
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["user", "local"])))]
+    Uninstall {
+        /// Remove the user-level install from `$HOME/.agents/skills/` and `$HOME/.claude/skills/`
+        #[arg(long)]
+        user: bool,
+        /// Remove this personal repository's `--local` links and exclude lines
+        #[arg(long)]
+        local: bool,
+        /// `--user`: also delete edited skill files (no effect with `--local`)
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1630,6 +1663,36 @@ mod tests {
         }
         assert!(parse_cli(&["ab", "skills", "upgrade", "--ticket-body", "--check"]).is_err());
         assert!(parse_cli(&["ab", "skills"]).is_err());
+
+        // `ab skills install|uninstall (--user | --local) [--force]`: exactly one scope.
+        for verb in ["install", "uninstall"] {
+            assert!(parse_cli(&["ab", "skills", verb]).is_err(), "{verb}");
+            assert!(
+                parse_cli(&["ab", "skills", verb, "--user", "--local"]).is_err(),
+                "{verb}"
+            );
+            assert!(
+                parse_cli(&["ab", "skills", verb, "--force"]).is_err(),
+                "{verb}"
+            );
+        }
+        let cli = parse_cli(&["ab", "skills", "install", "--user", "--force", "--json"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Commands::Skills {
+                cmd: SkillsCmd::Install { user, local, force },
+            } => assert!(user && !local && force),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_cli(&["ab", "skills", "uninstall", "--local"])
+            .unwrap()
+            .command
+        {
+            Commands::Skills {
+                cmd: SkillsCmd::Uninstall { user, local, force },
+            } => assert!(!user && local && !force),
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         // Validate subcommand and `ab init --validate`
         assert!(matches!(

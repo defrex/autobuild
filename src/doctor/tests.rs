@@ -898,3 +898,278 @@ fn fresh_git_initialization_hints_keep_init_commands() {
         }
     }
 }
+
+// --- External-agent discovery (setup §5) -----------------------------------------------------
+
+fn git_repo() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.com"],
+        &["config", "commit.gpgsign", "false"],
+        &["commit", "-q", "--allow-empty", "-m", "initial"],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    dir
+}
+
+fn init_repo(shared: bool) -> TempDir {
+    let dir = git_repo();
+    crate::init::run_mechanical(
+        dir.path(),
+        &crate::init::InitOptions {
+            shared,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    dir
+}
+
+fn doctor_with_home(root: &Path, home: &Path) -> DoctorReport {
+    run(root, &env_with(None, &[("HOME", home.to_str().unwrap())])).report
+}
+
+fn try_find<'a>(report: &'a DoctorReport, id: &str) -> Option<&'a Check> {
+    report.checks.iter().find(|c| c.id == id)
+}
+
+#[test]
+fn user_skills_is_info_only_when_unconfigured_in_a_personal_setup() {
+    let repo = init_repo(false);
+    let home = TempDir::new().unwrap();
+    let report = doctor_with_home(repo.path(), home.path());
+    let check = find(&report.checks, "skills.user_skills");
+    assert_eq!(check.status, Status::Info);
+    let hint = check.hint.as_deref().unwrap();
+    for option in [
+        "ab skills install --user",
+        "ab init --shared",
+        "ab skills install --local",
+    ] {
+        assert!(hint.contains(option), "{hint}");
+    }
+    assert_eq!(check.commands, ["ab skills install --user"]);
+    assert!(try_find(&report, "skills.local_links").is_none());
+
+    // Without HOME: skipped.
+    let report = run(repo.path(), &env_with(None, &[])).report;
+    assert_eq!(
+        find(&report.checks, "skills.user_skills").status,
+        Status::Skipped
+    );
+    let report = run(repo.path(), &env_with(None, &[("HOME", "relative")])).report;
+    assert_eq!(
+        find(&report.checks, "skills.user_skills").status,
+        Status::Skipped
+    );
+
+    // With `--local` links: not emitted, and `skills.local_links` is ok.
+    crate::external_skills::local::install(repo.path(), Some(&Config::default()), false).unwrap();
+    let report = doctor_with_home(repo.path(), home.path());
+    assert!(try_find(&report, "skills.user_skills").is_none());
+    let local = find(&report.checks, "skills.local_links");
+    assert_eq!(local.status, Status::Ok, "{local:#?}");
+
+    // Shared and not installed: not emitted.
+    let shared = init_repo(true);
+    let report = doctor_with_home(shared.path(), home.path());
+    assert!(try_find(&report, "skills.user_skills").is_none());
+    assert!(try_find(&report, "skills.local_links").is_none());
+}
+
+#[test]
+fn user_skills_ok_and_warn_states_never_info() {
+    use crate::external_skills::user;
+    use crate::skills::SkillDistribution;
+    let repo = init_repo(false);
+    let home = TempDir::new().unwrap();
+    let h = home.path();
+    fs::create_dir(h.join(".claude")).unwrap();
+    user::install(h, &SkillDistribution::non_role(), false, false).unwrap();
+    let status = || {
+        find(
+            &doctor_with_home(repo.path(), h).checks,
+            "skills.user_skills",
+        )
+        .clone()
+    };
+    assert_eq!(status().status, Status::Ok, "{:#?}", status());
+
+    // Drift: an outdated baseline.
+    let base = h.join(".agents/skills/.ab-pristine/ab-tickets/SKILL.md");
+    let original = fs::read(&base).unwrap();
+    fs::write(&base, "old\n").unwrap();
+    let c = status();
+    assert_eq!(c.status, Status::Warn);
+    assert!(c.detail.as_deref().unwrap().contains("ab-tickets"));
+    assert_eq!(c.commands, ["ab skills install --user"]);
+    fs::write(&base, original).unwrap();
+    assert_eq!(status().status, Status::Ok);
+
+    // A deleted live file with an intact baseline.
+    fs::remove_file(h.join(".agents/skills/ab-guide/references/cli.md")).unwrap();
+    let c = status();
+    assert_eq!(c.status, Status::Warn);
+    assert!(
+        c.detail
+            .as_deref()
+            .unwrap()
+            .contains("ab-guide/references/cli.md: missing live file"),
+        "{c:#?}"
+    );
+    user::install(h, &SkillDistribution::non_role(), false, false).unwrap();
+    assert_eq!(status().status, Status::Ok);
+
+    // A dangling or wrong `~/.claude/skills` link.
+    fs::remove_file(h.join(".claude/skills/ab-guide")).unwrap();
+    std::os::unix::fs::symlink("/nowhere", h.join(".claude/skills/ab-guide")).unwrap();
+    let c = status();
+    assert_eq!(c.status, Status::Warn);
+    assert_eq!(c.commands, ["ab skills install --user"]);
+    fs::remove_file(h.join(".claude/skills/ab-guide")).unwrap();
+
+    // A non-symlink entry: warn, prose only (the command alone cannot fix it).
+    fs::create_dir(h.join(".claude/skills/ab-guide")).unwrap();
+    let c = status();
+    assert_eq!(c.status, Status::Warn);
+    assert!(c.commands.is_empty(), "{c:#?}");
+    assert!(c.detail.as_deref().unwrap().contains("remove it, then run"));
+    fs::remove_dir(h.join(".claude/skills/ab-guide")).unwrap();
+
+    // A non-aliasing symlinked `~/.claude/skills`: links not managed, no command.
+    fs::remove_dir_all(h.join(".claude/skills")).unwrap();
+    fs::create_dir(h.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("../elsewhere", h.join(".claude/skills")).unwrap();
+    let c = status();
+    assert_eq!(c.status, Status::Warn);
+    assert!(c.commands.is_empty());
+    assert!(c.detail.as_deref().unwrap().contains("not managed"));
+
+    // Aliased: ok.
+    fs::remove_file(h.join(".claude/skills")).unwrap();
+    std::os::unix::fs::symlink("../.agents/skills", h.join(".claude/skills")).unwrap();
+    assert_eq!(status().status, Status::Ok);
+}
+
+#[test]
+fn user_skills_is_skipped_on_a_conflict() {
+    let repo = init_repo(false);
+    fs::write(
+        repo.path().join("autobuild.toml"),
+        "base_branch = \"main\"\n",
+    )
+    .unwrap();
+    let home = TempDir::new().unwrap();
+    let report = doctor_with_home(repo.path(), home.path());
+    assert_eq!(
+        find(&report.checks, "skills.user_skills").status,
+        Status::Skipped
+    );
+}
+
+#[test]
+fn local_links_checks_exactness_resolution_and_exclusion() {
+    let repo = init_repo(false);
+    let root = repo.path();
+    let home = TempDir::new().unwrap();
+    let status = || {
+        find(
+            &doctor_with_home(root, home.path()).checks,
+            "skills.local_links",
+        )
+        .clone()
+    };
+    crate::external_skills::local::install(root, Some(&Config::default()), false).unwrap();
+    assert_eq!(status().status, Status::Ok);
+
+    // A removed exclude line.
+    let exclude = root.join(".git/info/exclude");
+    let text = fs::read_to_string(&exclude).unwrap();
+    fs::write(&exclude, text.replace("/.agents/skills/ab-tickets\n", "")).unwrap();
+    let c = status();
+    assert_eq!(c.status, Status::Warn);
+    assert!(
+        c.detail
+            .as_deref()
+            .unwrap()
+            .contains(".agents/skills/ab-tickets: not ignored by Git")
+    );
+    assert_eq!(c.commands, ["ab skills install --local"]);
+    fs::write(&exclude, text).unwrap();
+
+    // Incomplete.
+    fs::remove_file(root.join(".claude/skills/ab-guide")).unwrap();
+    assert_eq!(status().status, Status::Warn);
+
+    // Dangling.
+    crate::external_skills::local::install(root, Some(&Config::default()), false).unwrap();
+    fs::rename(
+        root.join(".autobuild/skills/ab-tickets"),
+        root.join(".autobuild/ab-tickets.bak"),
+    )
+    .unwrap();
+    assert!(
+        status()
+            .detail
+            .unwrap()
+            .contains("dangling (.autobuild/skills/ab-tickets is missing)")
+    );
+    fs::rename(
+        root.join(".autobuild/ab-tickets.bak"),
+        root.join(".autobuild/skills/ab-tickets"),
+    )
+    .unwrap();
+    assert_eq!(status().status, Status::Ok);
+
+    // Gone: not emitted.
+    crate::external_skills::local::uninstall(root).unwrap();
+    assert!(try_find(&doctor_with_home(root, home.path()), "skills.local_links").is_none());
+}
+
+#[test]
+fn local_links_handles_claude_aliases_and_foreign_links() {
+    // `.claude/skills` aliases `.agents/skills` with the default claude runner: no `.claude`
+    // expectations, ok.
+    let repo = init_repo(false);
+    let root = repo.path();
+    let home = TempDir::new().unwrap();
+    fs::create_dir(root.join(".claude")).unwrap();
+    std::os::unix::fs::symlink("../.agents/skills", root.join(".claude/skills")).unwrap();
+    crate::external_skills::local::install(root, Some(&Config::default()), false).unwrap();
+    let c = find(
+        &doctor_with_home(root, home.path()).checks,
+        "skills.local_links",
+    )
+    .clone();
+    assert_eq!(c.status, Status::Ok, "{c:#?}");
+
+    // A non-aliasing `.claude` link: a note, no `--local` command, ok while `.agents` is healthy.
+    let repo = init_repo(false);
+    let root = repo.path();
+    crate::external_skills::local::install(root, None, false).unwrap();
+    fs::create_dir(root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", root.join(".claude")).unwrap();
+    let c = find(
+        &doctor_with_home(root, home.path()).checks,
+        "skills.local_links",
+    )
+    .clone();
+    assert_eq!(c.status, Status::Ok, "{c:#?}");
+    assert!(c.commands.is_empty());
+    assert!(c.detail.as_deref().unwrap().contains("not managed"));
+
+    // Shared layouts never report it.
+    let shared = init_repo(true);
+    let report = doctor_with_home(shared.path(), home.path());
+    assert!(try_find(&report, "skills.local_links").is_none());
+}

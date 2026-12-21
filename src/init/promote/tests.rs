@@ -114,7 +114,7 @@ fn faults<'a>(fail: Option<Step>, stop: Option<Step>) -> Faults<'a> {
 }
 
 fn all_steps(p: &PromotionPlan) -> Vec<Step> {
-    let mut steps = vec![Step::Journal, Step::Dirs];
+    let mut steps = vec![Step::Journal, Step::RetireLocal, Step::Dirs];
     steps.extend((0..p.files.len()).map(Step::Write));
     steps.extend([Step::Links, Step::Primary, Step::Retire]);
     steps
@@ -1140,6 +1140,7 @@ fn every_new_refusal_has_a_message_and_a_remedy() {
         primary_matches: false,
         dirs: vec![],
         recovery: vec!["rm -r -- .autobuild/promoted/s".into()],
+        note: None,
     };
     let cases: Vec<(InitRefusal, &str, &str)> = vec![
         (
@@ -1494,4 +1495,259 @@ fn success_report_groups_personal_values_after_review_paths_only_when_present() 
     }
     report.hints.clear();
     assert!(!report.render().contains("personal values to review:"));
+}
+
+// --- Retiring `ab skills install --local` links (setup §5) -----------------------------------
+
+/// A personal setup with `ab skills install --local` links (claude runner: both locations).
+fn personal_with_local_links() -> TempDir {
+    let tmp = personal();
+    crate::external_skills::local::install(tmp.path(), Some(&Config::default()), false).unwrap();
+    tmp
+}
+
+const LOCAL_LINKS: [&str; 4] = [
+    ".agents/skills/ab-guide",
+    ".agents/skills/ab-tickets",
+    ".claude/skills/ab-guide",
+    ".claude/skills/ab-tickets",
+];
+
+fn exclude_file(root: &Path) -> String {
+    fs::read_to_string(root.join(".git/info/exclude")).unwrap()
+}
+
+#[test]
+fn plan_retires_local_discovery_links_instead_of_colliding() {
+    let tmp = personal_with_local_links();
+    let root = tmp.path();
+    let p = plan(root).unwrap();
+    let retired: Vec<&str> = p.retired_links.iter().map(|l| l.path.as_str()).collect();
+    assert_eq!(retired, LOCAL_LINKS);
+    assert_eq!(
+        p.retired_excludes,
+        LOCAL_LINKS
+            .iter()
+            .map(|l| format!("/{l}"))
+            .collect::<Vec<_>>()
+    );
+    // `ab-guide` has `references/`: both directories are created after the link goes.
+    for d in [
+        ".agents/skills/ab-guide",
+        ".agents/skills/ab-guide/references",
+    ] {
+        assert!(p.dirs_to_create.contains(&d.to_string()), "{d}: {p:#?}");
+    }
+    // The retired `.claude` links are replaced by shared ones.
+    assert!(p.links.contains(&".claude/skills/ab-guide".to_string()));
+    assert!(
+        p.warnings
+            .iter()
+            .all(|w| !w.contains("Git ignores") && !w.contains("could not check")),
+        "{:?}",
+        p.warnings
+    );
+    let render = p.render();
+    assert!(
+        render.contains("retire personal discovery links"),
+        "{render}"
+    );
+
+    // A `.gitignore` rule for the same path is not ours: the warning stays.
+    write(root, ".gitignore", "/.agents/skills/ab-guide\n");
+    let p = plan(root).unwrap();
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.contains("Git ignores") && w.contains(".agents/skills/ab-guide")),
+        "{:?}",
+        p.warnings
+    );
+}
+
+#[test]
+fn plan_retires_a_dangling_link_and_refuses_a_tracked_one() {
+    let tmp = personal_with_local_links();
+    let root = tmp.path();
+    // `ab-tickets` is missing from the personal setup: its links dangle and still retire.
+    fs::remove_dir_all(root.join(".autobuild/skills/ab-tickets")).unwrap();
+    fs::remove_dir_all(root.join(".autobuild/skills/.ab-pristine/ab-tickets")).unwrap();
+    let p = plan(root).unwrap();
+    assert!(!p.skills().contains(&"ab-tickets".to_string()));
+    assert!(
+        p.retired_links
+            .iter()
+            .any(|l| l.path == ".agents/skills/ab-tickets")
+    );
+
+    let tmp = personal_with_local_links();
+    let root = tmp.path();
+    git(root, &["add", "-f", ".agents/skills/ab-tickets"]);
+    let paths = collision(root);
+    assert!(
+        paths.contains(&".agents/skills/ab-tickets (tracked by Git)".to_string()),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn execute_retires_local_links_and_exports_real_files() {
+    let tmp = personal_with_local_links();
+    let root = tmp.path();
+    append(root, ".git/info/exclude", "/mine\n");
+    let p = plan(root).unwrap();
+    let report = execute(&p).unwrap();
+    assert_eq!(report.retired_links, LOCAL_LINKS);
+    for rel in [
+        ".agents/skills/ab-guide/SKILL.md",
+        ".agents/skills/ab-guide/references/cli.md",
+        ".agents/skills/ab-tickets/SKILL.md",
+    ] {
+        let meta = fs::symlink_metadata(root.join(rel)).unwrap();
+        assert!(meta.file_type().is_file(), "{rel}");
+    }
+    for dir in [".agents/skills/ab-guide", ".agents/skills/ab-tickets"] {
+        assert!(fs::symlink_metadata(root.join(dir)).unwrap().is_dir());
+    }
+    assert_eq!(
+        fs::read_link(root.join(".claude/skills/ab-guide")).unwrap(),
+        Path::new("../../.agents/skills/ab-guide")
+    );
+    let exclude = exclude_file(root);
+    assert!(!exclude.contains("/.agents/skills/ab-"), "{exclude}");
+    assert!(!exclude.contains("/.claude/skills/ab-"), "{exclude}");
+    assert!(exclude.contains("/mine\n"));
+    assert_eq!(basis(root), LayoutBasis::SharedPrimary);
+    assert!(
+        report
+            .restore
+            .last()
+            .is_some_and(|c| c == "ab skills install --local")
+    );
+    assert!(report.render().contains("retired personal discovery links"));
+}
+
+#[test]
+fn rollback_restores_retired_links_and_exclude_lines() {
+    for step in [Step::Dirs, Step::Write(0), Step::Primary, Step::Retire] {
+        let tmp = personal_with_local_links();
+        let root = tmp.path();
+        let base = snapshot(root, false);
+        let base_exclude = exclude_file(root);
+        let p = plan(root).unwrap();
+        let err = execute_with(&p, &mut faults(Some(step), None)).unwrap_err();
+        assert!(
+            matches!(err, PromoteError::RolledBack { .. }),
+            "{step:?}: {err:?}"
+        );
+        assert_eq!(snapshot(root, false), base, "{step:?}");
+        for link in LOCAL_LINKS {
+            assert!(
+                skills::is_local_discovery_link(root, link),
+                "{step:?} {link}"
+            );
+            assert_eq!(git::is_ignored(root, link), Some(true), "{step:?} {link}");
+        }
+        // The lines were LF lines at the end of the file: restored byte for byte.
+        assert_eq!(exclude_file(root), base_exclude, "{step:?}");
+        assert_eq!(basis(root), LayoutBasis::PersonalPrimary);
+        assert_eq!(git(root, &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn a_retired_link_changed_before_retirement_rolls_back() {
+    let tmp = personal_with_local_links();
+    let root = tmp.path();
+    let base_exclude = exclude_file(root);
+    let p = plan(root).unwrap();
+    let mut f = Faults {
+        before: Some(Box::new(|step, root: &Path| {
+            if step == Step::RetireLocal {
+                fs::remove_file(root.join(".claude/skills/ab-tickets")).unwrap();
+                symlink("/elsewhere", root.join(".claude/skills/ab-tickets")).unwrap();
+            }
+        })),
+        ..Default::default()
+    };
+    let err = execute_with(&p, &mut f).unwrap_err();
+    drop(f);
+    match err {
+        PromoteError::RolledBack { cause } => {
+            assert!(
+                cause.contains(".claude/skills/ab-tickets changed"),
+                "{cause}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    // Nothing was retired: every other link and line is intact.
+    for link in &LOCAL_LINKS[..3] {
+        assert!(skills::is_local_discovery_link(root, link), "{link}");
+    }
+    assert_eq!(exclude_file(root), base_exclude);
+}
+
+#[test]
+fn a_crash_mid_retirement_recovers_without_misreading_paths_under_links() {
+    let tmp = personal_with_local_links();
+    let root = tmp.path();
+    let base = snapshot(root, false);
+    let p = plan(root).unwrap();
+    assert_eq!(
+        execute_with(&p, &mut faults(None, Some(Step::Dirs))),
+        Err(PromoteError::Stopped)
+    );
+    // Simulate a crash after retiring only some links: one is still in place.
+    symlink(
+        "../../.autobuild/skills/ab-guide",
+        root.join(".agents/skills/ab-guide"),
+    )
+    .unwrap();
+    let i = unfinished(root).unwrap().expect("interrupted");
+    assert!(i.changed.is_empty(), "{i:#?}");
+    assert!(
+        i.matching
+            .iter()
+            .chain(&i.dirs)
+            .all(|p| !p.starts_with(".agents/skills/ab-guide")),
+        "{i:#?}"
+    );
+    assert_eq!(
+        i.recovery.last().map(String::as_str),
+        Some("ab skills install --local")
+    );
+    assert!(i.recovery.iter().all(|c| !c.contains('#')), "{i:#?}");
+    let note = i.note.clone().expect("note");
+    let remedy = InitRefusal::PromotionInterrupted(Box::new(i.clone())).remedy();
+    assert!(remedy.contains(&note), "{remedy}");
+    doctor_promotion(root);
+
+    // Every command but the last is shell; the last is `ab skills install --local`.
+    let (last, shell) = i.recovery.split_last().unwrap();
+    assert_eq!(last, "ab skills install --local");
+    sh(root, shell);
+    crate::external_skills::local::install(root, Some(&Config::default()), false).unwrap();
+    assert_eq!(without_promoted(snapshot(root, false)), base);
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_journal_without_retirement_fields_still_parses() {
+    let tmp = personal();
+    let root = tmp.path();
+    let p = plan(root).unwrap();
+    let j = Journal::new(&p);
+    let bytes = j.to_bytes();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert!(!text.contains("retired_links") && !text.contains("retired_excludes"));
+    let parsed = parse_journal(&bytes).unwrap();
+    assert!(parsed.retired_links.is_empty() && parsed.retired_excludes.is_empty());
+
+    let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    v["retired_excludes"] = serde_json::json!(["no-slash"]);
+    assert!(parse_journal(&serde_json::to_vec(&v).unwrap()).is_err());
+    v["retired_excludes"] = serde_json::json!([]);
+    v["retired_links"] = serde_json::json!([{"path": "../x", "target": "t"}]);
+    assert!(parse_journal(&serde_json::to_vec(&v).unwrap()).is_err());
 }

@@ -875,6 +875,50 @@ fn setup_prompt_personal_names_boundary_verify_and_local_defaults() {
 }
 
 #[test]
+fn setup_prompt_offers_discovery_choices_only_when_unconfigured() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let options = [
+        "1. `ab skills install --user` (recommended)",
+        "2. `ab init --shared`",
+        "3. `ab skills install --local`",
+        "4. Skip for now",
+    ];
+    let user_skills = |status| Check::new(Category::Skills, "skills.user_skills", status, "s");
+
+    let base = personal_setup_prompt_report(root);
+    let mut info = base.clone();
+    info.checks.push(user_skills(Status::Info));
+    let prompt = setup_prompt(root, &info, false);
+    assert!(
+        prompt.contains("run only the command they choose"),
+        "{prompt}"
+    );
+    for option in options {
+        assert!(prompt.contains(option), "{option}: {prompt}");
+    }
+    assert!(prompt.contains("except by running the discovery command the user chooses"));
+
+    for status in [Status::Ok, Status::Warn, Status::Skipped] {
+        let mut r = base.clone();
+        r.checks.push(user_skills(status));
+        let prompt = setup_prompt(root, &r, false);
+        assert!(!prompt.contains(options[0]), "{status:?}");
+        assert!(prompt.contains("except by running the discovery command the user chooses"));
+    }
+    let prompt = setup_prompt(root, &base, false);
+    assert!(!prompt.contains(options[0]));
+
+    // Shared prompts never ask.
+    let shared_tmp = TempDir::new().unwrap();
+    let shared_root = shared_tmp.path();
+    fs::write(shared_root.join("autobuild.toml"), "").unwrap();
+    let mut shared = with_layout(report(None, vec![]), shared_root);
+    shared.checks.push(user_skills(Status::Info));
+    assert!(!setup_prompt(shared_root, &shared, false).contains(options[0]));
+}
+
+#[test]
 fn setup_prompt_repair_line_follows_pre_init_basis() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();

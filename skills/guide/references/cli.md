@@ -238,10 +238,25 @@ ab merge complete <slug>
 ab skills upgrade                   # three-way merge new defaults into the selected skills directory
 ab skills upgrade --check           # validate markers, frontmatter, baseline and resolutions
 ab skills upgrade --ticket-body     # print the full upgrade procedure (shared setups)
+ab skills install --user            # ab-guide + ab-tickets in ~/.agents/skills (recommended, works anywhere)
+ab skills install --local           # ignored .agents/skills + .claude/skills links (personal setup only)
+ab skills install --user --force    # also replace edited user-level files (save them first)
+ab skills uninstall --user          # remove unedited user-level files, baselines and links
+ab skills uninstall --local         # remove exact --local links and their .git/info/exclude lines
 ```
 
 Shared setups upgrade the `.agents/skills/` of the current checkout or build worktree.
 Personal setups always upgrade the main checkout's `.autobuild/skills/`, from any directory; there `--ticket-body` prints the local procedure to stderr and exits 1.
+
+`ab skills install` / `uninstall` expose only the non-role skills (`ab-guide`, `ab-tickets`) to outside coding agents; exactly one of `--user` or `--local` is required, and `--json` prints the report.
+
+- `--user` writes `~/.agents/skills/ab-<name>/` with baselines in `~/.agents/skills/.ab-pristine/` and links `~/.claude/skills/ab-<name>` when `~/.claude` exists or this repository uses `claude`.
+  Unedited files refresh on rerun; an edited file this release changes is `preserved` (exit 1) until `--force`.
+  `--force` also restores edited files on the current release; it never replaces a non-symlink `~/.claude/skills` entry.
+- `--local` (personal setup, Git work tree) links `.agents/skills/ab-<name>` (and `.claude/skills/ab-<name>`) to `../../.autobuild/skills/ab-<name>` and adds exact `/<path>` lines to `.git/info/exclude`.
+  It refuses tracked, colliding or symlinked paths, a rule that un-ignores them, and shared or unfinished setups; `--force` replaces only a foreign symlink.
+  `ab init --shared` retires these links (and lines) when it promotes the setup.
+- `uninstall --user` keeps edited files (exit 1) unless `--force`; `uninstall --local` ignores `--force`.
 
 ### `ab channel list [--all] [--json]`
 

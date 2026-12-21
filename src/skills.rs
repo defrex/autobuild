@@ -106,6 +106,56 @@ pub fn is_distributed_skill(skill: &str) -> bool {
         .is_some_and(|name| ALL_ROLES.contains(&name) || NON_ROLE_SKILLS.contains(&name))
 }
 
+/// Whether `skill` (an `ab-<name>` directory name) is a [`NON_ROLE_SKILLS`] entry.
+pub fn is_non_role_skill(skill: &str) -> bool {
+    skill
+        .strip_prefix("ab-")
+        .is_some_and(|name| NON_ROLE_SKILLS.contains(&name))
+}
+
+/// `ab-<name>` for every [`NON_ROLE_SKILLS`] entry, in distribution order.
+pub fn non_role_skill_names() -> Vec<String> {
+    NON_ROLE_SKILLS
+        .iter()
+        .map(|name| format!("ab-{name}"))
+        .collect()
+}
+
+/// The two directories `ab skills install --local` links from (ADR 026 §2), repo-relative.
+pub const LOCAL_LINK_DIRS: [&str; 2] = [LIVE_SKILLS_DIR, ".claude/skills"];
+
+/// Relative target of a personal `--local` discovery link
+/// (`.agents/skills/<skill_name>` or `.claude/skills/<skill_name>` →
+/// `../../.autobuild/skills/<skill_name>`).
+pub fn local_link_target(skill_name: &str) -> PathBuf {
+    PathBuf::from("..")
+        .join("..")
+        .join(".autobuild")
+        .join("skills")
+        .join(skill_name)
+}
+
+/// Whether `rel` is an exact personal `--local` discovery link: exactly
+/// `.agents/skills/ab-<n>` or `.claude/skills/ab-<n>` for a [`NON_ROLE_SKILLS`] entry, every
+/// parent a real directory (never reached through a link), the leaf a symlink whose target is
+/// byte-for-byte [`local_link_target`] (as the merge guard compares, ADR 014). Layout resolution,
+/// promotion, `ab doctor` and `ab skills uninstall --local` all use this one definition.
+pub fn is_local_discovery_link(root: &Path, rel: &str) -> bool {
+    let Some((parent, name)) = rel.rsplit_once('/') else {
+        return false;
+    };
+    if !LOCAL_LINK_DIRS.contains(&parent) || !is_non_role_skill(name) {
+        return false;
+    }
+    if skill_fs::probe_dir(root, parent) != Ok(skill_fs::DirNode::Dir) {
+        return false;
+    }
+    let full = root.join(rel);
+    fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink())
+        && fs::read_link(&full)
+            .is_ok_and(|target| target.as_os_str() == local_link_target(name).as_os_str())
+}
+
 pub fn is_valid_specialist(role: &str) -> bool {
     SPECIALIST_ROLES.contains(&role)
 }
@@ -261,6 +311,14 @@ impl SkillDistribution {
         Self {
             skills: roles.chain(non_roles).collect(),
         }
+    }
+
+    /// [`SkillDistribution::embedded`] restricted to the [`NON_ROLE_SKILLS`] (`ab-guide`,
+    /// `ab-tickets`): what `ab skills install` exposes to outside agents (ADR 026 §2).
+    pub fn non_role() -> Self {
+        let mut dist = Self::embedded();
+        dist.skills.retain(|(skill, _)| is_non_role_skill(skill));
+        dist
     }
 
     /// Builds a distribution from `(skill, rel_path, bytes)` triples, keeping the first-seen
@@ -520,6 +578,47 @@ pub(crate) fn claude_skills_aliases_agents_skills(repo_root: &Path) -> bool {
     }
 }
 
+/// Whether the symlink at `link_rel` (`.claude` or `.claude/skills`) aliases `.agents/skills`:
+/// canonically when `.agents/skills` exists, otherwise lexically from the link's own target (so a
+/// first install, before `.agents/skills` exists, still sees the alias).
+pub fn claude_alias_of_agents_skills(root: &Path, link_rel: &str) -> bool {
+    if crate::config::layout::is_present(&root.join(LIVE_SKILLS_DIR)) {
+        claude_skills_aliases_agents_skills(root)
+    } else {
+        lexical_alias(root, link_rel)
+    }
+}
+
+fn lexical_alias(root: &Path, link_rel: &str) -> bool {
+    let link = root.join(link_rel);
+    let (Ok(target), Ok(canon_root)) = (fs::read_link(&link), fs::canonicalize(root)) else {
+        return false;
+    };
+    let Some(Ok(base)) = link.parent().map(fs::canonicalize) else {
+        return false;
+    };
+    let want = if link_rel == ".claude" {
+        canon_root.join(".agents")
+    } else {
+        canon_root.join(".agents").join("skills")
+    };
+    normalize(&base.join(target)) == want
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn removal_guard_warning(
     link_path: &Path,
     skill_name: &str,
@@ -600,6 +699,24 @@ pub fn claude_skill_link_target(skill_name: &str) -> PathBuf {
 /// distributed skill ([`distributed_skill_names`]: the roles in `ALL_ROLES` plus the non-role
 /// skills), safely handling symlinked `.claude` / `.claude/skills`.
 pub fn sync_claude_skills(repo_root: &Path, overwrite: bool) -> Result<ClaudeSkillSyncResult> {
+    sync_claude_skill_links(
+        repo_root,
+        &distributed_skill_names(),
+        overwrite,
+        "re-run `ab init`; or run `ab init --overwrite-skills`, which also discards local edits to every vendored skill",
+    )
+}
+
+/// [`sync_claude_skills`] for `names` under `repo_root` (a checkout, or `$HOME` for
+/// `ab skills install --user`). A preserved non-symlink entry's warning ends with
+/// `(to replace it with a symlink, save any Claude-only content you need, delete it, and
+/// <rerun_hint>)`; `overwrite` replaces such entries instead.
+pub fn sync_claude_skill_links(
+    repo_root: &Path,
+    names: &[String],
+    overwrite: bool,
+    rerun_hint: &str,
+) -> Result<ClaudeSkillSyncResult> {
     let claude_dir = repo_root.join(".claude");
     let claude_skills_dir = claude_dir.join("skills");
 
@@ -655,7 +772,7 @@ pub fn sync_claude_skills(repo_root: &Path, overwrite: bool) -> Result<ClaudeSki
     let canon_agents_skills = fs::canonicalize(&agents_skills_dir).ok();
 
     let mut result = ClaudeSkillSyncResult::default();
-    for skill_name in distributed_skill_names() {
+    for skill_name in names.iter().cloned() {
         let link_path = claude_skills_dir.join(&skill_name);
         let expected_target = claude_skill_link_target(&skill_name);
 
@@ -701,7 +818,7 @@ pub fn sync_claude_skills(repo_root: &Path, overwrite: bool) -> Result<ClaudeSki
                 }
                 if !overwrite {
                     result.warnings.push(format!(
-                        "preserved existing non-symlink .claude/skills/{skill_name} (to replace it with a symlink, save any Claude-only content you need, delete it, and re-run `ab init`; or run `ab init --overwrite-skills`, which also discards local edits to every vendored skill)"
+                        "preserved existing non-symlink .claude/skills/{skill_name} (to replace it with a symlink, save any Claude-only content you need, delete it, and {rerun_hint})"
                     ));
                     continue;
                 }
@@ -1764,6 +1881,140 @@ mod tests {
         // never leftovers (content detection flags their 1.x copies instead).
         assert!(!LEGACY_1X_SKILL_NAMES.contains(&"ab-guide"));
         assert!(!LEGACY_1X_SKILL_NAMES.contains(&"ab-tickets"));
+    }
+
+    #[test]
+    fn non_role_distribution_is_guide_and_tickets_only() {
+        let dist = SkillDistribution::non_role();
+        assert_eq!(
+            dist.skills().collect::<Vec<_>>(),
+            vec!["ab-guide", "ab-tickets"]
+        );
+        assert_eq!(non_role_skill_names(), vec!["ab-guide", "ab-tickets"]);
+        assert_eq!(
+            dist.files("ab-guide"),
+            SkillDistribution::embedded().files("ab-guide")
+        );
+        assert!(is_non_role_skill("ab-tickets"));
+        assert!(!is_non_role_skill("ab-coder"));
+        assert!(!is_non_role_skill("guide"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_local_discovery_link_is_exact() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join(".autobuild/skills/ab-guide")).unwrap();
+        fs::create_dir_all(root.join(".autobuild/skills/ab-coder")).unwrap();
+        fs::create_dir_all(root.join(".agents/skills")).unwrap();
+        fs::create_dir_all(root.join(".claude/skills")).unwrap();
+        symlink(
+            "../../.autobuild/skills/ab-guide",
+            root.join(".agents/skills/ab-guide"),
+        )
+        .unwrap();
+        assert!(is_local_discovery_link(root, ".agents/skills/ab-guide"));
+        // A dangling exact link still counts (the skill may be missing).
+        symlink(
+            "../../.autobuild/skills/ab-tickets",
+            root.join(".claude/skills/ab-tickets"),
+        )
+        .unwrap();
+        assert!(is_local_discovery_link(root, ".claude/skills/ab-tickets"));
+        // Lexically equivalent spellings are not exact.
+        symlink(
+            "./../../.autobuild/skills/ab-tickets",
+            root.join(".agents/skills/ab-tickets"),
+        )
+        .unwrap();
+        assert!(!is_local_discovery_link(root, ".agents/skills/ab-tickets"));
+        symlink(
+            "../../.autobuild/skills/ab-guide/",
+            root.join(".claude/skills/ab-guide"),
+        )
+        .unwrap();
+        assert!(!is_local_discovery_link(root, ".claude/skills/ab-guide"));
+        // Role skills and other locations never count.
+        symlink(
+            "../../.autobuild/skills/ab-coder",
+            root.join(".agents/skills/ab-coder"),
+        )
+        .unwrap();
+        assert!(!is_local_discovery_link(root, ".agents/skills/ab-coder"));
+        assert!(!is_local_discovery_link(root, "ab-guide"));
+        assert!(!is_local_discovery_link(root, ".agents/ab-guide"));
+        // A real directory is not a link.
+        fs::remove_file(root.join(".agents/skills/ab-tickets")).unwrap();
+        fs::create_dir(root.join(".agents/skills/ab-tickets")).unwrap();
+        assert!(!is_local_discovery_link(root, ".agents/skills/ab-tickets"));
+
+        // Reached through a symlinked `.agents`: never.
+        let other = TempDir::new().unwrap();
+        let o = other.path();
+        fs::create_dir_all(o.join("real/skills")).unwrap();
+        symlink(
+            "../../.autobuild/skills/ab-guide",
+            o.join("real/skills/ab-guide"),
+        )
+        .unwrap();
+        symlink("real", o.join(".agents")).unwrap();
+        assert!(fs::symlink_metadata(o.join(".agents/skills/ab-guide")).is_ok());
+        assert!(!is_local_discovery_link(o, ".agents/skills/ab-guide"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_alias_of_agents_skills_canonical_and_lexical() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        // Lexical: `.agents/skills` does not exist yet.
+        fs::create_dir(root.join(".claude")).unwrap();
+        symlink("../.agents/skills", root.join(".claude/skills")).unwrap();
+        assert!(claude_alias_of_agents_skills(root, ".claude/skills"));
+        // Canonical once it exists.
+        fs::create_dir_all(root.join(".agents/skills")).unwrap();
+        assert!(claude_alias_of_agents_skills(root, ".claude/skills"));
+        // A link elsewhere is not an alias, either way.
+        fs::remove_file(root.join(".claude/skills")).unwrap();
+        fs::create_dir(root.join("elsewhere")).unwrap();
+        symlink("../elsewhere", root.join(".claude/skills")).unwrap();
+        assert!(!claude_alias_of_agents_skills(root, ".claude/skills"));
+        fs::remove_dir_all(root.join(".agents")).unwrap();
+        assert!(!claude_alias_of_agents_skills(root, ".claude/skills"));
+        // A whole `.claude -> .agents` alias, lexically.
+        fs::remove_dir_all(root.join(".claude")).unwrap();
+        symlink(".agents", root.join(".claude")).unwrap();
+        assert!(claude_alias_of_agents_skills(root, ".claude"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_claude_skill_links_limits_names_and_uses_the_hint() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join(".claude/skills/ab-tickets")).unwrap();
+        let res = sync_claude_skill_links(
+            root,
+            &non_role_skill_names(),
+            false,
+            "re-run `ab skills install --user`",
+        )
+        .unwrap();
+        assert_eq!(res.synced, vec!["ab-guide"]);
+        assert_eq!(res.warnings.len(), 1);
+        assert!(
+            res.warnings[0].ends_with("delete it, and re-run `ab skills install --user`)"),
+            "{:?}",
+            res.warnings
+        );
+        let entries: Vec<String> = fs::read_dir(root.join(".claude/skills"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 2, "{entries:?}");
     }
 
     #[test]
