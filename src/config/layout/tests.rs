@@ -232,6 +232,70 @@ fn unrelated_skills_and_private_state_are_not_shared_indicators() {
 }
 
 #[test]
+fn exact_local_discovery_links_are_not_shared_indicators() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    mkdir(root, ".autobuild/skills/ab-guide");
+    mkdir(root, ".agents/skills");
+    mkdir(root, ".claude/skills");
+    for dir in [".agents/skills", ".claude/skills"] {
+        for name in ["ab-guide", "ab-tickets"] {
+            symlink(
+                format!("../../.autobuild/skills/{name}"),
+                root.join(dir).join(name),
+            )
+            .unwrap();
+        }
+    }
+    // Fresh without a primary; personal with one.
+    assert_selected(
+        &resolve_layout(root),
+        LayoutKind::Personal,
+        LayoutBasis::Fresh,
+    );
+    write(root, PERSONAL, BASE);
+    assert_selected(
+        &resolve_layout(root),
+        LayoutKind::Personal,
+        LayoutBasis::PersonalPrimary,
+    );
+
+    // A wrong target still counts.
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    mkdir(root, ".agents/skills");
+    symlink(
+        "../../.autobuild/skills/ab-guide/",
+        root.join(".agents/skills/ab-guide"),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_layout(root).basis,
+        LayoutBasis::SharedRepair {
+            indicators: vec![".agents/skills/ab-guide".to_string()]
+        }
+    );
+
+    // So does an exact target reached through a symlinked `.agents`.
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    mkdir(root, "real/skills");
+    symlink(
+        "../../.autobuild/skills/ab-guide",
+        root.join("real/skills/ab-guide"),
+    )
+    .unwrap();
+    symlink("real", root.join(".agents")).unwrap();
+    assert_eq!(
+        resolve_layout(root).basis,
+        LayoutBasis::SharedRepair {
+            indicators: vec![".agents/skills/ab-guide".to_string()]
+        }
+    );
+}
+
+#[test]
 fn personal_primary_wins_over_shared_indicators() {
     let tmp = TempDir::new().unwrap();
     write(tmp.path(), PERSONAL, BASE);

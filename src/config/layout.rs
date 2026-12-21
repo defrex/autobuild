@@ -394,7 +394,8 @@ pub fn resolve_layout(main_root: &Path) -> LayoutResolution {
 
 /// Shared Autobuild installation artifacts, repo-relative and sorted. A closed list: distributed
 /// 2.0 skills and 1.x skill names in `.agents/skills/` or `.claude/skills/`, and the
-/// `.agents/skills/.ab-pristine` baseline. Unrelated skills never count.
+/// `.agents/skills/.ab-pristine` baseline. Unrelated skills never count, and neither do exact
+/// `ab skills install --local` links ([`skills::is_local_discovery_link`]).
 fn shared_indicators(main_root: &Path) -> Vec<String> {
     let mut names = skills::distributed_skill_names();
     names.extend(skills::LEGACY_1X_SKILL_NAMES.iter().map(|n| n.to_string()));
@@ -407,7 +408,10 @@ fn shared_indicators(main_root: &Path) -> Vec<String> {
     for dir in dirs {
         for name in &names {
             let rel = format!("{dir}/{name}");
-            if is_present(&main_root.join(&rel)) {
+            // A personal `--local` discovery link is not a shared artifact (setup §5).
+            if is_present(&main_root.join(&rel))
+                && !skills::is_local_discovery_link(main_root, &rel)
+            {
                 found.push(rel);
             }
         }
