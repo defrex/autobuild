@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod doctor;
 pub mod duration_fmt;
+pub mod external_skills;
 pub mod finalize;
 pub mod first_run;
 pub mod fixtures;

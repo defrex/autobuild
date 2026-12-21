@@ -718,6 +718,61 @@ fn run_doctor(cwd: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// `ab skills install|uninstall (--user | --local)` (ADR 026 §2, setup §5): handled before
+/// `Service::from_env`, because `--user` works outside any repository and neither needs the Board.
+/// `--user` reads the surrounding repository's config only to decide whether Claude Code links
+/// are wanted (any failure means "no repository"). Exits `1` when the report is not `ok`.
+fn run_external_skills(
+    cwd: &Path,
+    json: bool,
+    scope: autobuild::external_skills::Scope,
+    action: autobuild::external_skills::Action,
+    force: bool,
+) -> Result<()> {
+    use autobuild::external_skills::{self, Action, Scope, local, user};
+    use autobuild::skills::SkillDistribution;
+
+    let repo_config = |root: &Path| {
+        autobuild::config::resolve_layout(root)
+            .layout()
+            .ok()
+            .and_then(|layout| layout.load().ok())
+    };
+    let report = match scope {
+        Scope::User => {
+            let home = external_skills::home_dir(std::env::var_os("HOME"))?;
+            let dist = SkillDistribution::non_role();
+            match action {
+                Action::Install => {
+                    let claude_wanted = autobuild::git::resolve_main_repo_root(cwd)
+                        .ok()
+                        .and_then(|root| repo_config(&root))
+                        .is_some_and(|c| c.uses_claude_runner());
+                    user::install(&home, &dist, claude_wanted, force)?
+                }
+                Action::Uninstall => user::uninstall(&home, &dist, force)?,
+            }
+        }
+        Scope::Local => {
+            let root = autobuild::git::resolve_main_repo_root(cwd)?;
+            match action {
+                Action::Install => local::install(&root, repo_config(&root).as_ref(), force)?,
+                Action::Uninstall => local::uninstall(&root)?,
+            }
+        }
+    };
+    if json {
+        print_json(&report)?;
+    } else {
+        print!("{}", report.render());
+    }
+    std::io::stdout().flush()?;
+    if !report.ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 struct InitFlags {
     shared: bool,
     yes: bool,
@@ -1267,6 +1322,19 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Doctor => return run_doctor(&cwd, cli.json),
+        Commands::Skills {
+            cmd: SkillsCmd::Install { user, force, .. } | SkillsCmd::Uninstall { user, force, .. },
+        } => {
+            use autobuild::external_skills::{Action, Scope};
+            let action = match &cli.command {
+                Commands::Skills {
+                    cmd: SkillsCmd::Install { .. },
+                } => Action::Install,
+                _ => Action::Uninstall,
+            };
+            let scope = if user { Scope::User } else { Scope::Local };
+            return run_external_skills(&cwd, cli.json, scope, action, force);
+        }
         Commands::Init {
             shared,
             yes,
@@ -2742,6 +2810,10 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 std::process::exit(1);
             }
         }
+
+        Commands::Skills {
+            cmd: SkillsCmd::Install { .. } | SkillsCmd::Uninstall { .. },
+        } => unreachable!("`ab skills install|uninstall` handled before Service::from_env"),
 
         Commands::Skills {
             cmd: SkillsCmd::Upgrade { check, ticket_body },
