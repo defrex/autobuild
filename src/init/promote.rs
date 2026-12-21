@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, ErrorKind};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -872,14 +872,9 @@ fn classify_claude(
 }
 
 /// A symlinked `.claude` or `.claude/skills`: aliased (no links needed) or skipped. Decided once,
-/// at plan time: canonically when `.agents/skills` exists, otherwise lexically from the link.
+/// at plan time ([`skills::claude_alias_of_agents_skills`]).
 fn alias_check(root: &Path, link_rel: &str) -> ClaudeLinks {
-    let aliased = if is_present(&root.join(LIVE_SKILLS_DIR)) {
-        skills::claude_skills_aliases_agents_skills(root)
-    } else {
-        lexical_alias(root, link_rel)
-    };
-    if aliased {
+    if skills::claude_alias_of_agents_skills(root, link_rel) {
         ClaudeLinks::Aliased
     } else {
         ClaudeLinks::Skipped {
@@ -888,36 +883,6 @@ fn alias_check(root: &Path, link_rel: &str) -> ClaudeLinks {
             ),
         }
     }
-}
-
-fn lexical_alias(root: &Path, link_rel: &str) -> bool {
-    let link = root.join(link_rel);
-    let (Ok(target), Ok(canon_root)) = (fs::read_link(&link), fs::canonicalize(root)) else {
-        return false;
-    };
-    let Some(Ok(base)) = link.parent().map(fs::canonicalize) else {
-        return false;
-    };
-    let want = if link_rel == ".claude" {
-        canon_root.join(".agents")
-    } else {
-        canon_root.join(".agents").join("skills")
-    };
-    normalize(&base.join(target)) == want
-}
-
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 const SECRET_WORDS: &[&str] = &[
