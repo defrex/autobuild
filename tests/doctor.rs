@@ -547,6 +547,7 @@ fn personal_primary_and_dual_primary_conflict_report_the_layout() {
         "skills.check",
         "skills.legacy_1x",
         "skills.ab_guide_1x",
+        "skills.ab_tickets_1x",
         "skills.claude_links",
     ] {
         assert_eq!(status(&json, id), "skipped", "{id}: {json:#}");
@@ -1003,7 +1004,7 @@ fn healthy_personal_setup_without_shared_links() {
     let root = env.root().display().to_string();
     assert!(
         text.starts_with(&format!(
-            "Autobuild doctor: healthy (0 errors, 0 warnings)\nlayout: personal (personal primary)\n  primary: {root}/.autobuild/autobuild.toml\n  local:   {root}/.autobuild/local.toml (not present)\n  skills:  {root}/.autobuild/skills\n  guide:   {root}/.autobuild/skills/ab-guide/SKILL.md\n"
+            "Autobuild doctor: healthy (0 errors, 0 warnings)\nlayout: personal (personal primary)\n  primary: {root}/.autobuild/autobuild.toml\n  local:   {root}/.autobuild/local.toml (not present)\n  skills:  {root}/.autobuild/skills\n  guide:   {root}/.autobuild/skills/ab-guide/SKILL.md\n  tickets: {root}/.autobuild/skills/ab-tickets/SKILL.md\n"
         )),
         "{text}"
     );
@@ -1194,4 +1195,70 @@ fn unfinished_promotion_is_partial_read_only_and_clears_after_explicit_cleanup()
             .iter()
             .any(|c| c["id"] == "setup.promotion")
     );
+}
+
+/// ADR 026 §1: a 1.x `ab-tickets` vendored under the 2.0 name is `skills.ab_tickets_1x`
+/// (`error`, `legacy_1x`) in either layout, and `skills.check` is `info` rather than `ok`. A 2.0
+/// skill whose customizations mention 1.x paths is never flagged. Read-only.
+#[test]
+fn ab_tickets_1x_content_is_reported_in_both_layouts() {
+    const TICKETS_1X: &str = "---\nname: ab-tickets\ndescription: Work this repo's local ticket tracker.\n---\n\n# /tickets\n\nThe local ticket tracker is `.autobuild/tickets/`; `ab ticket move` changes state.\n";
+    for shared in [true, false] {
+        let env = Env::new();
+        let skills = if shared {
+            env.init_healthy();
+            ".agents/skills"
+        } else {
+            init_personal_healthy(&env);
+            ".autobuild/skills"
+        };
+        let live = env.root().join(skills).join("ab-tickets/SKILL.md");
+
+        // 2.0 skill with customizations that mention 1.x paths and commands: not flagged.
+        let mut text = fs::read_to_string(&live).unwrap();
+        text.push_str(
+            "\nWe imported with `ab ticket import .autobuild/tickets/`; 1.x used `ab answer`.\n",
+        );
+        fs::write(&live, text).unwrap();
+        let (_, json, _) = env.doctor_json();
+        assert!(!has_check(&json, "skills.ab_tickets_1x"), "{json:#}");
+        assert_eq!(json["state"], "healthy", "shared={shared}: {json:#}");
+        assert_eq!(
+            json["layout"]["tickets"],
+            env.root()
+                .join(skills)
+                .join("ab-tickets/SKILL.md")
+                .display()
+                .to_string()
+        );
+
+        // The 1.x skill.
+        fs::write(&live, TICKETS_1X).unwrap();
+        let before = support::snapshot_tree(env.root());
+        let (code, json, _) = env.doctor_json();
+        assert_eq!(code, Some(1), "{json:#}");
+        assert_eq!(json["state"], "legacy_1x", "shared={shared}: {json:#}");
+        let c = check(&json, "skills.ab_tickets_1x");
+        assert_eq!(c["status"], "error", "{c:#}");
+        let detail = c["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with(&format!("{skills}/ab-tickets (")),
+            "{detail}"
+        );
+        assert!(detail.contains("`# /tickets`"), "{detail}");
+        assert!(
+            c["hint"]
+                .as_str()
+                .unwrap()
+                .contains("Replace a 1.x `ab-tickets`"),
+            "{c:#}"
+        );
+        let skills_check = check(&json, "skills.check");
+        assert_eq!(skills_check["status"], "info", "{skills_check:#}");
+        let summary = skills_check["summary"].as_str().unwrap();
+        assert!(summary.contains("skills.ab_tickets_1x"), "{summary}");
+        assert!(!summary.contains("skills.ab_guide_1x"), "{summary}");
+        assert!(!has_check(&json, "skills.ab_guide_1x"), "{json:#}");
+        support::assert_tree_unchanged(env.root(), &before, "ab doctor (1.x ab-tickets)");
+    }
 }

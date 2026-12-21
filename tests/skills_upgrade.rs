@@ -507,42 +507,43 @@ fn init_installs_guide_and_never_flags_it_legacy() {
     let out = ab(&root, &root, &["--json", "init", "--shared"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let v = json(&out);
-    assert!(
-        v["skills_installed"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s == "ab-guide"),
-        "{v}"
-    );
-    assert!(
-        v["claude_skills_synced"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s == "ab-guide"),
-        "{v}"
-    );
-    assert_eq!(v["legacy_skills_detected"], serde_json::json!([]));
-    assert_eq!(v["warnings"], serde_json::json!([]));
-
     let dist = autobuild::skills::SkillDistribution::embedded();
-    let guide = dist.files("ab-guide").unwrap();
-    assert!(guide.keys().any(|rel| rel.starts_with("references/")));
-    for (rel, bytes) in guide {
+    assert!(
+        dist.files("ab-guide")
+            .unwrap()
+            .keys()
+            .any(|rel| rel.starts_with("references/"))
+    );
+    // ADR 026: `ab-tickets` is vendored exactly like `ab-guide`.
+    for skill in ["ab-guide", "ab-tickets"] {
+        for key in ["skills_installed", "claude_skills_synced"] {
+            assert!(
+                v[key].as_array().unwrap().iter().any(|s| s == skill),
+                "{skill} {key}: {v}"
+            );
+        }
+        for (rel, bytes) in dist.files(skill).unwrap() {
+            assert_eq!(
+                &fs::read(root.join(".agents/skills").join(skill).join(rel)).unwrap(),
+                bytes
+            );
+            assert_eq!(
+                &fs::read(
+                    root.join(".agents/skills/.ab-pristine")
+                        .join(skill)
+                        .join(rel)
+                )
+                .unwrap(),
+                bytes
+            );
+        }
         assert_eq!(
-            &fs::read(root.join(".agents/skills/ab-guide").join(rel)).unwrap(),
-            bytes
-        );
-        assert_eq!(
-            &fs::read(root.join(".agents/skills/.ab-pristine/ab-guide").join(rel)).unwrap(),
-            bytes
+            fs::read_link(root.join(".claude/skills").join(skill)).unwrap(),
+            PathBuf::from(format!("../../.agents/skills/{skill}"))
         );
     }
-    assert_eq!(
-        fs::read_link(root.join(".claude/skills/ab-guide")).unwrap(),
-        PathBuf::from("../../.agents/skills/ab-guide")
-    );
+    assert_eq!(v["legacy_skills_detected"], serde_json::json!([]));
+    assert_eq!(v["warnings"], serde_json::json!([]));
     let out = ab(&root, &root, &["skills", "upgrade", "--check"]);
     assert!(out.status.success(), "{}", stderr(&out));
 }
@@ -671,30 +672,33 @@ fn guide_is_rejected_as_a_specialist_role() {
     let tmp = temp_repo();
     let root = fs::canonicalize(tmp.path()).unwrap();
     assert!(ab(&root, &root, &["init"]).status.success());
-    let out = ab(
-        &root,
-        &root,
-        &["spawn", "guide", "--prompt", "x", "--build", "none"],
-    );
-    assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("invalid specialist role `guide`"),
-        "{}",
-        stderr(&out)
-    );
-    let out = ab(
-        &root,
-        &root,
-        &[
-            "runner", "override", "guide", "--runner", "claude", "--ttl", "1h",
-        ],
-    );
-    assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("invalid override scope `guide`"),
-        "{}",
-        stderr(&out)
-    );
+    // ADR 026: `tickets` is a non-role skill too.
+    for name in ["guide", "tickets"] {
+        let out = ab(
+            &root,
+            &root,
+            &["spawn", name, "--prompt", "x", "--build", "none"],
+        );
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains(&format!("invalid specialist role `{name}`")),
+            "{}",
+            stderr(&out)
+        );
+        let out = ab(
+            &root,
+            &root,
+            &[
+                "runner", "override", name, "--runner", "claude", "--ttl", "1h",
+            ],
+        );
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains(&format!("invalid override scope `{name}`")),
+            "{}",
+            stderr(&out)
+        );
+    }
 }
 
 const P_LIVE: &str = ".autobuild/skills/ab-coder/SKILL.md";

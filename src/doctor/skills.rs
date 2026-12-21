@@ -1,6 +1,6 @@
 //! `skills` checks against the selected layout's tree (`.autobuild/skills` personal,
 //! `.agents/skills` shared): installation, baseline drift, `ab skills upgrade --check` rules,
-//! leftover 1.x skills, 1.x `ab-guide` content, and (shared only) `.claude/skills/ab-*` link
+//! leftover 1.x skills, 1.x `ab-guide` and `ab-tickets` content, and (shared only) `.claude/skills/ab-*` link
 //! health. On a dual-primary conflict every check is `skipped`.
 
 use std::fs;
@@ -12,7 +12,7 @@ use crate::skill_upgrade;
 use crate::skills::{
     LIVE_SKILLS_DIR, SkillDistribution, claude_skill_link_target,
     claude_skills_aliases_agents_skills, detect_legacy_1x_guide_in, detect_legacy_1x_skills_in,
-    distributed_skill_names,
+    detect_legacy_1x_tickets_in, distributed_skill_names,
 };
 
 const CAT: Category = Category::Skills;
@@ -24,6 +24,7 @@ const CONFLICT_SKIPPED: &[&str] = &[
     "skills.check",
     "skills.legacy_1x",
     "skills.ab_guide_1x",
+    "skills.ab_tickets_1x",
     "skills.claude_links",
 ];
 
@@ -176,8 +177,18 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
         }
     });
 
-    // Shared by checks 3 and 5: the `skills.check` rules cannot see a 1.x guide.
+    // Shared by checks 3, 5 and 5b: the `skills.check` rules cannot see a 1.x guide or tickets
+    // skill.
     let guide_1x = detect_legacy_1x_guide_in(&tree);
+    let tickets_1x = detect_legacy_1x_tickets_in(&tree);
+    let content_1x: Vec<(&str, &str)> = [
+        ("ab-guide", "skills.ab_guide_1x", &guide_1x),
+        ("ab-tickets", "skills.ab_tickets_1x", &tickets_1x),
+    ]
+    .into_iter()
+    .filter(|(_, _, found)| matches!(found, Ok(found) if !found.is_empty()))
+    .map(|(skill, id, _)| (skill, id))
+    .collect();
 
     // 3. `ab skills upgrade --check` rules other than `baseline` (covered by drift above).
     checks.push(if none_installed {
@@ -196,12 +207,19 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
                     .filter(|v| v.rule != "baseline")
                     .map(|v| format!("{} [{}]: {}", v.path, v.rule, v.problem))
                     .collect();
-                if violations.is_empty() && matches!(&guide_1x, Ok(found) if !found.is_empty()) {
+                if violations.is_empty() && !content_1x.is_empty() {
+                    let skills: Vec<&str> = content_1x.iter().map(|(skill, _)| *skill).collect();
+                    let ids: Vec<String> =
+                        content_1x.iter().map(|(_, id)| format!("`{id}`")).collect();
                     Check::new(
                         CAT,
                         "skills.check",
                         Status::Info,
-                        "vendored skills pass `ab skills upgrade --check`, but those rules do not detect a 1.x ab-guide (see `skills.ab_guide_1x`)",
+                        format!(
+                            "vendored skills pass `ab skills upgrade --check`, but those rules do not detect a 1.x {} (see {})",
+                            skills.join(" or "),
+                            ids.join(", ")
+                        ),
                     )
                 } else if violations.is_empty() {
                     Check::new(
@@ -284,6 +302,33 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
                 "skills.ab_guide_1x",
                 Status::Error,
                 "cannot inspect ab-guide",
+            )
+            .detail(format!("{err:#}")),
+        ),
+    }
+
+    // 5b. 1.x `ab-tickets` content under the 2.0 name.
+    match tickets_1x {
+        Ok(found) if found.is_empty() => {}
+        Ok(found) => checks.push(
+            Check::new(
+                CAT,
+                "skills.ab_tickets_1x",
+                Status::Error,
+                "the vendored ab-tickets is the Autobuild 1.x tickets skill; agents will read wrong guidance",
+            )
+            .detail(found.join("\n"))
+            .hint(
+                "replace it with the 2.0 skill; see the \"Replace a 1.x `ab-tickets`\" steps in the 2.0 guide's `references/migrate-1x.md` (`ab init --overwrite-skills` replaces every vendored skill)",
+            )
+            .legacy(),
+        ),
+        Err(err) => checks.push(
+            Check::new(
+                CAT,
+                "skills.ab_tickets_1x",
+                Status::Error,
+                "cannot inspect ab-tickets",
             )
             .detail(format!("{err:#}")),
         ),

@@ -232,6 +232,33 @@ fn setup_prompt_carries_the_report_and_guide_pointers() {
     .legacy();
     let prompt = setup_prompt(root, &report(Some(guide_1x), vec![]), false);
     assert!(prompt.contains("still the 1.x guide"), "{prompt}");
+    assert!(!prompt.contains("1.x `ab-tickets`"), "{prompt}");
+
+    // A 1.x `ab-tickets`: the legacy branch names it and the checklist section.
+    let tickets_1x = Check::new(
+        Category::Skills,
+        "skills.ab_tickets_1x",
+        Status::Error,
+        "1.x ab-tickets",
+    )
+    .legacy();
+    let prompt = setup_prompt(root, &report(Some(tickets_1x), vec![]), false);
+    assert!(
+        prompt.contains(
+            "`.agents/skills/ab-tickets/SKILL.md` is still the 1.x `ab-tickets` skill: replace it as the checklist describes (\"Replace a 1.x `ab-tickets`\")."
+        ),
+        "{prompt}"
+    );
+    assert!(prompt.contains(MIGRATE_1X_POINTER), "{prompt}");
+    // A non-legacy prompt never mentions it, but every prompt carries the `Tickets:` path.
+    let prompt = setup_prompt(root, &partial, false);
+    assert!(!prompt.contains("1.x `ab-tickets`"), "{prompt}");
+    assert!(
+        prompt.contains(
+            "\n- Tickets: `/repo/root/.agents/skills/ab-tickets/SKILL.md` (not installed)"
+        ),
+        "{prompt}"
+    );
 }
 
 #[test]
@@ -310,12 +337,12 @@ fn run_mechanical_installs_everything_despite_a_1x_config() {
         "an existing config is never rewritten"
     );
     assert!(res.config_error.is_some());
-    assert_eq!(res.skills_installed.len(), 9);
+    assert_eq!(res.skills_installed.len(), 10);
     assert_all_skills_installed(root);
     assert!(root.join(".autobuild/board.db").is_file());
     assert!(!root.join(".autobuild/worktrees").exists());
     // `.claude` exists, so links are synced even though the config did not load.
-    assert_eq!(res.claude_skills_synced.len(), 9);
+    assert_eq!(res.claude_skills_synced.len(), 10);
     assert!(
         fs::symlink_metadata(root.join(".claude/skills/ab-guide"))
             .unwrap()
@@ -458,7 +485,7 @@ fn run_mechanical_on_a_clean_repo_links_claude_when_a_role_uses_it() {
     .unwrap();
     let res = run_mechanical(root, &InitOptions::default()).unwrap();
     assert!(res.config_error.is_none());
-    assert_eq!(res.claude_skills_synced.len(), 9);
+    assert_eq!(res.claude_skills_synced.len(), 10);
 }
 
 #[test]
@@ -902,6 +929,10 @@ fn init_response_layout_is_the_post_write_resolution() {
     assert_eq!(
         res.layout.guide.as_deref(),
         Some(root.join(".autobuild/skills/ab-guide/SKILL.md").as_path())
+    );
+    assert_eq!(
+        res.layout.tickets.as_deref(),
+        Some(root.join(".autobuild/skills/ab-tickets/SKILL.md").as_path())
     );
     assert_eq!(res.git_excludes_added, vec!["/.autobuild/".to_string()]);
     let starter = fs::read_to_string(root.join(".autobuild/autobuild.toml")).unwrap();

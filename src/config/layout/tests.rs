@@ -42,6 +42,7 @@ fn assert_selected(res: &LayoutResolution, kind: LayoutKind, basis: LayoutBasis)
     assert_eq!(res.skills_dir, Some(layout.skills_dir()));
     assert_eq!(res.pristine_dir, Some(layout.pristine_dir()));
     assert_eq!(res.guide, Some(layout.guide_path()));
+    assert_eq!(res.tickets, Some(layout.tickets_path()));
     assert_eq!(res.claude_links, Some(kind == LayoutKind::Shared));
 }
 
@@ -101,6 +102,10 @@ fn existing_shared_primary_resolves_shared() {
         res.guide,
         Some(tmp.path().join(".agents/skills/ab-guide/SKILL.md"))
     );
+    assert_eq!(
+        res.tickets,
+        Some(tmp.path().join(".agents/skills/ab-tickets/SKILL.md"))
+    );
     assert_eq!(candidates_present(&res), (false, true));
     assert_eq!(Config::load(tmp.path()).unwrap().base_branch, "trunk");
 }
@@ -121,6 +126,10 @@ fn personal_primary_resolves_personal_paths() {
     assert_eq!(
         res.guide,
         Some(tmp.path().join(".autobuild/skills/ab-guide/SKILL.md"))
+    );
+    assert_eq!(
+        res.tickets,
+        Some(tmp.path().join(".autobuild/skills/ab-tickets/SKILL.md"))
     );
     assert_eq!(res.claude_links, Some(false));
     assert_eq!(candidates_present(&res), (true, false));
@@ -308,6 +317,7 @@ fn dual_primary_is_a_conflict_in_every_shape() {
             assert_eq!(res.skills_dir, None);
             assert_eq!(res.pristine_dir, None);
             assert_eq!(res.guide, None);
+            assert_eq!(res.tickets, None);
             assert_eq!(res.claude_links, None);
             assert_eq!(candidates_present(&res), (true, true));
 

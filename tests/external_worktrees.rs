@@ -738,8 +738,12 @@ fn personal_turns_use_main_checkout_skills_in_external_and_legacy_worktrees() {
             format!("- Primary config: `{}`\n", primary.display()),
             format!("- Skills: `{}`\n", root.join(".autobuild/skills").display()),
             format!(
-                "- Guide: `{}` (not installed)",
+                "- Guide: `{}` (not installed)\n",
                 root.join(".autobuild/skills/ab-guide/SKILL.md").display()
+            ),
+            format!(
+                "- Tickets: `{}` (not installed)",
+                root.join(".autobuild/skills/ab-tickets/SKILL.md").display()
             ),
         ] {
             assert!(text.contains(&needle), "{name}: missing {needle}\n{text}");

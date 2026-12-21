@@ -262,6 +262,8 @@ mod tests {
         for needle in [
             "You triage feedback.",
             "## Autobuild Setup",
+            "\n- Tickets: `",
+            "/ab-tickets/SKILL.md`",
             "## Display Timezone\nzone",
             "## Role Capabilities\n- Actor: `feedback`",
             "Responder for: `#user-feedback`, `#bugs`",

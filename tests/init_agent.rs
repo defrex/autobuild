@@ -129,7 +129,7 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-const SKILLS: [&str; 9] = [
+const SKILLS: [&str; 10] = [
     "ab-director",
     "ab-lead",
     "ab-planner",
@@ -139,6 +139,7 @@ const SKILLS: [&str; 9] = [
     "ab-tester",
     "ab-reconciler",
     "ab-guide",
+    "ab-tickets",
 ];
 
 const MIGRATE_1X: &str = ".agents/skills/ab-guide/references/migrate-1x.md";

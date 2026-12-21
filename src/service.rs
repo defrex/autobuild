@@ -2393,7 +2393,7 @@ impl Service {
             format!("\n\n> **Warning:** {}", warning_notes.join("; "))
         };
         let kickoff = format!(
-            "@lead Build started for ticket **{} — {}**.\n\nTarget branch: `{}`\nBuild branch: `{}`{warning_block}\n\n### Ticket Spec\n{}",
+            "@lead Build started for ticket **{} — {}**.\n\nTarget branch: `{}`\nBuild branch: `{}`{warning_block}\n\n### Ticket\n{}",
             ticket.id, ticket.title, target, branch, ticket.body
         );
         board.post_message(

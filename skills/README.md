@@ -4,7 +4,7 @@ Autobuild ships two kinds of skill, and `ab init` vendors both into the selected
 
 - **Role skills.** Each `skills/<role>/SKILL.md` is the default skill for one role in `ALL_ROLES`, vendored as `ab-<role>/SKILL.md` in that directory.
   A role skill is a single `SKILL.md`.
-- **Non-role reference skills.** Each `skills/<name>/` listed in `NON_ROLE_SKILLS` (today only `skills/guide/`, vendored as `ab-guide`) is a `SKILL.md` plus optional `references/*.md`.
+- **Non-role reference skills.** Each `skills/<name>/` listed in `NON_ROLE_SKILLS` (`skills/guide/`, vendored as `ab-guide`, and `skills/tickets/`, vendored as `ab-tickets`) is a `SKILL.md` plus optional `references/*.md`.
   Every file must also be listed in `non_role_skill_files` in `src/skills.rs`; a test compares that list with this directory.
   These skills are distributed, upgraded and linked like role skills, but they are never actors: `ab spawn`, `[roles.*]` and runner overrides reject them.
 
@@ -38,4 +38,5 @@ Each reference file:
   - `toml-1x` and `sh-1x`: Autobuild 1.x examples that 2.0 must reject or warn about;
   - `markdown`: example `## Repository Customizations` content (not checked).
 
+The fence rules apply to every file of every non-role skill, including its `SKILL.md`.
 `cargo test` (`canonical_skills_are_merge_friendly` in `src/skills.rs`) enforces the merge notes and the customization slot; the `guide_*` tests there enforce the fence rules.

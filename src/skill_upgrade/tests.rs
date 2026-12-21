@@ -1941,7 +1941,11 @@ fn guide_dist(guide: &str, reference: &str) -> SkillDistribution {
 fn roles_only(dist: &SkillDistribution) -> SkillDistribution {
     SkillDistribution::from_files(
         dist.skills()
-            .filter(|s| *s != "ab-guide")
+            .filter(|s| {
+                !crate::skills::NON_ROLE_SKILLS
+                    .iter()
+                    .any(|n| *s == format!("ab-{n}"))
+            })
             .flat_map(|skill| {
                 dist.files(skill)
                     .unwrap()
@@ -1976,22 +1980,30 @@ fn upgrade_installs_new_non_role_skill_into_vendored_repo() {
     );
     assert_eq!(
         pending_upgrade(&fx.tree(), &dist).unwrap(),
-        vec![drift("ab-guide", DriftKind::NoBaseline)]
+        vec![
+            drift("ab-guide", DriftKind::NoBaseline),
+            drift("ab-tickets", DriftKind::NoBaseline)
+        ]
     );
 
     let r = fx.up(&dist);
-    let guide = dist.files("ab-guide").unwrap();
-    assert!(guide.len() > 1);
-    for (rel, bytes) in guide {
-        assert_eq!(outcome_of(&r, "ab-guide", rel), Outcome::Installed, "{rel}");
-        assert_eq!(
-            fs::read(fx.p(&format!(".agents/skills/ab-guide/{rel}"))).unwrap(),
-            *bytes
-        );
-        assert_eq!(
-            fs::read(fx.p(&format!(".agents/skills/.ab-pristine/ab-guide/{rel}"))).unwrap(),
-            *bytes
-        );
+    assert!(dist.files("ab-guide").unwrap().len() > 1);
+    for skill in ["ab-guide", "ab-tickets"] {
+        for (rel, bytes) in dist.files(skill).unwrap() {
+            assert_eq!(
+                outcome_of(&r, skill, rel),
+                Outcome::Installed,
+                "{skill}/{rel}"
+            );
+            assert_eq!(
+                fs::read(fx.p(&format!(".agents/skills/{skill}/{rel}"))).unwrap(),
+                *bytes
+            );
+            assert_eq!(
+                fs::read(fx.p(&format!(".agents/skills/.ab-pristine/{skill}/{rel}"))).unwrap(),
+                *bytes
+            );
+        }
     }
     assert!(r.wrote_live());
     assert!(fx.check(&dist).ok, "{:?}", fx.check(&dist).violations);
@@ -2046,6 +2058,59 @@ fn upgrade_merges_customized_guide_reference() {
         "{:?}",
         fx.check(&new_dist).violations
     );
+}
+
+/// ADR 026: `ab-tickets` upgrades like `ab-guide`: an unmodified baseline is adopted, a
+/// customized one merged, and a 1.x copy without a baseline conflicts.
+#[test]
+fn upgrade_adopts_merges_and_conflicts_ab_tickets_like_the_guide() {
+    let tickets_dist = |tickets: &str| {
+        SkillDistribution::from_files([
+            ("ab-coder", "SKILL.md", old().into_bytes()),
+            ("ab-tickets", "SKILL.md", tickets.as_bytes().to_vec()),
+        ])
+    };
+    let (old_dist, new_dist) = (tickets_dist(&old()), tickets_dist(&new()));
+    let tickets = ".agents/skills/ab-tickets/SKILL.md";
+
+    // Unmodified: adopted.
+    let fx = Fx::new();
+    crate::skills::install_skills(&fx.tree(), &old_dist, false).unwrap();
+    let r = fx.up(&new_dist);
+    assert_eq!(outcome_of(&r, "ab-tickets", "SKILL.md"), Outcome::Adopted);
+    assert_eq!(fx.read(tickets).unwrap(), new());
+
+    // Customized away from the upstream change: merged.
+    let fx = Fx::new();
+    crate::skills::install_skills(&fx.tree(), &old_dist, false).unwrap();
+    fx.write(tickets, &body(&[(10, "line 10 LOCAL")]));
+    let r = fx.up(&new_dist);
+    assert_eq!(outcome_of(&r, "ab-tickets", "SKILL.md"), Outcome::Merged);
+    assert_eq!(
+        fx.read(tickets).unwrap(),
+        body(&[(2, "line 2 NEW"), (10, "line 10 LOCAL")])
+    );
+    assert!(
+        fx.check(&new_dist).ok,
+        "{:?}",
+        fx.check(&new_dist).violations
+    );
+
+    // A 1.x copy that `ab init` kept without a baseline: conflicted, never rewritten.
+    let fx = Fx::new();
+    let legacy = "---\nname: tickets\n---\n\n# /tickets\n";
+    fx.write(tickets, legacy);
+    crate::skills::install_skills(&fx.tree(), &new_dist, false).unwrap();
+    assert_eq!(
+        pending_upgrade(&fx.tree(), &new_dist).unwrap(),
+        vec![drift("ab-tickets", DriftKind::NoBaseline)]
+    );
+    let r = fx.up(&new_dist);
+    assert_eq!(
+        outcome_of(&r, "ab-tickets", "SKILL.md"),
+        Outcome::Conflicted
+    );
+    assert_eq!(fx.read(tickets).unwrap(), legacy);
 }
 
 #[test]

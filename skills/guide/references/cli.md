@@ -49,9 +49,9 @@ ab restart --cancel                 # drop a pending restart request
   - **Agent mode** (a coding-agent harness, an Autobuild turn's `AB_TURN_ID` / `AB_ROLE` / `AB_ACTOR` / `AB_BUILD`, stdin or stdout not a terminal, `--no-agent`, `--json` or `--validate`): it stops there, so the calling agent drives the setup.
   - **Interactive mode** (a human terminal): unless the report is already `healthy`, it launches a setup agent in `claude`, `codex` or `agy` (the configured `[director].runner` first, when installed) seeded with the report and this guide, and waits for it; with none on `PATH` it prints the next steps.
   - It exits `0` once that mechanical phase succeeds, whatever the report says; `--json` adds `config_error` (when the config did not load) and `guide` (the paths to read next).
-  - `--json` always carries `layout` (the post-init resolution, the same object as `ab --json doctor`'s `layout`: `kind`, `basis`, `primary`, `skills_dir`, `guide`, `local`, `candidates`) and `repair` (`true` when init found an existing setup rather than a fresh checkout).
+  - `--json` always carries `layout` (the post-init resolution, the same object as `ab --json doctor`'s `layout`: `kind`, `basis`, `primary`, `skills_dir`, `guide`, `tickets`, `local`, `candidates`) and `repair` (`true` when init found an existing setup rather than a fresh checkout).
   - `--overwrite-skills` resets only the selected setup's skills (`.autobuild/skills/ab-*` personal, `.agents/skills/ab-*` shared); shared also replaces non-symlink `.claude/skills/ab-*` entries.
-- `ab doctor` text starts with a `layout:` block naming the selected setup and its `primary`, `local`, `skills` and `guide` paths (or both primaries on a conflict, when every `skills.*` check is `skipped`).
+- `ab doctor` text starts with a `layout:` block naming the selected setup and its `primary`, `local`, `skills`, `guide` and `tickets` paths (or both primaries on a conflict, when every `skills.*` check is `skipped`).
   Its `skills.*` checks inspect only the selected tree; `skills.claude_links` applies to shared setups only.
   In a personal setup `git.state_ignored` is an `error` when any personal file is tracked or not ignored.
 - `ab init --validate` is a deprecated alias that runs `ab init` in agent mode, then exits `1` when the report has an `error`.
@@ -116,10 +116,10 @@ An external agent may only inbox or wait on itself, and only it or `user` may `-
 ## Tickets
 
 ```sh
-ab ticket create "<title>" --body "<spec>" --status triage
-ab ticket create "<title>" --body "<spec>" --priority high --label <label> --blocked-by <id>
+ab ticket create "<title>" --body "<body>" --status triage
+ab ticket create "<title>" --body "<body>" --priority high --label <label> --blocked-by <id>
 ab ticket create "<title>" --body "<criteria>" --kind node
-ab ticket create "<title>" --body "<spec>" --parent <id>
+ab ticket create "<title>" --body "<body>" --parent <id>
 ab ticket list --status ready
 ab ticket list --all
 ab ticket search "<terms>" --status triage --limit 10
@@ -135,7 +135,7 @@ ab ticket validate
 - Priorities: `urgent`, `high`, `normal`, `low`.
 - `create` takes repeatable `--label` and `--assignee`; `update` replaces the whole set with comma-separated `--labels` and `--assignees`.
 - `ticket search` covers every status unless `--status` is given. Query syntax depends on the ticket source: local search matches every term against id, title, body and labels, while GitHub uses its issue search (labels need `label:<name>`).
-- `--body` is the body text itself, not a file path. To read a file, use `--body-file spec.md`. To read stdin, use `--body -` or `--body-file -`, e.g. `printf '%s\n' "<spec>" | ab ticket create "<title>" --body -`. A literal body of `-` therefore needs `--body-file`.
+- `--body` is the body text itself, not a file path. To read a file, use `--body-file body.md`. To read stdin, use `--body -` or `--body-file -`, e.g. `printf '%s\n' "<body>" | ab ticket create "<title>" --body -`. A literal body of `-` therefore needs `--body-file`.
 
 ### Export and Import
 

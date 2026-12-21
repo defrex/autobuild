@@ -5399,8 +5399,8 @@ fn init_warns_on_leftover_1x_skills_without_deleting_or_breaking_json() {
     .unwrap();
     fs::create_dir_all(&claude_skills).unwrap();
     create_test_dir_symlink(
-        Path::new("../../.agents/skills/ab-tickets"),
-        &claude_skills.join("ab-tickets"),
+        Path::new("../../.agents/skills/ab-spec"),
+        &claude_skills.join("ab-spec"),
     );
 
     // JSON mode: valid JSON on stdout, all 4 leftover paths reported, nothing deleted.
@@ -5426,7 +5426,7 @@ fn init_warns_on_leftover_1x_skills_without_deleting_or_breaking_json() {
             ".agents/skills/.ab-pristine/ab-plan",
             ".agents/skills/ab-operate",
             ".agents/skills/ab-plan",
-            ".claude/skills/ab-tickets",
+            ".claude/skills/ab-spec",
         ])
     );
     let warnings = parsed["warnings"].as_array().unwrap();
@@ -5436,14 +5436,14 @@ fn init_warns_on_leftover_1x_skills_without_deleting_or_breaking_json() {
             s.contains(".agents/skills/.ab-pristine")
                 && s.contains(".agents/skills/ab-operate")
                 && s.contains(".agents/skills/ab-plan")
-                && s.contains(".claude/skills/ab-tickets")
+                && s.contains(".claude/skills/ab-spec")
         }),
         "expected descriptive legacy warning, got: {warnings:?}"
     );
     assert!(agents_skills.join(".ab-pristine").exists());
     assert!(agents_skills.join("ab-plan").join("SKILL.md").exists());
     assert!(agents_skills.join("ab-operate").join("SKILL.md").exists());
-    assert!(fs::symlink_metadata(claude_skills.join("ab-tickets")).is_ok());
+    assert!(fs::symlink_metadata(claude_skills.join("ab-spec")).is_ok());
     assert!(
         agents_skills
             .join("verify-acceptance")
@@ -5462,13 +5462,13 @@ fn init_warns_on_leftover_1x_skills_without_deleting_or_breaking_json() {
     assert!(stderr.contains(".agents/skills/.ab-pristine"));
     assert!(stderr.contains(".agents/skills/ab-plan"));
     assert!(stderr.contains(".agents/skills/ab-operate"));
-    assert!(stderr.contains(".claude/skills/ab-tickets"));
+    assert!(stderr.contains(".claude/skills/ab-spec"));
     assert!(!stderr.contains("verify-acceptance"));
 
     assert!(agents_skills.join(".ab-pristine").exists());
     assert!(agents_skills.join("ab-plan").join("SKILL.md").exists());
     assert!(agents_skills.join("ab-operate").join("SKILL.md").exists());
-    assert!(fs::symlink_metadata(claude_skills.join("ab-tickets")).is_ok());
+    assert!(fs::symlink_metadata(claude_skills.join("ab-spec")).is_ok());
 }
 
 #[test]
