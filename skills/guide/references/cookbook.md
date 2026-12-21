@@ -143,7 +143,7 @@ ab ticket create "<title>" --body "<what was observed, where, and why it is out 
 ```
 
 ```markdown
-- **Ticket standard.**
+- **Enforce the ticket standard.**
   Apply the ticket standard in `ab-tickets`'s `## Repository Customizations` before you start or plan a ticket.
   If something is missing, post what is missing and move it back with `ab ticket update <id> --status triage`.
 ```
