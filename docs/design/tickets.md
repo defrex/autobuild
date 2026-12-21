@@ -12,7 +12,7 @@ Every ticket in Autobuild — whether stored locally in `.autobuild/board.db` (`
 |---|---|---|
 | `id` | `string` | Source-assigned canonical ID (e.g. `T-1` for `local`, `#42` for `github`, `ENG-42` for `linear`). Adapters normalize user inputs (e.g. `42`, `#42`, `gh#42` → `#42`; `42`, `eng-42` → `ENG-42`). |
 | `title` | `string` | Short human-readable summary. |
-| `body` | `string` | Markdown spec (context, requirements, acceptance criteria, out of scope). |
+| `body` | `string` | Free-form Markdown description (goal/context, scope/non-goals, concrete acceptance criteria / definition of done; software specifications are a common specialization — see `ab-tickets` and [ADR 026](../decisions/026-ticket-authoring-and-external-skill-discovery.md)). |
 | `status` | `enum` | One of `triage`, `icebox`, `ready`, `in_progress`, `done`, `closed`. |
 | `target_branch` | `string` | Target Git branch (defaults to repository `base_branch` when not overridden by the source/ticket). |
 | `labels` | `string[]` | Ordinary user-visible labels (excludes adapter-internal managed labels such as state/priority/kind markers). |
@@ -21,7 +21,7 @@ Every ticket in Autobuild — whether stored locally in `.autobuild/board.db` (`
 | `blocked_by` | `string[]` | Canonical IDs of prerequisite tickets blocking this ticket. |
 | `blockers_resolved` | `bool` | `true` when every entry in `blocked_by` is resolved (`done`), `false` otherwise. |
 | `unresolved_blockers` | `string[]` | Subset of `blocked_by` not yet resolved (may include foreign/cross-repo IDs on adapters that support them). |
-| `kind` | `enum` | `work` (default — individual deliverable ticket) or `node` (integration-branch parent ticket). |
+| `kind` | `enum` | `work` (default — individual deliverable ticket) or `node` (composite parent ticket decomposing into children; in software builds, realized as an integration-branch parent). |
 | `parent_id` | `string \| null` | Optional canonical ID of the `node` ticket this ticket targets for integration. |
 | `external_url` | `string \| null` | Optional canonical web URL for external tracker tickets (e.g. GitHub issue HTML URL, Linear issue URL). |
 | `created_at` | `string` (RFC 3339) | Creation timestamp. |
@@ -31,10 +31,14 @@ Every ticket in Autobuild — whether stored locally in `.autobuild/board.db` (`
 
 - **`triage`**: Newly filed or reopened work awaiting grooming by the User / Director.
 - **`icebox`**: Explicitly parked or deferred ideas kept out of active `triage` and `ready` queues until intentionally revived. `icebox` tickets do not inflate `triage`, `queued`, or `open` active-pipeline counts, and never trigger `#intake` Director wakes.
-- **`ready`**: Groomed, buildable spec eligible for intake and dispatch (subject to `ready_labels`, `ready_assignee`, and resolved blockers).
+- **`ready`**: Groomed, actionable ticket eligible for intake and dispatch (subject to `ready_labels`, `ready_assignee`, and resolved blockers).
 - **`in_progress`**: Claimed by an active Build (`ab build start` transitions `ready` → `in_progress`; `ab build abort` resets `in_progress` → `ready`).
 - **`done`**: Delivered and merged (`ab merge approve` transitions the linked ticket → `done`). Resolves downstream blockers.
 - **`closed`**: Cancelled, duplicate, or not planned. Never eligible for dispatch and never resolves a blocker.
+
+### Ticket Authoring Guidance (`ab-tickets`)
+
+Core treats `body` as opaque Markdown and never enforces domain-specific sections. Universal ticket-authoring guidance — goal and context, scope and non-goals, concrete independently verifiable acceptance criteria, metadata and linking discipline (`--blocked-by`, `kind = "node"`, `--parent`, `[<id>](ticket:<id>)`, `triage`/`icebox`/`ready`), and software specifications as a specialization — ships in the distributed non-role skill `ab-tickets` ([ADR 026](../decisions/026-ticket-authoring-and-external-skill-discovery.md)). Repositories encode their own ticket standards in `ab-tickets`'s `## Repository Customizations` section so both internal Autobuild roles and external coding agents follow the same rules.
 
 ### Auto-Applied Creation Labels (`create_labels`)
 

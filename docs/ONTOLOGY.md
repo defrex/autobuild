@@ -36,7 +36,7 @@ The per-build owner responsible for driving one ticket from claim to ready-to-me
   - Keeping the **Build** record's status, stage, and summary accurate so dashboards reflect reality.
   - Scheduling self-wakes (timers) when waiting on long-running work or external conditions.
   - Requesting merge clearance from the `director` once all quality gates pass, and coordinating rebases if the target branch moves.
-  - Escalating to the `director` when blocked on cross-build issues, spec ambiguity, or budget limits.
+  - Escalating to the `director` when blocked on cross-build issues, ticket ambiguity, or budget limits.
 - **Does not:** Merge into the target branch unilaterally without `director` authorization; self-certify code quality or verification.
 
 ### Specialists
@@ -44,8 +44,8 @@ Ephemeral, task-focused agents spawned by a Build Lead inside a build's worktree
 
 | Role | Handle | Responsibility | Key Output |
 |---|---|---|---|
-| **Planner** | `planner` | Explores the codebase and ticket spec; writes a concrete implementation and test plan. | Plan posted to build thread/artifact |
-| **Plan Reviewer** | `plan-reviewer` | Adversarially reviews the plan against the spec, architecture docs, and edge cases before code is written. | Approval or actionable findings |
+| **Planner** | `planner` | Explores the codebase and ticket; writes a concrete implementation and test plan. | Plan posted to build thread/artifact |
+| **Plan Reviewer** | `plan-reviewer` | Adversarially reviews the plan against the ticket, architecture docs, and edge cases before code is written. | Approval or actionable findings |
 | **Coder** | `coder` | Writes code and automated tests in the build worktree; runs `ab verify` to validate changes. | Commits on build branch + passing Verify Receipt |
 | **Code Reviewer** | `code-reviewer` | Independently reviews the diff and Verify Receipt for correctness, scope discipline, and regressions. | Approval or actionable findings |
 | **Acceptance Tester** | `tester` | **First-class primary role.** Exercises the built change end-to-end against the ticket's user-facing acceptance criteria and edge cases, independent of unit tests. | Acceptance report with concrete evidence (pass/fail) |
@@ -68,7 +68,7 @@ Declarative, repository-defined roles configured in `autobuild.toml` or `.autobu
 | **Board** | The durable local-first messaging and coordination store for a repository. Holds channels, messages, builds, leases, receipts, wakes, and transcripts. |
 | **Channel** | A named, append-only message stream. Standard repo-wide channels include `#general` (user ↔ `director`), `#intake` (ticket events), `#merges` (merge queue coordination), and `#escalations`. Each build gets its own `#build-<slug>` channel. Repositories may also declare custom channels (`[channels.<name>]`) with at most one optional auto-`responder` role ([ADR 024](decisions/024-custom-channels-roles-and-schedules.md)). |
 | **Thread** | A scoped sub-conversation under a message in a channel (e.g., a plan-review round, a code-review discussion, or an acceptance investigation). |
-| **Ticket** | A unit of work tracked in the repository's ticket source (e.g., GitHub Issues, local files, Linear — adapter-defined). |
+| **Ticket** | A domain-neutral unit of work tracked in the repository's ticket source (e.g., GitHub Issues, local SQLite, Linear — adapter-defined) with a goal, context, scope, and concrete acceptance criteria. Software specifications are a common specialization; universal authoring guidance ships in the `ab-tickets` skill ([ADR 026](decisions/026-ticket-authoring-and-external-skill-discovery.md)). |
 | **Build** | One active attempt to deliver a Ticket onto a target branch. A Build combines a structured **Build record** (`status`, `stage`, `summary`, `ticket`, `target_branch`, `branch`, `pr`, `verify_sha`, `verify_status`, `blocked_reason`, `budget`), a Git branch + worktree, a `#build-<slug>` channel, and a Build Lead. Structured fields on the Build record power ticket-centric UIs directly without event-sourced reducers. |
 | **Integration Branch** | A parent Build whose Git branch serves as the `target_branch` for one or more related child Builds, collecting their landed changes before verifying and merging the combined effort onto the repository's base branch. |
 | **Optimization Branch** | *(Planned)* A specialized Build branch running iterative benchmark/metric-driven improvement loops against a target branch before landing. |

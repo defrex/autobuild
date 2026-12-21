@@ -5,6 +5,7 @@ Product: Let a developer use Autobuild before asking a team to adopt it.
 - **Status:** Decided
 - **Date:** 2026-12-12
 - **Amends:** [ADR 022](022-agent-driven-init-and-doctor.md) (first run and setup destinations) and [ADR 017](017-skill-upgrades.md) (personal upgrades).
+- **Amended:** 2026-12-21 by [ADR 026](026-ticket-authoring-and-external-skill-discovery.md) (user-chosen external-agent discovery for non-role skills via `ab skills install --user` or `--local`).
 
 ## Context
 
