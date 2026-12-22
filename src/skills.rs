@@ -1218,6 +1218,24 @@ mod tests {
         assert!(canonical.contains("strictly for non-obvious, high-signal information"));
         assert!(canonical.contains("Default to empty / omit `FYI` entirely"));
         assert!(!canonical.contains("<notable landed merge, bottleneck, or milestone shift>"));
+        assert!(canonical.contains("RECENTLY SHIPPED"));
+        assert!(canonical.contains(
+            "RECENTLY SHIPPED\n- [MM-DD HH:MMZ](time:YYYY-MM-DDTHH:MMZ) [<id>: <short title>](ticket:<id>)"
+        ));
+        assert!(canonical.contains("within the last 24 hours"));
+        assert!(canonical.contains("newest-first"));
+        assert!(canonical.contains("ab/<parent>"));
+        assert!(canonical.contains("Omit the `RECENTLY SHIPPED` section entirely"));
+        assert!(
+            canonical.contains(
+                "only when `NEEDS YOUR INPUT`, `FYI`, and `RECENTLY SHIPPED` are all empty"
+            )
+        );
+        assert!(canonical.contains("routine landed changes go in `RECENTLY SHIPPED`, not `FYI`"));
+        assert!(
+            !canonical
+                .contains("neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items")
+        );
 
         for repo_specific in ["main-v2", "autobuild-v2", "cargo test", "cargo clippy"] {
             assert!(

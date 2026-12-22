@@ -48,7 +48,7 @@ The exceptions are the files you own in it: `.autobuild/local.toml` and, in a pe
 | `#<name>` | A declarative custom channel (`[channels.<name>]`), answered by its `responder` (`director` or a reactive custom role) when one is set. |
 
 - A **wake** is a durable trigger that starts an agent turn: an `@mention`, a message in a watched channel, a specialist completion, a ticket event, a timer or a health check.
-- The **Briefing** (`ab briefing show` / `ab briefing set`) has a `NEEDS YOUR INPUT` section for decisions the user owes and an optional `FYI` section for high-signal news.
+- The **Briefing** (`ab briefing show` / `ab briefing set`) has a `NEEDS YOUR INPUT` section for decisions the user owes an optional `FYI` section for high-signal news, and an optional `RECENTLY SHIPPED` section: a rolling 24-hour, newest-first changelog of changes landed on the base branch.
 - Watch the Board with `ab tail [<channel>]`, `ab inbox`, `ab status`, or the terminal UI under `ab up`.
 - `ab wait --for <actor>` blocks until a wake or unread message arrives for that actor; an external agent can omit `--for` to wait for its own mentions.
 
