@@ -1500,8 +1500,10 @@ fn populate_ticket_links(
         None,
     )?;
 
-    // A Briefing FYI stamped with a `time:` link, rendered in the Board's display zone.
+    // A Briefing FYI and a RECENTLY SHIPPED bullet stamped with `time:` links, rendered in the
+    // Board's display zone.
     let held = now - ChronoDuration::minutes(47);
+    let shipped = now - ChronoDuration::hours(3);
     board.set_pinned_summary(
         "general",
         &format!(
@@ -1521,7 +1523,10 @@ fn populate_ticket_links(
              [T-1](ticket:T-1)\n\
              ```\n\
              - All **8/8** worker slots are currently saturated; triage backlog has 2 items waiting for grooming.\n\
-             - Median `ab verify` duration across the last 4 runs is `14.2s` with zero flaky failures.",
+             - Median `ab verify` duration across the last 4 runs is `14.2s` with zero flaky failures.\n\
+             \n\
+             RECENTLY SHIPPED\n\
+             - [{shipped_label}](time:{shipped_at}) [{done_id}: {done_title}](ticket:{done_id}) — every outbound webhook delivery attempt is now persisted for retry audits.",
             t103_link = link(t103),
             t100_id = t100.id,
             t100_title = t100.title,
@@ -1531,6 +1536,10 @@ fn populate_ticket_links(
             held_label = held.format("%m-%d %H:%MZ"),
             held_at = held.format("%Y-%m-%dT%H:%MZ"),
             done_link = link(&t_done),
+            shipped_label = shipped.format("%m-%d %H:%MZ"),
+            shipped_at = shipped.format("%Y-%m-%dT%H:%MZ"),
+            done_id = t_done.id,
+            done_title = t_done.title,
         ),
     )?;
     board.post_message(
@@ -2862,6 +2871,7 @@ mod tests {
             "{briefing}"
         );
         assert!(briefing.contains("](time:"), "{briefing}");
+        assert!(briefing.contains("\n\nRECENTLY SHIPPED\n- ["), "{briefing}");
         let ready = &ready_tickets[0];
         assert!(ready.body.contains(&done_link), "{}", ready.body);
         assert!(

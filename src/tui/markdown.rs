@@ -383,6 +383,7 @@ enum BriefingSection {
     Preamble,
     Needs,
     Fyi,
+    Shipped,
 }
 
 /// The section a briefing line starts when it is a marker line (see
@@ -392,6 +393,7 @@ fn briefing_marker(line: &str) -> Option<BriefingSection> {
     match marker(line)? {
         BriefingMarker::NeedsInput => Some(BriefingSection::Needs),
         BriefingMarker::Fyi => Some(BriefingSection::Fyi),
+        BriefingMarker::Shipped => Some(BriefingSection::Shipped),
     }
 }
 
@@ -544,8 +546,8 @@ fn briefing_cuts(text: &str, lines: &[Range<usize>]) -> Vec<usize> {
 
 /// Renders the Director's `#general` briefing: CommonMark block context is kept across the
 /// whole text, which is split into sections at marker lines whose cut keeps every section
-/// parsing as in the full document (see [`briefing_cuts`]). Marker lines render as Red (`NEEDS…`) or Cyan
-/// (`FYI…`) bold headings, and each section body as indented Markdown (White with Yellow
+/// parsing as in the full document (see [`briefing_cuts`]). Marker lines render as Red (`NEEDS…`),
+/// Cyan (`FYI…`), or Green (`RECENTLY SHIPPED…`) bold headings, and each section body as indented Markdown (White with Yellow
 /// ordered-list markers under `NEEDS`, Gray elsewhere), pre-wrapped to `width`.
 pub(crate) fn render_briefing_linked(text: &str, width: usize, tz: Tz) -> LinkedLines {
     if text.trim().is_empty() {
@@ -556,7 +558,7 @@ pub(crate) fn render_briefing_linked(text: &str, width: usize, tz: Tz) -> Linked
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "The Director maintains this briefing with open questions and FYIs.",
+                "The Director maintains this briefing with open questions, FYIs, and recently shipped changes.",
                 Style::default().fg(Color::DarkGray),
             )),
         ]);
@@ -615,10 +617,10 @@ fn render_briefing_section(
         if blank_before && !out.lines.is_empty() {
             out.push_line(Line::from(""));
         }
-        let color = if section == BriefingSection::Needs {
-            Color::Red
-        } else {
-            Color::Cyan
+        let color = match section {
+            BriefingSection::Needs => Color::Red,
+            BriefingSection::Shipped => Color::Green,
+            BriefingSection::Preamble | BriefingSection::Fyi => Color::Cyan,
         };
         let (spans, targets) = render_inline_markdown_linked(
             text[lines[h].clone()].trim(),
@@ -4014,6 +4016,10 @@ mod tests {
             "10. x\n\n    FYI\n\n    [T-1](ticket:T-1)",
             "FYI\n<foo>\n[T-1](ticket:T-1)",
             "NEEDS INPUT\n1. [x]\nFYI\n- y\n\n[x]: ticket:T-1",
+            "FYI\n- a\n\nRECENTLY SHIPPED\n- [T-7: Fix](ticket:T-7) — done",
+            "NEEDS YOUR INPUT\n1. x\n\nSHIPPED: [long\nlabel](ticket:T-42) tail",
+            "RECENTLY SHIPPED\n    [T-42](ticket:T-42)\n",
+            "FYI\n```\nRECENTLY SHIPPED [T-1](ticket:T-1)\n```\nSHIPPED\n- [T-2](ticket:T-2)",
         ];
         for input in corpus {
             let full = render_markdown_linked(input, "", 80, MarkdownOptions::default());
@@ -4090,6 +4096,77 @@ mod tests {
     }
 
     #[test]
+    fn briefing_shipped_section_renders_green_heading_gray_body_and_links() {
+        let out = render_briefing_linked(
+            "FYI\n- a\n\nRECENTLY SHIPPED\n- [12-09 16:01Z](time:2026-12-09T16:01Z) [T-7: Fix login](ticket:T-7) — shipped it\n1. ordered",
+            120,
+            Tz::Asia__Kolkata,
+        );
+        assert_eq!(
+            lines_text(&out.lines),
+            vec![
+                "FYI",
+                "  • a",
+                "",
+                "RECENTLY SHIPPED",
+                "  • 12-09 21:31 T-7: Fix login — shipped it",
+                "  1. ordered",
+            ]
+        );
+        assert!(has_heading(&out, Color::Green));
+        assert!(has_heading(&out, Color::Cyan));
+        let heading = style_at(&out.lines[3], 0).unwrap();
+        assert_eq!(heading.fg, Some(Color::Green));
+        assert!(heading.add_modifier.contains(Modifier::BOLD));
+
+        let bullet = &out.lines[4];
+        assert_eq!(style_at(bullet, 2).unwrap().fg, Some(Color::DarkGray));
+        let tail = line_text(bullet).find("— shipped").unwrap();
+        let tail_col = line_text(bullet)[..tail].chars().count();
+        assert_eq!(style_at(bullet, tail_col).unwrap().fg, Some(Color::Gray));
+        let ordered = &out.lines[5];
+        assert_eq!(style_at(ordered, 2).unwrap().fg, Some(Color::DarkGray));
+        assert_eq!(style_at(ordered, 5).unwrap().fg, Some(Color::Gray));
+
+        assert_eq!(out.targets, vec!["T-7"]);
+        assert_segs_match(&out, &[("T-7: Fix login", "T-7")]);
+    }
+
+    #[test]
+    fn briefing_shipped_prose_and_code_never_start_a_section() {
+        let prose = render_briefing_linked("FYI\n- x\nShipped the fix", 80, Tz::UTC);
+        assert!(!has_heading(&prose, Color::Green));
+        assert!(briefing_text(&prose).contains("Shipped the fix"));
+
+        for input in [
+            "FYI\n```\nRECENTLY SHIPPED\n```",
+            "FYI\n~~~\nSHIPPED: RECENTLY SHIPPED\n~~~",
+            "    RECENTLY SHIPPED\n",
+            "NEEDS YOUR INPUT\n1. x\n\n       RECENTLY SHIPPED\n",
+        ] {
+            let out = render_briefing_linked(input, 80, Tz::UTC);
+            assert!(!has_heading(&out, Color::Green), "{input:?}");
+            assert!(
+                briefing_text(&out).contains("│ RECENTLY SHIPPED")
+                    || briefing_text(&out).contains("│ SHIPPED: RECENTLY SHIPPED"),
+                "{input:?}: {}",
+                briefing_text(&out)
+            );
+        }
+
+        let out = render_briefing_linked(
+            "NEEDS YOUR INPUT\n1. x\n\nSHIPPED: [long\nlabel](ticket:T-42) tail",
+            80,
+            Tz::UTC,
+        );
+        assert_eq!(out.targets, vec!["T-42"]);
+        assert!(out.links.iter().all(|s| s.link == 0));
+        assert_segs_match(&out, &[("long", "T-42"), ("label", "T-42")]);
+        assert!(!has_heading(&out, Color::Green));
+        assert!(has_heading(&out, Color::Red));
+    }
+
+    #[test]
     fn briefing_preserves_blank_lines_before_markers_and_placeholder() {
         let tight = render_briefing_linked("NEEDS INPUT\n- a\nFYI\n- b", 80, Tz::UTC);
         assert_eq!(
@@ -4109,7 +4186,7 @@ mod tests {
                 vec![
                     "Nothing needs your input.",
                     "",
-                    "The Director maintains this briefing with open questions and FYIs.",
+                    "The Director maintains this briefing with open questions, FYIs, and recently shipped changes.",
                 ]
             );
             assert!(out.links.is_empty());

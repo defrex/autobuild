@@ -2236,7 +2236,7 @@ pub fn compose_specialist_prompt_config(
     ))
 }
 
-const EMPTY_BRIEFING_PLACEHOLDER: &str = "(empty — leave empty during normal build progress; run `ab briefing set` only when user input is needed or a non-obvious, high-signal FYI arises)";
+const EMPTY_BRIEFING_PLACEHOLDER: &str = "(empty — leave empty during normal build progress; run `ab briefing set` only when user input is needed, a non-obvious, high-signal FYI arises, or a change ships to the base branch)";
 const BRIEFING_TRUNCATION_NOTICE: &str = "\n\n[... briefing truncated to fit prompt budget; run `ab briefing show` to inspect full briefing ...]";
 
 fn format_bounded_briefing(current_briefing: Option<&str>, max_bytes: usize) -> String {
@@ -2473,7 +2473,7 @@ pub fn compose_reactive_director_prompt_with(
     let timers_section = format_pending_timers_section(pending_timers);
 
     Ok(format!(
-        "{skill}\n\n---\n\n{setup_section}\n\n{display_timezone_section}## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}{timers_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`, `ab timer cancel`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged. {TICKET_LINK_REMINDER}\n"
+        "{skill}\n\n---\n\n{setup_section}\n\n{display_timezone_section}## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}{timers_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`, `ab timer cancel`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` for `NEEDS YOUR INPUT` items, non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats), and a rolling 24-hour `RECENTLY SHIPPED` bullet-point changelog (newest first, one `time:`-prefixed bullet per change landed on the base branch, with a ticket link when ticket-backed; drop bullets older than 24 hours). Do NOT repeat basic ongoing build status (active builds, stages, or turn counts) in `FYI`, and put routine landed changes in `RECENTLY SHIPPED`, not `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` only when `NEEDS YOUR INPUT`, `FYI`, and `RECENTLY SHIPPED` are all empty. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged. {TICKET_LINK_REMINDER}\n"
     ))
 }
 
@@ -4071,6 +4071,14 @@ mod tests {
             assert!(prompt.contains("omit `FYI` by default when builds are progressing normally"));
             assert!(prompt.contains("ab briefing set --clear"));
             assert!(prompt.contains("do not rewrite the Briefing if its content is unchanged"));
+            assert!(prompt.contains("RECENTLY SHIPPED"));
+            assert!(prompt.contains("rolling 24-hour `RECENTLY SHIPPED` bullet-point changelog"));
+            assert!(prompt.contains("drop bullets older than 24 hours"));
+            assert!(prompt.contains(
+                "only when `NEEDS YOUR INPUT`, `FYI`, and `RECENTLY SHIPPED` are all empty"
+            ));
+            assert!(!prompt.contains("routine merges"));
+            assert!(!prompt.contains("neither open `NEEDS YOUR INPUT` items nor"));
         }
 
         // Tiny max_bytes truncates placeholder cleanly on UTF-8 boundary (contains multi-byte `—`).
