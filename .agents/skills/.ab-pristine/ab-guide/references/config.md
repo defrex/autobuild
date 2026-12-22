@@ -163,7 +163,7 @@ commands = [
 ## `[roles.*]`
 
 Valid role keys are `default`, `director`, `lead`, `planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester` and `reconciler`.
-Any other key (including `guide`) is warned as an unknown role and ignored.
+Any other key (including `guide` and `tickets`) is warned as an unknown role and ignored.
 
 ```toml
 [roles.default]

@@ -31,12 +31,12 @@ Never copy them into a 2.0 repository.
    - Check scripts for `AB_CONTEXT_DIR`, which 2.0 no longer sets; `AB_BUILD` still works.
 6. **Rewrite `autobuild.toml`** (and `.autobuild/local.toml`) with the 2.0 schema (see "Config Mapping" below and `config.md`).
    Replace the file rather than patching it key by key.
-   Re-run `ab doctor` after each fix: it lists every remaining 1.x key, leftover 1.x skill, 1.x `ab-guide`, `.autobuild/tickets/` directory and legacy GitHub label in one pass, plus missing runner CLIs, adapter problems and Git leftovers, with hints and ready-to-run commands.
+   Re-run `ab doctor` after each fix: it lists every remaining 1.x key, leftover 1.x skill, 1.x `ab-guide` or `ab-tickets`, `.autobuild/tickets/` directory and legacy GitHub label in one pass, plus missing runner CLIs, adapter problems and Git leftovers, with hints and ready-to-run commands.
    Re-run `ab init` once the config loads, so the `.claude/skills` links follow the configured runners.
 7. **Move secrets out of `.env`.**
    2.0 does not load `.env`: export the tokens your adapters and hooks need (such as `GITHUB_TOKEN` or `LINEAR_API_KEY`) in your shell or a direnv `.envrc`.
    `ab doctor` flags (`runners.dotenv`) a `.env` token the environment lacks.
-8. **Migrate the skills** (see "Skills" below), including `ab-guide` in both `.agents/skills/` and `.claude/skills/`.
+8. **Migrate the skills** (see "Skills" below), including `ab-guide` and `ab-tickets` in both `.agents/skills/` and `.claude/skills/`.
 9. **Migrate the tickets** (see "Tickets" below).
 10. **Set up the forge** if you land through pull requests (see "Forge" below).
 11. **Clean `.ab/` carefully.**
@@ -119,7 +119,7 @@ ready_labels = ["groomed"]
 
 ## Skills
 
-2.0 installs eight role skills plus `ab-guide`, and 1.x skill names do not carry over.
+2.0 installs eight role skills plus `ab-guide` and `ab-tickets`, and other 1.x skill names do not carry over.
 
 | 1.x skill | 2.0 home for its local policy |
 |---|---|
@@ -130,7 +130,8 @@ ready_labels = ["groomed"]
 | `ab-code-review` | `ab-code-reviewer` |
 | `ab-reconcile` | `ab-reconciler` |
 | `ab-finalize` | `ab-coder` or `ab-lead` |
-| `ab-spec`, `ab-tickets` | `ab-director` and `ab-planner` |
+| `ab-spec` | `ab-tickets` (its `## Repository Customizations`), `ab-director` and `ab-planner` |
+| `ab-tickets` | Replaced by the 2.0 `ab-tickets` (see below) |
 | `ab-harvest`, `ab-harvest-review`, `ab-propose`, `ab-judge` | Dropped; see "Out-of-Scope Observations" in `cookbook.md` |
 | `ab-guide` | Replaced by the 2.0 `ab-guide` (see below) |
 | A custom acceptance skill | `ab-tester` |
@@ -164,6 +165,19 @@ A guide whose `SKILL.md` matches the 2.0 one apart from your `## Repository Cust
   `ab init` and `ab skills upgrade` install the 2.0 guide under `.agents/skills/ab-guide/` but preserve the Claude directory, warning `preserved existing non-symlink .claude/skills/ab-guide`.
   Move any repository policy from it into `## Repository Customizations` in `.agents/skills/ab-guide/SKILL.md`, delete `.claude/skills/ab-guide`, and run `ab init` again so the link is created.
   `ab init --overwrite-skills` also replaces it with the link, but only after you have saved its policy.
+
+### Replace a 1.x `ab-tickets`
+
+`ab-tickets` also exists in both versions, so `ab init` never reports it as a leftover; `ab doctor` does (`skills.ab_tickets_1x`).
+It recognizes the 1.x `# /tickets` heading, or a 1.x-only command or path (`ab ticket move`, `ab ticket states`, `ab answer`, `.autobuild/tickets/`) above the `## Repository Customizations` section.
+Check **both** discovery roots, `.agents/skills/ab-tickets` and `.claude/skills/ab-tickets`, and treat what you find as for `ab-guide` above.
+
+- **An unmodified 1.x baseline in `.agents/skills/.ab-pristine/ab-tickets/`** is replaced by the 2.0 skill on `ab skills upgrade` (`adopted`).
+- **A 1.x `SKILL.md` with no 2.0 baseline** comes up as `ab-tickets` drift and as `conflicted` in `ab skills upgrade`.
+  Take the 2.0 text, and move the repository's ticket policy into its `## Repository Customizations`, rewritten for `ab ticket create`, `ab ticket update`, `ab ticket block` and `--status` (2.0 has no ticket state directories).
+- **A Claude-only `.claude/skills/ab-tickets/`** is preserved with a warning; move its policy, delete it, and run `ab init` again so the link is created.
+
+`ab init --overwrite-skills` replaces every vendored skill at once, so save every skill's local edits first.
 
 ## Tickets
 

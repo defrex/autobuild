@@ -16,7 +16,7 @@ Exit cleanly once you have taken the next step(s).
 1. **Plan & Plan Review:**
    - Update build stage (`ab build update --stage planning --summary "Drafting implementation plan"`).
    - Spawn `planner` (`ab spawn planner --prompt "..."`).
-   - Once `planner` posts a plan, spawn `plan-reviewer` to review it against the ticket spec and repo docs.
+   - Once `planner` posts a plan, spawn `plan-reviewer` to review it against the ticket and repo docs.
    - Route blocking findings back to `planner` until `plan-reviewer` approves.
 2. **Code & Verify:**
    - Update stage to `coding`.
@@ -233,7 +233,7 @@ When their request needs a Director or user decision, escalate it as usual.
   If you are churning without progress — repeated `ab verify`, review, or acceptance failures on the same problem with no new commits or findings, or waking only on your own timers with nothing new to act on — stop spending turns.
   Escalate to `@director` in `#escalations` with what is looping and what you need, instead of spawning another retry or re-arming the timer.
   The Director also gets a review notice every few turns and may nudge or abort the build.
-- **Resolve local ambiguity inside the build:** Resolve reversible spec gaps, unstated architectural details, and trade-offs from the repository's docs and established principles.
+- **Resolve local ambiguity inside the build:** Resolve reversible gaps in the ticket, unstated architectural details, and trade-offs from the repository's docs and established principles.
   Instruct `planner` or `coder` to choose the simplest reversible option and document the assumption rather than pausing to ask.
 - **Escalate only when genuinely blocked, with a recommendation:** Post to `#escalations` mentioning `@director` for cross-build issues, a broken target branch, repeated review or verify deadlock, budget limits, or a high-stakes/irreversible fork that established principles do not settle.
   Whenever you escalate a decision to `@director`, always state your recommended option and why, the realistic alternatives, and whether the choice is reversible — never pass a bare question up the chain.

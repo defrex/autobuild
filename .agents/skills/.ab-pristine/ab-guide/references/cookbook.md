@@ -129,17 +129,23 @@ ab ticket create "<title>" --body "<what was observed, where, and why it is out 
   After `gh pr create`, run `ab build update --pr <url>`, then wait for CI with `gh pr checks <url> --watch` and fix any failure before reporting.
 ```
 
-## Spec Standard Enforcement and Grooming
+## Ticket Standard Enforcement and Grooming
 
-- **1.x feature:** the `ab-spec` skill and automatic bouncing of under-specified tickets.
-- **2.0 approach:** A checklist the Director applies before dispatch and the planner applies before planning.
+- **1.x feature:** the `ab-spec` and `ab-tickets` skills and automatic bouncing of under-specified tickets.
+- **2.0 approach:** The `ab-tickets` skill says what every ticket needs; a repository's own standard goes in its customizations.
+  The Director applies that standard before dispatch and the planner before planning.
   A ticket that fails goes back to `triage` with a note saying what is missing.
-- **Where:** `ab-director` and `ab-planner` customizations.
+- **Where:** the standard in `ab-tickets` customizations; enforcement in `ab-director` and `ab-planner` customizations, which point at it.
 
 ```markdown
-- **Spec standard.**
+- **Ticket standard.**
   A ticket is ready only if it names the hat (product or repository), has testable acceptance criteria, and lists what is out of scope.
-  If one is missing, do not start or plan it: post what is missing and move it back with `ab ticket update <id> --status triage`.
+```
+
+```markdown
+- **Enforce the ticket standard.**
+  Apply the ticket standard in `ab-tickets`'s `## Repository Customizations` before you start or plan a ticket.
+  If something is missing, post what is missing and move it back with `ab ticket update <id> --status triage`.
 ```
 
 ```sh
@@ -293,7 +299,7 @@ ab ticket update <id> --status closed
 
 ## Tuning Autonomy and Escalation Thresholds
 
-- **Default behavior:** `ab-director` uses a four-tier escalation ladder (decide silently → decide & log `FYI` → 10-minute time-boxed check-in → hard block), and `ab-planner` / `ab-lead` resolve reversible spec and architecture details from repository docs and established principles.
+- **Default behavior:** `ab-director` uses a four-tier escalation ladder (decide silently → decide & log `FYI` → 10-minute time-boxed check-in → hard block), and `ab-planner` / `ab-lead` resolve reversible ticket and architecture details from repository docs and established principles.
 - **2.0 approach:** Dial autonomy down (more human oversight, longer or disabled auto-proceed windows, stricter hard-block domains) or up (longer unattended horizons) in skill customizations rather than config flags.
 - **Where:** `ab-director` customizations (and `ab-lead` / `ab-planner` customizations if you want tighter escalation inside builds).
 

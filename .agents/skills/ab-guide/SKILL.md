@@ -10,6 +10,9 @@ Reference material for an agent helping someone configure, operate, customize, o
 This skill describes the system.
 It drives no build stage and changes no files on its own.
 
+If you read this file from a user-level install (`~/.agents/skills/ab-guide/`), also read `.autobuild/skills/ab-guide/SKILL.md` in the current repository when it exists.
+Its `## Repository Customizations` hold that repository's policy and take precedence.
+
 ## When to Use
 
 - Answering how Autobuild works, or why a build did what it did.
@@ -40,8 +43,9 @@ It is never a Board actor and is never spawned: `ab spawn guide`, `[roles.guide]
    Use a fresh temporary directory outside any repository (or `git init` it first), unset every inherited `AB_*` variable, then set `AB_REPO_ROOT` to the scratch directory.
    `ab` refuses to run when an inherited `AB_REPO_ROOT` does not match the current repository.
    See "Scratch Experiments" in `references/system.md` for a copyable recipe.
-7. **An `ab-guide` from 1.x is replaced, not kept.**
+7. **An `ab-guide` or `ab-tickets` from 1.x is replaced, not kept.**
    If an `ab-guide` in `.agents/skills/` or `.claude/skills/` predates 2.0, follow "Replace a 1.x `ab-guide`" in `references/migrate-1x.md`.
+   For a 1.x `ab-tickets`, follow "Replace a 1.x `ab-tickets`" there.
 
 ## References
 
@@ -55,6 +59,8 @@ Read only the file your task needs.
 | `references/cookbook.md` | You want a 1.x feature, or a policy that is not a config key, in 2.0. |
 | `references/custom-runners.md` | You are wiring another agent CLI (Pi, OpenCode, Gemini CLI, a wrapper) in as a runner with `cmd:` / `sh:`. |
 | `references/migrate-1x.md` | You are upgrading a repository from Autobuild 1.x. |
+
+For writing or grooming a ticket, read the sibling `ab-tickets` skill (`Tickets:` under `## Autobuild Setup`).
 
 ## Quick Start
 

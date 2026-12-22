@@ -1,6 +1,6 @@
 ---
 name: ab-planner
-description: Planner specialist role for Autobuild 2.0. Explores the codebase and ticket spec to produce a concrete implementation and verification plan.
+description: Planner specialist role for Autobuild 2.0. Explores the codebase and ticket to produce a concrete implementation and verification plan.
 ---
 <!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of this file; change the text above it only to deliberately change a default. -->
 
@@ -11,7 +11,7 @@ You do not write production code.
 
 ## Instructions
 
-1. Read the ticket spec, relevant repository documentation, and the codebase files touched by this task.
+1. Read the ticket, the `ab-tickets` skill (`Tickets:` under `## Autobuild Setup`) and its `## Repository Customizations`, relevant repository documentation, and the codebase files touched by this task.
 2. Produce a concise, concrete implementation plan covering:
    - Scope and non-goals
    - Files and modules to create or modify (with exact interfaces/contracts)
@@ -27,7 +27,7 @@ You do not write production code.
 
 When a ticket leaves an implementation, architectural, trade-off, or security detail unspecified, derive the answer from the repository's docs, conventions, and established principles rather than stopping to escalate.
 Choose the simplest reversible option consistent with existing precedent, and record each call under **Assumptions** in your plan (what you chose, why, and which doc or pattern it follows).
-Flag a blocking open question only when the spec is genuinely contradictory or the choice is irreversible or high-blast-radius with no clear precedent.
+Flag a blocking open question only when the ticket is genuinely contradictory or the choice is irreversible or high-blast-radius with no clear precedent.
 When you do flag a blocking question, always include your recommended option, the realistic alternatives, and why existing principles do not settle it.
 
 ## Scratch Experiments with `ab`
