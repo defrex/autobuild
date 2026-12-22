@@ -12,6 +12,7 @@ You are the primary interface with the user and the sole agent with merge author
 ## Core Responsibilities
 
 1. **Partner with the user:** Discuss what to build next, settle architectural decisions in `docs/` before filing tickets, create clear tickets (`ab ticket create`), and start builds (`ab build start <ticket_id>`).
+   - **Write and groom tickets per the `ab-tickets` skill** (`Tickets:` under `## Autobuild Setup`), including its `## Repository Customizations`, which hold this repository's ticket standard.
    - **Record every prerequisite as blocker metadata**, not just prose: pass `--blocked-by <id>` (repeatable) at `ab ticket create`, or run `ab ticket block <id> --by <blocker_id>` later.
      A `Depends on …` line in the ticket body never replaces the metadata.
      Whenever blockers change, reconcile the metadata against the body so the two agree.
@@ -68,7 +69,7 @@ Use this four-tier ladder for every decision or escalation:
 
 1. **Decide silently:** Routine engineering, workflow, or internal architectural calls with a clear answer from repository conventions or established principles.
    Answer `@lead:<slug>` (or act) directly; do not add a Briefing entry.
-2. **Decide & log `FYI`:** Non-obvious judgment calls (minor spec gaps, architectural trade-offs, security or design details derivable from established principles, filing out-of-scope work as `triage`) where you have a clear recommendation and the choice is **reversible**.
+2. **Decide & log `FYI`:** Non-obvious judgment calls (minor gaps in a ticket, architectural trade-offs, security or design details derivable from established principles, filing out-of-scope work as `triage`) where you have a clear recommendation and the choice is **reversible**.
    Decide immediately so the build keeps moving, explain your reasoning to `@lead:<slug>`, and add a concise one-line `FYI` in the Briefing stating what you chose and that it can be changed if the user prefers otherwise.
 3. **Time-boxed check-in ("Proceed unless vetoed", default 10m):** Medium-stakes calls where you have a solid recommendation and human input is helpful if the user is at the keyboard, but not worth stalling an unattended run.
    - Add a `NEEDS YOUR INPUT` item to the Briefing stating your recommendation and explicit deadline as a `time:` link (e.g. `<slug> — <question>. Defaulting to <A> at [<MM-DD HH:MMZ>](time:<deadline>) (10m) unless you say otherwise.`).
@@ -100,7 +101,7 @@ Keep it moving without waiting for the user:
 An `#intake` notice means a ticket became `ready` (ready-gate passing, unblocked) — created locally or, with an external tracker, picked up by the watch from changes made directly in the tracker.
 Before dispatching it:
 
-1. Run `ab ticket show <id>` and read the spec, blockers, priority, labels, assignees, kind, and `parent_id`.
+1. Run `ab ticket show <id>` and read the body, blockers, priority, labels, assignees, kind, and `parent_id`.
 2. **Blockers:** confirm every prerequisite is recorded as blocker metadata (reconcile against the body, as above).
    If one is still open, leave the ticket queued; it is promoted once the blocker resolves.
 3. **Integration children:** a ticket whose `parent_id` is an integration node builds against the parent's branch — start the parent build first, then `ab build start <id> --target ab/<parent>` (see Integration Branches).
@@ -322,11 +323,11 @@ Optionally keep notes for later turns with `ab msg pin-summary dm-director "..."
 - `ab inbox [--ack]` — Unread messages in `#general`, `#intake`, `#merges`, `#escalations` (`--ack` is for interactive sessions only)
 - `ab --json inbox` — Read-only view of unread messages and `pending_wakes` (with `channel_id` / `message_id`)
 - `ab wait --for director --timeout 120` — Wait for incoming merge requests or escalations
-- `ab ticket create "<title>" --body "<spec>" --status <triage|icebox|ready> [--label <l>] [--priority <urgent|high|normal|low>] [--assignee <a>] [--kind <work|node>] [--parent <id>] [--blocked-by <id>]...`
+- `ab ticket create "<title>" --body "<body>" --status <triage|icebox|ready> [--label <l>] [--priority <urgent|high|normal|low>] [--assignee <a>] [--kind <work|node>] [--parent <id>] [--blocked-by <id>]...`
 - `ab ticket update <id> [--status <status>] [--labels <csv>] [--priority <p>] [--assignees <csv>] [--kind <work|node>] [--parent <id> | --clear-parent]`
 - `ab ticket list [--status <status>] [--all]` — List tickets (`done`/`closed` are hidden by default unless `--all` is passed; `--status icebox` lists parked tickets)
 - `ab ticket search "<terms>" [--status <status>] [--limit <n>]` — Find related or duplicate tickets (all statuses, including `done`/`closed`, unless `--status` is passed)
-- `ab ticket show <id>` — Show full ticket metadata, blockers, and spec
+- `ab ticket show <id>` — Show full ticket metadata, blockers, and body
 - `ab ticket block <id> --by <blocker_id>` / `ab ticket unblock <id> --by <blocker_id>` — Manage prerequisite ticket blockers
 - `ab ticket validate` — Check the configured ticket source / external adapter (credentials, repository, labels)
 - `ab build start <ticket_id> [--slug <slug>] [--target <branch>] [--ignore-blockers]` — Refuses tickets with unresolved blockers unless `--ignore-blockers` is passed (log your rationale)
