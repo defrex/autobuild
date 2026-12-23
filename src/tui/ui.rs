@@ -761,20 +761,10 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 
     // DESIGN STUB (agents pane): non-build channel rows above the ticket rows, shown only while
     // an agent runs or is queued in them, or when one ran within the displayed window.
+    // Builds come first; channel rows fill in below them.
     let channel_rows = channel_activity_rows(app, window_secs, offset_secs, now);
     let available = (inner.height as usize).saturating_sub(1).max(1);
     let shown_channels = channel_rows.len().min(available.saturating_sub(1));
-    for row in channel_rows.iter().take(shown_channels) {
-        lines.push(build_channel_gantt_row(
-            row,
-            slug_w,
-            status_w,
-            bar_w,
-            window_secs,
-            offset_secs,
-            now,
-        ));
-    }
     let max_build_rows = available.saturating_sub(shown_channels).max(1);
 
     let mut builds_below = 0usize;
@@ -800,9 +790,21 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             .take(max_build_rows)
             .enumerate()
         {
-            let screen_y = inner.y + 1 + (shown_channels + offset) as u16;
+            let screen_y = inner.y + 1 + offset as u16;
             hits.build_rows.push((screen_y, row.build.slug.clone()));
-            let is_selected = scroll_start + offset == sel_idx;
+            if row.is_integration_branch {
+                let indent = if row.depth > 0 {
+                    row.ancestor_has_more.len() * 2 + 2
+                } else {
+                    0
+                };
+                let x = inner.x + 2 + indent as u16;
+                hits.branch_toggles
+                    .push((Rect::new(x, screen_y, 2, 1), row.build.slug.clone()));
+            }
+            // No keyboard row selection in the agents pane: no caret.
+            let is_selected = false;
+            let _ = sel_idx;
             let is_hovered = !app.channels_open
                 && app.hovered_build_slug.as_deref() == Some(row.build.slug.as_str());
             lines.push(build_gantt_row(
@@ -819,6 +821,21 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
                 now,
             ));
         }
+    }
+
+    let first_channel_y = inner.y + lines.len() as u16;
+    for (i, row) in channel_rows.iter().take(shown_channels).enumerate() {
+        hits.channel_activity_rows
+            .push((first_channel_y + i as u16, row.id.clone()));
+        lines.push(build_channel_gantt_row(
+            row,
+            slug_w,
+            status_w,
+            bar_w,
+            window_secs,
+            offset_secs,
+            now,
+        ));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -980,7 +997,10 @@ fn build_gantt_row(
 
     let mut reserved =
         display_width(&tree_prefix) + display_width(branch_glyph) + display_width(&count_suffix);
-    let (label_id, label_text) = build_label_source(app, b);
+    // DESIGN STUB (agents pane): ticket rows are labelled by their channel name.
+    let channel_label = format!("#{}", b.slug);
+    let _ = build_label_source(app, b);
+    let (label_id, label_text): (Option<&str>, &str) = (None, channel_label.as_str());
     // Compact `#42` PR suffix, only when the full label still fits beside it (the label never
     // loses text to the badge).
     let full_label_w = label_id.map_or(0, |t| display_width(t) + 1) + display_width(label_text);
@@ -1397,8 +1417,15 @@ fn render_gantt_bar_spans(
     spans
 }
 
+/// DESIGN STUB (agents pane): channel names as shown, with build channels' `build-` prefix
+/// dropped (`#build-t-102-…` → `#t-102-…`). Display only; the Board id is unchanged.
+fn display_channel_name(id: &str) -> &str {
+    id.strip_prefix("build-").unwrap_or(id)
+}
+
 /// DESIGN STUB (agents pane): one non-build channel row.
 struct ChannelActivityRow<'a> {
+    id: String,
     label: String,
     turns: &'a [TurnRun],
     running_actor: Option<String>,
@@ -1445,6 +1472,7 @@ fn channel_activity_rows<'a>(
                 start <= right && end >= left
             });
             (running_actor.is_some() || queued || in_window).then(|| ChannelActivityRow {
+                id: c.id.clone(),
                 label: match c.peer.as_deref() {
                     Some(peer) if c.kind == "dm" => format!("@{peer}"),
                     _ => format!("#{}", c.id),
@@ -3033,7 +3061,7 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         row_items.push((lines.len(), item));
 
         let name_budget = inner_w.saturating_sub(2).max(4);
-        let raw_name = format!("#{}", ch.id);
+        let raw_name = format!("#{}", display_channel_name(&ch.id));
         let display_name = truncate_ellipsis(&raw_name, name_budget);
         let pad_len = inner_w.saturating_sub(2 + display_name.chars().count());
 
@@ -3300,7 +3328,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
             let title_budget = (area.width as usize).saturating_sub(4);
             let label = if show_receipt {
                 let suffix = " [Verify Receipt]";
-                let prefix = format!("#{cid}");
+                let prefix = format!("#{}", display_channel_name(cid));
                 if display_width(&prefix) + display_width(suffix) <= title_budget {
                     format!("{prefix}{suffix}")
                 } else {
@@ -3310,7 +3338,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
             } else if let Some(peer) = app.selected_dm_peer() {
                 format!("@{peer}")
             } else {
-                format!("#{cid}")
+                format!("#{}", display_channel_name(cid))
             };
 
             // Clickable receipt badge; the key shown is the one that works from this focus.
@@ -4625,7 +4653,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.focus == FocusPane::DirectorInput {
         "Enter: send  Shift+Enter: newline  Ctrl-V: paste image  Tab: builds  Esc: tabs  Ctrl-U: clear"
     } else {
-        "Tab: #general  Esc: tabs  [/]: window  q: quit"
+        "↑/↓: zoom  ←/→: scroll  click: open channel  Tab: #general  Esc: tabs  q: quit"
     };
 
     // (separator, text, color, is_warning)

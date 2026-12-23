@@ -226,6 +226,10 @@ pub struct HitRegions {
     /// Timeline columns of the Builds Gantt (`0` when it was not drawn).
     pub gantt_bar_cols: usize,
     pub build_rows: Vec<(u16, String)>,
+    /// DESIGN STUB (agents pane): channel rows `(screen y, channel id)` and integration-branch
+    /// `◈` toggles `(rect, slug)`.
+    pub channel_activity_rows: Vec<(u16, String)>,
+    pub branch_toggles: Vec<(Rect, String)>,
     pub briefing_pane: Option<Rect>,
     pub briefing_max_scroll: u16,
     pub director_chat_pane: Option<Rect>,
@@ -1823,6 +1827,21 @@ impl App {
         self.reconcile_selected_build();
     }
 
+    /// DESIGN STUB (agents pane): one zoom step of the Gantt window.
+    fn zoom_gantt(&mut self, zoom_in: bool) {
+        let now = self.now();
+        let cur_win = {
+            let rows = self.visible_build_rows();
+            self.gantt_window_secs(&rows, now)
+        };
+        self.gantt_window = if zoom_in {
+            self.gantt_window.zoom_in_from(cur_win)
+        } else {
+            self.gantt_window.zoom_out_from(cur_win)
+        };
+        self.clamp_gantt_scroll(now);
+    }
+
     fn open_build_feed(&mut self, slug: &str) -> bool {
         let ch_id = build_channel_id(slug);
         if self.channels.iter().any(|c| c.id == ch_id) {
@@ -2027,6 +2046,15 @@ impl App {
             KeyCode::Esc => {
                 self.tabs_focused = true;
                 self.reconcile_selected_build();
+                AppAction::None
+            }
+            // DESIGN STUB (agents pane): ↑/↓ zoom the timeline (in/out); rows are not selectable.
+            KeyCode::Down | KeyCode::Char('j') if self.focus == FocusPane::Builds => {
+                self.zoom_gantt(false);
+                AppAction::None
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.focus == FocusPane::Builds => {
+                self.zoom_gantt(true);
                 AppAction::None
             }
             KeyCode::Down | KeyCode::Char('j') => self.move_down_main(1),
@@ -2922,6 +2950,38 @@ impl App {
                 }
                 if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
                     self.set_focus(FocusPane::Builds);
+                    // DESIGN STUB (agents pane): `◈` toggles a branch; any other click on a row
+                    // opens its channel with the composer focused.
+                    if let Some((_, slug)) =
+                        hits.branch_toggles.iter().find(|(r, _)| r.contains(pos))
+                    {
+                        let slug = slug.clone();
+                        if !self.collapsed_branches.remove(&slug) {
+                            self.collapsed_branches.insert(slug);
+                        }
+                        return AppAction::None;
+                    }
+                    if let Some((_, slug)) = hits.build_rows.iter().find(|(y, _)| *y == mouse.row) {
+                        let slug = slug.clone();
+                        self.selected_build_slug = Some(slug.clone());
+                        if self.open_build_feed(&slug) {
+                            self.channels_focus = ChannelsFocus::View;
+                            return AppAction::SelectionChanged;
+                        }
+                        return AppAction::None;
+                    }
+                    if let Some((_, id)) = hits
+                        .channel_activity_rows
+                        .iter()
+                        .find(|(y, _)| *y == mouse.row)
+                    {
+                        let id = id.clone();
+                        self.bump_view_epoch();
+                        self.select_channel(id);
+                        self.channels_open = true;
+                        self.channels_focus = ChannelsFocus::View;
+                        return AppAction::SelectionChanged;
+                    }
                     if let Some((_, slug)) = hits.build_rows.iter().find(|(y, _)| *y == mouse.row) {
                         let slug = slug.clone();
                         let now = Instant::now();
