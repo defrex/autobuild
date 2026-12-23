@@ -11,12 +11,12 @@ use crate::tickets::intake::{format_intake_ready_body, is_ticket_ready_eligible_
 
 use super::{
     AbortBuildStats, Attachment, Board, BoardChangeSnapshot, Build, BuildTelemetry, Channel,
-    ChannelUnread, CommandResultRecord, CreateTicketOptions, DrainedWork, IntegrationLandingUpdate,
-    Lease, MergeBuildOutcome, Message, MirroredRemoveOutcome, MirroredUpsertOutcome, PostOptions,
-    SnapshotReconcileStats, SpecialistJob, Ticket, TicketMutationOutcome, Timer, TimerCancel,
-    TimerEntry, TurnRun, TurnUsage, UpdateTicketOptions, VerifyReceipt, Wake,
-    dedup_case_insensitive, new_turn_id, normalize_channel_id, now_rfc3339, timer_kind,
-    turn_transcript_rel_path, validate_ticket_kind, validate_ticket_priority,
+    ChannelTurn, ChannelUnread, CommandResultRecord, CreateTicketOptions, DrainedWork,
+    IntegrationLandingUpdate, Lease, MergeBuildOutcome, Message, MirroredRemoveOutcome,
+    MirroredUpsertOutcome, PostOptions, SnapshotReconcileStats, SpecialistJob, Ticket,
+    TicketMutationOutcome, Timer, TimerCancel, TimerEntry, TurnRun, TurnUsage, UpdateTicketOptions,
+    VerifyReceipt, Wake, dedup_case_insensitive, new_turn_id, normalize_channel_id, now_rfc3339,
+    timer_kind, turn_transcript_rel_path, validate_ticket_kind, validate_ticket_priority,
     validate_ticket_status,
 };
 
@@ -4149,6 +4149,78 @@ impl Board {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Non-build turns for the Agents pane (ADR 029), oldest first, each with the channels of
+    /// the wakes it claimed. Bounded: the newest `limit` turns started at or after `since`,
+    /// plus every still-running turn (bounded by worker slots) so a long turn that started
+    /// earlier still shows.
+    pub fn list_channel_turns(&self, since: &str, limit: i64) -> Result<Vec<ChannelTurn>> {
+        let limit = limit.max(0);
+        let mut stmt = self.conn().prepare(
+            "WITH t AS (
+                 SELECT * FROM (SELECT * FROM turn_runs
+                                WHERE build_id IS NULL AND started_at >= ?1
+                                ORDER BY started_at DESC
+                                LIMIT ?2)
+                 UNION
+                 SELECT * FROM turn_runs WHERE build_id IS NULL AND ended_at IS NULL
+             )
+             SELECT t.*, w.channel_id AS claimed_channel_id
+             FROM t
+             LEFT JOIN wakes w
+                    ON w.claimed_by_turn_id = t.id
+                   AND w.claimed_by_turn_id IS NOT NULL
+                   AND w.channel_id IS NOT NULL
+             ORDER BY t.started_at ASC, t.id ASC",
+        )?;
+        let rows = stmt.query_map(params![since, limit], |row| {
+            let turn = row_to_turn_run(row)?;
+            let channel: Option<String> = row.get("claimed_channel_id")?;
+            Ok((turn, channel))
+        })?;
+        let mut out: Vec<ChannelTurn> = Vec::new();
+        for r in rows {
+            let (turn, channel) = r?;
+            let entry = match out.last_mut() {
+                Some(last) if last.turn.id == turn.id => last,
+                _ => {
+                    out.push(ChannelTurn {
+                        turn,
+                        claimed_channels: Vec::new(),
+                    });
+                    out.last_mut().expect("just pushed")
+                }
+            };
+            if let Some(channel) = channel {
+                entry.claimed_channels.push(channel);
+            }
+        }
+        for entry in &mut out {
+            entry.claimed_channels.sort();
+            entry.claimed_channels.dedup();
+        }
+        Ok(out)
+    }
+
+    /// Non-build channels with a pending non-Lead, non-external wake (the Agents pane's
+    /// `QUEUED` status, ADR 029). Bounded by the pending queue.
+    pub fn list_queued_channels(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT DISTINCT w.channel_id
+             FROM wakes w JOIN channels c ON c.id = w.channel_id
+             WHERE w.status = 'pending'
+               AND w.target NOT LIKE 'lead:%'
+               AND w.target != 'external'
+               AND w.target NOT LIKE 'external:%'
+               AND c.kind != 'build'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = std::collections::BTreeSet::new();
+        for r in rows {
+            out.insert(r?);
         }
         Ok(out)
     }
@@ -8770,5 +8842,268 @@ mod build_channel_tests {
             err.to_string(),
             "custom channel [channels.feedback] conflicts with build `feedback`'s channel #feedback; rename or remove it in autobuild.toml"
         );
+    }
+}
+
+#[cfg(test)]
+mod channel_turn_tests {
+    use rusqlite::params;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn temp_board() -> (TempDir, Board) {
+        let dir = TempDir::new().expect("tempdir");
+        let db = dir.path().join("board.db");
+        let board = Board::open_and_init(&db).expect("open_and_init");
+        (dir, board)
+    }
+
+    /// Inserts a turn with fixed times (`ended` `None` = running).
+    fn turn(
+        board: &mut Board,
+        id: &str,
+        actor: &str,
+        build_id: Option<&str>,
+        started: &str,
+        ended: Option<&str>,
+    ) {
+        board
+            .start_turn_run(Some(id), actor, build_id, "claude", None, None)
+            .unwrap();
+        board
+            .conn()
+            .execute(
+                "UPDATE turn_runs SET started_at = ?2, ended_at = ?3 WHERE id = ?1",
+                params![id, started, ended],
+            )
+            .unwrap();
+    }
+
+    /// Enqueues a wake and marks it `status`, claimed by `turn_id` when given.
+    fn wake(
+        board: &mut Board,
+        target: &str,
+        channel: Option<&str>,
+        status: &str,
+        turn_id: Option<&str>,
+    ) {
+        let w = board
+            .enqueue_wake(target, "user_message", channel, None)
+            .unwrap();
+        board
+            .conn()
+            .execute(
+                "UPDATE wakes SET status = ?2, claimed_by_turn_id = ?3 WHERE id = ?1",
+                params![w.id, status, turn_id],
+            )
+            .unwrap();
+    }
+
+    fn ids(turns: &[ChannelTurn]) -> Vec<&str> {
+        turns.iter().map(|t| t.turn.id.as_str()).collect()
+    }
+
+    #[test]
+    fn list_channel_turns_attributes_claimed_wake_channels() {
+        let (_dir, mut board) = temp_board();
+        turn(
+            &mut board,
+            "t1",
+            "director",
+            None,
+            "2026-01-01T00:00:00Z",
+            Some("2026-01-01T00:01:00Z"),
+        );
+        wake(&mut board, "director", Some("intake"), "done", Some("t1"));
+        let turns = board
+            .list_channel_turns("2026-01-01T00:00:00Z", 50)
+            .unwrap();
+        assert_eq!(ids(&turns), ["t1"]);
+        assert_eq!(turns[0].claimed_channels, ["intake"]);
+    }
+
+    #[test]
+    fn list_channel_turns_lists_every_claimed_channel_once() {
+        let (_dir, mut board) = temp_board();
+        turn(
+            &mut board,
+            "t1",
+            "director",
+            None,
+            "2026-01-01T00:00:00Z",
+            Some("2026-01-01T00:01:00Z"),
+        );
+        wake(&mut board, "director", Some("general"), "done", Some("t1"));
+        wake(&mut board, "director", Some("merges"), "done", Some("t1"));
+        wake(&mut board, "director", Some("general"), "done", Some("t1"));
+        // A channel-less timer wake adds no channel.
+        wake(&mut board, "director", None, "done", Some("t1"));
+        let turns = board
+            .list_channel_turns("2026-01-01T00:00:00Z", 50)
+            .unwrap();
+        assert_eq!(ids(&turns), ["t1"]);
+        assert_eq!(turns[0].claimed_channels, ["general", "merges"]);
+    }
+
+    #[test]
+    fn list_channel_turns_excludes_build_turns_and_respects_since_and_limit() {
+        let (_dir, mut board) = temp_board();
+        let build = board
+            .create_build("alpha", None, "main", "ab/alpha", "/tmp/alpha", None, 10)
+            .unwrap();
+        turn(
+            &mut board,
+            "old",
+            "director",
+            None,
+            "2026-01-01T00:00:00Z",
+            Some("2026-01-01T00:01:00Z"),
+        );
+        turn(
+            &mut board,
+            "b1",
+            "lead:alpha",
+            Some(&build.id),
+            "2026-01-01T01:00:00Z",
+            Some("2026-01-01T01:01:00Z"),
+        );
+        turn(
+            &mut board,
+            "n1",
+            "director",
+            None,
+            "2026-01-01T02:00:00Z",
+            Some("2026-01-01T02:01:00Z"),
+        );
+        turn(
+            &mut board,
+            "n2",
+            "feedback",
+            None,
+            "2026-01-01T03:00:00Z",
+            Some("2026-01-01T03:01:00Z"),
+        );
+        turn(
+            &mut board,
+            "n3",
+            "director",
+            None,
+            "2026-01-01T04:00:00Z",
+            Some("2026-01-01T04:01:00Z"),
+        );
+
+        let turns = board
+            .list_channel_turns("2026-01-01T01:00:00Z", 50)
+            .unwrap();
+        assert_eq!(
+            ids(&turns),
+            ["n1", "n2", "n3"],
+            "no build turn, none before since"
+        );
+
+        let turns = board.list_channel_turns("2026-01-01T01:00:00Z", 2).unwrap();
+        assert_eq!(ids(&turns), ["n2", "n3"], "limit keeps the newest");
+
+        assert!(
+            board
+                .list_channel_turns("2026-01-01T00:00:00Z", -1)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn list_channel_turns_keeps_running_turns_older_than_since() {
+        let (_dir, mut board) = temp_board();
+        turn(
+            &mut board,
+            "long",
+            "director",
+            None,
+            "2026-01-01T00:00:00Z",
+            None,
+        );
+        turn(
+            &mut board,
+            "done",
+            "director",
+            None,
+            "2026-01-01T00:00:10Z",
+            Some("2026-01-01T00:01:00Z"),
+        );
+        turn(
+            &mut board,
+            "new",
+            "director",
+            None,
+            "2026-01-01T05:00:00Z",
+            Some("2026-01-01T05:01:00Z"),
+        );
+        wake(
+            &mut board,
+            "director",
+            Some("general"),
+            "running",
+            Some("long"),
+        );
+        let turns = board
+            .list_channel_turns("2026-01-01T04:00:00Z", 50)
+            .unwrap();
+        assert_eq!(ids(&turns), ["long", "new"]);
+        assert_eq!(turns[0].claimed_channels, ["general"]);
+        assert!(turns[0].turn.ended_at.is_none());
+    }
+
+    #[test]
+    fn list_channel_turns_unclaimed_turn_has_no_channels() {
+        let (_dir, mut board) = temp_board();
+        turn(
+            &mut board,
+            "t1",
+            "director",
+            None,
+            "2026-01-01T00:00:00Z",
+            Some("2026-01-01T00:01:00Z"),
+        );
+        // A wake claimed by another (older, finished) turn is not this turn's.
+        turn(
+            &mut board,
+            "other",
+            "director",
+            None,
+            "2025-12-31T00:00:00Z",
+            Some("2025-12-31T00:01:00Z"),
+        );
+        wake(
+            &mut board,
+            "director",
+            Some("intake"),
+            "done",
+            Some("other"),
+        );
+        let turns = board
+            .list_channel_turns("2026-01-01T00:00:00Z", 50)
+            .unwrap();
+        assert_eq!(ids(&turns), ["t1"]);
+        assert!(turns[0].claimed_channels.is_empty());
+    }
+
+    #[test]
+    fn list_queued_channels_counts_pending_non_lead_wakes_only() {
+        let (_dir, mut board) = temp_board();
+        board
+            .create_build("alpha", None, "main", "ab/alpha", "/tmp/alpha", None, 10)
+            .unwrap();
+        wake(&mut board, "director", Some("intake"), "pending", None);
+        wake(&mut board, "director", Some("merges"), "running", None);
+        wake(&mut board, "director", Some("escalations"), "done", None);
+        wake(&mut board, "lead:x", Some("general"), "pending", None);
+        wake(&mut board, "external:bot", Some("general"), "pending", None);
+        wake(&mut board, "external", Some("general"), "pending", None);
+        wake(&mut board, "director", Some("alpha"), "pending", None);
+        wake(&mut board, "director", None, "pending", None);
+        let queued = board.list_queued_channels().unwrap();
+        assert_eq!(queued.into_iter().collect::<Vec<_>>(), ["intake"]);
     }
 }

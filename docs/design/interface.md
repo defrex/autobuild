@@ -251,6 +251,13 @@ Per-build telemetry is computed in a single `GROUP BY build_id` SQL aggregation 
 - `input_tokens`, `output_tokens`, `cached_tokens`, `total_tokens` (`integer | null`): sum of non-null reported token counts for that metric across the build's turns, or `null` when no turn for that build reported that token metric.
 - Builds with zero `turn_runs` rows are omitted (consumers treat absent entries as `turn_count: 0`, `total_duration_ms: 0`, and unknown/`null` token totals).
 
+### Channel Activity (`Board::list_channel_turns`, `Board::list_queued_channels`)
+
+The Agents pane's channel rows ([ADR 029](../decisions/029-agents-pane-and-single-screen-dashboard.md)) read two bounded, indexed queries, only when the change snapshot moves:
+
+- `list_channel_turns(since, limit)` → `ChannelTurn[]` (`turn: TurnRun`, `claimed_channels: string[]`), oldest first. Non-build turns only: the newest `limit` started at or after `since`, plus every still-running turn. `claimed_channels` lists the channels of the wakes the turn claimed (`wakes.claimed_by_turn_id`), sorted and deduplicated. The TUI passes the oldest `started_at` of its Gantt turn window, so channel rows share the builds' horizon. The home-channel fallback for a turn with no claimed channel needs config, so the TUI applies it.
+- `list_queued_channels()` → channel ids with a `pending` wake whose target is not `lead:*`, `external` or `external:*`, excluding build channels. These rows show `QUEUED`.
+
 ### Runner Overrides & Director Fallback Hold
 
 - `runner_overrides` (`RunnerOverride[]`): active overrides ordered by scope. Each row has `scope`, `runner`, `model`, `args`, `expires_at`, `set_by`, `reason`, `created_at`, `source_turn_id`, `activated_at`, and `pending_ttl_seconds`. A row with `activated_at: null` is a **pending** system Director failover override: it has no `expires_at` yet, and its `pending_ttl_seconds` cooldown starts when the first fallback turn launches.
