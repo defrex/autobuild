@@ -117,8 +117,8 @@ fn dm_list_and_channel_list_show_peer_and_read_only_state() {
     user.dm_open("director").unwrap();
     user.dm_open("lead:x").unwrap();
     user.msg_post("dm-director", "hi", None, &[]).unwrap();
-    assert!(err_text(svc(&root, "director").dm_list()).contains("requires `user`"));
-    let listed = user.dm_list().unwrap();
+    assert!(err_text(svc(&root, "director").dm_list(false)).contains("requires `user`"));
+    let listed = user.dm_list(false).unwrap();
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0]["id"], "dm-director");
     assert_eq!(listed[0]["state"], "active");
@@ -142,7 +142,7 @@ fn dm_list_and_channel_list_show_peer_and_read_only_state() {
     board(&root)
         .mark_build_merged(&build.id, "director", "sha")
         .unwrap();
-    let listed = user.dm_list().unwrap();
+    let listed = user.dm_list(false).unwrap();
     assert_eq!(listed[1]["state"], "read-only");
     assert_eq!(listed[1]["reason"], "build ended");
     assert!(

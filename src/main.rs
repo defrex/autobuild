@@ -1745,17 +1745,63 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             }
         }
         Commands::Dm {
-            cmd: autobuild::cli::DmCommands::List,
+            cmd: autobuild::cli::DmCommands::New { runner, model },
         } => {
-            let dms = svc.dm_list()?;
+            let (agent, channel) = svc.dm_new(&runner, model.as_deref())?;
+            if cli_json {
+                print_json(&serde_json::json!({
+                    "peer": agent.peer,
+                    "runner": agent.runner,
+                    "model": agent.model,
+                    "id": channel.id,
+                    "created_at": agent.created_at,
+                }))?;
+            } else {
+                println!("{} {}", agent.peer, channel.id);
+            }
+        }
+        Commands::Dm {
+            cmd: autobuild::cli::DmCommands::Archive { peer },
+        } => {
+            let out = svc.dm_archive(&peer)?;
+            if cli_json {
+                print_json(&serde_json::json!({
+                    "id": out.channel.id,
+                    "peer": out.channel.peer,
+                    "archived_at": out.channel.archived_at,
+                    "already_archived": out.already_archived,
+                    "wakes_dropped": out.wakes_dropped,
+                    "timers_cancelled": out.timers_cancelled,
+                }))?;
+            } else if out.already_archived {
+                println!("{} is already archived", out.channel.id);
+            } else {
+                println!(
+                    "archived {} (dropped {} wakes)",
+                    out.channel.id, out.wakes_dropped
+                );
+            }
+        }
+        Commands::Dm {
+            cmd: autobuild::cli::DmCommands::List { archived },
+        } => {
+            let dms = svc.dm_list(archived)?;
             if cli_json {
                 print_json(&dms)?;
             } else if dms.is_empty() {
-                println!("No direct messages. Open one with `ab dm open <peer>`.");
+                if archived {
+                    println!("No archived chats.");
+                } else {
+                    println!("No direct messages. Open one with `ab dm open <peer>`.");
+                }
             } else {
                 for d in dms {
+                    let harness = d["runner"]
+                        .as_str()
+                        .map(|r| format!("  {r} · {}", d["model"].as_str().unwrap_or("default")))
+                        .unwrap_or_default();
                     println!(
-                        "{}  @{}  {}{}  {}",
+                        "{}  @{}{harness}  {}{}  {}",
                         d["id"].as_str().unwrap_or_default(),
                         d["peer"].as_str().unwrap_or_default(),
                         d["state"].as_str().unwrap_or_default(),

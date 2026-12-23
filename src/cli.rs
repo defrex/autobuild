@@ -2046,11 +2046,31 @@ pub enum ChannelCommands {
 pub enum DmCommands {
     /// Open (creating if needed) the DM with a peer and print its channel id
     Open {
-        /// `director`, an enabled reactive custom role, or `lead:<slug>` for an active build
+        /// `director`, an enabled reactive custom role, `lead:<slug>` for an active build, or a
+        /// chat agent (`claude-1`). Reopens an archived Director, role or Lead chat
+        peer: String,
+    },
+    /// Start a chat with a raw agent harness (`claude`, `codex`, `agy`) on its CLI's default
+    /// model or `--model`, and print the new peer and channel id
+    New {
+        /// The harness: `claude`, `codex` or `agy` (its CLI must be on PATH)
+        runner: String,
+        /// The model to pass to the harness (unvalidated; omit for the harness default)
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Archive a chat: read-only and hidden, history kept, pending wakes dropped. A chat
+    /// agent's archive is final; `ab dm open` reopens any other peer's chat
+    Archive {
+        /// The chat peer (`director`, a role, `lead:<slug>` or a chat agent such as `claude-1`)
         peer: String,
     },
     /// List DMs with their peer, active/read-only state and last message time
-    List,
+    List {
+        /// List only archived chats
+        #[arg(long)]
+        archived: bool,
+    },
 }
 
 #[derive(Debug, clap::Subcommand)]

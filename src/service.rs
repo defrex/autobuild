@@ -841,15 +841,17 @@ impl Service {
         name: &str,
     ) -> Result<crate::board::role_circuit_breakers::RoleCircuitBreaker> {
         self.require_director_or_user("resume a reactive role")?;
+        let mut board = self.open_board()?;
         if !self
             .config
             .roles
             .get(name)
             .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive))
+            && board.chat_agent(name)?.is_none()
         {
-            bail!("unknown reactive role `{name}`");
+            bail!("unknown reactive role or chat agent `{name}`");
         }
-        self.open_board()?.resume_role(name, &self.actor)
+        board.resume_role(name, &self.actor)
     }
 
     pub fn role_list(&self) -> Result<Vec<serde_json::Value>> {
@@ -2617,17 +2619,20 @@ impl Service {
         if reason.is_empty() {
             bail!("--reason must not be empty");
         }
+        let board = self.open_board()?;
+        // Chat agents (ADR 027) are accepted archived or not, so a held turn can always be
+        // cleaned up.
         if !self
             .config
             .roles
             .get(role)
             .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive))
+            && board.chat_agent(role)?.is_none()
         {
             bail!(
-                "unknown reactive role `{role}`; restore it in configuration (`enabled = false` is enough) to reconcile its held turns"
+                "unknown reactive role or chat agent `{role}`; restore a role in configuration (`enabled = false` is enough) to reconcile its held turns"
             );
         }
-        let board = self.open_board()?;
         let held = board.held_turns(HoldScope::Actor(role))?;
         self.reconcile_held_turns(board, role.to_string(), held, reason, poll)
     }
@@ -2880,7 +2885,10 @@ impl Service {
     /// custom role, or the Lead of a build that is not `merged`/`aborted`. Anything else is
     /// read-only, with the reason shown to the user.
     fn dm_peer_state(&self, board: &Board, peer: &str) -> Result<DmPeerState> {
-        if peer == "director" || self.config.custom_reactive(peer).is_some() {
+        if peer == "director"
+            || self.config.custom_reactive(peer).is_some()
+            || board.chat_agent(peer)?.is_some()
+        {
             return Ok(DmPeerState::Active);
         }
         if let Some(slug) = peer.strip_prefix("lead:") {
@@ -2893,6 +2901,14 @@ impl Service {
             });
         }
         Ok(DmPeerState::ReadOnly("role removed or disabled"))
+    }
+
+    /// The state of a DM channel: read-only once archived (ADR 027 §4), else its peer's state.
+    fn dm_channel_state(&self, board: &Board, channel: &Channel) -> Result<DmPeerState> {
+        if channel.archived_at.is_some() {
+            return Ok(DmPeerState::ReadOnly("archived"));
+        }
+        self.dm_peer_state(board, channel.peer.as_deref().unwrap_or_default())
     }
 
     fn require_user(&self, action: &str) -> Result<()> {
@@ -2912,40 +2928,102 @@ impl Service {
         self.require_user("open a direct message")?;
         let peer = peer.trim().trim_start_matches('@');
         let mut board = self.open_board()?;
+        if let Some(agent) = board.chat_agent(peer)?
+            && board.chat_is_archived(peer)?
+        {
+            bail!(
+                "chat-agent archives are final; start a new chat with `ab dm new {}`",
+                agent.runner
+            );
+        }
+        // Validate the peer before unarchiving, so an archived chat with a peer that is no longer
+        // DM-able stays archived and refused.
         if let DmPeerState::ReadOnly(reason) = self.dm_peer_state(&board, peer)? {
             bail!(
-                "cannot open a DM with `{peer}` ({reason}); valid peers are `director`, an enabled reactive custom role, or `lead:<slug>` for an active build"
+                "cannot open a DM with `{peer}` ({reason}); valid peers are `director`, an enabled reactive custom role, `lead:<slug>` for an active build, or a chat agent"
             );
         }
         let id = board.ensure_dm_channel(peer)?;
+        // ADR 027 §4: reopening a Director, role or Lead chat brings it back with its history.
+        board.unarchive_dm(peer)?;
         board
             .get_channel(&id)?
             .with_context(|| format!("DM channel #{id} vanished after creation"))
     }
 
-    /// Every DM with its peer, active/read-only state and last message time (`ab dm list`).
-    pub fn dm_list(&self) -> Result<Vec<serde_json::Value>> {
+    /// DMs with their peer, `active | read-only | archived` state, chat-agent runner and model,
+    /// and last message time (`ab dm list`). Archived chats are listed only with `archived`, and
+    /// then only they are (ADR 027 §4).
+    pub fn dm_list(&self, archived: bool) -> Result<Vec<serde_json::Value>> {
         self.require_user("list direct messages")?;
         let board = self.open_board()?;
-        board
-            .list_dm_channels()?
-            .into_iter()
-            .map(|(c, last_message_at)| {
-                let peer = c.peer.clone().unwrap_or_default();
-                let (state, reason) = match self.dm_peer_state(&board, &peer)? {
-                    DmPeerState::Active => ("active", None),
-                    DmPeerState::ReadOnly(r) => ("read-only", Some(r)),
-                };
-                Ok(serde_json::json!({
-                    "id": c.id,
-                    "peer": c.peer,
-                    "state": state,
-                    "reason": reason,
-                    "last_message_at": last_message_at,
-                    "created_at": c.created_at,
-                }))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for (c, last_message_at) in board.list_dm_channels()? {
+            if c.archived_at.is_some() != archived {
+                continue;
+            }
+            let peer = c.peer.clone().unwrap_or_default();
+            let (state, reason) = match self.dm_channel_state(&board, &c)? {
+                _ if c.archived_at.is_some() => ("archived", None),
+                DmPeerState::Active => ("active", None),
+                DmPeerState::ReadOnly(r) => ("read-only", Some(r)),
+            };
+            let agent = board.chat_agent(&peer)?;
+            out.push(serde_json::json!({
+                "id": c.id,
+                "peer": c.peer,
+                "state": state,
+                "reason": reason,
+                "runner": agent.as_ref().map(|a| a.runner.clone()),
+                "model": agent.and_then(|a| a.model),
+                "archived_at": c.archived_at,
+                "last_message_at": last_message_at,
+                "created_at": c.created_at,
+            }));
+        }
+        Ok(out)
+    }
+
+    /// Starts a chat agent on `runner` (`ab dm new`, ADR 027 §2): user only, a built-in harness
+    /// whose CLI is on `PATH`. Returns the agent and its DM channel.
+    pub fn dm_new(
+        &self,
+        runner: &str,
+        model: Option<&str>,
+    ) -> Result<(crate::board::chat_agents::ChatAgent, Channel)> {
+        self.dm_new_with_path(runner, model, std::env::var_os("PATH").as_deref())
+    }
+
+    /// [`Self::dm_new`] against an explicit `PATH` (tests point it at fake executables).
+    pub fn dm_new_with_path(
+        &self,
+        runner: &str,
+        model: Option<&str>,
+        path: Option<&std::ffi::OsStr>,
+    ) -> Result<(crate::board::chat_agents::ChatAgent, Channel)> {
+        use crate::board::chat_agents::{CHAT_HARNESSES, chat_harness_label};
+        self.require_user("start a chat agent")?;
+        let runner = runner.trim();
+        if chat_harness_label(runner).is_none() {
+            let known: Vec<&str> = CHAT_HARNESSES.iter().map(|(r, _)| *r).collect();
+            bail!(
+                "unknown chat harness `{runner}`; choose one of {}",
+                known.join(", ")
+            );
+        }
+        if crate::doctor::runners::find_on_path(runner, path).is_none() {
+            bail!("`{runner}` is not on PATH");
+        }
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
+        self.open_board()?.create_chat_agent(runner, model)
+    }
+
+    /// Archives the user's chat with `peer` (`ab dm archive`, ADR 027 §4). Idempotent. A running
+    /// chat-agent turn is cancelled by the supervisor's next tick.
+    pub fn dm_archive(&self, peer: &str) -> Result<crate::board::chat_agents::ArchiveOutcome> {
+        self.require_user("archive a chat")?;
+        let peer = peer.trim().trim_start_matches('@');
+        self.open_board()?.archive_dm(peer)
     }
 
     pub fn channel_list(&self, all: bool) -> Result<Vec<serde_json::Value>> {
@@ -2976,10 +3054,8 @@ impl Service {
         for c in channels {
             if c.kind == "dm" {
                 // DMs carry their `peer` and no `responder`; read-only ones are history only.
-                let enabled = match c.peer.as_deref() {
-                    Some(peer) => self.dm_peer_state(&board, peer)? == DmPeerState::Active,
-                    None => false,
-                };
+                let enabled =
+                    c.peer.is_some() && self.dm_channel_state(&board, &c)? == DmPeerState::Active;
                 if !enabled && !all {
                     continue;
                 }
@@ -3035,9 +3111,10 @@ impl Service {
     fn require_writable_channel(&self, board: &Board, channel: &str) -> Result<()> {
         let ch = board.get_channel(channel)?;
         if let Some(ch) = ch.as_ref().filter(|c| c.kind == "dm") {
-            // ADR 025 §4: a DM is read-only once its peer is no longer DM-able.
+            // ADR 025 §4: a DM is read-only once its peer is no longer DM-able or (ADR 027 §4)
+            // once it is archived.
             let peer = ch.peer.as_deref().unwrap_or_default();
-            if let DmPeerState::ReadOnly(reason) = self.dm_peer_state(board, peer)? {
+            if let DmPeerState::ReadOnly(reason) = self.dm_channel_state(board, ch)? {
                 bail!(
                     "DM with {peer} is read-only ({reason}); history is kept in #{}",
                     ch.id
