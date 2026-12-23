@@ -527,7 +527,7 @@ fn modal_keys_focus_scroll_close_and_inert_keys() {
     assert!(app.update_modal.is_some());
     assert_eq!(app.active_tab(), tab_before);
     assert_eq!(app.handle_paste("hello"), AppAction::None);
-    assert!(!app.composer.has_draft());
+    assert!(!app.draft_for("general").has_draft());
 
     // Enter on Cancel closes; the badge stays Available.
     key(&mut app, "Tab");
@@ -590,7 +590,7 @@ fn u_opens_from_non_composer_surfaces_and_types_in_composers() {
     key(&mut app, "i");
     key(&mut app, "u");
     assert!(app.update_modal.is_none());
-    assert_eq!(app.composer.text(), "u");
+    assert_eq!(app.draft_for("general").text(), "u");
 
     // Channels-tab channel composer types `u`.
     let mut app = available_app();
@@ -600,7 +600,7 @@ fn u_opens_from_non_composer_surfaces_and_types_in_composers() {
     assert!(app.is_feed_channel_composer_active());
     key(&mut app, "u");
     assert!(app.update_modal.is_none());
-    assert_eq!(app.composer.text(), "u");
+    assert_eq!(app.draft_for("general").text(), "u");
 
     // Inert when the badge is not Available.
     let mut app = App::new(None);

@@ -731,7 +731,7 @@ impl Harness {
     }
 
     fn draft(&self) -> &str {
-        self.app.composer.text()
+        self.app.draft_for("general").text()
     }
 
     fn newest_user_post(&self) -> Option<String> {
@@ -943,7 +943,7 @@ fn assert_paste_handled(h: &mut Harness, ev: &Event, notice: &str) {
     poll_ingest_until(h, |h| !h.ingest.busy(), Duration::from_secs(2));
     let want_attachments = usize::from(matches!(ev, Event::Paste(p) if !p.is_empty()));
     assert_eq!(
-        h.app.composer.attachments().len(),
+        h.app.draft_for("general").attachments().len(),
         want_attachments,
         "{ev:?}"
     );

@@ -4049,7 +4049,7 @@ fn compute_composer_height(composer: &Composer, col_area: Rect) -> u16 {
 }
 
 fn compute_director_input_height(app: &App, col_area: Rect) -> u16 {
-    compute_composer_height(&app.composer, col_area)
+    compute_composer_height(app.draft_for("general"), col_area)
 }
 
 fn director_input_text_width(box_width: u16) -> usize {
@@ -4289,7 +4289,7 @@ fn render_inline_general_composer(
     hits.composer_geometry = render_inline_channel_composer(
         frame,
         area,
-        &app.composer,
+        app.draft_for("general"),
         focused,
         hits,
         left_border_x,
@@ -7308,7 +7308,7 @@ mod tests {
         );
 
         // Composer draft tag on the internal divider when unfocused, hidden when focused.
-        app.composer.insert_str("hello channel");
+        app.draft_for_mut("general").insert_str("hello channel");
         app.focus = FocusPane::Builds;
         let draft = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(draft.contains("├─ draft ─"), "missing draft tag:\n{draft}");
@@ -8897,12 +8897,12 @@ mod tests {
     fn attachment_strip_adds_one_row_and_keeps_cursor_on_text_rows() {
         let mut app = App::new(None);
         app.focus = FocusPane::DirectorInput;
-        app.composer.insert_str("hello");
+        app.draft_for_mut("general").insert_str("hello");
         let (_, base_hits, _) = render_with_hits(&app, 120, 30);
         let base_h = base_hits.director_input_pane.unwrap().height;
         assert!(base_hits.attachment_remove.is_empty());
 
-        app.composer
+        app.draft_for_mut("general")
             .add_attachment(pending_png("image-1.png"))
             .unwrap();
         let (buf, hits, cursor) = render_with_hits(&app, 120, 30);
@@ -8932,7 +8932,7 @@ mod tests {
         assert_eq!(buf.cell((rect.x, rect.y)).unwrap().symbol(), "×");
 
         // Removing the last attachment collapses the extra row.
-        app.composer.remove_attachment(0);
+        app.draft_for_mut("general").remove_attachment(0);
         let (_, collapsed, _) = render_with_hits(&app, 120, 30);
         assert_eq!(collapsed.director_input_pane.unwrap().height, base_h);
         assert!(collapsed.attachment_remove.is_empty());
@@ -8942,7 +8942,7 @@ mod tests {
     fn attachment_strip_overflows_on_narrow_terminals_and_shows_draft_title() {
         let mut app = App::new(None);
         for i in 1..=4 {
-            app.composer
+            app.draft_for_mut("general")
                 .add_attachment(pending_png(&format!("image-{i}.png")))
                 .unwrap();
         }
@@ -8959,9 +8959,13 @@ mod tests {
     #[test]
     fn short_and_compact_composers_fall_back_to_image_counts() {
         let mut app = App::new(None);
-        app.composer.insert_str("hi");
-        app.composer.add_attachment(pending_png("a.png")).unwrap();
-        app.composer.add_attachment(pending_png("b.png")).unwrap();
+        app.draft_for_mut("general").insert_str("hi");
+        app.draft_for_mut("general")
+            .add_attachment(pending_png("a.png"))
+            .unwrap();
+        app.draft_for_mut("general")
+            .add_attachment(pending_png("b.png"))
+            .unwrap();
 
         // 2-row inline composer: 1 divider + 1 text row, no room for the strip.
         let (txt, hits) = render_input_only(&app, Rect::new(0, 0, 60, 2));
@@ -8975,7 +8979,7 @@ mod tests {
 
         let mut only_images = App::new(None);
         only_images
-            .composer
+            .draft_for_mut("general")
             .add_attachment(pending_png("a.png"))
             .unwrap();
         let (txt, _) = render_input_only(&only_images, Rect::new(0, 0, 60, 1));
@@ -10292,7 +10296,7 @@ mod tests {
 
         // Scrolled up by 7 lines: plural `↓ 7 lines` and preserves left `draft` tag on divider.
         app.director_chat_scroll = hits.director_chat_max_scroll - 7;
-        app.composer.insert_str("unsent");
+        app.draft_for_mut("general").insert_str("unsent");
         let (buf_many, _, _) = render_with_hits(&app, 110, 32);
         let pos_many = find_substring_pos(&buf_many, "↓ 7 lines").expect("plural indicator");
         let divider_row = cells_text(&buf_many, Rect::new(0, pos_many.1, 110, 1));

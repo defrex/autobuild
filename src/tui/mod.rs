@@ -265,22 +265,10 @@ fn dispatch_event(
                 flags.dm_op = Some(op);
             }
         }
-        AppAction::SendDirectorMessage(draft) => {
-            flags.force_refresh |= dispatch_director_send(app, &draft, |d| {
-                loader.post_director_message(&d.text, &d.attachments)
-            });
-        }
         AppAction::SendChannelMessage { channel_id, draft } => {
-            match loader.post_channel_message(&channel_id, &draft.text, &draft.attachments) {
-                Ok(_) => {
-                    app.last_error = None;
-                    app.finish_channel_send(&channel_id, Ok(draft.attachments.len()));
-                    flags.force_refresh = true;
-                }
-                Err(err) => {
-                    app.finish_channel_send(&channel_id, Err(format!("{err:#}")));
-                }
-            }
+            flags.force_refresh |= dispatch_channel_send(app, &channel_id, &draft, |cid, d| {
+                loader.post_channel_message(cid, &d.text, &d.attachments)
+            });
         }
         AppAction::ReadClipboard { channel_id } => {
             let res = ingest.submit(IngestJob::Clipboard);
@@ -680,21 +668,23 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
     Ok(exit)
 }
 
-/// Posts `draft` exactly once via `post` and applies the result to `app` (the draft is only
-/// cleared on success). Returns true when the Board should be refreshed.
-pub(crate) fn dispatch_director_send(
+/// Posts `draft` to `channel_id` exactly once via `post` and applies the result to `app` (the
+/// channel's draft is only cleared on success). Returns true when the Board should be
+/// refreshed.
+pub(crate) fn dispatch_channel_send(
     app: &mut App,
+    channel_id: &str,
     draft: &DirectorDraft,
-    post: impl FnOnce(&DirectorDraft) -> Result<Message>,
+    post: impl FnOnce(&str, &DirectorDraft) -> Result<Message>,
 ) -> bool {
-    match post(draft) {
+    match post(channel_id, draft) {
         Ok(_) => {
             app.last_error = None;
-            app.finish_director_send(Ok(draft.attachments.len()));
+            app.finish_channel_send(channel_id, Ok(draft.attachments.len()));
             true
         }
         Err(err) => {
-            app.finish_director_send(Err(format!("{err:#}")));
+            app.finish_channel_send(channel_id, Err(format!("{err:#}")));
             false
         }
     }
@@ -779,9 +769,6 @@ fn apply_headless_action(
             let target = app.active_feed_load_target().cloned();
             let snap = loader.load_full(target.as_ref())?;
             app.apply_snapshot(snap);
-        }
-        AppAction::SendDirectorMessage(draft) => {
-            app.finish_director_send(Ok(draft.attachments.len()));
         }
         AppAction::SendChannelMessage { channel_id, draft } => {
             app.finish_channel_send(&channel_id, Ok(draft.attachments.len()));
@@ -2670,14 +2657,14 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_director_send_posts_once_and_keeps_draft_until_success() {
+    fn dispatch_channel_send_posts_once_and_keeps_draft_until_success() {
         use crate::tui::composer::PendingAttachment;
         use std::cell::Cell;
 
         let mut app = App::new(None);
         app.handle_key(parse_key_sequence("i").unwrap()[0]);
-        app.composer.insert_str("hello");
-        app.composer
+        app.draft_for_mut("general").insert_str("hello");
+        app.draft_for_mut("general")
             .add_attachment(PendingAttachment {
                 display_name: "image-1.png".to_string(),
                 ext: "png",
@@ -2687,25 +2674,25 @@ mod tests {
         let calls = Cell::new(0);
         let enter = parse_key_sequence("Enter").unwrap()[0];
 
-        let AppAction::SendDirectorMessage(draft) = app.handle_key(enter) else {
+        let AppAction::SendChannelMessage { draft, .. } = app.handle_key(enter) else {
             panic!("expected send");
         };
         // Enter while pending never yields a second send.
         assert_eq!(app.handle_key(enter), AppAction::None);
-        let refresh = dispatch_director_send(&mut app, &draft, |_| {
+        let refresh = dispatch_channel_send(&mut app, "general", &draft, |_, _| {
             calls.set(calls.get() + 1);
             anyhow::bail!("board locked")
         });
         assert!(!refresh);
         assert_eq!(calls.get(), 1);
-        assert_eq!(app.composer.text(), "hello");
-        assert_eq!(app.composer.attachments().len(), 1);
+        assert_eq!(app.draft_for("general").text(), "hello");
+        assert_eq!(app.draft_for("general").attachments().len(), 1);
 
-        let AppAction::SendDirectorMessage(retry) = app.handle_key(enter) else {
+        let AppAction::SendChannelMessage { draft: retry, .. } = app.handle_key(enter) else {
             panic!("expected retry");
         };
         assert_eq!(retry, draft);
-        let refresh = dispatch_director_send(&mut app, &retry, |d| {
+        let refresh = dispatch_channel_send(&mut app, "general", &retry, |_, d| {
             calls.set(calls.get() + 1);
             assert_eq!(d.attachments.len(), 1);
             Ok(Message {
@@ -2721,7 +2708,7 @@ mod tests {
         });
         assert!(refresh);
         assert_eq!(calls.get(), 2);
-        assert!(!app.composer.has_draft());
+        assert!(!app.draft_for("general").has_draft());
         assert_eq!(
             app.status_notice.as_deref(),
             Some("Sent to #general (+1 image)")

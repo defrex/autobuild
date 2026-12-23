@@ -390,7 +390,6 @@ static EMPTY_COMPOSER: LazyLock<Composer> = LazyLock::new(Composer::new);
 pub enum AppAction {
     None,
     SelectionChanged,
-    SendDirectorMessage(DirectorDraft),
     SendChannelMessage {
         channel_id: String,
         draft: DirectorDraft,
@@ -542,17 +541,15 @@ pub struct App {
     /// position in the current frame renders with the hover style.
     pub hovered_ticket_link: Option<(LinkOwner, Position)>,
 
-    // Single @director composer input (also shared when viewing `#general` in Channels)
-    pub composer: Composer,
+    /// Wrap width of the Dashboard's `#general` composer in the last frame.
     pub last_composer_width: usize,
-    /// Per-channel drafts for non-`#general` channels in the Channels tab, keyed by channel id.
-    /// Never holds `"general"`, which shares `composer` with the Dashboard.
+    /// Per-channel drafts keyed by channel id. `#general` keeps one draft wherever it is shown.
     pub channel_drafts: HashMap<String, Composer>,
     pub last_feed_composer_width: usize,
     pub status_notice: Option<String>,
     /// Renders `status_notice` as a warning instead of a success notice.
     pub status_notice_warn: bool,
-    /// A `SendDirectorMessage` was returned and its result has not been applied yet.
+    /// A `SendChannelMessage` was returned and its result has not been applied yet.
     pub send_pending: bool,
     /// Ingest outcomes that arrived while a send was pending, with their target channel;
     /// applied after it finishes.
@@ -707,7 +704,6 @@ impl App {
             ticket_detail_max_scroll: 0,
             pinned_ticket_id: None,
             hovered_ticket_link: None,
-            composer: Composer::new(),
             last_composer_width: 60,
             channel_drafts: HashMap::new(),
             last_feed_composer_width: 60,
@@ -770,8 +766,7 @@ impl App {
     /// drag, an open modal, or an update job (upgrade ticket filing or restart request) in
     /// flight.
     pub fn has_unsent_draft(&self) -> bool {
-        self.composer.has_draft()
-            || self.channel_drafts.values().any(|c| c.has_draft())
+        self.channel_drafts.values().any(|c| c.has_draft())
             || self.send_pending
             || !self.ingest_targets.is_empty()
             || self.mouse_press.is_some()
@@ -941,21 +936,14 @@ impl App {
             && !(self.feed_receipt_view && self.active_channel_receipt().is_some())
     }
 
-    /// The draft for `channel_id` (`#general` shares the Dashboard composer). Channels
-    /// without a stored draft read as an empty composer.
+    /// The draft for `channel_id`. Channels without a stored draft read as an empty composer.
     pub fn draft_for(&self, channel_id: &str) -> &Composer {
-        if channel_id == "general" {
-            return &self.composer;
-        }
         self.channel_drafts
             .get(channel_id)
             .unwrap_or_else(|| &*EMPTY_COMPOSER)
     }
 
-    fn draft_for_mut(&mut self, channel_id: &str) -> &mut Composer {
-        if channel_id == "general" {
-            return &mut self.composer;
-        }
+    pub(crate) fn draft_for_mut(&mut self, channel_id: &str) -> &mut Composer {
         self.channel_drafts
             .entry(channel_id.to_owned())
             .or_default()
@@ -980,8 +968,7 @@ impl App {
         "general".to_owned()
     }
 
-    /// Returns the composer associated with the currently selected channel in Channels
-    /// (`#general` shares the Dashboard composer; other channels keep their own draft).
+    /// Returns the draft of the currently selected channel in Channels.
     pub fn active_feed_composer(&self) -> &Composer {
         self.selected_channel_id()
             .map_or(&*EMPTY_COMPOSER, |cid| self.draft_for(cid))
@@ -2275,6 +2262,11 @@ impl App {
             Ok(images) => {
                 self.draft_for_mut(channel_id).clear();
                 self.feed_follow_bottom = true;
+                if channel_id == "general" && !self.channels_open {
+                    // Dashboard `#general` composer: stay in it and follow the chat bottom.
+                    self.set_focus(FocusPane::DirectorInput);
+                    self.director_chat_follow_bottom = true;
+                }
                 let msg = match images {
                     0 => format!("Sent to #{channel_id}"),
                     1 => format!("Sent to #{channel_id} (+1 image)"),
@@ -2511,7 +2503,8 @@ impl App {
                 channel_id: "general".to_owned(),
             };
         }
-        match self.composer.handle_key(key, self.last_composer_width) {
+        let width = self.last_composer_width;
+        match self.draft_for_mut("general").handle_key(key, width) {
             ComposerEvent::None => AppAction::None,
             ComposerEvent::Cancel => {
                 self.tabs_focused = true;
@@ -2523,7 +2516,10 @@ impl App {
                     return AppAction::None;
                 }
                 self.send_pending = true;
-                AppAction::SendDirectorMessage(draft)
+                AppAction::SendChannelMessage {
+                    channel_id: "general".to_owned(),
+                    draft,
+                }
             }
         }
     }
@@ -2531,35 +2527,6 @@ impl App {
     pub(crate) fn set_notice(&mut self, msg: impl Into<String>, warn: bool) {
         self.status_notice = Some(msg.into());
         self.status_notice_warn = warn;
-    }
-
-    /// Applies the result of a `SendDirectorMessage`. The composer (text, attachments, cursor)
-    /// is only cleared on success; on failure the whole draft is kept for an explicit retry.
-    /// `Ok` carries the number of images sent.
-    pub fn finish_director_send(&mut self, result: Result<usize, String>) {
-        self.send_pending = false;
-        match result {
-            Ok(images) => {
-                self.composer.clear();
-                self.set_focus(FocusPane::DirectorInput);
-                self.director_chat_follow_bottom = true;
-                let msg = match images {
-                    0 => "Sent to #general".to_string(),
-                    1 => "Sent to #general (+1 image)".to_string(),
-                    n => format!("Sent to #general (+{n} images)"),
-                };
-                self.set_notice(msg, false);
-            }
-            Err(err) => {
-                self.set_notice(
-                    format!("Send failed: {err} — draft kept (Enter to retry)"),
-                    true,
-                );
-            }
-        }
-        for (target, outcome) in std::mem::take(&mut self.deferred_ingest) {
-            self.apply_ingest_outcome_to(&target, outcome);
-        }
     }
 
     /// Handles a bracketed paste. Pure: never touches the filesystem or clipboard. An exactly
@@ -2840,7 +2807,7 @@ impl App {
                         return AppAction::None;
                     }
                     // `×` removes that attachment, keeping text and cursor, focusing the composer.
-                    self.composer.remove_attachment(idx);
+                    self.draft_for_mut("general").remove_attachment(idx);
                     if self.focus != FocusPane::DirectorInput {
                         self.set_focus(FocusPane::DirectorInput);
                     }
@@ -2854,7 +2821,8 @@ impl App {
                     if let Some(geom) = &hits.composer_geometry
                         && geom.inner_rect.contains(pos)
                     {
-                        self.composer.set_cursor_from_click(pos, geom);
+                        self.draft_for_mut("general")
+                            .set_cursor_from_click(pos, geom);
                     }
                     return AppAction::None;
                 }
@@ -3834,11 +3802,11 @@ mod tests {
         assert!(!app.modal_open());
 
         let mut app = fresh();
-        app.composer.insert_str("hi");
+        app.draft_for_mut("general").insert_str("hi");
         assert!(app.has_unsent_draft());
 
         let mut app = fresh();
-        app.composer
+        app.draft_for_mut("general")
             .add_attachment(crate::tui::composer::PendingAttachment {
                 display_name: "image-1".into(),
                 ext: "png",
@@ -4067,9 +4035,9 @@ mod tests {
         for k in parse_key_sequence("a,Shift+Enter,b").unwrap() {
             assert_eq!(app.handle_key(k), AppAction::None);
         }
-        assert_eq!(app.composer.text(), "a\nb");
+        assert_eq!(app.draft_for("general").text(), "a\nb");
         assert_eq!(app.focus, FocusPane::DirectorInput);
-        let AppAction::SendDirectorMessage(draft) = press(&mut app, "Enter") else {
+        let AppAction::SendChannelMessage { draft, .. } = press(&mut app, "Enter") else {
             panic!("Enter must send");
         };
         assert_eq!(draft.text, "a\nb");
@@ -4088,7 +4056,7 @@ mod tests {
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         ));
         press(&mut app, "d");
-        assert_eq!(app.composer.text(), "a\nb\nc\nd");
+        assert_eq!(app.draft_for("general").text(), "a\nb\nc\nd");
     }
 
     #[test]
@@ -4129,7 +4097,7 @@ mod tests {
             AppAction::None
         );
         assert_eq!(app.focus, FocusPane::Builds);
-        assert_eq!(app.composer.text(), "ab");
+        assert_eq!(app.draft_for("general").text(), "ab");
 
         // Re-entering and pressing Shift+Tab also returns to Builds without altering draft.
         app.handle_key(key_with(KeyCode::Tab, KeyModifiers::NONE));
@@ -4139,7 +4107,7 @@ mod tests {
             AppAction::None
         );
         assert_eq!(app.focus, FocusPane::Builds);
-        assert_eq!(app.composer.text(), "ab");
+        assert_eq!(app.draft_for("general").text(), "ab");
     }
 
     #[test]
@@ -4541,7 +4509,7 @@ mod tests {
             }
         );
         assert_eq!(
-            app.composer.text(),
+            app.draft_for("general").text(),
             "",
             "path paste leaves the composer untouched"
         );
@@ -4556,13 +4524,13 @@ mod tests {
             let mut app = input_app();
             assert_eq!(app.handle_paste(ws), AppAction::None, "{ws:?}");
             assert_eq!(
-                app.composer.text(),
+                app.draft_for("general").text(),
                 ws,
                 "whitespace paste inserted verbatim"
             );
         }
         assert_eq!(app.handle_paste("hello there"), AppAction::None);
-        assert_eq!(app.composer.text(), "hello there");
+        assert_eq!(app.draft_for("general").text(), "hello there");
 
         // Not focused on the composer: ignored entirely.
         let mut app = App::new(None);
@@ -4579,14 +4547,17 @@ mod tests {
                 channel_id: "general".to_string()
             }
         );
-        assert_eq!(app.composer.text(), "");
+        assert_eq!(app.draft_for("general").text(), "");
     }
 
     #[test]
     fn apply_ingest_outcome_variants_and_notices() {
         let mut app = input_app();
         app.apply_ingest_outcome(png_outcome(None));
-        assert_eq!(app.composer.attachments()[0].display_name, "image-1.png");
+        assert_eq!(
+            app.draft_for("general").attachments()[0].display_name,
+            "image-1.png"
+        );
         assert_eq!(
             app.status_notice.as_deref(),
             Some("Attached image-1.png (9 B)")
@@ -4594,11 +4565,14 @@ mod tests {
         assert!(!app.status_notice_warn);
 
         app.apply_ingest_outcome(png_outcome(Some("shot.png")));
-        assert_eq!(app.composer.attachments()[1].display_name, "shot.png");
+        assert_eq!(
+            app.draft_for("general").attachments()[1].display_name,
+            "shot.png"
+        );
 
         app.apply_ingest_outcome(IngestOutcome::Text("/tmp/x.png".to_string()));
         assert_eq!(
-            app.composer.text(),
+            app.draft_for("general").text(),
             "/tmp/x.png",
             "path fallback inserts raw text"
         );
@@ -4621,41 +4595,47 @@ mod tests {
         for i in 3..=8 {
             app.apply_ingest_outcome(png_outcome(Some(&format!("{i}.png"))));
         }
-        assert_eq!(app.composer.attachments().len(), 8);
+        assert_eq!(app.draft_for("general").attachments().len(), 8);
         app.apply_ingest_outcome(png_outcome(None));
         assert_eq!(
             app.status_notice.as_deref(),
             Some("Max 8 images per message")
         );
         assert!(app.status_notice_warn);
-        assert_eq!(app.composer.attachments().len(), 8);
+        assert_eq!(app.draft_for("general").attachments().len(), 8);
     }
 
     #[test]
     fn failed_send_keeps_draft_and_retry_sends_equal_draft() {
         let mut app = input_app();
-        app.composer.insert_str("hello");
-        app.composer.add_attachment(pending("a.png")).unwrap();
+        app.draft_for_mut("general").insert_str("hello");
+        app.draft_for_mut("general")
+            .add_attachment(pending("a.png"))
+            .unwrap();
         press(&mut app, "Left,Left");
-        let cursor = app.composer.cursor();
+        let cursor = app.draft_for("general").cursor();
 
-        let AppAction::SendDirectorMessage(first) = press(&mut app, "Enter") else {
+        let AppAction::SendChannelMessage { draft: first, .. } = press(&mut app, "Enter") else {
             panic!("expected send");
         };
         assert!(app.send_pending);
         assert_eq!(first.text, "hello");
         assert_eq!(first.attachments, vec![pending("a.png")]);
-        assert_eq!(app.composer.text(), "hello", "Enter does not clear");
+        assert_eq!(
+            app.draft_for("general").text(),
+            "hello",
+            "Enter does not clear"
+        );
 
         // A second Enter while pending does not send again.
         assert_eq!(press(&mut app, "Enter"), AppAction::None);
         assert_eq!(app.status_notice.as_deref(), Some("Send in progress"));
 
-        app.finish_director_send(Err("disk full".to_string()));
+        app.finish_channel_send("general", Err("disk full".to_string()));
         assert!(!app.send_pending);
-        assert_eq!(app.composer.text(), "hello");
-        assert_eq!(app.composer.attachments().len(), 1);
-        assert_eq!(app.composer.cursor(), cursor);
+        assert_eq!(app.draft_for("general").text(), "hello");
+        assert_eq!(app.draft_for("general").attachments().len(), 1);
+        assert_eq!(app.draft_for("general").cursor(), cursor);
         assert_eq!(app.focus, FocusPane::DirectorInput);
         assert!(app.status_notice_warn);
         assert!(
@@ -4665,13 +4645,13 @@ mod tests {
                 .contains("Send failed: disk full — draft kept")
         );
 
-        let AppAction::SendDirectorMessage(retry) = press(&mut app, "Enter") else {
+        let AppAction::SendChannelMessage { draft: retry, .. } = press(&mut app, "Enter") else {
             panic!("expected retry send");
         };
         assert_eq!(retry, first);
-        app.finish_director_send(Ok(1));
-        assert!(!app.composer.has_draft());
-        assert_eq!(app.composer.cursor(), 0);
+        app.finish_channel_send("general", Ok(1));
+        assert!(!app.draft_for("general").has_draft());
+        assert_eq!(app.draft_for("general").cursor(), 0);
         assert_eq!(app.focus, FocusPane::DirectorInput);
         assert_eq!(
             app.status_notice.as_deref(),
@@ -4733,22 +4713,22 @@ mod tests {
     #[test]
     fn ingest_result_after_send_joins_the_next_draft() {
         let mut app = input_app();
-        app.composer.insert_str("hi");
+        app.draft_for_mut("general").insert_str("hi");
         app.apply_ingest_outcome(png_outcome(Some("A.png")));
-        let AppAction::SendDirectorMessage(draft) = press(&mut app, "Enter") else {
+        let AppAction::SendChannelMessage { draft, .. } = press(&mut app, "Enter") else {
             panic!("expected send");
         };
-        app.finish_director_send(Ok(1));
+        app.finish_channel_send("general", Ok(1));
         app.apply_ingest_outcome(png_outcome(Some("B.png")));
 
         let names: Vec<_> = app
-            .composer
+            .draft_for("general")
             .attachments()
             .iter()
             .map(|a| a.display_name.as_str())
             .collect();
         assert_eq!(names, vec!["B.png"]);
-        assert_eq!(app.composer.text(), "");
+        assert_eq!(app.draft_for("general").text(), "");
         assert_eq!(draft.attachments.len(), 1);
         assert_eq!(draft.attachments[0].display_name, "A.png");
         assert!(
@@ -4763,32 +4743,32 @@ mod tests {
     fn ingest_results_while_send_pending_are_deferred() {
         for ok in [true, false] {
             let mut app = input_app();
-            app.composer.insert_str("hi");
+            app.draft_for_mut("general").insert_str("hi");
             app.apply_ingest_outcome(png_outcome(Some("A.png")));
             assert!(matches!(
                 press(&mut app, "Enter"),
-                AppAction::SendDirectorMessage(_)
+                AppAction::SendChannelMessage { .. }
             ));
             app.apply_ingest_outcome(png_outcome(Some("B.png")));
             assert_eq!(
-                app.composer.attachments().len(),
+                app.draft_for("general").attachments().len(),
                 1,
                 "deferred while pending"
             );
 
-            app.finish_director_send(if ok { Ok(1) } else { Err("x".to_string()) });
+            app.finish_channel_send("general", if ok { Ok(1) } else { Err("x".to_string()) });
             let names: Vec<_> = app
-                .composer
+                .draft_for("general")
                 .attachments()
                 .iter()
                 .map(|a| a.display_name.as_str())
                 .collect();
             if ok {
                 assert_eq!(names, vec!["B.png"]);
-                assert_eq!(app.composer.text(), "");
+                assert_eq!(app.draft_for("general").text(), "");
             } else {
                 assert_eq!(names, vec!["A.png", "B.png"]);
-                assert_eq!(app.composer.text(), "hi");
+                assert_eq!(app.draft_for("general").text(), "hi");
             }
             assert!(app.deferred_ingest.is_empty());
         }
@@ -4797,10 +4777,14 @@ mod tests {
     #[test]
     fn clicking_remove_drops_chip_and_keeps_text_cursor_and_focus() {
         let mut app = App::new(None);
-        app.composer.insert_str("draft text");
-        app.composer.add_attachment(pending("a.png")).unwrap();
-        app.composer.add_attachment(pending("b.png")).unwrap();
-        let cursor = app.composer.cursor();
+        app.draft_for_mut("general").insert_str("draft text");
+        app.draft_for_mut("general")
+            .add_attachment(pending("a.png"))
+            .unwrap();
+        app.draft_for_mut("general")
+            .add_attachment(pending("b.png"))
+            .unwrap();
+        let cursor = app.draft_for("general").cursor();
         let input = Rect::new(50, 20, 40, 5);
         let text_rect = Rect::new(52, 21, 36, 2);
         let hits = HitRegions {
@@ -4810,7 +4794,7 @@ mod tests {
                 text_width: 33,
                 prefix_width: 2,
                 scroll_y: 0,
-                visual_lines: app.composer.wrap_lines(33),
+                visual_lines: app.draft_for("general").wrap_lines(33),
             }),
             attachment_remove: vec![(Rect::new(65, 23, 2, 1), 0), (Rect::new(81, 23, 2, 1), 1)],
             composer_owner: Some("general".to_string()),
@@ -4820,27 +4804,27 @@ mod tests {
         // Chip body (strip row, not on `×`): focuses but neither removes nor moves the cursor.
         assert_eq!(click(&mut app, 55, 23, &hits), AppAction::None);
         assert_eq!(app.focus, FocusPane::DirectorInput);
-        assert_eq!(app.composer.attachments().len(), 2);
-        assert_eq!(app.composer.cursor(), cursor);
+        assert_eq!(app.draft_for("general").attachments().len(), 2);
+        assert_eq!(app.draft_for("general").cursor(), cursor);
 
         assert_eq!(click(&mut app, 82, 23, &hits), AppAction::None);
         let names: Vec<_> = app
-            .composer
+            .draft_for("general")
             .attachments()
             .iter()
             .map(|a| a.display_name.as_str())
             .collect();
         assert_eq!(names, vec!["a.png"]);
-        assert_eq!(app.composer.text(), "draft text");
-        assert_eq!(app.composer.cursor(), cursor);
+        assert_eq!(app.draft_for("general").text(), "draft text");
+        assert_eq!(app.draft_for("general").cursor(), cursor);
         assert_eq!(app.focus, FocusPane::DirectorInput);
 
         // From another pane, clicking `×` also focuses the composer.
         app.set_focus(FocusPane::Builds);
         click(&mut app, 65, 23, &hits);
-        assert!(!app.composer.has_attachments());
+        assert!(!app.draft_for("general").has_attachments());
         assert_eq!(app.focus, FocusPane::DirectorInput);
-        assert_eq!(app.composer.text(), "draft text");
+        assert_eq!(app.draft_for("general").text(), "draft text");
     }
 
     fn make_test_ticket(id: &str, title: &str, status: &str) -> crate::board::Ticket {
@@ -5134,7 +5118,7 @@ mod tests {
     #[test]
     fn feeds_channel_drafts_persist_across_switches() {
         let mut app = feeds_app();
-        app.composer.insert_str("dash");
+        app.draft_for_mut("general").insert_str("dash");
 
         focus_channel(&mut app, CH_A);
         press(&mut app, "a,a");
@@ -5158,14 +5142,14 @@ mod tests {
         assert_eq!(a.cursor(), 1);
         assert_eq!(app.draft_for(CH_B).text(), "bb");
 
-        // `#general` in Channels still shares the Dashboard draft.
+        // `#general` keeps one draft: the Dashboard's text shows in Channels too.
         press(&mut app, "k");
         assert_eq!(
             app.selected_feed,
             FeedLoadTarget::Channel("general".to_string())
         );
         assert_eq!(app.active_feed_composer().text(), "dash");
-        assert!(!app.channel_drafts.contains_key("general"));
+        assert_eq!(app.channel_drafts["general"].text(), "dash");
     }
 
     #[test]
@@ -5270,7 +5254,7 @@ mod tests {
         app.switch_tab(ScreenTab::Channels);
         focus_channel(&mut app, CH_A);
         app.apply_ingest_result(3, png_outcome(Some("dash.png")));
-        assert_eq!(attachment_names(&app.composer), vec!["dash.png"]);
+        assert_eq!(attachment_names(app.draft_for("general")), vec!["dash.png"]);
         assert!(!app.draft_for(CH_A).has_attachments());
         assert!(
             app.status_notice
@@ -5289,7 +5273,7 @@ mod tests {
         app.apply_ingest_result(100, IngestOutcome::Text("lost".to_string()));
         assert_eq!(app.draft_for(CH_A).text(), "hi");
         assert!(!app.draft_for(CH_A).has_attachments());
-        assert!(app.composer.is_empty());
+        assert!(app.draft_for("general").is_empty());
         assert_eq!(
             app.status_notice.as_deref(),
             Some("Dropped clipboard result for an unknown paste")
@@ -5383,7 +5367,7 @@ mod tests {
         assert_eq!(app.draft_for(CH_A).text(), "/tmp/raw.png");
         assert!(app.draft_for(CH_B).is_empty());
         app.insert_raw_paste("general", "g");
-        assert_eq!(app.composer.text(), "g");
+        assert_eq!(app.draft_for("general").text(), "g");
     }
 
     #[test]
@@ -5533,17 +5517,19 @@ mod tests {
     #[test]
     fn dashboard_chip_click_ignores_feed_owned_hits() {
         let mut app = App::new(None);
-        app.composer.add_attachment(pending("dash.png")).unwrap();
+        app.draft_for_mut("general")
+            .add_attachment(pending("dash.png"))
+            .unwrap();
         let mut hits = HitRegions {
             attachment_remove: vec![(Rect::new(10, 20, 2, 1), 0)],
             composer_owner: Some("x".to_string()),
             ..HitRegions::default()
         };
         assert_eq!(click(&mut app, 10, 20, &hits), AppAction::None);
-        assert_eq!(attachment_names(&app.composer), vec!["dash.png"]);
+        assert_eq!(attachment_names(app.draft_for("general")), vec!["dash.png"]);
         hits.composer_owner = Some("general".to_string());
         click(&mut app, 10, 20, &hits);
-        assert!(!app.composer.has_attachments());
+        assert!(!app.draft_for("general").has_attachments());
     }
 
     // --- T-83: internal ticket links -------------------------------------------------------

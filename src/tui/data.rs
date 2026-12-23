@@ -282,17 +282,9 @@ impl TuiDataLoader {
         true
     }
 
-    /// Posts a message as `user` to `#general` (automatically waking `director`), first
+    /// Posts a message as `user` to `channel_id` (a `#general` post wakes `director`), first
     /// persisting any pending images under `.autobuild/artifacts/attachments/`. Images are only
     /// written on send; if the post fails, the files written for it are removed.
-    pub fn post_director_message(
-        &self,
-        body: &str,
-        pending: &[PendingAttachment],
-    ) -> Result<Message> {
-        self.post_channel_message("general", body, pending)
-    }
-
     pub fn post_channel_message(
         &self,
         channel_id: &str,
@@ -2218,13 +2210,13 @@ mod tests {
     }
 
     #[test]
-    fn post_director_message_persists_images_and_attaches_refs() {
+    fn post_channel_message_persists_images_and_attaches_refs() {
         let (dir, board) = setup_board();
         drop(board);
         let loader = TuiDataLoader::new(dir.path().to_path_buf());
         let img = pending_png(3);
         let msg = loader
-            .post_director_message("  look at this  ", std::slice::from_ref(&img))
+            .post_channel_message("general", "  look at this  ", std::slice::from_ref(&img))
             .unwrap();
         assert_eq!(msg.body, "look at this");
         assert_eq!(msg.attachments.len(), 1);
@@ -2239,10 +2231,12 @@ mod tests {
         assert_eq!(fs::read(&resolved).unwrap(), img.bytes);
 
         // Image-only posts work; empty posts without images bail.
-        let only = loader.post_director_message("", &[pending_png(4)]).unwrap();
+        let only = loader
+            .post_channel_message("general", "", &[pending_png(4)])
+            .unwrap();
         assert_eq!(only.body, "");
         assert_eq!(only.attachments.len(), 1);
-        assert!(loader.post_director_message("   ", &[]).is_err());
+        assert!(loader.post_channel_message("general", "   ", &[]).is_err());
 
         let svc = Service::for_repo(dir.path().to_path_buf(), "user".to_string(), None).unwrap();
         let read = svc.msg_read("general", None, None, 50).unwrap();
@@ -2261,7 +2255,7 @@ mod tests {
         let loader = TuiDataLoader::new(dir.path().to_path_buf());
         assert!(
             loader
-                .post_director_message("hi", &[pending_png(1)])
+                .post_channel_message("general", "hi", &[pending_png(1)])
                 .is_err()
         );
         assert!(attachment_files(dir.path()).is_empty(), "no orphaned files");
@@ -2284,7 +2278,7 @@ mod tests {
             }
             let loader = TuiDataLoader::new(dir.path().to_path_buf());
             let err = loader
-                .post_director_message("hi", &[pending_png(1)])
+                .post_channel_message("general", "hi", &[pending_png(1)])
                 .unwrap_err();
             assert!(format!("{err:#}").contains("escapes"), "{case}: {err:#}");
             assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0, "{case}");
@@ -2320,7 +2314,7 @@ mod tests {
         let loader = TuiDataLoader::new(dir.path().to_path_buf());
         attachments::force_next_attachment_name(Some("img_evil.png"));
         let err = loader
-            .post_director_message("hi", &[pending_png(1)])
+            .post_channel_message("general", "hi", &[pending_png(1)])
             .unwrap_err();
         let kind = err
             .chain()
@@ -2335,20 +2329,23 @@ mod tests {
         // Through the app-level dispatch, the same failing post keeps text and attachments.
         let mut app = App::new(None);
         app.handle_key(crate::tui::parse_key_sequence("i").unwrap()[0]);
-        app.composer.insert_str("hi");
-        app.composer.add_attachment(pending_png(1)).unwrap();
-        let AppAction::SendDirectorMessage(draft) =
+        app.draft_for_mut("general").insert_str("hi");
+        app.draft_for_mut("general")
+            .add_attachment(pending_png(1))
+            .unwrap();
+        let AppAction::SendChannelMessage { channel_id, draft } =
             app.handle_key(crate::tui::parse_key_sequence("Enter").unwrap()[0])
         else {
             panic!("expected send");
         };
+        assert_eq!(channel_id, "general");
         attachments::force_next_attachment_name(Some("img_evil.png"));
-        let refresh = crate::tui::dispatch_director_send(&mut app, &draft, |d| {
-            loader.post_director_message(&d.text, &d.attachments)
+        let refresh = crate::tui::dispatch_channel_send(&mut app, &channel_id, &draft, |cid, d| {
+            loader.post_channel_message(cid, &d.text, &d.attachments)
         });
         assert!(!refresh);
-        assert_eq!(app.composer.text(), "hi");
-        assert_eq!(app.composer.attachments().len(), 1);
+        assert_eq!(app.draft_for("general").text(), "hi");
+        assert_eq!(app.draft_for("general").attachments().len(), 1);
         assert!(
             app.status_notice
                 .as_deref()
