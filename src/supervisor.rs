@@ -42,6 +42,7 @@ use crate::tickets::adapter::{
 use crate::tickets::protocol::AdapterEvent;
 use crate::tickets::{READY_ASSIGNEE_ME, convert_snapshot_tickets, wire_ticket_to_board};
 
+pub mod chat_agent;
 pub mod custom_role;
 pub mod finalizer;
 pub mod forge_watch;
@@ -1537,6 +1538,12 @@ impl Supervisor {
                 .log(format!("[ab up] failed to prune runner overrides: {err:#}")),
         }
 
+        // 0c'. Cancel running turns of archived chats (ADR 027 §4) before the restart step, so
+        // archiving a chat also unblocks a `when_idle` drain.
+        if !self.is_fenced() {
+            self.cancel_archived_chat_turns(&board);
+        }
+
         // 0c. Restart request (ADR 021 §4): a `when_idle` drain or a decided restart ends the tick
         // here, so no health check, specialist job or wake launches.
         if !self.is_fenced()
@@ -1949,12 +1956,17 @@ impl Supervisor {
                 if self.dispatch_reactive_lead(&mut board, &db_path, slug)? {
                     launched += 1;
                 }
-            } else if self.config.custom_reactive(&w.target).is_some()
+            } else if self.config.custom_reactive(&w.target).is_some() {
                 // Reactive custom roles are uncapped too (ADR 024); disabled or removed roles
                 // keep their pending wakes until they are enabled again.
-                && self.dispatch_reactive_custom_role(&mut board, &db_path, &w.target)?
-            {
-                launched += 1;
+                if self.dispatch_reactive_custom_role(&mut board, &db_path, &w.target)? {
+                    launched += 1;
+                }
+            } else if board.chat_agent(&w.target)?.is_some() {
+                // Chat agents (ADR 027) are uncapped like reactive custom roles.
+                if self.dispatch_chat_agent(&mut board, &db_path, &w.target)? {
+                    launched += 1;
+                }
             }
         }
 

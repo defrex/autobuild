@@ -216,6 +216,8 @@ pub enum CancelReason {
     /// The build was merged; the finalizer's cleanup gate cancels its turns
     /// (`interrupted: build-merged`).
     BuildFinalized,
+    /// The user archived the chat agent's DM (`interrupted: chat-archived`, ADR 027 §4).
+    ChatArchived,
 }
 
 /// A cancellation request: the reason plus an optional drain deadline that bounds the
@@ -1239,6 +1241,7 @@ fn run_turn_process<W: Write + Send + 'static>(
         Some(CancelReason::Timeout) => (true, None, (!wall_clock_expired).then_some("timeout")),
         Some(CancelReason::Liveness) => (true, None, Some("liveness")),
         Some(CancelReason::BuildFinalized) => (false, Some("build-merged"), None),
+        Some(CancelReason::ChatArchived) => (false, Some("chat-archived"), None),
     };
     let exit_code = if timed_out {
         124
@@ -2533,6 +2536,12 @@ mod lifecycle_tests;
 pub mod direct_messages;
 pub use direct_messages::{
     DmPromptContext, direct_messages_refresh_section, format_direct_messages_section,
+};
+
+pub mod chat_agent;
+pub use chat_agent::{
+    CHAT_HISTORY_READ_LIMIT, ChatPromptInput, chat_resume_candidate, compose_chat_agent_prompt,
+    compose_chat_agent_resume_prompt,
 };
 
 pub mod custom_role;

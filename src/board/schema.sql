@@ -7,7 +7,9 @@ CREATE TABLE IF NOT EXISTS channels (
     -- The actor the user talks to in a `dm` channel (ADR 025); NULL for every other kind.
     peer TEXT,
     pinned_summary TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    -- When the user archived this DM (ADR 027 §4); NULL while active and for every other kind.
+    archived_at TEXT
 );
 
 -- The `tickets` table DDL lives in a single source of truth in `src/board/mod.rs`
@@ -260,4 +262,13 @@ CREATE TABLE IF NOT EXISTS role_circuit_breakers (
  resumed_by TEXT,
  resumed_at TEXT,
  updated_at TEXT NOT NULL
+);
+
+-- ADR 027 §2: chat agents, raw harness sessions the user starts for one DM. Rows are never
+-- deleted, so `<runner>-<n>` is never reused. The native session is derived from `turn_runs`.
+CREATE TABLE IF NOT EXISTS chat_agents (
+ peer TEXT PRIMARY KEY,
+ runner TEXT NOT NULL CHECK (runner IN ('claude', 'codex', 'agy')),
+ model TEXT,
+ created_at TEXT NOT NULL
 );

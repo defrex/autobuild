@@ -176,7 +176,8 @@ ab build reconcile --role <name> --assume-dead --reason "<text>"
 
 `--role <name>` reconciles a reactive custom role's held orphaned turn. Only that
 role's dispatch is held meanwhile. The role must still be configured (`enabled = false`
-is enough), so restore a removed role before reconciling it.
+is enough), so restore a removed role before reconciling it. A chat agent
+(`--role claude-1`) is accepted the same way.
 
 ## Specialists and Timers
 
@@ -269,20 +270,32 @@ identity, durable metadata (`kind`, `peer` for DMs), `description`, `responder`
 (never set on DMs), `enabled` and `archived`. `ab status --json` includes
 `custom_channels` when any channels are configured, including disabled entries.
 
-### `ab dm open <peer>` / `ab dm list` (user only)
+### `ab dm open|new|archive|list` (user only)
 
 ```sh
 ab dm open director            # prints dm-director (creates it on first use)
 ab dm open feedback            # an enabled reactive custom role
 ab dm open lead:<slug>         # the Lead of a build that is not merged/aborted
-ab dm list                     # id, @peer, active | read-only (reason), last message time
+ab dm new claude               # starts chat agent claude-<n>: prints `claude-1 dm-claude-1`
+ab dm new codex --model <m>    # codex | agy too; omit --model for the harness default
+ab dm archive claude-1         # read-only and hidden; drops its wakes, cancels its turn
+ab dm list                     # id, @peer, active | read-only (reason), runner/model
+ab dm list --archived          # archived chats only
 ab msg post dm-director "..."  # a user post wakes the peer; its reply wakes nobody
 ```
 
-A DM is one-to-one: only `user` and the peer may post or pin, and `@mentions`
-inside it wake nobody. Ids are `dm-<peer>` with `:` replaced by `-`. Once the
-peer is gone (build ended, role removed or disabled) the DM is read-only and
-keeps its history. Both commands accept `--json`.
+A DM is one-to-one: only `user` and the peer may post or pin (plus `system`
+notices), and `@mentions` inside it wake nobody. Ids are `dm-<peer>` with `:`
+replaced by `-`. Once the peer is gone (build ended, role removed or disabled)
+or the chat is archived, the DM is read-only and keeps its history. Reopening
+an archived Director, role or Lead chat with `ab dm open` unarchives it; a chat
+agent's archive is final, so start a new one with `ab dm new`.
+
+A chat agent (`<runner>-<n>`, ADR 027) is a raw harness session in the main
+checkout: each turn resumes the same native session, failures and pauses are
+posted as `system` notices in the chat, and `n` is never reused. Custom role
+names matching `(claude|codex|agy)-<n>` are reserved. All commands accept
+`--json`.
 
 ### Custom role discovery
 
@@ -312,7 +325,8 @@ the posted message. `ab status` includes a compact schedule summary.
 circuit-breaker pause, resets its hourly counting floor and records who resumed
 it. Only `user` and `director` can run this operator action, even when a custom
 role has `allow = ["*"]`. Disabled reactive definitions can be resumed without
-enabling them. Unknown and specialist names are rejected.
+enabling them. A paused chat agent (`claude-1`) is resumed the same way; its
+pause notice is posted in its own chat. Unknown and specialist names are rejected.
 
 `ab role list` and `ab status --json` include `responder_for`, `paused` and
 `circuit_breaker` details for custom roles. A disabled role may still list its

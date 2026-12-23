@@ -1,5 +1,6 @@
 pub mod actor;
 pub mod briefing;
+pub mod chat_agents;
 pub mod failover;
 pub mod finalize;
 pub mod forge;
@@ -207,6 +208,9 @@ const BUILD_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
     // queue); moved into the finalization journal by the commit that lands the build.
     ("merge_approval_json", "TEXT"),
 ];
+
+/// Nullable additive `channels` columns (ADR 027 §4 archiving).
+const CHANNEL_ADDITIVE_COLUMNS: &[(&str, &str)] = &[("archived_at", "TEXT")];
 
 /// Nullable additive `wakes` columns (T-41 durable wake ownership).
 const WAKE_ADDITIVE_COLUMNS: &[(&str, &str)] = &[(
@@ -586,7 +590,7 @@ impl Board {
                 || !Self::table_columns(&tx, "channels")?.contains("peer"))
         {
             tx.execute_batch("DROP TABLE IF EXISTS channels_new;
-                CREATE TABLE channels_new (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('repo', 'build', 'custom', 'dm')), build_id TEXT REFERENCES builds(id) ON DELETE CASCADE, peer TEXT, pinned_summary TEXT, created_at TEXT NOT NULL);
+                CREATE TABLE channels_new (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('repo', 'build', 'custom', 'dm')), build_id TEXT REFERENCES builds(id) ON DELETE CASCADE, peer TEXT, pinned_summary TEXT, created_at TEXT NOT NULL, archived_at TEXT);
                 INSERT INTO channels_new (id, kind, build_id, pinned_summary, created_at) SELECT id, kind, build_id, pinned_summary, created_at FROM channels;
                 DROP TABLE channels; ALTER TABLE channels_new RENAME TO channels;")?;
         }
@@ -643,6 +647,12 @@ impl Board {
             .context("failed to ensure runner_overrides table")?;
         if Self::runner_overrides_needs_rebuild(&tx)? {
             Self::rebuild_runner_overrides_table_tx(&tx)?;
+        }
+        for (col, decl) in
+            Self::missing_additive_columns(&tx, "channels", CHANNEL_ADDITIVE_COLUMNS)?
+        {
+            tx.execute(&format!("ALTER TABLE channels ADD COLUMN {col} {decl}"), [])
+                .with_context(|| format!("failed to add column `{col}` to channels"))?;
         }
         for (col, decl) in Self::missing_additive_columns(&tx, "builds", BUILD_ADDITIVE_COLUMNS)? {
             tx.execute(&format!("ALTER TABLE builds ADD COLUMN {col} {decl}"), [])
@@ -934,6 +944,17 @@ impl Board {
         if !channels_current || !Self::table_columns(conn, "channels")?.contains("peer") {
             return Ok(false);
         }
+        if !Self::missing_additive_columns(conn, "channels", CHANNEL_ADDITIVE_COLUMNS)?.is_empty() {
+            return Ok(false);
+        }
+        let has_chat_agents: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_agents')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_chat_agents {
+            return Ok(false);
+        }
         let has_core_schema: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'counters')
                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ticket_intake_announcements')
@@ -1219,6 +1240,9 @@ pub struct Channel {
     pub peer: Option<String>,
     pub pinned_summary: Option<String>,
     pub created_at: String,
+    /// When the user archived this DM (ADR 027 §4); `None` while active and for other kinds.
+    #[serde(default)]
+    pub archived_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

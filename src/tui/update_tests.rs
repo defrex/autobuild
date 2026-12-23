@@ -75,6 +75,7 @@ fn channel(id: &str) -> TuiChannelSummary {
         build_id: None,
         pinned_summary: None,
         peer: None,
+        archived_at: None,
     }
 }
 

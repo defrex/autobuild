@@ -240,6 +240,8 @@ pub struct HitRegions {
     pub modal_feed_rows: Vec<(u16, FeedItem)>,
     /// The `+ New` row of the Channels sidebar's `CHATS` section (ADR 025).
     pub new_dm_button: Option<Rect>,
+    /// The `×` archive buttons on hovered or selected chat rows: `(rect, channel id)`.
+    pub dm_close_buttons: Vec<(Rect, String)>,
     pub dm_picker: super::dm::DmPickerHits,
     pub modal_view: Option<Rect>,
     pub modal_view_max_scroll: u16,
@@ -421,6 +423,17 @@ pub enum AppAction {
     OpenDm {
         peer: String,
     },
+    /// Start a chat agent on `runner` (`ab dm new` semantics, ADR 027), then select its chat
+    /// with the composer focused. Live mode runs it off the UI thread.
+    NewChat {
+        runner: String,
+        model: Option<String>,
+    },
+    /// Archive the chat with `peer` (`ab dm archive` semantics, ADR 027 §4). The App already
+    /// hid it and moved the selection. Live mode runs it off the UI thread.
+    ArchiveDm {
+        peer: String,
+    },
     Quit,
 }
 
@@ -588,8 +601,16 @@ pub struct App {
     pub dm_picker: Option<super::dm::DmPicker>,
     /// Enabled reactive custom roles `(name, description)` the user can DM.
     pub dm_reactive_roles: Vec<(String, String)>,
-    /// The peer of a DM open running off the UI thread; a second open is ignored meanwhile.
-    pub dm_open_pending: Option<String>,
+    /// Chat harnesses the user can start a chat agent on (ADR 027 §2).
+    pub dm_harnesses: Vec<super::data::DmHarness>,
+    /// Every chat agent `peer -> (runner, model)` (ADR 027).
+    pub chat_agents: BTreeMap<String, (String, Option<String>)>,
+    /// Chat ids being archived off the UI thread: hidden from `CHATS` until the Board's
+    /// `archived_at` takes over (or un-hidden if the archive fails).
+    pub dm_archive_pending: std::collections::BTreeSet<String>,
+    /// A DM operation (open, new chat, archive) running off the UI thread; a second one is
+    /// ignored meanwhile.
+    pub dm_op_pending: Option<super::dm::DmOp>,
 
     /// Test override standing in for an open overlay modal in [`App::modal_open`].
     #[cfg(test)]
@@ -707,7 +728,10 @@ impl App {
             restart_foreground: false,
             dm_picker: None,
             dm_reactive_roles: Vec::new(),
-            dm_open_pending: None,
+            dm_harnesses: Vec::new(),
+            chat_agents: BTreeMap::new(),
+            dm_archive_pending: std::collections::BTreeSet::new(),
+            dm_op_pending: None,
             #[cfg(test)]
             test_modal_open: false,
         }
@@ -777,6 +801,8 @@ impl App {
         self.loaded_channel_reply_state = snap.loaded_channel_reply_state;
         self.channel_config = snap.channel_config;
         self.dm_reactive_roles = snap.dm_reactive_roles;
+        self.dm_harnesses = snap.dm_harnesses;
+        self.chat_agents = snap.chat_agents;
         let prev_turn = self.loaded_agent_turn.as_ref().map(|t| t.id.clone());
         let prev_epoch = self.loaded_agent_epoch;
         self.loaded_agent_turn = snap.loaded_agent_turn.clone();
@@ -2073,6 +2099,18 @@ impl App {
             self.toggle_feed_receipt_view();
             return AppAction::None;
         }
+        // `Ctrl+X` archives the selected chat from any Channels pane, including its focused
+        // composer (the draft is kept in memory; ADR 027 §5).
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+        {
+            if let FeedLoadTarget::Channel(id) = &self.selected_feed
+                && self.selected_dm_peer().is_some()
+            {
+                return self.close_dm(&id.clone());
+            }
+            return AppAction::None;
+        }
         if self.is_feed_channel_composer_active() {
             return self.handle_feed_channel_input_key(key);
         }
@@ -2110,6 +2148,14 @@ impl App {
                 }
                 KeyCode::Char('n') if self.channels_focus == ChannelsFocus::List => {
                     return self.open_dm_picker();
+                }
+                KeyCode::Char('x') if self.channels_focus == ChannelsFocus::List => {
+                    if let FeedLoadTarget::Channel(id) = &self.selected_feed
+                        && self.selected_dm_peer().is_some()
+                    {
+                        return self.close_dm(&id.clone());
+                    }
+                    return AppAction::None;
                 }
                 KeyCode::Char('r') => {
                     if matches!(self.selected_feed, FeedLoadTarget::Agent(_)) {
@@ -2809,6 +2855,11 @@ impl App {
             && hits.new_dm_button.is_some_and(|r| r.contains(pos))
         {
             return self.open_dm_picker();
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && let Some((_, id)) = hits.dm_close_buttons.iter().find(|(r, _)| r.contains(pos))
+        {
+            return self.close_dm(&id.clone());
         }
         // The top-bar update badge is clickable from any screen, including while typing.
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
@@ -4207,6 +4258,7 @@ mod tests {
             build_id: None,
             pinned_summary: None,
             peer: None,
+            archived_at: None,
         }];
         for slug in build_slugs {
             chs.push(TuiChannelSummary {
@@ -4215,6 +4267,7 @@ mod tests {
                 build_id: Some(format!("bld_{slug}")),
                 pinned_summary: None,
                 peer: None,
+                archived_at: None,
             });
         }
         chs
@@ -4229,6 +4282,8 @@ mod tests {
             channels,
             active_turn_runs: Vec::new(),
             dm_reactive_roles: Vec::new(),
+            dm_harnesses: Vec::new(),
+            chat_agents: BTreeMap::new(),
             director_briefing: None,
             director_messages: Vec::new(),
             director_active: false,

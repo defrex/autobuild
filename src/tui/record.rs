@@ -435,6 +435,17 @@ fn apply_record_action(app: &mut App, loader: &TuiDataLoader, action: AppAction)
             app.focus_dm_channel(&id, &peer);
             true
         }
+        AppAction::NewChat { runner, model } => {
+            let (peer, id) = loader.new_chat(&runner, model.as_deref())?;
+            app.chat_agents.insert(peer.clone(), (runner, model));
+            app.focus_dm_channel(&id, &peer);
+            true
+        }
+        AppAction::ArchiveDm { peer } => {
+            let id = loader.archive_dm(&peer)?;
+            app.dm_archive_pending.remove(&id);
+            true
+        }
         AppAction::Quit
         | AppAction::FileUpgradeTicket { .. }
         | AppAction::RequestRestartNow { .. }

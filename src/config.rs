@@ -2232,6 +2232,7 @@ impl Config {
                     ]
                     .contains(&name.as_str())
                     || crate::skills::NON_ROLE_SKILLS.contains(&name.as_str())
+                    || is_reserved_chat_agent_name(name)
                 {
                     bail!("{file}: invalid or reserved role name {name}");
                 }
@@ -2825,8 +2826,35 @@ pub fn supervisor_log_path(repo_root: &Path) -> PathBuf {
     state_dir(repo_root).join("supervisor.log")
 }
 
+/// Whether `name` has the chat-agent shape `^(claude|codex|agy)-[0-9]+$` (ADR 027 §2). Only
+/// config validation uses this: chat-agent identity always comes from the `chat_agents` table.
+pub fn is_reserved_chat_agent_name(name: &str) -> bool {
+    name.rsplit_once('-').is_some_and(|(runner, n)| {
+        matches!(runner, "claude" | "codex" | "agy")
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chat_agent_names_are_reserved() {
+        for name in ["claude-1", "codex-12", "agy-3"] {
+            assert!(super::is_reserved_chat_agent_name(name), "{name}");
+        }
+        for name in [
+            "claude",
+            "claude-x",
+            "claude-1a",
+            "claude-",
+            "gemini-1",
+            "my-claude-1x",
+        ] {
+            assert!(!super::is_reserved_chat_agent_name(name), "{name}");
+        }
+    }
+
     use super::*;
 
     fn env_of(pairs: &[(&str, std::ffi::OsString)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {

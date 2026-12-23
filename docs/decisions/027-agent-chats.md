@@ -30,10 +30,11 @@ Mission Control calls DMs **chats**: the `CHATS` sidebar section, the `New chat`
   - The chat's channel is `dm-<runner>-<n>`.
 - **Storage:** a new table `chat_agents`, migrated online like other additive tables:
   - `peer TEXT PRIMARY KEY`, `runner TEXT NOT NULL`, `model TEXT` (NULL = harness default), `created_at TEXT NOT NULL`;
-  - plus whatever the runner layer needs to resume the native session (e.g. `session_id TEXT`).
+  - no session column: the native session to resume is derived from the chat's own `turn_runs`, like every resumable actor.
 - **CLI (user only):**
   - `ab dm new <runner> [--model <model>]` creates the agent and its chat, then prints the peer and channel id (`--json`).
   - `ab dm list` shows chat agents with runner and model.
+  - `ab dm archive <peer>` archives a chat (§4).
 
 ### 3. How a chat agent runs
 
@@ -52,7 +53,7 @@ Mission Control calls DMs **chats**: the `CHATS` sidebar section, the `New chat`
   - Each turn resumes the agent's previous native session when the adapter supports resume (`claude`, `codex`, `agy` all do). This departs on purpose from runtime.md's "fresh turns by default": a chat is one continuous conversation.
   - If resume fails or the session is missing, the turn starts fresh with the bounded chat history and records the new session.
   - Compaction and memory are left to the harness.
-- **Failures** post a short `system` notice into the chat itself (the harness error snippet), not to `#escalations`. Nobody else owns a chat agent.
+- **Failures** post a short `system` notice into the chat itself (the harness error snippet), not to `#escalations`. Nobody else owns a chat agent. A circuit-breaker pause is announced the same way. The Board therefore accepts `system` as a DM author (it wakes nobody); `ab msg post --as system` stays refused.
 
 ### 4. Archiving chats
 
@@ -61,9 +62,9 @@ Mission Control calls DMs **chats**: the `CHATS` sidebar section, the `New chat`
   - is read-only and hidden from the `CHATS` section;
   - has its history kept;
   - has pending wakes for it dropped;
-  - has any running turn of a chat agent cancelled, the same way an aborted build's turns are.
+  - has any running turn of a chat agent cancelled, the same way an aborted build's turns are: the turn ends `interrupted` with cause `chat-archived` and is never resumed or requeued.
 - **Reopening:**
-  - For the Director, a reactive role or a Lead, opening the same peer again (`ab dm open`, or picking it in `New chat`) clears `archived_at` and brings the chat back with its history.
+  - For the Director, a reactive role or a Lead, opening the same peer again (`ab dm open`, or picking it in `New chat`) clears `archived_at` and brings the chat back with its history. The peer is checked first: an archived chat with a disabled role or an ended build's Lead stays archived and refused.
   - A chat agent's archive is final; a new chat starts `<runner>-<n+1>`.
 - `ab dm list --archived` lists archived chats.
 
@@ -71,7 +72,7 @@ Mission Control calls DMs **chats**: the `CHATS` sidebar section, the `New chat`
 
 As specified in [`interface.md`](../design/interface.md) §2 Channels Tab, "Direct messages":
 
-- **New chat picker:** a `NEW AGENT` group (between `REPO AGENTS` and `BUILD LEADS`) lists `+ Claude Code` / `+ Codex` / `+ Antigravity` for the harnesses on `PATH`. Choosing one opens a model step titled `New chat · <harness>`.
+- **New chat picker:** a `NEW AGENT` group (between `REPO AGENTS` and `BUILD LEADS`) lists `+ Claude Code` / `+ Codex` / `+ Antigravity` for the harnesses on `PATH` (probed once at startup; headless and test renders list all three so frames stay deterministic). Choosing one opens a model step titled `New chat · <harness>`.
 - **Chat title:** a chat agent's chat is titled `@<peer> · <model>`, or `@<peer> · <runner> default`.
 - **Archiving:**
   - a `×` on the hovered or selected chat row;

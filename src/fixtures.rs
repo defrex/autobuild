@@ -212,6 +212,11 @@ base_branch = "main-v2"
 [director]
 mode = "reactive"
 runner = "agy"
+model = "gemini-4-neon-high"
+
+[director.fallback]
+runner = "claude"
+model = "claude-opus-5-5"
 
 [runtime]
 max_concurrent_turns = 8
@@ -230,9 +235,11 @@ commands = [
 
 [roles.default]
 runner = "agy"
+model = "gemini-4-neon-high"
 
 [roles.plan-reviewer]
 runner = "codex"
+model = "gpt-6.1-sol"
 
 [roles.code-reviewer]
 runner = "codex"
@@ -2568,15 +2575,20 @@ impl ReplySimulator {
             let (claim_turn_id, sim_turn_id) = if responder == "director" {
                 (DIRECTOR_LIVE_TURN_ID.to_string(), None)
             } else if !responder.starts_with("lead:") {
-                // A reactive role answering its DM: a short-lived repo-level turn.
+                // A reactive role or chat agent answering its DM: a short-lived repo-level
+                // turn, on the chat agent's own runner and model (ADR 027).
                 let tid = format!("trn_fix_role_reply_{}", self.lead_turn_seq);
                 self.lead_turn_seq += 1;
+                let (runner, model) = match board.chat_agent(&responder)? {
+                    Some(a) => (a.runner, a.model),
+                    None => ("agy".to_string(), Some("gemini-2.5-pro".to_string())),
+                };
                 board.start_turn_run(
                     Some(&tid),
                     &responder,
                     None,
-                    "agy",
-                    Some("gemini-2.5-pro"),
+                    &runner,
+                    model.as_deref(),
                     None,
                 )?;
                 (tid.clone(), Some(tid))
@@ -3300,6 +3312,26 @@ mod tests {
             assert_eq!(dm.kind, "dm");
             assert_eq!(dm.peer.as_deref(), Some("director"));
             assert_eq!(h.latest_author("dm-director"), "director");
+        }
+
+        #[test]
+        fn chat_agent_posts_are_answered_on_the_agents_runner_and_model() {
+            let mut h = Harness::new();
+            let (agent, ch) = h.board.create_chat_agent("codex", Some("m")).unwrap();
+            let msg = h
+                .board
+                .post_message(&ch.id, None, "user", "hi", &[])
+                .unwrap();
+            let wid = h.wake_for_message(&agent.peer, msg.id);
+            h.sim.step(&mut h.board, 10).unwrap();
+            let (status, turn) = h.wake(wid);
+            assert_eq!(status, "running");
+            let turn = h.board.get_turn_run(&turn.unwrap()).unwrap().unwrap();
+            assert_eq!(turn.actor, agent.peer);
+            assert_eq!(turn.runner, "codex");
+            assert_eq!(turn.model.as_deref(), Some("m"));
+            h.sim.step(&mut h.board, 10 + SIM_REPLY_TICKS).unwrap();
+            assert_eq!(h.latest_author(&ch.id), agent.peer);
         }
 
         #[test]

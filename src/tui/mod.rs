@@ -187,16 +187,40 @@ impl LiveCopy {
 struct LoopFlags {
     force_refresh: bool,
     quit_now: bool,
-    /// A DM to open off the UI thread (`AppAction::OpenDm`), started by the run loop.
-    open_dm: Option<String>,
+    /// A DM operation to run off the UI thread (`OpenDm`, `NewChat`, `ArchiveDm`), started by
+    /// the run loop.
+    dm_op: Option<dm::DmOp>,
 }
 
-/// Runs `ab dm open` semantics for `peer` on a one-shot thread and sends the result to `tx`.
-fn spawn_dm_open(repo_root: PathBuf, peer: String, tx: mpsc::Sender<dm::DmOpenDone>) {
+/// Runs `ab dm open` / `dm new` / `dm archive` semantics on a one-shot thread and sends the
+/// result to `tx`.
+fn spawn_dm_op(repo_root: PathBuf, op: dm::DmOp, tx: mpsc::Sender<dm::DmOpDone>) {
     std::thread::spawn(move || {
-        let result = data::open_dm(&repo_root, &peer);
-        let _ = tx.send(dm::DmOpenDone { peer, result });
+        let result = match &op {
+            dm::DmOp::Open(peer) => data::open_dm(&repo_root, peer).map(|id| (peer.clone(), id)),
+            dm::DmOp::New { runner, model } => data::new_chat(&repo_root, runner, model.as_deref()),
+            dm::DmOp::Archive { peer, .. } => {
+                data::archive_dm(&repo_root, peer).map(|id| (peer.clone(), id))
+            }
+        };
+        let _ = tx.send(dm::DmOpDone { op, result });
     });
+}
+
+/// The [`dm::DmOp`] of a DM action, if `action` is one.
+fn dm_op_of(action: &AppAction) -> Option<dm::DmOp> {
+    match action {
+        AppAction::OpenDm { peer } => Some(dm::DmOp::Open(peer.clone())),
+        AppAction::NewChat { runner, model } => Some(dm::DmOp::New {
+            runner: runner.clone(),
+            model: model.clone(),
+        }),
+        AppAction::ArchiveDm { peer } => Some(dm::DmOp::Archive {
+            peer: peer.clone(),
+            id: crate::board::dm_channel_id(peer),
+        }),
+        _ => None,
+    }
 }
 
 /// Routes one terminal input event to the app and performs the resulting [`AppAction`].
@@ -231,9 +255,14 @@ fn dispatch_event(
         }
         AppAction::Quit => flags.quit_now = true,
         AppAction::SelectionChanged => flags.force_refresh = true,
-        AppAction::OpenDm { peer } => {
-            if app.begin_dm_open(&peer) {
-                flags.open_dm = Some(peer);
+        AppAction::OpenDm { .. } | AppAction::NewChat { .. } | AppAction::ArchiveDm { .. } => {
+            // An archive already moved the selection: reload the newly selected feed now, so
+            // the archived chat's messages never render under the next chat's title.
+            flags.force_refresh |= matches!(action, AppAction::ArchiveDm { .. });
+            if let Some(op) = dm_op_of(&action)
+                && app.begin_dm_op(op.clone())
+            {
+                flags.dm_op = Some(op);
             }
         }
         AppAction::SendDirectorMessage(draft) => {
@@ -478,6 +507,8 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
         .map(crate::updates::UpdateChecker::reader);
     let fixture_release = fixture_update(opts.fixture_label.as_deref());
     let mut loader = TuiDataLoader::new(opts.repo_root.clone());
+    // Only the live loop offers just the chat harnesses on `PATH`, read once here (ADR 027 §2).
+    loader.set_harness_probe(data::HarnessProbe::Path(std::env::var_os("PATH")));
     let mut app = App::new(opts.fixture_label);
     app.restart_foreground = opts.unsent_draft.is_some();
     app.truecolor = app::colorterm_supports_truecolor(std::env::var("COLORTERM").ok().as_deref());
@@ -507,8 +538,8 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
     let mut copy = LiveCopy::new();
     // Upgrade ticket filing and restart requests (ADR 021 §2); live mode only.
     let mut jobs = UpdateWorker::new(opts.repo_root.clone());
-    // Off-thread DM opens (ADR 025): one-shot threads report back here.
-    let (dm_tx, dm_rx) = mpsc::channel::<dm::DmOpenDone>();
+    // Off-thread DM operations (ADR 025, ADR 027): one-shot threads report back here.
+    let (dm_tx, dm_rx) = mpsc::channel::<dm::DmOpDone>();
 
     let exit = loop {
         if let Some(shutdown) = &opts.external_shutdown
@@ -550,7 +581,7 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
             ..LoopFlags::default()
         };
         let mut base = event_poll_timeout(app.visible_channel_replying());
-        if ingest.busy() || copy.active() || jobs.busy() || app.dm_open_pending.is_some() {
+        if ingest.busy() || copy.active() || jobs.busy() || app.dm_op_pending.is_some() {
             // Surface ingest, copy and DM-open results promptly without raising idle redraw cost.
             base = base.min(INGEST_POLL_TIMEOUT);
         }
@@ -587,13 +618,13 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
         app.tick_autoscroll(&last_hits, now);
         copy.service(&mut app, &mut guard, now);
 
-        if let Some(peer) = flags.open_dm.take() {
-            spawn_dm_open(opts.repo_root.clone(), peer, dm_tx.clone());
+        if let Some(op) = flags.dm_op.take() {
+            spawn_dm_op(opts.repo_root.clone(), op, dm_tx.clone());
         }
         // Drained right before the poll, so a just-opened DM is selected and loaded in the same
         // iteration and the previous channel's messages never render under its title.
         while let Ok(done) = dm_rx.try_recv() {
-            flags.force_refresh |= app.finish_dm_open(done);
+            flags.force_refresh |= app.finish_dm_op(done);
         }
 
         if flags.force_refresh || last_poll.elapsed() >= opts.poll_interval {
@@ -763,11 +794,13 @@ fn apply_headless_action(
                 .find(|c| c.kind == "dm" && c.peer.as_deref() == Some(peer.as_str()))
                 .map(|c| c.id.clone())
             {
-                // Already on the Board: focus it, then load its real messages.
+                // Already on the Board: reopen it locally (an archived role chat comes back),
+                // focus it, then load its real messages.
+                if let Some(c) = app.channels.iter_mut().find(|c| c.id == id) {
+                    c.archived_at = None;
+                }
                 app.focus_dm_channel(&id, &peer);
-                let target = app.active_feed_load_target().cloned();
-                let snap = loader.load_full(target.as_ref())?;
-                app.apply_snapshot(snap);
+                reload_feed_keeping_local_chats(app, loader)?;
             } else {
                 // Headless mode never writes to the Board: show a local, empty DM. No load, since
                 // a snapshot would replace `app.channels` and drop the local row.
@@ -775,6 +808,32 @@ fn apply_headless_action(
                 app.focus_dm_channel(&id, &peer);
                 app.reset_loaded_channel(&id);
             }
+        }
+        AppAction::NewChat { runner, model } => {
+            // A local, empty chat for the next `<runner>-<n>`; nothing is written.
+            let n = app
+                .chat_agents
+                .keys()
+                .filter_map(|p| p.strip_prefix(&format!("{runner}-")))
+                .filter_map(|n| n.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let peer = format!("{runner}-{n}");
+            let id = crate::board::dm_channel_id(&peer);
+            app.chat_agents.insert(peer.clone(), (runner, model));
+            app.focus_dm_channel(&id, &peer);
+            app.reset_loaded_channel(&id);
+        }
+        AppAction::ArchiveDm { peer } => {
+            // Archive locally (the App already moved the selection), then load the newly
+            // selected feed so the archived chat's messages never show under the next title.
+            let id = crate::board::dm_channel_id(&peer);
+            if let Some(c) = app.channels.iter_mut().find(|c| c.id == id) {
+                c.archived_at = Some("archived".into());
+            }
+            app.dm_archive_pending.remove(&id);
+            reload_feed_keeping_local_chats(app, loader)?;
         }
         AppAction::FileUpgradeTicket { .. } | AppAction::RequestRestartNow { .. } => {
             // The App already admitted the job (`[Filing…]` / `↻ Restarting…` show); headless
@@ -785,6 +844,19 @@ fn apply_headless_action(
         }
     }
     Ok(false)
+}
+
+/// Loads the selected feed headlessly but keeps the local chat state (archived rows, local
+/// chats and chat agents), which a snapshot of the read-only Board would otherwise undo.
+fn reload_feed_keeping_local_chats(app: &mut App, loader: &mut TuiDataLoader) -> Result<()> {
+    let channels = app.channels.clone();
+    let chat_agents = app.chat_agents.clone();
+    let target = app.active_feed_load_target().cloned();
+    let snap = loader.load_full(target.as_ref())?;
+    app.apply_snapshot(snap);
+    app.channels = channels;
+    app.chat_agents = chat_agents;
+    Ok(())
 }
 
 /// The deterministic mock release a fixture scenario publishes (only `update` has one); live
