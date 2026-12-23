@@ -2634,7 +2634,10 @@ fn launch_of_an_archived_chat_agent_is_refused_and_retires_its_unowned_wakes() {
     assert_eq!(active, 0);
     // An open chat launches normally (Board-level unarchive only to exercise the check).
     f.board.unarchive_dm("claude-1").unwrap();
-    assert_eq!(launch_chat(&mut f, "t_chat", &[]).unwrap().actor, "claude-1");
+    assert_eq!(
+        launch_chat(&mut f, "t_chat", &[]).unwrap().actor,
+        "claude-1"
+    );
 }
 
 #[test]

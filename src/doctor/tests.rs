@@ -674,6 +674,27 @@ fn config_checks_report_a_reserved_dm_channel_name() {
 }
 
 #[test]
+fn config_checks_report_a_reserved_chat_agent_role_name() {
+    // ADR 027 §2: `<runner>-<n>` is reserved for chat agents.
+    let tmp = TempDir::new().unwrap();
+    write_rel(
+        tmp.path(),
+        PERSONAL_TOML,
+        "[roles.claude-1]\nkind = \"reactive\"\ndescription = \"x\"\n",
+    );
+    let out = super::config::checks(tmp.path());
+    let base = find(&out.checks, "config.autobuild_toml");
+    assert_eq!(base.status, Status::Error, "{base:?}");
+    assert!(
+        base.detail
+            .as_deref()
+            .unwrap()
+            .contains("invalid or reserved role name claude-1"),
+        "{base:?}"
+    );
+}
+
+#[test]
 fn config_checks_name_a_broken_personal_primary() {
     // Invalid value: validation names the personal label.
     let tmp = TempDir::new().unwrap();
