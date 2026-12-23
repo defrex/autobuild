@@ -146,7 +146,7 @@ fn build_history_is_snapshotted_at_event_time() {
         .unwrap();
     board
         .conn()
-        .execute("DELETE FROM messages WHERE channel_id = 'build-snap'", [])
+        .execute("DELETE FROM messages WHERE channel_id = 'snap'", [])
         .unwrap();
 
     // 5. The journal, read afterwards.
@@ -222,7 +222,7 @@ fn messages_snapshot_build_refs_only_in_build_channels() {
         .unwrap();
     let before = board.latest_event_id().unwrap();
     let msg = board
-        .post_message("build-m", None, "lead:m", "hello @director", &[])
+        .post_message("m", None, "lead:m", "hello @director", &[])
         .unwrap();
     board
         .post_message("general", None, "user", "hi", &[])
@@ -233,7 +233,7 @@ fn messages_snapshot_build_refs_only_in_build_channels() {
     assert_eq!(rows[0].build_id.as_deref(), Some(build.id.as_str()));
     let p = &rows[0].payload;
     assert_eq!(p["message_id"], json!(msg.id));
-    assert_eq!(p["channel"], "build-m");
+    assert_eq!(p["channel"], "m");
     assert_eq!(p["author"], "lead:m");
     assert_eq!(p["body"], "hello @director");
     assert_eq!(p["body_truncated"], json!(false));
@@ -286,7 +286,7 @@ fn briefing_changes_on_general_only() {
     board.set_pinned_summary("general", "FYI all good").unwrap(); // unchanged: no row
     board.clear_pinned_summary("general").unwrap();
     board.set_pinned_summary("general", "  ").unwrap();
-    board.set_pinned_summary("build-b", "pin").unwrap(); // not general: no row
+    board.set_pinned_summary("b", "pin").unwrap(); // not general: no row
     let rows = board.list_events_after(before, 10).unwrap();
     let got: Vec<(Value, Value)> = rows
         .iter()
@@ -319,7 +319,7 @@ fn orphaned_builds_are_journaled_with_the_health_wake_only() {
         .create_build("busy", None, "main", "ab/busy", "/wt2", None, 75)
         .unwrap();
     board
-        .post_message("build-orph", None, "lead:orph", "last words", &[])
+        .post_message("orph", None, "lead:orph", "last words", &[])
         .unwrap();
     // `busy` has a pending Lead wake, so it is not orphaned.
     board

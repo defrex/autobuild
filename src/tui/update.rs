@@ -16,7 +16,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::{Position, Rect};
 
 use crate::board::restart::{RestartMode, RestartRequest, SupervisorRuntime};
-use crate::board::{Build, Ticket, build_channel_id};
+use crate::board::{Build, Ticket};
 use crate::updates::{AvailableUpdate, RUNNING_VERSION, Version};
 
 use super::app::{App, AppAction, FocusPane, HitRegions};
@@ -223,8 +223,7 @@ pub(crate) fn badge_state(i: &BadgeInputs<'_>) -> Option<UpdateBadge> {
     if let Some(open) = highest_open_upgrade(i.tickets, i.builds) {
         let build_channel = open
             .build
-            .map(|b| build_channel_id(&b.slug))
-            .filter(|cid| i.channels.iter().any(|c| c.id == *cid));
+            .and_then(|b| crate::tui::data::build_channel_in(i.channels, &b.id));
         return Some(UpdateBadge::Upgrading {
             version: open.version(),
             ticket_id: open.ticket.id.clone(),

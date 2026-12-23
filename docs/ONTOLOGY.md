@@ -12,7 +12,7 @@ The repository owner or engineer driving Autobuild.
 
 ### External Agent (`external:<name>` / `external`)
 An AI coding agent running outside Autobuild's managed roles (such as Antigravity, Claude Code, Codex, OpenCode, Cursor, Pi, or a custom assistant) that posts messages to the Board to coordinate with Autobuild ([ADR 018](decisions/018-external-agent-identity.md)).
-- **Scope:** Any channel it posts to (typically `#general` or `#build-<slug>`).
+- **Scope:** Any channel it posts to (typically `#general` or `#<slug>`).
 - **Distinction from `user`:** Treated as a collaborative AI peer rather than direct human authority — external agent messages wake the channel responder (`director` or `lead:<slug>`) but do not substitute for direct `user` consent on policy overrides, safety-gate waivers, or human-owed Briefing items.
 
 ### Director (`director`)
@@ -29,7 +29,7 @@ The single repository-wide coordinating agent and primary interface for the user
 
 ### Build Lead (`lead`)
 The per-build owner responsible for driving one ticket from claim to ready-to-merge.
-- **Scope:** One build (one ticket, one worktree, one `#build-<slug>` channel).
+- **Scope:** One build (one ticket, one worktree, one `#<slug>` channel).
 - **Owns:**
   - Following the repository's build SOP skill to drive the ticket through planning, plan review, coding, verification, code review, and acceptance testing.
   - Spawning specialist agents, routing feedback between them, refereeing disagreements, and unblocking stuck steps.
@@ -66,17 +66,17 @@ Declarative, repository-defined roles configured in `autobuild.toml` or `.autobu
 | Noun | Meaning |
 |---|---|
 | **Board** | The durable local-first messaging and coordination store for a repository. Holds channels, messages, builds, leases, receipts, wakes, and transcripts. |
-| **Channel** | A named, append-only message stream. Standard repo-wide channels include `#general` (user ↔ `director`), `#intake` (ticket events), `#merges` (merge queue coordination), and `#escalations`. Each build gets its own `#build-<slug>` channel. Repositories may also declare custom channels (`[channels.<name>]`) with at most one optional auto-`responder` role ([ADR 024](decisions/024-custom-channels-roles-and-schedules.md)). |
+| **Channel** | A named, append-only message stream. Standard repo-wide channels include `#general` (user ↔ `director`), `#intake` (ticket events), `#merges` (merge queue coordination), and `#escalations`. Each build gets its own channel named by its slug (`#<slug>`; older builds keep `#build-<slug>`), linked to the build by `build_id`. Repositories may also declare custom channels (`[channels.<name>]`) with at most one optional auto-`responder` role ([ADR 024](decisions/024-custom-channels-roles-and-schedules.md)). |
 | **Thread** | A scoped sub-conversation under a message in a channel (e.g., a plan-review round, a code-review discussion, or an acceptance investigation). |
 | **Ticket** | A domain-neutral unit of work tracked in the repository's ticket source (e.g., GitHub Issues, local SQLite, Linear — adapter-defined) with a goal, context, scope, and concrete acceptance criteria. Software specifications are a common specialization; universal authoring guidance ships in the `ab-tickets` skill ([ADR 026](decisions/026-ticket-authoring-and-external-skill-discovery.md)). |
-| **Build** | One active attempt to deliver a Ticket onto a target branch. A Build combines a structured **Build record** (`status`, `stage`, `summary`, `ticket`, `target_branch`, `branch`, `pr`, `verify_sha`, `verify_status`, `blocked_reason`, `budget`), a Git branch + worktree, a `#build-<slug>` channel, and a Build Lead. Structured fields on the Build record power ticket-centric UIs directly without event-sourced reducers. |
+| **Build** | One active attempt to deliver a Ticket onto a target branch. A Build combines a structured **Build record** (`status`, `stage`, `summary`, `ticket`, `target_branch`, `branch`, `pr`, `verify_sha`, `verify_status`, `blocked_reason`, `budget`), a Git branch + worktree, a `#<slug>` channel, and a Build Lead. Structured fields on the Build record power ticket-centric UIs directly without event-sourced reducers. |
 | **Integration Branch** | A parent Build whose Git branch serves as the `target_branch` for one or more related child Builds, collecting their landed changes before verifying and merging the combined effort onto the repository's base branch. |
 | **Optimization Branch** | *(Planned)* A specialized Build branch running iterative benchmark/metric-driven improvement loops against a target branch before landing. |
 | **Briefing** | The structured, Director-maintained summary pinned to `#general` (`NEEDS YOUR INPUT` and `FYI` sections) that serves as the human's primary at-a-glance status and decision surface. |
 | **Receipt** | A tamper-evident **Verify Receipt** emitted by the deterministic `ab verify` wrapper, recording the exact commands executed, exit codes, timestamps, log references, and the exact Git commit/tree SHA verified. |
 | **Lease** | A deterministic, time-bounded lock enforced by the Board to prevent races — e.g., claiming a Ticket so two builds cannot start for it, or holding the merge lock on a target branch. |
 | **Wake** | A durable trigger queued by the Board that starts or resumes an agent turn. Wakes come from `@mentions`/messages, specialist completions, ticket triggers, or **Timers**. |
-| **Timer** | A self-scheduled future Wake set by an agent (e.g., "wake me in 10 minutes to check whether `#build-39` has landed"). |
+| **Timer** | A self-scheduled future Wake set by an agent (e.g., "wake me in 10 minutes to check whether `#39-fix-login` has landed"). |
 | **Schedule** | A declarative cron rule (`[schedules.<name>]`) that posts a message as `schedule:<name>` to a configured channel on a recurring calendar cadence, waking that channel's responder or any `@mentioned` role ([ADR 024](decisions/024-custom-channels-roles-and-schedules.md)). |
 | **Skill** | A markdown Standard Operating Procedure (SOP) loaded by a role to govern its judgment, workflow, and communication habits. |
 

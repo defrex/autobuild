@@ -269,14 +269,14 @@ fn finish_dm_op_always_clears_pending_and_reports_errors() {
 #[test]
 fn reply_indicator_follows_the_dm_peer() {
     let none = Default::default();
-    let r = reply_responder_for_channel("dm-director", Some("director"), &none).unwrap();
+    let r = reply_responder_for_channel("dm-director", Some("director"), None, &none).unwrap();
     assert_eq!(
         (r.actor.as_str(), r.label.as_str()),
         ("director", "director")
     );
-    let r = reply_responder_for_channel("dm-lead-x", Some("lead:x"), &none).unwrap();
+    let r = reply_responder_for_channel("dm-lead-x", Some("lead:x"), None, &none).unwrap();
     assert_eq!((r.actor.as_str(), r.label.as_str()), ("lead:x", "lead"));
-    let r = reply_responder_for_channel("dm-feedback", Some("feedback"), &none).unwrap();
+    let r = reply_responder_for_channel("dm-feedback", Some("feedback"), None, &none).unwrap();
     assert_eq!(r.actor, "feedback");
 
     let mut app = app();

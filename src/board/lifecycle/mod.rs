@@ -24,10 +24,8 @@ use uuid::Uuid;
 use super::failover::{
     DirectorFailure, DirectorFailureOutcome, DirectorLaunchFacts, TurnCompletion, lead_failure_body,
 };
-use super::queries::{row_to_specialist_job, row_to_turn_run};
-use super::{
-    Board, Lease, PostOptions, SpecialistJob, TurnRun, TurnUsage, build_channel_id, now_rfc3339,
-};
+use super::queries::{channel_for_build_conn, row_to_specialist_job, row_to_turn_run};
+use super::{Board, Lease, PostOptions, SpecialistJob, TurnRun, TurnUsage, now_rfc3339};
 use crate::config::{DirectorFallbackConfig, ResolvedRoleRunner};
 use crate::runner_overrides::{EffectiveRunner, PartialRunnerOverride, RunnerTarget};
 
@@ -1129,9 +1127,10 @@ pub fn is_review_mark(used: i64, budget: i64, interval: i64) -> bool {
 
 /// ADR 013 soft review notice posted to `#escalations` at a review mark. It mentions only
 /// `@director` (never the Lead) and does not pause the Build.
-pub fn review_notice_body(slug: &str, used: i64, budget: i64) -> String {
+/// `channel` is the build's channel id (ADR 028).
+pub fn review_notice_body(slug: &str, channel: &str, used: i64, budget: i64) -> String {
     format!(
-        "@director Build `{slug}` has used {used}/{budget} turns. Review whether it is making progress; it keeps running. Check `#build-{slug}`."
+        "@director Build `{slug}` has used {used}/{budget} turns. Review whether it is making progress; it keeps running. Check `#{channel}`."
     )
 }
 
@@ -1300,12 +1299,13 @@ fn post_review_notice_tx(tx: &Transaction<'_>, build_id: &str, interval: i64) ->
     {
         return Ok(());
     }
+    let channel = channel_for_build_conn(tx, build_id)?.unwrap_or_else(|| slug.clone());
     Board::insert_message_tx(
         tx,
         "escalations",
         None,
         "system",
-        &review_notice_body(&slug, used, budget),
+        &review_notice_body(&slug, &channel, used, budget),
         &[],
         PostOptions::default(),
     )?;
@@ -1636,6 +1636,8 @@ pub struct CompletionPlan {
     pub delivery: Option<PromptDelivery>,
     pub build_slug: Option<String>,
     pub build_status: Option<String>,
+    /// The build's channel (ADR 028), `None` when the turn has no build or its channel row is gone.
+    pub build_channel: Option<String>,
 }
 
 impl CompletionPlan {
@@ -1676,6 +1678,10 @@ impl CompletionPlan {
                 .unwrap_or((None, None)),
             None => (None, None),
         };
+        let build_channel = match turn.build_id.as_deref() {
+            Some(bid) => channel_for_build_conn(tx, bid)?,
+            None => None,
+        };
         Ok(Self {
             turn,
             job,
@@ -1683,6 +1689,7 @@ impl CompletionPlan {
             delivery,
             build_slug,
             build_status,
+            build_channel,
         })
     }
 
@@ -2100,7 +2107,9 @@ fn apply_specialist_outcome_tx(
         .build_slug
         .clone()
         .unwrap_or_else(|| job.build_id.clone());
-    let ch = build_channel_id(&slug);
+    // A missing build channel skips the posts; the `specialist_done` wake still goes out with a
+    // NULL channel so the Lead learns the job ended.
+    let ch: Option<String> = plan.build_channel.clone();
     let build_finished = matches!(plan.build_status.as_deref(), Some("merged" | "aborted"));
     let actor = format!("{}:{}", job.role, slug);
     let transcript = input
@@ -2268,19 +2277,21 @@ fn apply_specialist_outcome_tx(
     if changed == 1 {
         if let Some((mode, notice)) = successor {
             let successor_id = insert_successor_tx(tx, job, mode, now)?;
-            Board::post_message_with_options_tx(
-                tx,
-                &ch,
-                job.thread_id,
-                "system",
-                &format!("{notice} (`{successor_id}`)"),
-                &[],
-                PostOptions {
-                    suppress_lead_wake: true,
-                    ..PostOptions::default()
-                },
-                now,
-            )?;
+            if let Some(ch) = ch.as_deref() {
+                Board::post_message_with_options_tx(
+                    tx,
+                    ch,
+                    job.thread_id,
+                    "system",
+                    &format!("{notice} (`{successor_id}`)"),
+                    &[],
+                    PostOptions {
+                        suppress_lead_wake: true,
+                        ..PostOptions::default()
+                    },
+                    now,
+                )?;
+            }
             summary.successor_job_id = Some(successor_id);
             summary.successor_mode = Some(mode.as_str());
         } else if status != "cancelled" && !build_finished {
@@ -2291,27 +2302,34 @@ fn apply_specialist_outcome_tx(
                 .as_ref()
                 .and_then(|d| d.launch_hwm)
                 .unwrap_or(0);
-            let reported: Option<i64> = tx.query_row(
-                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND author = ?2 AND id > ?3",
-                params![ch, actor, since],
-                |r| r.get(0),
-            )?;
-            let wake_msg = if silent {
-                None
-            } else if let Some(notice) = notice_for_terminal {
-                Some(Board::post_message_with_options_tx(
+            let reported: Option<i64> = match ch.as_deref() {
+                Some(ch) => tx.query_row(
+                    "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND author = ?2 AND id > ?3",
+                    params![ch, actor, since],
+                    |r| r.get(0),
+                )?,
+                None => None,
+            };
+            let post = |body: &str| -> Result<i64> {
+                let ch = ch.as_deref().context("no build channel")?;
+                Board::post_message_with_options_tx(
                     tx,
-                    &ch,
+                    ch,
                     job.thread_id,
                     "system",
-                    &notice,
+                    body,
                     &[],
                     PostOptions {
                         suppress_lead_wake: true,
                         ..PostOptions::default()
                     },
                     now,
-                )?)
+                )
+            };
+            let wake_msg = if silent || ch.is_none() {
+                None
+            } else if let Some(notice) = notice_for_terminal {
+                Some(post(&notice)?)
             } else if reported.is_some() {
                 reported
             } else {
@@ -2325,22 +2343,10 @@ fn apply_specialist_outcome_tx(
                     format!("\n\n```\n{}\n```", input.tail_excerpt)
                 };
                 let transcript_rel = transcript.as_deref().unwrap_or("");
-                Some(Board::post_message_with_options_tx(
-                    tx,
-                    &ch,
-                    job.thread_id,
-                    "system",
-                    &format!(
-                        "Specialist `{}` ({}) {status_str}. Transcript: `.autobuild/artifacts/{transcript_rel}`{excerpt}",
-                        job.role, job.id
-                    ),
-                    &[],
-                    PostOptions {
-                        suppress_lead_wake: true,
-                        ..PostOptions::default()
-                    },
-                    now,
-                )?)
+                Some(post(&format!(
+                    "Specialist `{}` ({}) {status_str}. Transcript: `.autobuild/artifacts/{transcript_rel}`{excerpt}",
+                    job.role, job.id
+                ))?)
             };
             tx.execute(
                 "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
@@ -2546,23 +2552,26 @@ impl Board {
                     )
                     .optional()?
                     .unwrap_or_else(|| job.build_id.clone());
-                let ch = build_channel_id(&slug);
-                let msg = Board::post_message_with_options_tx(
-                    &tx,
-                    &ch,
-                    job.thread_id,
-                    "system",
-                    &format!(
-                        "Specialist `{}` ({}) was still running when a previous supervisor stopped, and its outcome is unknown. Marked interrupted; `ab spawn {}` starts a fresh attempt with the same assignment.",
-                        job.role, job.id, job.role
-                    ),
-                    &[],
-                    PostOptions {
-                        suppress_lead_wake: true,
-                        ..PostOptions::default()
-                    },
-                    &now,
-                )?;
+                let ch = channel_for_build_conn(&tx, &job.build_id)?;
+                let msg = match ch.as_deref() {
+                    Some(ch) => Some(Board::post_message_with_options_tx(
+                        &tx,
+                        ch,
+                        job.thread_id,
+                        "system",
+                        &format!(
+                            "Specialist `{}` ({}) was still running when a previous supervisor stopped, and its outcome is unknown. Marked interrupted; `ab spawn {}` starts a fresh attempt with the same assignment.",
+                            job.role, job.id, job.role
+                        ),
+                        &[],
+                        PostOptions {
+                            suppress_lead_wake: true,
+                            ..PostOptions::default()
+                        },
+                        &now,
+                    )?),
+                    None => None,
+                };
                 tx.execute(
                     "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
                      VALUES (?1, 'specialist_done', ?2, ?3, 'pending', ?4)",
@@ -2923,10 +2932,12 @@ impl Board {
             "`{}` reconciled held orphaned turn `{}` (`{}`) as assumed-dead: {}. Its holds were released; it will not be auto-resumed.",
             req.actor, req.turn_id, plan.turn.actor, req.reason
         );
-        let channels: Vec<String> = match plan.build_slug.as_deref() {
-            Some(slug) => vec![build_channel_id(slug), "escalations".to_string()],
-            None => vec!["escalations".to_string(), "general".to_string()],
-        };
+        let channels: Vec<String> =
+            match (plan.build_slug.as_deref(), plan.build_channel.as_deref()) {
+                (Some(_), Some(ch)) => vec![ch.to_string(), "escalations".to_string()],
+                (Some(_), None) => vec!["escalations".to_string()],
+                (None, _) => vec!["escalations".to_string(), "general".to_string()],
+            };
         for ch in channels {
             Board::post_message_with_options_tx(
                 &tx,

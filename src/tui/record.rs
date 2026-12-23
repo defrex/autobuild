@@ -391,7 +391,11 @@ fn apply_build_step(ws: &FixtureWorkspace, step: &RecordBuild) -> Result<()> {
         None,
     )?;
     if let Some(pinned) = &step.pinned {
-        board.set_pinned_summary(&crate::board::build_channel_id(&step.slug), pinned)?;
+        let build = board
+            .get_build_by_slug(&step.slug)?
+            .with_context(|| format!("build not found: {}", step.slug))?;
+        let ch = board.build_channel(&build)?;
+        board.set_pinned_summary(&ch, pinned)?;
     }
     Ok(())
 }

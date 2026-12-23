@@ -1237,7 +1237,7 @@ fn verify_infers_the_build_from_an_external_worktree_and_prints_an_absolute_log(
     // The Board post names the absolute log path too.
     let post = repo
         .board()
-        .read_messages(Some("build-infer"), None, None, 500)
+        .read_messages(Some("infer"), None, None, 500)
         .unwrap()
         .into_iter()
         .rev()

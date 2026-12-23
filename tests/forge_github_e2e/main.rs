@@ -425,7 +425,7 @@ impl Harness {
         assert!(
             wait_until(WAIT, || count_msgs(
                 &self.root,
-                "build-sentinel",
+                "sentinel",
                 &format!("CI failed on PR #2 at `{}`: {name}", short(SENTINEL_SHA))
             ) == 1),
             "settle sentinel {name} never routed"
@@ -475,16 +475,16 @@ fn pr_lifecycle_discovery_etag_ci_reviews_and_director_merge() {
     // 1. Discovery by branch attaches the PR; the pre-existing comment is baseline only.
     h.wait_discovered(STALE);
     h.settle();
-    assert_eq!(count_msgs(&root, "build-feat", "pre-existing note"), 0);
+    assert_eq!(count_msgs(&root, "feat", "pre-existing note"), 0);
     assert_eq!(
-        count_msgs(&root, "build-feat", "CI "),
+        count_msgs(&root, "feat", "CI "),
         0,
         "pending CI is never posted"
     );
 
     // 2. Conditional re-polls answer 304 and produce nothing new.
     let feat = build(&root, "feat");
-    let msgs_before = messages(&root, "build-feat").len();
+    let msgs_before = messages(&root, "feat").len();
     let seen_before = seen_rows(&root, &feat.id);
     let since = h.mock.log_len();
     let routes = [
@@ -503,7 +503,7 @@ fn pr_lifecycle_discovery_etag_ci_reviews_and_director_merge() {
         h.mock.log().iter().rev().take(20).collect::<Vec<_>>()
     );
     h.settle();
-    assert_eq!(messages(&root, "build-feat").len(), msgs_before);
+    assert_eq!(messages(&root, "feat").len(), msgs_before);
     assert_eq!(seen_rows(&root, &feat.id), seen_before);
 
     // 3. CI failure wakes the Lead with the failing check; a rerun pass is posted once too.
@@ -516,9 +516,9 @@ fn pr_lifecycle_discovery_etag_ci_reviews_and_director_merge() {
         short(STALE)
     );
     assert!(
-        wait_until(WAIT, || count_msgs(&root, "build-feat", &failed) == 1),
+        wait_until(WAIT, || count_msgs(&root, "feat", &failed) == 1),
         "{:#?}",
-        messages(&root, "build-feat")
+        messages(&root, "feat")
     );
     assert_eq!(wakes_from(&root, "lead:feat", "CI failed"), 1);
     svc(&root, "lead:feat", Some("feat"))
@@ -538,11 +538,7 @@ fn pr_lifecycle_discovery_etag_ci_reviews_and_director_merge() {
         ],
     );
     let passed = format!("@lead:feat CI passed on PR #1 at `{}`.", short(STALE));
-    assert!(wait_until(WAIT, || count_msgs(
-        &root,
-        "build-feat",
-        &passed
-    ) == 1));
+    assert!(wait_until(WAIT, || count_msgs(&root, "feat", &passed) == 1));
     assert!(wait_until(WAIT, || count_msgs(
         &root,
         "merges",
@@ -550,8 +546,8 @@ fn pr_lifecycle_discovery_etag_ci_reviews_and_director_merge() {
     ) == 1));
     assert_eq!(wakes_from(&root, "lead:feat", "CI passed"), 1);
     h.settle();
-    assert_eq!(count_msgs(&root, "build-feat", "CI failed"), 1);
-    assert_eq!(count_msgs(&root, "build-feat", "CI passed"), 1);
+    assert_eq!(count_msgs(&root, "feat", "CI failed"), 1);
+    assert_eq!(count_msgs(&root, "feat", "CI passed"), 1);
 
     // 4. A human review wakes the Lead; a bot comment, and an agent-tagged comment from the
     // human's own login (forge.md §7.1), are recorded but suppressed.
@@ -586,11 +582,11 @@ fn pr_lifecycle_discovery_etag_ci_reviews_and_director_merge() {
     assert!(
         wait_until(WAIT, || count_msgs(
             &root,
-            "build-feat",
+            "feat",
             "@lead:feat New PR #1 review by alice (changes requested): > Please rename foo — https://github.com/o/r/pull/1#review-601"
         ) == 1),
         "{:#?}",
-        messages(&root, "build-feat")
+        messages(&root, "feat")
     );
     assert_eq!(wakes_from(&root, "lead:feat", "Please rename foo"), 1);
     assert!(wait_until(WAIT, || seen_key(
@@ -602,13 +598,13 @@ fn pr_lifecycle_discovery_etag_ci_reviews_and_director_merge() {
         "review:1:issue_comment:502"
     )));
     h.settle();
-    for ch in ["build-feat", "merges", "escalations", "general"] {
+    for ch in ["feat", "merges", "escalations", "general"] {
         assert_eq!(count_msgs(&root, ch, "ci-bot"), 0, "{ch}");
         assert_eq!(count_msgs(&root, ch, "coverage report"), 0, "{ch}");
         assert_eq!(count_msgs(&root, ch, "Addressed in"), 0, "{ch}");
     }
     assert_eq!(wakes_from(&root, "lead:feat", "Addressed in"), 0);
-    assert_eq!(count_msgs(&root, "build-feat", "Please rename foo"), 1);
+    assert_eq!(count_msgs(&root, "feat", "Please rename foo"), 1);
 
     let main_before = run_git(&root, &["rev-parse", "main"]);
     let wt = PathBuf::from(build(&root, "feat").worktree_path);
@@ -728,6 +724,7 @@ fn external_merge_auto_finalizes_without_director_turn() {
     let prompt = autobuild::runner::compose_lead_prompt_with(
         &autobuild::config::resolve_layout(&root).layout().unwrap(),
         &build(&root, "feat"),
+        "feat",
         None,
         &[],
         &[],

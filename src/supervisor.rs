@@ -19,7 +19,7 @@ use crate::board::lifecycle::{
 };
 use crate::board::{
     Board, Build, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, RunnerOverride, SpecialistJob,
-    Timer, TimerKind, build_channel_id, new_turn_id, now_rfc3339, turn_transcript_rel_path,
+    Timer, TimerKind, new_turn_id, now_rfc3339, turn_transcript_rel_path,
 };
 use crate::config::layout::{LayoutConflict, is_present, read_present};
 use crate::config::{
@@ -1629,7 +1629,7 @@ impl Supervisor {
             }
 
             let write_lease_key = format!("worktree-write:{}", build.slug);
-            let ch_id = build_channel_id(&build.slug);
+            let ch_id = board.build_channel(&build)?;
             let channel = board.get_channel(&ch_id)?;
             let recent = board.read_recent_messages(Some(&ch_id), job.thread_id, 25)?;
             let last_msg_before = board.latest_message_id(&ch_id)?;
@@ -1719,6 +1719,7 @@ impl Supervisor {
             let mut fresh_prompt = match compose_specialist_prompt_config(
                 &self.prompt_layout()?,
                 &build,
+                &ch_id,
                 &job,
                 channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
                 &recent,
@@ -2041,35 +2042,56 @@ impl Supervisor {
                 job.id
             ));
         }
-        let ch = build_channel_id(&build.slug);
-        let msg_id = match board.post_message_with_options(
-            &ch,
-            job.thread_id,
-            "system",
-            &format!(
-                "Specialist `{}` ({}) failed to launch: launch capture failed: {err:#}",
-                job.role, job.id
-            ),
-            &[],
-            PostOptions {
-                suppress_lead_wake: true,
-                suppress_mentions: true,
-                ..PostOptions::default()
-            },
-        ) {
-            Ok(m) => Some(m.id),
+        // A missing build channel only skips the notice: the `specialist_done` wake still goes
+        // out so the Lead learns the job ended.
+        let ch = match board.channel_for_build(&build.id) {
+            Ok(Some(ch)) => Some(ch),
+            Ok(None) => {
+                self.log_sink.log(format!(
+                    "[ab up] build `{}` has no build channel, skipping launch-failure notice for `{}`",
+                    build.slug, job.id
+                ));
+                None
+            }
             Err(e) => {
+                self.log_sink.log(format!(
+                    "[ab up] build channel lookup for `{}` failed, skipping launch-failure notice for `{}`: {e:#}",
+                    build.slug, job.id
+                ));
+                None
+            }
+        };
+        let msg_id = match ch.as_deref().map(|ch| {
+            board.post_message_with_options(
+                ch,
+                job.thread_id,
+                "system",
+                &format!(
+                    "Specialist `{}` ({}) failed to launch: launch capture failed: {err:#}",
+                    job.role, job.id
+                ),
+                &[],
+                PostOptions {
+                    suppress_lead_wake: true,
+                    suppress_mentions: true,
+                    ..PostOptions::default()
+                },
+            )
+        }) {
+            Some(Ok(m)) => Some(m.id),
+            Some(Err(e)) => {
                 self.log_sink.log(format!(
                     "[ab up] failed to post launch failure notice for `{}`: {e:#}",
                     job.id
                 ));
                 None
             }
+            None => None,
         };
         if let Err(e) = board.enqueue_wake(
             &format!("lead:{}", build.slug),
             "specialist_done",
-            Some(&ch),
+            ch.as_deref(),
             msg_id,
         ) {
             self.log_sink.log(format!(
@@ -2153,6 +2175,10 @@ impl Supervisor {
             return Ok(false);
         }
 
+        // Resolve the build channel (ADR 028) before taking the lease or claiming wakes, so a
+        // missing channel leaves nothing to roll back.
+        let ch = board.build_channel(&build)?;
+
         let lease_key = format!("turn:{target}");
         let lease_holder = format!("supervisor:{}", &Uuid::new_v4().simple().to_string()[..12]);
         let lease_ttl = self.turn_lease_ttl_seconds()?;
@@ -2183,7 +2209,6 @@ impl Supervisor {
             }
         };
 
-        let ch = build_channel_id(slug);
         let cursor = board.get_cursor(&target, &ch)?;
         let dm = DmTurnRead::load(board, &target)?;
         let cross_channel_msgs = board.cross_channel_wake_messages(
@@ -2220,6 +2245,7 @@ impl Supervisor {
                 compose_lead_prompt_with(
                     &layout,
                     &build,
+                    &ch,
                     channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
                     &unread,
                     &cross_channel_msgs,
@@ -3568,6 +3594,69 @@ mod tests {
             "{section}"
         );
         assert!(!section.contains(&hold.id), "{section}");
+    }
+
+    /// ADR 028 (B2): a Lead dispatch for a build whose channel row is gone fails before the
+    /// turn lease is taken or any wake is claimed, so nothing needs rolling back.
+    #[test]
+    fn dispatch_reactive_lead_without_a_build_channel_holds_nothing() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("board.db");
+        let mut board = Board::open_and_init(&db).unwrap();
+        let build = board
+            .create_build("nochan", None, "main", "ab/nochan", "/tmp/wt", None, 10)
+            .unwrap();
+        board
+            .conn()
+            .execute("DELETE FROM channels WHERE id = 'nochan'", [])
+            .unwrap();
+        board
+            .enqueue_wake("lead:nochan", "timer", None, None)
+            .unwrap();
+        let sup = Supervisor::new(dir.path().to_path_buf(), Config::default());
+        let err = sup
+            .dispatch_reactive_lead(&mut board, &db, &build.slug)
+            .unwrap_err();
+        assert!(err.to_string().contains("has no build channel"), "{err:#}");
+        assert!(
+            board
+                .get_active_lease("turn:lead:nochan")
+                .unwrap()
+                .is_none()
+        );
+        let pending = board.list_pending_wakes(Some("lead:nochan")).unwrap();
+        assert_eq!(pending.len(), 1, "the wake stays pending");
+    }
+
+    /// ADR 028 (B2): an abandoned specialist launch on a build with no channel row skips the
+    /// notice but still wakes the Lead with `specialist_done`.
+    #[test]
+    fn abandon_specialist_launch_without_a_build_channel_still_wakes_the_lead() {
+        let dir = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        let build = board
+            .create_build("lost", None, "main", "ab/lost", "/tmp/wt", None, 10)
+            .unwrap();
+        let job = board
+            .enqueue_specialist_job(&build.id, "coder", None, "work", true, false)
+            .unwrap();
+        board
+            .conn()
+            .execute("DELETE FROM channels WHERE id = 'lost'", [])
+            .unwrap();
+        let (sup, logs) = buffered_supervisor(dir.path(), Config::default());
+        sup.abandon_specialist_launch(&mut board, &build, &job, &anyhow::anyhow!("boom"));
+        let wakes = board.list_pending_wakes(Some("lead:lost")).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].reason, "specialist_done");
+        assert_eq!(wakes[0].channel_id, None);
+        assert_eq!(wakes[0].message_id, None);
+        let mut cursor = 0;
+        assert!(
+            new_log_lines(&logs, &mut cursor)
+                .iter()
+                .any(|l| l.contains("has no build channel, skipping launch-failure notice")),
+        );
     }
 
     #[test]

@@ -105,7 +105,7 @@ fn review_neutralizes_mentions_dedupes_and_suppresses_bots() {
         &mut diag,
         review("bot1", true, "bot says hi"),
     );
-    let posts = bodies(&board, "build-feat");
+    let posts = bodies(&board, "feat");
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert_eq!(parse_mentions(&posts[0]), vec!["lead:feat".to_string()]);
     assert_eq!(wake_count(&board, "director"), 0);
@@ -145,7 +145,7 @@ fn review_agent_authored_is_recorded_silently_even_without_bot_filter() {
         ),
         RouteOutcome::Routed
     );
-    assert!(bodies(&board, "build-feat").is_empty());
+    assert!(bodies(&board, "feat").is_empty());
     assert!(bodies(&board, "director").is_empty());
     assert_eq!(wake_count(&board, "lead:feat"), 0);
     assert_eq!(wake_count(&board, "director"), 0);
@@ -159,7 +159,7 @@ fn review_agent_authored_is_recorded_silently_even_without_bot_filter() {
         &mut diag,
         by_alice("h1", false, "please rename this"),
     );
-    let posts = bodies(&board, "build-feat");
+    let posts = bodies(&board, "feat");
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert!(posts[0].contains("please rename this"));
     assert_eq!(wake_count(&board, "lead:feat"), 1);
@@ -172,7 +172,7 @@ fn review_agent_authored_is_recorded_silently_even_without_bot_filter() {
         &mut diag,
         by_alice("a1", true, "🤖 Autobuild · lead · feat Addressed"),
     );
-    assert_eq!(bodies(&board, "build-feat").len(), 1);
+    assert_eq!(bodies(&board, "feat").len(), 1);
     assert_eq!(wake_count(&board, "lead:feat"), 1);
 }
 
@@ -202,10 +202,10 @@ fn ci_status_posts_once_per_key_and_merges_when_ready() {
         &mut diag,
         ci(CiState::Pending, "aaaa"),
     );
-    assert!(bodies(&board, "build-feat").is_empty());
+    assert!(bodies(&board, "feat").is_empty());
     route(&mut board, &h, None, &mut diag, ci(CiState::Failed, "aaaa"));
     route(&mut board, &h, None, &mut diag, ci(CiState::Failed, "aaaa"));
-    let posts = bodies(&board, "build-feat");
+    let posts = bodies(&board, "feat");
     assert_eq!(posts.len(), 1);
     assert_eq!(parse_mentions(&posts[0]), vec!["lead:feat".to_string()]);
     board
@@ -250,7 +250,7 @@ fn pr_closed_sets_state_and_posts_once() {
         .unwrap();
     route(&mut board, &h, None, &mut diag, ev());
     route(&mut board, &h, None, &mut diag, ev());
-    assert_eq!(bodies(&board, "build-feat").len(), 1);
+    assert_eq!(bodies(&board, "feat").len(), 1);
     assert_eq!(
         board
             .get_build_by_slug("feat")
@@ -260,6 +260,39 @@ fn pr_closed_sets_state_and_posts_once() {
             .as_deref(),
         Some("closed")
     );
+}
+
+#[test]
+fn routes_to_a_legacy_build_channel_by_link() {
+    let (_d, mut board, b) = setup();
+    let legacy = crate::board::rename_build_channel_to_legacy(board.conn(), &b.id).unwrap();
+    assert_eq!(legacy, "build-feat");
+    let h = Harness::new();
+    let mut diag = DiagState::default();
+    board
+        .set_build_pr(
+            "feat",
+            crate::board::forge::PrLinkUpdate::Set {
+                url: None,
+                number: Some(42),
+            },
+        )
+        .unwrap();
+    route(
+        &mut board,
+        &h,
+        None,
+        &mut diag,
+        ForgeEvent::PrClosed(EventPrClosed {
+            branch: "ab/feat".into(),
+            pr_number: Some(42),
+            closed_by: Some("someone".into()),
+            closed_at: Some("t1".into()),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(bodies(&board, "build-feat").len(), 1);
+    assert!(board.get_channel("feat").unwrap().is_none());
 }
 
 fn diag_ev(code: &str, msg: &str) -> ForgeEvent {
@@ -344,7 +377,7 @@ fn guarded_routing_with_foreign_lease_is_fenced_and_writes_nothing() {
         RouteOutcome::Fenced
     );
     assert!(!board.forge_event_seen("review:42:e9").unwrap());
-    assert!(bodies(&board, "build-feat").is_empty());
+    assert!(bodies(&board, "feat").is_empty());
 }
 
 #[test]

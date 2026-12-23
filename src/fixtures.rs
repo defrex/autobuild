@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::board::{
     Attachment, Board, CommandResultRecord, CreateTicketOptions, PostOptions, Ticket, TurnRun,
-    TurnUsage, build_channel_id, new_verify_receipt_id, turn_transcript_rel_path,
+    TurnUsage, new_verify_receipt_id, turn_transcript_rel_path,
 };
 use crate::config::{CONFIG_FILE, artifacts_dir, board_db_path, legacy_worktrees_dir};
 use crate::service::Service;
@@ -585,7 +585,7 @@ fn populate_showcase(
         None,
         None,
     )?;
-    let ch_integ = build_channel_id(slug_integ);
+    let ch_integ = build_channel_of(board, slug_integ)?;
     board.set_pinned_summary(
         &ch_integ,
         "Integration branch collecting t-100 (merged), t-102 (coding), and t-101 (queued).",
@@ -622,7 +622,7 @@ fn populate_showcase(
     for _ in 0..8 {
         board.increment_build_turns(&b_merged.id)?;
     }
-    let ch_merged = build_channel_id(slug_merged);
+    let ch_merged = build_channel_of(board, slug_merged)?;
     board.set_pinned_summary(
         &ch_merged,
         "Merged: validated runtime bounds and bind hosts with clean verify receipt.",
@@ -745,7 +745,7 @@ fn populate_showcase(
         None,
         None,
     )?;
-    let ch_plan = build_channel_id(slug_plan);
+    let ch_plan = build_channel_of(board, slug_plan)?;
     board.set_pinned_summary(
         &ch_plan,
         "Stage: planning. Planner proposed dual-token rotation window; plan-reviewer queued.",
@@ -761,7 +761,7 @@ fn populate_showcase(
         "gemini-2.5-pro",
         &[
             r#"{"event":"init","conversation_id":"conv_fix_101","init":{"model":"gemini-2.5-pro"}}"#,
-            r#"{"event":"result","result":{"status":"SUCCESS","response":"Posted concrete plan to #build-t-101-auth-session-refresh.","duration_ms":14200,"usage":{"input_tokens":11200,"output_tokens":1900,"cached_tokens":4500,"total_tokens":13100}}}"#,
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Posted concrete plan to #t-101-auth-session-refresh.","duration_ms":14200,"usage":{"input_tokens":11200,"output_tokens":1900,"cached_tokens":4500,"total_tokens":13100}}}"#,
         ],
         Some((0, 14200)),
     )?;
@@ -811,7 +811,7 @@ fn populate_showcase(
         false,
         false,
     )?;
-    // Mark first message read so 1 message remains unread in #build-t-101.
+    // Mark first message read so 1 message remains unread in #t-101-auth-session-refresh.
     board.set_cursor("user", &ch_plan, plan_root.id)?;
 
     // --- 3. Coding build (with active in-flight turn & live transcript, targeting integration branch): t-102-streaming-log-tailer ---
@@ -881,7 +881,7 @@ fn populate_showcase(
         None,
         None,
     )?;
-    let ch_code = build_channel_id(slug_code);
+    let ch_code = build_channel_of(board, slug_code)?;
     board.set_pinned_summary(
         &ch_code,
         "Stage: coding. Plan approved; coder actively writing bounded offset tailer in src/stream.rs.",
@@ -1079,7 +1079,7 @@ fn populate_showcase(
         Some(Some(blocked_reason)),
         None,
     )?;
-    let ch_blocked = build_channel_id(slug_blocked);
+    let ch_blocked = build_channel_of(board, slug_blocked)?;
     board.set_pinned_summary(
         &ch_blocked,
         "BLOCKED: awaiting @user confirmation on webhook dead-letter retention window.",
@@ -1180,7 +1180,7 @@ fn populate_showcase(
             head_sha: Some(ready_sha),
         },
     )?;
-    let ch_ready = build_channel_id(slug_ready);
+    let ch_ready = build_channel_of(board, slug_ready)?;
     board.set_pinned_summary(
         &ch_ready,
         "READY TO MERGE: clean passing Verify Receipt + code-reviewer & tester approvals.",
@@ -1357,7 +1357,7 @@ fn populate_showcase(
          Observed occasional `SQLITE_BUSY` latency spikes (`140ms–220ms`) during heavy parallel runs when **8+ builds** finish specialist turns and record verify receipts within the same second.\n\n\
          ## Reproduction Notes\n\n\
          1. Run `ab up` with `max_concurrent_turns = 8` on a repo with large test logs (~2–4 MiB per receipt).\n\
-         2. Keep `ab ui` open and actively scrolling `#build-*` channels.\n\
+         2. Keep `ab ui` open and actively scrolling build channels.\n\
          3. Watch `supervisor.log` for `board write retry` / slow `wal_checkpoint` warnings.\n\n\
          ## Diagnostic Queries\n\n\
          ```sql\n\
@@ -1429,8 +1429,8 @@ fn populate_showcase(
     populate_ticket_links(board, svc, now, &t_integ, &t100, &t102, &t103, &t104, &t105)?;
 
     // Calibrate `user` read cursors so `#general` and `#intake` are caught up while
-    // `#escalations` (with @user mention), `#merges` (ready build), `#build-t-102` (live coding),
-    // `#build-t-101` (1 unread), and `#build-t-103` (1 unread) surface realistic unread & attention badges.
+    // `#escalations` (with @user mention), `#merges` (ready build), `#t-102-…` (live coding),
+    // `#t-101-…` (1 unread), and `#t-103-…` (1 unread) surface realistic unread & attention badges.
     let gen_latest = board.latest_message_id("general")?;
     board.set_cursor("user", "general", gen_latest)?;
     board.set_cursor("user", "intake", intake_msg.id)?;
@@ -1598,8 +1598,14 @@ fn responder_message_wakes(
     for row in rows {
         let wake = row?;
         let peer = board.get_channel(&wake.channel_id)?.and_then(|c| c.peer);
-        if reply_responder_for_channel(&wake.channel_id, peer.as_deref(), &Default::default())
-            .is_some_and(|r| r.actor == wake.responder)
+        let lead_slug = board.build_for_channel(&wake.channel_id)?.map(|b| b.slug);
+        if reply_responder_for_channel(
+            &wake.channel_id,
+            peer.as_deref(),
+            lead_slug.as_deref(),
+            &Default::default(),
+        )
+        .is_some_and(|r| r.actor == wake.responder)
         {
             out.push(wake);
         }
@@ -1659,7 +1665,7 @@ fn populate_zero_turn_queued_build(
         None,
         None,
     )?;
-    let ch_id = build_channel_id(slug);
+    let ch_id = build_channel_of(board, slug)?;
     board.set_pinned_summary(
         &ch_id,
         "Stage: planning. Planner queued; all worker slots are busy.",
@@ -1765,6 +1771,14 @@ fn normalize_generated_timestamps(board: &Board, now: DateTime<Utc>) -> Result<(
 
 fn quote_sql_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// The channel id of the build `slug` (ADR 028: read from the stored link).
+fn build_channel_of(board: &Board, slug: &str) -> Result<String> {
+    let build = board
+        .get_build_by_slug(slug)?
+        .with_context(|| format!("fixture build `{slug}` missing"))?;
+    board.build_channel(&build)
 }
 
 fn set_build_times(
@@ -2245,7 +2259,7 @@ fn populate_extra_running_builds(
         )?;
         set_build_times(board, now, &build.id, spec.created_ago_s, 10)?;
 
-        let ch_id = build_channel_id(spec.slug);
+        let ch_id = build_channel_of(board, spec.slug)?;
         board.set_pinned_summary(&ch_id, &format!("Stage: {}. {}", spec.stage, spec.summary))?;
         let msg = board.post_message(
             &ch_id,
@@ -2494,7 +2508,7 @@ struct InFlightReply {
 /// (`● … is replying…`) → fixture reply posted and wake completed.
 ///
 /// Director answers `#general`/`#intake`/`#merges`/`#escalations` via the seeded live
-/// Director turn; `lead:<slug>` answers `#build-<slug>` via a short-lived lead turn. A DM is
+/// Director turn; `lead:<slug>` answers its build channel via a short-lived lead turn. A DM is
 /// answered by its peer (ADR 025): the Director via its live turn, a Lead or reactive role via
 /// a short-lived turn of its own.
 /// Only wakes created after construction are handled, so seeded state stays intact.
@@ -2898,7 +2912,7 @@ mod tests {
                 .iter()
                 .any(|m| m.body.contains("](ticket:T-"))
         };
-        for channel in ["general", "intake", "build-t-103-webhook-retry-backoff"] {
+        for channel in ["general", "intake", "t-103-webhook-retry-backoff"] {
             assert!(has_link(channel), "{channel} has no ticket link");
         }
 
@@ -3198,7 +3212,7 @@ mod tests {
         use super::*;
         use crate::tui::data::{ChannelReplyState, FeedLoadTarget, TuiDataLoader};
 
-        const BUILD_CH: &str = "build-t-101-auth-session-refresh";
+        const BUILD_CH: &str = "t-101-auth-session-refresh";
         const LEAD: &str = "lead:t-101-auth-session-refresh";
 
         struct Harness {
@@ -3278,7 +3292,15 @@ mod tests {
             let channels = h.board.list_channels().unwrap();
             let mut checked = 0;
             for ch in channels {
-                if reply_responder_for_channel(&ch.id, None, &Default::default()).is_none() {
+                let lead_slug = h.board.build_for_channel(&ch.id).unwrap().map(|b| b.slug);
+                if reply_responder_for_channel(
+                    &ch.id,
+                    None,
+                    lead_slug.as_deref(),
+                    &Default::default(),
+                )
+                .is_none()
+                {
                     continue;
                 }
                 let snap = h

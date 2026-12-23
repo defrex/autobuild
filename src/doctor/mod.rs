@@ -298,6 +298,7 @@ pub fn run(root: &Path, env: &DoctorEnv) -> DoctorRun {
     };
     checks.extend(git::setup_checks(&ctx, config_has_other_1x));
     checks.extend(cfg.checks);
+    checks.extend(config::channel_conflict_checks(&ctx));
     checks.extend(skills::checks(&ctx));
     checks.extend(runners::checks(&ctx));
     let adapters = adapters::checks(&ctx);

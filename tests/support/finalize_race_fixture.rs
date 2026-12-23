@@ -190,11 +190,11 @@ impl Fixture {
             .count()
     }
 
-    /// Number of `Merged \`feat\`` notices in `#merges` and `#build-feat`.
+    /// Number of `Merged \`feat\`` notices in `#merges` and `#feat`.
     pub fn notice_counts(&self) -> (usize, usize) {
         (
             self.count_msgs("merges", "Merged `feat`"),
-            self.count_msgs("build-feat", "Merged `feat`"),
+            self.count_msgs("feat", "Merged `feat`"),
         )
     }
 }

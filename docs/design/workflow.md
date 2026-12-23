@@ -10,7 +10,7 @@ By default (`[director].mode = "reactive"`), the user interacts with **Director*
 
 1. Start the local supervisor and Mission Control TUI: `ab up`.
 2. Converse with **Director** in the `#general` chat composer (posting as `user` wakes reactive `director` turns automatically) to discuss what to build next, settle architectural decisions in `docs/`, create tickets (`ab ticket create ...`), and launch Builds (`ab build start <ticket_id>`).
-3. Each Build runs autonomously in the background via its reactive **Build Lead** and **Specialists**, posting updates to `#build-<slug>`, merge requests to `#merges`, and problems to `#escalations`.
+3. Each Build runs autonomously in the background via its reactive **Build Lead** and **Specialists**, posting updates to `#<slug>`, merge requests to `#merges`, and problems to `#escalations`.
 4. Reactive **Director** triages `#general`, `#intake`, `#merges`, `#escalations`, and cross-channel `@director` mentions; coordinates merge order (`ab merge approve <slug>`); and maintains the concise **Briefing** (`#general`'s pinned summary) via `ab briefing show` / `ab briefing set` so Mission Control surfaces `NEEDS YOUR INPUT` decisions and strictly non-obvious, high-signal `FYI` items (omitting `FYI` by default and never repeating basic ongoing build status already shown in the Builds pane) without forcing the user to scan internal build logs. Each `FYI` carries a `time:` link `[<MM-DD HH:MMZ>](time:<RFC 3339 UTC>)`; the text stays UTC and Mission Control renders it in the display zone. `FYI`s expire actively: transient build/condition `FYI`s drop as soon as the condition clears or the build ends, resolved `FYI`s expire after 24 hours (pruned on `health_check` wakes and Briefing updates), and the section stays capped around 5 items (promoting longer-lived items to `triage` tickets). An optional `RECENTLY SHIPPED` section is a rolling 24-hour, newest-first changelog: one `time:`-prefixed bullet (with a ticket link when ticket-backed) per change landed on the base branch, omitting child merges into an integration branch until the parent ships, and pruned past 24 hours on `health_check` wakes and Briefing updates. The Director clears the Briefing (`ab briefing set --clear`) only when all three sections are empty.
 
 If you prefer running **Director** manually inside a native interactive coding CLI (`claude`, `codex`, `agy`), set `[director].mode = "interactive"` in `autobuild.toml` and launch `ab director` in a second terminal — it uses the exact same `director` skill, Briefing commands, and `ab` CLI contract (`ab status`, `ab inbox`, `ab wait --for director`, `ab merge approve`).
@@ -25,10 +25,10 @@ While a Build Lead can adapt to unusual situations, the default SOP for a standa
 Ticket Ready / User + Director Decision
         │
         ▼
-   [Director]  ── `ab build start` (worktree + #build-<slug> + Build) ──▶ wakes Build Lead
+   [Director]  ── `ab build start` (worktree + #<slug> + Build) ──▶ wakes Build Lead
         │
         ▼
-  [Build Lead] (reactive, owns #build-<slug>)
+  [Build Lead] (reactive, owns #<slug>)
     1. Plan        ──▶ spawns `planner` ⇄ `plan-reviewer` until plan approved
     2. Code        ──▶ spawns `coder` (codes, tests, runs `ab verify` → Receipt)
     3. Code Review ──▶ spawns `code-reviewer` (reviews diff + Verify Receipt)
@@ -55,8 +55,8 @@ In Autobuild 1.x, acceptance/UI verification lived as optional `verify:*` hooks 
 
 - **Goal:** Verify the change from a user's or caller's perspective against the ticket's acceptance criteria — not just confirm that unit tests pass.
 - **Independence:** Run by a fresh specialist (`tester`) separate from `coder` and `code-reviewer`.
-- **Evidence:** Posts a concise acceptance report to `#build-<slug>` stating what was exercised (CLI commands, integration paths, UI/screenshots, failure scenarios) and linking any captured artifacts.
-- **Adaptability:** For trivial docs-only or refactor tickets, the Build Lead's SOP defines when lightweight acceptance verification suffices (and records that rationale explicitly in `#build-<slug>`).
+- **Evidence:** Posts a concise acceptance report to `#<slug>` stating what was exercised (CLI commands, integration paths, UI/screenshots, failure scenarios) and linking any captured artifacts.
+- **Adaptability:** For trivial docs-only or refactor tickets, the Build Lead's SOP defines when lightweight acceptance verification suffices (and records that rationale explicitly in `#<slug>`).
 
 ---
 
@@ -79,7 +79,7 @@ For multi-ticket initiatives that should integrate and verify together before to
 
 1. **Creation:** Director starts a parent Build targeting the base branch (`ab build start <parent-ticket> --slug <parent>`), then starts child Builds targeting the parent's branch (`ab build start <child-ticket> --target ab/<parent>`).
 2. **Child landings into the parent worktree:** When a child Build finishes verification, review, and acceptance, Director runs `ab merge approve <child>`. Because `ab/<parent>` is checked out in the parent's linked worktree, Autobuild acquires both `merge:ab/<parent>` and `worktree-write:<parent>`, verifies the parent worktree is clean, merges the child directly inside the parent worktree (aborting cleanly on conflict), and cleans up the child worktree/branch.
-3. **Parent Lead wakes & verify invalidation:** After a child lands, Autobuild updates the parent's `head_sha`, invalidates any stale `verify_status` (resetting to `none` and reverting `ready_to_merge` to `active`), and posts a landing notice mentioning `@lead:<parent>` in `#build-<parent>` with the child slug, merged SHA, and `(landed/total)` progress (counting non-aborted children consistently with the Mission Control TUI). Any in-flight verification, review, or acceptance in the parent worktree is now stale.
+3. **Parent Lead wakes & verify invalidation:** After a child lands, Autobuild updates the parent's `head_sha`, invalidates any stale `verify_status` (resetting to `none` and reverting `ready_to_merge` to `active`), and posts a landing notice mentioning `@lead:<parent>` in the parent's build channel with the child slug, merged SHA, and `(landed/total)` progress (counting non-aborted children consistently with the Mission Control TUI). Any in-flight verification, review, or acceptance in the parent worktree is now stale.
 4. **Active-children merge guard:** `ab merge approve <parent>` refuses while any non-merged, non-aborted child Build still targets `ab/<parent>`, listing each active child. Aborting or merging all remaining children clears the guard (or Director/User can explicitly override with `--allow-active-children`).
 5. **Final verification & landing:** Once all non-aborted children have settled, the parent Lead runs `ab verify` on the integrated `HEAD` plus integration code review and acceptance testing, then requests final merge from `@director` in `#merges`.
 

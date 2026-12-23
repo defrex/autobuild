@@ -24,7 +24,7 @@ fn dump(ws: &FixtureWorkspace, w: u16, h: u16, script: &str) -> Vec<String> {
     .collect()
 }
 
-/// Keys that open the Channels tab with its list focused, then select `#build-t-103-…` (after
+/// Keys that open the Channels tab with its list focused, then select `#t-103-…` (after
 /// the repo channels and the custom `#user-feedback`).
 const OPEN_BUILD_CHANNEL_LIST: &str = "Esc,3,Enter,j,j,j,j,j,j,j";
 
@@ -59,7 +59,7 @@ fn narrow_channels_tab_shows_the_list_or_the_channel_never_both() {
     assert!(list[2].starts_with("┌ Channels "), "{}", list[2]);
     assert!(
         list.iter()
-            .any(|l| l.contains("▸ #build-t-103-webhook-retry-backoff"))
+            .any(|l| l.contains("▸ #t-103-webhook-retry-backoff"))
     );
     assert!(
         !list.iter().any(|l| l.contains("┐┌")),
@@ -68,7 +68,7 @@ fn narrow_channels_tab_shows_the_list_or_the_channel_never_both() {
 
     let channel = dump(&ws, 46, 30, &format!("{OPEN_BUILD_CHANNEL_LIST},Enter"));
     assert!(
-        channel[2].starts_with("┌ #build-t-103-webhook-retry-backoff "),
+        channel[2].starts_with("┌ #t-103-webhook-retry-backoff "),
         "{}",
         channel[2]
     );
@@ -80,7 +80,7 @@ fn narrow_channels_tab_shows_the_list_or_the_channel_never_both() {
 
     // Wide enough, both panes share the row again.
     let wide = dump(&ws, 100, 30, &format!("{OPEN_BUILD_CHANNEL_LIST},Enter"));
-    assert!(wide[2].contains("┐┌ #build-t-103"), "{}", wide[2]);
+    assert!(wide[2].contains("┐┌ #t-103"), "{}", wide[2]);
 }
 
 #[test]

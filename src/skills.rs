@@ -1334,7 +1334,7 @@ mod tests {
         // The quoted notice text must track the body the daemon actually posts (ADR 013).
         let quoted = "has used N/B turns. Review whether it is making progress; it keeps running.";
         assert!(canonical.contains(quoted));
-        let posted = crate::board::lifecycle::review_notice_body("x", 7, 9);
+        let posted = crate::board::lifecycle::review_notice_body("x", "x", 7, 9);
         assert!(posted.contains(&quoted.replace("N/B", "7/9")), "{posted}");
     }
 
@@ -1345,7 +1345,7 @@ mod tests {
         assert_midturn_check_documented(canonical, "lead");
         assert!(canonical.contains("before posting your merge request to `#merges`"));
         assert!(canonical.contains("#merges"));
-        assert!(canonical.contains("ab msg read build-<slug> --since"));
+        assert!(canonical.contains("ab msg read <build-channel> --since"));
         assert!(canonical.contains(
             "Run the newer-messages check (below) first; if it stops you, end the turn without posting."
         ));
@@ -1594,7 +1594,7 @@ mod tests {
         }
         for (role, canonical) in &skills[2..] {
             assert!(
-                canonical.contains("in `#build-<slug>` reports"),
+                canonical.contains("in build-channel reports"),
                 "{role} skill must scope ticket links to build reports"
             );
         }
@@ -2912,6 +2912,7 @@ mod tests {
             "#intake",
             "#merges",
             "#escalations",
+            "| `#<slug>` |",
             "#build-<slug>",
             ".autobuild/board.db",
             "Verify Receipt",

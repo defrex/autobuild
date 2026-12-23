@@ -193,7 +193,7 @@ elif [ "$AB_ROLE" = "coder" ]; then
   git add feature.txt
   git commit -m "implement feature.txt"
   "$AB" verify
-  "$AB" msg post "build-$AB_BUILD" "Implemented feature.txt and ab verify passed."
+  "$AB" msg post "$AB_BUILD" "Implemented feature.txt and ab verify passed."
 fi
 "#
     );
@@ -473,7 +473,7 @@ runner = "sh:cat >/dev/null"
 
     // Post another message to wake lead -> budget 1/1 exhausted -> pauses & escalates.
     director
-        .msg_post("build-budget-cap", "@lead another turn please", None, &[])
+        .msg_post("budget-cap", "@lead another turn please", None, &[])
         .unwrap();
     wait_until_idle(&mut sup, 40);
 
@@ -553,7 +553,7 @@ fn review_mark_notifies_director_without_pausing_and_survives_restart() {
     let show = |director: &Service| director.build_show(Some(&b.slug)).unwrap().build;
     let lead_turn = |sup: &mut Supervisor, director: &Service, n: i64| {
         director
-            .msg_post("build-review-mark", &format!("@lead turn {n}"), None, &[])
+            .msg_post("review-mark", &format!("@lead turn {n}"), None, &[])
             .unwrap();
         wait_until_idle(sup, 40);
         let build = director.build_show(Some("review-mark")).unwrap().build;
@@ -617,7 +617,7 @@ fn review_mark_notifies_director_without_pausing_and_survives_restart() {
 
     // The next wake hits the unchanged hard backstop.
     director
-        .msg_post("build-review-mark", "@lead one more", None, &[])
+        .msg_post("review-mark", "@lead one more", None, &[])
         .unwrap();
     wait_until_idle(&mut sup, 40);
     let blocked = show(&director);
@@ -673,7 +673,7 @@ runner = "sh:cat >/dev/null"
     assert_eq!(fired.len(), 1);
 
     let msgs = board
-        .read_messages(Some("build-timer-check"), None, None, 50)
+        .read_messages(Some("timer-check"), None, None, 50)
         .unwrap();
     assert!(msgs.iter().any(|m| m.body.contains("re-check merge queue")));
     let wakes = board.list_pending_wakes(Some("lead:timer-check")).unwrap();
@@ -827,18 +827,13 @@ runner = "sh:cat >/dev/null"
         .spawn_specialist("planner", "Keep plan", None, None, false)
         .unwrap();
 
-    // Timer targeting lead:abort-me in another channel + timer targeting director in #build-abort-me
+    // Timer targeting lead:abort-me in another channel + timer targeting director in #abort-me
     // + unrelated control timer in #general.
     let tmr_lead = lead1
         .timer_set(300, "lead reminder", Some("general"), Some("lead:abort-me"))
         .unwrap();
     let tmr_channel = director
-        .timer_set(
-            300,
-            "channel reminder",
-            Some("build-abort-me"),
-            Some("director"),
-        )
+        .timer_set(300, "channel reminder", Some("abort-me"), Some("director"))
         .unwrap();
     let tmr_control = director
         .timer_set(300, "control reminder", Some("general"), Some("director"))
@@ -917,12 +912,12 @@ runner = "sh:cat >/dev/null"
     assert!(Path::new(&b2.worktree_path).exists());
     assert!(git::branch_exists(&root, &b2.branch).unwrap());
 
-    // Audit posts exist in both #build-abort-me and #general with ticket attachment.
-    let build_msgs = director.msg_read("build-abort-me", None, None, 50).unwrap();
+    // Audit posts exist in both #abort-me and #general with ticket attachment.
+    let build_msgs = director.msg_read("abort-me", None, None, 50).unwrap();
     let build_audit = build_msgs
         .iter()
         .find(|m| m.body.contains("aborted by `director`") && m.body.contains("superseded"))
-        .expect("expected audit post in #build-abort-me");
+        .expect("expected audit post in #abort-me");
     assert!(
         build_audit
             .attachments
@@ -957,12 +952,7 @@ runner = "sh:cat >/dev/null"
     // Even if an in-flight specialist finishes after abort and directly enqueues a wake,
     // supervisor drains it without launching a turn.
     board
-        .enqueue_wake(
-            "lead:abort-me",
-            "specialist_done",
-            Some("build-abort-me"),
-            None,
-        )
+        .enqueue_wake("lead:abort-me", "specialist_done", Some("abort-me"), None)
         .unwrap();
     let cfg = Config::load(&root).unwrap();
     let mut sup = Supervisor::new(root.clone(), cfg);
@@ -1147,7 +1137,7 @@ commands = ["true"]
     assert_eq!(director.ticket_show(&t_lock.id).unwrap().status, "ready");
     assert!(
         director
-            .msg_read("build-locked-wt", None, None, 20)
+            .msg_read("locked-wt", None, None, 20)
             .unwrap()
             .iter()
             .any(|m| m.body.contains("aborted by `director`"))
@@ -1268,7 +1258,7 @@ commands = ["true"]
     );
     assert!(
         director
-            .msg_read("build-audit-warn", None, None, 20)
+            .msg_read("audit-warn", None, None, 20)
             .unwrap()
             .iter()
             .any(|m| m.body.contains("aborted by `director`"))
@@ -1333,9 +1323,9 @@ commands = ["true"]
     board.complete_wakes(&existing_ids).unwrap();
     assert!(board.list_pending_wakes(None).unwrap().is_empty());
 
-    // Posting to #build-aborted-b and mentioning @lead:aborted-b in #general must not wake lead:aborted-b.
+    // Posting to #aborted-b and mentioning @lead:aborted-b in #general must not wake lead:aborted-b.
     director
-        .msg_post("build-aborted-b", "@lead post-mortem comment", None, &[])
+        .msg_post("aborted-b", "@lead post-mortem comment", None, &[])
         .unwrap();
     user.msg_post("general", "Checking in on @lead:aborted-b", None, &[])
         .unwrap();
@@ -1362,9 +1352,9 @@ commands = ["true"]
         .collect();
     board.complete_wakes(&dir_ids).unwrap();
 
-    // Posting to #build-merged-b and mentioning @lead:merged-b in #general must not wake lead:merged-b.
+    // Posting to #merged-b and mentioning @lead:merged-b in #general must not wake lead:merged-b.
     director
-        .msg_post("build-merged-b", "@lead follow-up note", None, &[])
+        .msg_post("merged-b", "@lead follow-up note", None, &[])
         .unwrap();
     user.msg_post("general", "Follow-up for @lead:merged-b", None, &[])
         .unwrap();
@@ -1383,7 +1373,7 @@ commands = ["true"]
 
     // Active build wakes (both channel activity and cross-channel @lead:<slug> mentions) remain enabled.
     director
-        .msg_post("build-active-b", "Status check", None, &[])
+        .msg_post("active-b", "Status check", None, &[])
         .unwrap();
     let active_wakes = board.list_pending_wakes(Some("lead:active-b")).unwrap();
     assert_eq!(active_wakes.len(), 1);
@@ -1499,7 +1489,7 @@ commands = ["true"]
     }
 
     let msgs_before = director
-        .msg_read("build-dup-guard", None, None, 50)
+        .msg_read("dup-guard", None, None, 50)
         .unwrap()
         .len();
 
@@ -1511,7 +1501,7 @@ commands = ["true"]
     assert!(err.to_string().contains("queued"));
     assert_eq!(
         director
-            .msg_read("build-dup-guard", None, None, 50)
+            .msg_read("dup-guard", None, None, 50)
             .unwrap()
             .len(),
         msgs_before
@@ -1754,7 +1744,7 @@ elif [ "$AB_ROLE" = "coder" ]; then
   while [ ! -f "$SYNC/allow-post.go" ]; do
     sleep 0.02
   done
-  "$AB" msg post "build-$AB_BUILD" "@lead Implemented feature.txt and ab verify passed."
+  "$AB" msg post "$AB_BUILD" "@lead Implemented feature.txt and ab verify passed."
   touch "$SYNC/after-post.ready"
   while [ ! -f "$SYNC/allow-exit.go" ]; do
     sleep 0.02
@@ -1935,12 +1925,12 @@ runner = "cmd:{}"
         "Turn 2 prompt must not include lead's own Queued specialist message:\n{turn2_prompt}"
     );
 
-    // Lead's cursor must leave zero unread messages in #build-coalesced-wake.
+    // Lead's cursor must leave zero unread messages in #coalesced-wake.
     let lead_cursor = board
-        .get_cursor("lead:coalesced-wake", "build-coalesced-wake")
+        .get_cursor("lead:coalesced-wake", "coalesced-wake")
         .unwrap();
     let remaining = board
-        .read_messages(Some("build-coalesced-wake"), None, Some(lead_cursor), 50)
+        .read_messages(Some("coalesced-wake"), None, Some(lead_cursor), 50)
         .unwrap();
     assert!(
         remaining.is_empty(),
@@ -1975,7 +1965,7 @@ elif [ "$AB_ROLE" = "coder" ]; then
   while [ ! -f "$SYNC/coder-exit.go" ]; do
     sleep 0.02
   done
-  "$AB" msg post "build-$AB_BUILD" "@lead Done after pause"
+  "$AB" msg post "$AB_BUILD" "@lead Done after pause"
 fi
 "#,
         ab_bin = ab_bin,
@@ -2026,7 +2016,7 @@ runner = "cmd:{}"
     // Director posts while coder is running -> lead must wake and run Turn 2 immediately.
     director
         .msg_post(
-            "build-immediate-wake",
+            "immediate-wake",
             "Urgent scope note from director",
             None,
             &[],
@@ -2107,9 +2097,7 @@ runner = "sh:cat >/dev/null; echo boom >&2; exit 42"
         assert_eq!(detail.specialist_jobs[0].status, "failed");
         assert_eq!(detail.specialist_jobs[0].exit_code, Some(42));
 
-        let msgs = director
-            .msg_read("build-nonzero-exit", None, None, 50)
-            .unwrap();
+        let msgs = director.msg_read("nonzero-exit", None, None, 50).unwrap();
         assert!(
             msgs.iter()
                 .any(|m| m.author == "system" && m.body.contains("failed (exit 42)")),
@@ -2175,9 +2163,7 @@ runner = "cmd:/nonexistent/autobuild-missing-runner-binary"
         assert_eq!(detail.specialist_jobs[0].status, "failed");
         assert_eq!(detail.specialist_jobs[0].exit_code, Some(-1));
 
-        let msgs = director
-            .msg_read("build-launch-err", None, None, 50)
-            .unwrap();
+        let msgs = director.msg_read("launch-err", None, None, 50).unwrap();
         assert!(
             msgs.iter()
                 .any(|m| m.author == "system" && m.body.contains("failed to launch")),
@@ -2410,12 +2396,7 @@ model = "model-v1"
     // Malformed TOML: supervisor keeps running with last good config (model-v1).
     fs::write(root.join(CONFIG_FILE), "director = [broken toml").unwrap();
     director
-        .msg_post(
-            "build-reload-demo",
-            "@lead ping during malformed toml",
-            None,
-            &[],
-        )
+        .msg_post("reload-demo", "@lead ping during malformed toml", None, &[])
         .unwrap();
     wait_until_idle(&mut sup, 60);
     let runs = list_turn_runs(&board);
@@ -2434,7 +2415,7 @@ lease_ttl_seconds = 9223372036854775807
     )
     .unwrap();
     director
-        .msg_post("build-reload-demo", "@lead ping extreme ttl", None, &[])
+        .msg_post("reload-demo", "@lead ping extreme ttl", None, &[])
         .unwrap();
     wait_until_idle(&mut sup, 60);
     let runs = list_turn_runs(&board);
@@ -2453,7 +2434,7 @@ turn_timeout_seconds = 9223372036854775807
     )
     .unwrap();
     director
-        .msg_post("build-reload-demo", "@lead ping extreme timeout", None, &[])
+        .msg_post("reload-demo", "@lead ping extreme timeout", None, &[])
         .unwrap();
     wait_until_idle(&mut sup, 60);
     let runs = list_turn_runs(&board);
@@ -2495,7 +2476,7 @@ args = ["--lead-flag"]
     .unwrap();
 
     director
-        .msg_post("build-reload-demo", "@lead run with v2 config", None, &[])
+        .msg_post("reload-demo", "@lead run with v2 config", None, &[])
         .unwrap();
     let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.msg_post("general", "@director wake reactive director", None, &[])
@@ -2654,12 +2635,7 @@ runner = "cmd:{}"
     )
     .unwrap();
     director
-        .msg_post(
-            "build-lease-check",
-            "@lead second turn for 900s lease",
-            None,
-            &[],
-        )
+        .msg_post("lease-check", "@lead second turn for 900s lease", None, &[])
         .unwrap();
     let launched = sup.tick_once().unwrap();
     assert_eq!(launched, 1);
@@ -2935,7 +2911,7 @@ commands = ["true"]
     let build = director
         .build_start(&ticket.id, Some("mention-guard"), None)
         .unwrap();
-    let build_ch = format!("build-{}", build.slug);
+    let build_ch = build.slug.to_string();
     let lead_actor = format!("lead:{}", build.slug);
 
     // Drain initial kickoff wakes so subsequent assertions observe only new wakes.
@@ -2948,7 +2924,7 @@ commands = ["true"]
         .collect();
     board.complete_wakes(&initial_ids).unwrap();
 
-    // Self-authored `#build-<slug>` fixture: lead posting to its own build channel triggers
+    // Self-authored `#<slug>` fixture: lead posting to its own build channel triggers
     // neither channel_activity wakes for lead nor default wakes for director.
     let lead =
         support::service_for_repo(root.clone(), lead_actor.clone(), Some(build.slug.clone()))
@@ -3128,7 +3104,7 @@ runner = "cmd:{}"
         .build_start(&ticket.id, Some("merges-wake"), None)
         .unwrap();
     let lead_actor = format!("lead:{}", build.slug);
-    let build_ch = format!("build-{}", build.slug);
+    let build_ch = build.slug.to_string();
 
     let cfg = Config::load(&root).unwrap();
     let mut sup = Supervisor::new(root.clone(), cfg);
@@ -3141,7 +3117,7 @@ runner = "cmd:{}"
     let board = Board::open_and_init(&board_db_path(&root)).unwrap();
     let before_merges_cursor = board.get_cursor(&lead_actor, "merges").unwrap();
 
-    // Post rebase directive to #merges while #build-merges-wake remains completely quiet.
+    // Post rebase directive to #merges while #merges-wake remains completely quiet.
     let directive_body =
         format!("@{lead_actor} rebase onto main-v2 and re-run ab verify (token-42)");
     let merges_msg = director
@@ -3166,7 +3142,7 @@ runner = "cmd:{}"
         "external-channel cursor on #merges must remain unchanged"
     );
 
-    // Follow-up normal message in #build-<slug> triggers Turn 3 without repeating old #merges directive.
+    // Follow-up normal message in #<slug> triggers Turn 3 without repeating old #merges directive.
     director
         .msg_post(&build_ch, "@lead status check in build channel", None, &[])
         .unwrap();
@@ -3418,14 +3394,14 @@ runner = "sh:cat >/dev/null"
     let build = director
         .build_start(&ticket.id, Some("dir-wake"), None)
         .unwrap();
-    let build_ch = format!("build-{}", build.slug);
+    let build_ch = build.slug.to_string();
     let lead_actor = format!("lead:{}", build.slug);
     let lead =
         support::service_for_repo(root.clone(), lead_actor.clone(), Some(build.slug.clone()))
             .unwrap();
 
     // Acknowledge any initial repo-channel activity (e.g., #intake ticket ready notice) so
-    // repo channels are completely quiet when testing cross-channel #build-<slug> mentions.
+    // repo channels are completely quiet when testing cross-channel #<slug> mentions.
     let _ = director.inbox(Some("director"), true).unwrap();
 
     let board = Board::open_and_init(&board_db_path(&root)).unwrap();
@@ -3612,8 +3588,8 @@ commands = ["true"]
     assert_eq!(parent_after_c1.verify_receipt_id, None);
     assert_eq!(parent_after_c1.status, "active");
 
-    // `#build-parent` received landing notification mentioning `@lead:parent`, `child-1`, short SHA, and `1/2`.
-    let parent_msgs = director.msg_read("build-parent", None, None, 50).unwrap();
+    // `#parent` received landing notification mentioning `@lead:parent`, `child-1`, short SHA, and `1/2`.
+    let parent_msgs = director.msg_read("parent", None, None, 50).unwrap();
     let c1_sha = c1_merge.merged_sha.as_deref().unwrap();
     let short_sha = &c1_sha[..10];
     let landing_msg = parent_msgs
@@ -3624,7 +3600,7 @@ commands = ["true"]
                 && m.body.contains(short_sha)
                 && m.body.contains("1/2")
         })
-        .expect("expected child-1 landing message in #build-parent");
+        .expect("expected child-1 landing message in #parent");
     assert!(
         landing_msg.body.contains("stale"),
         "landing notice should warn about stale verification/in-flight runs"
@@ -3671,12 +3647,12 @@ commands = ["true"]
         c2_merge.merged_sha.clone().unwrap()
     );
 
-    let parent_msgs_after_c2 = director.msg_read("build-parent", None, None, 50).unwrap();
+    let parent_msgs_after_c2 = director.msg_read("parent", None, None, 50).unwrap();
     assert!(
         parent_msgs_after_c2.iter().any(|m| {
             m.body.contains("@lead:parent") && m.body.contains("child-2") && m.body.contains("2/2")
         }),
-        "expected 2/2 landing message in #build-parent"
+        "expected 2/2 landing message in #parent"
     );
 
     // 6. Parent still cannot merge before re-verifying the integrated HEAD.
@@ -6039,7 +6015,7 @@ fn build_start_warns_on_icebox_and_blocked_tickets_and_status_excludes_icebox() 
     assert!(format!("{err:#}").contains("--ignore-blockers"), "{err:#}");
 
     // With the override, starting a build on an icebox + blocked ticket succeeds and records both
-    // in a warning in #build-<slug> (NB9).
+    // in a warning in #<slug> (NB9).
     let b = svc
         .build_start_with_options(
             &icebox_blocked.id,
@@ -6052,7 +6028,7 @@ fn build_start_warns_on_icebox_and_blocked_tickets_and_status_excludes_icebox() 
         .unwrap();
     let board = svc.open_board().unwrap();
     let msgs = board
-        .read_messages(Some(&format!("build-{}", b.slug)), None, None, 10)
+        .read_messages(Some(&b.slug.to_string()), None, None, 10)
         .unwrap();
     assert_eq!(msgs.len(), 1);
     assert!(msgs[0].body.contains("> **Warning:**"));
@@ -6123,7 +6099,7 @@ fn build_start_refuses_unresolved_blockers_without_side_effects() {
             .is_none()
     );
     assert!(board.get_build_by_slug("dependent").unwrap().is_none());
-    assert!(board.get_channel("build-dependent").unwrap().is_none());
+    assert!(board.get_channel("dependent").unwrap().is_none());
     assert_eq!(board.get_ticket(&t2.id).unwrap().unwrap().status, "ready");
     drop(board);
 
@@ -6160,7 +6136,7 @@ fn build_start_refuses_unresolved_blockers_without_side_effects() {
     );
     let board = svc.open_board().unwrap();
     let msgs = board
-        .read_messages(Some("build-dependent"), None, None, 10)
+        .read_messages(Some("dependent"), None, None, 10)
         .unwrap();
     assert_eq!(msgs.len(), 1);
     assert!(msgs[0].body.contains("--ignore-blockers"));

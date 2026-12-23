@@ -242,8 +242,7 @@ runner = "cmd:{}"
     let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.msg_post("general", "status please", None, &[])
         .unwrap();
-    user.msg_post("build-cap", "@lead:cap ping", None, &[])
-        .unwrap();
+    user.msg_post("cap", "@lead:cap ping", None, &[]).unwrap();
     let before_director = director_turns(&root);
     let before_lead: i64 = board(&root)
         .conn()

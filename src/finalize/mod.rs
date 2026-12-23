@@ -25,7 +25,8 @@ use crate::board::finalize::{
     record_ticket_failure_tx, run_intake_step_tx,
 };
 use crate::board::forge::Guarded;
-use crate::board::{Attachment, Board, Build, PostOptions, TurnRun, build_channel_id};
+use crate::board::queries::channel_for_build_conn;
+use crate::board::{Attachment, Board, Build, PostOptions, TurnRun};
 use crate::config::Config;
 use crate::forge::ForgeText;
 use crate::git;
@@ -1044,31 +1045,43 @@ impl Run<'_, '_> {
                 return Ok(false);
             }
             let cleanup_done = j.cleanup_state == STEP_DONE;
+            // ADR 028: the build's channel comes from the stored link. A missing row drops the
+            // build-channel post but never wedges finalization; `#merges` still gets its notice.
+            let build_ch = channel_for_build_conn(tx, &build_id)?;
             let (posts, next) = match (j.notices_state.as_str(), cleanup_done) {
                 (STEP_PENDING, true) => (
-                    main_notices(&build, &j, &cleanup_line(&build, &j, &repo_root, &[])),
+                    main_notices(
+                        &build,
+                        build_ch.as_deref(),
+                        &j,
+                        &cleanup_line(&build, &j, &repo_root, &[]),
+                    ),
                     STEP_DONE,
                 ),
                 (STEP_PENDING, false) => (
                     main_notices(
                         &build,
+                        build_ch.as_deref(),
                         &j,
                         &cleanup_line(&build, &j, &repo_root, &open_turns),
                     ),
                     NOTICES_DEFERRED_POSTED,
                 ),
                 (NOTICES_DEFERRED_POSTED, true) => (
-                    vec![StepPost {
-                        channel: build_channel_id(&build.slug),
-                        author: notice_author(&j),
-                        body: format!(
-                            "Cleanup for `{}`: {}",
-                            build.slug,
-                            cleanup_line(&build, &j, &repo_root, &[])
-                        ),
-                        attachments: Vec::new(),
-                        options: notice_options(),
-                    }],
+                    build_ch
+                        .iter()
+                        .map(|ch| StepPost {
+                            channel: ch.clone(),
+                            author: notice_author(&j),
+                            body: format!(
+                                "Cleanup for `{}`: {}",
+                                build.slug,
+                                cleanup_line(&build, &j, &repo_root, &[])
+                            ),
+                            attachments: Vec::new(),
+                            options: notice_options(),
+                        })
+                        .collect(),
                     STEP_DONE,
                 ),
                 _ => return Ok(false),
@@ -1209,7 +1222,12 @@ pub fn cleanup_line(
     }
 }
 
-fn main_notices(build: &Build, j: &BuildFinalization, cleanup: &str) -> Vec<StepPost> {
+fn main_notices(
+    build: &Build,
+    build_channel: Option<&str>,
+    j: &BuildFinalization,
+    cleanup: &str,
+) -> Vec<StepPost> {
     let body = format!(
         "{}{} {}{}",
         landing_sentence(build, j),
@@ -1229,22 +1247,23 @@ fn main_notices(build: &Build, j: &BuildFinalization, cleanup: &str) -> Vec<Step
             reference: sha.clone(),
         })
         .collect();
-    vec![
-        StepPost {
-            channel: "merges".to_string(),
-            author: notice_author(j),
-            body: body.clone(),
-            attachments: attachments.clone(),
-            options: notice_options(),
-        },
-        StepPost {
-            channel: build_channel_id(&build.slug),
+    let mut posts = vec![StepPost {
+        channel: "merges".to_string(),
+        author: notice_author(j),
+        body: body.clone(),
+        attachments: attachments.clone(),
+        options: notice_options(),
+    }];
+    if let Some(ch) = build_channel {
+        posts.push(StepPost {
+            channel: ch.to_string(),
             author: notice_author(j),
             body,
             attachments,
             options: notice_options(),
-        },
-    ]
+        });
+    }
+    posts
 }
 
 fn capitalize(s: &str) -> String {
@@ -1257,3 +1276,57 @@ fn capitalize(s: &str) -> String {
 
 pub mod parent;
 pub mod refresh;
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use crate::board::finalize::ApprovalContext;
+
+    fn journal(build_id: &str) -> BuildFinalization {
+        BuildFinalization {
+            build_id: build_id.to_string(),
+            source: "local_merge".to_string(),
+            actor: "director".to_string(),
+            merged_sha: Some("0123456789abcdef".to_string()),
+            sha_kind: "local_merge_commit".to_string(),
+            pr_number: None,
+            merged_by: None,
+            target_branch: "main".to_string(),
+            parent_build_id: None,
+            created_at: "2026-12-23T00:00:00Z".to_string(),
+            approval: ApprovalContext::default(),
+            owed_intake: Vec::new(),
+            cleanup_state: STEP_DONE.to_string(),
+            cleanup_result: None,
+            ticket_state: STEP_DONE.to_string(),
+            ticket_attempts: 0,
+            refresh_state: STEP_DONE.to_string(),
+            parent_state: STEP_DONE.to_string(),
+            parent_result: None,
+            intake_state: STEP_DONE.to_string(),
+            notices_state: STEP_PENDING.to_string(),
+            next_attempt_at: None,
+            last_error: None,
+            completed_at: None,
+        }
+    }
+
+    /// ADR 028: merge notices go to the build's channel by its stored id, and a missing
+    /// channel row only drops that post; `#merges` always gets its notice.
+    #[test]
+    fn main_notices_target_the_build_channel_and_survive_a_missing_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        let build = board
+            .create_build("land", None, "main", "ab/land", "/tmp/wt", None, 10)
+            .unwrap();
+        let j = journal(&build.id);
+        let channels = |posts: &[StepPost]| -> Vec<String> {
+            posts.iter().map(|p| p.channel.clone()).collect()
+        };
+        let with = main_notices(&build, Some("build-land"), &j, "worktree removed");
+        assert_eq!(channels(&with), vec!["merges", "build-land"]);
+        let without = main_notices(&build, None, &j, "worktree removed");
+        assert_eq!(channels(&without), vec!["merges"]);
+    }
+}

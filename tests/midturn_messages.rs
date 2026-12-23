@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tempfile::TempDir;
 
-use autobuild::board::{Board, Message, build_channel_id};
+use autobuild::board::{Board, Message};
 use autobuild::config::{Config, board_db_path};
 use autobuild::supervisor::Supervisor;
 
@@ -214,7 +214,7 @@ if [ -f "$CAP/arm" ] && mkdir "$CAP/lock" 2>/dev/null; then
   "$AB" inbox > "$CAP/inbox.txt" || {{ echo "$?" > "$CAP/cmd-failed"; exit 3; }}
   "$AB" --json inbox > "$CAP/inbox.json" || {{ echo "$?" > "$CAP/cmd-failed"; exit 3; }}
   if [ -n "${{AB_BUILD:-}}" ]; then
-    "$AB" msg read "build-$AB_BUILD" --since 0 --limit 50 > "$CAP/read.txt" || {{ echo "$?" > "$CAP/cmd-failed"; exit 3; }}
+    "$AB" msg read "$AB_BUILD" --since 0 --limit 50 > "$CAP/read.txt" || {{ echo "$?" > "$CAP/cmd-failed"; exit 3; }}
   fi
   touch "$CAP/check.done"
   gate release
@@ -449,7 +449,7 @@ runner = "cmd:{runner}"
             wait_until_idle(&mut sup, 200);
             (
                 format!("lead:{}", build.slug),
-                build_channel_id(&build.slug),
+                build.slug.clone(),
                 Some(build.slug),
             )
         }

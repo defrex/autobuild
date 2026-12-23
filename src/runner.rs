@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::board::lifecycle::{Classified, ProcessIdentity, TurnOutcome};
 use crate::board::{
-    Board, Build, Message, SpecialistJob, Ticket, Timer, TurnUsage, build_channel_id, now_rfc3339,
+    Board, Build, Message, SpecialistJob, Ticket, Timer, TurnUsage, now_rfc3339,
     turn_transcript_rel_path,
 };
 use crate::config::{Config, Layout, ResolvedRoleRunner, RunnerSpec, artifacts_dir};
@@ -1996,6 +1996,7 @@ pub fn format_setup_section(layout: &Layout) -> String {
     )
 }
 
+/// [`compose_lead_prompt_with`] for a new-form build whose channel is its slug (ADR 028).
 pub fn compose_lead_prompt(
     layout: &Layout,
     build: &Build,
@@ -2007,6 +2008,7 @@ pub fn compose_lead_prompt(
     compose_lead_prompt_with(
         layout,
         build,
+        &build.slug,
         pinned_summary,
         unread_messages,
         cross_channel_messages,
@@ -2018,10 +2020,12 @@ pub fn compose_lead_prompt(
 
 /// [`compose_lead_prompt`] with the optional `## Forge` section (A11, forge.md §2) and the
 /// `## Pending Timers` snapshot (`pending_timers`: already filtered and sorted by the caller).
+/// `channel_id` is the build's channel ([`crate::board::Board::build_channel`], ADR 028).
 #[allow(clippy::too_many_arguments)]
 pub fn compose_lead_prompt_with(
     layout: &Layout,
     build: &Build,
+    channel_id: &str,
     pinned_summary: Option<&str>,
     unread_messages: &[Message],
     cross_channel_messages: &[Message],
@@ -2034,7 +2038,7 @@ pub fn compose_lead_prompt_with(
     let forge_section = forge
         .map(|f| f.render_build_section(build))
         .unwrap_or_default();
-    let ch = build_channel_id(&build.slug);
+    let ch = channel_id;
 
     let pinned_block =
         pinned_summary.unwrap_or("(none yet — use `ab msg pin-summary` after major milestones)");
@@ -2145,6 +2149,7 @@ Take the appropriate next action(s) using `ab` CLI commands (`ab build update`, 
     ))
 }
 
+/// [`compose_specialist_prompt_config`] for a new-form build whose channel is its slug (ADR 028).
 pub fn compose_specialist_prompt(
     layout: &Layout,
     build: &Build,
@@ -2155,6 +2160,7 @@ pub fn compose_specialist_prompt(
     compose_specialist_prompt_config(
         layout,
         build,
+        &build.slug,
         job,
         pinned_summary,
         recent_messages,
@@ -2162,9 +2168,11 @@ pub fn compose_specialist_prompt(
     )
 }
 
+/// `channel_id` is the build's channel ([`crate::board::Board::build_channel`], ADR 028).
 pub fn compose_specialist_prompt_config(
     layout: &Layout,
     build: &Build,
+    channel_id: &str,
     job: &SpecialistJob,
     pinned_summary: Option<&str>,
     recent_messages: &[Message],
@@ -2179,7 +2187,7 @@ pub fn compose_specialist_prompt_config(
         skills::load_custom_skill(layout, &job.role, role)?
     };
     let setup_section = format_setup_section(layout);
-    let ch = build_channel_id(&build.slug);
+    let ch = channel_id;
     let thread_hint = job
         .thread_id
         .map(|t| format!(" --thread {t}"))
@@ -3440,7 +3448,7 @@ mod tests {
 
         let cross = vec![sample_message(
             55,
-            "build-demo",
+            "demo",
             Some(9),
             "lead:demo",
             "@director need approval on scope",
@@ -3457,7 +3465,7 @@ mod tests {
         .unwrap();
         assert!(with.contains("## Cross-Channel Mentions / Directives"));
         assert!(with.contains(
-            "[#55] #build-demo (thread #9) `lead:demo` (2026-01-02T03:04:05Z):\n@director need approval on scope"
+            "[#55] #demo (thread #9) `lead:demo` (2026-01-02T03:04:05Z):\n@director need approval on scope"
         ));
         assert!(
             !with.contains("\n\n\n## Cross-Channel Mentions / Directives"),
@@ -3506,7 +3514,7 @@ mod tests {
         let msgs: Vec<Message> = (1..=25)
             .map(|id| {
                 let body = format!("MSG-{id:02}-START {} MSG-{id:02}-END", "x".repeat(9 * 1024));
-                sample_message(id, "build-demo", None, "planner:demo", &body)
+                sample_message(id, "demo", None, "planner:demo", &body)
             })
             .collect();
 
@@ -3514,7 +3522,7 @@ mod tests {
             &msgs,
             PROMPT_MESSAGES_MAX_BYTES,
             "\n\n",
-            "ab msg read build-demo",
+            "ab msg read demo",
             |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
         );
 
@@ -3525,7 +3533,7 @@ mod tests {
             PROMPT_MESSAGES_MAX_BYTES
         );
         assert!(rendered.contains("older message(s) omitted to fit prompt budget"));
-        assert!(rendered.contains("`ab msg read build-demo`"));
+        assert!(rendered.contains("`ab msg read demo`"));
         assert!(
             !rendered.contains("MSG-01-START"),
             "oldest message should be omitted"
@@ -3541,21 +3549,15 @@ mod tests {
         // Oversized middle message (#1 small, #2 50 KiB, #3 small) stops at #2 rather than
         // creating an unannounced gap between #1 and #3.
         let gap_msgs = vec![
-            sample_message(1, "build-demo", None, "lead:demo", "small-first"),
-            sample_message(
-                2,
-                "build-demo",
-                None,
-                "planner:demo",
-                &"y".repeat(50 * 1024),
-            ),
-            sample_message(3, "build-demo", None, "coder:demo", "small-last"),
+            sample_message(1, "demo", None, "lead:demo", "small-first"),
+            sample_message(2, "demo", None, "planner:demo", &"y".repeat(50 * 1024)),
+            sample_message(3, "demo", None, "coder:demo", "small-last"),
         ];
         let gap_rendered = format_bounded_messages(
             &gap_msgs,
             PROMPT_MESSAGES_MAX_BYTES,
             "\n\n",
-            "ab msg read build-demo",
+            "ab msg read demo",
             |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
         );
         assert!(gap_rendered.len() <= PROMPT_MESSAGES_MAX_BYTES);
@@ -3570,7 +3572,7 @@ mod tests {
         // and test multiple byte offsets so multi-byte code points straddle exact cutoffs.
         let pattern = "éλ✓🚀";
         let body = pattern.repeat(6000); // 72,000 bytes
-        let msg = sample_message(77, "build-demo", None, "planner:demo", &body);
+        let msg = sample_message(77, "demo", None, "planner:demo", &body);
 
         for delta in 0..16 {
             let cap = PROMPT_MESSAGES_MAX_BYTES - delta;
@@ -3578,7 +3580,7 @@ mod tests {
                 std::slice::from_ref(&msg),
                 cap,
                 "\n\n",
-                "ab msg read build-demo",
+                "ab msg read demo",
                 |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
             );
             assert!(
@@ -3595,7 +3597,7 @@ mod tests {
                 "single message must not claim older messages were omitted"
             );
             assert!(rendered.contains("truncated oversized message #77"));
-            assert!(rendered.contains("`ab msg read build-demo`"));
+            assert!(rendered.contains("`ab msg read demo`"));
         }
     }
 
@@ -3603,32 +3605,32 @@ mod tests {
     fn bounded_messages_handles_omission_notice_pushover_and_oversized_newest_with_older() {
         // Case A: omission-notice budget pushover: [M1 (1 KiB), M2 (32 KiB - 10 B)].
         // M2 alone is under 32 KiB, but omission_notice(1) + separator + M2 exceeds 32 KiB.
-        let m1 = sample_message(1, "build-demo", None, "lead:demo", &"a".repeat(1024));
+        let m1 = sample_message(1, "demo", None, "lead:demo", &"a".repeat(1024));
         let header_prefix = "[#2] `coder:demo`: ";
         let m2_body = "b".repeat(PROMPT_MESSAGES_MAX_BYTES - 10 - header_prefix.len());
-        let m2 = sample_message(2, "build-demo", None, "coder:demo", &m2_body);
+        let m2 = sample_message(2, "demo", None, "coder:demo", &m2_body);
 
         let rendered_a = format_bounded_messages(
             &[m1.clone(), m2],
             PROMPT_MESSAGES_MAX_BYTES,
             "\n\n",
-            "ab msg read build-demo",
+            "ab msg read demo",
             |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
         );
         assert!(rendered_a.len() <= PROMPT_MESSAGES_MAX_BYTES);
         assert!(rendered_a.contains("1 older message(s) omitted"));
         assert!(rendered_a.contains("[#2] `coder:demo`: "));
         assert!(rendered_a.contains("truncated oversized message #2"));
-        assert!(rendered_a.contains("`ab msg read build-demo`"));
+        assert!(rendered_a.contains("`ab msg read demo`"));
 
         // Case B: [small, small, 80 KiB].
-        let m2_small = sample_message(2, "build-demo", None, "lead:demo", "small-2");
-        let m3_huge = sample_message(3, "build-demo", None, "planner:demo", &"λ".repeat(30_000));
+        let m2_small = sample_message(2, "demo", None, "lead:demo", "small-2");
+        let m3_huge = sample_message(3, "demo", None, "planner:demo", &"λ".repeat(30_000));
         let rendered_b = format_bounded_messages(
             &[m1, m2_small, m3_huge],
             PROMPT_MESSAGES_MAX_BYTES,
             "\n\n",
-            "ab msg read build-demo",
+            "ab msg read demo",
             |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
         );
         assert!(rendered_b.len() <= PROMPT_MESSAGES_MAX_BYTES);
@@ -3645,13 +3647,13 @@ mod tests {
         let half = (PROMPT_MESSAGES_MAX_BYTES - prefix1.len() - prefix2.len() - sep.len()) / 2;
         let rem = PROMPT_MESSAGES_MAX_BYTES - prefix1.len() - prefix2.len() - sep.len() - half;
 
-        let m1 = sample_message(1, "build-demo", None, "lead:demo", &"a".repeat(half));
-        let m2 = sample_message(2, "build-demo", None, "coder:demo", &"b".repeat(rem));
+        let m1 = sample_message(1, "demo", None, "lead:demo", &"a".repeat(half));
+        let m2 = sample_message(2, "demo", None, "coder:demo", &"b".repeat(rem));
         let exact = format_bounded_messages(
             &[m1.clone(), m2],
             PROMPT_MESSAGES_MAX_BYTES,
             sep,
-            "ab msg read build-demo",
+            "ab msg read demo",
             |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
         );
         assert_eq!(exact.len(), PROMPT_MESSAGES_MAX_BYTES);
@@ -3659,12 +3661,12 @@ mod tests {
         assert!(!exact.contains("truncated"));
 
         // +1 byte triggers bounding while staying <= PROMPT_MESSAGES_MAX_BYTES.
-        let m2_over = sample_message(2, "build-demo", None, "coder:demo", &"b".repeat(rem + 1));
+        let m2_over = sample_message(2, "demo", None, "coder:demo", &"b".repeat(rem + 1));
         let over = format_bounded_messages(
             &[m1, m2_over],
             PROMPT_MESSAGES_MAX_BYTES,
             sep,
-            "ab msg read build-demo",
+            "ab msg read demo",
             |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
         );
         assert!(over.len() <= PROMPT_MESSAGES_MAX_BYTES);
@@ -3765,9 +3767,9 @@ mod tests {
     #[test]
     fn prompts_mark_external_agent_authors() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ext = sample_message(7, "build-demo", None, "external:antigravity", "ctx");
-        let bare = sample_message(8, "build-demo", None, "external", "more");
-        let human = sample_message(9, "build-demo", None, "user", "go");
+        let ext = sample_message(7, "demo", None, "external:antigravity", "ctx");
+        let bare = sample_message(8, "demo", None, "external", "more");
+        let human = sample_message(9, "demo", None, "user", "go");
         let msgs = vec![ext.clone(), bare.clone(), human.clone()];
         let named = "[#7] `external:antigravity` [external agent]";
         let unnamed = "[#8] `external` [external agent]";
@@ -3791,9 +3793,9 @@ mod tests {
         check(
             "cross-channel",
             &out,
-            "[#7] #build-demo `external:antigravity` [external agent]",
-            "[#8] #build-demo `external` [external agent]",
-            "[#9] #build-demo `user`",
+            "[#7] #demo `external:antigravity` [external agent]",
+            "[#8] #demo `external` [external agent]",
+            "[#9] #demo `user`",
         );
 
         // Lead unread block and cross-channel section.
@@ -3801,6 +3803,7 @@ mod tests {
         let lead = compose_lead_prompt_with(
             &shared(tmp.path()),
             &build,
+            &build.slug,
             None,
             &msgs,
             &[],
@@ -3837,7 +3840,7 @@ mod tests {
         let recent: Vec<Message> = (1..=25)
             .map(|id| {
                 let body = format!("HIST-{id:02} {}", "éλ✓".repeat(3000));
-                sample_message(id, "build-demo", Some(7), "planner:demo", &body)
+                sample_message(id, "demo", Some(7), "planner:demo", &body)
             })
             .collect();
 
@@ -3869,9 +3872,48 @@ mod tests {
             recent_section.len(),
             PROMPT_MESSAGES_MAX_BYTES
         );
-        assert!(recent_section.contains("ab msg read build-demo --thread 7"));
+        assert!(recent_section.contains("ab msg read demo --thread 7"));
         assert!(recent_section.contains("HIST-25"));
         assert!(!recent_section.contains("HIST-01"));
+    }
+
+    /// ADR 028: prompts name the build's channel as stored, so a legacy `build-<slug>`
+    /// channel keeps its name in every `#…` and `ab msg …` hint.
+    #[test]
+    fn prompts_use_the_supplied_build_channel_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let build = sample_build();
+        let job = sample_job("coder", Some(3), "do it");
+        let spec = compose_specialist_prompt_config(
+            &shared(tmp.path()),
+            &build,
+            "build-demo",
+            &job,
+            None,
+            &[],
+            &crate::config::Config::default(),
+        )
+        .unwrap();
+        assert!(spec.contains("- Channel: `#build-demo` (post your report with `ab msg post build-demo --thread 3 \"...\"`)"), "{spec}");
+        let lead = compose_lead_prompt_with(
+            &shared(tmp.path()),
+            &build,
+            "build-demo",
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(lead.contains("- Channel: `#build-demo`"), "{lead}");
+        assert!(
+            lead.contains("## New / Unread Messages in `#build-demo`"),
+            "{lead}"
+        );
+        let fresh = compose_lead_prompt(&shared(tmp.path()), &build, None, &[], &[], &[]).unwrap();
+        assert!(fresh.contains("- Channel: `#demo`"), "{fresh}");
     }
 
     #[test]
@@ -3884,7 +3926,7 @@ mod tests {
         let unread: Vec<Message> = (1..=15)
             .map(|id| {
                 let body = format!("UNREAD-{id:02} {}", "u".repeat(8 * 1024));
-                sample_message(id, "build-demo", None, "coder:demo", &body)
+                sample_message(id, "demo", None, "coder:demo", &body)
             })
             .collect();
 
@@ -3915,11 +3957,11 @@ mod tests {
 
         let unread_section = extract_between(
             &prompt,
-            "## New / Unread Messages in `#build-demo`\n",
+            "## New / Unread Messages in `#demo`\n",
             "\n\n## Cross-Channel Mentions / Directives\n",
         );
         assert!(unread_section.len() <= PROMPT_MESSAGES_MAX_BYTES);
-        assert!(unread_section.contains("ab msg read build-demo"));
+        assert!(unread_section.contains("ab msg read demo"));
         assert!(unread_section.contains("UNREAD-15"));
         assert!(!unread_section.contains("UNREAD-01"));
 
@@ -4778,9 +4820,18 @@ echo "OK:${{#p_arg}}"
         // The generated context starts with `## Autobuild Setup` right after the separator.
         const LEAD_CTX: &str = "\n\n---\n\n## Autobuild Setup\n";
         const DIRECTOR_CTX: &str = "\n\n---\n\n## Autobuild Setup\n";
-        let lead =
-            compose_lead_prompt_with(&shared(tmp.path()), &build, None, &[], &[], &[], None, &[])
-                .unwrap();
+        let lead = compose_lead_prompt_with(
+            &shared(tmp.path()),
+            &build,
+            &build.slug,
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
         assert!(!generated(&lead, LEAD_CTX).contains("## Forge"));
 
         for provider in ["github", "command"] {
@@ -4790,6 +4841,7 @@ echo "OK:${{#p_arg}}"
             let lead = compose_lead_prompt_with(
                 &shared(tmp.path()),
                 &build,
+                &build.slug,
                 None,
                 &[],
                 &[],
@@ -4846,6 +4898,7 @@ echo "OK:${{#p_arg}}"
         let lead = compose_lead_prompt_with(
             &shared(tmp.path()),
             &linked,
+            &linked.slug,
             None,
             &[],
             &[],
@@ -4870,9 +4923,18 @@ echo "OK:${{#p_arg}}"
         // Local provider with a PR set: no section, no PR line.
         cfg.forge.provider = "local".into();
         assert_eq!(crate::forge::prompt_context(&cfg), None);
-        let lead =
-            compose_lead_prompt_with(&shared(tmp.path()), &linked, None, &[], &[], &[], None, &[])
-                .unwrap();
+        let lead = compose_lead_prompt_with(
+            &shared(tmp.path()),
+            &linked,
+            &linked.slug,
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
         let ctx_part = generated(&lead, LEAD_CTX);
         assert!(!ctx_part.contains("## Forge"), "{ctx_part}");
         assert!(!ctx_part.contains("Linked PR"), "{ctx_part}");
@@ -6053,6 +6115,7 @@ echo "OK:${{#p_arg}}"
         let lead = compose_lead_prompt_with(
             &shared(tmp.path()),
             &sample_build(),
+            &sample_build().slug,
             None,
             &[],
             &[],
@@ -6073,9 +6136,18 @@ echo "OK:${{#p_arg}}"
         const DIRECTOR_CTX: &str = "\n\n---\n\n## Autobuild Setup\n";
         let generated = |p: &str, ctx: &str| p.split_once(ctx).unwrap().1.to_string();
 
-        let lead =
-            compose_lead_prompt_with(&shared(tmp.path()), &build, None, &[], &[], &[], None, &[])
-                .unwrap();
+        let lead = compose_lead_prompt_with(
+            &shared(tmp.path()),
+            &build,
+            &build.slug,
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
         assert!(!generated(&lead, LEAD_CTX).contains("## Pending Timers"));
         assert!(lead.contains("`ab timer set`, `ab timer cancel`"));
         let director = compose_reactive_director_prompt_with(
@@ -6098,6 +6170,7 @@ echo "OK:${{#p_arg}}"
         let lead = compose_lead_prompt_with(
             &shared(tmp.path()),
             &build,
+            &build.slug,
             None,
             &[],
             &[],

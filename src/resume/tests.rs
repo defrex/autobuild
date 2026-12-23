@@ -6,7 +6,7 @@ use super::*;
 fn msg(id: i64, body: &str) -> Message {
     Message {
         id,
-        channel_id: "build-x".into(),
+        channel_id: "x".into(),
         thread_id: None,
         author: "coder:x".into(),
         body: body.into(),
@@ -48,15 +48,15 @@ fn insert_turn(
         .unwrap();
 }
 
-const DELIVERY: &str = r#"{"v":1,"channels":[{"channel":"build-x","through":7}],"cross":[3]}"#;
+const DELIVERY: &str = r#"{"v":1,"channels":[{"channel":"x","through":7}],"cross":[3]}"#;
 
 #[test]
 fn delta_since_respects_ack_and_previous_through() {
     let mut prev = PromptDelivery::new();
-    prev.set_through("build-x", 10);
-    assert_eq!(delta_since(4, &prev, "build-x"), 10);
+    prev.set_through("x", 10);
+    assert_eq!(delta_since(4, &prev, "x"), 10);
     assert_eq!(
-        delta_since(12, &prev, "build-x"),
+        delta_since(12, &prev, "x"),
         12,
         "an ab inbox --ack moved the cursor"
     );
@@ -92,7 +92,7 @@ fn coordinator_plan_resumes_latest_interrupted_turn_only() {
             from_turn_id: "t1".into()
         }
     );
-    assert_eq!(plan.prev_delivery.through("build-x"), Some(7));
+    assert_eq!(plan.prev_delivery.through("x"), Some(7));
 
     // A later succeeded turn supersedes it (D2-like: only the latest is a candidate).
     insert_turn(
@@ -167,7 +167,7 @@ fn coordinator_plan_rejects_legacy_delivery_and_chain_cap() {
 #[test]
 fn continuation_prompt_has_notice_assignment_delta_and_cross() {
     let deltas = vec![ChannelDelta {
-        channel: "build-x".into(),
+        channel: "x".into(),
         messages: vec![msg(8, "hello"), msg(9, "world")],
         more_unread: 5,
     }];
@@ -210,7 +210,7 @@ fn continuation_prompt_marks_external_agent_authors() {
     );
     assert_eq!(render_message(&with_author(4, "user")), "[#4] `user`: hi\n");
     let deltas = vec![ChannelDelta {
-        channel: "build-x".into(),
+        channel: "x".into(),
         messages: vec![with_author(8, "external:claude"), with_author(9, "user")],
         more_unread: 0,
     }];
@@ -239,7 +239,7 @@ fn continuation_prompt_marks_external_agent_authors() {
 fn continuation_prompt_bounds_delta_and_names_omitted_range() {
     let big = "x".repeat(20 * 1024);
     let deltas = vec![ChannelDelta {
-        channel: "build-x".into(),
+        channel: "x".into(),
         messages: vec![msg(1, &big), msg(2, &big), msg(3, "tail")],
         more_unread: 0,
     }];
@@ -417,13 +417,13 @@ mod delivery {
     fn delivery_more_than_100_messages_is_never_skipped() {
         for total in [150usize, 250] {
             let (_t, mut b) = board();
-            let posted = post(&mut b, "build-x", total);
+            let posted = post(&mut b, "x", total);
             let (o, c) = interrupted();
-            let t1 = turn(&mut b, "lead:x", &["build-x"], None, &[], o, c, 1);
+            let t1 = turn(&mut b, "lead:x", &["x"], None, &[], o, c, 1);
             assert_eq!(ids(&t1.reads[0]), posted[..100]);
             assert_eq!(t1.reads[0].delta.more_unread, total - 100);
             assert_eq!(
-                b.get_cursor("lead:x", "build-x").unwrap(),
+                b.get_cursor("lead:x", "x").unwrap(),
                 0,
                 "interrupted: no ack"
             );
@@ -431,7 +431,7 @@ mod delivery {
             let t2 = turn(
                 &mut b,
                 "lead:x",
-                &["build-x"],
+                &["x"],
                 Some(&t1),
                 &[],
                 TurnOutcome::Succeeded,
@@ -446,12 +446,12 @@ mod delivery {
             );
             assert_eq!(t2.reads[0].delta.more_unread, total - end);
             // Ack equals the last delivered ID, never a high-water mark.
-            assert_eq!(b.get_cursor("lead:x", "build-x").unwrap(), posted[end - 1]);
+            assert_eq!(b.get_cursor("lead:x", "x").unwrap(), posted[end - 1]);
 
             let t3 = turn(
                 &mut b,
                 "lead:x",
-                &["build-x"],
+                &["x"],
                 None,
                 &[],
                 TurnOutcome::Succeeded,
@@ -465,18 +465,18 @@ mod delivery {
     #[test]
     fn delivery_two_successive_interruptions_resume_from_cumulative_through() {
         let (_t, mut b) = board();
-        let a = post(&mut b, "build-x", 3);
+        let a = post(&mut b, "x", 3);
         let (o, c) = interrupted();
-        let t1 = turn(&mut b, "lead:x", &["build-x"], None, &[], o, c, 1);
-        let m = post(&mut b, "build-x", 2);
-        let t2 = turn(&mut b, "lead:x", &["build-x"], Some(&t1), &[], o, c, 2);
+        let t1 = turn(&mut b, "lead:x", &["x"], None, &[], o, c, 1);
+        let m = post(&mut b, "x", 2);
+        let t2 = turn(&mut b, "lead:x", &["x"], Some(&t1), &[], o, c, 2);
         assert_eq!(ids(&t2.reads[0]), m);
-        let z = post(&mut b, "build-x", 1);
-        assert_eq!(b.get_cursor("lead:x", "build-x").unwrap(), 0);
+        let z = post(&mut b, "x", 1);
+        assert_eq!(b.get_cursor("lead:x", "x").unwrap(), 0);
         let t3 = turn(
             &mut b,
             "lead:x",
-            &["build-x"],
+            &["x"],
             Some(&t2),
             &[],
             TurnOutcome::Succeeded,
@@ -484,8 +484,8 @@ mod delivery {
             3,
         );
         assert_eq!(ids(&t3.reads[0]), z, "nothing re-presented as new");
-        assert_eq!(t3.delivery.through("build-x"), Some(z[0]));
-        assert_eq!(b.get_cursor("lead:x", "build-x").unwrap(), z[0]);
+        assert_eq!(t3.delivery.through("x"), Some(z[0]));
+        assert_eq!(b.get_cursor("lead:x", "x").unwrap(), z[0]);
         assert!(a.iter().all(|id| *id < z[0]));
     }
 
@@ -551,12 +551,12 @@ mod delivery {
         let (_t, mut b) = board();
         let old = post(&mut b, "merges", 1)[0];
         let (o, c) = interrupted();
-        let t1 = turn(&mut b, "lead:x", &["build-x"], None, &[], o, c, 1);
+        let t1 = turn(&mut b, "lead:x", &["x"], None, &[], o, c, 1);
         // The old #merges mention's wake is claimed only after the interrupted launch.
         let t2 = turn(
             &mut b,
             "lead:x",
-            &["build-x"],
+            &["x"],
             Some(&t1),
             &[old],
             TurnOutcome::Succeeded,
@@ -566,7 +566,7 @@ mod delivery {
         assert_eq!(t2.cross_new, vec![old], "included regardless of age");
         assert!(t2.delivery.cross.contains(&old));
         // A requeued wake already delivered is listed by ID only.
-        let t3 = turn(&mut b, "lead:x", &["build-x"], None, &[], o, c, 3);
+        let t3 = turn(&mut b, "lead:x", &["x"], None, &[], o, c, 3);
         let mut t3 = t3;
         t3.delivery.add_cross([old]);
         b.conn()
@@ -578,7 +578,7 @@ mod delivery {
         let t4 = turn(
             &mut b,
             "lead:x",
-            &["build-x"],
+            &["x"],
             Some(&t3),
             &[old],
             TurnOutcome::Succeeded,
@@ -606,7 +606,7 @@ mod delivery {
             let mut prev: Option<Turn> = None;
             let mut n = 0;
             for cycle in 0..4 {
-                all.extend(post(&mut b, "build-x", rnd(130) as usize));
+                all.extend(post(&mut b, "x", rnd(130) as usize));
                 n += 1;
                 let last = cycle == 3;
                 let (o, c) = if last {
@@ -614,7 +614,7 @@ mod delivery {
                 } else {
                     interrupted()
                 };
-                let t = turn(&mut b, "lead:x", &["build-x"], prev.as_ref(), &[], o, c, n);
+                let t = turn(&mut b, "lead:x", &["x"], prev.as_ref(), &[], o, c, n);
                 for r in &t.reads {
                     shown.extend(ids(r));
                 }
@@ -623,7 +623,7 @@ mod delivery {
             let mut sorted = shown.clone();
             sorted.dedup();
             assert_eq!(sorted.len(), shown.len(), "nothing re-presented");
-            let cursor = b.get_cursor("lead:x", "build-x").unwrap();
+            let cursor = b.get_cursor("lead:x", "x").unwrap();
             // Everything up to the ack was shown, in order; the rest is still unread.
             let delivered: Vec<i64> = all.iter().copied().filter(|id| *id <= cursor).collect();
             assert_eq!(shown, delivered);
@@ -649,7 +649,7 @@ mod delivery {
                 let p = if resumable { prev.as_ref() } else { None };
                 got.push(p.is_some());
                 let (o, cause) = interrupted();
-                let t = turn(&mut b, "lead:x", &["build-x"], p, &[], o, cause, n + 1);
+                let t = turn(&mut b, "lead:x", &["x"], p, &[], o, cause, n + 1);
                 prev = Some(t);
             }
             assert_eq!(got, expected, "cap {cap}");
@@ -666,23 +666,23 @@ fn specialist_continuation_delta_reports_more_unread_in_its_thread() {
     b.create_build("x", None, "main", "ab/x", "/tmp/x", None, 1000)
         .unwrap();
     let root = b
-        .post_message("build-x", None, "lead:x", "assignment", &[])
+        .post_message("x", None, "lead:x", "assignment", &[])
         .unwrap();
     let since = root.id;
     // 30 replies in the job's thread, 10 unrelated channel messages, 2 own posts.
     for i in 0..30 {
-        b.post_message("build-x", Some(root.id), "lead:x", &format!("r{i}"), &[])
+        b.post_message("x", Some(root.id), "lead:x", &format!("r{i}"), &[])
             .unwrap();
     }
     for i in 0..10 {
-        b.post_message("build-x", None, "user", &format!("other{i}"), &[])
+        b.post_message("x", None, "user", &format!("other{i}"), &[])
             .unwrap();
     }
     for i in 0..2 {
-        b.post_message("build-x", Some(root.id), "coder:x", &format!("own{i}"), &[])
+        b.post_message("x", Some(root.id), "coder:x", &format!("own{i}"), &[])
             .unwrap();
     }
-    let d = read_specialist_delta(&b, "coder:x", "build-x", Some(root.id), since).unwrap();
+    let d = read_specialist_delta(&b, "coder:x", "x", Some(root.id), since).unwrap();
     assert_eq!(d.messages.len(), 25);
     assert!(d.messages.iter().all(|m| m.thread_id == Some(root.id)));
     assert_eq!(
@@ -708,9 +708,9 @@ fn specialist_continuation_delta_reports_more_unread_in_its_thread() {
     );
     // Within the bound: nothing more unread.
     let tail_since = d.messages[20].id;
-    let d = read_specialist_delta(&b, "coder:x", "build-x", Some(root.id), tail_since).unwrap();
+    let d = read_specialist_delta(&b, "coder:x", "x", Some(root.id), tail_since).unwrap();
     assert_eq!(d.more_unread, 0);
     // No thread: the channel-wide read and count.
-    let d = read_specialist_delta(&b, "coder:x", "build-x", None, since).unwrap();
+    let d = read_specialist_delta(&b, "coder:x", "x", None, since).unwrap();
     assert_eq!(d.more_unread, 42 - 25);
 }

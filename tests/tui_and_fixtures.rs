@@ -556,7 +556,7 @@ fn fixture_new_chat_picker_lists_every_harness_regardless_of_path() {
     );
 }
 
-/// T-74: `Ctrl+R` toggles the Verify Receipt from the focused `#build-<slug>` composer without
+/// T-74: `Ctrl+R` toggles the Verify Receipt from the focused `#<slug>` composer without
 /// typing into it, and the channel's draft survives the toggle and a sidebar round trip.
 #[test]
 fn fixture_ctrl_r_receipt_toggle_and_per_channel_draft_survive_switches() {
@@ -584,12 +584,12 @@ fn fixture_ctrl_r_receipt_toggle_and_per_channel_draft_survive_switches() {
         String::from_utf8(out.stdout).unwrap()
     };
 
-    // `#build-t-104-sqlite-wal-checkpoint` (the showcase's ready receipt) is the 9th channel
+    // `#t-104-sqlite-wal-checkpoint` (the showcase's ready receipt) is the 9th channel
     // (after the repo channels and `#user-feedback`).
     let to_t104 = format!("f{}", ",j".repeat(8));
     let typed = dump(&format!("{to_t104},i,x,y"));
     assert!(
-        typed.contains("┌ #build-t-104-sqlite-wal-checkpoint ─"),
+        typed.contains("┌ #t-104-sqlite-wal-checkpoint ─"),
         "{typed}"
     );
     assert!(typed.contains("> xy"), "{typed}");
@@ -609,19 +609,13 @@ fn fixture_ctrl_r_receipt_toggle_and_per_channel_draft_survive_switches() {
 
     // 2. Ctrl+R back, Tab to the sidebar, leave the channel: the next one has no draft.
     let other = dump(&format!("{to_t104},i,x,y,ctrl+r,ctrl+r,Tab,j"));
-    assert!(
-        other.contains("┌ #build-t-105-observability-v2 ─"),
-        "{other}"
-    );
+    assert!(other.contains("┌ #t-105-observability-v2 ─"), "{other}");
     assert!(!other.contains("> xy"), "{other}");
     assert!(!other.contains("├─ draft ─"), "{other}");
 
     // ...and coming back restores the draft, tagged while the sidebar keeps focus.
     let back = dump(&format!("{to_t104},i,x,y,ctrl+r,ctrl+r,Tab,j,k"));
-    assert!(
-        back.contains("┌ #build-t-104-sqlite-wal-checkpoint ─"),
-        "{back}"
-    );
+    assert!(back.contains("┌ #t-104-sqlite-wal-checkpoint ─"), "{back}");
     assert!(!back.contains("[Verify Receipt]"), "{back}");
     assert!(back.contains("├─ draft ─"), "{back}");
     assert!(back.contains("> xy"), "{back}");
@@ -661,7 +655,7 @@ fn dump_frame_against_real_initialized_board_renders_and_stays_read_only() {
         .unwrap();
     let _ = board
         .post_message(
-            "build-t-77-real-board-check",
+            "t-77-real-board-check",
             None,
             "coder:t-77-real-board-check",
             "Real board message for dump-frame",
@@ -687,7 +681,7 @@ fn dump_frame_against_real_initialized_board_renders_and_stays_read_only() {
     );
     let frame = String::from_utf8(out.stdout).unwrap();
     assert!(frame.contains("t-77-real-board-check"));
-    assert!(frame.contains("#build-t-77-real-board-check"));
+    assert!(frame.contains("#t-77-real-board-check"));
     assert!(frame.contains("Real board message for dump-frame"));
     assert!(!frame.contains("[FIXTURE:"));
 

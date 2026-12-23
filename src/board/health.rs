@@ -9,8 +9,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 
 use super::hooks::ExplicitEventSource;
-use super::queries::{row_to_build, row_to_ticket, row_to_wake};
-use super::{Board, Build, Ticket, Wake, build_channel_id};
+use super::queries::{channel_for_build_conn, row_to_build, row_to_ticket, row_to_wake};
+use super::{Board, Build, Ticket, Wake};
 
 /// Wake reason of the periodic Director health check.
 pub const HEALTH_CHECK_REASON: &str = "health_check";
@@ -319,16 +319,19 @@ pub(crate) fn build_health_signals_conn(
     conn: &Connection,
     build: &Build,
 ) -> Result<BuildHealthSignals> {
-    let channel = build_channel_id(&build.slug);
     let lead = format!("lead:{}", build.slug);
-    let last_post = conn
-        .query_row(
-            "SELECT created_at, author FROM messages
+    let channel = channel_for_build_conn(conn, &build.id)?;
+    let last_post = match channel.as_deref() {
+        Some(channel) => conn
+            .query_row(
+                "SELECT created_at, author FROM messages
                  WHERE channel_id = ?1 ORDER BY id DESC LIMIT 1",
-            params![channel],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()?;
+                params![channel],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?,
+        None => None,
+    };
     let exists = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<bool> {
         Ok(conn.query_row(&format!("SELECT EXISTS ({sql})"), p, |r| r.get(0))?)
     };
@@ -344,7 +347,7 @@ pub(crate) fn build_health_signals_conn(
         )?,
         armed_timer: exists(
             "SELECT 1 FROM timers
-                 WHERE status = 'pending' AND (target = ?1 OR channel_id = ?2)",
+                 WHERE status = 'pending' AND (target = ?1 OR (?2 IS NOT NULL AND channel_id = ?2))",
             &[&lead, &channel],
         )?,
         queued_job: exists(

@@ -42,7 +42,7 @@ fn header(dm: &DmPromptContext<'_>) -> String {
         })
         .unwrap_or_else(|| "(none)".to_string());
     format!(
-        "## Direct Messages\nA one-to-one DM with the user in `#{id}`. Answer DMs in the DM: reply only with `ab msg post {id} \"...\"`. Keep it one-to-one: no other agent sees it, and @mentions here wake nobody. Carry decisions that affect others into the right shared channel (`#general`, `#build-<slug>`, `#merges`). You may keep notes with `ab msg pin-summary {id} \"...\"`.\n\nPinned summary:\n{summary}"
+        "## Direct Messages\nA one-to-one DM with the user in `#{id}`. Answer DMs in the DM: reply only with `ab msg post {id} \"...\"`. Keep it one-to-one: no other agent sees it, and @mentions here wake nobody. Carry decisions that affect others into the right shared channel (`#general`, the build's channel, `#merges`). You may keep notes with `ab msg pin-summary {id} \"...\"`.\n\nPinned summary:\n{summary}"
     )
 }
 

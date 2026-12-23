@@ -366,7 +366,7 @@ echo '{"type":"item.started","item":{"id":"item_1","type":"command_execution","c
 echo '{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"echo hi","aggregated_output":"hi\n","exit_code":0,"status":"completed"}}'
 echo '{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Implemented feature cleanly."}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":3200,"cached_input_tokens":2000,"output_tokens":450}}'
-ab msg post "build-$AB_BUILD" "Coder finished implementation." >/dev/null
+ab msg post "$AB_BUILD" "Coder finished implementation." >/dev/null
 "#,
     );
 

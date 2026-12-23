@@ -101,7 +101,7 @@ Live skills keep loading unchanged until the upgrade lands.
 
 Director, do this (no user approval needed; merge gates and review still apply):
 1. Look for an open ticket titled `Upgrade Autobuild skills to …` (`ab ticket list`).
-   - If it already has a build, post to `@lead:<slug>` in `#build-<slug>`: \"Embedded skill defaults moved to {version} (fingerprint {short}); rerun `ab skills upgrade` and follow the refreshed procedure in `ab skills upgrade --ticket-body`.\"
+   - If it already has a build, post to `@lead:<slug>` in the build's channel: \"Embedded skill defaults moved to {version} (fingerprint {short}); rerun `ab skills upgrade` and follow the refreshed procedure in `ab skills upgrade --ticket-body`.\"
    - If it has no build, refresh it: `ab ticket update <id> --title \"{title}\" --body \"$(ab skills upgrade --ticket-body)\"`.
 2. Otherwise file it: `ab ticket create \"{title}\" --body \"$(ab skills upgrade --ticket-body)\" --status ready`. The body carries the full procedure for the Lead, `reconciler` and `code-reviewer`.
 3. Start its build under your normal queue judgment (`normal` priority).
@@ -224,7 +224,7 @@ mod tests {
             assert!(body.contains(needle), "notice lacks `{needle}`:\n{body}");
         }
         assert!(
-            body.contains("post to `@lead:<slug>` in `#build-<slug>`"),
+            body.contains("post to `@lead:<slug>` in the build's channel"),
             "{body}"
         );
         assert_repo_agnostic(&body);

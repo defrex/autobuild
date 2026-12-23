@@ -765,7 +765,7 @@ mod tests {
         let (_tmp, mut board) = board();
         let b = build(&mut board, "a");
         let post = ForgePost {
-            channel: "build-a".into(),
+            channel: "a".into(),
             body: "@lead:a CI failed".into(),
             options: PostOptions::default(),
         };
@@ -785,7 +785,7 @@ mod tests {
         let posts: i64 = board
             .conn()
             .query_row(
-                "SELECT COUNT(*) FROM messages WHERE channel_id = 'build-a' AND body LIKE '%CI failed%'",
+                "SELECT COUNT(*) FROM messages WHERE channel_id = 'a' AND body LIKE '%CI failed%'",
                 [],
                 |r| r.get(0),
             )
@@ -943,7 +943,8 @@ mod tests {
             suppress_lead_wake: true,
             ..PostOptions::default()
         };
-        ["merges".to_string(), format!("build-{slug}")]
+        // A new build's channel is its slug (ADR 028).
+        ["merges".to_string(), slug.to_string()]
             .into_iter()
             .map(|channel| ForgePost {
                 channel,
@@ -1294,7 +1295,7 @@ mod tests {
             .conn()
             .execute_batch(
                 "CREATE TEMP TRIGGER fail_build_notice BEFORE INSERT ON main.messages
-                 WHEN NEW.channel_id = 'build-a'
+                 WHEN NEW.channel_id = 'a'
                  BEGIN SELECT RAISE(ABORT, 'injected notice failure'); END;",
             )
             .unwrap();

@@ -3882,14 +3882,27 @@ fn render_feed_channel_column(
             FeedLoadTarget::Agent(_) => None,
         };
         let reply_line = match &app.selected_feed {
-            FeedLoadTarget::Channel(cid) => reply_responder_for_channel(
-                cid,
-                app.channels
-                    .iter()
-                    .find(|c| c.id == *cid)
-                    .and_then(|c| c.peer.as_deref()),
-                &app.channel_config,
-            )
+            FeedLoadTarget::Channel(cid) => {
+                let channel = app.channels.iter().find(|c| c.id == *cid);
+                // ADR 028: the Lead slug comes from the linked build, falling back to the loaded
+                // channel's build (finished builds past the list cap).
+                let lead_slug = channel
+                    .filter(|c| c.kind == "build")
+                    .and_then(|c| c.build_id.as_deref())
+                    .and_then(|bid| app.builds.iter().find(|b| b.id == bid))
+                    .or_else(|| {
+                        app.loaded_channel_build
+                            .as_ref()
+                            .filter(|_| app.loaded_channel_id.as_deref() == Some(cid.as_str()))
+                    })
+                    .map(|b| b.slug.as_str());
+                reply_responder_for_channel(
+                    cid,
+                    channel.and_then(|c| c.peer.as_deref()),
+                    lead_slug,
+                    &app.channel_config,
+                )
+            }
             .and_then(|r| channel_reply_indicator(app.active_channel_reply_state(), &r.label, app)),
             FeedLoadTarget::Agent(_) => None,
         };
@@ -5843,8 +5856,8 @@ mod tests {
     fn build_channel_pinned_shows_only_its_own_build_overrides() {
         let mut app = app_with_build_overrides();
         app.channels_open = true;
-        app.selected_feed = FeedLoadTarget::Channel("build-a".to_string());
-        app.loaded_channel_id = Some("build-a".to_string());
+        app.selected_feed = FeedLoadTarget::Channel("a".to_string());
+        app.loaded_channel_id = Some("a".to_string());
         app.loaded_channel_build = app.builds.iter().find(|b| b.slug == "a").cloned();
         app.loaded_channel_messages = vec![make_message("Hello")];
 
@@ -5858,7 +5871,7 @@ mod tests {
         );
         assert!(
             !text.contains("cx-sibling") && !text.contains("cjob-sibling"),
-            "sibling build overrides leak into #build-a:\n{text}"
+            "sibling build overrides leak into #a:\n{text}"
         );
         assert!(
             !text.contains("a/default") && !text.contains("T-1/"),
@@ -5981,15 +5994,15 @@ mod tests {
         let mut app = App::new(None);
         app.channels_open = true;
         app.channels = vec![TuiChannelSummary {
-            id: "build-demo".to_string(),
+            id: "demo".to_string(),
             kind: "build".to_string(),
             build_id: None,
             pinned_summary: Some("Stage: **coding** | see [plan](https://example.com)".to_string()),
             peer: None,
             archived_at: None,
         }];
-        app.selected_feed = FeedLoadTarget::Channel("build-demo".to_string());
-        app.loaded_channel_id = Some("build-demo".to_string());
+        app.selected_feed = FeedLoadTarget::Channel("demo".to_string());
+        app.loaded_channel_id = Some("demo".to_string());
         app.loaded_channel_pinned_summary =
             Some("Stage: **coding** | see [plan](https://example.com)".to_string());
 
@@ -6413,6 +6426,23 @@ mod tests {
         app
     }
 
+    /// [`feeds_channel_app`] on `cid` as the channel of build `slug`, linked through
+    /// `channels.build_id` (ADR 028): the name alone never makes a build channel.
+    fn feeds_build_channel_app(cid: &str, slug: &str, state: ChannelReplyState) -> App {
+        let mut app = feeds_channel_app(cid, state);
+        let build = sample_build(slug, "active", "coding", None, None, "none");
+        app.channels.push(TuiChannelSummary {
+            id: cid.to_string(),
+            kind: "build".to_string(),
+            build_id: Some(build.id.clone()),
+            pinned_summary: None,
+            peer: None,
+            archived_at: None,
+        });
+        app.builds.push(build);
+        app
+    }
+
     #[test]
     fn custom_channel_reply_indicator_renders_loaded_wakes_and_config() {
         use super::super::data::TuiDataLoader;
@@ -6523,12 +6553,25 @@ mod tests {
 
     #[test]
     fn feeds_build_channel_shows_lead_reply_indicator() {
-        let cid = "build-t-10-reply";
-        let queued = feeds_channel_app(cid, ChannelReplyState::Queued);
-        let txt = buffer_to_string(&render_app_buffer(&queued, 120, 32));
+        let cid = "t-10-reply";
+        // New (`<slug>`) and legacy (`build-<slug>`) names resolve through the stored link.
+        for ch in [cid, "build-t-10-reply"] {
+            let queued = feeds_build_channel_app(ch, cid, ChannelReplyState::Queued);
+            let txt = buffer_to_string(&render_app_buffer(&queued, 120, 32));
+            assert!(txt.contains("○ waiting for lead…"), "{ch}: {txt}");
+        }
+        // A build outside `app.builds` (past the finished cap) resolves through the loaded
+        // channel's build.
+        let mut over_cap = feeds_build_channel_app(cid, cid, ChannelReplyState::Queued);
+        over_cap.loaded_channel_build = over_cap.builds.pop();
+        let txt = buffer_to_string(&render_app_buffer(&over_cap, 120, 32));
         assert!(txt.contains("○ waiting for lead…"), "{txt}");
+        // An unlinked channel has no Lead responder, whatever its name.
+        let unlinked = feeds_channel_app("build-t-10-reply", ChannelReplyState::Queued);
+        let txt = buffer_to_string(&render_app_buffer(&unlinked, 120, 32));
+        assert!(!txt.contains("waiting for lead"), "{txt}");
 
-        let replying = feeds_channel_app(cid, ChannelReplyState::Replying);
+        let replying = feeds_build_channel_app(cid, cid, ChannelReplyState::Replying);
         let buf = render_app_buffer(&replying, 120, 32);
         let (x, y) = find_substring_pos(&buf, "● lead is replying…")
             .unwrap_or_else(|| panic!("{}", buffer_to_string(&buf)));
@@ -6541,7 +6584,7 @@ mod tests {
                 .contains(Modifier::BOLD)
         );
 
-        let idle = feeds_channel_app(cid, ChannelReplyState::Idle);
+        let idle = feeds_build_channel_app(cid, cid, ChannelReplyState::Idle);
         let txt = buffer_to_string(&render_app_buffer(&idle, 120, 32));
         assert!(!txt.contains("waiting for"), "{txt}");
         assert!(!txt.contains("replying"), "{txt}");
@@ -6565,14 +6608,16 @@ mod tests {
     #[test]
     fn feeds_reply_indicator_hidden_when_stale_or_in_receipt_view() {
         // Loaded snapshot belongs to another channel: no carry-over.
-        let mut stale = feeds_channel_app("build-t-10-reply", ChannelReplyState::Replying);
-        stale.selected_feed = FeedLoadTarget::Channel("build-t-11-other".to_string());
+        let mut stale =
+            feeds_build_channel_app("t-10-reply", "t-10-reply", ChannelReplyState::Replying);
+        stale.selected_feed = FeedLoadTarget::Channel("t-11-other".to_string());
         let txt = buffer_to_string(&render_app_buffer(&stale, 120, 32));
         assert!(!txt.contains("replying"), "{txt}");
         assert!(!txt.contains("waiting for"), "{txt}");
 
         // Verify Receipt inspector never shows the indicator.
-        let mut rcpt = feeds_channel_app("build-t-10-reply", ChannelReplyState::Replying);
+        let mut rcpt =
+            feeds_build_channel_app("t-10-reply", "t-10-reply", ChannelReplyState::Replying);
         rcpt.loaded_channel_receipt = Some(LoadedVerifyReceipt {
             receipt: VerifyReceipt {
                 id: "vfy_1".to_string(),
@@ -6809,7 +6854,7 @@ mod tests {
                 archived_at: None,
             },
             TuiChannelSummary {
-                id: "build-t-10-focus".to_string(),
+                id: "t-10-focus".to_string(),
                 kind: "build".to_string(),
                 build_id: Some("bld_t-10-focus".to_string()),
                 pinned_summary: None,
@@ -6885,8 +6930,8 @@ mod tests {
 
         // Channels tab: plain `Channels` sidebar title, channel view, receipt view, running/done/missing agent.
         app.channels_open = true;
-        app.selected_feed = FeedLoadTarget::Channel("build-t-10-focus".to_string());
-        app.loaded_channel_id = Some("build-t-10-focus".to_string());
+        app.selected_feed = FeedLoadTarget::Channel("t-10-focus".to_string());
+        app.loaded_channel_id = Some("t-10-focus".to_string());
         app.loaded_channel_receipt = Some(LoadedVerifyReceipt {
             receipt: VerifyReceipt {
                 id: "vfy_1".to_string(),
@@ -6907,7 +6952,7 @@ mod tests {
         app.channels_focus = ChannelsFocus::List;
         let buf_list = render_app_buffer(&app, 120, 32);
         let channels_pos = find_substring_pos(&buf_list, "┌ Channels ─").unwrap();
-        let ch_pos = find_substring_pos(&buf_list, " #build-t-10-focus ").unwrap();
+        let ch_pos = find_substring_pos(&buf_list, " #t-10-focus ").unwrap();
         assert!(!buffer_to_string(&buf_list).contains("[*] "));
 
         app.channels_focus = ChannelsFocus::View;
@@ -6917,10 +6962,7 @@ mod tests {
             find_substring_pos(&buf_view, "┌ Channels ─"),
             Some(channels_pos)
         );
-        assert_eq!(
-            find_substring_pos(&buf_view, " #build-t-10-focus "),
-            Some(ch_pos)
-        );
+        assert_eq!(find_substring_pos(&buf_view, " #t-10-focus "), Some(ch_pos));
         let view_title_cell = buf_view.cell((ch_pos.0 + 1, ch_pos.1)).unwrap();
         assert_eq!(view_title_cell.fg, Color::Cyan);
         assert!(view_title_cell.modifier.contains(Modifier::BOLD));
@@ -6928,7 +6970,7 @@ mod tests {
         // Receipt title
         app.feed_receipt_view = true;
         let txt_rcpt = buffer_to_string(&render_app_buffer(&app, 120, 32));
-        assert!(txt_rcpt.contains(" #build-t-10-focus [Verify Receipt] "));
+        assert!(txt_rcpt.contains(" #t-10-focus [Verify Receipt] "));
         assert!(!txt_rcpt.contains("[*] "));
 
         // Running agent, done agent, and missing agent
@@ -8978,7 +9020,7 @@ mod tests {
         );
     }
 
-    /// Channels open on `#build-a` (sidebar focused) with `#build-a` and `#build-b` listed.
+    /// Channels open on `#a` (sidebar focused) with `#a` and `#b` listed.
     fn two_channel_feeds_app() -> App {
         let mut app = App::new(None);
         app.builds = ["a", "b"]
@@ -8986,10 +9028,7 @@ mod tests {
             .map(|slug| sample_build(slug, "running", "coding", None, None, "none"))
             .collect();
         app.channels = std::iter::once(("general", "repo", None))
-            .chain([
-                ("build-a", "build", Some("bld_a")),
-                ("build-b", "build", Some("bld_b")),
-            ])
+            .chain([("a", "build", Some("bld_a")), ("b", "build", Some("bld_b"))])
             .map(|(id, kind, build_id)| TuiChannelSummary {
                 id: id.to_string(),
                 kind: kind.to_string(),
@@ -9001,7 +9040,7 @@ mod tests {
             .collect();
         app.channels_open = true;
         app.channels_focus = ChannelsFocus::List;
-        app.selected_feed = FeedLoadTarget::Channel("build-a".to_string());
+        app.selected_feed = FeedLoadTarget::Channel("a".to_string());
         app
     }
 
@@ -9041,21 +9080,18 @@ mod tests {
         let txt = buffer_to_string(&buf);
         assert!(txt.contains("├─ draft ─"), "{txt}");
         assert!(txt.contains("> hi"), "{txt}");
-        assert_eq!(hits.composer_owner.as_deref(), Some("build-a"));
+        assert_eq!(hits.composer_owner.as_deref(), Some("a"));
 
-        // `#build-b` has no draft: no tag, and its own owner.
+        // `#b` has no draft: no tag, and its own owner.
         feed_keys(&mut app, "j");
-        assert_eq!(
-            app.selected_feed,
-            FeedLoadTarget::Channel("build-b".to_string())
-        );
+        assert_eq!(app.selected_feed, FeedLoadTarget::Channel("b".to_string()));
         let (buf, hits, _) = render_with_hits(&app, 120, 32);
         let txt = buffer_to_string(&buf);
         assert!(!txt.contains("├─ draft ─"), "{txt}");
         assert!(!txt.contains("> hi"), "{txt}");
-        assert_eq!(hits.composer_owner.as_deref(), Some("build-b"));
+        assert_eq!(hits.composer_owner.as_deref(), Some("b"));
 
-        // Back on `#build-a`, the draft (and its tag) are still there.
+        // Back on `#a`, the draft (and its tag) are still there.
         feed_keys(&mut app, "k");
         let txt = buffer_to_string(&render_app_buffer(&app, 120, 32));
         assert!(txt.contains("├─ draft ─"), "{txt}");
@@ -9074,7 +9110,7 @@ mod tests {
     #[test]
     fn stale_chip_click_after_sidebar_switch_leaves_new_channel_intact() {
         let mut app = two_channel_feeds_app();
-        for (cid, name) in [("build-a", "a.png"), ("build-b", "b.png")] {
+        for (cid, name) in [("a", "a.png"), ("b", "b.png")] {
             app.channel_drafts
                 .entry(cid.to_string())
                 .or_default()
@@ -9086,33 +9122,33 @@ mod tests {
         let (x_rect, _) = hits.attachment_remove[0];
         assert_eq!(buf.cell((x_rect.x, x_rect.y)).unwrap().symbol(), "×");
 
-        // `j` switches to `#build-b` before the next render; the old chip click is stale.
+        // `j` switches to `#b` before the next render; the old chip click is stale.
         feed_keys(&mut app, "j");
         left_click(&mut app, (x_rect.x, x_rect.y), &hits);
-        assert_eq!(app.channel_drafts["build-b"].attachments().len(), 1);
-        assert_eq!(app.channel_drafts["build-a"].attachments().len(), 1);
+        assert_eq!(app.channel_drafts["b"].attachments().len(), 1);
+        assert_eq!(app.channel_drafts["a"].attachments().len(), 1);
 
-        // After a redraw for `#build-b`, its own chip removes from its own draft.
+        // After a redraw for `#b`, its own chip removes from its own draft.
         let (_, hits, _) = render_with_hits(&app, 120, 32);
         let (x_rect, _) = hits.attachment_remove[0];
         left_click(&mut app, (x_rect.x, x_rect.y), &hits);
         assert!(
             app.channel_drafts
-                .get("build-b")
+                .get("b")
                 .is_none_or(|c| !c.has_attachments())
         );
-        assert_eq!(app.channel_drafts["build-a"].attachments().len(), 1);
+        assert_eq!(app.channel_drafts["a"].attachments().len(), 1);
     }
 
     #[test]
     fn receipt_badge_variants_match_rendered_cells_and_toggle_on_click() {
         let mut app = two_channel_feeds_app();
-        with_receipt(&mut app, "build-a");
+        with_receipt(&mut app, "a");
 
         let badge_of = |app: &App| {
             let (buf, hits, _) = render_with_hits(app, 120, 32);
             let (r, cid) = hits.receipt_toggle.clone().expect("badge region");
-            assert_eq!(cid, "build-a");
+            assert_eq!(cid, "a");
             (cells_text(&buf, r), r, hits)
         };
 
@@ -9190,7 +9226,7 @@ mod tests {
     #[test]
     fn channel_frames_omit_pgup_pgdn_hint_and_keep_receipt_badge_clicks() {
         let mut app = two_channel_feeds_app();
-        with_receipt(&mut app, "build-a");
+        with_receipt(&mut app, "a");
         app.channels_focus = ChannelsFocus::View;
         app.loaded_channel_messages = (0..25)
             .map(|i| make_message(&format!("message {i}")))
@@ -9223,7 +9259,7 @@ mod tests {
             assert!(!txt.contains("PgUp/PgDn"), "{label}:\n{txt}");
 
             let (r, cid) = hits.receipt_toggle.clone().expect("badge region");
-            assert_eq!(cid, "build-a", "{label}");
+            assert_eq!(cid, "a", "{label}");
             assert_eq!(cells_text(&buf, r), "^R receipt", "{label}");
             if label == "side-by-side" {
                 let row = row_text(&buf, r.y);
@@ -9240,7 +9276,7 @@ mod tests {
     #[test]
     fn receipt_badge_region_only_exists_when_hints_fit() {
         let mut app = two_channel_feeds_app();
-        with_receipt(&mut app, "build-a");
+        with_receipt(&mut app, "a");
         app.channels_focus = ChannelsFocus::View;
         app.loaded_channel_messages = (0..25)
             .map(|i| make_message(&format!("message {i}")))
@@ -9289,7 +9325,7 @@ mod tests {
         let (_, row) = footer_row(&app, 140);
         assert_eq!(row.trim_end(), "Tab: pane  Esc: tabs  q: quit");
 
-        with_receipt(&mut app, "build-a");
+        with_receipt(&mut app, "a");
         let (_, row) = footer_row(&app, 140);
         assert_eq!(row.trim_end(), "Tab: pane  v: receipt  Esc: tabs  q: quit");
         app.channels_focus = ChannelsFocus::View;
@@ -9701,13 +9737,13 @@ mod tests {
 
         let mut feeds = two_channel_feeds_app();
         feeds.channels_focus = ChannelsFocus::View;
-        feeds.loaded_channel_id = Some("build-a".to_string());
+        feeds.loaded_channel_id = Some("a".to_string());
         let mut chan_msg = msg.clone();
-        chan_msg.channel_id = "build-a".to_string();
+        chan_msg.channel_id = "a".to_string();
         feeds.loaded_channel_messages = vec![chan_msg];
         feeds.loaded_channel_pinned_summary = Some("Stage: see [T-5](ticket:T-5)".to_string());
         let (buf, hits, _) = render_with_hits(&feeds, 140, 32);
-        let owner = LinkOwner::Channel("build-a".to_string());
+        let owner = LinkOwner::Channel("a".to_string());
         let texts = link_texts(&buf, &hits, &owner);
         for want in [("T-42", "T-42"), ("T-5", "T-5")] {
             assert!(texts.contains(&pairs(&[want])[0]), "{texts:?}");
@@ -9849,7 +9885,7 @@ mod tests {
     fn issue_and_channel_headers_link_bidirectionally_with_exact_cells() {
         let mut build = sample_build("t-42-auth", "active", "coding", None, None, "passed");
         build.ticket_id = Some("T-42".to_string());
-        let ch_id = "build-t-42-auth".to_string();
+        let ch_id = "t-42-auth".to_string();
 
         let mut app = App::new(None);
         app.builds = vec![build.clone()];
@@ -9873,7 +9909,7 @@ mod tests {
         ];
         app.tickets = vec![mk_ticket("T-42", "Auth flow")];
 
-        // 1. Tickets detail header renders `channel: #build-t-42-auth` and links to Channels.
+        // 1. Tickets detail header renders `channel: #t-42-auth` and links to Channels.
         for key in crate::tui::app::parse_key_sequence("2").unwrap() {
             app.handle_key(key);
         }
@@ -9906,7 +9942,7 @@ mod tests {
         assert_eq!(app.active_tab(), ScreenTab::Channels);
         assert_eq!(app.selected_feed, FeedLoadTarget::Channel(ch_id.clone()));
 
-        // 2. Channels `#build-t-42-auth` header renders `ticket: T-42` / `T-42` and links back to Tickets.
+        // 2. Channels `#t-42-auth` header renders `ticket: T-42` / `T-42` and links back to Tickets.
         app.loaded_channel_id = Some(ch_id.clone());
         app.loaded_channel_build = Some(build);
         let (buf, hits, _) = render_with_hits(&app, 120, 30);
@@ -9939,7 +9975,7 @@ mod tests {
     fn build_channel_header_ticket_label_drops_under_width_pressure_and_stays_clickable() {
         let mut build = sample_build("t-42-auth", "active", "coding", None, None, "passed");
         build.ticket_id = Some("T-42".to_string());
-        let ch_id = "build-t-42-auth".to_string();
+        let ch_id = "t-42-auth".to_string();
         let full_branch = "ab/t-42-auth → main-v2";
 
         // Tier widths from the constructed header: Tier 1 keeps the `ticket: ` label; Tier 2

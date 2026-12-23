@@ -324,6 +324,10 @@ const POST_MIGRATION_INDEXES: &[(&str, &str)] = &[
         "CREATE INDEX IF NOT EXISTS idx_forge_events_seen_build ON forge_events_seen(build_id)",
     ),
     (
+        "idx_channels_build",
+        "CREATE INDEX IF NOT EXISTS idx_channels_build ON channels(build_id)",
+    ),
+    (
         "idx_build_finalizations_incomplete",
         "CREATE INDEX IF NOT EXISTS idx_build_finalizations_incomplete ON build_finalizations(completed_at)",
     ),
@@ -1194,10 +1198,6 @@ pub fn enable_wal_with_retry(conn: &Connection, budget: &RetryBudget<'_>) -> Res
     Ok(())
 }
 
-pub fn build_channel_id(slug: &str) -> String {
-    format!("build-{slug}")
-}
-
 /// The channel id of the DM with `peer` (ADR 025): `dm-<peer>` with `:` replaced by `-`.
 /// This is the only id builder; code reads the peer from `channels.peer` and never parses it.
 pub fn dm_channel_id(peer: &str) -> String {
@@ -1919,6 +1919,29 @@ pub struct BoardChangeSnapshot {
 
 #[cfg(test)]
 mod timer_tests;
+
+/// Test helper: renames `build_id`'s new-form channel `<slug>` to the legacy `build-<slug>` form
+/// (ADR 028), rewriting every row that references it. Returns the legacy id.
+#[cfg(test)]
+pub(crate) fn rename_build_channel_to_legacy(conn: &Connection, build_id: &str) -> Result<String> {
+    let old = queries::channel_for_build_conn(conn, build_id)?.context("build has no channel")?;
+    let legacy = format!("build-{old}");
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let result = (|| -> Result<()> {
+        for sql in [
+            "UPDATE channels SET id = ?2 WHERE id = ?1",
+            "UPDATE messages SET channel_id = ?2 WHERE channel_id = ?1",
+            "UPDATE wakes SET channel_id = ?2 WHERE channel_id = ?1",
+            "UPDATE timers SET channel_id = ?2 WHERE channel_id = ?1",
+            "UPDATE actor_cursors SET channel_id = ?2 WHERE channel_id = ?1",
+        ] {
+            conn.execute(sql, rusqlite::params![old, legacy])?;
+        }
+        Ok(())
+    })();
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    result.map(|()| legacy)
+}
 
 #[cfg(test)]
 mod attachment_tests {

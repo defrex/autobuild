@@ -89,7 +89,7 @@ ab briefing set "<text>"
 ab briefing set --clear
 ```
 
-Channel names are written without `#` (`general`, `merges`, `build-<slug>`).
+Channel names are written without `#` (`general`, `merges`, a build's `<slug>`).
 
 When any `[hooks.<name>]` is configured (enabled or not), `ab status` ends with a `Hooks (N):` section, one line per hook:
 

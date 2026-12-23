@@ -1,5 +1,5 @@
 //! Forge event routing (T-63, `docs/design/forge.md` §4): turns adapter push events into Board
-//! state, deduplicated `#build-<slug>` / `#merges` / `#escalations` posts and durable
+//! state, deduplicated build-channel / `#merges` / `#escalations` posts and durable
 //! finalization commits. Board-level and process-free so it is unit-testable.
 //!
 //! Every write carries the Supervisor ownership guard (B3); a [`Guarded::Fenced`] result aborts
@@ -21,7 +21,7 @@ use super::{ForgeText, short_sha};
 use crate::board::finalize::{CommitOutcome, FinalizeSource};
 use crate::board::forge::{ForgePost, Guarded, PrObservation};
 use crate::board::queries::row_to_build;
-use crate::board::{Board, Build, PostOptions, build_channel_id};
+use crate::board::{Board, Build, PostOptions};
 use crate::config::Config;
 use crate::finalize::{FinalizeEnv, FinalizeRequest, FinalizeShas, finalize_commit_for};
 
@@ -83,9 +83,10 @@ fn url_part(url: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-fn build_post(slug: &str, body: String) -> ForgePost {
+/// A post to the build's channel (`channel` comes from [`Board::build_channel`], ADR 028).
+fn build_post(channel: &str, body: String) -> ForgePost {
     ForgePost {
-        channel: build_channel_id(slug),
+        channel: channel.to_string(),
         body,
         options: PostOptions::default(),
     }
@@ -199,6 +200,7 @@ fn route_pr_updated(
     else {
         return unmatched(ctx, "event.pr_updated", &ev.branch);
     };
+    let build_ch = board.build_channel(&build)?;
     let obs = PrObservation {
         url: Some(pr.url.as_str()).filter(|u| !u.is_empty()),
         number: (pr.number > 0).then_some(pr.number as i64),
@@ -246,7 +248,7 @@ fn route_pr_updated(
             ctx.guard,
             &key,
             &build.id,
-            &[build_post(&build.slug, body)],
+            &[build_post(&build_ch, body)],
         )?)
         .is_none()
         {
@@ -271,6 +273,7 @@ fn route_ci_status(
     else {
         return unmatched(ctx, "event.ci_status", &ev.branch);
     };
+    let build_ch = board.build_channel(&build)?;
     let obs = PrObservation {
         url: ev.pr_url.as_deref().filter(|u| !u.is_empty()),
         number: ev.pr_number.map(|n| n as i64),
@@ -302,7 +305,7 @@ fn route_ci_status(
                 checks.join(", ")
             };
             vec![build_post(
-                &build.slug,
+                &build_ch,
                 format!(
                     "{} CI failed on {} at `{sha7}`: {listing}{more} — inspect with `gh run view --log-failed`.",
                     lead(&build.slug),
@@ -312,7 +315,7 @@ fn route_ci_status(
         }
         CiState::Passed => {
             let mut posts = vec![build_post(
-                &build.slug,
+                &build_ch,
                 format!(
                     "{} CI passed on {} at `{sha7}`.",
                     lead(&build.slug),
@@ -372,6 +375,7 @@ fn route_pr_review(
     else {
         return unmatched(ctx, "event.pr_review", &ev.branch);
     };
+    let build_ch = board.build_channel(&build)?;
     let n = ev.pr_number.or(build.pr_number.map(|n| n as u64));
     let key = format!(
         "review:{}:{}",
@@ -402,7 +406,7 @@ fn route_pr_review(
             format!(": > {}", ForgeText(&excerpt(&ev.body_excerpt)))
         };
         vec![build_post(
-            &build.slug,
+            &build_ch,
             format!(
                 "{} New {} {} by {}{state}{quote}{url}",
                 lead(&build.slug),
@@ -526,6 +530,7 @@ fn route_pr_closed(
     else {
         return unmatched(ctx, "event.pr_closed", &ev.branch);
     };
+    let build_ch = board.build_channel(&build)?;
     let n = ev.pr_number.or(build.pr_number.map(|n| n as u64));
     let who = ev
         .closed_by
@@ -533,7 +538,7 @@ fn route_pr_closed(
         .map(|w| format!(" by {}", ForgeText(w)))
         .unwrap_or_default();
     let mut posts = vec![build_post(
-        &build.slug,
+        &build_ch,
         format!(
             "{} {} was closed without merging{who}.",
             lead(&build.slug),

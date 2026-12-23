@@ -2206,8 +2206,8 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     print_json(&b)?;
                 } else {
                     println!(
-                        "Started build `{}` (branch `{}`, target `{}`, channel `#build-{}`)",
-                        b.slug, b.branch, b.target_branch, b.slug
+                        "Started build `{}` (branch `{}`, target `{}`, channel `#{}`)",
+                        b.slug, b.branch, b.target_branch, started.channel_id
                     );
                     println!("  worktree: {}", b.worktree_path);
                 }
@@ -2253,6 +2253,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         b.verify_status, b.verify_sha, b.verify_receipt_id
                     );
                     println!("  worktree: {}", b.worktree_path);
+                    if let Some(ch) = &detail.channel {
+                        println!("  channel: #{}", ch.id);
+                    }
                     if b.has_pr() {
                         let ident = b
                             .pr_number
