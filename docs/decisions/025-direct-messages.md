@@ -59,9 +59,9 @@ Specialists and external agents are not DM peers in v1 (see §7).
 
 As specified in [`interface.md`](../design/interface.md) §2 Channels Tab, "Direct messages":
 
-- a `DIRECT` sidebar section with a `+ New message` row;
+- a `DIRECT` sidebar section with a `+ New` row;
 - a `Ctrl+N` "New message" picker;
-- a `@<peer> · direct message` feed with the inline composer and a reply indicator that follows the peer.
+- an `@<peer>` feed with the inline composer and a reply indicator that follows the peer.
 
 ### 7. Deferred (`[OPEN]`)
 

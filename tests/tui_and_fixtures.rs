@@ -482,7 +482,7 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
 
     // Opening the seeded `@director` DM from the New message picker (ADR 025).
     let dm = assert_identical(Some("ctrl+n,d,i,r,e,Enter"));
-    assert!(dm.contains("@director · direct message"), "{dm}");
+    assert!(dm.contains("┌ @director ─"), "{dm}");
     assert!(dm.contains("Only the T-6 merge window"), "{dm}");
     assert!(dm.contains(" DIRECT"), "{dm}");
     let picker = assert_identical(Some("ctrl+n"));

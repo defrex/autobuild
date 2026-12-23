@@ -238,7 +238,7 @@ pub struct HitRegions {
     pub tab_regions: Vec<(Rect, ScreenTab)>,
     pub modal_sidebar: Option<Rect>,
     pub modal_feed_rows: Vec<(u16, FeedItem)>,
-    /// The `+ New message` row of the Channels sidebar's `DIRECT` section (ADR 025).
+    /// The `+ New` row of the Channels sidebar's `DIRECT` section (ADR 025).
     pub new_dm_button: Option<Rect>,
     pub dm_picker: super::dm::DmPickerHits,
     pub modal_view: Option<Rect>,
