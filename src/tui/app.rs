@@ -220,10 +220,19 @@ pub struct TicketLinkHit {
 /// and smooth scroll-wheel clamping.
 #[derive(Debug, Clone, Default)]
 pub struct HitRegions {
-    pub builds_pane: Option<Rect>,
-    /// Timeline columns of the Builds Gantt (`0` when it was not drawn).
+    /// The Agents pane (ADR 029).
+    pub agents_pane: Option<Rect>,
+    /// Timeline columns of the Agents pane Gantt (`0` when it was not drawn).
     pub gantt_bar_cols: usize,
-    pub build_rows: Vec<(u16, String)>,
+    /// Visible Agents pane rows `(screen y, channel id)`: ticket rows (by their build channel)
+    /// and channel rows. A ticket row whose build has no channel records nothing.
+    pub agents_rows: Vec<(u16, String)>,
+    /// Clickable `◈` integration-branch toggles `(rect, build slug)`.
+    pub branch_toggles: Vec<(Rect, String)>,
+    /// Rows the Agents pane can scroll (`0` when everything fits).
+    pub agents_max_scroll: usize,
+    /// Visible row slots of the Agents pane (below the ruler), for `PageUp` / `PageDown`.
+    pub agents_page_rows: usize,
     pub briefing_pane: Option<Rect>,
     pub briefing_max_scroll: u16,
     pub director_chat_pane: Option<Rect>,
@@ -490,7 +499,12 @@ pub struct App {
     /// zoom and scroll use the window the user sees.
     pub gantt_bar_cols: usize,
     pub collapsed_branches: HashSet<String>,
-    pub selected_build_slug: Option<String>,
+    /// First visible row of the Agents pane (ticket rows, then channel rows).
+    pub agents_scroll: usize,
+    /// Rows the Agents pane can scroll in the last frame.
+    pub agents_max_scroll: usize,
+    /// Visible row slots of the Agents pane in the last frame (`PageUp` / `PageDown` step).
+    pub agents_page_rows: usize,
 
     pub briefing_scroll: u16,
     pub briefing_max_scroll: u16,
@@ -546,10 +560,8 @@ pub struct App {
     /// Target channel draft of each in-flight ingest request, keyed by the worker's job id.
     pub ingest_targets: HashMap<u64, String>,
 
-    // Mouse hover & double-click tracking
-    pub hovered_build_slug: Option<String>,
+    // Mouse hover tracking
     pub hovered_feed_item: Option<FeedItem>,
-    pub last_build_click: Option<(String, Instant)>,
 
     pub should_quit: bool,
     pub fixture_label: Option<String>,
@@ -668,7 +680,9 @@ impl App {
             gantt_bar_cols: 0,
             gantt_scroll_offset_secs: 0,
             collapsed_branches: HashSet::new(),
-            selected_build_slug: None,
+            agents_scroll: 0,
+            agents_max_scroll: 0,
+            agents_page_rows: 0,
             briefing_scroll: 0,
             briefing_max_scroll: 0,
             director_chat_scroll: 0,
@@ -702,9 +716,7 @@ impl App {
             send_pending: false,
             deferred_ingest: Vec::new(),
             ingest_targets: HashMap::new(),
-            hovered_build_slug: None,
             hovered_feed_item: None,
-            last_build_click: None,
             should_quit: false,
             fixture_label,
             supervisor_logs: Vec::new(),
@@ -855,8 +867,7 @@ impl App {
             }
         }
 
-        // Maintain valid selections for Builds and Channels.
-        self.reconcile_selected_build();
+        // Maintain valid selections for Channels and Tickets.
         self.reconcile_selected_feed();
         self.reconcile_selected_ticket();
 
@@ -998,6 +1009,11 @@ impl App {
         self.sync_update_modal_metrics(hits);
         if hits.gantt_bar_cols > 0 {
             self.gantt_bar_cols = hits.gantt_bar_cols;
+        }
+        if hits.agents_pane.is_some() {
+            self.agents_max_scroll = hits.agents_max_scroll;
+            self.agents_page_rows = hits.agents_page_rows;
+            self.agents_scroll = self.agents_scroll.min(self.agents_max_scroll);
         }
         self.briefing_max_scroll = hits.briefing_max_scroll;
         self.briefing_scroll = self.briefing_scroll.min(self.briefing_max_scroll);
@@ -1198,23 +1214,12 @@ impl App {
         }
     }
 
-    /// Builds shown in the top Gantt pane: active (non-merged, non-aborted) builds,
-    /// plus the currently selected build if it transitioned to merged/aborted while the Builds
-    /// pane is focused.
+    /// Builds shown as ticket rows in the Agents pane: every build that is not merged or
+    /// aborted (ADR 029: no row selection, so no sticky finished build).
     pub fn visible_builds(&self) -> Vec<&Build> {
-        let sticky_selected = !self.tabs_focused
-            && !self.channels_open
-            && !self.tickets_open
-            && self.focus == FocusPane::Builds;
         self.builds
             .iter()
-            .filter(|b| {
-                let is_done = matches!(b.status.as_str(), "merged" | "aborted");
-                if !is_done {
-                    return true;
-                }
-                sticky_selected && self.selected_build_slug.as_deref() == Some(b.slug.as_str())
-            })
+            .filter(|b| !matches!(b.status.as_str(), "merged" | "aborted"))
             .collect()
     }
 
@@ -1460,12 +1465,6 @@ impl App {
         }
     }
 
-    pub fn selected_build_index(&self) -> Option<usize> {
-        let rows = self.visible_build_rows();
-        let slug = self.selected_build_slug.as_deref()?;
-        rows.iter().position(|r| r.build.slug == slug)
-    }
-
     /// Channels shown in the Channels tab sidebar: repo channels first, then build channels
     /// for active builds (or the currently selected build channel while the Channels tab is open).
     pub fn visible_channels(&self) -> Vec<&TuiChannelSummary> {
@@ -1510,15 +1509,6 @@ impl App {
         }
 
         out
-    }
-
-    fn reconcile_selected_build(&mut self) {
-        if self.selected_build_index().is_none() {
-            self.selected_build_slug = self
-                .visible_build_rows()
-                .first()
-                .map(|r| r.build.slug.clone());
-        }
     }
 
     fn reconcile_selected_feed(&mut self) {
@@ -1737,7 +1727,6 @@ impl App {
         self.select_channel(channel_id.to_string());
         self.channels_open = true;
         self.channels_focus = ChannelsFocus::View;
-        self.reconcile_selected_build();
         AppAction::SelectionChanged
     }
 
@@ -1822,7 +1811,6 @@ impl App {
                     self.close_channels();
                 }
                 self.tickets_open = true;
-                self.reconcile_selected_build();
                 self.reconcile_selected_ticket();
                 if was_channels {
                     AppAction::SelectionChanged
@@ -1835,7 +1823,6 @@ impl App {
 
     fn set_focus(&mut self, next: FocusPane) {
         self.focus = next;
-        self.reconcile_selected_build();
     }
 
     fn open_channels_list(&mut self) {
@@ -1844,31 +1831,9 @@ impl App {
         self.channels_open = true;
         self.feed_receipt_view = false;
         self.channels_focus = ChannelsFocus::List;
-        self.reconcile_selected_build();
-    }
-
-    fn open_build_feed(&mut self, slug: &str) -> bool {
-        let ch_id = self
-            .builds
-            .iter()
-            .find(|b| b.slug == slug)
-            .and_then(|b| build_channel_in(&self.channels, &b.id));
-        if let Some(ch_id) = ch_id {
-            self.bump_view_epoch();
-            self.select_channel(ch_id);
-            self.channels_open = true;
-            self.channels_focus = ChannelsFocus::List;
-            self.reconcile_selected_build();
-            true
-        } else {
-            false
-        }
     }
 
     fn close_channels(&mut self) {
-        // Reconcile while `channels_open` is still true so a build that finished during Feed
-        // inspection cannot become sticky on return to Build mode.
-        self.reconcile_selected_build();
         self.bump_view_epoch();
         self.channels_open = false;
         self.feed_receipt_view = false;
@@ -2007,39 +1972,12 @@ impl App {
                 KeyCode::Char('3') => {
                     return self.switch_tab(ScreenTab::Channels);
                 }
-                KeyCode::Char(' ') => {
-                    if self.focus == FocusPane::Builds
-                        && let Some(slug) = self.selected_build_slug.clone()
-                        && let Some(b) = self.builds.iter().find(|b| b.slug == slug)
-                        && self.is_integration_branch(b)
-                        && !self.collapsed_branches.remove(&slug)
-                    {
-                        self.collapsed_branches.insert(slug);
-                    }
+                KeyCode::Char('[') | KeyCode::Char('k') => {
+                    self.zoom_gantt(true);
                     return AppAction::None;
                 }
-                KeyCode::Char('[') => {
-                    if self.focus == FocusPane::Builds {
-                        let now = self.now();
-                        let cur_win = {
-                            let rows = self.visible_build_rows();
-                            self.gantt_window_secs(&rows, now)
-                        };
-                        self.gantt_window = self.gantt_window.zoom_in_from(cur_win);
-                        self.clamp_gantt_scroll(now);
-                    }
-                    return AppAction::None;
-                }
-                KeyCode::Char(']') => {
-                    if self.focus == FocusPane::Builds {
-                        let now = self.now();
-                        let cur_win = {
-                            let rows = self.visible_build_rows();
-                            self.gantt_window_secs(&rows, now)
-                        };
-                        self.gantt_window = self.gantt_window.zoom_out_from(cur_win);
-                        self.clamp_gantt_scroll(now);
-                    }
+                KeyCode::Char(']') | KeyCode::Char('j') => {
+                    self.zoom_gantt(false);
                     return AppAction::None;
                 }
                 _ => {}
@@ -2054,36 +1992,57 @@ impl App {
             }
             KeyCode::Esc => {
                 self.tabs_focused = true;
-                self.reconcile_selected_build();
                 AppAction::None
             }
-            KeyCode::Down | KeyCode::Char('j') => self.move_down_main(1),
-            KeyCode::Up | KeyCode::Char('k') => self.move_up_main(1),
+            KeyCode::Up => {
+                self.zoom_gantt(true);
+                AppAction::None
+            }
+            KeyCode::Down => {
+                self.zoom_gantt(false);
+                AppAction::None
+            }
             KeyCode::Left => {
-                if self.focus == FocusPane::Builds {
-                    self.scroll_gantt_left();
-                }
+                self.scroll_gantt_left();
                 AppAction::None
             }
             KeyCode::Right => {
-                if self.focus == FocusPane::Builds {
-                    self.scroll_gantt_right();
-                }
+                self.scroll_gantt_right();
                 AppAction::None
             }
-            KeyCode::PageDown => self.move_down_main(8),
-            KeyCode::PageUp => self.move_up_main(8),
-            KeyCode::Enter => {
-                if self.focus == FocusPane::Builds
-                    && let Some(slug) = self.selected_build_slug.clone()
-                    && self.open_build_feed(&slug)
-                {
-                    return AppAction::SelectionChanged;
-                }
+            KeyCode::PageDown => {
+                self.scroll_agents_rows(self.agents_page_rows.max(1) as isize);
+                AppAction::None
+            }
+            KeyCode::PageUp => {
+                self.scroll_agents_rows(-(self.agents_page_rows.max(1) as isize));
                 AppAction::None
             }
             _ => AppAction::None,
         }
+    }
+
+    /// Zooms the Agents pane timeline window in (`true`) or out, keeping the pan in range.
+    pub(super) fn zoom_gantt(&mut self, zoom_in: bool) {
+        let now = self.now();
+        let cur_win = {
+            let rows = self.visible_build_rows();
+            self.gantt_window_secs(&rows, now)
+        };
+        self.gantt_window = if zoom_in {
+            self.gantt_window.zoom_in_from(cur_win)
+        } else {
+            self.gantt_window.zoom_out_from(cur_win)
+        };
+        self.clamp_gantt_scroll(now);
+    }
+
+    /// Scrolls the Agents pane rows by `delta`, within the last frame's bounds.
+    pub(super) fn scroll_agents_rows(&mut self, delta: isize) {
+        self.agents_scroll = self
+            .agents_scroll
+            .saturating_add_signed(delta)
+            .min(self.agents_max_scroll);
     }
 
     /// Flips the Verify Receipt inspector for the selected channel. Returns `false` (no-op)
@@ -2758,68 +2717,6 @@ impl App {
         }
     }
 
-    fn move_down_main(&mut self, scroll_lines: u16) -> AppAction {
-        match self.focus {
-            FocusPane::Builds => {
-                let visible: Vec<String> = self
-                    .visible_build_rows()
-                    .into_iter()
-                    .map(|r| r.build.slug.clone())
-                    .collect();
-                if visible.is_empty() {
-                    return AppAction::None;
-                }
-                let curr = self
-                    .selected_build_slug
-                    .as_deref()
-                    .and_then(|s| visible.iter().position(|v| v == s))
-                    .unwrap_or(0);
-                let step = if scroll_lines > 1 {
-                    scroll_lines as usize
-                } else {
-                    1
-                };
-                let next = (curr + step).min(visible.len() - 1);
-                if self.selected_build_slug.as_deref() != Some(visible[next].as_str()) {
-                    self.selected_build_slug = Some(visible[next].clone());
-                }
-                AppAction::None
-            }
-            FocusPane::DirectorInput => AppAction::None,
-        }
-    }
-
-    fn move_up_main(&mut self, scroll_lines: u16) -> AppAction {
-        match self.focus {
-            FocusPane::Builds => {
-                let visible: Vec<String> = self
-                    .visible_build_rows()
-                    .into_iter()
-                    .map(|r| r.build.slug.clone())
-                    .collect();
-                if visible.is_empty() {
-                    return AppAction::None;
-                }
-                let curr = self
-                    .selected_build_slug
-                    .as_deref()
-                    .and_then(|s| visible.iter().position(|v| v == s))
-                    .unwrap_or(0);
-                let step = if scroll_lines > 1 {
-                    scroll_lines as usize
-                } else {
-                    1
-                };
-                let prev = curr.saturating_sub(step);
-                if self.selected_build_slug.as_deref() != Some(visible[prev].as_str()) {
-                    self.selected_build_slug = Some(visible[prev].clone());
-                }
-                AppAction::None
-            }
-            FocusPane::DirectorInput => AppAction::None,
-        }
-    }
-
     pub(super) fn select_feed_item(&mut self, item: &FeedItem) -> AppAction {
         let next_target = match item {
             FeedItem::Channel(cid) => FeedLoadTarget::Channel(cid.clone()),
@@ -2924,16 +2821,13 @@ impl App {
             return self.handle_channels_mouse(mouse, pos, hits);
         }
 
+        if let Some(action) = self.handle_agents_mouse(mouse, pos, hits) {
+            return action;
+        }
+
         match mouse.kind {
             MouseEventKind::Moved => {
                 self.hovered_feed_item = None;
-                self.hovered_build_slug =
-                    hits.builds_pane.filter(|r| r.contains(pos)).and_then(|_| {
-                        hits.build_rows
-                            .iter()
-                            .find(|(y, _)| *y == mouse.row)
-                            .map(|(_, slug)| slug.clone())
-                    });
                 AppAction::None
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -2973,30 +2867,6 @@ impl App {
                     }
                     return AppAction::None;
                 }
-                if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
-                    self.set_focus(FocusPane::Builds);
-                    if let Some((_, slug)) = hits.build_rows.iter().find(|(y, _)| *y == mouse.row) {
-                        let slug = slug.clone();
-                        let now = Instant::now();
-                        let is_double_click =
-                            self.last_build_click
-                                .as_ref()
-                                .is_some_and(|(prev_slug, prev_at)| {
-                                    prev_slug == &slug
-                                        && now.duration_since(*prev_at) <= DOUBLE_CLICK_WINDOW
-                                });
-                        self.selected_build_slug = Some(slug.clone());
-                        if is_double_click {
-                            self.last_build_click = None;
-                            if self.open_build_feed(&slug) {
-                                return AppAction::SelectionChanged;
-                            }
-                        } else {
-                            self.last_build_click = Some((slug, now));
-                        }
-                    }
-                    return AppAction::None;
-                }
                 AppAction::None
             }
             MouseEventKind::ScrollUp => {
@@ -3008,11 +2878,6 @@ impl App {
                         -3,
                         hits.director_chat_max_scroll,
                     );
-                } else if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
-                    let prev_focus = self.focus;
-                    self.focus = FocusPane::Builds;
-                    self.move_up_main(1);
-                    self.focus = prev_focus;
                 }
                 AppAction::None
             }
@@ -3021,16 +2886,66 @@ impl App {
                     self.scroll_pane(&SelectPane::DashboardPinned, 3, hits.briefing_max_scroll);
                 } else if hits.director_chat_pane.is_some_and(|r| r.contains(pos)) {
                     self.scroll_pane(&SelectPane::DashboardChat, 3, hits.director_chat_max_scroll);
-                } else if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
-                    let prev_focus = self.focus;
-                    self.focus = FocusPane::Builds;
-                    self.move_down_main(1);
-                    self.focus = prev_focus;
                 }
                 AppAction::None
             }
             _ => AppAction::None,
         }
+    }
+
+    /// Agents pane mouse (ADR 029): a `◈` click toggles its integration branch, a row click
+    /// opens that row's channel with the composer focused, any other click focuses the pane,
+    /// and the wheel scrolls rows. `None` when the event is outside the pane.
+    fn handle_agents_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        pos: Position,
+        hits: &HitRegions,
+    ) -> Option<AppAction> {
+        if !hits.agents_pane.is_some_and(|r| r.contains(pos)) {
+            return None;
+        }
+        Some(match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((_, slug)) = hits.branch_toggles.iter().find(|(r, _)| r.contains(pos)) {
+                    if !self.collapsed_branches.remove(slug) {
+                        self.collapsed_branches.insert(slug.clone());
+                    }
+                    return Some(AppAction::None);
+                }
+                if let Some((_, cid)) = hits.agents_rows.iter().find(|(y, _)| *y == mouse.row) {
+                    return Some(self.open_channel_link(&cid.clone()));
+                }
+                self.focus_agents_pane();
+                AppAction::None
+            }
+            MouseEventKind::ScrollUp => {
+                self.scroll_agents_rows(-1);
+                AppAction::None
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_agents_rows(1);
+                AppAction::None
+            }
+            MouseEventKind::Moved => {
+                self.hovered_feed_item = None;
+                AppAction::None
+            }
+            _ => return None,
+        })
+    }
+
+    /// Whether the Agents pane has keyboard focus.
+    pub fn agents_pane_focused(&self) -> bool {
+        !self.tabs_focused
+            && !self.channels_open
+            && !self.tickets_open
+            && self.focus == FocusPane::Builds
+    }
+
+    /// Focuses the Agents pane.
+    fn focus_agents_pane(&mut self) {
+        self.set_focus(FocusPane::Builds);
     }
 
     fn handle_tickets_mouse(
@@ -3041,7 +2956,6 @@ impl App {
     ) -> AppAction {
         match mouse.kind {
             MouseEventKind::Moved => {
-                self.hovered_build_slug = None;
                 self.hovered_feed_item = None;
                 self.hovered_ticket_id =
                     hits.tickets_sidebar
@@ -3100,7 +3014,6 @@ impl App {
     ) -> AppAction {
         match mouse.kind {
             MouseEventKind::Moved => {
-                self.hovered_build_slug = None;
                 self.hovered_feed_item =
                     hits.modal_sidebar
                         .filter(|r| r.contains(pos))
@@ -4097,12 +4010,20 @@ mod tests {
         assert_eq!(app.channel_for_ticket("T-2").as_deref(), Some("build-beta"));
         assert_eq!(app.channel_for_ticket("T-3"), None);
 
-        assert!(app.open_build_feed("beta"));
+        let beta = app
+            .builds
+            .iter()
+            .find(|b| b.slug == "beta")
+            .unwrap()
+            .id
+            .clone();
+        let channel = build_channel_in(&app.channels, &beta).unwrap();
+        assert_eq!(channel, "build-beta");
+        app.open_channel_link(&channel);
         assert_eq!(
             app.selected_feed,
             FeedLoadTarget::Channel("build-beta".to_string())
         );
-        assert!(!app.open_build_feed("ghost"));
     }
 
     #[test]
@@ -4122,7 +4043,6 @@ mod tests {
             make_test_channels(&["alpha", "beta"]),
         ));
         app.focus = FocusPane::Builds;
-        app.selected_build_slug = Some("beta".to_string());
         app.briefing_max_scroll = 20;
         app.briefing_scroll = 3;
         app.director_chat_max_scroll = 20;
@@ -4132,11 +4052,7 @@ mod tests {
             assert_eq!(app.handle_key(g), AppAction::None);
             assert_eq!(app.focus, FocusPane::Builds, "{g:?} must not move focus");
             assert!(!app.tabs_focused, "{g:?} must not focus the tab bar");
-            assert_eq!(
-                app.selected_build_slug.as_deref(),
-                Some("beta"),
-                "{g:?} must not move the build selection"
-            );
+            assert_eq!(app.gantt_window, GanttWindow::Auto, "{g:?} must not zoom");
             assert_eq!(app.briefing_scroll, 3, "{g:?} must not scroll Pinned");
             assert_eq!(app.director_chat_scroll, 3, "{g:?} must not scroll chat");
             assert!(!app.director_chat_follow_bottom, "{g:?} must not follow");
@@ -4384,111 +4300,10 @@ mod tests {
         }
     }
 
+    /// ADR 029: no row selection, so a build that finishes leaves the Agents pane at once,
+    /// whatever has focus. Its channel stays listed only while it is selected.
     #[test]
-    fn sticky_finished_build_only_retained_while_builds_pane_focused() {
-        let setup_sticky = || {
-            let mut app = App::new(None);
-            app.apply_snapshot(make_test_snapshot(
-                vec![
-                    make_test_build("alpha", "active"),
-                    make_test_build("beta", "active"),
-                ],
-                make_test_channels(&["alpha", "beta"]),
-            ));
-            assert_eq!(app.focus, FocusPane::Builds);
-            assert_eq!(app.selected_build_slug.as_deref(), Some("alpha"));
-
-            // `alpha` merges while Builds pane is focused: stays sticky and selected.
-            app.apply_snapshot(make_test_snapshot(
-                vec![
-                    make_test_build("alpha", "merged"),
-                    make_test_build("beta", "active"),
-                ],
-                make_test_channels(&["alpha", "beta"]),
-            ));
-            assert_eq!(app.selected_build_slug.as_deref(), Some("alpha"));
-            assert_eq!(
-                app.visible_builds()
-                    .iter()
-                    .map(|b| b.slug.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["alpha", "beta"]
-            );
-            // Sticky build in Builds must NOT leak into visible_channels when Channels is closed.
-            assert!(!app.visible_channels().iter().any(|c| c.id == "alpha"));
-            app
-        };
-
-        // 1. Leaving Builds via Tab (`#general`), 2 (Channels), i (`#general`), f (Channels), or Esc (tabs)
-        //    drops the finished build immediately and returning focus does not resurrect it.
-        for key_seq in ["Tab", "2", "i", "f", "Esc"] {
-            let mut app = setup_sticky();
-            let key = parse_key_sequence(key_seq).unwrap()[0];
-            app.handle_key(key);
-            assert_eq!(
-                app.selected_build_slug.as_deref(),
-                Some("beta"),
-                "leaving Builds via `{key_seq}` should fall back to beta"
-            );
-            assert_eq!(
-                app.visible_builds()
-                    .iter()
-                    .map(|b| b.slug.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["beta"],
-                "leaving Builds via `{key_seq}` should drop merged alpha"
-            );
-
-            // Return focus to Builds; merged alpha must stay gone.
-            if app.tabs_focused {
-                app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-            } else if app.channels_open {
-                app.handle_key(parse_key_sequence("1").unwrap()[0]);
-            } else if app.focus == FocusPane::DirectorInput {
-                app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-            }
-            assert!(!app.tabs_focused);
-            assert!(!app.channels_open);
-            assert_eq!(app.focus, FocusPane::Builds);
-            assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
-            assert_eq!(
-                app.visible_builds()
-                    .iter()
-                    .map(|b| b.slug.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["beta"]
-            );
-        }
-
-        // 2. Leaving Builds via mouse click on `#general`'s Pinned column focuses `#general` input
-        //    and drops the finished build immediately.
-        let mut app = setup_sticky();
-        let hits = HitRegions {
-            briefing_pane: Some(Rect::new(0, 10, 40, 10)),
-            ..HitRegions::default()
-        };
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 5,
-                row: 12,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
-        assert_eq!(app.focus, FocusPane::DirectorInput);
-        assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
-        assert_eq!(
-            app.visible_builds()
-                .iter()
-                .map(|b| b.slug.as_str())
-                .collect::<Vec<_>>(),
-            vec!["beta"]
-        );
-    }
-
-    #[test]
-    fn build_finishing_while_unfocused_drops_immediately_and_handles_empty_fallback() {
+    fn finished_builds_leave_the_agents_pane_at_once() {
         let mut app = App::new(None);
         app.apply_snapshot(make_test_snapshot(
             vec![
@@ -4497,9 +4312,9 @@ mod tests {
             ],
             make_test_channels(&["alpha", "beta"]),
         ));
-        app.focus = FocusPane::DirectorInput;
+        assert_eq!(app.focus, FocusPane::Builds);
+        app.open_channel_link("alpha");
 
-        // `alpha` merges while Builds is unfocused -> drops immediately, selects `beta`.
         app.apply_snapshot(make_test_snapshot(
             vec![
                 make_test_build("alpha", "merged"),
@@ -4507,16 +4322,18 @@ mod tests {
             ],
             make_test_channels(&["alpha", "beta"]),
         ));
-        assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
-        assert_eq!(
+        let slugs = |app: &App| {
             app.visible_builds()
                 .iter()
-                .map(|b| b.slug.as_str())
-                .collect::<Vec<_>>(),
-            vec!["beta"]
+                .map(|b| b.slug.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(slugs(&app), ["beta"]);
+        assert!(
+            app.visible_channels().iter().any(|c| c.id == "alpha"),
+            "the selected finished build channel stays listed"
         );
 
-        // Last remaining build (`beta`) aborts while unfocused -> drops to empty / None.
         app.apply_snapshot(make_test_snapshot(
             vec![
                 make_test_build("alpha", "merged"),
@@ -4524,8 +4341,64 @@ mod tests {
             ],
             make_test_channels(&["alpha", "beta"]),
         ));
-        assert!(app.visible_builds().is_empty());
-        assert_eq!(app.selected_build_slug, None);
+        assert!(slugs(&app).is_empty());
+    }
+
+    /// ADR 029: with the Agents pane focused, `↑`/`k`/`[` zoom in, `↓`/`j`/`]` zoom out, and
+    /// `Space` / `Enter` select or open nothing.
+    #[test]
+    fn agents_pane_arrows_zoom_and_space_enter_do_nothing() {
+        let mut app = App::new(None);
+        let now = Utc::now();
+        app.set_fixed_now(Some(now));
+        let mut b = make_test_build("alpha", "active");
+        b.created_at = (now - chrono::Duration::minutes(14)).to_rfc3339();
+        app.builds = vec![b];
+        app.channels = make_test_channels(&["alpha"]);
+        app.focus = FocusPane::Builds;
+
+        for (keys, expected) in [
+            ("Up", GanttWindow::Minutes(5)),
+            ("Down", GanttWindow::Minutes(15)),
+            ("Down", GanttWindow::Minutes(30)),
+            ("k", GanttWindow::Minutes(15)),
+            ("j", GanttWindow::Minutes(30)),
+            ("[", GanttWindow::Minutes(15)),
+            ("]", GanttWindow::Minutes(30)),
+        ] {
+            app.handle_key(parse_key_sequence(keys).unwrap()[0]);
+            assert_eq!(app.gantt_window, expected, "after {keys}");
+        }
+        for key in ["Space", "Enter"] {
+            assert_eq!(
+                app.handle_key(parse_key_sequence(key).unwrap()[0]),
+                AppAction::None
+            );
+            assert!(!app.channels_open, "{key} opens nothing");
+            assert!(app.collapsed_branches.is_empty(), "{key} toggles nothing");
+        }
+    }
+
+    /// `PageUp` / `PageDown` scroll the Agents pane rows by its page height, within the bounds
+    /// of the last frame.
+    #[test]
+    fn agents_pane_page_keys_scroll_rows_within_bounds() {
+        let mut app = App::new(None);
+        app.focus = FocusPane::Builds;
+        app.sync_layout_metrics(&HitRegions {
+            agents_pane: Some(Rect::new(0, 0, 80, 6)),
+            agents_max_scroll: 5,
+            agents_page_rows: 3,
+            ..HitRegions::default()
+        });
+        app.handle_key(parse_key_sequence("PageDown").unwrap()[0]);
+        assert_eq!(app.agents_scroll, 3);
+        app.handle_key(parse_key_sequence("PageDown").unwrap()[0]);
+        assert_eq!(app.agents_scroll, 5, "clamped to the last frame's bound");
+        app.handle_key(parse_key_sequence("PageUp").unwrap()[0]);
+        assert_eq!(app.agents_scroll, 2);
+        app.handle_key(parse_key_sequence("PageUp").unwrap()[0]);
+        assert_eq!(app.agents_scroll, 0);
     }
 
     #[test]
@@ -4555,75 +4428,6 @@ mod tests {
         app.handle_key(parse_key_sequence("]").unwrap()[0]);
         assert_eq!(app.gantt_window, GanttWindow::Minutes(15));
         assert_eq!(app.gantt_scroll_offset_secs, 0);
-    }
-
-    #[test]
-    fn sticky_finished_build_enter_esc_round_trip_and_build_finishing_in_feeds() {
-        let mut app = App::new(None);
-        app.apply_snapshot(make_test_snapshot(
-            vec![
-                make_test_build("alpha", "active"),
-                make_test_build("beta", "active"),
-            ],
-            make_test_channels(&["alpha", "beta"]),
-        ));
-
-        // `alpha` merges while Builds is focused -> sticky in Builds.
-        app.apply_snapshot(make_test_snapshot(
-            vec![
-                make_test_build("alpha", "merged"),
-                make_test_build("beta", "active"),
-            ],
-            make_test_channels(&["alpha", "beta"]),
-        ));
-        assert_eq!(app.selected_build_slug.as_deref(), Some("alpha"));
-
-        // Press Enter on sticky finished build -> opens `#alpha` in the Channels tab.
-        let act = app.handle_key(parse_key_sequence("Enter").unwrap()[0]);
-        assert_eq!(act, AppAction::SelectionChanged);
-        assert!(app.channels_open);
-        assert_eq!(
-            app.selected_feed,
-            FeedLoadTarget::Channel("alpha".to_string())
-        );
-        // Channel stays visible in `visible_channels()` while the Channels tab is open.
-        assert!(app.visible_channels().iter().any(|c| c.id == "alpha"));
-
-        // Press Esc -> focuses tabs, then Left -> returns to Dashboard; both finished build and
-        // its channel disappear, and `selected_feed` falls back to repo channel `#general`.
-        assert_eq!(
-            app.handle_key(parse_key_sequence("Esc").unwrap()[0]),
-            AppAction::None
-        );
-        assert!(app.tabs_focused);
-        let act = app.handle_key(parse_key_sequence("Left").unwrap()[0]);
-        assert_eq!(act, AppAction::SelectionChanged);
-        assert!(!app.channels_open);
-        assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
-        assert!(!app.visible_builds().iter().any(|b| b.slug == "alpha"));
-        assert!(!app.visible_channels().iter().any(|c| c.id == "alpha"));
-        assert_eq!(
-            app.selected_feed,
-            FeedLoadTarget::Channel("general".to_string())
-        );
-
-        // Drop back into Builds, then open Channels (`f`) while `beta` is selected, then `beta` merges.
-        app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-        assert!(!app.tabs_focused);
-        app.handle_key(parse_key_sequence("f").unwrap()[0]);
-        assert!(app.channels_open);
-        app.apply_snapshot(make_test_snapshot(
-            vec![
-                make_test_build("alpha", "merged"),
-                make_test_build("beta", "merged"),
-            ],
-            make_test_channels(&["alpha", "beta"]),
-        ));
-        // Closing Channels via `1` must NOT make `beta` sticky on return to Dashboard.
-        app.handle_key(parse_key_sequence("1").unwrap()[0]);
-        assert!(!app.channels_open);
-        assert!(app.visible_builds().is_empty());
-        assert_eq!(app.selected_build_slug, None);
     }
 
     #[test]

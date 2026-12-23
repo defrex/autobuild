@@ -269,25 +269,26 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     let frame_120 = String::from_utf8(out_120.stdout).unwrap();
     assert!(frame_120.contains(&format!("Autobuild {}", env!("CARGO_PKG_VERSION"))));
     assert!(frame_120.contains("[FIXTURE: showcase]"));
-    assert!(frame_120.contains(" Builds "));
+    assert!(frame_120.contains(" Agents "));
     assert!(!frame_120.contains("[Web:"));
-    assert!(!frame_120.contains("Builds ("));
+    assert!(!frame_120.contains("Agents ("));
     assert!(!frame_120.contains("window:"));
     assert!(!frame_120.contains("[*] "));
-    // BUILD column renders `<ticket_id> <title>` (truncated to the column) instead of raw slugs.
+    assert!(frame_120.contains("  CHANNEL "));
+    // Ticket rows are labelled by their channel id (ADR 029), never the ticket title.
     let builds_line = |needle: &str| {
         frame_120
             .lines()
             .find(|l| l.contains(needle))
-            .unwrap_or_else(|| panic!("missing BUILD row {needle:?}:\n{frame_120}"))
+            .unwrap_or_else(|| panic!("missing ticket row {needle:?}:\n{frame_120}"))
             .to_string()
     };
-    let parent_row = builds_line("◈ T-1 Observability v2");
+    let parent_row = builds_line("◈ #t-105-observability-v2");
     assert!(parent_row.contains("(1/3)"), "{parent_row}");
     assert!(parent_row.contains("COLLECTING"), "{parent_row}");
-    let child_row = builds_line("├─T-4 Incremental transcript");
-    assert!(child_row.contains('…'), "{child_row}");
-    assert!(!frame_120.contains("t-102-streaming-log-tailer"));
+    let child_row = builds_line("├─#t-102-streaming-log-tailer");
+    assert!(child_row.contains("● coder"), "{child_row}");
+    assert!(!frame_120.contains("Observability v2 integration"));
     assert!(frame_120.contains("Dashboard"));
     assert!(frame_120.contains("Channels"));
     assert!(frame_120.contains("NEEDS YOUR INPUT"));
@@ -299,7 +300,7 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     assert!(!frame_120.contains("● working"));
     assert!(!frame_120.contains("last seen"));
 
-    // Scripted keys at 80x24: `j,Tab` changes build selection and moves focus to `#general` (stacked vertically on narrow width).
+    // Scripted keys at 80x24: `j,Tab` zooms out and moves focus to `#general` (stacked vertically on narrow width).
     let out_80 = build_isolated_ab_command_from_env(
         non_git.path(),
         &[
@@ -341,10 +342,10 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     );
     let frame_empty = String::from_utf8(out_empty.stdout).unwrap();
     assert!(frame_empty.contains("[FIXTURE: empty]"));
-    assert!(frame_empty.contains(" Builds "));
-    assert!(!frame_empty.contains("Builds ("));
+    assert!(frame_empty.contains(" Agents "));
+    assert!(!frame_empty.contains("Agents ("));
     assert!(!frame_empty.contains("[*] "));
-    assert!(frame_empty.contains("(no active builds"));
+    assert!(frame_empty.contains("(no agents running — post in #general below)"));
     assert!(frame_empty.contains("Nothing needs your input"));
 
     // Neither cwd nor decoy repo's `.autobuild/` was created or touched.
@@ -496,7 +497,7 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     let zoomed = assert_identical(Some("[,Left,Left"));
     let header = zoomed
         .lines()
-        .find(|l| l.contains("BUILD") && l.contains("STATUS"))
+        .find(|l| l.contains("CHANNEL") && l.contains("STATUS"))
         .unwrap_or_else(|| panic!("missing Gantt header:\n{zoomed}"));
     assert!(
         header.contains("-7m") && header.trim_end().ends_with("-2m│"),
@@ -668,7 +669,8 @@ fn dump_frame_against_real_initialized_board_renders_and_stays_read_only() {
 
     let out = build_isolated_ab_command_from_env(
         &canonical,
-        &["ui", "--dump-frame", "110x32", "--keys", "Enter"],
+        // The Channels tab, then the build's channel after the four repo channels.
+        &["ui", "--dump-frame", "110x32", "--keys", "3,j,j,j,j"],
         std::env::vars_os(),
         &[("AB_REPO_ROOT", canonical.as_os_str())],
     )

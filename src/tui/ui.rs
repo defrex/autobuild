@@ -31,8 +31,8 @@ use super::app::{
 use super::attachments::layout_chips;
 use super::composer::{Composer, ComposerGeometry};
 use super::data::{
-    ChannelReplyState, FeedLoadTarget, LoadedVerifyReceipt, reply_responder_for_channel,
-    sanitize_log_line,
+    ChannelReplyState, FeedLoadTarget, LoadedVerifyReceipt, TuiChannelSummary, build_channel_in,
+    reply_responder_for_channel, sanitize_log_line,
 };
 use super::markdown::{self, LinkSeg, LinkedLines, MarkdownOptions, TICKET_LINK_HOVER_STYLE};
 use super::palette::PulsePalette;
@@ -367,26 +367,32 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
 }
 
 fn render_body(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    let visible_count = app.visible_build_rows().len().max(1);
-    // borders (2) + ruler (1) + builds
-    let ideal_builds_h = (2 + 1 + visible_count) as u16;
-    let pct = if area.width >= SIDE_BY_SIDE_MIN_WIDTH {
-        50
-    } else {
-        42
-    };
-    let max_builds_h = ((area.height as u32 * pct) / 100).max(6) as u16;
-    let builds_h = ideal_builds_h
-        .clamp(6, max_builds_h)
-        .min(area.height.saturating_sub(8).max(5));
-
+    let agents_h = agents_pane_height(app, area);
     let split = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(builds_h), Constraint::Min(6)])
+        .constraints([Constraint::Length(agents_h), Constraint::Min(6)])
         .split(area);
 
-    render_builds_gantt(frame, split[0], app, hits);
+    render_agents_pane(frame, split[0], app, hits);
     render_director_section(frame, split[1], app, hits);
+}
+
+/// Height of the Agents pane over a `content` area: borders, ruler and one line per row
+/// (ticket rows and visible channel rows), at least 6 and at most half the area, always
+/// leaving room below.
+fn agents_pane_height(app: &App, content: Rect) -> u16 {
+    let rows = app.visible_build_rows();
+    let now = app.now();
+    let bar_cols = gantt_bar_cols(content.width.saturating_sub(2) as usize);
+    let window_secs = app.gantt_window_secs_for(&rows, now, bar_cols);
+    let offset_secs = app.gantt_effective_offset_secs_for(&rows, now, bar_cols);
+    let count = rows.len() + channel_activity_rows(app, window_secs, offset_secs, now).len();
+    // borders (2) + ruler (1) + rows (the empty state takes one)
+    let ideal = (3 + count.max(1)).min(u16::MAX as usize) as u16;
+    let max_h = ((content.height as u32 * 50) / 100).max(6) as u16;
+    ideal
+        .clamp(6, max_h)
+        .min(content.height.saturating_sub(8).max(5))
 }
 
 fn pane_border_style(focused: bool) -> Style {
@@ -659,9 +665,9 @@ fn gantt_bar_cols(inner_w: usize) -> usize {
         .max(8)
 }
 
-fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    hits.builds_pane = Some(area);
-    let focused = !app.tabs_focused && !app.channels_open && app.focus == FocusPane::Builds;
+fn render_agents_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+    hits.agents_pane = Some(area);
+    let focused = app.agents_pane_focused();
     let rows = app.visible_build_rows();
     let now = app.now();
     // The bar width is fixed by the pane, so the window can fit it before anything is drawn.
@@ -680,8 +686,8 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 
     let count_plain =
         format!("{active_tickets} active · {queued_tickets} queued · {triage_tickets} triage");
-    let mut block = pane_block("Builds".to_string(), focused);
-    if (area.width as usize) >= "Builds".len() + count_plain.chars().count() + 8 {
+    let mut block = pane_block("Agents".to_string(), focused);
+    if (area.width as usize) >= "Agents".len() + count_plain.chars().count() + 8 {
         let count_line = Line::from(vec![
             Span::raw(" "),
             Span::styled(
@@ -751,54 +757,64 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         status_w,
     ));
 
-    let max_build_rows = (inner.height as usize).saturating_sub(1).max(1);
+    // 2. One scrolled list: ticket rows, then channel rows (no divider).
+    let channel_rows = channel_activity_rows(app, window_secs, offset_secs, now);
+    let page = (inner.height as usize).saturating_sub(1).max(1);
+    let total = rows.len() + channel_rows.len();
+    let max_scroll = total.saturating_sub(page);
+    let scroll = app.agents_scroll.min(max_scroll);
+    hits.agents_max_scroll = max_scroll;
+    hits.agents_page_rows = page;
 
-    let mut builds_below = 0usize;
-    if rows.is_empty() {
+    let mut rows_below = 0usize;
+    if total == 0 {
         lines.push(Line::from(Span::styled(
-            "  (no active builds — post in #general below)",
+            "  (no agents running — post in #general below)",
             Style::default().fg(Color::DarkGray),
         )));
     } else {
-        let sel_idx = app.selected_build_index().unwrap_or(0);
-        let scroll_start = if sel_idx >= max_build_rows {
-            sel_idx + 1 - max_build_rows
-        } else {
-            0
-        };
-        builds_below = rows
-            .len()
-            .saturating_sub(scroll_start.saturating_add(max_build_rows));
-
-        for (offset, row) in rows
-            .iter()
-            .skip(scroll_start)
-            .take(max_build_rows)
-            .enumerate()
-        {
+        let end = total.min(scroll + page);
+        rows_below = total - end;
+        for (offset, idx) in (scroll..end).enumerate() {
             let screen_y = inner.y + 1 + offset as u16;
-            hits.build_rows.push((screen_y, row.build.slug.clone()));
-            let is_selected = scroll_start + offset == sel_idx;
-            let is_hovered = !app.channels_open
-                && app.hovered_build_slug.as_deref() == Some(row.build.slug.as_str());
-            lines.push(build_gantt_row(
-                app,
-                row,
-                is_selected,
-                is_hovered,
-                focused,
-                slug_w,
-                status_w,
-                bar_w,
-                window_secs,
-                offset_secs,
-                now,
-            ));
+            if let Some(row) = rows.get(idx) {
+                if let Some(cid) = build_channel_in(&app.channels, &row.build.id) {
+                    hits.agents_rows.push((screen_y, cid));
+                }
+                let (line, toggle) = build_gantt_row(
+                    app,
+                    row,
+                    slug_w,
+                    status_w,
+                    bar_w,
+                    window_secs,
+                    offset_secs,
+                    now,
+                );
+                if let Some((dx, w)) = toggle {
+                    hits.branch_toggles.push((
+                        Rect::new(inner.x.saturating_add(dx), screen_y, w, 1),
+                        row.build.slug.clone(),
+                    ));
+                }
+                lines.push(line);
+            } else if let Some(row) = channel_rows.get(idx - rows.len()) {
+                hits.agents_rows.push((screen_y, row.id.clone()));
+                lines.push(build_channel_gantt_row(
+                    row,
+                    slug_w,
+                    status_w,
+                    bar_w,
+                    window_secs,
+                    offset_secs,
+                    now,
+                ));
+            }
         }
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
-    if builds_below > 0 && area.height >= 2 && area.width >= 4 {
+    if rows_below > 0 && area.height >= 2 && area.width >= 4 {
         draw_bottom_border_items(
             frame,
             area.bottom() - 1,
@@ -807,7 +823,7 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             area.x.saturating_add(1),
             &[],
             None,
-            builds_below,
+            rows_below,
         );
     }
 }
@@ -848,7 +864,7 @@ fn build_ruler_line(
     } else {
         "STATUS"
     };
-    let mut header = format!("  {:<slug_w$} {:<status_w$} ", "BUILD", status_head);
+    let mut header = format!("  {:<slug_w$} {:<status_w$} ", "CHANNEL", status_head);
     let cur_len = header.chars().count();
     if cur_len < prefix_w {
         header.push_str(&" ".repeat(prefix_w - cur_len));
@@ -898,38 +914,28 @@ fn build_ruler_line(
     ])
 }
 
+/// One ticket row of the Agents pane, labelled by its build channel (ADR 029), plus the
+/// `◈` toggle's `(x offset, width)` within the row when the build is an integration branch, so
+/// the click rect can never drift from what is drawn.
 #[allow(clippy::too_many_arguments)]
 fn build_gantt_row(
     app: &App,
     row: &BuildTreeRow<'_>,
-    is_selected: bool,
-    is_hovered: bool,
-    pane_focused: bool,
     slug_w: usize,
     status_w: usize,
     bar_w: usize,
     window_secs: i64,
     offset_secs: i64,
     now: DateTime<Utc>,
-) -> Line<'static> {
+) -> (Line<'static>, Option<(u16, u16)>) {
     let b = row.build;
-    let _ = is_hovered;
     let row_bg: Option<Color> = None;
 
     let apply_bg = |style: Style| style;
 
-    let pointer = if is_selected && pane_focused {
-        "▸ "
-    } else {
-        "  "
-    };
-    let pointer_style = if is_selected && pane_focused {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
+    // No row selection (ADR 029): the caret column stays blank.
+    let pointer = "  ";
+    let pointer_style = Style::default().fg(Color::DarkGray);
 
     // Build tree prefix + integration branch indicator `◈` + optional `(landed/total)` suffix
     let mut tree_prefix = String::new();
@@ -948,6 +954,12 @@ fn build_gantt_row(
     } else {
         ""
     };
+    let toggle = row.is_integration_branch.then(|| {
+        (
+            (display_width(pointer) + display_width(&tree_prefix)) as u16,
+            display_width(branch_glyph.trim_end()) as u16,
+        )
+    });
     let count_suffix = if row.is_integration_branch {
         format!(" ({}/{})", row.landed_children, row.total_children)
     } else {
@@ -956,7 +968,13 @@ fn build_gantt_row(
 
     let mut reserved =
         display_width(&tree_prefix) + display_width(branch_glyph) + display_width(&count_suffix);
-    let (label_id, label_text) = build_label_source(app, b);
+    // Labelled by the build's channel id (`#<slug>`, or `#build-<slug>` for legacy builds,
+    // ADR 028), read from the channel record; `#<slug>` while no channel is loaded.
+    let channel_label = format!(
+        "#{}",
+        build_channel_in(&app.channels, &b.id).unwrap_or_else(|| b.slug.clone())
+    );
+    let (label_id, label_text): (Option<&str>, &str) = (None, channel_label.as_str());
     // Compact `#42` PR suffix, only when the full label still fits beside it (the label never
     // loses text to the badge).
     let full_label_w = label_id.map_or(0, |t| display_width(t) + 1) + display_width(label_text);
@@ -1053,7 +1071,7 @@ fn build_gantt_row(
     let bar_spans = render_gantt_bar_spans(app, row, bar_w, window_secs, offset_secs, now, row_bg);
     spans.extend(bar_spans);
 
-    Line::from(spans)
+    (Line::from(spans), toggle)
 }
 
 #[derive(Clone, Copy)]
@@ -1142,22 +1160,7 @@ fn render_gantt_bar_spans(
         None
     };
 
-    let grid_cols = if bar_w >= 36 {
-        [Some(bar_w / 3), Some((bar_w * 2) / 3)]
-    } else {
-        [None, None]
-    };
-    let grid_fg = Color::Rgb(46, 50, 62);
-    let mut cells: Vec<GanttCell> = (0..bar_w)
-        .map(|col| {
-            let is_grid = grid_cols.contains(&Some(col));
-            GanttCell {
-                ch: if is_grid { '┆' } else { ' ' },
-                fg: grid_fg,
-                bg: row_bg,
-            }
-        })
-        .collect();
+    let mut cells = gantt_grid_cells(bar_w, row_bg);
 
     // 1. Base span for the build's lifecycle (thin `─` track between phases), min 1 column
     let bs = axis.col(build_start);
@@ -1341,36 +1344,254 @@ fn render_gantt_bar_spans(
         cells[bar_w - 1].bg = row_bg;
     }
 
-    // Run-length compress adjacent cells of the same (fg, bg) into compact Spans
+    gantt_cells_to_spans(cells)
+}
+
+/// Blank timeline cells with the faint `┆` time-axis guides.
+fn gantt_grid_cells(bar_w: usize, row_bg: Option<Color>) -> Vec<GanttCell> {
+    let grid_cols = if bar_w >= 36 {
+        [Some(bar_w / 3), Some((bar_w * 2) / 3)]
+    } else {
+        [None, None]
+    };
+    let grid_fg = Color::Rgb(46, 50, 62);
+    (0..bar_w)
+        .map(|col| GanttCell {
+            ch: if grid_cols.contains(&Some(col)) {
+                '┆'
+            } else {
+                ' '
+            },
+            fg: grid_fg,
+            bg: row_bg,
+        })
+        .collect()
+}
+
+/// Run-length compresses adjacent timeline cells of the same (fg, bg) into compact spans.
+fn gantt_cells_to_spans(cells: Vec<GanttCell>) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut cur_text = String::new();
     let mut cur_key: Option<(Color, Option<Color>)> = None;
-
+    let style_of = |fg: Color, bg: Option<Color>| {
+        let st = Style::default().fg(fg);
+        match bg {
+            Some(bg) => st.bg(bg),
+            None => st,
+        }
+    };
     for cell in cells {
         let key = (cell.fg, cell.bg);
-        if cur_key == Some(key) {
-            cur_text.push(cell.ch);
-        } else {
-            if let Some((prev_fg, prev_bg)) = cur_key {
-                let mut st = Style::default().fg(prev_fg);
-                if let Some(bg) = prev_bg {
-                    st = st.bg(bg);
-                }
-                spans.push(Span::styled(std::mem::take(&mut cur_text), st));
+        if cur_key != Some(key) {
+            if let Some((fg, bg)) = cur_key {
+                spans.push(Span::styled(
+                    std::mem::take(&mut cur_text),
+                    style_of(fg, bg),
+                ));
             }
             cur_key = Some(key);
-            cur_text.push(cell.ch);
         }
+        cur_text.push(cell.ch);
     }
-    if let Some((prev_fg, prev_bg)) = cur_key {
-        let mut st = Style::default().fg(prev_fg);
-        if let Some(bg) = prev_bg {
-            st = st.bg(bg);
-        }
-        spans.push(Span::styled(cur_text, st));
+    if let Some((fg, bg)) = cur_key {
+        spans.push(Span::styled(cur_text, style_of(fg, bg)));
     }
-
     spans
+}
+
+/// One channel row of the Agents pane (ADR 029).
+struct ChannelActivityRow<'a> {
+    id: String,
+    /// `#<id>`, or `@<peer>` for a chat.
+    label: String,
+    /// The channel's turns, chronological.
+    turns: &'a [TurnRun],
+    /// Actor of the newest running turn.
+    running_actor: Option<String>,
+    queued: bool,
+}
+
+/// The Agents pane's channel rows: repo channels, enabled custom channels, then visible chats,
+/// each shown only while an agent runs or is queued in it, or while one of its turns overlaps
+/// the displayed window `[now − offset − window, now − offset]` (a running turn ends at `now`).
+fn channel_activity_rows(
+    app: &App,
+    window_secs: i64,
+    offset_secs: i64,
+    now: DateTime<Utc>,
+) -> Vec<ChannelActivityRow<'_>> {
+    let right = now - chrono::Duration::seconds(offset_secs);
+    let left = right - chrono::Duration::seconds(window_secs);
+    let mut chans: Vec<&TuiChannelSummary> = app
+        .channels
+        .iter()
+        .filter(|c| c.kind == "repo" || c.kind == "custom")
+        .collect();
+    chans.extend(app.visible_dms());
+    chans
+        .into_iter()
+        .filter_map(|c| {
+            let turns = app
+                .channel_turns
+                .get(&c.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let running_actor = turns
+                .iter()
+                .rev()
+                .find(|t| t.ended_at.is_none())
+                .map(|t| t.actor.clone());
+            let queued = app.queued_channels.contains(&c.id);
+            let in_window = turns.iter().any(|t| {
+                let Some(start) = parse_rfc3339_utc(&t.started_at) else {
+                    return false;
+                };
+                let end = t
+                    .ended_at
+                    .as_deref()
+                    .and_then(parse_rfc3339_utc)
+                    .unwrap_or(now);
+                start <= right && end >= left
+            });
+            (running_actor.is_some() || queued || in_window).then(|| ChannelActivityRow {
+                id: c.id.clone(),
+                label: match c.peer.as_deref() {
+                    Some(peer) if c.kind == "dm" => format!("@{peer}"),
+                    _ => format!("#{}", c.id),
+                },
+                turns,
+                running_actor,
+                queued,
+            })
+        })
+        .collect()
+}
+
+/// Renders one channel row: label, STATUS (`● <actor>`, `QUEUED` or `idle`) and Lead-coloured
+/// turn cards labelled by actor.
+#[allow(clippy::too_many_arguments)]
+fn build_channel_gantt_row(
+    row: &ChannelActivityRow<'_>,
+    slug_w: usize,
+    status_w: usize,
+    bar_w: usize,
+    window_secs: i64,
+    offset_secs: i64,
+    now: DateTime<Utc>,
+) -> Line<'static> {
+    let label = truncate_display_width(&row.label, slug_w);
+    let pad = " ".repeat(slug_w.saturating_sub(display_width(&label)));
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled(label, Style::default().fg(Color::White)),
+        Span::raw(pad),
+        Span::raw(" "),
+    ];
+    let lead = GanttPhase::Lead;
+    let running_style = Style::default()
+        .fg(Color::Green)
+        .add_modifier(Modifier::BOLD);
+    let queued_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let idle_style = Style::default().fg(Color::DarkGray);
+    if status_w < 2 {
+        // Compact: a status light in the Lead colour while running, else the tone's colour.
+        let light = if row.running_actor.is_some() {
+            Style::default().fg(lead.color())
+        } else if row.queued {
+            queued_style
+        } else {
+            idle_style
+        };
+        spans.push(Span::styled("●", light));
+    } else if let Some(actor) = &row.running_actor {
+        let text_w = status_w.saturating_sub(2);
+        spans.push(Span::styled("● ", Style::default().fg(lead.color())));
+        spans.push(Span::styled(
+            format!("{:<text_w$}", truncate_ellipsis(actor, text_w)),
+            running_style,
+        ));
+    } else {
+        let (text, style) = if row.queued {
+            ("QUEUED", queued_style)
+        } else {
+            ("idle", idle_style)
+        };
+        spans.push(Span::styled(
+            format!("{:<status_w$}", truncate_ellipsis(text, status_w)),
+            style,
+        ));
+    }
+    spans.push(Span::raw(" "));
+
+    if bar_w == 0 {
+        return Line::from(spans);
+    }
+    let w = bar_w as i128;
+    let axis = GanttAxis::new(now, window_secs, offset_secs, bar_w);
+    let mut cells = gantt_grid_cells(bar_w, None);
+    // (start col, end col, clipped left, actor)
+    let mut cards: Vec<(usize, usize, bool, &str)> = Vec::new();
+    for t in row.turns {
+        let Some(t_start) = parse_rfc3339_utc(&t.started_at) else {
+            continue;
+        };
+        let s = axis.col(t_start);
+        let e = t
+            .ended_at
+            .as_deref()
+            .and_then(parse_rfc3339_utc)
+            .map_or(axis.live_end(), |dt| axis.col(dt))
+            .max(s + 1);
+        if e <= 0 || s >= w {
+            continue;
+        }
+        cards.push((
+            s.clamp(0, w - 1) as usize,
+            e.clamp(0, w) as usize,
+            s < 0,
+            t.actor.as_str(),
+        ));
+    }
+    let (color, tint) = (lead.color(), lead.dark_tint());
+    let mut owner: Vec<Option<usize>> = vec![None; bar_w];
+    for (idx, &(c0, c1, clipped, _)) in cards.iter().enumerate() {
+        for col in c0..c1 {
+            cells[col] = GanttCell {
+                ch: ' ',
+                fg: color,
+                bg: Some(tint),
+            };
+            owner[col] = Some(idx);
+        }
+        if clipped {
+            cells[c0].ch = '◀';
+        } else {
+            cells[c0].ch = '▎';
+        }
+    }
+    // Labels stay within each card's unobstructed span (full actor, else three letters).
+    for (idx, &(c0, c1, clipped, actor)) in cards.iter().enumerate() {
+        let start = if clipped { c0 + 2 } else { c0 + 1 };
+        let mut end = start;
+        while end < c1 && owner[end] == Some(idx) {
+            end += 1;
+        }
+        let budget = end.saturating_sub(start).saturating_sub(1);
+        let word: String = if actor.chars().count() <= budget {
+            actor.to_string()
+        } else if budget >= 3 {
+            actor.chars().take(3).collect()
+        } else {
+            continue;
+        };
+        for (i, ch) in word.chars().enumerate() {
+            cells[start + i].ch = ch;
+        }
+    }
+    spans.extend(gantt_cells_to_spans(cells));
+    Line::from(spans)
 }
 
 fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
@@ -4500,7 +4721,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.focus == FocusPane::DirectorInput {
         "Enter: send  Shift+Enter: newline  Ctrl-V: paste image  Tab: builds  Esc: tabs  Ctrl-U: clear"
     } else {
-        "Tab: #general  Esc: tabs  [/]: window  q: quit"
+        "↑/↓: zoom  ←/→: scroll  click: open channel  Tab: #general  Esc: tabs  q: quit"
     };
 
     // (separator, text, color, is_warning)
@@ -4667,22 +4888,6 @@ fn truncate_one_line(input: &str, max_chars: usize) -> String {
 
 fn display_width(input: &str) -> usize {
     Span::raw(input).width()
-}
-
-/// Source text for a build's BUILD-column label: `(Some(ticket_id), title)` when the linked
-/// ticket is loaded, `(Some(ticket_id), slug)` when the ticket row is missing (or its title is
-/// blank), and `(None, slug)` for builds without a ticket.
-fn build_label_source<'a>(app: &'a App, b: &'a Build) -> (Option<&'a str>, &'a str) {
-    let Some(tid) = b.ticket_id.as_deref() else {
-        return (None, b.slug.as_str());
-    };
-    let title = app
-        .tickets
-        .iter()
-        .find(|t| t.id == tid)
-        .map(|t| t.title.lines().next().unwrap_or("").trim())
-        .filter(|title| !title.is_empty());
-    (Some(tid), title.unwrap_or(b.slug.as_str()))
 }
 
 /// Fits a BUILD-column label into `budget` display columns, returning `(id_part, rest_part)`
@@ -6341,7 +6546,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_pane_title_omits_window_and_shows_ticket_counts() {
+    fn agents_pane_title_omits_window_and_shows_ticket_counts() {
         let mut app = App::new(None);
         app.builds.push(sample_build(
             "t-1-active",
@@ -6359,20 +6564,21 @@ mod tests {
             None,
             "passed",
         ));
-        app.selected_build_slug = Some("t-1-active".to_string());
 
         let base = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(
-            base.contains(" Builds "),
-            "missing clean Builds title:\n{base}"
+            base.contains("┌ Agents "),
+            "missing clean Agents title:\n{base}"
         );
+        assert!(base.contains("  CHANNEL "), "missing CHANNEL head:\n{base}");
+        assert!(!base.contains(" BUILD "), "stale BUILD head:\n{base}");
         assert!(
-            !base.contains("Builds ("),
-            "unexpected parens in Builds title:\n{base}"
+            !base.contains("Agents ("),
+            "unexpected parens in Agents title:\n{base}"
         );
         assert!(
             !base.contains("window:"),
-            "unexpected window: in Builds title:\n{base}"
+            "unexpected window: in Agents title:\n{base}"
         );
         assert!(
             !base.contains("[*] "),
@@ -6380,8 +6586,293 @@ mod tests {
         );
         assert!(
             base.contains("0 active · 0 queued · 0 triage"),
-            "missing right-aligned ticket counts in Builds border:\n{base}"
+            "missing right-aligned ticket counts in Agents border:\n{base}"
         );
+        assert!(
+            !base.contains("t-2-merged"),
+            "a finished build never shows:\n{base}"
+        );
+    }
+
+    fn repo_summary(id: &str, kind: &str, peer: Option<&str>) -> TuiChannelSummary {
+        TuiChannelSummary {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            build_id: None,
+            pinned_summary: None,
+            peer: peer.map(str::to_string),
+            archived_at: None,
+        }
+    }
+
+    /// A non-build turn `start_m`..`end_m` minutes before `now` (`None` end = running).
+    fn channel_turn(
+        id: &str,
+        actor: &str,
+        now: DateTime<Utc>,
+        start_m: i64,
+        end_m: Option<i64>,
+    ) -> TurnRun {
+        TurnRun {
+            id: id.to_string(),
+            actor: actor.to_string(),
+            runner: "claude".to_string(),
+            started_at: (now - ChronoDuration::minutes(start_m)).to_rfc3339(),
+            ended_at: end_m.map(|m| (now - ChronoDuration::minutes(m)).to_rfc3339()),
+            ..Default::default()
+        }
+    }
+
+    /// An Agents pane with one 30-minute-old build and channel activity: `#intake` 12m→11m ago,
+    /// `#merges` running, `#general` queued with no turns, `#escalations` 40m→38m ago, a chat
+    /// turn 3m→2m ago, and `#user-feedback` idle with nothing at all.
+    fn channel_activity_app() -> App {
+        let now = DateTime::parse_from_rfc3339("2026-01-15T12:00:30Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut app = App::new(None);
+        app.set_fixed_now(Some(now));
+        let mut b = sample_build("t-1-old", "active", "coding", None, None, "none");
+        b.created_at = (now - ChronoDuration::minutes(30)).to_rfc3339();
+        app.channels = vec![
+            repo_summary("general", "repo", None),
+            repo_summary("intake", "repo", None),
+            repo_summary("merges", "repo", None),
+            repo_summary("escalations", "repo", None),
+            repo_summary("user-feedback", "custom", None),
+            build_channel("t-1-old", &b),
+            repo_summary("dm-claude-1", "dm", Some("claude-1")),
+        ];
+        app.builds = vec![b];
+        app.channel_turns = std::collections::BTreeMap::from([
+            (
+                "intake".to_string(),
+                vec![channel_turn("i", "director", now, 12, Some(11))],
+            ),
+            (
+                "merges".to_string(),
+                vec![
+                    channel_turn("m0", "feedback", now, 4, Some(3)),
+                    channel_turn("m1", "director", now, 1, None),
+                ],
+            ),
+            (
+                "escalations".to_string(),
+                vec![channel_turn("e", "director", now, 40, Some(38))],
+            ),
+            (
+                "dm-claude-1".to_string(),
+                vec![channel_turn("c", "claude-1", now, 3, Some(2))],
+            ),
+        ]);
+        app.queued_channels = std::collections::BTreeSet::from(["general".to_string()]);
+        app.chat_agents.insert(
+            "claude-1".to_string(),
+            ("claude".to_string(), Some("claude-opus-5-5".to_string())),
+        );
+        app.gantt_window = super::super::app::GanttWindow::Minutes(15);
+        app
+    }
+
+    /// The `#…`/`@…` labels of the Agents pane's channel rows, top to bottom.
+    fn agents_pane_labels(frame: &str) -> Vec<String> {
+        frame
+            .lines()
+            .skip_while(|l| !l.starts_with("┌ Agents"))
+            .skip(1)
+            .take_while(|l| !l.starts_with('└'))
+            .filter_map(|l| l.trim_start_matches('│').split_whitespace().next())
+            .filter(|w| w.starts_with('#') || w.starts_with('@'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// ADR 029: channel rows follow the ticket rows (repo, custom, then chats) and show only
+    /// while running, queued, or overlapping the displayed window; zooming out reveals older
+    /// channels and panning moves the window.
+    #[test]
+    fn agents_channel_rows_follow_the_displayed_window() {
+        let mut app = channel_activity_app();
+        let frame = buffer_to_string(&render_app_buffer(&app, 160, 40));
+        assert_eq!(
+            agents_pane_labels(&frame),
+            ["#t-1-old", "#general", "#intake", "#merges", "@claude-1"],
+            "{frame}"
+        );
+
+        // Zooming out to 1h (`↓` twice from 15m) reveals `#escalations`.
+        app.zoom_gantt(false);
+        app.zoom_gantt(false);
+        assert_eq!(
+            app.gantt_window,
+            super::super::app::GanttWindow::Minutes(60)
+        );
+        let frame = buffer_to_string(&render_app_buffer(&app, 160, 40));
+        assert!(
+            agents_pane_labels(&frame).contains(&"#escalations".to_string()),
+            "{frame}"
+        );
+
+        // A 5m window at NOW hides `#intake` (12m→11m ago); panned back 10m it shows, and the
+        // chat (3m→2m ago) leaves.
+        app.gantt_window = super::super::app::GanttWindow::Minutes(5);
+        let frame = buffer_to_string(&render_app_buffer(&app, 160, 40));
+        assert_eq!(
+            agents_pane_labels(&frame),
+            ["#t-1-old", "#general", "#merges", "@claude-1"],
+            "{frame}"
+        );
+        app.gantt_scroll_offset_secs = 10 * 60;
+        let frame = buffer_to_string(&render_app_buffer(&app, 160, 40));
+        assert_eq!(
+            agents_pane_labels(&frame),
+            ["#t-1-old", "#general", "#intake", "#merges"],
+            "{frame}"
+        );
+    }
+
+    /// STATUS is `● <actor>` (Lead-coloured dot, green bold text) for the newest running turn,
+    /// cyan bold `QUEUED`, or dim `idle`; below 70 columns a single `●` in the matching tone.
+    /// Cards use the Lead colour and are labelled by actor.
+    #[test]
+    fn agents_channel_status_and_cards_use_the_lead_palette() {
+        let app = channel_activity_app();
+        let buf = render_app_buffer(&app, 160, 40);
+        let frame = buffer_to_string(&buf);
+        let row_of = |label: &str| {
+            frame
+                .lines()
+                .find(|l| l.contains(&format!("│  {label} ")))
+                .unwrap_or_else(|| panic!("no {label} row:\n{frame}"))
+                .to_string()
+        };
+        assert!(row_of("#merges").contains("● director "), "{frame}");
+        assert!(row_of("#merges").contains("▎fee"), "{frame}");
+        assert!(row_of("#general").contains("QUEUED"), "{frame}");
+        assert!(row_of("#intake").contains(" idle "), "{frame}");
+        // A one-minute card is too short for `director`: three letters.
+        assert!(row_of("#intake").contains("▎dir "), "{frame}");
+
+        let (_, y) = find_substring_pos(&buf, "│  #merges ").unwrap();
+        let (x, _) = (0..buf.area.width)
+            .map(|x| (x, y))
+            .find(|&(x, y)| buf.cell((x, y)).unwrap().symbol() == "●")
+            .unwrap();
+        assert_eq!(buf.cell((x, y)).unwrap().fg, Color::LightCyan);
+        let text = buf.cell((x + 2, y)).unwrap();
+        assert_eq!(text.fg, Color::Green);
+        assert!(text.modifier.contains(Modifier::BOLD));
+        let (qx, qy) = find_substring_pos(&buf, "QUEUED").unwrap();
+        let queued = buf.cell((qx, qy)).unwrap();
+        assert_eq!(queued.fg, Color::Cyan);
+        assert!(queued.modifier.contains(Modifier::BOLD));
+        let (_, iy) = find_substring_pos(&buf, "│  #intake ").unwrap();
+        let ix = (0..buf.area.width)
+            .find(|&x| {
+                (0..4).all(|i| {
+                    buf.cell((x + i, iy)).map(|c| c.symbol().to_string())
+                        == Some("idle".chars().nth(i as usize).unwrap().to_string())
+                })
+            })
+            .unwrap();
+        assert_eq!(buf.cell((ix, iy)).unwrap().fg, Color::DarkGray);
+        let (cx, cy) = find_substring_pos(&buf, "▎dir ").unwrap();
+        let card = buf.cell((cx + 1, cy)).unwrap();
+        assert_eq!(card.fg, Color::LightCyan);
+        assert_eq!(card.bg, GanttPhase::Lead.dark_tint());
+
+        // Compact (< 70 columns): one `●` per row in the matching tone.
+        let buf = render_app_buffer(&app, 60, 40);
+        let narrow = buffer_to_string(&buf);
+        for (label, fg) in [
+            ("#merges", Color::LightCyan),
+            ("#general", Color::Cyan),
+            ("#intake", Color::DarkGray),
+        ] {
+            let (lx, ly) = find_substring_pos(&buf, &format!("│  {label} ")).unwrap();
+            let dot = (lx..buf.area.width)
+                .find(|&x| buf.cell((x, ly)).unwrap().symbol() == "●")
+                .unwrap_or_else(|| panic!("no compact dot on {label}:\n{narrow}"));
+            assert_eq!(buf.cell((dot, ly)).unwrap().fg, fg, "{label}");
+        }
+        assert!(
+            !narrow.contains("QUEUED") && !narrow.contains(" idle "),
+            "{narrow}"
+        );
+    }
+
+    /// The Agents pane grows with its rows (channel rows count) up to half the content area,
+    /// and its rows scroll with the `↓ N lines` indicator.
+    #[test]
+    fn agents_pane_height_counts_channel_rows_and_caps_at_half() {
+        let app = channel_activity_app();
+        let pane_height = |frame: &str| {
+            frame
+                .lines()
+                .skip_while(|l| !l.starts_with("┌ Agents"))
+                .take_while(|l| !l.starts_with('└'))
+                .count()
+                + 1
+        };
+        // 1 ticket row + 4 channel rows + ruler + borders.
+        let frame = buffer_to_string(&render_app_buffer(&app, 160, 50));
+        assert_eq!(pane_height(&frame), 8, "{frame}");
+
+        let mut busy = channel_activity_app();
+        for i in 0..40 {
+            let mut b = sample_build(
+                &format!("t-{i}-busy"),
+                "active",
+                "coding",
+                None,
+                None,
+                "none",
+            );
+            b.created_at = busy.builds[0].created_at.clone();
+            busy.builds.push(b);
+        }
+        // Content is 50 - header (2) - footer (1) = 47 rows: at most half.
+        let frame = buffer_to_string(&render_app_buffer(&busy, 160, 50));
+        assert_eq!(pane_height(&frame), 23, "{frame}");
+        assert!(
+            frame.contains("↓ "),
+            "rows below show the indicator:\n{frame}"
+        );
+
+        // A short terminal keeps at least 5 rows for the pane and 8 below it.
+        let frame = buffer_to_string(&render_app_buffer(&busy, 160, 16));
+        assert_eq!(pane_height(&frame), 5, "{frame}");
+    }
+
+    /// `◈` toggles are recorded exactly where they are drawn, collapsed (`▸◈`) or not, and a
+    /// row whose build has no channel records no row hit.
+    #[test]
+    fn agents_branch_toggles_match_the_drawn_glyph() {
+        let mut app = App::new(None);
+        let parent = linked_build("t-10-parent", "active", None);
+        let mut child = linked_build("t-11-child", "active", None);
+        child.target_branch = parent.branch.clone();
+        app.channels = vec![build_channel("t-10-parent", &parent)];
+        app.builds = vec![parent, child];
+        for collapsed in [false, true] {
+            if collapsed {
+                app.collapsed_branches.insert("t-10-parent".to_string());
+            }
+            let backend = TestBackend::new(120, 30);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let mut hits = HitRegions::default();
+            terminal.draw(|frame| hits = render(frame, &app)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            assert_eq!(hits.branch_toggles.len(), 1);
+            let (rect, slug) = &hits.branch_toggles[0];
+            assert_eq!(slug, "t-10-parent");
+            let drawn: String = (rect.x..rect.right())
+                .map(|x| buf.cell((x, rect.y)).unwrap().symbol().to_string())
+                .collect();
+            assert_eq!(drawn, if collapsed { "▸◈" } else { "◈" });
+            // Only the parent has a channel, so only its row is clickable.
+            assert_eq!(hits.agents_rows, vec![(rect.y, "t-10-parent".to_string())]);
+        }
     }
 
     #[test]
@@ -6843,7 +7334,6 @@ mod tests {
             Some("1111111"),
             "passed",
         ));
-        app.selected_build_slug = Some("t-10-focus".to_string());
         app.channels = vec![
             TuiChannelSummary {
                 id: "general".to_string(),
@@ -6866,7 +7356,7 @@ mod tests {
         // Dashboard: capture baseline coordinates with focus on Builds.
         app.focus = FocusPane::Builds;
         let buf_builds = render_app_buffer(&app, 120, 32);
-        let builds_pos = find_substring_pos(&buf_builds, " Builds ").unwrap();
+        let builds_pos = find_substring_pos(&buf_builds, " Agents ").unwrap();
         let general_pos = find_substring_pos(&buf_builds, "┌ #general ").unwrap();
         let dash_tab_pos = find_substring_pos(&buf_builds, " Dashboard ").unwrap();
         let channels_tab_pos = find_substring_pos(&buf_builds, " Channels ").unwrap();
@@ -6894,7 +7384,7 @@ mod tests {
                 !txt.contains("[*] "),
                 "unexpected [*] marker for ({tabs_focused}, {focus:?}):\n{txt}"
             );
-            assert_eq!(find_substring_pos(&buf, " Builds "), Some(builds_pos));
+            assert_eq!(find_substring_pos(&buf, " Agents "), Some(builds_pos));
             assert_eq!(find_substring_pos(&buf, "┌ #general "), Some(general_pos));
             assert_eq!(find_substring_pos(&buf, " Dashboard "), Some(dash_tab_pos));
             assert_eq!(
@@ -7234,34 +7724,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn build_label_source_resolves_titles_and_falls_back_to_slug() {
-        let mut app = App::new(None);
-        app.tickets = vec![
-            mk_ticket("T-31", "Add dark mode"),
-            mk_ticket("T-32", "   "),
-            mk_ticket("T-33", ""),
-            mk_ticket("T-34", "  First line  \nsecond line"),
-            mk_ticket("T-35", "\n\nhidden"),
-        ];
-        let cases = [
-            (Some("T-31"), (Some("T-31"), "Add dark mode")),
-            // Blank / whitespace-only titles fall back to the slug.
-            (Some("T-32"), (Some("T-32"), "slug-x")),
-            (Some("T-33"), (Some("T-33"), "slug-x")),
-            // Multiline titles keep only the trimmed first line.
-            (Some("T-34"), (Some("T-34"), "First line")),
-            (Some("T-35"), (Some("T-35"), "slug-x")),
-            // Missing ticket row keeps the ID with the slug.
-            (Some("T-99"), (Some("T-99"), "slug-x")),
-            (None, (None, "slug-x")),
-        ];
-        for (tid, expected) in cases {
-            let b = linked_build("slug-x", "active", tid);
-            assert_eq!(build_label_source(&app, &b), expected, "ticket {tid:?}");
-        }
-    }
-
     /// Asserts every visible build row's STATUS text starts exactly under the `STATUS` header
     /// and the Gantt bar starts exactly under the ruler's first label.
     fn assert_build_rows_aligned(buf: &ratatui::buffer::Buffer, row_labels: &[&str]) {
@@ -7301,104 +7763,56 @@ mod tests {
         }
     }
 
+    fn build_channel(id: &str, build: &Build) -> TuiChannelSummary {
+        TuiChannelSummary {
+            id: id.to_string(),
+            kind: "build".to_string(),
+            build_id: Some(build.id.clone()),
+            pinned_summary: None,
+            peer: None,
+            archived_at: None,
+        }
+    }
+
+    /// ADR 029 / ADR 028: ticket rows are labelled by their build channel's id from the
+    /// channel record (`#<slug>`, legacy `#build-<slug>`), never by a name prefix, and by
+    /// `#<slug>` while no channel is loaded. No caret, no ticket title.
     #[test]
-    fn builds_column_renders_ticket_id_and_title_across_tracker_formats() {
+    fn agents_ticket_rows_are_labelled_by_their_channel_record() {
         let mut app = App::new(None);
         app.tickets = vec![
             mk_ticket("T-31", "Add dark mode"),
             mk_ticket("#42", "Fix login redirect"),
-            mk_ticket("ENG-123", "Auth refactor"),
-            mk_ticket("T-40", "Old merged work"),
         ];
-        app.builds
-            .push(linked_build("t-31-dark", "active", Some("T-31")));
-        app.builds
-            .push(linked_build("gh-42-login", "active", Some("#42")));
-        app.builds
-            .push(linked_build("eng-123-auth", "active", Some("ENG-123")));
-        app.selected_build_slug = Some("t-31-dark".to_string());
+        let new = linked_build("t-31-dark", "active", Some("T-31"));
+        let legacy = linked_build("gh-42-login", "active", Some("#42"));
+        let unloaded = linked_build("adhoc-fix", "active", None);
+        app.channels = vec![
+            build_channel("t-31-dark", &new),
+            build_channel("build-gh-42-login", &legacy),
+        ];
+        app.builds = vec![new, legacy, unloaded];
         app.focus = FocusPane::Builds;
 
         let buf = render_app_buffer(&app, 120, 30);
         let frame = buffer_to_string(&buf);
-        for label in [
-            "T-31 Add dark mode",
-            "#42 Fix login redirect",
-            "ENG-123 Auth refactor",
-        ] {
+        for label in ["#t-31-dark", "#build-gh-42-login", "#adhoc-fix"] {
             assert!(frame.contains(label), "missing {label:?}:\n{frame}");
         }
-        for slug in ["t-31-dark", "gh-42-login", "eng-123-auth"] {
-            assert!(
-                !frame.contains(slug),
-                "raw slug {slug:?} rendered:\n{frame}"
-            );
+        for title in ["Add dark mode", "Fix login redirect", "#build-adhoc-fix"] {
+            assert!(!frame.contains(title), "unexpected {title:?}:\n{frame}");
         }
+        assert!(!frame.contains('▸'), "no selection caret:\n{frame}");
 
-        // ID is muted Gray; title keeps its White styling (no row highlight bg, caret only).
-        let (x, y) = find_substring_pos(&buf, "#42 Fix").unwrap();
-        assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Gray);
-        assert_eq!(buf.cell((x + 4, y)).unwrap().fg, Color::White);
+        // Labels start right under `CHANNEL`, White on no background.
+        let (head_x, _) = find_substring_pos(&buf, "CHANNEL ").unwrap();
+        let (x, y) = find_substring_pos(&buf, "#t-31-dark").unwrap();
+        assert_eq!(x, head_x);
+        let cell = buf.cell((x, y)).unwrap();
+        assert_eq!(cell.fg, Color::White);
+        assert_eq!(cell.bg, Color::Reset);
 
-        // Selected + focused row shows cyan `▸` caret with no row background highlight.
-        let (x, y) = find_substring_pos(&buf, "▸ T-31 Add").unwrap();
-        let caret_cell = buf.cell((x, y)).unwrap();
-        assert_eq!(caret_cell.symbol(), "▸");
-        assert_eq!(caret_cell.fg, Color::Cyan);
-        let id_cell = buf.cell((x + 2, y)).unwrap();
-        assert_eq!(id_cell.fg, Color::Gray);
-        assert_eq!(id_cell.bg, Color::Reset);
-        let title_cell = buf.cell((x + 7, y)).unwrap();
-        assert_eq!(title_cell.fg, Color::White);
-        assert_eq!(title_cell.bg, Color::Reset);
-
-        // Unfocused Builds hides the `▸` caret completely.
-        app.focus = FocusPane::DirectorInput;
-        let unfocused = buffer_to_string(&render_app_buffer(&app, 120, 30));
-        assert!(
-            !unfocused.contains("▸ T-31"),
-            "caret leaked when unfocused:\n{unfocused}"
-        );
-
-        // Sticky terminal row (selected while Builds is focused) dims ID + title.
-        app.builds
-            .push(linked_build("t-40-merged", "merged", Some("T-40")));
-        app.focus = FocusPane::Builds;
-        app.selected_build_slug = Some("t-40-merged".to_string());
-        let buf = render_app_buffer(&app, 120, 30);
-        let (x, y) = find_substring_pos(&buf, "T-40 Old").unwrap();
-        assert_eq!(buf.cell((x, y)).unwrap().fg, Color::DarkGray);
-        assert_eq!(buf.cell((x + 5, y)).unwrap().fg, Color::DarkGray);
-
-        assert_build_rows_aligned(&buf, &["T-31 Add", "#42 Fix", "ENG-123 Auth", "T-40 Old"]);
-    }
-
-    #[test]
-    fn builds_column_falls_back_to_ticket_id_and_slug_or_slug() {
-        let mut app = App::new(None);
-        app.builds
-            .push(linked_build("t-99-missing-row", "active", Some("T-99")));
-        app.builds.push(linked_build("adhoc-fix", "active", None));
-
-        let buf = render_app_buffer(&app, 120, 30);
-        let frame = buffer_to_string(&buf);
-        assert!(
-            frame.contains("T-99 t-99-missing-row"),
-            "missing <id> <slug> fallback:\n{frame}"
-        );
-        let (x, y) = find_substring_pos(&buf, "T-99 t-99").unwrap();
-        assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Gray);
-
-        // Unlinked builds render the bare slug right after the 2-column pointer.
-        let (slug_x, _) = find_substring_pos(&buf, "adhoc-fix").unwrap();
-        let (build_hdr_x, _) = find_substring_pos(&buf, "BUILD ").unwrap();
-        assert_eq!(
-            slug_x, build_hdr_x,
-            "unlinked slug not at BUILD column:\n{frame}"
-        );
-        assert_eq!(x, build_hdr_x);
-
-        assert_build_rows_aligned(&buf, &["T-99 t-99", "adhoc-fix"]);
+        assert_build_rows_aligned(&buf, &["#t-31-dark", "#build-gh-42-login", "#adhoc-fix"]);
     }
 
     #[test]
@@ -7424,7 +7838,7 @@ mod tests {
         app.builds.push(cjk);
         app.builds.push(ascii);
         app.builds.push(linked_build(
-            "standalone-unlinked-build-slug",
+            "standalone-unlinked-build-slug-that-never-fits-the-column",
             "active",
             None,
         ));
@@ -7434,7 +7848,13 @@ mod tests {
             Some("T-77"),
         ));
 
-        let rows = ["T-10", "ENG-123", "#42", "standalone", "T-77"];
+        let rows = [
+            "#t-10-parent",
+            "#eng-123-cjk",
+            "#gh-42-ascii",
+            "#standalone",
+            "#t-77",
+        ];
         for (w, h) in [(80u16, 24u16), (120, 30), (160, 40)] {
             let buf = render_app_buffer(&app, w, h);
             let frame = buffer_to_string(&buf);
@@ -7444,7 +7864,6 @@ mod tests {
                     "{w}x{h}: missing {needle:?}:\n{frame}"
                 );
             }
-            assert!(frame.contains('日'), "{w}x{h}: CJK title missing:\n{frame}");
             assert_build_rows_aligned(&buf, &rows);
         }
     }
@@ -7498,7 +7917,7 @@ mod tests {
         let frame = buffer_to_string(&render_app_buffer(&app, 140, 20));
         let row = frame
             .lines()
-            .find(|l| l.contains("T-41 Overlap"))
+            .find(|l| l.contains("#t-41-overlap"))
             .unwrap_or_else(|| panic!("missing T-41 row:\n{frame}"));
         assert!(row.contains("◀ code"), "left-clipped label mangled:\n{row}");
         assert!(row.contains("▎plan"), "plan label mangled by lead:\n{row}");

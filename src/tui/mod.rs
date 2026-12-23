@@ -1085,7 +1085,7 @@ mod tests {
 
         let frame =
             render_frame_to_string(fixture.repo_root(), 160, 60, &[], Some("showcase")).unwrap();
-        let needle = format!("{} Retry budget", ticket.id);
+        let needle = "#t-113-verify-retry-budget".to_string();
         let line = frame
             .lines()
             .find(|l| l.contains(&needle))
@@ -1096,7 +1096,7 @@ mod tests {
         assert!(!line.contains("queue"), "{line}");
 
         // Neighbouring rows still render as before in the same frame.
-        assert!(frame.contains("├─T-4 Incremental transcript"), "{frame}");
+        assert!(frame.contains("├─#t-102-streaming-log-tailer"), "{frame}");
         assert!(frame.contains("╍ blocked ╍"), "{frame}");
     }
 
@@ -1113,16 +1113,16 @@ mod tests {
             render_frame_to_string(fixture.repo_root(), 120, 40, &[], Some("showcase")).unwrap();
         assert!(frame_120.contains(&format!("Autobuild {}", crate::updates::RUNNING_VERSION)));
         assert!(frame_120.contains("[FIXTURE: showcase]"));
-        assert!(frame_120.contains(" Builds "));
-        assert!(!frame_120.contains("Builds ("));
+        assert!(frame_120.contains(" Agents "));
+        assert!(!frame_120.contains("Agents ("));
         assert!(!frame_120.contains("window:"));
         assert!(!frame_120.contains("[*] "));
-        // BUILD column shows `<ticket_id> <title>` rather than raw slugs.
-        assert!(frame_120.contains("◈ T-1 Observability v2"));
+        // CHANNEL column shows each ticket row's channel id (ADR 029).
+        assert!(frame_120.contains("◈ #t-105-observability-v2"));
         assert!(frame_120.contains("COLLECTING"));
         assert!(frame_120.contains("QUEUED"));
-        assert!(frame_120.contains("├─T-4 Incremental transcript"));
-        assert!(!frame_120.contains("t-102-streaming-log-tailer"));
+        assert!(frame_120.contains("├─#t-102-streaming-log-tailer"));
+        assert!(!frame_120.contains("Observability v2 integration"));
         assert!(frame_120.contains("Dashboard"));
         assert!(frame_120.contains("Channels"));
         assert!(frame_120.contains("NEEDS YOUR INPUT"));
@@ -1133,12 +1133,13 @@ mod tests {
         assert!(!frame_120.contains("┌ @director ─"));
         assert!(!frame_120.contains("● working"));
         assert!(!frame_120.contains("last seen"));
-        // Dark-tinted inline phase cards + dashed tails (no legend needed); footer shows `[/]: window` when Builds focused.
+        // Dark-tinted inline phase cards + dashed tails (no legend needed); the footer shows the
+        // zoom keys while the Agents pane is focused.
         assert!(frame_120.contains("▎plan"));
         assert!(frame_120.contains("╍ blocked ╍"));
-        assert!(frame_120.contains("[/]: window"));
+        assert!(frame_120.contains("↑/↓: zoom"));
 
-        // Scripted keys: `j,Tab` changes build selection and focuses `#general` input; `f` opens the Channels tab.
+        // Scripted keys: `j,Tab` zooms out and focuses `#general` input; `f` opens the Channels tab.
         let keys = parse_key_sequence("j,Tab").unwrap();
         let frame_80 =
             render_frame_to_string(fixture.repo_root(), 80, 24, &keys, Some("showcase")).unwrap();
@@ -1171,10 +1172,10 @@ mod tests {
             render_frame_to_string(fixture.repo_root(), 100, 30, &[], Some("empty")).unwrap();
         assert!(frame.contains(&format!("Autobuild {}", crate::updates::RUNNING_VERSION)));
         assert!(frame.contains("[FIXTURE: empty]"));
-        assert!(frame.contains(" Builds "));
-        assert!(!frame.contains("Builds ("));
+        assert!(frame.contains(" Agents "));
+        assert!(!frame.contains("Agents ("));
         assert!(!frame.contains("[*] "));
-        assert!(frame.contains("(no active builds"));
+        assert!(frame.contains("(no agents running — post in #general below)"));
         assert!(frame.contains("┌ #general ─"));
         assert!(frame.contains("Pinned"));
         assert!(frame.contains("Nothing needs your input"));
@@ -1418,7 +1419,7 @@ mod tests {
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
-        let mut terminal = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(160, 64)).unwrap();
         let draw = |terminal: &mut Terminal<TestBackend>, app: &App| {
             let mut hits = HitRegions::default();
             terminal
@@ -1491,8 +1492,10 @@ mod tests {
         assert_eq!(app.pinned_ticket_id.as_deref(), Some(done.id.as_str()));
     }
 
+    /// ADR 029: clicking an Agents row opens its channel with the composer focused; clicks
+    /// elsewhere in the pane focus it; the wheel scrolls rows; hovering selects nothing.
     #[test]
-    fn mouse_hover_click_focus_double_click_and_scroll_work() {
+    fn mouse_agents_row_click_opens_its_channel_and_focus_clicks_work() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
@@ -1509,115 +1512,72 @@ mod tests {
                 hits = ui::render(frame, &app);
             })
             .unwrap();
+        app.sync_layout_metrics(&hits);
 
-        assert!(hits.build_rows.len() >= 3);
-        let (row2_y, row2_slug) = hits.build_rows[1].clone();
-        let builds_x = hits.builds_pane.unwrap().x + 4;
+        assert!(hits.agents_rows.len() >= 3);
+        let (row2_y, row2_channel) = hits.agents_rows[1].clone();
+        let pane = hits.agents_pane.unwrap();
+        let mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let click = |column, row| mouse(MouseEventKind::Down(MouseButton::Left), column, row);
 
-        // Hover over row 2 sets hovered_build_slug.
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Moved,
-                column: builds_x,
-                row: row2_y,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
-        assert_eq!(app.hovered_build_slug.as_deref(), Some(row2_slug.as_str()));
+        // Hovering a row changes nothing.
+        let before = app.focus;
+        app.handle_mouse(mouse(MouseEventKind::Moved, pane.x + 4, row2_y), &hits);
+        assert_eq!(app.focus, before);
 
-        // Click @director input box focuses DirectorInput.
+        // Click the `#general` input box focuses DirectorInput.
         let input_rect = hits.director_input_pane.unwrap();
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: input_rect.x + 2,
-                row: input_rect.y + 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
+        app.handle_mouse(click(input_rect.x + 2, input_rect.y + 1), &hits);
         assert_eq!(app.focus, FocusPane::DirectorInput);
 
         // Click Pinned area inside `#general` also focuses the unified `#general` input.
         let briefing_rect = hits.briefing_pane.unwrap();
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: briefing_rect.x + 2,
-                row: briefing_rect.y + 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
+        app.handle_mouse(click(briefing_rect.x + 2, briefing_rect.y + 1), &hits);
         assert_eq!(app.focus, FocusPane::DirectorInput);
 
-        // Single-click row 2 focuses Builds and selects row 2.
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: builds_x,
-                row: row2_y,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
+        // A click on the pane's ruler (no row) focuses the Agents pane.
+        app.handle_mouse(click(pane.x + 4, pane.y + 1), &hits);
         assert_eq!(app.focus, FocusPane::Builds);
-        assert_eq!(app.selected_build_slug.as_deref(), Some(row2_slug.as_str()));
         assert!(!app.channels_open);
 
-        // Immediate second click (double-click) opens the Channels tab to that build's channel.
-        let act = app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: builds_x,
-                row: row2_y,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
+        // The wheel scrolls rows within bounds.
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, pane.x + 4, row2_y), &hits);
+        assert_eq!(app.agents_scroll, 1.min(app.agents_max_scroll));
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, pane.x + 4, row2_y), &hits);
+        assert_eq!(app.agents_scroll, 0);
+
+        // One click on row 2 opens its channel with the composer focused.
+        let act = app.handle_mouse(click(pane.x + 4, row2_y), &hits);
         assert_eq!(act, AppAction::SelectionChanged);
         assert!(app.channels_open);
-
-        // Re-render full-screen the Channels tab and verify clicking `[← Builds]` returns to Build mode.
-        terminal
-            .draw(|frame| {
-                hits = ui::render(frame, &app);
-            })
-            .unwrap();
-        let back_rect = hits
-            .back_to_builds
-            .expect("back_to_builds pill expected in the Channels tab");
-        let act = app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: back_rect.x + 1,
-                row: back_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
+        assert_eq!(
+            app.selected_feed,
+            crate::tui::data::FeedLoadTarget::Channel(row2_channel)
         );
-        assert_eq!(act, AppAction::SelectionChanged);
-        assert!(!app.channels_open);
+        assert!(app.is_feed_channel_composer_active());
     }
 
-    /// `j` presses (comma-terminated, ready for a trailing key) that move the Builds
-    /// selection from row 0 to `slug`, derived from the real visible row order so fixture
-    /// additions don't silently shift hardcoded key counts.
+    /// Keys that select build `slug`'s channel
+    /// in the channel list with the list focused, derived from the real sidebar order so
+    /// fixture additions don't silently shift hardcoded key counts.
     fn keys_to_select_build(repo_root: &Path, slug: &str) -> String {
         let mut loader = TuiDataLoader::new(repo_root.to_path_buf());
         let mut app = App::new(Some("showcase".to_string()));
         let snap = loader.load_full(None).unwrap();
         app.apply_snapshot(snap);
-        let rows = app.visible_build_rows();
-        let idx = rows
+        let build = app.builds.iter().find(|b| b.slug == slug).unwrap();
+        let channel = crate::tui::data::build_channel_in(&app.channels, &build.id).unwrap();
+        let items = app.feed_items();
+        let idx = items
             .iter()
-            .position(|r| r.build.slug == slug)
-            .unwrap_or_else(|| {
-                let slugs: Vec<&str> = rows.iter().map(|r| r.build.slug.as_str()).collect();
-                panic!("build {slug} not in visible rows: {slugs:?}")
-            });
-        "j,".repeat(idx)
+            .position(|i| *i == crate::tui::app::FeedItem::Channel(channel.clone()))
+            .unwrap_or_else(|| panic!("channel {channel} not in the sidebar: {items:?}"));
+        format!("3{}", ",j".repeat(idx))
     }
 
     #[test]
@@ -1631,7 +1591,7 @@ mod tests {
 
         // 1. Open `#t-104-sqlite-wal-checkpoint` -> build header + `v receipt`
         let to_t104 = keys_to_select_build(fixture.repo_root(), "t-104-sqlite-wal-checkpoint");
-        let open_t104 = parse_key_sequence(&format!("{to_t104}Enter")).unwrap();
+        let open_t104 = parse_key_sequence(&to_t104).unwrap();
         let frame_msgs =
             render_frame_to_string(fixture.repo_root(), 120, 40, &open_t104, Some("showcase"))
                 .unwrap();
@@ -1649,7 +1609,7 @@ mod tests {
         assert_eq!(footer, "Tab: pane  v: receipt  Esc: tabs  q: quit");
 
         // 2. Press `v` -> Verify Receipt inspector with commands, durations, and matching log excerpt.
-        let open_receipt = parse_key_sequence(&format!("{to_t104}Enter,v")).unwrap();
+        let open_receipt = parse_key_sequence(&format!("{to_t104},v")).unwrap();
         let frame_rcpt = render_frame_to_string(
             fixture.repo_root(),
             120,
@@ -1679,7 +1639,7 @@ mod tests {
         assert!(frame_rcpt.contains("test result: ok. 142 passed"));
 
         // 3. Press `v` again -> cleanly toggles back to channel messages.
-        let toggle_back = parse_key_sequence(&format!("{to_t104}Enter,v,v")).unwrap();
+        let toggle_back = parse_key_sequence(&format!("{to_t104},v,v")).unwrap();
         let frame_back =
             render_frame_to_string(fixture.repo_root(), 120, 40, &toggle_back, Some("showcase"))
                 .unwrap();
@@ -1689,11 +1649,8 @@ mod tests {
 
         // 4. Build without receipt (`t-102-streaming-log-tailer`, row 2: the first child of the
         //    promoted integration root) -> no `v receipt`, `v` is no-op.
-        assert_eq!(
-            keys_to_select_build(fixture.repo_root(), "t-102-streaming-log-tailer"),
-            "j,"
-        );
-        let no_rcpt_keys = parse_key_sequence("j,Enter,v").unwrap();
+        let to_t102 = keys_to_select_build(fixture.repo_root(), "t-102-streaming-log-tailer");
+        let no_rcpt_keys = parse_key_sequence(&format!("{to_t102},v")).unwrap();
         let frame_no_rcpt = render_frame_to_string(
             fixture.repo_root(),
             120,
@@ -1875,7 +1832,8 @@ mod tests {
         let wakes_before = board.list_pending_wakes(None).unwrap().len();
         drop(board);
 
-        let keys_receipt = parse_key_sequence("Enter,v").unwrap();
+        let to_build = keys_to_select_build(dir.path(), &build.slug);
+        let keys_receipt = parse_key_sequence(&format!("{to_build},v")).unwrap();
         for (w, h) in [(120, 40), (80, 24)] {
             let frame = render_frame_to_string(dir.path(), w, h, &keys_receipt, None).unwrap();
             assert!(
@@ -2591,9 +2549,9 @@ mod tests {
                 "PageDown should return `#general` chat to bottom at {w}x{h}:\n{build_back_bottom}"
             );
 
-            // 2. Channels tab: open `#t-20-markdown-demo` (Enter on the single build).
-            app.focus = FocusPane::Builds;
-            let act = app.handle_key(parse_key_sequence("Enter").unwrap()[0]);
+            // 2. Channels tab: open `#t-20-markdown-demo` (a click on its Agents row).
+            let channel = data::build_channel_in(&app.channels, &app.builds[0].id).unwrap();
+            let act = app.open_channel_link(&channel);
             assert_eq!(act, AppAction::SelectionChanged);
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);

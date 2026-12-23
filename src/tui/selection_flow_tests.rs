@@ -817,6 +817,9 @@ fn showcase_flow() -> (FixtureWorkspace, Flow) {
     let mut loader = data::TuiDataLoader::new(fixture.repo_root().to_path_buf());
     let mut app = App::new(Some("showcase".to_string()));
     app.apply_snapshot(loader.load_full(None).unwrap());
+    // The same clock as the fixture, so the Agents pane (and the layout below it) matches a
+    // fixed-clock headless replay.
+    app.set_fixed_now(Some(fixture_fixed_now()));
     app.fixed_instant = Some(Instant::now());
     let f = Flow::new(app, 160, 48);
     (fixture, f)
