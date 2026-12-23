@@ -256,7 +256,7 @@ impl App {
         AppAction::OpenDm { peer: c.peer }
     }
 
-    /// DESIGN STUB: closes the chat `id`: hides it from `DIRECT` (history stays on the Board).
+    /// DESIGN STUB: archives (closes) the chat `id`: hides it from `DIRECT` (history stays on the Board).
     /// A role chat comes back by picking its peer again; a raw agent chat is gone for good
     /// (a new chat starts a new agent). Selection moves to the next sidebar item.
     pub fn close_dm(&mut self, id: &str) -> AppAction {

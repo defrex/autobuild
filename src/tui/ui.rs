@@ -3125,7 +3125,7 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
     frame.render_widget(Paragraph::new(lines).scroll((scroll_y, 0)), inner);
     if area.height >= 2 && area.width >= 4 {
         let hints: &[&str] = if focused && app.selected_dm_peer().is_some() {
-            &["↑/↓ select", "x close"]
+            &["↑/↓ select", "x archive"]
         } else if focused {
             &["↑/↓ select"]
         } else {
@@ -4468,6 +4468,8 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         UPDATE_MODAL_HINTS
     } else if app.tabs_focused {
         "←/→: switch tab  Tab/Enter: focus pane  1-3: jump  q: quit"
+    } else if app.is_feed_channel_composer_active() && app.selected_dm_peer().is_some() {
+        "Enter: send  Shift+Enter: newline  Ctrl-X: archive  Tab: channels list  Esc: tabs  Ctrl-U: clear"
     } else if app.is_feed_channel_composer_active() {
         if has_receipt {
             "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: channels list  Esc: tabs  Ctrl-U: clear"

@@ -2084,6 +2084,18 @@ impl App {
             self.toggle_feed_receipt_view();
             return AppAction::None;
         }
+        // DESIGN STUB: `Ctrl+X` archives the selected chat from any Channels pane, including
+        // its focused composer (the draft is kept in memory).
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+        {
+            if let FeedLoadTarget::Channel(id) = &self.selected_feed
+                && self.selected_dm_peer().is_some()
+            {
+                return self.close_dm(&id.clone());
+            }
+            return AppAction::None;
+        }
         if self.is_feed_channel_composer_active() {
             return self.handle_feed_channel_input_key(key);
         }
