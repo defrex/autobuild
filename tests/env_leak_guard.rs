@@ -494,7 +494,7 @@ fn legitimate_turn_cwds_write_to_live_board() {
     std::os::unix::fs::symlink(&live.root, &link).unwrap();
     let link_env = with_var(&env, "AB_REPO_ROOT", link.as_os_str());
 
-    let channel = format!("build-{FIXTURE_SLUG}");
+    let channel = FIXTURE_SLUG.to_string();
     let bin = ab_bin();
     let cases: Vec<(&Path, &Vec<(OsString, OsString)>)> = vec![
         (&live.root, &env),

@@ -137,7 +137,7 @@ fn start(fx: &Fx, slug: &str, target: Option<&str>) -> autobuild::service::Build
 
 fn kickoff(fx: &Fx, slug: &str) -> String {
     svc(&fx.root)
-        .msg_read(&format!("build-{slug}"), None, None, 50)
+        .msg_read(&slug.to_string(), None, None, 50)
         .unwrap()
         .into_iter()
         .find(|m| m.body.contains("Build started"))

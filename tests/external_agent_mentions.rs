@@ -242,11 +242,11 @@ fn wake_only_wait_ignores_backlog_and_reaches_build_channels() {
     let tid = ticket["id"].as_str().unwrap().to_string();
     let build = repo.json(DIRECTOR, &["build", "start", &tid, "--slug", "work"]);
     assert_eq!(build["slug"], "work", "{build}");
-    let id = repo.post(&[], "build-work", "@external:claude look", &[]);
+    let id = repo.post(&[], "work", "@external:claude look", &[]);
 
     let res = repo.json(CLAUDE, &["wait", "--ack", "--timeout", "5"]);
     assert_eq!(res["timed_out"], false);
-    assert_eq!(res["unread"][0]["channel_id"], "build-work");
+    assert_eq!(res["unread"][0]["channel_id"], "work");
     assert_eq!(res["unread"][0]["messages"][0]["id"], id);
     // The Lead still gets its normal wake for the same post.
     let lead = repo.json(DIRECTOR, &["inbox", "--actor", "lead:work"]);

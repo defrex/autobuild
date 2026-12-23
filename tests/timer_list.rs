@@ -218,7 +218,7 @@ fn timer_list_scopes_filters_and_cancel_round_trips() {
         .timer_set(600, "proceed unless\nvetoed", Some("escalations"), None)
         .unwrap();
     let lead_t = lead.timer_set(1200, "check CI", None, None).unwrap();
-    assert_eq!(lead_t.channel_id, "build-tl");
+    assert_eq!(lead_t.channel_id, "tl");
     let other_t = director
         .timer_set(300, "poke other", None, Some("lead:other"))
         .unwrap();
@@ -543,13 +543,13 @@ fn fresh_director_and_lead_prompts_list_then_drop_pending_timers() {
     let dt = director
         .timer_set(900, "director-only", Some("general"), None)
         .unwrap();
-    user.msg_post("build-cap", "status?", None, &[]).unwrap();
+    user.msg_post("cap", "status?", None, &[]).unwrap();
     wait_until_idle(&mut sup, 80);
     let p = latest_prompt(side.path(), &board, "lead:cap", "lead");
     let g = generated(&p);
     assert!(
         g.contains(&format!(
-            "- `{}` fires `{}` in `#build-cap` — check CI",
+            "- `{}` fires `{}` in `#cap` — check CI",
             lt.id, lt.fire_at
         )),
         "{g}"
@@ -562,7 +562,7 @@ fn fresh_director_and_lead_prompts_list_then_drop_pending_timers() {
     );
 
     assert!(lead.timer_cancel(&lt.id).unwrap());
-    user.msg_post("build-cap", "done", None, &[]).unwrap();
+    user.msg_post("cap", "done", None, &[]).unwrap();
     wait_until_idle(&mut sup, 80);
     let p = latest_prompt(side.path(), &board, "lead:cap", "lead");
     assert!(!generated(&p).contains("## Pending Timers"), "{p}");

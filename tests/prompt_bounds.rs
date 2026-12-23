@@ -236,7 +236,7 @@ fn ab_up_handles_200kib_history_and_150kib_agy_assignment_without_e2big() {
     // - Records raw `-p=` arg length and value per turn (`$AB_TURN_ID`).
     // - When `-p=` references a prompt file, verifies the file exists from the build worktree cwd
     //   and copies its contents to `$record_dir/$AB_TURN_ID.prompt_file.md`.
-    // - Posts completion to `#build-$AB_BUILD` and exits 0.
+    // - Posts completion to `#$AB_BUILD` and exits 0.
     let fake_agy = fake_bin.path().join("agy");
     write_executable(
         &fake_agy,
@@ -262,7 +262,7 @@ if [ -n "$prompt_file" ] && [ -f "$prompt_file" ]; then
     printf '%s' "$prompt_file" > "$rec_dir/${{AB_TURN_ID}}.prompt_path.txt"
 fi
 echo '{{"event":"result","result":{{"conversation_id":"conv-bounds","status":"SUCCESS","response":"done"}}}}'
-ab msg post "build-$AB_BUILD" "fake agy finished $AB_ROLE turn $AB_TURN_ID" >/dev/null
+ab msg post "$AB_BUILD" "fake agy finished $AB_ROLE turn $AB_TURN_ID" >/dev/null
 "#,
             record_dir.display()
         ),
@@ -278,7 +278,7 @@ set -eu
 rec_dir='{}'
 cat > "$rec_dir/${{AB_TURN_ID}}.codex_stdin.md"
 echo '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}}}}'
-ab msg post "build-$AB_BUILD" "fake codex finished $AB_ROLE turn $AB_TURN_ID" >/dev/null
+ab msg post "$AB_BUILD" "fake codex finished $AB_ROLE turn $AB_TURN_ID" >/dev/null
 "#,
             record_dir.display()
         ),

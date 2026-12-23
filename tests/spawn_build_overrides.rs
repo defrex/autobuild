@@ -429,7 +429,7 @@ fn override_authority_is_checked_before_any_spawn_write() {
         "no job row on build b"
     );
     let queued_notices = board
-        .read_messages(Some("build-b"), None, None, 100)
+        .read_messages(Some("b"), None, None, 100)
         .unwrap()
         .into_iter()
         .filter(|m| m.body.starts_with("Queued specialist"))

@@ -133,7 +133,7 @@ fn dm_list_and_channel_list_show_peer_and_read_only_state() {
     assert!(dm.get("responder").is_none(), "{dm}");
     // DMs sort after build channels.
     let ids: Vec<&str> = channels.iter().map(|c| c["id"].as_str().unwrap()).collect();
-    let build_pos = ids.iter().position(|i| *i == "build-x").unwrap();
+    let build_pos = ids.iter().position(|i| *i == "x").unwrap();
     assert!(
         ids.iter().position(|i| *i == "dm-director").unwrap() > build_pos,
         "{ids:?}"
@@ -447,7 +447,7 @@ fn active_lead_dm_carries_both_the_dm_and_its_build_channel() {
     let prompt = &prompts[0];
     assert!(prompt.contains("## Direct Messages\n"), "{prompt}");
     assert!(prompt.contains("ab msg post dm-lead-dmx"), "{prompt}");
-    assert!(prompt.contains("build-dmx"), "{prompt}");
+    assert!(prompt.contains("dmx"), "{prompt}");
     assert_eq!(prompt.matches("dm body gamma").count(), 1, "{prompt}");
     assert_reply_landed_without_wakes(&root, "dm-lead-dmx", "lead:dmx");
 }

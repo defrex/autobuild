@@ -262,6 +262,39 @@ fn pr_closed_sets_state_and_posts_once() {
     );
 }
 
+#[test]
+fn routes_to_a_legacy_build_channel_by_link() {
+    let (_d, mut board, b) = setup();
+    let legacy = crate::board::rename_build_channel_to_legacy(board.conn(), &b.id).unwrap();
+    assert_eq!(legacy, "build-feat");
+    let h = Harness::new();
+    let mut diag = DiagState::default();
+    board
+        .set_build_pr(
+            "feat",
+            crate::board::forge::PrLinkUpdate::Set {
+                url: None,
+                number: Some(42),
+            },
+        )
+        .unwrap();
+    route(
+        &mut board,
+        &h,
+        None,
+        &mut diag,
+        ForgeEvent::PrClosed(EventPrClosed {
+            branch: "ab/feat".into(),
+            pr_number: Some(42),
+            closed_by: Some("someone".into()),
+            closed_at: Some("t1".into()),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(bodies(&board, "build-feat").len(), 1);
+    assert!(board.get_channel("feat").unwrap().is_none());
+}
+
 fn diag_ev(code: &str, msg: &str) -> ForgeEvent {
     ForgeEvent::Diagnostic(EventDiagnostic {
         level: DiagnosticLevel::Error,

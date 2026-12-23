@@ -56,7 +56,7 @@ fn journal(root: &Path) -> BuildFinalization {
 
 fn parent_wakes(root: &Path) -> Vec<String> {
     svc(root)
-        .msg_read("build-parent", None, None, 500)
+        .msg_read("parent", None, None, 500)
         .unwrap()
         .into_iter()
         .filter(|m| m.body.contains("merged into `ab/parent`"))
@@ -613,7 +613,7 @@ fn parent_fence_expired_claim_and_writer_between_git_and_board() {
     let tip10 = &fx.tip[..10];
     assert!(
         svc(&fx.root)
-            .msg_read("build-parent", None, None, 500)
+            .msg_read("parent", None, None, 500)
             .unwrap()
             .iter()
             .all(|m| !m.body.contains(tip10)),

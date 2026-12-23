@@ -798,14 +798,8 @@ fn finalize_commit_is_idempotent_and_drains_work() {
 
     let (_tmp, root) = repo_with_build("feat");
     let mut b = board(&root);
-    b.post_message(
-        "build-feat",
-        None,
-        "user",
-        "@lead:feat please continue",
-        &[],
-    )
-    .unwrap();
+    b.post_message("feat", None, "user", "@lead:feat please continue", &[])
+        .unwrap();
     assert!(b.acquire_lease("merge:main", "merge:feat", 300).unwrap());
     // A queued approval (A5) must survive the commit.
     let build = b
@@ -929,7 +923,7 @@ fn finalize_resumes_after_crash_at_every_point_exactly_once() {
         assert!(j.is_complete(), "{point:?}: {j:?}");
         assert!(!child_wt.exists(), "{point:?}: worktree must be gone");
         assert_eq!(
-            count_msgs(&root, "build-parent", "Child build `child` merged"),
+            count_msgs(&root, "parent", "Child build `child` merged"),
             1,
             "{point:?}: parent wake exactly once"
         );
@@ -939,7 +933,7 @@ fn finalize_resumes_after_crash_at_every_point_exactly_once() {
             "{point:?}: #merges notice exactly once"
         );
         assert_eq!(
-            count_msgs(&root, "build-child", "Merged `child`"),
+            count_msgs(&root, "child", "Merged `child`"),
             1,
             "{point:?}: #build notice exactly once"
         );
@@ -1279,7 +1273,7 @@ fn finalize_defers_cleanup_while_a_turn_is_open() {
     assert_eq!(
         count_msgs(
             &root,
-            "build-feat",
+            "feat",
             "Cleanup for `feat`: worktree and branch removed"
         ),
         1
@@ -1329,7 +1323,7 @@ fn finalize_refuses_launch_and_retires_claimed_lead_wakes() {
     let (_tmp, root) = repo_with_build("feat");
     let mut b = board(&root);
     let build = b.get_build_by_slug("feat").unwrap().unwrap();
-    b.post_message("build-feat", None, "user", "@lead:feat go", &[])
+    b.post_message("feat", None, "user", "@lead:feat go", &[])
         .unwrap();
     assert!(b.acquire_lease("turn:lead:feat", "sup:lead1", 300).unwrap());
     let claimed = b.claim_wakes_for_target("lead:feat").unwrap();
@@ -1401,7 +1395,7 @@ fn finalize_refuses_launch_and_retires_claimed_lead_wakes() {
     let (_tmp2, root2) = repo_with_build("live");
     let mut b2 = board(&root2);
     let live = b2.get_build_by_slug("live").unwrap().unwrap();
-    b2.post_message("build-live", None, "user", "@lead:live go", &[])
+    b2.post_message("live", None, "user", "@lead:live go", &[])
         .unwrap();
     let ids2: Vec<i64> = b2
         .claim_wakes_for_target("lead:live")
@@ -1636,7 +1630,7 @@ fn merge_approve_via_pr_merge_finalizes() {
             .is_none()
     );
     assert_eq!(count_msgs(&root, "merges", "Merged `feat` (PR #42)"), 1);
-    assert_eq!(count_msgs(&root, "build-feat", "Merged `feat` (PR #42)"), 1);
+    assert_eq!(count_msgs(&root, "feat", "Merged `feat` (PR #42)"), 1);
     assert_eq!(
         run_git(&root, &["rev-parse", "main"]),
         main_before,
@@ -1846,16 +1840,12 @@ fn finalization_resumes_after_crash_between_effects() {
         assert!(journal(&root, "child").is_complete(), "{point}");
         assert!(!wt.exists(), "{point}");
         assert_eq!(
-            count_msgs(&root, "build-parent", "Child `child` merged"),
+            count_msgs(&root, "parent", "Child `child` merged"),
             1,
             "{point}"
         );
         assert_eq!(count_msgs(&root, "merges", "Marked `child`"), 1, "{point}");
-        assert_eq!(
-            count_msgs(&root, "build-child", "Marked `child`"),
-            1,
-            "{point}"
-        );
+        assert_eq!(count_msgs(&root, "child", "Marked `child`"), 1, "{point}");
     }
 }
 
@@ -2217,7 +2207,7 @@ fn queued_approval_context_survives_restart_into_journal() {
             "via_event={via_event}"
         );
         assert_eq!(
-            count_msgs(&root, "build-feat", notice),
+            count_msgs(&root, "feat", notice),
             1,
             "via_event={via_event}"
         );
@@ -2440,9 +2430,9 @@ fn pr_updated_auto_attaches_by_branch_and_dedupes_actionable_changes() {
         &pr_updated_event("ab/two", 7, "aaaa1111", "develop", &["base_changed"]),
     );
     sentinel(&root, &events, "f2-sentinel");
-    assert_eq!(count_msgs(&root, "build-two", "merge conflict detected"), 1);
-    assert_eq!(count_msgs(&root, "build-two", "@lead:two"), 2);
-    assert_eq!(count_msgs(&root, "build-two", "base branch changed"), 1);
+    assert_eq!(count_msgs(&root, "two", "merge conflict detected"), 1);
+    assert_eq!(count_msgs(&root, "two", "@lead:two"), 2);
+    assert_eq!(count_msgs(&root, "two", "base branch changed"), 1);
     assert_eq!(
         wake_count(&root, "lead:two") - wakes0,
         2,
@@ -2476,9 +2466,9 @@ fn ci_status_failed_passed_dedup_and_ready_to_merge_merges_post() {
         append_jsonl(&events, &ci_event("failed", "head1", &checks));
         append_jsonl(&events, &ci_event("passed", "head1", &[]));
         sentinel(&root, &events, "f3-a");
-        assert_eq!(count_msgs(&root, "build-feat", "CI failed"), 1);
+        assert_eq!(count_msgs(&root, "feat", "CI failed"), 1);
         let failed = svc(&root, "director", None)
-            .msg_read("build-feat", None, None, 100)
+            .msg_read("feat", None, None, 100)
             .unwrap()
             .into_iter()
             .find(|m| m.body.contains("CI failed"))
@@ -2492,8 +2482,8 @@ fn ci_status_failed_passed_dedup_and_ready_to_merge_merges_post() {
         ] {
             assert!(failed.contains(needle), "{failed}");
         }
-        assert_eq!(count_msgs(&root, "build-feat", "CI passed"), 1);
-        assert_eq!(count_msgs(&root, "build-feat", "pending"), 0);
+        assert_eq!(count_msgs(&root, "feat", "CI passed"), 1);
+        assert_eq!(count_msgs(&root, "feat", "pending"), 0);
         assert_eq!(count_msgs(&root, "merges", "CI passed"), 0);
 
         board(&root)
@@ -2508,7 +2498,7 @@ fn ci_status_failed_passed_dedup_and_ready_to_merge_merges_post() {
         assert_eq!(count_msgs(&root, "merges", "@director CI passed"), 1);
     }
     let before = svc(&root, "director", None)
-        .msg_read("build-feat", None, None, 500)
+        .msg_read("feat", None, None, 500)
         .unwrap()
         .len();
     let merges_before = count_msgs(&root, "merges", "CI passed");
@@ -2518,7 +2508,7 @@ fn ci_status_failed_passed_dedup_and_ready_to_merge_merges_post() {
     sentinel(&root, &events, "f3-c");
     assert_eq!(
         svc(&root, "director", None)
-            .msg_read("build-feat", None, None, 500)
+            .msg_read("feat", None, None, 500)
             .unwrap()
             .len(),
         before
@@ -2553,11 +2543,11 @@ fn pr_review_wakes_lead_suppresses_bots_and_neutralizes_mentions() {
     );
     assert!(wait_until(Duration::from_secs(20), || count_msgs(
         &root,
-        "build-feat",
+        "feat",
         "please rename"
     ) == 1));
     let body = svc(&root, "director", None)
-        .msg_read("build-feat", None, None, 100)
+        .msg_read("feat", None, None, 100)
         .unwrap()
         .into_iter()
         .find(|m| m.body.contains("please rename"))
@@ -2603,12 +2593,10 @@ fn pr_review_wakes_lead_suppresses_bots_and_neutralizes_mentions() {
     agent["params"]["agent_authored"] = json!(true);
     append_jsonl(&events, &agent);
     assert!(wait_until(Duration::from_secs(20), || count_msgs(
-        &root,
-        "build-feat",
-        "mallory"
+        &root, "feat", "mallory"
     ) == 1));
     sentinel(&root, &events, "f4-sentinel");
-    for ch in ["build-feat", "director", "escalations"] {
+    for ch in ["feat", "director", "escalations"] {
         assert_eq!(
             count_msgs(&root, ch, "agent self-post"),
             0,
@@ -2622,20 +2610,12 @@ fn pr_review_wakes_lead_suppresses_bots_and_neutralizes_mentions() {
     );
     assert_eq!(wakes_from(&root, "lead:feat", "please rename"), 1);
     assert!(board(&root).forge_event_seen("review:42:r4").unwrap());
-    assert_eq!(
-        count_msgs(&root, "build-feat", "bot noise"),
-        0,
-        "bots suppressed"
-    );
-    assert_eq!(
-        count_msgs(&root, "build-feat", "please rename"),
-        1,
-        "dedupe"
-    );
+    assert_eq!(count_msgs(&root, "feat", "bot noise"), 0, "bots suppressed");
+    assert_eq!(count_msgs(&root, "feat", "please rename"), 1, "dedupe");
     assert_eq!(wakes_from(&root, "director", "mallory"), 0);
     assert_eq!(wake_count(&root, "lead:other"), 0);
     let hostile = svc(&root, "director", None)
-        .msg_read("build-feat", None, None, 100)
+        .msg_read("feat", None, None, 100)
         .unwrap()
         .into_iter()
         .find(|m| m.body.contains("mallory"))
@@ -2782,7 +2762,7 @@ fn set_tracked_rejected_or_unanswered_triggers_resync() {
         );
         assert!(wait_until(Duration::from_secs(20), || count_msgs(
             &root,
-            "build-feat",
+            "feat",
             "CI failed"
         ) == 1));
     }
@@ -2894,7 +2874,7 @@ fn forge_routing_and_finalizer_respect_supervisor_ownership() {
             .query_row("SELECT COUNT(*) FROM forge_events_seen", [], |r| r.get(0))
             .unwrap();
         assert_eq!(seen, 0);
-        assert_eq!(count_msgs(&root, "build-feat", "CI failed"), 0);
+        assert_eq!(count_msgs(&root, "feat", "CI failed"), 0);
         let b = board(&root).get_build_by_slug("feat").unwrap().unwrap();
         assert_ne!(b.status, "merged");
         assert!(wt.exists());
@@ -2915,7 +2895,7 @@ fn forge_routing_and_finalizer_respect_supervisor_ownership() {
         fs::read_to_string(&log2).unwrap_or_default()
     );
     assert!(!wt.exists());
-    assert_eq!(count_msgs(&root, "build-feat", "CI failed"), 1);
+    assert_eq!(count_msgs(&root, "feat", "CI failed"), 1);
 }
 
 fn pid_alive(pid: i32) -> bool {
@@ -2956,7 +2936,7 @@ fn watch_restarts_with_backoff_recovers_from_oversized_line_and_hot_reloads() {
         >= 2));
     assert!(wait_until(Duration::from_secs(20), || count_msgs(
         &root,
-        "build-feat",
+        "feat",
         "CI failed on PR #42 at `h1`"
     ) == 1));
 
@@ -2967,9 +2947,7 @@ fn watch_restarts_with_backoff_recovers_from_oversized_line_and_hot_reloads() {
         &ci_event("failed", "h2", &[("lint", "https://ci/1")]),
     );
     assert!(wait_until(Duration::from_secs(30), || count_msgs(
-        &root,
-        "build-feat",
-        "at `h2`"
+        &root, "feat", "at `h2`"
     ) == 1));
     assert!(wait_until(Duration::from_secs(5), || {
         let l = fs::read_to_string(&log).unwrap_or_default();
@@ -3428,7 +3406,7 @@ fn event_pr_merged_terminates_active_turn_before_cleanup() {
         )
         .unwrap();
     assert_eq!(done_wakes, 0);
-    assert_eq!(count_msgs(&root, "build-feat", "resumes automatically"), 0);
+    assert_eq!(count_msgs(&root, "feat", "resumes automatically"), 0);
 }
 
 /// F11.
@@ -3478,7 +3456,7 @@ fn cli_finalize_defers_cleanup_while_turn_active_and_supervisor_completes() {
         "merged"
     );
     let deferred = svc(&root, "director", None)
-        .msg_read("build-feat", None, None, 200)
+        .msg_read("feat", None, None, 200)
         .unwrap()
         .into_iter()
         .find(|m| m.body.contains("cleanup deferred"))
@@ -3495,7 +3473,7 @@ fn cli_finalize_defers_cleanup_while_turn_active_and_supervisor_completes() {
     assert_eq!(
         count_msgs(
             &root,
-            "build-feat",
+            "feat",
             "Cleanup for `feat`: worktree and branch removed"
         ),
         1
@@ -3574,7 +3552,7 @@ fn cleanup_gate_fails_closed_for_held_and_unowned_turns() {
         append_jsonl(&events, &pr_merged_event("ab/feat", "abcabcabcabc"));
         assert!(wait_until(Duration::from_secs(20), || count_msgs(
             &root,
-            "build-feat",
+            "feat",
             "cleanup deferred"
         ) == 1));
         assert_eq!(
@@ -3586,7 +3564,7 @@ fn cleanup_gate_fails_closed_for_held_and_unowned_turns() {
             "merged"
         );
         let notice = svc(&root, "director", None)
-            .msg_read("build-feat", None, None, 200)
+            .msg_read("feat", None, None, 200)
             .unwrap()
             .into_iter()
             .find(|m| m.body.contains("cleanup deferred"))
@@ -3615,7 +3593,7 @@ fn cleanup_gate_fails_closed_for_held_and_unowned_turns() {
         assert_eq!(
             count_msgs(
                 &root,
-                "build-feat",
+                "feat",
                 "Cleanup for `feat`: worktree and branch removed"
             ),
             1,
@@ -3826,7 +3804,7 @@ fn merge_approve_requeue_is_idempotent() {
         second.warnings
     );
     assert_eq!(count_msgs(&root, "merges", queued), 1);
-    assert_eq!(count_msgs(&root, "build-feat", queued), 1);
+    assert_eq!(count_msgs(&root, "feat", queued), 1);
 
     // Relink to another PR (same verified SHA): a fresh notice naming it.
     seed_pr(&state, 43, "ab/feat", &head);
@@ -3847,7 +3825,7 @@ fn merge_approve_requeue_is_idempotent() {
         .unwrap();
     assert!(third.warnings.is_empty(), "{:?}", third.warnings);
     assert_eq!(count_msgs(&root, "merges", queued), 2);
-    assert_eq!(count_msgs(&root, "build-feat", queued), 2);
+    assert_eq!(count_msgs(&root, "feat", queued), 2);
     assert_eq!(
         count_msgs(&root, "merges", &format!("PR #43 for `feat` {queued}")),
         1
@@ -3866,7 +3844,7 @@ fn merge_approve_requeue_is_idempotent() {
     d.merge_approve_with("feat", &approve_opts(None, false, false))
         .unwrap();
     assert_eq!(count_msgs(&root, "merges", queued), 3);
-    assert_eq!(count_msgs(&root, "build-feat", queued), 3);
+    assert_eq!(count_msgs(&root, "feat", queued), 3);
 }
 
 /// Item 3 (#1879): a relink while `pr.merge` is in flight never stamps the new PR with the old
@@ -3942,7 +3920,7 @@ fn merge_approve_relink_during_queued_rpc_is_stale() {
         1
     );
     assert_eq!(
-        count_msgs(&root, "build-feat", &format!("PR #43 for `feat` {queued}")),
+        count_msgs(&root, "feat", &format!("PR #43 for `feat` {queued}")),
         1
     );
     let b = board(&root).get_build_by_slug("feat").unwrap().unwrap();
@@ -4097,7 +4075,7 @@ fn merge_approve_on_finalized_build_is_noop_success() {
         .merge_approve_with("feat", &approve_opts(None, false, false))
         .unwrap();
     let merges = msg_count(&root, "merges");
-    let build_msgs = msg_count(&root, "build-feat");
+    let build_msgs = msg_count(&root, "feat");
     let pr_merges = traced_requests(&trace, "pr.merge").len();
     let again = d
         .merge_approve_with("feat", &approve_opts(None, false, false))
@@ -4108,7 +4086,7 @@ fn merge_approve_on_finalized_build_is_noop_success() {
     assert_eq!(again.merged_sha, merged.merged_sha);
     assert_eq!(again.merged_sha_kind, merged.merged_sha_kind);
     assert_eq!(msg_count(&root, "merges"), merges);
-    assert_eq!(msg_count(&root, "build-feat"), build_msgs);
+    assert_eq!(msg_count(&root, "feat"), build_msgs);
     assert_eq!(traced_requests(&trace, "pr.merge").len(), pr_merges);
     let out = ab_cmd(&root)
         .args(["merge", "approve", "feat"])

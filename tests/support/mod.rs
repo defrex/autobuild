@@ -388,3 +388,30 @@ pub fn snapshot_worktree(root: &Path) -> BTreeMap<PathBuf, Entry> {
         .filter(|(p, _)| !p.starts_with(".git"))
         .collect()
 }
+
+/// Renames `build_id`'s new-form channel `<slug>` to the legacy `build-<slug>` form (ADR 028),
+/// rewriting every row that references it, so a test can exercise a pre-ADR-028 build. Mirrors
+/// the crate's `#[cfg(test)]` board helper. Returns the legacy channel id.
+pub fn rename_build_channel_to_legacy(db: &Path, build_id: &str) -> String {
+    let conn = rusqlite::Connection::open(db).expect("open board");
+    let old: String = conn
+        .query_row(
+            "SELECT id FROM channels WHERE kind = 'build' AND build_id = ?1",
+            [build_id],
+            |r| r.get(0),
+        )
+        .expect("build channel");
+    let legacy = format!("build-{old}");
+    conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    for sql in [
+        "UPDATE channels SET id = ?2 WHERE id = ?1",
+        "UPDATE messages SET channel_id = ?2 WHERE channel_id = ?1",
+        "UPDATE wakes SET channel_id = ?2 WHERE channel_id = ?1",
+        "UPDATE timers SET channel_id = ?2 WHERE channel_id = ?1",
+        "UPDATE actor_cursors SET channel_id = ?2 WHERE channel_id = ?1",
+    ] {
+        conn.execute(sql, rusqlite::params![old, legacy]).unwrap();
+    }
+    conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+    legacy
+}

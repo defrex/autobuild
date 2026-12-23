@@ -172,7 +172,7 @@ fn custom_running_job_suppresses_only_its_own_build_lead_wakes() {
     assert!(board.mark_specialist_running(&job.id).unwrap());
     for body in ["progress", "@lead @lead:demo progress"] {
         board
-            .post_message("build-demo", None, "audit:demo", body, &[])
+            .post_message("demo", None, "audit:demo", body, &[])
             .unwrap();
         assert!(
             board
@@ -192,7 +192,7 @@ fn custom_running_job_suppresses_only_its_own_build_lead_wakes() {
         .finish_specialist_job(&job.id, true, Some(0), None, None)
         .unwrap();
     board
-        .post_message("build-demo", None, "audit:demo", "done", &[])
+        .post_message("demo", None, "audit:demo", "done", &[])
         .unwrap();
     assert_eq!(
         board.list_pending_wakes(Some("lead:demo")).unwrap().len(),

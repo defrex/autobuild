@@ -1015,7 +1015,7 @@ fn ab_spawn_cli_resumes_timed_out_specialist_with_updated_assignment() {
     director.build_start(&ticket.id, Some("acc"), None).unwrap();
     let thread_root = Board::open_and_init(&board_db_path(&root))
         .unwrap()
-        .post_message("build-acc", None, "user", "OLD-BEFORE-LAUNCH", &[])
+        .post_message("acc", None, "user", "OLD-BEFORE-LAUNCH", &[])
         .unwrap()
         .id;
     let job = director
@@ -1057,13 +1057,7 @@ fn ab_spawn_cli_resumes_timed_out_specialist_with_updated_assignment() {
     };
     Board::open_and_init(&db)
         .unwrap()
-        .post_message(
-            "build-acc",
-            Some(thread_root),
-            "user",
-            "NEW-AFTER-INTERRUPT",
-            &[],
-        )
+        .post_message("acc", Some(thread_root), "user", "NEW-AFTER-INTERRUPT", &[])
         .unwrap();
 
     // T-31: never inherit the caller's AB_* turn identity.
@@ -1922,10 +1916,7 @@ fn assume_dead_cli_queues_without_supervisor_and_next_startup_applies_it() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(
-        audit, 2,
-        "one audit post each in #build-held and #escalations"
-    );
+    assert_eq!(audit, 2, "one audit post each in #held and #escalations");
     let holds: i64 = b
         .conn()
         .query_row(
@@ -2732,13 +2723,13 @@ fn resumed_prompt_lists_then_drops_pending_timers(lead: bool) {
         director
             .build_start(&ticket.id, Some("tres"), None)
             .unwrap();
-        ("lead:tres", "build-tres", "check CI")
+        ("lead:tres", "tres", "check CI")
     } else {
         user.msg_post("general", "hello director", None, &[])
             .unwrap();
         ("director", "escalations", "proceed unless vetoed")
     };
-    let wake_channel = if lead { "build-tres" } else { "general" };
+    let wake_channel = if lead { "tres" } else { "general" };
     let db = board_db_path(&root);
 
     let run_supervisor = |root: std::path::PathBuf| {
