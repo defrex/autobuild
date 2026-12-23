@@ -1450,6 +1450,7 @@ fn populate_showcase(
 
     populate_custom_reactive_role(repo_root, board, now)?;
     populate_dm_director(board)?;
+    populate_channel_activity(board, now)?;
 
     // Every channel starts with its inline reply indicator quiet (must run after all seed posts).
     complete_unanswered_reply_wakes(board)?;
@@ -1613,16 +1614,20 @@ fn responder_message_wakes(
     Ok(out)
 }
 
-/// Completes only the seeded wakes that would otherwise show `○ waiting for …` on startup
-/// (message strictly newer than the responder's latest post in that channel). Answered wakes
-/// stay pending: e.g. a pending `lead:<slug>` wake still drives the build's QUEUED badge.
+/// Completes the seeded wakes that would otherwise show `○ waiting for …` on startup (message
+/// strictly newer than the responder's latest post in that channel), and the already answered
+/// non-Lead ones, which would otherwise read `QUEUED` on the Agents pane (`#intake`'s ready
+/// notices, the `@director` chat). Answered `lead:<slug>` wakes stay pending: they drive the
+/// build's QUEUED badge.
 fn complete_unanswered_reply_wakes(board: &mut Board) -> Result<()> {
     let mut ids = Vec::new();
     for status in ["pending", "running"] {
         for wake in responder_message_wakes(board, status, 0)? {
             let latest =
                 board.latest_message_id_by_author_since(&wake.channel_id, &wake.responder, 0)?;
-            if latest.is_none_or(|l| wake.message_id > l) {
+            let unanswered = latest.is_none_or(|l| wake.message_id > l);
+            let answered_agent_wake = status == "pending" && !wake.responder.starts_with("lead:");
+            if unanswered || answered_agent_wake {
                 ids.push(wake.id);
             }
         }
@@ -2476,6 +2481,55 @@ fn populate_dm_director(board: &mut Board) -> Result<()> {
     Ok(())
 }
 
+/// Finished non-build turns for the Agents pane's channel rows (ADR 029): `(channel, actor,
+/// started ago s, ended ago s)`. `#escalations` is older than the default 15m window, so it shows
+/// only once the window is zoomed out to 1h.
+const CHANNEL_ACTIVITY_SEEDS: &[(&str, &str, i64, i64)] = &[
+    ("intake", "director", 13 * 60 + 20, 11 * 60 + 40),
+    ("user-feedback", "feedback", 11 * 60, 9 * 60 + 50),
+    ("general", "director", 9 * 60 + 30, 8 * 60),
+    ("dm-director", "director", 7 * 60 + 10, 6 * 60 + 20),
+    ("merges", "director", 5 * 60 + 40, 4 * 60 + 10),
+    ("general", "director", 2 * 60 + 50, 2 * 60),
+    ("escalations", "director", 40 * 60, 38 * 60),
+];
+
+/// Seeds [`CHANNEL_ACTIVITY_SEEDS`]: each a finished turn that claimed a `done` wake in its
+/// channel, as the runtime records it. Posts no messages, so message ids stay stable.
+fn populate_channel_activity(board: &mut Board, now: DateTime<Utc>) -> Result<()> {
+    for (i, (channel, actor, started_ago_s, ended_ago_s)) in
+        CHANNEL_ACTIVITY_SEEDS.iter().enumerate()
+    {
+        let turn_id = format!("trn_fix_ch_{i}_{channel}");
+        board.start_turn_run(
+            Some(&turn_id),
+            actor,
+            None,
+            "agy",
+            Some("gemini-2.5-pro"),
+            None,
+        )?;
+        board.conn().execute(
+            "UPDATE turn_runs SET exit_code = 0, outcome = 'succeeded' WHERE id = ?1",
+            params![turn_id],
+        )?;
+        set_turn_times(board, now, &turn_id, *started_ago_s, Some(*ended_ago_s))?;
+        let wake = board.enqueue_wake(actor, "user_message", Some(channel), None)?;
+        board.conn().execute(
+            "UPDATE wakes SET status = 'done', claimed_by_turn_id = ?1, created_at = ?2,
+                              processed_at = ?3
+             WHERE id = ?4",
+            params![
+                turn_id,
+                rfc3339_ago(now, *started_ago_s),
+                rfc3339_ago(now, *ended_ago_s),
+                wake.id
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// Seeded, never-finished Director turn that claims simulated repo-channel replies.
 const DIRECTOR_LIVE_TURN_ID: &str = "trn_fix_director_live";
 /// Simulator ticks between claiming a reply wake and posting the fixture reply.
@@ -2849,6 +2903,62 @@ mod tests {
                 .read_messages(None, None, None, 100)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// ADR 029: the showcase seeds finished channel turns that claimed `done` wakes in their
+    /// channels, so the Agents pane has channel rows; no non-Lead wake is left pending.
+    #[test]
+    fn showcase_seeds_claimed_channel_activity() {
+        let fixture =
+            FixtureWorkspace::create_at(FixtureScenario::Showcase, false, fixture_fixed_now())
+                .unwrap();
+        let board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
+        for (i, (channel, actor, started_ago_s, ended_ago_s)) in
+            CHANNEL_ACTIVITY_SEEDS.iter().enumerate()
+        {
+            let turn_id = format!("trn_fix_ch_{i}_{channel}");
+            let turn = board.get_turn_run(&turn_id).unwrap().unwrap();
+            assert_eq!(turn.actor, *actor);
+            assert_eq!(turn.build_id, None);
+            assert_eq!(
+                turn.started_at,
+                rfc3339_ago(fixture_fixed_now(), *started_ago_s)
+            );
+            assert_eq!(
+                turn.ended_at.as_deref(),
+                Some(rfc3339_ago(fixture_fixed_now(), *ended_ago_s).as_str())
+            );
+            let (status, wake_channel): (String, String) = board
+                .conn()
+                .query_row(
+                    "SELECT status, channel_id FROM wakes WHERE claimed_by_turn_id = ?1",
+                    params![turn_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((status.as_str(), wake_channel.as_str()), ("done", *channel));
+        }
+        let since = rfc3339_ago(fixture_fixed_now(), 3600);
+        let turns = board.list_channel_turns(&since, 500).unwrap();
+        let claimed: Vec<_> = turns
+            .iter()
+            .filter(|t| t.turn.id.starts_with("trn_fix_ch_"))
+            .map(|t| t.claimed_channels.clone())
+            .collect();
+        assert_eq!(claimed.len(), CHANNEL_ACTIVITY_SEEDS.len());
+        assert!(
+            board.list_queued_channels().unwrap().is_empty(),
+            "answered non-Lead wakes are settled, so no channel starts QUEUED"
+        );
+        let lead_pending = board
+            .list_pending_wakes(None)
+            .unwrap()
+            .into_iter()
+            .all(|w| w.target.starts_with("lead:"));
+        assert!(
+            lead_pending,
+            "only Lead wakes stay pending (build QUEUED badges)"
         );
     }
 
