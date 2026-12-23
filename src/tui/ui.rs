@@ -74,7 +74,7 @@ pub(super) fn render_with_version(frame: &mut Frame, app: &App, version: &str) -
     render_header(frame, header, app, &mut hits, version);
     match app.active_tab() {
         ScreenTab::Dashboard => render_body(frame, content, app, &mut hits),
-        ScreenTab::Channels => render_channels_screen(frame, content, app, &mut hits),
+        ScreenTab::Channels => render_unified_dashboard(frame, content, app, &mut hits),
         ScreenTab::Tickets => render_tickets_screen(frame, content, app, &mut hits),
     }
     apply_ticket_link_hover(frame, app, &hits);
@@ -198,10 +198,10 @@ const HEADER_PRODUCT: &str = "Autobuild";
 const UPDATE_BADGE_GAP: &str = "  ";
 
 /// The top-right navigation tabs, in order (`1`/`2`/`3` jump to them).
-const HEADER_TABS: [(ScreenTab, &str); 3] = [
+// DESIGN STUB (unified dashboard): the Channels tab is folded into the Dashboard.
+const HEADER_TABS: [(ScreenTab, &str); 2] = [
     (ScreenTab::Dashboard, "Dashboard"),
     (ScreenTab::Tickets, "Tickets"),
-    (ScreenTab::Channels, "Channels"),
 ];
 
 /// Width of the tabs (` Dashboard   Tickets   Channels `), whatever their state: each label
@@ -264,7 +264,10 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
     }
 
     // Top-right navigation tabs: `Dashboard` | `Tickets` | `Channels` (1/2/3 still jump)
-    let active_tab = app.active_tab();
+    let active_tab = match app.active_tab() {
+        ScreenTab::Channels => ScreenTab::Dashboard,
+        t => t,
+    };
     let tab_defs = HEADER_TABS;
 
     let mut right_spans: Vec<Span> = Vec::new();
@@ -364,6 +367,33 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
     }
 
     frame.render_widget(Paragraph::new(Line::from(all_spans)), area);
+}
+
+/// DESIGN STUB (unified dashboard): the Agents pane over the channels UI (sidebar + channel).
+fn render_unified_dashboard(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+    let agents_h = agents_pane_height(app, area);
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(agents_h), Constraint::Min(6)])
+        .split(area);
+    render_builds_gantt(frame, split[0], app, hits);
+    render_channels_screen(frame, split[1], app, hits);
+}
+
+fn agents_pane_height(app: &App, area: Rect) -> u16 {
+    let visible_count = {
+        let rows = app.visible_build_rows();
+        let now = app.now();
+        let bar_cols = gantt_bar_cols(area.width.saturating_sub(2) as usize);
+        let window = app.gantt_window_secs_for(&rows, now, bar_cols);
+        let offset = app.gantt_effective_offset_secs_for(&rows, now, bar_cols);
+        (rows.len() + channel_activity_rows(app, window, offset, now).len()).max(1)
+    };
+    let ideal = (2 + 1 + visible_count) as u16;
+    let max_h = ((area.height as u32 * 50) / 100).max(6) as u16;
+    ideal
+        .clamp(6, max_h)
+        .min(area.height.saturating_sub(8).max(5))
 }
 
 fn render_body(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
@@ -669,7 +699,12 @@ fn gantt_bar_cols(inner_w: usize) -> usize {
 
 fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.builds_pane = Some(area);
-    let focused = !app.tabs_focused && !app.channels_open && app.focus == FocusPane::Builds;
+    let focused = !app.tabs_focused
+        && if app.channels_open {
+            app.channels_focus == ChannelsFocus::Agents
+        } else {
+            app.focus == FocusPane::Builds
+        };
     let rows = app.visible_build_rows();
     let now = app.now();
     // The bar width is fixed by the pane, so the window can fit it before anything is drawn.
@@ -4635,12 +4670,14 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let hints = if app.update_modal.is_some() {
         UPDATE_MODAL_HINTS
     } else if app.tabs_focused {
-        "←/→: switch tab  Tab/Enter: focus pane  1-3: jump  q: quit"
+        "←/→: switch tab  Tab/Enter: focus pane  1-2: jump  q: quit"
+    } else if app.channels_open && app.channels_focus == ChannelsFocus::Agents {
+        "↑/↓: zoom  ←/→: scroll  click: open channel  i: message  Tab: channels  Esc: tabs  q: quit"
     } else if app.is_feed_channel_composer_active() {
         if has_receipt {
-            "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: channels list  Esc: tabs  Ctrl-U: clear"
+            "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: agents  Esc: tabs  Ctrl-U: clear"
         } else {
-            "Enter: send  Shift+Enter: newline  Tab: channels list  Esc: tabs  Ctrl-U: clear"
+            "Enter: send  Shift+Enter: newline  Tab: agents  Esc: tabs  Ctrl-U: clear"
         }
     } else if has_receipt && !app.tickets_open {
         if app.feed_receipt_view {

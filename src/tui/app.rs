@@ -58,6 +58,8 @@ pub enum FocusPane {
 pub enum ChannelsFocus {
     List,
     View,
+    /// DESIGN STUB (unified dashboard): the Agents pane above the channels UI.
+    Agents,
 }
 
 /// The most time one Gantt column covers in the `Auto` window (see
@@ -658,8 +660,10 @@ impl App {
             director_chat_scroll: 0,
             director_chat_max_scroll: 0,
             director_chat_follow_bottom: true,
-            channels_open: false,
-            channels_focus: ChannelsFocus::List,
+            // DESIGN STUB (unified dashboard): the channels UI is always open under the Agents
+            // pane, with #general selected and the Agents pane focused.
+            channels_open: true,
+            channels_focus: ChannelsFocus::Agents,
             selected_feed: FeedLoadTarget::Channel("general".to_string()),
             pinned_agent_turn: None,
             feed_scroll: 0,
@@ -1767,6 +1771,12 @@ impl App {
     }
 
     pub(super) fn switch_tab(&mut self, tab: ScreenTab) -> AppAction {
+        // DESIGN STUB (unified dashboard): the Dashboard *is* the channels UI now.
+        let tab = if tab == ScreenTab::Dashboard {
+            ScreenTab::Channels
+        } else {
+            tab
+        };
         if tab != self.active_tab() {
             self.bump_view_epoch();
         }
@@ -1791,6 +1801,7 @@ impl App {
                 self.hovered_ticket_link = None;
                 if !self.channels_open {
                     self.open_channels_list();
+                    self.channels_focus = ChannelsFocus::Agents;
                     AppAction::SelectionChanged
                 } else {
                     AppAction::None
@@ -1825,6 +1836,53 @@ impl App {
         self.feed_receipt_view = false;
         self.channels_focus = ChannelsFocus::List;
         self.reconcile_selected_build();
+    }
+
+    /// DESIGN STUB (unified dashboard): keys while the Agents pane has focus.
+    fn handle_agents_pane_key(&mut self, key: KeyEvent) -> AppAction {
+        if !key.modifiers.is_empty() && key.code != KeyCode::BackTab {
+            return AppAction::None;
+        }
+        match key.code {
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                AppAction::Quit
+            }
+            KeyCode::Esc => {
+                self.tabs_focused = true;
+                AppAction::None
+            }
+            KeyCode::Char('2') => self.switch_tab(ScreenTab::Tickets),
+            KeyCode::Tab => {
+                self.channels_focus = ChannelsFocus::List;
+                AppAction::None
+            }
+            KeyCode::BackTab | KeyCode::Char('i') | KeyCode::Char('/') => {
+                self.feed_receipt_view = false;
+                self.channels_focus = ChannelsFocus::View;
+                self.status_notice = None;
+                AppAction::None
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('[') => {
+                self.zoom_gantt(true);
+                AppAction::None
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char(']') => {
+                self.zoom_gantt(false);
+                AppAction::None
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.scroll_gantt_left();
+                AppAction::None
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.scroll_gantt_right();
+                AppAction::None
+            }
+            KeyCode::PageDown => self.move_down_main(8),
+            KeyCode::PageUp => self.move_up_main(8),
+            _ => AppAction::None,
+        }
     }
 
     /// DESIGN STUB (agents pane): one zoom step of the Gantt window.
@@ -2108,6 +2166,9 @@ impl App {
             self.toggle_feed_receipt_view();
             return AppAction::None;
         }
+        if self.channels_focus == ChannelsFocus::Agents {
+            return self.handle_agents_pane_key(key);
+        }
         if self.is_feed_channel_composer_active() {
             return self.handle_feed_channel_input_key(key);
         }
@@ -2174,10 +2235,17 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Tab | KeyCode::BackTab => {
+            KeyCode::Tab => {
                 self.channels_focus = match self.channels_focus {
                     ChannelsFocus::List => ChannelsFocus::View,
-                    ChannelsFocus::View => ChannelsFocus::List,
+                    ChannelsFocus::View | ChannelsFocus::Agents => ChannelsFocus::Agents,
+                };
+                AppAction::None
+            }
+            KeyCode::BackTab => {
+                self.channels_focus = match self.channels_focus {
+                    ChannelsFocus::List => ChannelsFocus::Agents,
+                    ChannelsFocus::View | ChannelsFocus::Agents => ChannelsFocus::List,
                 };
                 AppAction::None
             }
@@ -2195,6 +2263,7 @@ impl App {
                     self.scroll_feed_view_down(1);
                     AppAction::None
                 }
+                ChannelsFocus::Agents => AppAction::None,
             },
             KeyCode::Up | KeyCode::Char('k') => match self.channels_focus {
                 ChannelsFocus::List => {
@@ -2210,6 +2279,7 @@ impl App {
                     self.scroll_feed_view_up(1);
                     AppAction::None
                 }
+                ChannelsFocus::Agents => AppAction::None,
             },
             KeyCode::PageDown => {
                 if self.channels_focus == ChannelsFocus::View {
@@ -2228,7 +2298,12 @@ impl App {
     }
 
     fn handle_feed_channel_input_key(&mut self, key: KeyEvent) -> AppAction {
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+        // DESIGN STUB (unified dashboard): Tab cycles Agents → list → channel → Agents.
+        if key.code == KeyCode::Tab {
+            self.channels_focus = ChannelsFocus::Agents;
+            return AppAction::None;
+        }
+        if key.code == KeyCode::BackTab {
             self.channels_focus = ChannelsFocus::List;
             return AppAction::None;
         }
@@ -2895,8 +2970,14 @@ impl App {
             return self.handle_tickets_mouse(mouse, pos, hits);
         }
 
-        if self.channels_open {
+        // DESIGN STUB (unified dashboard): the Agents pane above the channels UI keeps the
+        // Dashboard's mouse handling; everything else is the channels UI.
+        let in_agents = hits.builds_pane.is_some_and(|r| r.contains(pos));
+        if self.channels_open && !in_agents {
             return self.handle_channels_mouse(mouse, pos, hits);
+        }
+        if self.channels_open && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.channels_focus = ChannelsFocus::Agents;
         }
 
         match mouse.kind {
