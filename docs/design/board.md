@@ -30,7 +30,7 @@ Build worktrees live outside the checkout, under `<XDG_STATE_HOME or ~/.local/st
 ## 2. Core Data Model (SQLite Schema)
 
 ### `channels`
-Named append-only message streams. Repo-wide channels (`general`, `intake`, `merges`, `escalations`) are seeded on `ab init`; each build creates `build-<slug>`; declarative custom channels (`[channels.<name>]`, [ADR 024](../decisions/024-custom-channels-roles-and-schedules.md)) are synced as `kind = 'custom'` and preserved as read-only history if later removed or disabled in config. Direct messages (`dm-<peer>`, ADR 025) are created on demand by the user as `kind = 'dm'`.
+Named append-only message streams. Repo-wide channels (`general`, `intake`, `merges`, `escalations`) are seeded on `ab init`; each build creates a channel named by its slug (`<slug>`; builds before [ADR 028](../decisions/028-build-channels-named-by-slug.md) kept `build-<slug>`), linked by `build_id` rather than by name; declarative custom channels (`[channels.<name>]`, [ADR 024](../decisions/024-custom-channels-roles-and-schedules.md)) are synced as `kind = 'custom'` and preserved as read-only history if later removed or disabled in config. Direct messages (`dm-<peer>`, ADR 025) are created on demand by the user as `kind = 'dm'`.
 - `id TEXT PRIMARY KEY` (e.g., `general`, `merges`, `user-feedback`, `build-sqlite-board`)
 - `kind TEXT NOT NULL` (`repo` | `build` | `custom` | `dm`; migrated online in `migrate_inner` after dropping event triggers and before recreating them)
 - `peer TEXT` (`kind = 'dm'` only: the one actor the user talks to, `director`, a reactive custom role, `lead:<slug>` or a chat agent `<runner>-<n>`; [ADR 025](../decisions/025-direct-messages.md), [ADR 027](../decisions/027-agent-chats.md))
