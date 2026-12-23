@@ -2840,7 +2840,7 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         ]));
     }
 
-    // DIRECT section (ADR 025): one `@<peer>` row per visible DM, then `+ New message`.
+    // DIRECT section (ADR 025): one `@<peer>` row per visible DM, then `+ New`.
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         " DIRECT",
@@ -2906,7 +2906,7 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
     }
     let new_dm_line = lines.len();
     {
-        let label = "+ New message";
+        let label = "+ New";
         let key = "^N ";
         let pad_len = inner_w.saturating_sub(2 + label.chars().count() + key.chars().count());
         lines.push(Line::from(vec![
@@ -3072,7 +3072,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     format!("{}{suffix}", truncate_display_width(&prefix, prefix_budget))
                 }
             } else if let Some(peer) = app.selected_dm_peer() {
-                format!("@{peer} · direct message")
+                format!("@{peer}")
             } else {
                 format!("#{cid}")
             };
