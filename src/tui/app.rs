@@ -429,6 +429,9 @@ pub struct App {
     pub builds: Vec<Build>,
     pub build_turn_runs: BTreeMap<String, Vec<TurnRun>>,
     pub queued_build_ids: HashSet<String>,
+    /// DESIGN STUB (agents pane): see [`TuiDataSnapshot::channel_turns`].
+    pub channel_turns: BTreeMap<String, Vec<TurnRun>>,
+    pub queued_channels: HashSet<String>,
     pub tickets: Vec<Ticket>,
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
@@ -610,6 +613,8 @@ impl App {
             builds: Vec::new(),
             build_turn_runs: BTreeMap::new(),
             queued_build_ids: HashSet::new(),
+            channel_turns: BTreeMap::new(),
+            queued_channels: HashSet::new(),
             tickets: Vec::new(),
             channels: Vec::new(),
             active_turn_runs: Vec::new(),
@@ -755,6 +760,8 @@ impl App {
         self.builds = snap.builds;
         self.build_turn_runs = snap.build_turn_runs;
         self.queued_build_ids = snap.queued_build_ids;
+        self.channel_turns = snap.channel_turns;
+        self.queued_channels = snap.queued_channels;
         self.tickets = snap.tickets;
         self.channels = snap.channels;
         self.active_turn_runs = snap.active_turn_runs;
@@ -4225,6 +4232,8 @@ mod tests {
             builds,
             build_turn_runs: BTreeMap::new(),
             queued_build_ids: HashSet::new(),
+            channel_turns: BTreeMap::new(),
+            queued_channels: HashSet::new(),
             tickets: Vec::new(),
             channels,
             active_turn_runs: Vec::new(),

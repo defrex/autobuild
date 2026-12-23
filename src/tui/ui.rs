@@ -367,7 +367,15 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
 }
 
 fn render_body(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    let visible_count = app.visible_build_rows().len().max(1);
+    let visible_count = {
+        // DESIGN STUB (agents pane): channel rows share the pane with ticket rows.
+        let rows = app.visible_build_rows();
+        let now = app.now();
+        let bar_cols = gantt_bar_cols(area.width.saturating_sub(2) as usize);
+        let window = app.gantt_window_secs_for(&rows, now, bar_cols);
+        let offset = app.gantt_effective_offset_secs_for(&rows, now, bar_cols);
+        (rows.len() + channel_activity_rows(app, window, offset, now).len()).max(1)
+    };
     // borders (2) + ruler (1) + builds
     let ideal_builds_h = (2 + 1 + visible_count) as u16;
     let pct = if area.width >= SIDE_BY_SIDE_MIN_WIDTH {
@@ -680,8 +688,8 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 
     let count_plain =
         format!("{active_tickets} active · {queued_tickets} queued · {triage_tickets} triage");
-    let mut block = pane_block("Builds".to_string(), focused);
-    if (area.width as usize) >= "Builds".len() + count_plain.chars().count() + 8 {
+    let mut block = pane_block("Agents".to_string(), focused);
+    if (area.width as usize) >= "Agents".len() + count_plain.chars().count() + 8 {
         let count_line = Line::from(vec![
             Span::raw(" "),
             Span::styled(
@@ -751,7 +759,23 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         status_w,
     ));
 
-    let max_build_rows = (inner.height as usize).saturating_sub(1).max(1);
+    // DESIGN STUB (agents pane): non-build channel rows above the ticket rows, shown only while
+    // an agent runs or is queued in them, or when one ran within the displayed window.
+    let channel_rows = channel_activity_rows(app, window_secs, offset_secs, now);
+    let available = (inner.height as usize).saturating_sub(1).max(1);
+    let shown_channels = channel_rows.len().min(available.saturating_sub(1));
+    for row in channel_rows.iter().take(shown_channels) {
+        lines.push(build_channel_gantt_row(
+            row,
+            slug_w,
+            status_w,
+            bar_w,
+            window_secs,
+            offset_secs,
+            now,
+        ));
+    }
+    let max_build_rows = available.saturating_sub(shown_channels).max(1);
 
     let mut builds_below = 0usize;
     if rows.is_empty() {
@@ -776,7 +800,7 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             .take(max_build_rows)
             .enumerate()
         {
-            let screen_y = inner.y + 1 + offset as u16;
+            let screen_y = inner.y + 1 + (shown_channels + offset) as u16;
             hits.build_rows.push((screen_y, row.build.slug.clone()));
             let is_selected = scroll_start + offset == sel_idx;
             let is_hovered = !app.channels_open
@@ -848,7 +872,7 @@ fn build_ruler_line(
     } else {
         "STATUS"
     };
-    let mut header = format!("  {:<slug_w$} {:<status_w$} ", "BUILD", status_head);
+    let mut header = format!("  {:<slug_w$} {:<status_w$} ", "CHANNEL", status_head);
     let cur_len = header.chars().count();
     if cur_len < prefix_w {
         header.push_str(&" ".repeat(prefix_w - cur_len));
@@ -1371,6 +1395,218 @@ fn render_gantt_bar_spans(
     }
 
     spans
+}
+
+/// DESIGN STUB (agents pane): one non-build channel row.
+struct ChannelActivityRow<'a> {
+    label: String,
+    turns: &'a [TurnRun],
+    running_actor: Option<String>,
+    queued: bool,
+}
+
+/// Repo and custom channels, then chats, that have a running or queued agent or a turn
+/// overlapping the displayed window `[now - offset - window, now - offset]`.
+fn channel_activity_rows<'a>(
+    app: &'a App,
+    window_secs: i64,
+    offset_secs: i64,
+    now: DateTime<Utc>,
+) -> Vec<ChannelActivityRow<'a>> {
+    let right = now - chrono::Duration::seconds(offset_secs);
+    let left = right - chrono::Duration::seconds(window_secs);
+    let mut chans: Vec<&crate::tui::data::TuiChannelSummary> = app
+        .channels
+        .iter()
+        .filter(|c| c.kind == "repo" || c.kind == "custom")
+        .collect();
+    chans.extend(app.visible_dms());
+    chans
+        .into_iter()
+        .filter_map(|c| {
+            let turns = app
+                .channel_turns
+                .get(&c.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let running_actor = turns
+                .iter()
+                .rev()
+                .find(|t| t.ended_at.is_none())
+                .map(|t| t.actor.clone());
+            let queued = app.queued_channels.contains(&c.id);
+            let in_window = turns.iter().any(|t| {
+                let start = parse_rfc3339_utc(&t.started_at).unwrap_or(now);
+                let end = t
+                    .ended_at
+                    .as_deref()
+                    .and_then(parse_rfc3339_utc)
+                    .unwrap_or(now);
+                start <= right && end >= left
+            });
+            (running_actor.is_some() || queued || in_window).then(|| ChannelActivityRow {
+                label: match c.peer.as_deref() {
+                    Some(peer) if c.kind == "dm" => format!("@{peer}"),
+                    _ => format!("#{}", c.id),
+                },
+                turns,
+                running_actor,
+                queued,
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_channel_gantt_row(
+    row: &ChannelActivityRow<'_>,
+    slug_w: usize,
+    status_w: usize,
+    bar_w: usize,
+    window_secs: i64,
+    offset_secs: i64,
+    now: DateTime<Utc>,
+) -> Line<'static> {
+    let label = truncate_ellipsis(&row.label, slug_w);
+    let pad = " ".repeat(slug_w.saturating_sub(display_width(&label)));
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled(label, Style::default().fg(Color::White)),
+        Span::raw(pad),
+        Span::raw(" "),
+    ];
+    let lead = GanttPhase::Lead;
+    if let Some(actor) = &row.running_actor {
+        if status_w < 2 {
+            spans.push(Span::styled("●", Style::default().fg(lead.color())));
+        } else {
+            let text_w = status_w.saturating_sub(2);
+            spans.push(Span::styled("● ", Style::default().fg(lead.color())));
+            spans.push(Span::styled(
+                format!("{:<text_w$}", truncate_ellipsis(actor, text_w)),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    } else {
+        let (text, style) = if row.queued {
+            (
+                "QUEUED",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            ("idle", Style::default().fg(Color::DarkGray))
+        };
+        let text = if status_w < 2 { "●" } else { text };
+        spans.push(Span::styled(
+            format!(
+                "{:<w$}",
+                truncate_ellipsis(text, status_w.max(1)),
+                w = status_w.max(1)
+            ),
+            style,
+        ));
+    }
+    spans.push(Span::raw(" "));
+
+    if bar_w == 0 {
+        return Line::from(spans);
+    }
+    let w = bar_w as i128;
+    let axis = GanttAxis::new(now, window_secs, offset_secs, bar_w);
+    let grid_cols = if bar_w >= 36 {
+        [Some(bar_w / 3), Some((bar_w * 2) / 3)]
+    } else {
+        [None, None]
+    };
+    let grid_fg = Color::Rgb(46, 50, 62);
+    let mut cells: Vec<GanttCell> = (0..bar_w)
+        .map(|col| GanttCell {
+            ch: if grid_cols.contains(&Some(col)) {
+                '┆'
+            } else {
+                ' '
+            },
+            fg: grid_fg,
+            bg: None,
+        })
+        .collect();
+    let mut cards: Vec<(usize, usize, bool, String)> = Vec::new();
+    for t in row.turns {
+        let Some(t_start) = parse_rfc3339_utc(&t.started_at) else {
+            continue;
+        };
+        let s = axis.col(t_start);
+        let e = t
+            .ended_at
+            .as_deref()
+            .and_then(parse_rfc3339_utc)
+            .map_or(axis.live_end(), |dt| axis.col(dt))
+            .max(s + 1);
+        if e <= 0 || s >= w {
+            continue;
+        }
+        cards.push((
+            s.clamp(0, w - 1) as usize,
+            e.clamp(0, w) as usize,
+            s < 0,
+            t.actor.clone(),
+        ));
+    }
+    let (color, tint) = (lead.color(), lead.dark_tint());
+    for (c0, c1, clipped, _) in &cards {
+        for cell in cells.iter_mut().take(*c1).skip(*c0) {
+            cell.ch = ' ';
+            cell.fg = color;
+            cell.bg = Some(tint);
+        }
+        if !clipped {
+            cells[*c0].ch = '▎';
+        }
+    }
+    for (c0, c1, clipped, actor) in &cards {
+        let start = if *clipped { c0 + 2 } else { c0 + 1 };
+        let budget = c1.saturating_sub(start).saturating_sub(1);
+        let word = if actor.chars().count() <= budget {
+            actor.clone()
+        } else if budget >= 3 {
+            actor.chars().take(3).collect()
+        } else {
+            continue;
+        };
+        for (i, ch) in word.chars().enumerate() {
+            if start + i < *c1 {
+                cells[start + i].ch = ch;
+            }
+        }
+    }
+    let mut cur_text = String::new();
+    let mut cur_key: Option<(Color, Option<Color>)> = None;
+    for cell in cells {
+        let key = (cell.fg, cell.bg);
+        if cur_key != Some(key) {
+            if let Some((fg, bg)) = cur_key {
+                let mut st = Style::default().fg(fg);
+                if let Some(bg) = bg {
+                    st = st.bg(bg);
+                }
+                spans.push(Span::styled(std::mem::take(&mut cur_text), st));
+            }
+            cur_key = Some(key);
+        }
+        cur_text.push(cell.ch);
+    }
+    if let Some((fg, bg)) = cur_key {
+        let mut st = Style::default().fg(fg);
+        if let Some(bg) = bg {
+            st = st.bg(bg);
+        }
+        spans.push(Span::styled(cur_text, st));
+    }
+    Line::from(spans)
 }
 
 fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {

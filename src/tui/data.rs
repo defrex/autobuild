@@ -69,6 +69,10 @@ pub struct TuiDataSnapshot {
     pub build_turn_runs: BTreeMap<String, Vec<TurnRun>>,
     /// Build IDs that currently have a queued specialist job or pending wake waiting for a turn slot.
     pub queued_build_ids: HashSet<String>,
+    /// DESIGN STUB (agents pane): non-build turns per channel they worked in (chronological),
+    /// and channels with a pending non-Lead wake.
+    pub channel_turns: BTreeMap<String, Vec<TurnRun>>,
+    pub queued_channels: HashSet<String>,
     pub tickets: Vec<Ticket>,
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
@@ -332,7 +336,11 @@ impl TuiDataLoader {
         let recent_turns = board.list_turn_runs(None, MAX_GANTT_TURN_RUNS)?;
         let mut latest_director_turn_at: Option<String> = None;
         let mut build_turn_runs: BTreeMap<String, Vec<TurnRun>> = BTreeMap::new();
+        let mut loose_turns: Vec<TurnRun> = Vec::new();
         for turn in recent_turns.into_iter().rev() {
+            if turn.build_id.is_none() {
+                loose_turns.push(turn.clone());
+            }
             if turn.actor == "director" {
                 let ts = turn.ended_at.as_ref().unwrap_or(&turn.started_at);
                 if latest_director_turn_at
@@ -404,6 +412,16 @@ impl TuiDataLoader {
             .iter()
             .map(|b| (b.slug.as_str(), b.id.as_str()))
             .collect();
+        let mut queued_channels: HashSet<String> = HashSet::new();
+        for wake in &pending_wakes {
+            if !wake.target.starts_with("lead:")
+                && let Some(ch) = &wake.channel_id
+                && !ch.starts_with("build-")
+            {
+                queued_channels.insert(ch.clone());
+            }
+        }
+        let channel_turns = channel_turn_map(&board, &channels, &self.channel_config, loose_turns)?;
         for wake in &pending_wakes {
             // Only Lead wakes queue a build; `external:<name>` (ADR 019) and others never do.
             if let Some(slug) = wake.target.strip_prefix("lead:")
@@ -558,6 +576,8 @@ impl TuiDataLoader {
             builds,
             build_turn_runs,
             queued_build_ids,
+            channel_turns,
+            queued_channels,
             tickets,
             channels,
             active_turn_runs,
@@ -787,6 +807,61 @@ pub(crate) fn open_dm(repo_root: &Path, peer: &str) -> Result<String> {
 
 /// Enabled reactive custom roles as `(name, description)`, in name order: the DM-able roles of
 /// the New chat picker (ADR 025 §2).
+/// DESIGN STUB (agents pane): attributes each non-build turn to the channels of the wakes it
+/// claimed, falling back to its home channel (`director` → `#general`, a reactive role → the
+/// channels it responds to, a chat peer → its chat).
+fn channel_turn_map(
+    board: &Board,
+    channels: &[TuiChannelSummary],
+    channel_config: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,
+    turns: Vec<TurnRun>,
+) -> Result<BTreeMap<String, Vec<TurnRun>>> {
+    let mut out: BTreeMap<String, Vec<TurnRun>> = BTreeMap::new();
+    let Some(oldest) = turns.iter().map(|t| t.started_at.clone()).min() else {
+        return Ok(out);
+    };
+    let mut claimed: std::collections::HashMap<String, Vec<String>> = Default::default();
+    {
+        let mut stmt = board.conn().prepare(
+            "SELECT DISTINCT w.claimed_by_turn_id, w.channel_id FROM wakes w
+             JOIN turn_runs t ON t.id = w.claimed_by_turn_id
+             WHERE w.channel_id IS NOT NULL AND t.build_id IS NULL AND t.started_at >= ?1",
+        )?;
+        let rows = stmt.query_map([&oldest], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (tid, ch) = row?;
+            claimed.entry(tid).or_default().push(ch);
+        }
+    }
+    for turn in turns {
+        let mut chans = claimed.remove(&turn.id).unwrap_or_default();
+        if chans.is_empty() {
+            if turn.actor == "director" {
+                chans.push("general".into());
+            }
+            for (name, c) in channel_config {
+                if c.responder.as_deref() == Some(turn.actor.as_str()) {
+                    chans.push(name.clone());
+                }
+            }
+            // A chat peer's home is its chat, unless it already has one (the Director).
+            if chans.is_empty() {
+                for c in channels {
+                    if c.kind == "dm" && c.peer.as_deref() == Some(turn.actor.as_str()) {
+                        chans.push(c.id.clone());
+                    }
+                }
+            }
+        }
+        for ch in chans {
+            out.entry(ch).or_default().push(turn.clone());
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn dm_reactive_roles(config: &crate::config::Config) -> Vec<(String, String)> {
     config
         .enabled_reactive_names()

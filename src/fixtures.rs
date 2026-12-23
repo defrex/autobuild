@@ -1443,6 +1443,7 @@ fn populate_showcase(
 
     populate_custom_reactive_role(repo_root, board, now)?;
     populate_dm_director(board)?;
+    populate_channel_activity(board, now)?;
 
     // Every channel starts with its inline reply indicator quiet (must run after all seed posts).
     complete_unanswered_reply_wakes(board)?;
@@ -2436,6 +2437,85 @@ fn populate_custom_reactive_role(
 
 /// A short, already answered DM with the Director (ADR 025), so the showcase's `CHATS` section
 /// has a row.
+/// DESIGN STUB (agents pane): finished non-build turns spread over repo channels, a custom
+/// channel and a chat, each claiming a `done` wake in its channel, so channel rows have history.
+/// `#escalations` only has a turn 40 minutes ago: hidden at the default window, shown when
+/// zoomed out.
+fn populate_channel_activity(board: &mut Board, now: DateTime<Utc>) -> Result<()> {
+    let seeds: [(&str, &str, &str, i64, i64); 7] = [
+        (
+            "trn_fix_ch_intake",
+            "director",
+            "intake",
+            13 * 60 + 20,
+            11 * 60 + 40,
+        ),
+        (
+            "trn_fix_ch_feedback",
+            "feedback",
+            "user-feedback",
+            11 * 60,
+            9 * 60 + 50,
+        ),
+        (
+            "trn_fix_ch_general1",
+            "director",
+            "general",
+            9 * 60 + 30,
+            8 * 60,
+        ),
+        (
+            "trn_fix_ch_dm",
+            "director",
+            "dm-director",
+            7 * 60 + 10,
+            6 * 60 + 20,
+        ),
+        (
+            "trn_fix_ch_merges",
+            "director",
+            "merges",
+            5 * 60 + 40,
+            4 * 60 + 10,
+        ),
+        (
+            "trn_fix_ch_general2",
+            "director",
+            "general",
+            2 * 60 + 50,
+            2 * 60,
+        ),
+        (
+            "trn_fix_ch_esc",
+            "director",
+            "escalations",
+            40 * 60,
+            38 * 60,
+        ),
+    ];
+    for (tid, actor, channel, started_ago, ended_ago) in seeds {
+        let (runner, model) = if actor == "director" {
+            ("agy", "gemini-4-neon-high")
+        } else {
+            ("claude", "claude-opus-5-5")
+        };
+        board.start_turn_run(Some(tid), actor, None, runner, Some(model), None)?;
+        set_turn_times(board, now, tid, started_ago, Some(ended_ago))?;
+        board.conn().execute(
+            "INSERT INTO wakes (target, reason, channel_id, status, created_at, processed_at, claimed_by_turn_id)
+             VALUES (?1, 'user_message', ?2, 'done', ?3, ?4, ?5)",
+            params![
+                actor,
+                channel,
+                rfc3339_ago(now, started_ago + 5),
+                rfc3339_ago(now, ended_ago),
+                tid
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn populate_dm_director(board: &mut Board) -> Result<()> {
     let id = board.ensure_dm_channel("director")?;
     board.post_message(
