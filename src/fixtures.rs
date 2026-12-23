@@ -212,6 +212,11 @@ base_branch = "main-v2"
 [director]
 mode = "reactive"
 runner = "agy"
+model = "gemini-4-neon-high"
+
+[director.fallback]
+runner = "claude"
+model = "claude-opus-5-5"
 
 [runtime]
 max_concurrent_turns = 8
@@ -230,9 +235,11 @@ commands = [
 
 [roles.default]
 runner = "agy"
+model = "gemini-4-neon-high"
 
 [roles.plan-reviewer]
 runner = "codex"
+model = "gpt-6.1-sol"
 
 [roles.code-reviewer]
 runner = "codex"

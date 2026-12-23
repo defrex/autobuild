@@ -41,6 +41,8 @@ pub struct TuiChannelSummary {
     pub pinned_summary: Option<String>,
     /// The DM peer for `kind = "dm"` (ADR 025), read from `channels.peer`.
     pub peer: Option<String>,
+    /// When the user archived this DM (ADR 027 §4); archived chats are hidden from `CHATS`.
+    pub archived_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +76,10 @@ pub struct TuiDataSnapshot {
     pub active_turn_runs: Vec<TurnRun>,
     /// Enabled reactive custom roles `(name, description)` the user can DM (ADR 025 §2).
     pub dm_reactive_roles: Vec<(String, String)>,
+    /// Chat harnesses the user can start a chat agent on (ADR 027 §2).
+    pub dm_harnesses: Vec<DmHarness>,
+    /// Every chat agent `peer -> (runner, model)`, archived or not (ADR 027).
+    pub chat_agents: BTreeMap<String, (String, Option<String>)>,
 
     // Always-available Director Briefing & `#general` conversation for Build mode
     pub director_briefing: Option<String>,
@@ -146,6 +152,10 @@ pub struct TuiDataLoader {
     db_path: PathBuf,
     channel_config: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
     dm_reactive_roles: Vec<(String, String)>,
+    dm_harnesses: Vec<DmHarness>,
+    /// Which chat harnesses are offered: all built-ins (deterministic headless and test
+    /// renders) or those found on a `PATH` captured once at live startup (ADR 027 §2).
+    harness_probe: HarnessProbe,
     last_snapshot: Option<BoardChangeSnapshot>,
     last_feed_target: Option<FeedLoadTarget>,
     tailed_turn: Option<TurnRun>,
@@ -176,6 +186,8 @@ impl TuiDataLoader {
             db_path,
             channel_config: Default::default(),
             dm_reactive_roles: Vec::new(),
+            dm_harnesses: Vec::new(),
+            harness_probe: HarnessProbe::AllBuiltIn,
             last_snapshot: None,
             last_feed_target: None,
             tailed_turn: None,
@@ -304,12 +316,30 @@ impl TuiDataLoader {
         open_dm(&self.repo_root, peer)
     }
 
+    /// Starts a chat agent (`ab dm new` semantics, ADR 027) and returns `(peer, channel id)`.
+    /// Record mode only, like [`Self::open_dm`].
+    pub fn new_chat(&self, runner: &str, model: Option<&str>) -> Result<(String, String)> {
+        new_chat(&self.repo_root, runner, model)
+    }
+
+    /// Archives the chat with `peer` (`ab dm archive` semantics). Record mode only.
+    pub fn archive_dm(&self, peer: &str) -> Result<String> {
+        archive_dm(&self.repo_root, peer)
+    }
+
+    /// Sets how chat harnesses are discovered. Only the live loop probes `PATH` (once, at
+    /// startup); headless renders, record mode and tests keep [`HarnessProbe::AllBuiltIn`].
+    pub fn set_harness_probe(&mut self, probe: HarnessProbe) {
+        self.harness_probe = probe;
+    }
+
     pub fn load_full(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiDataSnapshot> {
         let config = crate::config::Config::load(&self.repo_root)?;
         let mut board = Board::open_and_init(&self.db_path)?;
         board.ensure_custom_channels(&config.channels)?;
         self.channel_config = active_channel_config(&config);
         self.dm_reactive_roles = dm_reactive_roles(&config);
+        self.dm_harnesses = dm_harnesses(&config, &self.harness_probe);
         drop(board);
         let board = Board::open(&self.db_path)?;
         let snapshot_token = board.change_snapshot("user")?;
@@ -365,7 +395,13 @@ impl TuiDataLoader {
                 build_id: ch.build_id,
                 pinned_summary: ch.pinned_summary,
                 peer: ch.peer,
+                archived_at: ch.archived_at,
             })
+            .collect();
+        let chat_agents: BTreeMap<String, (String, Option<String>)> = board
+            .list_chat_agents()?
+            .into_iter()
+            .map(|a| (a.peer, (a.runner, a.model)))
             .collect();
 
         let active_turn_runs = board.list_active_turn_runs()?;
@@ -581,6 +617,8 @@ impl TuiDataLoader {
             loaded_channel_reply_state,
             channel_config: self.channel_config.clone(),
             dm_reactive_roles: self.dm_reactive_roles.clone(),
+            dm_harnesses: self.dm_harnesses.clone(),
+            chat_agents,
             loaded_agent_turn: self.tailed_turn.clone().or(target_agent_turn),
             loaded_agent_events: self.live_events.iter().cloned().collect(),
             loaded_agent_raw_lines: self.raw_lines.clone(),
@@ -597,7 +635,8 @@ impl TuiDataLoader {
 
         let config = crate::config::Config::load(&self.repo_root)?;
         let config_changed = active_channel_config(&config) != self.channel_config
-            || dm_reactive_roles(&config) != self.dm_reactive_roles;
+            || dm_reactive_roles(&config) != self.dm_reactive_roles
+            || dm_harnesses(&config, &self.harness_probe) != self.dm_harnesses;
         let target_changed = self.last_feed_target.as_ref() != feed_target || config_changed;
         let board_changed = self.last_snapshot.as_ref() != Some(&curr_snapshot);
         // Checked before the transcript tail, so a streaming `@agent` never masks a supervisor
@@ -783,6 +822,102 @@ pub(crate) struct ReplyResponder {
 pub(crate) fn open_dm(repo_root: &Path, peer: &str) -> Result<String> {
     let svc = Service::for_repo(repo_root.to_path_buf(), "user".to_string(), None)?;
     Ok(svc.dm_open(peer)?.id)
+}
+
+/// `Service::dm_new` as `user`: starts a chat agent and returns `(peer, channel id)` (ADR 027).
+pub(crate) fn new_chat(
+    repo_root: &Path,
+    runner: &str,
+    model: Option<&str>,
+) -> Result<(String, String)> {
+    let svc = Service::for_repo(repo_root.to_path_buf(), "user".to_string(), None)?;
+    let (agent, channel) = svc.dm_new(runner, model)?;
+    Ok((agent.peer, channel.id))
+}
+
+/// `Service::dm_archive` as `user`; returns the archived channel id (ADR 027 §4).
+pub(crate) fn archive_dm(repo_root: &Path, peer: &str) -> Result<String> {
+    let svc = Service::for_repo(repo_root.to_path_buf(), "user".to_string(), None)?;
+    Ok(svc.dm_archive(peer)?.channel.id)
+}
+
+/// How Mission Control discovers chat harnesses (ADR 027 §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessProbe {
+    /// Every built-in harness, regardless of `PATH` (deterministic renders and tests).
+    AllBuiltIn,
+    /// Harnesses whose CLI is on this `PATH`, captured once at live startup.
+    Path(Option<std::ffi::OsString>),
+}
+
+/// One harness the user can start a chat agent on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmHarness {
+    /// Runner name (`claude`, `codex`, `agy`).
+    pub runner: String,
+    /// Product name (`Claude Code`, `Codex`, `Antigravity`).
+    pub label: String,
+    /// Models this config already pairs with the runner: `(model, used by …)`.
+    pub models: Vec<(String, String)>,
+}
+
+/// Built-in harnesses offered by `probe`, each with the models the config pairs with it
+/// (ADR 027 §2): `[director]`, `[director.fallback]` and every `[roles.*]`, where a role's runner
+/// inherits `[roles.default].runner` but its model is only its own (never `[roles.default]`'s,
+/// which may belong to another runner).
+pub(crate) fn dm_harnesses(config: &crate::config::Config, probe: &HarnessProbe) -> Vec<DmHarness> {
+    let mut uses: Vec<(String, String, String)> = Vec::new();
+    let mut add = |runner: &str, model: Option<&String>, at: String| {
+        if let Some(m) = model.map(|m| m.trim()).filter(|m| !m.is_empty()) {
+            uses.push((runner.to_string(), m.to_string(), at));
+        }
+    };
+    add(
+        &config.director.runner,
+        config.director.model.as_ref(),
+        "director".into(),
+    );
+    if let Some(f) = &config.director.fallback {
+        add(&f.runner, f.model.as_ref(), "director.fallback".into());
+    }
+    let default_runner = config
+        .roles
+        .get("default")
+        .and_then(|r| r.runner.clone())
+        .unwrap_or_else(|| "claude".into());
+    for (name, role) in &config.roles {
+        let runner = role.runner.as_deref().unwrap_or(&default_runner);
+        add(runner, role.model.as_ref(), format!("roles.{name}"));
+    }
+    crate::board::chat_agents::CHAT_HARNESSES
+        .iter()
+        .filter(|(runner, _)| match probe {
+            HarnessProbe::AllBuiltIn => true,
+            HarnessProbe::Path(path) => {
+                crate::doctor::runners::find_on_path(runner, path.as_deref()).is_some()
+            }
+        })
+        .map(|(runner, label)| {
+            let mut models: Vec<(String, String)> = Vec::new();
+            for (r, m, at) in &uses {
+                if r != runner {
+                    continue;
+                }
+                match models.iter_mut().find(|(mm, _)| mm == m) {
+                    Some((_, w)) => {
+                        w.push_str(", ");
+                        w.push_str(at);
+                    }
+                    None => models.push((m.clone(), at.clone())),
+                }
+            }
+            DmHarness {
+                runner: (*runner).into(),
+                label: (*label).into(),
+                models,
+            }
+        })
+        .collect()
 }
 
 /// Enabled reactive custom roles as `(name, description)`, in name order: the DM-able roles of

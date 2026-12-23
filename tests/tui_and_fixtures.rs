@@ -506,6 +506,56 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     assert!(zoomed_out.contains("-30m"), "{zoomed_out}");
 }
 
+/// ADR 027 §5: headless renders offer every built-in chat harness regardless of `PATH` (so
+/// fixture frames are deterministic), the model step follows, and starting a chat stays local.
+#[test]
+fn fixture_new_chat_picker_lists_every_harness_regardless_of_path() {
+    let workdir = TempDir::new().unwrap();
+    let env: Vec<(&str, &OsStr)> = vec![
+        ("TZ", OsStr::new("UTC")),
+        ("PATH", OsStr::new("/usr/bin:/bin")),
+    ];
+    let dump = |keys: &str| -> String {
+        let args = [
+            "ui",
+            "--fixture",
+            "showcase",
+            "--no-sim",
+            "--dump-frame",
+            "120x40",
+            "--keys",
+            keys,
+        ];
+        let out =
+            build_isolated_ab_command_from_env(workdir.path(), &args, std::env::vars_os(), &env)
+                .output()
+                .unwrap();
+        assert!(
+            out.status.success(),
+            "ab {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let picker = dump("ctrl+n");
+    for needle in ["NEW AGENT", "+ Claude Code", "+ Codex", "+ Antigravity"] {
+        assert!(picker.contains(needle), "missing {needle:?}:\n{picker}");
+    }
+    assert_eq!(picker, dump("ctrl+n"), "byte-identical across processes");
+
+    let step = dump("ctrl+n,c,l,a,Enter");
+    assert!(step.contains("New chat · Claude Code"), "{step}");
+    assert!(step.contains("MODEL"), "{step}");
+    assert!(step.contains("Model:"), "{step}");
+
+    let chat = dump("ctrl+n,c,l,a,Enter,Enter");
+    assert!(chat.contains("@claude-1 · claude default"), "{chat}");
+    assert!(
+        chat.contains("Ctrl-X: archive"),
+        "composer focused:\n{chat}"
+    );
+}
+
 /// T-74: `Ctrl+R` toggles the Verify Receipt from the focused `#build-<slug>` composer without
 /// typing into it, and the channel's draft survives the toggle and a sidebar round trip.
 #[test]
