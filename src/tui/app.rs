@@ -4057,6 +4057,46 @@ mod tests {
     /// T-32/T-75: `g`, `G` (headless) and Shift+G (real terminals) are unbound on the
     /// Dashboard's Builds focus: they fall through as no-ops and leave focus, selection
     /// and the `#general` Pinned/message scroll offsets untouched.
+    /// ADR 028: sidebar, ticket links and build feeds find a build's channel through
+    /// `channels.build_id`, so new (`<slug>`) and legacy (`build-<slug>`) names both work.
+    #[test]
+    fn build_channels_resolve_by_link_in_both_forms() {
+        let mut app = App::new(None);
+        let mut active = make_test_build("alpha", "active");
+        active.ticket_id = Some("T-1".to_string());
+        let mut legacy = make_test_build("beta", "active");
+        legacy.ticket_id = Some("T-2".to_string());
+        let mut channels = make_test_channels(&["alpha", "beta"]);
+        let beta = channels.iter_mut().find(|c| c.id == "beta").unwrap();
+        beta.id = "build-beta".to_string();
+        // A `build-` name that no build links to is not shown as a build channel.
+        let mut ghost = make_test_channels(&["ghost"]).pop().unwrap();
+        ghost.id = "build-ghost".to_string();
+        ghost.build_id = Some("bld_missing".to_string());
+        channels.push(ghost);
+        app.apply_snapshot(make_test_snapshot(vec![active, legacy], channels));
+
+        let visible: Vec<&str> = app
+            .visible_channels()
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert!(visible.contains(&"alpha"), "{visible:?}");
+        assert!(visible.contains(&"build-beta"), "{visible:?}");
+        assert!(!visible.contains(&"build-ghost"), "{visible:?}");
+
+        assert_eq!(app.channel_for_ticket("T-1").as_deref(), Some("alpha"));
+        assert_eq!(app.channel_for_ticket("T-2").as_deref(), Some("build-beta"));
+        assert_eq!(app.channel_for_ticket("T-3"), None);
+
+        assert!(app.open_build_feed("beta"));
+        assert_eq!(
+            app.selected_feed,
+            FeedLoadTarget::Channel("build-beta".to_string())
+        );
+        assert!(!app.open_build_feed("ghost"));
+    }
+
     #[test]
     fn g_and_shift_g_are_noops_on_builds_focus() {
         let g_keys = [

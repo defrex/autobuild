@@ -3596,6 +3596,69 @@ mod tests {
         assert!(!section.contains(&hold.id), "{section}");
     }
 
+    /// ADR 028 (B2): a Lead dispatch for a build whose channel row is gone fails before the
+    /// turn lease is taken or any wake is claimed, so nothing needs rolling back.
+    #[test]
+    fn dispatch_reactive_lead_without_a_build_channel_holds_nothing() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("board.db");
+        let mut board = Board::open_and_init(&db).unwrap();
+        let build = board
+            .create_build("nochan", None, "main", "ab/nochan", "/tmp/wt", None, 10)
+            .unwrap();
+        board
+            .conn()
+            .execute("DELETE FROM channels WHERE id = 'nochan'", [])
+            .unwrap();
+        board
+            .enqueue_wake("lead:nochan", "timer", None, None)
+            .unwrap();
+        let sup = Supervisor::new(dir.path().to_path_buf(), Config::default());
+        let err = sup
+            .dispatch_reactive_lead(&mut board, &db, &build.slug)
+            .unwrap_err();
+        assert!(err.to_string().contains("has no build channel"), "{err:#}");
+        assert!(
+            board
+                .get_active_lease("turn:lead:nochan")
+                .unwrap()
+                .is_none()
+        );
+        let pending = board.list_pending_wakes(Some("lead:nochan")).unwrap();
+        assert_eq!(pending.len(), 1, "the wake stays pending");
+    }
+
+    /// ADR 028 (B2): an abandoned specialist launch on a build with no channel row skips the
+    /// notice but still wakes the Lead with `specialist_done`.
+    #[test]
+    fn abandon_specialist_launch_without_a_build_channel_still_wakes_the_lead() {
+        let dir = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        let build = board
+            .create_build("lost", None, "main", "ab/lost", "/tmp/wt", None, 10)
+            .unwrap();
+        let job = board
+            .enqueue_specialist_job(&build.id, "coder", None, "work", true, false)
+            .unwrap();
+        board
+            .conn()
+            .execute("DELETE FROM channels WHERE id = 'lost'", [])
+            .unwrap();
+        let (sup, logs) = buffered_supervisor(dir.path(), Config::default());
+        sup.abandon_specialist_launch(&mut board, &build, &job, &anyhow::anyhow!("boom"));
+        let wakes = board.list_pending_wakes(Some("lead:lost")).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].reason, "specialist_done");
+        assert_eq!(wakes[0].channel_id, None);
+        assert_eq!(wakes[0].message_id, None);
+        let mut cursor = 0;
+        assert!(
+            new_log_lines(&logs, &mut cursor)
+                .iter()
+                .any(|l| l.contains("has no build channel, skipping launch-failure notice")),
+        );
+    }
+
     #[test]
     fn push_prompt_section_appends_trimmed_or_nothing() {
         let mut p = "base".to_string();

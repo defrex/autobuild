@@ -1276,3 +1276,57 @@ fn capitalize(s: &str) -> String {
 
 pub mod parent;
 pub mod refresh;
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use crate::board::finalize::ApprovalContext;
+
+    fn journal(build_id: &str) -> BuildFinalization {
+        BuildFinalization {
+            build_id: build_id.to_string(),
+            source: "local_merge".to_string(),
+            actor: "director".to_string(),
+            merged_sha: Some("0123456789abcdef".to_string()),
+            sha_kind: "local_merge_commit".to_string(),
+            pr_number: None,
+            merged_by: None,
+            target_branch: "main".to_string(),
+            parent_build_id: None,
+            created_at: "2026-12-23T00:00:00Z".to_string(),
+            approval: ApprovalContext::default(),
+            owed_intake: Vec::new(),
+            cleanup_state: STEP_DONE.to_string(),
+            cleanup_result: None,
+            ticket_state: STEP_DONE.to_string(),
+            ticket_attempts: 0,
+            refresh_state: STEP_DONE.to_string(),
+            parent_state: STEP_DONE.to_string(),
+            parent_result: None,
+            intake_state: STEP_DONE.to_string(),
+            notices_state: STEP_PENDING.to_string(),
+            next_attempt_at: None,
+            last_error: None,
+            completed_at: None,
+        }
+    }
+
+    /// ADR 028: merge notices go to the build's channel by its stored id, and a missing
+    /// channel row only drops that post; `#merges` always gets its notice.
+    #[test]
+    fn main_notices_target_the_build_channel_and_survive_a_missing_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        let build = board
+            .create_build("land", None, "main", "ab/land", "/tmp/wt", None, 10)
+            .unwrap();
+        let j = journal(&build.id);
+        let channels = |posts: &[StepPost]| -> Vec<String> {
+            posts.iter().map(|p| p.channel.clone()).collect()
+        };
+        let with = main_notices(&build, Some("build-land"), &j, "worktree removed");
+        assert_eq!(channels(&with), vec!["merges", "build-land"]);
+        let without = main_notices(&build, None, &j, "worktree removed");
+        assert_eq!(channels(&without), vec!["merges"]);
+    }
+}

@@ -1194,3 +1194,92 @@ fn local_links_handles_claude_aliases_and_foreign_links() {
     let report = doctor_with_home(shared.path(), home.path());
     assert!(try_find(&report, "skills.local_links").is_none());
 }
+
+/// ADR 028: `[channels.<name>]` entries that collide with a build channel.
+fn channel_conflicts(root: &Path, toml: &str, board_present: bool) -> Vec<Check> {
+    let env = env_with(None, &[]);
+    let layout = crate::config::resolve_layout(root);
+    let ctx = Ctx {
+        root,
+        env: &env,
+        config: Some(config(toml)),
+        board_present,
+        layout: &layout,
+    };
+    super::config::channel_conflict_checks(&ctx)
+}
+
+#[test]
+fn channel_conflict_checks_report_each_configured_name_that_is_a_build_channel() {
+    let tmp = TempDir::new().unwrap();
+    let db = crate::config::board_db_path(tmp.path());
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    {
+        let mut board = crate::board::Board::open_and_init(&db).unwrap();
+        for slug in ["feedback", "ops", "orphan"] {
+            board
+                .create_build(
+                    slug,
+                    None,
+                    "main",
+                    &format!("ab/{slug}"),
+                    "/tmp/wt",
+                    None,
+                    10,
+                )
+                .unwrap();
+        }
+        // An orphaned build channel row (no linked build).
+        board
+            .conn()
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 UPDATE channels SET build_id = NULL WHERE id = 'orphan';
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+    }
+    let toml = "[channels.feedback]\n[channels.ops]\nenabled = false\n[channels.orphan]\n[channels.fine]\n";
+    let checks = channel_conflicts(tmp.path(), toml, true);
+    assert_eq!(checks.len(), 3, "{checks:#?}");
+
+    let feedback = find(&checks, "config.channel_conflict:feedback");
+    assert_eq!(feedback.status, Status::Error);
+    assert_eq!(feedback.category, Category::Config);
+    assert_eq!(
+        feedback.detail.as_deref(),
+        Some("[channels.feedback] has the same name as build `feedback`'s channel")
+    );
+    assert!(
+        feedback
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("rename [channels.feedback]")
+    );
+
+    // Disabled entries are ignored by sync, so they only warn.
+    assert_eq!(
+        find(&checks, "config.channel_conflict:ops").status,
+        Status::Warn
+    );
+
+    let orphan = find(&checks, "config.channel_conflict:orphan");
+    assert_eq!(orphan.status, Status::Error);
+    assert!(
+        orphan
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("an orphaned build channel")
+    );
+}
+
+#[test]
+fn channel_conflict_checks_skip_without_a_board_or_channels() {
+    let tmp = TempDir::new().unwrap();
+    assert!(channel_conflicts(tmp.path(), "[channels.feedback]\n", false).is_empty());
+    // `board_present` but no readable database: skipped silently.
+    assert!(channel_conflicts(tmp.path(), "[channels.feedback]\n", true).is_empty());
+    assert!(channel_conflicts(tmp.path(), "", true).is_empty());
+}

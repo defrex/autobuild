@@ -3877,6 +3877,45 @@ mod tests {
         assert!(!recent_section.contains("HIST-01"));
     }
 
+    /// ADR 028: prompts name the build's channel as stored, so a legacy `build-<slug>`
+    /// channel keeps its name in every `#…` and `ab msg …` hint.
+    #[test]
+    fn prompts_use_the_supplied_build_channel_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let build = sample_build();
+        let job = sample_job("coder", Some(3), "do it");
+        let spec = compose_specialist_prompt_config(
+            &shared(tmp.path()),
+            &build,
+            "build-demo",
+            &job,
+            None,
+            &[],
+            &crate::config::Config::default(),
+        )
+        .unwrap();
+        assert!(spec.contains("- Channel: `#build-demo` (post your report with `ab msg post build-demo --thread 3 \"...\"`)"), "{spec}");
+        let lead = compose_lead_prompt_with(
+            &shared(tmp.path()),
+            &build,
+            "build-demo",
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(lead.contains("- Channel: `#build-demo`"), "{lead}");
+        assert!(
+            lead.contains("## New / Unread Messages in `#build-demo`"),
+            "{lead}"
+        );
+        let fresh = compose_lead_prompt(&shared(tmp.path()), &build, None, &[], &[], &[]).unwrap();
+        assert!(fresh.contains("- Channel: `#demo`"), "{fresh}");
+    }
+
     #[test]
     fn compose_lead_prompt_bounds_unread_and_cross_channel_messages() {
         let tmp = tempfile::TempDir::new().unwrap();

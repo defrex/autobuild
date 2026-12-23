@@ -2760,3 +2760,99 @@ fn chat_archived_interruption_completes_its_wakes_without_requeue() {
             .all(|m| m.author != "system")
     );
 }
+
+/// ADR 028: a specialist finishing in a legacy-named build channel posts and wakes there.
+#[test]
+fn specialist_completion_uses_the_legacy_build_channel() {
+    let mut f = fixture();
+    let legacy = crate::board::rename_build_channel_to_legacy(f.board.conn(), &f.build_id).unwrap();
+    let job = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "work", true, false)
+        .unwrap();
+    launch_job(&mut f, &job, "t_legacy", None);
+    let CompletionResult::Completed(_) = complete(&mut f, "t_legacy", TurnOutcome::Succeeded, None)
+    else {
+        panic!()
+    };
+    let (channel, message): (Option<String>, Option<i64>) = f
+        .board
+        .conn()
+        .query_row(
+            "SELECT channel_id, message_id FROM wakes WHERE reason = 'specialist_done'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(channel.as_deref(), Some(legacy.as_str()));
+    let fallback = f.board.get_message(message.unwrap()).unwrap().unwrap();
+    assert_eq!(fallback.channel_id, legacy);
+    assert!(fallback.body.contains("completed"), "{}", fallback.body);
+}
+
+/// ADR 028: completion never wedges on a missing build channel row. The job finishes and the
+/// Lead still gets its `specialist_done` wake, with no channel or message.
+#[test]
+fn specialist_completion_without_a_build_channel_still_wakes_the_lead() {
+    let mut f = fixture();
+    let job = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "work", true, false)
+        .unwrap();
+    launch_job(&mut f, &job, "t_nochan", None);
+    f.board
+        .conn()
+        .execute("DELETE FROM channels WHERE id = 'alpha'", [])
+        .unwrap();
+    let CompletionResult::Completed(summary) =
+        complete(&mut f, "t_nochan", TurnOutcome::Succeeded, None)
+    else {
+        panic!()
+    };
+    assert_eq!(summary.job_status.as_deref(), Some("completed"));
+    assert!(summary.specialist_done);
+    let (target, channel, message): (String, Option<String>, Option<i64>) = f
+        .board
+        .conn()
+        .query_row(
+            "SELECT target, channel_id, message_id FROM wakes WHERE reason = 'specialist_done'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(target, "lead:alpha");
+    assert_eq!(channel, None);
+    assert_eq!(message, None);
+}
+
+/// ADR 028: the assume-dead audit for a build with no channel row goes to `#escalations` only.
+#[test]
+fn reconcile_audit_without_a_build_channel_posts_only_to_escalations() {
+    let mut f = fixture();
+    held_lead(&mut f, "t_audit");
+    f.board
+        .conn()
+        .execute("DELETE FROM channels WHERE id = 'alpha'", [])
+        .unwrap();
+    let (_, reqs) = f
+        .board
+        .insert_reconcile_requests(&["t_audit".to_string()], "user", "box rebooted")
+        .unwrap();
+    let res = f
+        .board
+        .apply_assume_dead(&reqs[0].id, &[], None, GUARD)
+        .unwrap();
+    assert!(matches!(res, ApplyResult::Applied(_)), "{res:?}");
+    let audit_channels: Vec<String> = f
+        .board
+        .conn()
+        .prepare(
+            "SELECT channel_id FROM messages WHERE body LIKE '%reconciled held orphaned turn%' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(audit_channels, vec!["escalations".to_string()]);
+}

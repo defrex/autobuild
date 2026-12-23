@@ -5023,6 +5023,175 @@ mod tests {
         }
     }
 
+    /// ADR 028: implicit build slugs share one namespace with channels.
+    mod slug_allocation {
+        use std::collections::BTreeMap;
+
+        use super::super::*;
+        use crate::config::ChannelConfig;
+
+        fn board() -> (tempfile::TempDir, Board) {
+            let dir = tempfile::TempDir::new().unwrap();
+            let board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+            (dir, board)
+        }
+
+        fn channels(entries: &[(&str, bool)]) -> BTreeMap<String, ChannelConfig> {
+            entries
+                .iter()
+                .map(|(name, enabled)| {
+                    (
+                        name.to_string(),
+                        ChannelConfig {
+                            enabled: *enabled,
+                            ..ChannelConfig::default()
+                        },
+                    )
+                })
+                .collect()
+        }
+
+        fn build(board: &mut Board, slug: &str) {
+            board
+                .create_build(
+                    slug,
+                    None,
+                    "main",
+                    &format!("ab/{slug}"),
+                    "/tmp/wt",
+                    None,
+                    10,
+                )
+                .unwrap();
+        }
+
+        #[test]
+        fn shape_slug_candidate_table() {
+            let long_dm = format!("dm-{}", "x".repeat(37));
+            assert_eq!(long_dm.len(), 40);
+            for (base, suffix, want) in [
+                ("fix-login", "", "fix-login".to_string()),
+                ("fix-login", "-2", "fix-login-2".to_string()),
+                ("dm-foo", "", "b-dm-foo".to_string()),
+                ("dm-foo", "-2", "b-dm-foo-2".to_string()),
+                ("build-foo", "", "b-build-foo".to_string()),
+                // Bare `dm` / `build` are free names, but their `-N` successors are guarded.
+                ("dm", "", "dm".to_string()),
+                ("dm", "-2", "b-dm-2".to_string()),
+                ("build", "", "build".to_string()),
+                ("build", "-2", "b-build-2".to_string()),
+                // `b-` goes on before truncation, so it survives the 40-char cap.
+                (long_dm.as_str(), "", format!("b-dm-{}", "x".repeat(35))),
+                (long_dm.as_str(), "-2", format!("b-dm-{}-2", "x".repeat(33))),
+            ] {
+                let got = shape_slug_candidate(base, suffix);
+                assert_eq!(got, want, "{base} + {suffix:?}");
+                assert!(got.len() <= 40, "{got}");
+                assert!(!got.ends_with('-') || suffix.is_empty(), "{got}");
+                assert!(!has_reserved_channel_prefix(&got), "{got}");
+            }
+            // A trailing dash left by truncation is trimmed before the suffix.
+            let dashy = format!("{}-abc", "y".repeat(36));
+            assert_eq!(
+                shape_slug_candidate(&dashy, "-22"),
+                format!("{}-22", "y".repeat(36))
+            );
+        }
+
+        #[test]
+        fn implicit_slugs_skip_every_taken_channel_name() {
+            let (_dir, mut board) = board();
+            let none = BTreeMap::new();
+            // Reserved repo channel.
+            assert_eq!(
+                resolve_unique_implicit_slug(&board, &none, "general").unwrap(),
+                "general-2"
+            );
+            // Configured channels, enabled or not.
+            let cfg = channels(&[("feedback", true), ("quiet", false)]);
+            for name in ["feedback", "quiet"] {
+                assert_eq!(
+                    resolve_unique_implicit_slug(&board, &cfg, name).unwrap(),
+                    format!("{name}-2")
+                );
+            }
+            // An existing build, and an existing channel row of another kind.
+            build(&mut board, "t-1-auth");
+            assert_eq!(
+                resolve_unique_implicit_slug(&board, &none, "t-1-auth").unwrap(),
+                "t-1-auth-2"
+            );
+            board
+                .conn()
+                .execute(
+                    "INSERT INTO channels (id, kind, created_at) VALUES ('ops', 'custom', ?1)",
+                    rusqlite::params![crate::board::now_rfc3339()],
+                )
+                .unwrap();
+            assert_eq!(
+                resolve_unique_implicit_slug(&board, &none, "ops").unwrap(),
+                "ops-2"
+            );
+            // A DM id can never be produced: `dm-` slugs get `b-`.
+            let dm = board.ensure_dm_channel("director").unwrap();
+            assert_eq!(dm, "dm-director");
+            assert_eq!(
+                resolve_unique_implicit_slug(&board, &none, "dm-director").unwrap(),
+                "b-dm-director"
+            );
+            // A free name is used as is.
+            assert_eq!(
+                resolve_unique_implicit_slug(&board, &none, "fresh").unwrap(),
+                "fresh"
+            );
+        }
+
+        #[test]
+        fn taken_bare_dm_and_build_get_a_guarded_successor() {
+            let none = BTreeMap::new();
+            for name in ["dm", "build"] {
+                // Taken by a configured channel.
+                let (_d1, by_config) = board();
+                let cfg = channels(&[(name, true)]);
+                assert_eq!(
+                    resolve_unique_implicit_slug(&by_config, &cfg, name).unwrap(),
+                    format!("b-{name}-2")
+                );
+                // Taken by an earlier build.
+                let (_d2, mut by_build) = board();
+                build(&mut by_build, name);
+                assert_eq!(
+                    resolve_unique_implicit_slug(&by_build, &none, name).unwrap(),
+                    format!("b-{name}-2")
+                );
+                // Free: stays bare.
+                let (_d3, free) = board();
+                assert_eq!(
+                    resolve_unique_implicit_slug(&free, &none, name).unwrap(),
+                    name
+                );
+            }
+        }
+
+        #[test]
+        fn slug_conflict_explains_each_kind_of_clash() {
+            let (_dir, mut board) = board();
+            build(&mut board, "busy");
+            let cfg = channels(&[("feedback", false)]);
+            let why = |c: &str| slug_conflict(&board, &cfg, c).unwrap();
+            assert_eq!(
+                why("merges").as_deref(),
+                Some("reserved repo channel #merges")
+            );
+            assert_eq!(
+                why("feedback").as_deref(),
+                Some("configured channel [channels.feedback]")
+            );
+            assert_eq!(why("busy").as_deref(), Some("build `busy` already exists"));
+            assert_eq!(why("free"), None);
+        }
+    }
+
     #[test]
     fn resolve_actor_defaults_to_user_without_turn_markers() {
         assert_eq!(resolve_actor(None, None, None).unwrap(), "user");

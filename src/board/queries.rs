@@ -8533,3 +8533,242 @@ mod dm_channel_tests {
         );
     }
 }
+
+/// ADR 028: build channels named by their slug, resolved only through `channels.build_id`.
+#[cfg(test)]
+mod build_channel_tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::board::rename_build_channel_to_legacy;
+
+    fn temp_board() -> (TempDir, Board) {
+        let dir = TempDir::new().expect("tempdir");
+        let board = Board::open_and_init(&dir.path().join("board.db")).expect("open_and_init");
+        (dir, board)
+    }
+
+    fn new_build(board: &mut Board, slug: &str) -> Build {
+        board
+            .create_build(
+                slug,
+                None,
+                "main",
+                &format!("ab/{slug}"),
+                "/tmp/wt",
+                None,
+                10,
+            )
+            .unwrap()
+    }
+
+    /// The build's channel id: the slug, or the legacy `build-<slug>` form when `legacy`.
+    fn channel_in_form(board: &mut Board, build: &Build, legacy: bool) -> String {
+        if legacy {
+            rename_build_channel_to_legacy(board.conn(), &build.id).unwrap()
+        } else {
+            build.slug.clone()
+        }
+    }
+
+    fn drain_lead_wakes(board: &mut Board, slug: &str) -> usize {
+        let claimed = board
+            .claim_wakes_for_target(&format!("lead:{slug}"))
+            .unwrap();
+        let ids: Vec<i64> = claimed.iter().map(|w| w.id).collect();
+        board.complete_wakes(&ids).unwrap();
+        ids.len()
+    }
+
+    #[test]
+    fn new_build_channel_is_named_by_its_slug_and_linked() {
+        let (_dir, mut board) = temp_board();
+        let build = new_build(&mut board, "fix-login");
+        let ch = board.get_channel("fix-login").unwrap().unwrap();
+        assert_eq!(ch.kind, "build");
+        assert_eq!(ch.build_id.as_deref(), Some(build.id.as_str()));
+        assert!(board.get_channel("build-fix-login").unwrap().is_none());
+
+        assert_eq!(
+            board.channel_for_build(&build.id).unwrap().as_deref(),
+            Some("fix-login")
+        );
+        assert_eq!(board.build_channel(&build).unwrap(), "fix-login");
+        assert_eq!(
+            board.build_for_channel("#fix-login").unwrap().unwrap().id,
+            build.id
+        );
+        assert!(board.build_for_channel("general").unwrap().is_none());
+        assert!(
+            board
+                .build_for_channel("build-fix-login")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn legacy_build_channel_resolves_through_the_same_link() {
+        let (_dir, mut board) = temp_board();
+        let build = new_build(&mut board, "old");
+        board
+            .post_message("old", None, "user", "before", &[])
+            .unwrap();
+        let legacy = rename_build_channel_to_legacy(board.conn(), &build.id).unwrap();
+        assert_eq!(legacy, "build-old");
+        assert_eq!(board.build_channel(&build).unwrap(), "build-old");
+        assert_eq!(
+            board.build_for_channel("build-old").unwrap().unwrap().slug,
+            "old"
+        );
+        assert!(board.build_for_channel("old").unwrap().is_none());
+        // History moved with the channel.
+        let msgs = board
+            .read_messages(Some("build-old"), None, None, 10)
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn create_build_refuses_a_taken_channel_id() {
+        let (_dir, mut board) = temp_board();
+        board
+            .conn()
+            .execute(
+                "INSERT INTO channels (id, kind, created_at) VALUES ('taken', 'custom', ?1)",
+                params![now_rfc3339()],
+            )
+            .unwrap();
+        let err = board
+            .create_build("taken", None, "main", "ab/taken", "/tmp/wt", None, 10)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("channel #taken already exists (kind custom)"),
+            "{err:#}"
+        );
+        assert!(board.get_build_by_slug("taken").unwrap().is_none());
+    }
+
+    #[test]
+    fn build_channel_errors_when_the_channel_row_is_gone() {
+        let (_dir, mut board) = temp_board();
+        let build = new_build(&mut board, "gone");
+        board
+            .conn()
+            .execute("DELETE FROM channels WHERE id = 'gone'", [])
+            .unwrap();
+        assert!(board.channel_for_build(&build.id).unwrap().is_none());
+        let err = board.build_channel(&build).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("build `gone` has no build channel"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn lead_routing_follows_the_link_in_both_forms() {
+        for legacy in [false, true] {
+            let (_dir, mut board) = temp_board();
+            let build = new_build(&mut board, "demo");
+            let ch = channel_in_form(&mut board, &build, legacy);
+            drain_lead_wakes(&mut board, "demo");
+
+            // Default routing: a user or specialist post wakes the Lead; its own posts do not.
+            board.post_message(&ch, None, "user", "hi", &[]).unwrap();
+            assert_eq!(drain_lead_wakes(&mut board, "demo"), 1, "{ch}");
+            board
+                .post_message(&ch, None, "planner:demo", "plan", &[])
+                .unwrap();
+            assert_eq!(drain_lead_wakes(&mut board, "demo"), 1, "{ch}");
+            board
+                .post_message(&ch, None, "lead:demo", "ack", &[])
+                .unwrap();
+            assert_eq!(drain_lead_wakes(&mut board, "demo"), 0, "{ch}");
+
+            // `@lead` from the Director wakes the build's Lead.
+            board
+                .post_message(&ch, None, "director", "@lead status?", &[])
+                .unwrap();
+            let wakes = board.list_pending_wakes(Some("lead:demo")).unwrap();
+            assert_eq!(wakes.len(), 1, "{ch}");
+            assert_eq!(wakes[0].channel_id.as_deref(), Some(ch.as_str()));
+            drain_lead_wakes(&mut board, "demo");
+
+            // A running specialist's own posts stay quiet until it finishes.
+            let job = board
+                .enqueue_specialist_job(&build.id, "coder", None, "work", true, false)
+                .unwrap();
+            assert!(board.mark_specialist_running(&job.id).unwrap());
+            board
+                .post_message(&ch, None, "coder:demo", "@lead progress", &[])
+                .unwrap();
+            assert_eq!(drain_lead_wakes(&mut board, "demo"), 0, "{ch}");
+        }
+    }
+
+    #[test]
+    fn a_build_prefixed_name_without_a_link_routes_to_no_lead() {
+        let (_dir, mut board) = temp_board();
+        new_build(&mut board, "ghost");
+        board
+            .conn()
+            .execute(
+                "INSERT INTO channels (id, kind, created_at) VALUES ('build-ghost', 'custom', ?1)",
+                params![now_rfc3339()],
+            )
+            .unwrap();
+        drain_lead_wakes(&mut board, "ghost");
+        board
+            .post_message("build-ghost", None, "user", "@lead hello", &[])
+            .unwrap();
+        assert!(
+            board
+                .list_pending_wakes(Some("lead:ghost"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn drain_cancels_build_channel_timers_in_both_forms() {
+        for legacy in [false, true] {
+            let (_dir, mut board) = temp_board();
+            let build = new_build(&mut board, "tick");
+            let ch = channel_in_form(&mut board, &build, legacy);
+            board.set_timer("tester:tick", &ch, "check", 60).unwrap();
+            board.set_timer("director", "general", "other", 60).unwrap();
+            let tx = board.write_tx().unwrap();
+            let drained =
+                Board::drain_build_work_tx(&tx, &build.id, &build.slug, "drained", &now_rfc3339())
+                    .unwrap();
+            tx.commit().unwrap();
+            assert_eq!(drained.timers, 1, "{ch}");
+            let pending: i64 = board
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM timers WHERE status = 'pending'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pending, 1, "the #general timer survives");
+        }
+    }
+
+    #[test]
+    fn custom_channel_sync_names_the_conflicting_build() {
+        let (_dir, mut board) = temp_board();
+        new_build(&mut board, "feedback");
+        let mut channels = std::collections::BTreeMap::new();
+        channels.insert(
+            "feedback".to_string(),
+            crate::config::ChannelConfig::default(),
+        );
+        let err = board.ensure_custom_channels(&channels).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "custom channel [channels.feedback] conflicts with build `feedback`'s channel #feedback; rename or remove it in autobuild.toml"
+        );
+    }
+}

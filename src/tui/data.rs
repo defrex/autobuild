@@ -1266,6 +1266,67 @@ mod tests {
         assert!(loader.channel_config.contains_key("zebra"));
     }
 
+    /// ADR 028: the loader resolves a build channel's build through `channels.build_id`, in
+    /// the new (`<slug>`) and legacy (`build-<slug>`) forms, and past the finished-build cap.
+    #[test]
+    fn load_full_resolves_build_channels_by_link_in_every_form() {
+        let (dir, mut board) = setup_board();
+        let fresh = board
+            .create_build("fresh", None, "main", "ab/fresh", "/tmp/f", None, 10)
+            .unwrap();
+        let old = board
+            .create_build("old", None, "main", "ab/old", "/tmp/o", None, 10)
+            .unwrap();
+        let legacy = crate::board::rename_build_channel_to_legacy(board.conn(), &old.id).unwrap();
+        // `capped` finishes first, then 50 newer finished builds push it past the cap.
+        let capped = board
+            .create_build("capped", None, "main", "ab/capped", "/tmp/c", None, 10)
+            .unwrap();
+        board
+            .update_build_fields("capped", Some("merged"), None, None, None, None)
+            .unwrap();
+        for i in 0..50 {
+            let slug = format!("done-{i}");
+            board
+                .create_build(&slug, None, "main", "ab/x", "/tmp/x", None, 10)
+                .unwrap();
+            board
+                .update_build_fields(&slug, Some("merged"), None, None, None, None)
+                .unwrap();
+        }
+        drop(board);
+
+        let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+        for (channel, build) in [
+            ("fresh", &fresh),
+            (legacy.as_str(), &old),
+            ("capped", &capped),
+        ] {
+            let snap = loader
+                .load_full(Some(&FeedLoadTarget::Channel(channel.to_string())))
+                .unwrap();
+            assert_eq!(
+                snap.loaded_channel_build.as_ref().map(|b| b.id.as_str()),
+                Some(build.id.as_str()),
+                "{channel}"
+            );
+        }
+        let snap = loader.load_full(None).unwrap();
+        assert!(
+            !snap.builds.iter().any(|b| b.id == capped.id),
+            "`capped` is past the finished cap"
+        );
+        assert_eq!(
+            build_channel_in(&snap.channels, &old.id).as_deref(),
+            Some("build-old")
+        );
+        assert_eq!(
+            build_channel_in(&snap.channels, &fresh.id).as_deref(),
+            Some("fresh")
+        );
+        assert_eq!(build_channel_in(&snap.channels, "bld_missing"), None);
+    }
+
     fn setup_board() -> (TempDir, Board) {
         let dir = TempDir::new().unwrap();
         let art = artifacts_dir(dir.path());
