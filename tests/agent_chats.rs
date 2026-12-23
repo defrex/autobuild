@@ -320,3 +320,333 @@ fn cli_dm_new_archive_and_list() {
     assert!(!ab(&["dm", "list"]).contains("claude-1"));
     assert!(ab(&["dm", "list", "--archived"]).contains("@claude-1"));
 }
+
+// --- Runtime (real `ab up` with fake harnesses) ----------------------------------------------
+
+const WAIT: Duration = Duration::from_secs(60);
+
+/// Fake `claude`, `codex` and `agy`: each records its argv, cwd, `AB_*` env and prompt per
+/// `$AB_TURN_ID` in `log`, prints the harness's session event, then replies in the chat.
+/// Marker files in `log` switch behaviour: `block` (hang until killed), `fail` (fail every turn)
+/// and `fail-resume` (fail resumed turns only).
+fn fake_harnesses(log: &Path) -> TempDir {
+    let bin = TempDir::new().unwrap();
+    for (name, session_line) in [
+        ("claude", ""),
+        (
+            "codex",
+            r#"echo '{"type":"thread.started","thread_id":"T1"}'"#,
+        ),
+        ("agy", r#"echo '{"event":"init","conversation_id":"C1"}'"#),
+    ] {
+        let prompt = if name == "agy" {
+            r#"for a in "$@"; do case "$a" in -p=*) printf '%s' "${a#-p=}" > "$D/$T.prompt";; esac; done"#
+        } else {
+            r#"cat > "$D/$T.prompt""#
+        };
+        support::write_exec(
+            &bin.path().join(name),
+            format!(
+                r#"#!/bin/sh
+set -u
+D='{log}'
+T="${{AB_TURN_ID:-none}}"
+printf '%s\n' "$@" > "$D/$T.argv"
+pwd > "$D/$T.cwd"
+env | grep '^AB_' | sort > "$D/$T.env"
+{prompt}
+echo "$T" >> "$D/turns"
+{session_line}
+R=0
+case " $* " in *" --resume "*|*" resume "*|*--conversation=*) R=1;; esac
+if [ -f "$D/block" ]; then while :; do sleep 0.05; done; fi
+if [ -f "$D/fail" ]; then echo "boom: model rejected" >&2; exit 3; fi
+if [ -f "$D/fail-resume" ] && [ "$R" = 1 ]; then echo "no such session" >&2; exit 4; fi
+ab msg post "dm-$AB_ACTOR" "reply from $T" >/dev/null
+"#,
+                log = log.display()
+            ),
+        );
+    }
+    bin
+}
+
+struct Up {
+    child: std::process::Child,
+}
+
+impl Drop for Up {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_up(root: &Path, bin: &TempDir) -> Up {
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let child = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root)
+        .args(["up", "--no-ui"])
+        .env("PATH", path)
+        .env_remove("CLAUDECODE")
+        .env_remove("AI_AGENT")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn ab up");
+    Up { child }
+}
+
+fn wait_until<F: FnMut() -> bool>(what: &str, mut pred: F) {
+    let start = std::time::Instant::now();
+    while start.elapsed() < WAIT {
+        if pred() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(pred(), "timed out waiting for {what}");
+}
+
+/// The chat agent's ended turns, oldest first.
+fn ended_turns(root: &Path, actor: &str) -> Vec<autobuild::board::TurnRun> {
+    let b = board(root);
+    let ids: Vec<String> = b
+        .conn()
+        .prepare(
+            "SELECT id FROM turn_runs WHERE actor = ?1 AND ended_at IS NOT NULL
+             ORDER BY started_at, rowid",
+        )
+        .unwrap()
+        .query_map([actor], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    ids.iter()
+        .map(|id| b.get_turn_run(id).unwrap().unwrap())
+        .collect()
+}
+
+fn replies(root: &Path, channel: &str, author: &str) -> Vec<String> {
+    board(root)
+        .read_messages(Some(channel), None, None, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.author == author)
+        .map(|m| m.body)
+        .collect()
+}
+
+fn read(log: &Path, turn: &str, ext: &str) -> String {
+    fs::read_to_string(log.join(format!("{turn}.{ext}"))).unwrap_or_default()
+}
+
+fn setup_up() -> (TempDir, PathBuf, TempDir, TempDir) {
+    let (repo, root) = setup();
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "-q", "-m", "skills"]);
+    let log = TempDir::new().unwrap();
+    let bin = fake_harnesses(log.path());
+    (repo, root, log, bin)
+}
+
+/// Posts `body` as the user and waits for the chat agent's `n`-th ended turn.
+fn post_and_wait(root: &Path, peer: &str, body: &str, n: usize) {
+    svc(root, "user")
+        .msg_post(&format!("dm-{peer}"), body, None, &[])
+        .unwrap();
+    wait_until(&format!("{peer} turn {n}"), || {
+        ended_turns(root, peer).len() >= n
+    });
+}
+
+#[test]
+fn claude_chat_resumes_one_native_session_per_chat() {
+    let (_repo, root, log, bin) = setup_up();
+    let log = log.path();
+    let peer = new_chat(&root, &bin, "claude", Some("m"));
+    let _up = start_up(&root, &bin);
+    post_and_wait(&root, &peer, "remember the word kumquat", 1);
+    let t1 = &ended_turns(&root, &peer)[0];
+    assert_eq!(t1.outcome.as_deref(), Some("succeeded"));
+    let argv1 = read(log, &t1.id, "argv");
+    let session = t1.runner_session_id.clone().unwrap();
+    assert!(
+        argv1.contains(&format!("--session-id\n{session}\n")),
+        "{argv1}"
+    );
+    assert!(argv1.contains("--model\nm\n"), "{argv1}");
+    assert_eq!(read(log, &t1.id, "cwd").trim(), root.to_str().unwrap());
+    let env1 = read(log, &t1.id, "env");
+    assert!(env1.contains("AB_ACTOR=claude-1\n"), "{env1}");
+    assert!(env1.contains(&format!("AB_TURN_ID={}\n", t1.id)), "{env1}");
+    assert!(env1.contains("AB_REPO_ROOT="), "{env1}");
+    let prompt1 = read(log, &t1.id, "prompt");
+    assert!(prompt1.contains("You are `@claude-1`"), "{prompt1}");
+    assert!(prompt1.contains("remember the word kumquat"), "{prompt1}");
+    assert_eq!(
+        replies(&root, "dm-claude-1", "claude-1"),
+        [format!("reply from {}", t1.id)]
+    );
+    // The agent's own reply wakes nobody.
+    assert!(board(&root).list_pending_wakes(None).unwrap().is_empty());
+
+    post_and_wait(&root, &peer, "what word?", 2);
+    let t2 = &ended_turns(&root, &peer)[1];
+    assert_eq!(t2.resumed_from_turn_id.as_deref(), Some(t1.id.as_str()));
+    assert_eq!(t2.runner_session_id.as_deref(), Some(session.as_str()));
+    let argv2 = read(log, &t2.id, "argv");
+    assert!(argv2.contains(&format!("--resume\n{session}\n")), "{argv2}");
+    let prompt2 = read(log, &t2.id, "prompt");
+    assert!(
+        prompt2.starts_with("# Autobuild: new chat message"),
+        "{prompt2}"
+    );
+    assert!(prompt2.contains("what word?"), "{prompt2}");
+    assert!(!prompt2.contains("kumquat"), "{prompt2}");
+}
+
+#[test]
+fn codex_and_agy_chats_resume_their_observed_sessions() {
+    let (_repo, root, log, bin) = setup_up();
+    let log = log.path();
+    let codex = new_chat(&root, &bin, "codex", None);
+    let agy = new_chat(&root, &bin, "agy", None);
+    let _up = start_up(&root, &bin);
+    post_and_wait(&root, &codex, "one", 1);
+    post_and_wait(&root, &agy, "one", 1);
+    post_and_wait(&root, &codex, "two", 2);
+    post_and_wait(&root, &agy, "two", 2);
+
+    let c = ended_turns(&root, &codex);
+    let argv = read(log, &c[0].id, "argv");
+    assert!(
+        !argv.contains("-m\n"),
+        "default model passes no flag: {argv}"
+    );
+    assert_eq!(c[0].runner_session_id.as_deref(), Some("T1"));
+    let argv = read(log, &c[1].id, "argv");
+    assert!(argv.starts_with("exec\nresume\n"), "{argv}");
+    assert!(argv.ends_with("T1\n-\n"), "{argv}");
+
+    let a = ended_turns(&root, &agy);
+    let argv = read(log, &a[0].id, "argv");
+    assert!(!argv.contains("--model"), "{argv}");
+    assert_eq!(a[0].runner_session_id.as_deref(), Some("C1"));
+    let argv = read(log, &a[1].id, "argv");
+    assert!(argv.contains("--conversation=C1\n"), "{argv}");
+    assert!(read(log, &a[1].id, "prompt").contains("two"));
+}
+
+#[test]
+fn a_failed_resume_falls_back_to_a_fresh_turn_with_the_chat_history() {
+    let (_repo, root, log, bin) = setup_up();
+    let log = log.path();
+    let peer = new_chat(&root, &bin, "claude", None);
+    let _up = start_up(&root, &bin);
+    post_and_wait(&root, &peer, "remember the word kumquat", 1);
+    fs::write(log.join("fail-resume"), "").unwrap();
+    post_and_wait(&root, &peer, "what word?", 3);
+    let turns = ended_turns(&root, &peer);
+    assert_eq!(turns[1].outcome.as_deref(), Some("failed"));
+    assert!(turns[1].resumed_from_turn_id.is_some());
+    let fresh = &turns[2];
+    assert_eq!(fresh.outcome.as_deref(), Some("succeeded"));
+    assert!(fresh.resumed_from_turn_id.is_none());
+    let new_session = fresh.runner_session_id.clone().unwrap();
+    assert_ne!(Some(&new_session), turns[0].runner_session_id.as_ref());
+    assert!(read(log, &fresh.id, "argv").contains(&format!("--session-id\n{new_session}\n")));
+    let prompt = read(log, &fresh.id, "prompt");
+    let history = prompt.split("## Earlier in this chat").nth(1).unwrap();
+    let history = history.split("## Direct Messages").next().unwrap();
+    assert!(history.contains("remember the word kumquat"), "{prompt}");
+    assert!(
+        history.contains(&format!("reply from {}", turns[0].id)),
+        "{prompt}"
+    );
+    assert!(prompt.contains("what word?"), "{prompt}");
+    // A resume failure posts no notice.
+    assert!(replies(&root, "dm-claude-1", "system").is_empty());
+
+    fs::remove_file(log.join("fail-resume")).unwrap();
+    post_and_wait(&root, &peer, "again", 4);
+    let next = &ended_turns(&root, &peer)[3];
+    assert_eq!(
+        next.resumed_from_turn_id.as_deref(),
+        Some(fresh.id.as_str())
+    );
+    assert!(read(log, &next.id, "argv").contains(&format!("--resume\n{new_session}\n")));
+}
+
+#[test]
+fn a_failed_turn_posts_a_notice_in_the_chat_not_in_escalations() {
+    let (_repo, root, log, bin) = setup_up();
+    let peer = new_chat(&root, &bin, "claude", Some("bogus"));
+    fs::write(log.path().join("fail"), "").unwrap();
+    let escalations = replies(&root, "escalations", "system").len();
+    let _up = start_up(&root, &bin);
+    post_and_wait(&root, &peer, "hi", 1);
+    wait_until("failure notice", || {
+        !replies(&root, "dm-claude-1", "system").is_empty()
+    });
+    let notice = &replies(&root, "dm-claude-1", "system")[0];
+    assert!(notice.contains("failed"), "{notice}");
+    assert!(notice.contains("boom: model rejected"), "{notice}");
+    assert!(
+        notice.ends_with("Send another message to retry."),
+        "{notice}"
+    );
+    assert_eq!(replies(&root, "escalations", "system").len(), escalations);
+}
+
+#[test]
+fn archiving_a_chat_cancels_its_running_turn_and_the_next_chat_is_numbered_after_it() {
+    let (_repo, root, log, bin) = setup_up();
+    let peer = new_chat(&root, &bin, "claude", None);
+    fs::write(log.path().join("block"), "").unwrap();
+    let _up = start_up(&root, &bin);
+    let user = svc(&root, "user");
+    user.msg_post("dm-claude-1", "long task", None, &[])
+        .unwrap();
+    wait_until("running chat turn", || {
+        user.status(false)
+            .unwrap()
+            .running_turns
+            .iter()
+            .any(|t| t.actor == peer)
+    });
+    user.msg_post("dm-claude-1", "and another", None, &[])
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let open: i64 = board(&root)
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM turn_runs WHERE actor = ?1",
+            [&peer],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 1, "one turn per chat at a time");
+
+    user.dm_archive(&peer).unwrap();
+    wait_until("chat-archived turn", || {
+        ended_turns(&root, &peer).len() == 1
+    });
+    let t = &ended_turns(&root, &peer)[0];
+    assert_eq!(t.outcome.as_deref(), Some("interrupted"));
+    assert_eq!(t.outcome_cause.as_deref(), Some("chat-archived"));
+    let active: i64 = board(&root)
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE target = ?1 AND status <> 'done'",
+            [&peer],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(active, 0);
+    assert!(user.msg_post("dm-claude-1", "x", None, &[]).is_err());
+    assert_eq!(new_chat(&root, &bin, "claude", None), "claude-2");
+}

@@ -1810,6 +1810,17 @@ fn apply_completion_tx(
     Ok(summary)
 }
 
+/// The `system` notice a failed chat-agent turn posts into its chat (ADR 027 §3).
+fn chat_failure_body(turn_id: &str, status: &str, snippet: &str) -> String {
+    let snippet = snippet.trim();
+    let snippet = if snippet.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", crate::stream::fenced_block(snippet))
+    };
+    format!("Turn `{turn_id}` failed ({status}):{snippet}\nSend another message to retry.")
+}
+
 fn apply_coordinator_outcome_tx(
     tx: &Transaction<'_>,
     plan: &CompletionPlan,
@@ -1818,7 +1829,10 @@ fn apply_coordinator_outcome_tx(
     summary: &mut CompletionSummary,
 ) -> Result<()> {
     let outcome = input.classified.outcome;
-    let requeue = outcome == TurnOutcome::Interrupted || summary.resume_failure;
+    // A chat-archived interruption completes its wakes: the chat is closed for good (ADR 027).
+    let requeue = (outcome == TurnOutcome::Interrupted
+        && input.classified.cause != Some(OutcomeCause::ChatArchived))
+        || summary.resume_failure;
     // ADR 009 applies to a failed or timed-out turn that is not a resume failure (a resume
     // failure first gets one fresh retry; an interrupted turn requeues silently).
     let adr009_failure = matches!(outcome, TurnOutcome::Failed | TurnOutcome::TimedOut) && !requeue;
@@ -1924,7 +1938,38 @@ fn apply_coordinator_outcome_tx(
             );
             Board::lead_failure_escalation_tx(tx, slug, &body)?;
         }
-        if adr009_failure && plan.turn.build_id.is_none() && plan.turn.actor != "director" {
+        let chat_agent = plan.turn.build_id.is_none()
+            && super::chat_agents::chat_agent_on(tx, &plan.turn.actor)?.is_some();
+        if adr009_failure && chat_agent {
+            // ADR 027 §3: a chat agent's failure is reported in its own chat (nobody else owns
+            // it), skipped once the chat is archived.
+            let (status, snippet) = match &input.coordinator_failure {
+                Some(f) => (f.status.clone(), f.snippet.clone()),
+                None => recovered_failure_status(input),
+            };
+            let dm: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM channels WHERE kind = 'dm' AND peer = ?1 AND archived_at IS NULL",
+                    params![plan.turn.actor],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(dm) = dm {
+                Board::insert_message_tx(
+                    tx,
+                    &dm,
+                    None,
+                    "system",
+                    &chat_failure_body(&plan.turn.id, &status, &snippet),
+                    &[],
+                    PostOptions {
+                        suppress_mentions: true,
+                        suppress_director_wake: true,
+                        ..PostOptions::default()
+                    },
+                )?;
+            }
+        } else if adr009_failure && plan.turn.build_id.is_none() && plan.turn.actor != "director" {
             let (status, snippet) = match &input.coordinator_failure {
                 Some(f) => (f.status.clone(), f.snippet.clone()),
                 None => recovered_failure_status(input),

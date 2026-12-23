@@ -2682,3 +2682,78 @@ fn startup_repair_completes_wakes_of_a_chat_archived_turn_and_requeues_a_shutdow
         ]
     );
 }
+
+#[test]
+fn chat_agent_failure_posts_a_notice_in_its_chat_and_nothing_in_escalations() {
+    let mut f = fixture();
+    f.board.create_chat_agent("claude", None).unwrap();
+    f.board
+        .post_message("dm-claude-1", None, "user", "hi", &[])
+        .unwrap();
+    let claimed: Vec<i64> = claim(&mut f.board, "claude-1");
+    launch_chat(&mut f, "t_chat", &claimed).unwrap();
+    let escalations_before = f.board.latest_message_id("escalations").unwrap();
+    let CompletionResult::Completed(_) = complete(&mut f, "t_chat", TurnOutcome::Failed, None)
+    else {
+        panic!()
+    };
+    let msgs = f
+        .board
+        .read_recent_messages(Some("dm-claude-1"), None, 10)
+        .unwrap();
+    let notice = msgs.iter().find(|m| m.author == "system").unwrap();
+    assert!(
+        notice.body.starts_with("Turn `t_chat` failed ("),
+        "{}",
+        notice.body
+    );
+    assert!(
+        notice.body.ends_with("Send another message to retry."),
+        "{}",
+        notice.body
+    );
+    assert_eq!(
+        f.board.latest_message_id("escalations").unwrap(),
+        escalations_before
+    );
+    assert!(f.board.list_pending_wakes(None).unwrap().is_empty());
+}
+
+#[test]
+fn chat_archived_interruption_completes_its_wakes_without_requeue() {
+    let mut f = fixture();
+    f.board.create_chat_agent("claude", None).unwrap();
+    f.board
+        .post_message("dm-claude-1", None, "user", "hi", &[])
+        .unwrap();
+    let claimed: Vec<i64> = claim(&mut f.board, "claude-1");
+    launch_chat(&mut f, "t_chat", &claimed).unwrap();
+    f.board.archive_dm("claude-1").unwrap();
+    let CompletionResult::Completed(s) = complete(
+        &mut f,
+        "t_chat",
+        TurnOutcome::Interrupted,
+        Some(OutcomeCause::ChatArchived),
+    ) else {
+        panic!()
+    };
+    assert_eq!(s.wakes_requeued, 0);
+    let active: i64 = f
+        .board
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE status <> 'done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(active, 0);
+    // No notice for an archived chat or an interruption.
+    assert!(
+        f.board
+            .read_recent_messages(Some("dm-claude-1"), None, 10)
+            .unwrap()
+            .iter()
+            .all(|m| m.author != "system")
+    );
+}
