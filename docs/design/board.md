@@ -33,10 +33,19 @@ Build worktrees live outside the checkout, under `<XDG_STATE_HOME or ~/.local/st
 Named append-only message streams. Repo-wide channels (`general`, `intake`, `merges`, `escalations`) are seeded on `ab init`; each build creates `build-<slug>`; declarative custom channels (`[channels.<name>]`, [ADR 024](../decisions/024-custom-channels-roles-and-schedules.md)) are synced as `kind = 'custom'` and preserved as read-only history if later removed or disabled in config. Direct messages (`dm-<peer>`, ADR 025) are created on demand by the user as `kind = 'dm'`.
 - `id TEXT PRIMARY KEY` (e.g., `general`, `merges`, `user-feedback`, `build-sqlite-board`)
 - `kind TEXT NOT NULL` (`repo` | `build` | `custom` | `dm`; migrated online in `migrate_inner` after dropping event triggers and before recreating them)
-- `peer TEXT` (`kind = 'dm'` only: the one actor the user talks to, `director`, a reactive custom role or `lead:<slug>`; [ADR 025](../decisions/025-direct-messages.md))
+- `peer TEXT` (`kind = 'dm'` only: the one actor the user talks to, `director`, a reactive custom role, `lead:<slug>` or a chat agent `<runner>-<n>`; [ADR 025](../decisions/025-direct-messages.md), [ADR 027](../decisions/027-agent-chats.md))
+- `archived_at TEXT` (`kind = 'dm'` only: set by `ab dm archive`; an archived chat is read-only and hidden; reopening a Director/role/Lead chat clears it; ADR 027 §4)
 - `build_id TEXT REFERENCES builds(id)`
 - `pinned_summary TEXT` (rolling concise summary maintained by `lead`, `director`, a custom channel's configured `responder`, or a DM's `user`/`peer` to bound fresh-turn context)
 - `created_at TEXT NOT NULL`
+
+### `chat_agents`
+User-started raw harness sessions that are chat peers ([ADR 027](../decisions/027-agent-chats.md)).
+- `peer TEXT PRIMARY KEY` (`<runner>-<n>`, e.g. `claude-1`; `n` per runner is never reused)
+- `runner TEXT NOT NULL` (`claude` | `codex` | `agy`)
+- `model TEXT` (NULL = the harness's own default)
+- `created_at TEXT NOT NULL`
+- plus the runner layer's native-session bookkeeping for one resumed session per chat (e.g. `session_id TEXT`)
 
 ### `messages`
 Append-only prose + structured attachments.

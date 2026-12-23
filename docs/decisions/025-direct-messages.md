@@ -59,14 +59,14 @@ Specialists and external agents are not DM peers in v1 (see §7).
 
 As specified in [`interface.md`](../design/interface.md) §2 Channels Tab, "Direct messages":
 
-- a `DIRECT` sidebar section with a `+ New message` row;
-- a `Ctrl+N` "New message" picker;
-- a `@<peer> · direct message` feed with the inline composer and a reply indicator that follows the peer.
+- a `DIRECT` sidebar section with a `+ New` row;
+- a `Ctrl+N` "New chat" picker;
+- an `@<peer>` feed with the inline composer and a reply indicator that follows the peer.
 
 ### 7. Deferred (`[OPEN]`)
 
 - **[OPEN] Agent-initiated DMs:** whether the Director or a role may open a DM to ask the user something privately, and how that would interact with the Briefing's "needs your input" list.
-- **[OPEN] Other peers:** DMs with running specialists (short-lived, build-scoped) and with external agents (ADR 018/019).
+- **[OPEN] Other peers:** DMs with running specialists (short-lived, build-scoped) and with external agents (ADR 018/019). Raw harness sessions (chat agents) and archiving are decided in [ADR 027](027-agent-chats.md).
 - **[OPEN] Unread state:** Mission Control keeps zero passive unread badges (interface.md §2). Whether DMs are the exception (a reply you are waiting for) is left to field use.
 
 ## Consequences
