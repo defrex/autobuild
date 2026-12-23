@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use crate::board::restart::LiveRestartRows;
 use crate::board::{
     Board, BoardChangeSnapshot, Build, BuildRunnerOverride, Channel, Message, REPO_CHANNELS,
-    RunnerOverride, Ticket, TurnRun, VerifyReceipt, Wake, build_channel_id,
+    RunnerOverride, Ticket, TurnRun, VerifyReceipt, Wake,
 };
 use crate::config::board_db_path;
 use crate::runner_overrides::{DirectorFallbackHold, SpawnOverrideItem};
@@ -497,11 +497,21 @@ impl TuiDataLoader {
                         } else {
                             board.read_recent_messages(Some(&ch.id), None, MAX_CHANNEL_MESSAGES)?
                         };
+                        // ADR 028: a build channel resolves to its build through the stored
+                        // link; builds past the finished cap are looked up directly.
+                        let resolved_build = match (ch.kind.as_str(), ch.build_id.as_deref()) {
+                            ("build", Some(bid)) => match builds.iter().find(|b| b.id == bid) {
+                                Some(b) => Some(b.clone()),
+                                None => board.get_build_by_slug(bid)?,
+                            },
+                            _ => None,
+                        };
                         loaded_channel_reply_state = if ch.id == "general" {
                             general_reply_state
                         } else if let Some(r) = reply_responder_for_channel(
                             &ch.id,
                             ch.peer.as_deref(),
+                            resolved_build.as_ref().map(|b| b.slug.as_str()),
                             &self.channel_config,
                         ) {
                             let owned_wakes;
@@ -524,50 +534,29 @@ impl TuiDataLoader {
                             ChannelReplyState::Idle
                         };
 
-                        if ch.kind == "build" || ch.id.starts_with("build-") {
-                            let resolved_build = builds
-                                .iter()
-                                .find(|b| {
-                                    ch.build_id.as_deref() == Some(b.id.as_str())
-                                        || build_channel_id(&b.slug) == ch.id
-                                })
-                                .cloned()
-                                .or_else(|| {
-                                    ch.id
-                                        .strip_prefix("build-")
-                                        .and_then(|slug| board.get_build_by_slug(slug).ok())
-                                        .flatten()
-                                });
-
-                            if let Some(build) = resolved_build {
-                                let receipt = if let Some(rid) = build.verify_receipt_id.as_deref()
-                                {
-                                    match board.get_verify_receipt(rid)? {
-                                        Some(r) => Some(r),
-                                        None => board
-                                            .list_verify_receipts(&build.id, 1)?
-                                            .into_iter()
-                                            .next(),
+                        if let Some(build) = resolved_build {
+                            let receipt = if let Some(rid) = build.verify_receipt_id.as_deref() {
+                                match board.get_verify_receipt(rid)? {
+                                    Some(r) => Some(r),
+                                    None => {
+                                        board.list_verify_receipts(&build.id, 1)?.into_iter().next()
                                     }
-                                } else {
-                                    board.list_verify_receipts(&build.id, 1)?.into_iter().next()
-                                };
-
-                                if let Some(receipt) = receipt {
-                                    let (log_lines, log_truncated, log_error) =
-                                        read_receipt_log_excerpt(
-                                            &self.repo_root,
-                                            &receipt.log_path,
-                                        );
-                                    loaded_channel_receipt = Some(LoadedVerifyReceipt {
-                                        receipt,
-                                        log_lines,
-                                        log_truncated,
-                                        log_error,
-                                    });
                                 }
-                                loaded_channel_build = Some(build);
+                            } else {
+                                board.list_verify_receipts(&build.id, 1)?.into_iter().next()
+                            };
+
+                            if let Some(receipt) = receipt {
+                                let (log_lines, log_truncated, log_error) =
+                                    read_receipt_log_excerpt(&self.repo_root, &receipt.log_path);
+                                loaded_channel_receipt = Some(LoadedVerifyReceipt {
+                                    receipt,
+                                    log_lines,
+                                    log_truncated,
+                                    log_error,
+                                });
                             }
+                            loaded_channel_build = Some(build);
                         }
                     }
                     self.sync_tailed_turn(None);
@@ -956,14 +945,22 @@ pub(crate) fn active_channel_config(
 
 /// Maps a channel to its responder: repo channels (`#general`, `#intake`, `#merges`,
 /// `#escalations`) and enabled custom director channels → Director; enabled custom channels with
-/// an active reactive custom role responder → that role; `#build-<slug>` → `lead:<slug>`;
+/// an active reactive custom role responder → that role; a build's channel (`lead_slug` = the
+/// slug of the build linked through `channels.build_id`, ADR 028) → `lead:<slug>`;
 /// a DM (`peer` = its `channels.peer`, ADR 025) → the peer (`lead` label for `lead:<slug>`);
 /// anything else → `None`. `configured` holds [`active_channel_config`] responders.
 pub(crate) fn reply_responder_for_channel(
     channel_id: &str,
     peer: Option<&str>,
+    lead_slug: Option<&str>,
     configured: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,
 ) -> Option<ReplyResponder> {
+    if let Some(slug) = lead_slug.filter(|s| !s.is_empty()) {
+        return Some(ReplyResponder {
+            actor: format!("lead:{slug}"),
+            label: "lead".to_string(),
+        });
+    }
     if let Some(peer) = peer {
         return Some(ReplyResponder {
             actor: peer.to_string(),
@@ -990,14 +987,16 @@ pub(crate) fn reply_responder_for_channel(
             label: responder.to_string(),
         });
     }
-    let slug = channel_id.strip_prefix("build-")?;
-    if slug.is_empty() {
-        return None;
-    }
-    Some(ReplyResponder {
-        actor: format!("lead:{slug}"),
-        label: "lead".to_string(),
-    })
+    None
+}
+
+/// The id of `build_id`'s build channel among `channels` (ADR 028: matched by the stored link,
+/// so both `<slug>` and legacy `build-<slug>` names resolve).
+pub(crate) fn build_channel_in(channels: &[TuiChannelSummary], build_id: &str) -> Option<String> {
+    channels
+        .iter()
+        .find(|c| c.kind == "build" && c.build_id.as_deref() == Some(build_id))
+        .map(|c| c.id.clone())
 }
 
 /// Derives whether `responder` is queued or actively replying to an unanswered message in
@@ -1750,9 +1749,7 @@ mod tests {
 
         // Build without receipt -> build loaded, receipt None
         let snap_no = loader
-            .load_full(Some(&FeedLoadTarget::Channel(build_channel_id(
-                &b_without.slug,
-            ))))
+            .load_full(Some(&FeedLoadTarget::Channel(b_without.slug.clone())))
             .unwrap();
         assert_eq!(
             snap_no.loaded_channel_build.as_ref().unwrap().slug,
@@ -1762,9 +1759,7 @@ mod tests {
 
         // Build with receipt -> build + receipt + log lines loaded
         let snap_yes = loader
-            .load_full(Some(&FeedLoadTarget::Channel(build_channel_id(
-                &b_with.slug,
-            ))))
+            .load_full(Some(&FeedLoadTarget::Channel(b_with.slug.clone())))
             .unwrap();
         assert_eq!(
             snap_yes.loaded_channel_build.as_ref().unwrap().slug,
@@ -2075,7 +2070,7 @@ mod tests {
     fn reply_responder_maps_repo_channels_to_director_and_build_channels_to_lead() {
         for ch in ["general", "intake", "merges", "escalations"] {
             assert_eq!(
-                reply_responder_for_channel(ch, None, &Default::default()),
+                reply_responder_for_channel(ch, None, None, &Default::default()),
                 Some(ReplyResponder {
                     actor: "director".to_string(),
                     label: "director".to_string(),
@@ -2083,19 +2078,28 @@ mod tests {
                 "{ch}"
             );
         }
+        // A build channel maps through its linked build's slug under any name (ADR 028).
+        for ch in ["foo", "build-foo"] {
+            assert_eq!(
+                reply_responder_for_channel(ch, None, Some("foo"), &Default::default()),
+                Some(ReplyResponder {
+                    actor: "lead:foo".to_string(),
+                    label: "lead".to_string(),
+                }),
+                "{ch}"
+            );
+        }
+        // A `build-` name with no linked build is not a build channel.
         assert_eq!(
-            reply_responder_for_channel("build-foo", None, &Default::default()),
-            Some(ReplyResponder {
-                actor: "lead:foo".to_string(),
-                label: "lead".to_string(),
-            })
-        );
-        assert_eq!(
-            reply_responder_for_channel("build-", None, &Default::default()),
+            reply_responder_for_channel("build-foo", None, None, &Default::default()),
             None
         );
         assert_eq!(
-            reply_responder_for_channel("random", None, &Default::default()),
+            reply_responder_for_channel("build-", None, Some(""), &Default::default()),
+            None
+        );
+        assert_eq!(
+            reply_responder_for_channel("random", None, None, &Default::default()),
             None
         );
     }
@@ -2124,15 +2128,18 @@ mod tests {
         }
         let active = active_channel_config(&config);
         assert_eq!(
-            reply_responder_for_channel("user-feedback", None, &active),
+            reply_responder_for_channel("user-feedback", None, None, &active),
             Some(ReplyResponder {
                 actor: "feedback".into(),
                 label: "feedback".into(),
             })
         );
-        assert_eq!(reply_responder_for_channel("quiet", None, &active), None);
+        assert_eq!(
+            reply_responder_for_channel("quiet", None, None, &active),
+            None
+        );
         // A raw (unnormalized) map would wrongly attribute the disabled role.
-        assert!(reply_responder_for_channel("quiet", None, &config.channels).is_some());
+        assert!(reply_responder_for_channel("quiet", None, None, &config.channels).is_some());
     }
 
     #[test]
@@ -2214,31 +2221,17 @@ mod tests {
     #[test]
     fn channel_reply_state_freshness_is_strict_and_unstamped_running_falls_back() {
         let state = |wakes: &[Wake], turns: &[TurnRun], latest: Option<i64>| {
-            compute_channel_reply_state("build-a", "lead:a", wakes, turns, latest)
+            compute_channel_reply_state("a", "lead:a", wakes, turns, latest)
         };
         let lead_turn = vec![mk_active_turn("trn_lead_a", "lead:a")];
 
         // Equality: responder message id == wake.message_id makes the wake ineligible.
-        let pending = vec![mk_wake(
-            1,
-            "lead:a",
-            Some("build-a"),
-            Some(9),
-            "pending",
-            None,
-        )];
+        let pending = vec![mk_wake(1, "lead:a", Some("a"), Some(9), "pending", None)];
         assert_eq!(state(&pending, &[], Some(9)), ChannelReplyState::Idle);
         assert_eq!(state(&pending, &[], Some(8)), ChannelReplyState::Queued);
 
         // Claimed but not yet stamped with a turn (claim -> launch gap).
-        let unstamped = vec![mk_wake(
-            1,
-            "lead:a",
-            Some("build-a"),
-            Some(9),
-            "running",
-            None,
-        )];
+        let unstamped = vec![mk_wake(1, "lead:a", Some("a"), Some(9), "running", None)];
         assert_eq!(state(&unstamped, &[], None), ChannelReplyState::Queued);
         assert_eq!(
             state(&unstamped, &lead_turn, None),
@@ -2254,18 +2247,11 @@ mod tests {
     #[test]
     fn build_channel_reply_state_tracks_lead_wakes_only_for_that_channel() {
         let state = |wakes: &[Wake], turns: &[TurnRun], latest: Option<i64>| {
-            compute_channel_reply_state("build-a", "lead:a", wakes, turns, latest)
+            compute_channel_reply_state("a", "lead:a", wakes, turns, latest)
         };
         let lead_turn = vec![mk_active_turn("trn_lead_a", "lead:a")];
 
-        let queued = vec![mk_wake(
-            1,
-            "lead:a",
-            Some("build-a"),
-            Some(9),
-            "pending",
-            None,
-        )];
+        let queued = vec![mk_wake(1, "lead:a", Some("a"), Some(9), "pending", None)];
         assert_eq!(
             state(&queued, &lead_turn, Some(3)),
             ChannelReplyState::Queued
@@ -2274,7 +2260,7 @@ mod tests {
         let replying = vec![mk_wake(
             1,
             "lead:a",
-            Some("build-a"),
+            Some("a"),
             Some(9),
             "running",
             Some("trn_lead_a"),
@@ -2292,7 +2278,7 @@ mod tests {
         let other_channel = vec![mk_wake(
             2,
             "lead:a",
-            Some("build-b"),
+            Some("b"),
             Some(9),
             "running",
             Some("trn_lead_a"),
@@ -2306,7 +2292,7 @@ mod tests {
         let messageless = vec![mk_wake(
             3,
             "lead:a",
-            Some("build-a"),
+            Some("a"),
             None,
             "running",
             Some("trn_lead_a"),
@@ -2320,7 +2306,7 @@ mod tests {
         let director = vec![mk_wake(
             4,
             "director",
-            Some("build-a"),
+            Some("a"),
             Some(9),
             "running",
             Some("trn_dir"),
@@ -2332,7 +2318,7 @@ mod tests {
         let finished = vec![mk_wake(
             5,
             "lead:a",
-            Some("build-a"),
+            Some("a"),
             Some(9),
             "running",
             Some("trn_lead_old"),
@@ -2425,7 +2411,7 @@ mod tests {
                 25,
             )
             .unwrap();
-        let build_ch = build_channel_id(&build.slug);
+        let build_ch = board.build_channel(&build).unwrap();
         let lead = format!("lead:{}", build.slug);
         let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
         let load = |loader: &mut TuiDataLoader, cid: &str| {

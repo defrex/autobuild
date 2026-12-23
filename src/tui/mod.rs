@@ -1345,9 +1345,9 @@ mod tests {
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
-        // Open `#build-t-102-streaming-log-tailer` in the Channels tab.
+        // Open `#t-102-streaming-log-tailer` in the Channels tab.
         let target_slug = "t-102-streaming-log-tailer";
-        let target_ch = crate::board::build_channel_id(target_slug);
+        let target_ch = target_slug.to_string();
         app.handle_key(parse_key_sequence("f").unwrap()[0]);
         app.select_channel(target_ch.clone());
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
@@ -1629,7 +1629,7 @@ mod tests {
         let wakes_before = board_before.list_pending_wakes(None).unwrap().len();
         drop(board_before);
 
-        // 1. Open `#build-t-104-sqlite-wal-checkpoint` -> build header + `v receipt`
+        // 1. Open `#t-104-sqlite-wal-checkpoint` -> build header + `v receipt`
         let to_t104 = keys_to_select_build(fixture.repo_root(), "t-104-sqlite-wal-checkpoint");
         let open_t104 = parse_key_sequence(&format!("{to_t104}Enter")).unwrap();
         let frame_msgs =
@@ -1745,10 +1745,10 @@ mod tests {
         let snap = loader.load_full(None).unwrap();
         app.apply_snapshot(snap);
 
-        // Open `#build-t-104-sqlite-wal-checkpoint` and load its build + receipt.
+        // Open `#t-104-sqlite-wal-checkpoint` and load its build + receipt.
         app.channels_open = true;
         app.channels_focus = ChannelsFocus::List;
-        app.select_channel("build-t-104-sqlite-wal-checkpoint".to_string());
+        app.select_channel("t-104-sqlite-wal-checkpoint".to_string());
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
         assert!(app.active_channel_build().is_some());
@@ -1796,7 +1796,7 @@ mod tests {
 
         // Normal `select_channel` also clears `loaded_channel_build`, `loaded_channel_receipt`,
         // and `feed_receipt_view`.
-        app.select_channel("build-t-104-sqlite-wal-checkpoint".to_string());
+        app.select_channel("t-104-sqlite-wal-checkpoint".to_string());
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
         app.handle_key(v_key);
@@ -1981,7 +1981,7 @@ mod tests {
                 20,
             )
             .unwrap();
-        let build_ch = crate::board::build_channel_id(&build.slug);
+        let build_ch = board.build_channel(&build).unwrap();
         board
             .set_pinned_summary(
                 &build_ch,
@@ -2196,7 +2196,7 @@ mod tests {
                 20,
             )
             .unwrap();
-        let build_ch = crate::board::build_channel_id(&build.slug);
+        let build_ch = board.build_channel(&build).unwrap();
         let long_summary = [
             "T-22: **Long** `pinned_summary` for @lead with wide Unicode 日本語 🚀 and lots of context that wraps cleanly across multiple terminal rows.",
             "  - Bullet 1: verify height cap keeps message viewport healthy.",
@@ -2276,7 +2276,7 @@ mod tests {
                 20,
             )
             .unwrap();
-        let build_ch = crate::board::build_channel_id(&build.slug);
+        let build_ch = board.build_channel(&build).unwrap();
         board
             .set_pinned_summary(
                 &build_ch,
@@ -2377,7 +2377,7 @@ mod tests {
                 20,
             )
             .unwrap();
-        let build_ch = crate::board::build_channel_id(&build.slug);
+        let build_ch = board.build_channel(&build).unwrap();
 
         // Set Markdown pinned summaries for both Briefing (`#general`) and `#build-<slug>`.
         board
@@ -2591,7 +2591,7 @@ mod tests {
                 "PageDown should return `#general` chat to bottom at {w}x{h}:\n{build_back_bottom}"
             );
 
-            // 2. Channels tab: open `#build-t-20-markdown-demo` (Enter on the single build).
+            // 2. Channels tab: open `#t-20-markdown-demo` (Enter on the single build).
             app.focus = FocusPane::Builds;
             let act = app.handle_key(parse_key_sequence("Enter").unwrap()[0]);
             assert_eq!(act, AppAction::SelectionChanged);

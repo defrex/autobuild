@@ -63,16 +63,23 @@ fn build(slug: &str, status: &str, ticket_id: Option<&str>) -> Build {
     }
 }
 
-fn channel(id: &str) -> TuiChannelSummary {
+fn repo_channel(id: &str) -> TuiChannelSummary {
     TuiChannelSummary {
         id: id.to_string(),
-        kind: if id.starts_with("build-") {
-            "build"
-        } else {
-            "repo"
-        }
-        .to_string(),
+        kind: "repo".to_string(),
         build_id: None,
+        pinned_summary: None,
+        peer: None,
+        archived_at: None,
+    }
+}
+
+/// A build channel linked to `build_id` (ADR 028: the link, not the name, makes it a build's).
+fn build_channel(id: &str, build_id: &str) -> TuiChannelSummary {
+    TuiChannelSummary {
+        id: id.to_string(),
+        kind: "build".to_string(),
+        build_id: Some(build_id.to_string()),
         pinned_summary: None,
         peer: None,
         archived_at: None,
@@ -111,7 +118,7 @@ const NOTES: &str = "## Highlights\n\n- one\n- two\n\n## More\n\nline a\n\nline 
 fn available_app() -> App {
     let mut app = App::new(None);
     app.available_update = Some(Arc::new(release("9.9.9", NOTES)));
-    app.channels = vec![channel("general")];
+    app.channels = vec![repo_channel("general")];
     app
 }
 
@@ -387,7 +394,7 @@ fn open_upgrade_tickets_status_build_and_highest_version_rules() {
     assert_eq!(top.ticket.id, "#a");
 
     // `build_channel` only when the live build's channel exists.
-    let channels = vec![channel("general")];
+    let channels = vec![repo_channel("general")];
     let i = inputs(&tickets, &builds, &channels);
     assert!(matches!(
         badge_state(&i),
@@ -396,7 +403,17 @@ fn open_upgrade_tickets_status_build_and_highest_version_rules() {
             ..
         })
     ));
-    let channels = vec![channel("general"), channel("build-live")];
+    let channels = vec![repo_channel("general"), build_channel("live", "bld_live")];
+    let i = inputs(&tickets, &builds, &channels);
+    assert!(matches!(
+        badge_state(&i),
+        Some(UpdateBadge::Upgrading { build_channel: Some(ref c), .. }) if c == "live"
+    ));
+    // A legacy `build-<slug>` channel resolves through the same link.
+    let channels = vec![
+        repo_channel("general"),
+        build_channel("build-live", "bld_live"),
+    ];
     let i = inputs(&tickets, &builds, &channels);
     assert!(matches!(
         badge_state(&i),
@@ -1023,7 +1040,7 @@ fn upgrading_badge_click_navigates_to_build_feed_or_issue() {
     let mut app = available_app();
     app.tickets = vec![ticket("#5", "Upgrade Autobuild to 9.9.9", "in_progress")];
     app.builds = vec![build("up", "active", Some("#5"))];
-    app.channels.push(channel("build-up"));
+    app.channels.push(build_channel("build-up", "bld_up"));
     let (hits, _) = render(&mut app, 120, 20);
     click_rect(&mut app, hits.update_badge.unwrap(), &hits);
     assert_eq!(app.active_tab(), ScreenTab::Channels);

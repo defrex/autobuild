@@ -466,7 +466,7 @@ fn supervisor_lease_unverifiable_holder_refuses_and_changes_nothing() {
             .unwrap();
         b.enqueue_specialist_job(&build.id, "coder", None, "work", true, false)
             .unwrap();
-        b.enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+        b.enqueue_wake("lead:alpha", "timer", Some("alpha"), None)
             .unwrap();
         b.conn()
             .execute(

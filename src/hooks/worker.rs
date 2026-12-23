@@ -341,7 +341,7 @@ impl Worker {
             let mut skip_to: Option<i64> = None;
             let mut failed = false;
             for ev in &page {
-                let Some(event) = classify(&ev.source, &ev.payload) else {
+                let Some(event) = classify(&ev.source, ev.build_id.as_deref(), &ev.payload) else {
                     skip_to = Some(ev.id);
                     continue;
                 };

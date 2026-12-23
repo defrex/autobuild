@@ -219,7 +219,7 @@ fn upgrading_badge_clicks_through_to_issue_or_build_feed() {
         )
         .unwrap();
     let frame = dump(&ws, 120, 40, &click_badge());
-    assert!(frame.contains("#build-upgrade-ab"), "{frame}");
+    assert!(frame.contains("#upgrade-ab"), "{frame}");
 }
 
 #[test]

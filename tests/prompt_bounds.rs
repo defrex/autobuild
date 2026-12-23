@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-use autobuild::board::{Board, build_channel_id};
+use autobuild::board::Board;
 use autobuild::config::{Config, ResolvedRoleRunner, artifacts_dir, board_db_path};
 use autobuild::runner::{
     AGY_PROMPT_INLINE_MAX_BYTES, PROMPT_MESSAGES_MAX_BYTES, TurnRequest, compose_specialist_prompt,
@@ -119,7 +119,7 @@ poll_interval_ms = 50
     let build = director
         .build_start(&ticket.id, Some("lib-bounds"), None)
         .unwrap();
-    let ch = build_channel_id(&build.slug);
+    let ch = build.slug.clone();
 
     // Seed >200 KiB across 24 messages directly via Board API (total 25 messages with build_start).
     let db_path = board_db_path(&root);
@@ -336,7 +336,7 @@ runner = "codex"
     let build = director
         .build_start(&ticket.id, Some("e2e-bounds"), None)
         .unwrap();
-    let ch = build_channel_id(&build.slug);
+    let ch = build.slug.clone();
 
     // Seed >200 KiB channel history (24 messages + initial build_start = 25 messages) and queue
     // specialist jobs directly via Board API (never via oversized CLI args).
@@ -578,7 +578,7 @@ runner = "sh:cat > '{}'"
     let build = director
         .build_start(&ticket.id, Some("recent-window"), None)
         .unwrap();
-    let ch = build_channel_id(&build.slug);
+    let ch = build.slug.clone();
     let db_path = board_db_path(&root);
 
     // Channel window: 40 numbered posts after the build-start message.

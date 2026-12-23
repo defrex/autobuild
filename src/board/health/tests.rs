@@ -665,16 +665,16 @@ fn build_health_signals_reflect_board_rows() {
     assert!(!s.running_turn && !s.pending_wake && !s.armed_timer && !s.queued_job);
 
     board
-        .post_message("build-alpha", None, "coder:alpha", "hello", &[])
+        .post_message("alpha", None, "coder:alpha", "hello", &[])
         .unwrap();
     let last = board
-        .post_message("build-alpha", None, "user", "latest", &[])
+        .post_message("alpha", None, "user", "latest", &[])
         .unwrap();
     board
         .enqueue_specialist_job(&build.id, "planner", None, "plan", false, false)
         .unwrap();
     board
-        .set_timer("lead:alpha", "build-alpha", "check back", 600)
+        .set_timer("lead:alpha", "alpha", "check back", 600)
         .unwrap();
     board
         .conn()
@@ -687,7 +687,7 @@ fn build_health_signals_reflect_board_rows() {
     let s = board.build_health_signals(&build).unwrap();
     assert_eq!(s.last_post, Some((last.created_at, "user".to_string())));
     assert!(s.running_turn && s.armed_timer && s.queued_job);
-    // Posts by `user` in `#build-alpha` wake the Lead.
+    // Posts by `user` in `#alpha` wake the Lead.
     assert!(s.pending_wake);
 }
 
@@ -702,13 +702,7 @@ fn external_agent_wakes_are_not_health_signals() {
     }
     // A real mention in the build channel also enqueues one.
     board
-        .post_message(
-            "build-alpha",
-            None,
-            "lead:alpha",
-            "@external:claude hi",
-            &[],
-        )
+        .post_message("alpha", None, "lead:alpha", "@external:claude hi", &[])
         .unwrap();
     assert!(hc(&mut board, ts("2026-12-05T10:00:00Z"), 60).is_some());
 

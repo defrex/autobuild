@@ -16,9 +16,8 @@ use crate::board::overrides::{
 use crate::board::{
     Attachment, Board, Build, BuildRunnerOverride, Channel, CreateTicketOptions, Message,
     PostOptions, REPO_CHANNELS, RunnerOverride, SpecialistJob, Ticket, Timer, TimerCancel,
-    TimerEntry, TurnRun, UpdateTicketOptions, VerifyReceipt, Wake, build_channel_id,
-    merge_labels_case_insensitive, normalize_channel_id, validate_ticket_kind,
-    validate_ticket_priority, validate_ticket_status,
+    TimerEntry, TurnRun, UpdateTicketOptions, VerifyReceipt, Wake, merge_labels_case_insensitive,
+    normalize_channel_id, validate_ticket_kind, validate_ticket_priority, validate_ticket_status,
 };
 use crate::config::{self, Config, Layout, board_db_path, resolve_layout, validate_runner_spec};
 use crate::forge::parse_pr_number;
@@ -500,6 +499,8 @@ pub struct TicketShowReport {
 #[derive(Debug, Clone)]
 pub struct BuildStartOutcome {
     pub build: Build,
+    /// The build's channel id (ADR 028: its slug).
+    pub channel_id: String,
     /// Non-fatal warnings (printed to stderr by the CLI; JSON stdout is unchanged).
     pub warnings: Vec<String>,
 }
@@ -2157,8 +2158,14 @@ impl Service {
             if s.is_empty() {
                 bail!("could not derive a valid build slug");
             }
-            if board.get_build_by_slug(&s)?.is_some() {
-                bail!("a build with slug `{s}` already exists");
+            // ADR 028: the slug names the build's channel, so it shares the channel namespace.
+            if has_reserved_channel_prefix(&s) {
+                bail!(
+                    "build slug `{s}` may not start with `dm-` or `build-` (reserved channel prefixes); try `b-{s}`"
+                );
+            }
+            if let Some(why) = slug_conflict(&board, &self.config.channels, &s)? {
+                bail!("build slug `{s}` is taken: {why}");
             }
             s
         } else {
@@ -2166,7 +2173,7 @@ impl Service {
             if base.is_empty() {
                 bail!("could not derive a valid build slug");
             }
-            resolve_unique_implicit_slug(&board, &base)?
+            resolve_unique_implicit_slug(&board, &self.config.channels, &base)?
         };
 
         // Resolved before the ticket lease so a missing state home fails fast with nothing to
@@ -2373,7 +2380,7 @@ impl Service {
             }
         };
 
-        let ch = build_channel_id(&build.slug);
+        let ch = board.build_channel(&build)?;
         let mut warning_notes = Vec::new();
         if pre_start_status == "icebox" {
             warning_notes.push(format!(
@@ -2411,6 +2418,7 @@ impl Service {
 
         Ok(BuildStartOutcome {
             build,
+            channel_id: ch,
             warnings: sync_warnings,
         })
     }
@@ -2426,7 +2434,10 @@ impl Service {
         let build = board
             .get_build_by_slug(&resolved)?
             .with_context(|| format!("build not found: {resolved}"))?;
-        let channel = board.get_channel(&build_channel_id(&build.slug))?;
+        let channel = match board.channel_for_build(&build.id)? {
+            Some(id) => board.get_channel(&id)?,
+            None => None,
+        };
         let latest_receipt = match &build.verify_receipt_id {
             Some(id) => board.get_receipt(id)?,
             None => None,
@@ -2556,7 +2567,7 @@ impl Service {
         self.require_capability("builds", "increase build budget", false)?;
         let mut board = self.open_board()?;
         let updated = board.add_build_budget(slug, add_turns)?;
-        let ch = build_channel_id(&updated.slug);
+        let ch = board.build_channel(&updated)?;
         board.post_message(
             &ch,
             None,
@@ -2787,9 +2798,8 @@ impl Service {
             })
             .unwrap_or_default();
 
-        let build_ch = build_channel_id(&stats.build.slug);
-        match board.get_channel(&build_ch) {
-            Ok(Some(_)) => {
+        match board.channel_for_build(&stats.build.id) {
+            Ok(Some(build_ch)) => {
                 if let Err(err) =
                     board.post_message(&build_ch, None, &self.actor, &audit_body, &attachments)
                 {
@@ -2801,7 +2811,8 @@ impl Service {
             Ok(None) => {}
             Err(err) => {
                 warnings.push(format!(
-                    "channel lookup for #{build_ch} failed after build teardown committed: {err}"
+                    "build channel lookup for `{}` failed after build teardown committed: {err}",
+                    stats.build.slug
                 ));
             }
         }
@@ -3380,7 +3391,7 @@ impl Service {
         if let Some(o) = &job.spawn_override {
             override_note = format!(" with override {}{override_note}", o.describe());
         }
-        let ch = build_channel_id(&build.slug);
+        let ch = board.build_channel(&build)?;
         let _ = board.post_message_with_options(
             &ch,
             job.thread_id,
@@ -3507,19 +3518,24 @@ impl Service {
             bail!("timer duration must be positive");
         }
         let target_actor = target.unwrap_or(&self.actor).to_string();
+        let mut board = self.open_board()?;
         let ch = match channel {
             Some(c) => normalize_channel_id(c),
             None => {
-                if let Some(slug) = target_actor.strip_prefix("lead:") {
-                    build_channel_id(slug)
-                } else if let Some(ctx) = &self.build_context {
-                    build_channel_id(ctx)
-                } else {
-                    "general".to_string()
+                let build_slug = target_actor
+                    .strip_prefix("lead:")
+                    .or(self.build_context.as_deref());
+                match build_slug {
+                    Some(slug) => {
+                        let build = board
+                            .get_build_by_slug(slug)?
+                            .with_context(|| format!("build not found: {slug}"))?;
+                        board.build_channel(&build)?
+                    }
+                    None => "general".to_string(),
                 }
             }
         };
-        let mut board = self.open_board()?;
         board.set_timer(&target_actor, &ch, note, delay_seconds)
     }
 
@@ -3796,7 +3812,7 @@ impl Service {
             &build,
             &wt,
         )?;
-        let ch = build_channel_id(&build.slug);
+        let ch = board.build_channel(&build)?;
         let status_label = if !receipt.clean {
             "DIRTY"
         } else if receipt.passed {
@@ -4254,7 +4270,7 @@ impl Service {
                         options: quiet,
                     },
                     ForgePost {
-                        channel: build_channel_id(&build.slug),
+                        channel: board.build_channel(&build)?,
                         body: notice,
                         options: quiet,
                     },
@@ -4298,14 +4314,16 @@ impl Service {
                             &[],
                             PostOptions::default(),
                         );
-                        let _ = board.post_message_with_options(
-                            &build_channel_id(&build.slug),
-                            None,
-                            &self.actor,
-                            &msg,
-                            &[],
-                            quiet,
-                        );
+                        if let Ok(ch) = board.build_channel(&build) {
+                            let _ = board.post_message_with_options(
+                                &ch,
+                                None,
+                                &self.actor,
+                                &msg,
+                                &[],
+                                quiet,
+                            );
+                        }
                         bail!(msg);
                     }
                 };
@@ -4720,21 +4738,73 @@ pub fn sanitize_slug(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn resolve_unique_implicit_slug(board: &Board, base_slug: &str) -> Result<String> {
-    if board.get_build_by_slug(base_slug)?.is_none() {
-        return Ok(base_slug.to_string());
+/// Channel-id prefixes a build slug may never take (ADR 028): `dm-` (chats, ADR 025) and
+/// `build-` (legacy build channels).
+fn has_reserved_channel_prefix(s: &str) -> bool {
+    s.starts_with("dm-") || s.starts_with("build-")
+}
+
+/// Why `candidate` cannot be a new build slug, or `None` when it is free. A build's channel is
+/// named by its slug (ADR 028), so slugs share one namespace with every channel: repo channels,
+/// `[channels.*]` entries (enabled or not), existing builds, and any existing channel row.
+fn slug_conflict(
+    board: &Board,
+    channels: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,
+    candidate: &str,
+) -> Result<Option<String>> {
+    if REPO_CHANNELS.contains(&candidate) {
+        return Ok(Some(format!("reserved repo channel #{candidate}")));
+    }
+    if channels.contains_key(candidate) {
+        return Ok(Some(format!("configured channel [channels.{candidate}]")));
+    }
+    if board.get_build_by_slug(candidate)?.is_some() {
+        return Ok(Some(format!("build `{candidate}` already exists")));
+    }
+    if let Some(ch) = board.get_channel(candidate)? {
+        return Ok(Some(format!(
+            "existing channel #{candidate} (kind {})",
+            ch.kind
+        )));
+    }
+    Ok(None)
+}
+
+/// One implicit slug candidate from `base` plus `suffix` (`""` or `-N`), capped at 40 chars.
+/// A candidate that would start with `dm-` or `build-` gets a `b-` prefix first (ADR 028 §3);
+/// the prefix goes on before truncation so it survives it.
+fn shape_slug_candidate(base: &str, suffix: &str) -> String {
+    let shape = |prefix: &str| {
+        let max_prefix = 40usize.saturating_sub(suffix.len());
+        let p = prefix[..prefix.len().min(max_prefix)].trim_end_matches('-');
+        if p.is_empty() {
+            format!("b{suffix}")
+        } else {
+            format!("{p}{suffix}")
+        }
+    };
+    let plain = shape(base);
+    if has_reserved_channel_prefix(&plain) {
+        shape(&format!("b-{base}"))
+    } else {
+        plain
+    }
+}
+
+fn resolve_unique_implicit_slug(
+    board: &Board,
+    channels: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,
+    base_slug: &str,
+) -> Result<String> {
+    let first = shape_slug_candidate(base_slug, "");
+    debug_assert!(!has_reserved_channel_prefix(&first));
+    if slug_conflict(board, channels, &first)?.is_none() {
+        return Ok(first);
     }
     for n in 2usize..=10_000 {
-        let suffix = format!("-{n}");
-        let max_prefix = 40usize.saturating_sub(suffix.len());
-        let prefix = &base_slug[..base_slug.len().min(max_prefix)];
-        let prefix = prefix.trim_end_matches('-');
-        let candidate = if prefix.is_empty() {
-            format!("build{suffix}")
-        } else {
-            format!("{prefix}{suffix}")
-        };
-        if board.get_build_by_slug(&candidate)?.is_none() {
+        let candidate = shape_slug_candidate(base_slug, &format!("-{n}"));
+        debug_assert!(!has_reserved_channel_prefix(&candidate));
+        if slug_conflict(board, channels, &candidate)?.is_none() {
             return Ok(candidate);
         }
     }
@@ -5479,7 +5549,7 @@ mod tests {
             post(&dir, "general", "user", "backlog one");
             post(&dir, "general", "director", "backlog two");
             let g = post(&dir, "general", "director", "@external:claude in general");
-            let b = post(&dir, "build-x", "lead:x", "@external:claude in build");
+            let b = post(&dir, "x", "lead:x", "@external:claude in build");
             let claude = svc(&dir, "external:claude");
             let before = cursor_rows(&dir, "external:claude");
 
@@ -5498,10 +5568,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 got,
-                vec![
-                    ("general".to_string(), vec![g]),
-                    ("build-x".to_string(), vec![b])
-                ]
+                vec![("general".to_string(), vec![g]), ("x".to_string(), vec![b])]
             );
 
             let res = claude.wait_for(None, short(), true).unwrap();
@@ -5806,7 +5873,7 @@ mod tests {
                 .unwrap();
             post(&dir, "general", "user", "hello director");
             post(&dir, "intake", "lead:x", "@director look");
-            post(&dir, "build-x", "user", "hello lead");
+            post(&dir, "x", "user", "hello lead");
             post(&dir, "general", "director", "@external:claude hi");
             for target in ["director", "lead:x", "user"] {
                 let before = snapshot(&dir);

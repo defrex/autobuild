@@ -297,3 +297,58 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
         layout: resolution,
     }
 }
+
+/// `config.channel_conflict:<name>` (ADR 028): a `[channels.<name>]` entry whose name is already a
+/// build's channel. A new build's channel is named by its slug, so the two can collide; channel
+/// sync then refuses to open the Board. Reads through a read-only connection and skips silently
+/// when there is no Board or it cannot be read (like the git checks). A disabled entry is only a
+/// warning, because sync ignores disabled channels.
+pub(super) fn channel_conflict_checks(ctx: &super::Ctx<'_>) -> Vec<Check> {
+    let Some(config) = ctx.config.as_ref() else {
+        return Vec::new();
+    };
+    if !ctx.board_present || config.channels.is_empty() {
+        return Vec::new();
+    }
+    let db = crate::config::board_db_path(ctx.root);
+    let rows = (|| -> rusqlite::Result<Vec<(String, Option<String>)>> {
+        let conn = crate::board::open_read_only(&db)?;
+        let mut stmt = conn.prepare(
+            "SELECT c.id, b.slug FROM channels c LEFT JOIN builds b ON b.id = c.build_id
+             WHERE c.kind = 'build'",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    })();
+    let Ok(rows) = rows else {
+        return Vec::new();
+    };
+    let mut checks = Vec::new();
+    for (name, channel) in &config.channels {
+        let Some((_, slug)) = rows.iter().find(|(id, _)| id == name) else {
+            continue;
+        };
+        let owner = match slug {
+            Some(slug) => format!("build `{slug}`'s channel"),
+            None => "an orphaned build channel".to_string(),
+        };
+        let status = if channel.enabled {
+            Status::Error
+        } else {
+            Status::Warn
+        };
+        checks.push(
+            Check::new(
+                Category::Config,
+                format!("config.channel_conflict:{name}"),
+                status,
+                format!("[channels.{name}] conflicts with a build channel"),
+            )
+            .detail(format!("[channels.{name}] has the same name as {owner}"))
+            .hint(format!(
+                "rename [channels.{name}] in autobuild.toml (a build's channel is named by its slug)"
+            )),
+        );
+    }
+    checks
+}

@@ -14,9 +14,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 
-use crate::board::{
-    Build, BuildRunnerOverride, Message, RunnerOverride, Ticket, TurnRun, build_channel_id,
-};
+use crate::board::{Build, BuildRunnerOverride, Message, RunnerOverride, Ticket, TurnRun};
 use crate::runner_overrides::{DirectorFallbackHold, SpawnOverrideItem};
 use crate::stream::TurnStreamEvent;
 use crate::supervisor::SupervisorLogEntry;
@@ -27,7 +25,7 @@ use super::composer::{
 };
 use super::data::{
     AgentStreamPos, ChannelReplyState, FeedLoadTarget, LoadedVerifyReceipt, TuiChannelSummary,
-    TuiDataSnapshot,
+    TuiDataSnapshot, build_channel_in,
 };
 use super::palette::PulsePalette;
 use super::selection::{
@@ -1467,7 +1465,7 @@ impl App {
             .builds
             .iter()
             .filter(|b| !matches!(b.status.as_str(), "merged" | "aborted"))
-            .map(|b| build_channel_id(&b.slug))
+            .filter_map(|b| build_channel_in(&self.channels, &b.id))
             .collect();
 
         self.channels
@@ -1640,7 +1638,7 @@ impl App {
         })
     }
 
-    /// Returns the `#build-<slug>` channel id attached to `ticket_id`, preferring an active
+    /// Returns the build channel id attached to `ticket_id` (ADR 028), preferring an active
     /// build's channel and falling back to any build for that ticket whose channel still exists.
     pub fn channel_for_ticket(&self, ticket_id: &str) -> Option<String> {
         let build = self.active_build_for_ticket(ticket_id).or_else(|| {
@@ -1648,8 +1646,7 @@ impl App {
                 .iter()
                 .find(|b| b.ticket_id.as_deref() == Some(ticket_id))
         })?;
-        let ch_id = build_channel_id(&build.slug);
-        self.channels.iter().any(|c| c.id == ch_id).then_some(ch_id)
+        build_channel_in(&self.channels, &build.id)
     }
 
     fn reconcile_selected_ticket(&mut self) {
@@ -1843,8 +1840,12 @@ impl App {
     }
 
     fn open_build_feed(&mut self, slug: &str) -> bool {
-        let ch_id = build_channel_id(slug);
-        if self.channels.iter().any(|c| c.id == ch_id) {
+        let ch_id = self
+            .builds
+            .iter()
+            .find(|b| b.slug == slug)
+            .and_then(|b| build_channel_in(&self.channels, &b.id));
+        if let Some(ch_id) = ch_id {
             self.bump_view_epoch();
             self.select_channel(ch_id);
             self.channels_open = true;
@@ -3927,13 +3928,13 @@ mod tests {
 
         let mut app = fresh();
         let mut draft = Composer::new();
-        app.channel_drafts.insert("build-x".into(), Composer::new());
+        app.channel_drafts.insert("x".into(), Composer::new());
         assert!(
             !app.has_unsent_draft(),
             "an empty channel draft does not count"
         );
         draft.insert_str("note");
-        app.channel_drafts.insert("build-x".into(), draft);
+        app.channel_drafts.insert("x".into(), draft);
         assert!(app.has_unsent_draft());
 
         let mut app = fresh();
@@ -4262,7 +4263,7 @@ mod tests {
         }];
         for slug in build_slugs {
             chs.push(TuiChannelSummary {
-                id: build_channel_id(slug),
+                id: slug.to_string(),
                 kind: "build".to_string(),
                 build_id: Some(format!("bld_{slug}")),
                 pinned_summary: None,
@@ -4364,7 +4365,7 @@ mod tests {
                 vec!["alpha", "beta"]
             );
             // Sticky build in Builds must NOT leak into visible_channels when Channels is closed.
-            assert!(!app.visible_channels().iter().any(|c| c.id == "build-alpha"));
+            assert!(!app.visible_channels().iter().any(|c| c.id == "alpha"));
             app
         };
 
@@ -4527,16 +4528,16 @@ mod tests {
         ));
         assert_eq!(app.selected_build_slug.as_deref(), Some("alpha"));
 
-        // Press Enter on sticky finished build -> opens `#build-alpha` in the Channels tab.
+        // Press Enter on sticky finished build -> opens `#alpha` in the Channels tab.
         let act = app.handle_key(parse_key_sequence("Enter").unwrap()[0]);
         assert_eq!(act, AppAction::SelectionChanged);
         assert!(app.channels_open);
         assert_eq!(
             app.selected_feed,
-            FeedLoadTarget::Channel("build-alpha".to_string())
+            FeedLoadTarget::Channel("alpha".to_string())
         );
         // Channel stays visible in `visible_channels()` while the Channels tab is open.
-        assert!(app.visible_channels().iter().any(|c| c.id == "build-alpha"));
+        assert!(app.visible_channels().iter().any(|c| c.id == "alpha"));
 
         // Press Esc -> focuses tabs, then Left -> returns to Dashboard; both finished build and
         // its channel disappear, and `selected_feed` falls back to repo channel `#general`.
@@ -4550,7 +4551,7 @@ mod tests {
         assert!(!app.channels_open);
         assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
         assert!(!app.visible_builds().iter().any(|b| b.slug == "alpha"));
-        assert!(!app.visible_channels().iter().any(|c| c.id == "build-alpha"));
+        assert!(!app.visible_channels().iter().any(|c| c.id == "alpha"));
         assert_eq!(
             app.selected_feed,
             FeedLoadTarget::Channel("general".to_string())
@@ -5153,8 +5154,8 @@ mod tests {
     fn active_channel_reply_state_requires_loaded_channel_to_match_selection() {
         let mut app = App::new(None);
         app.channels_open = true;
-        app.selected_feed = FeedLoadTarget::Channel("build-alpha".to_string());
-        app.loaded_channel_id = Some("build-alpha".to_string());
+        app.selected_feed = FeedLoadTarget::Channel("alpha".to_string());
+        app.loaded_channel_id = Some("alpha".to_string());
         app.loaded_channel_reply_state = ChannelReplyState::Queued;
         assert_eq!(app.active_channel_reply_state(), ChannelReplyState::Queued);
 
@@ -5163,7 +5164,7 @@ mod tests {
         assert_eq!(app.active_channel_reply_state(), ChannelReplyState::Idle);
 
         // Selecting a different channel resets the loaded state immediately.
-        app.select_channel("build-beta".to_string());
+        app.select_channel("beta".to_string());
         assert_eq!(app.loaded_channel_reply_state, ChannelReplyState::Idle);
     }
 
@@ -5175,14 +5176,14 @@ mod tests {
         app.general_reply_state = ChannelReplyState::Replying;
         assert!(app.visible_channel_replying());
 
-        // Channels on #build-alpha Replying -> animate.
+        // Channels on #alpha Replying -> animate.
         app.channels_open = true;
-        app.selected_feed = FeedLoadTarget::Channel("build-alpha".to_string());
-        app.loaded_channel_id = Some("build-alpha".to_string());
+        app.selected_feed = FeedLoadTarget::Channel("alpha".to_string());
+        app.loaded_channel_id = Some("alpha".to_string());
         app.loaded_channel_reply_state = ChannelReplyState::Replying;
         assert!(app.visible_channel_replying());
 
-        // Channels on #build-alpha Idle while #general Replying -> no animation.
+        // Channels on #alpha Idle while #general Replying -> no animation.
         app.loaded_channel_reply_state = ChannelReplyState::Idle;
         assert!(!app.visible_channel_replying());
 
@@ -5223,10 +5224,10 @@ mod tests {
 
     // --- T-74: per-channel Channels drafts and the receipt toggle -----------------------------
 
-    const CH_A: &str = "build-a";
-    const CH_B: &str = "build-b";
+    const CH_A: &str = "a";
+    const CH_B: &str = "b";
 
-    /// Channels open on `#general` (sidebar focused) with `#build-a` and `#build-b` listed.
+    /// Channels open on `#general` (sidebar focused) with `#a` and `#b` listed.
     fn feeds_app() -> App {
         let mut app = App::new(None);
         app.apply_snapshot(make_test_snapshot(
@@ -5287,7 +5288,7 @@ mod tests {
         press(&mut app, "Left");
         assert_eq!(app.active_feed_composer().cursor(), 1);
 
-        // Sidebar `j` moves from `#build-a` to `#build-b`, whose draft starts empty.
+        // Sidebar `j` moves from `#a` to `#b`, whose draft starts empty.
         press(&mut app, "Tab");
         assert_eq!(press(&mut app, "j"), AppAction::SelectionChanged);
         assert_eq!(app.selected_feed, FeedLoadTarget::Channel(CH_B.to_string()));
@@ -5295,7 +5296,7 @@ mod tests {
         assert!(!app.active_feed_composer().has_attachments());
         press(&mut app, "i,b,b");
 
-        // Back to `#build-a`: text, attachment and cursor are intact; `#build-b` kept its own.
+        // Back to `#a`: text, attachment and cursor are intact; `#b` kept its own.
         press(&mut app, "Tab,k");
         let a = app.active_feed_composer();
         assert_eq!(a.text(), "aa");
@@ -5344,7 +5345,7 @@ mod tests {
     fn ingest_lands_in_originating_channel() {
         let mut app = feeds_app();
 
-        // Ctrl+V clipboard image, completing after a switch to `#build-b`.
+        // Ctrl+V clipboard image, completing after a switch to `#b`.
         focus_channel(&mut app, CH_A);
         assert_eq!(
             press(&mut app, "ctrl+v"),
@@ -5359,7 +5360,7 @@ mod tests {
         assert!(!app.draft_for(CH_B).has_attachments());
         let notice = app.status_notice.clone().unwrap();
         assert!(
-            notice.starts_with("Attached shot.png") && notice.ends_with(" to #build-a"),
+            notice.starts_with("Attached shot.png") && notice.ends_with(" to #a"),
             "{notice}"
         );
         assert!(!app.status_notice_warn);
@@ -5510,7 +5511,7 @@ mod tests {
         app.finish_channel_send(CH_A, Ok(0));
         assert!(app.draft_for(CH_A).is_empty());
         assert_eq!(app.draft_for(CH_B).text(), "bb");
-        assert_eq!(app.status_notice.as_deref(), Some("Sent to #build-a"));
+        assert_eq!(app.status_notice.as_deref(), Some("Sent to #a"));
 
         // A failed send keeps the draft.
         let mut app = feeds_app();
@@ -5596,7 +5597,7 @@ mod tests {
         app.draft_for_mut(CH_B).insert_str("hello");
         app.select_feed_item(&FeedItem::Channel(CH_A.to_string()));
 
-        // Hit regions of the last frame, which drew `#build-a`'s composer.
+        // Hit regions of the last frame, which drew `#a`'s composer.
         let text_rect = Rect::new(5, 20, 30, 2);
         let mut hits = HitRegions {
             modal_view: Some(Rect::new(0, 0, 80, 30)),
@@ -5612,20 +5613,20 @@ mod tests {
             ..HitRegions::default()
         };
 
-        // Input pumped before the next render switches to `#build-b`.
+        // Input pumped before the next render switches to `#b`.
         app.select_feed_item(&FeedItem::Channel(CH_B.to_string()));
         assert_eq!(click(&mut app, 10, 23, &hits), AppAction::None);
         assert_eq!(attachment_names(app.draft_for(CH_B)), vec!["b1.png"]);
         assert_eq!(app.draft_for(CH_A).attachments().len(), 2);
 
-        // A stale cursor click does not move `#build-b`'s cursor (focus still follows).
+        // A stale cursor click does not move `#b`'s cursor (focus still follows).
         app.channels_focus = ChannelsFocus::List;
         assert_eq!(app.draft_for(CH_B).cursor(), 5);
         click(&mut app, 7, 20, &hits);
         assert_eq!(app.draft_for(CH_B).cursor(), 5);
         assert_eq!(app.channels_focus, ChannelsFocus::View);
 
-        // Once the frame is redrawn for `#build-b`, the chip applies to it.
+        // Once the frame is redrawn for `#b`, the chip applies to it.
         hits.composer_owner = Some(CH_B.to_string());
         click(&mut app, 10, 23, &hits);
         assert!(!app.draft_for(CH_B).has_attachments());
@@ -5658,7 +5659,7 @@ mod tests {
             ..HitRegions::default()
         };
 
-        // Badge drawn for `#build-a`: swallowed, no toggle, no cursor placement.
+        // Badge drawn for `#a`: swallowed, no toggle, no cursor placement.
         assert_eq!(click(&mut app, 62, 29, &hits), AppAction::None);
         assert!(!app.feed_receipt_view);
         assert_eq!(app.draft_for(CH_B).cursor(), 2);
@@ -5681,7 +5682,7 @@ mod tests {
         app.composer.add_attachment(pending("dash.png")).unwrap();
         let mut hits = HitRegions {
             attachment_remove: vec![(Rect::new(10, 20, 2, 1), 0)],
-            composer_owner: Some("build-x".to_string()),
+            composer_owner: Some("x".to_string()),
             ..HitRegions::default()
         };
         assert_eq!(click(&mut app, 10, 20, &hits), AppAction::None);
@@ -6042,7 +6043,7 @@ mod tests {
         let missing_hits = HitRegions {
             ticket_links: vec![TicketLinkHit {
                 rect: Rect::new(10, 3, 8, 1),
-                target: LinkTarget::Channel("build-missing".to_string()),
+                target: LinkTarget::Channel("missing".to_string()),
                 owner: LinkOwner::Ticket("T-1".to_string()),
                 group: 0,
             }],
@@ -6055,7 +6056,7 @@ mod tests {
             app.status_notice
                 .as_deref()
                 .unwrap_or("")
-                .contains("Channel #build-missing not found")
+                .contains("Channel #missing not found")
         );
     }
 }

@@ -577,7 +577,7 @@ const GUARD: Option<&str> = Some("sup|me");
 
 fn launch_job(f: &mut Fixture, job: &SpecialistJob, turn_id: &str, resumed_from: Option<&str>) {
     let delivery = PromptDelivery {
-        launch_hwm: Some(f.board.latest_message_id("build-alpha").unwrap()),
+        launch_hwm: Some(f.board.latest_message_id("alpha").unwrap()),
         ..PromptDelivery::new()
     };
     let spec = LaunchSpec {
@@ -659,7 +659,7 @@ fn timeout_notice_reports_the_real_duration() {
             .board
             .conn()
             .query_row(
-                "SELECT body FROM messages WHERE channel_id = 'build-alpha' AND body LIKE '%TIMED OUT%'",
+                "SELECT body FROM messages WHERE channel_id = 'alpha' AND body LIKE '%TIMED OUT%'",
                 [],
                 |r| r.get(0),
             )
@@ -866,7 +866,7 @@ fn launch_lead(
     through: i64,
 ) -> std::result::Result<TurnRun, LaunchRefusal> {
     let mut delivery = PromptDelivery::new();
-    delivery.set_through("build-alpha", through);
+    delivery.set_through("alpha", through);
     let spec = LaunchSpec {
         capture: None,
         review_turns_interval: 0,
@@ -912,15 +912,15 @@ fn coordinator_outcome_table_and_owned_wakes() {
         ] {
             let mut f = fixture();
             f.board
-                .post_message("build-alpha", None, "user", "hello", &[])
+                .post_message("alpha", None, "user", "hello", &[])
                 .unwrap();
             // The user post enqueued a mention/user_message wake; add a timer wake (no message).
             f.board
-                .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+                .enqueue_wake("lead:alpha", "timer", Some("alpha"), None)
                 .unwrap();
             let claimed = claim(&mut f.board, "lead:alpha");
             assert_eq!(claimed.len(), 2);
-            let through = f.board.latest_message_id("build-alpha").unwrap();
+            let through = f.board.latest_message_id("alpha").unwrap();
             if resumed {
                 insert_turn(&f.board, "t_prev", None);
             }
@@ -950,7 +950,7 @@ fn coordinator_outcome_table_and_owned_wakes() {
             // A wake arriving after launch is never owned by the older turn.
             let late = f
                 .board
-                .enqueue_wake(actor, "mention", Some("build-alpha"), None)
+                .enqueue_wake(actor, "mention", Some("alpha"), None)
                 .unwrap();
             let CompletionResult::Completed(s) = complete(&mut f, "t_lead", outcome, None) else {
                 panic!()
@@ -983,7 +983,7 @@ fn coordinator_outcome_table_and_owned_wakes() {
                 }
             }
             assert_eq!(s.cursors_acked, ack, "{outcome:?}");
-            let cursor = f.board.get_cursor(actor, "build-alpha").unwrap();
+            let cursor = f.board.get_cursor(actor, "alpha").unwrap();
             assert_eq!(cursor == through, ack, "{outcome:?}");
             assert!(
                 f.board
@@ -998,10 +998,10 @@ fn coordinator_outcome_table_and_owned_wakes() {
 fn launch_rolls_back_on_stamp_mismatch_hold_or_fence() {
     let mut f = fixture();
     f.board
-        .post_message("build-alpha", None, "user", "a", &[])
+        .post_message("alpha", None, "user", "a", &[])
         .unwrap();
     f.board
-        .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+        .enqueue_wake("lead:alpha", "timer", Some("alpha"), None)
         .unwrap();
     let claimed = claim(&mut f.board, "lead:alpha");
     // A claimed ID is externally completed before launch.
@@ -1211,7 +1211,7 @@ fn running_wake_repair_and_stale_lease_cleanup() {
     let mut f = fixture();
     // Unowned running wake (claim then crash before launch).
     f.board
-        .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+        .enqueue_wake("lead:alpha", "timer", Some("alpha"), None)
         .unwrap();
     claim(&mut f.board, "lead:alpha");
     // Owned by an ended interrupted turn, and by a held open turn.
@@ -1230,7 +1230,7 @@ fn running_wake_repair_and_stale_lease_cleanup() {
             .unwrap();
         let w = f
             .board
-            .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+            .enqueue_wake("lead:alpha", "timer", Some("alpha"), None)
             .unwrap();
         f.board
             .conn()
@@ -1368,7 +1368,7 @@ fn hold_placement_converts_leases_blocks_build_and_dedupes_escalation() {
 
 fn held_lead(f: &mut Fixture, turn: &str) {
     f.board
-        .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+        .enqueue_wake("lead:alpha", "timer", Some("alpha"), None)
         .unwrap();
     let claimed = claim(&mut f.board, "lead:alpha");
     f.board
@@ -1479,11 +1479,11 @@ fn reconcile_requests_refuse_apply_and_supersede() {
 #[test]
 fn delivery_record_roundtrip_and_cumulative_merge() {
     let mut d = PromptDelivery::new();
-    d.set_through("build-x", 10);
-    d.set_through("build-x", 7);
+    d.set_through("x", 10);
+    d.set_through("x", 7);
     d.add_cross([5, 3]);
     d.add_cross([3, 9]);
-    assert_eq!(d.through("build-x"), Some(10));
+    assert_eq!(d.through("x"), Some(10));
     assert_eq!(d.cross, vec![3, 5, 9]);
     let parsed = PromptDelivery::parse(&d.to_json()).unwrap();
     assert_eq!(parsed, d);
@@ -1493,9 +1493,9 @@ fn delivery_record_roundtrip_and_cumulative_merge() {
 
 fn launch_with_choice(f: &mut Fixture, turn_id: &str, from: &str, require_latest: bool) -> TurnRun {
     let mut fresh = PromptDelivery::new();
-    fresh.set_through("build-alpha", 1);
+    fresh.set_through("alpha", 1);
     let mut resumed = PromptDelivery::new();
-    resumed.set_through("build-alpha", 7);
+    resumed.set_through("alpha", 7);
     let spec = LaunchSpec {
         capture: None,
         review_turns_interval: 0,
@@ -1550,7 +1550,7 @@ fn launch_tx_picks_resume_only_while_the_candidate_is_still_valid() {
     assert_eq!(t1.runner_session_id.as_deref(), Some("old-sess"));
     assert_eq!(t1.session_source.as_deref(), Some("resumed"));
     let d = PromptDelivery::parse(t1.prompt_delivery.as_deref().unwrap()).unwrap();
-    assert_eq!(d.through("build-alpha"), Some(7));
+    assert_eq!(d.through("alpha"), Some(7));
 
     // Already resumed: a second launch from the same candidate falls back to fresh.
     let t2 = launch_with_choice(&mut f, "t2", "t0", false);
@@ -1558,7 +1558,7 @@ fn launch_tx_picks_resume_only_while_the_candidate_is_still_valid() {
     assert_eq!(t2.runner_session_id.as_deref(), Some("fresh-sess"));
     assert_eq!(t2.session_source.as_deref(), Some("preassigned"));
     let d = PromptDelivery::parse(t2.prompt_delivery.as_deref().unwrap()).unwrap();
-    assert_eq!(d.through("build-alpha"), Some(1));
+    assert_eq!(d.through("alpha"), Some(1));
 
     // Unfinished candidate: fresh.
     insert_lead_turn(&f.board, "u0", "2026-01-02T00:00:00Z", None);
@@ -2144,8 +2144,11 @@ fn is_review_mark_table() {
 
 #[test]
 fn review_notice_body_mentions_only_director() {
-    let body = review_notice_body("alpha", 25, 75);
+    let body = review_notice_body("alpha", "alpha", 25, 75);
     assert!(body.starts_with("@director "));
+    // ADR 028: the notice names the build's actual channel, in either naming form.
+    assert!(body.contains("Check `#alpha`."), "{body}");
+    assert!(review_notice_body("alpha", "alpha", 25, 75).contains("Check `#alpha`."));
     assert!(body.contains("Build `alpha` has used 25/75 turns."));
     assert!(body.contains("it keeps running"));
     assert!(!body.contains("@lead"));
@@ -2227,7 +2230,7 @@ fn refused_launch_at_mark_posts_no_notice() {
     let mut f = review_fixture(75);
     run_turns_to(&mut f, 24, 25);
     f.board
-        .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+        .enqueue_wake("lead:alpha", "timer", Some("alpha"), None)
         .unwrap();
     let claimed = claim(&mut f.board, "lead:alpha");
     // Completed externally before launch: the stamp check refuses the launch.

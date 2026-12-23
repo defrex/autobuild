@@ -551,13 +551,7 @@ fn reconcile_935_closes_stuck_running_row_and_releases_write_lease() {
     let mut e = env();
     let job = e.coder_turn(TURN, 500, Some("sess-1"));
     e.board
-        .post_message(
-            "build-alpha",
-            None,
-            "coder:alpha",
-            "done: all tests pass",
-            &[],
-        )
+        .post_message("alpha", None, "coder:alpha", "done: all tests pass", &[])
         .unwrap();
     assert_eq!(e.job_status(&job), "running");
     let holder: String = e
@@ -1032,7 +1026,7 @@ fn successor_mode(e: &Env, job: &str) -> Option<String> {
 fn job_txn_crash_after_claim_before_launch_requeues_the_wake() {
     let mut e = env();
     e.board
-        .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+        .enqueue_wake("lead:alpha", "timer", Some("alpha"), None)
         .unwrap();
     e.board
         .conn()
@@ -1336,7 +1330,7 @@ impl Env {
         let (build_id, ch) = if actor == "director" {
             (None, "general".to_string())
         } else {
-            (Some(self.build_id.clone()), "build-alpha".to_string())
+            (Some(self.build_id.clone()), "alpha".to_string())
         };
         let msg = self
             .board
@@ -1495,7 +1489,7 @@ fn assume_dead_lead_requeues_wakes_and_next_lead_turn_is_fresh() {
         1
     );
     let esc0 = escalations(&e);
-    let build0 = e.count("SELECT COUNT(*) FROM messages WHERE channel_id = 'build-alpha'");
+    let build0 = e.count("SELECT COUNT(*) FROM messages WHERE channel_id = 'alpha'");
     e.board
         .insert_reconcile_requests(&[TURN.to_string()], "user", "lead box wiped")
         .unwrap();
@@ -1517,7 +1511,7 @@ fn assume_dead_lead_requeues_wakes_and_next_lead_turn_is_fresh() {
     );
     assert_eq!(escalations(&e), esc0 + 1);
     assert_eq!(
-        e.count("SELECT COUNT(*) FROM messages WHERE channel_id = 'build-alpha'"),
+        e.count("SELECT COUNT(*) FROM messages WHERE channel_id = 'alpha'"),
         build0 + 1
     );
     assert_eq!(
@@ -1639,7 +1633,7 @@ fn crash_after_shutdown_footer_lead_requeues_claimed_wakes_and_resumes() {
         .board
         .enqueue_wake("lead:alpha", "timer", None, None)
         .unwrap();
-    let cursor0 = e.board.get_cursor("lead:alpha", "build-alpha").unwrap();
+    let cursor0 = e.board.get_cursor("lead:alpha", "alpha").unwrap();
     shutdown_footer_before_completion(&e, TURN);
     e.startup(&Fixture::new(), &RecordingSignaller::new());
     let t = e.turn(TURN);
@@ -1654,10 +1648,7 @@ fn crash_after_shutdown_footer_lead_requeues_claimed_wakes_and_resumes() {
         )),
         1
     );
-    assert_eq!(
-        e.board.get_cursor("lead:alpha", "build-alpha").unwrap(),
-        cursor0
-    );
+    assert_eq!(e.board.get_cursor("lead:alpha", "alpha").unwrap(), cursor0);
     assert_eq!(escalations(&e), 0, "no ADR 009 escalation");
     assert_eq!(
         e.next_resume("lead:alpha", 3).map(|t| t.id).as_deref(),
@@ -1903,7 +1894,7 @@ fn startup_reconcile_failed_lead_footer_escalates_with_live_snippet() {
     for timed_out in [false, true] {
         let mut e = env();
         let wakes = e.coordinator_turn("lead:alpha", TURN, 600, Some("sess-L"), None);
-        let cursor0 = e.board.get_cursor("lead:alpha", "build-alpha").unwrap();
+        let cursor0 = e.board.get_cursor("lead:alpha", "alpha").unwrap();
         failed_footer_before_completion(&e, TURN, "LEAD BOOM", timed_out);
         e.startup(&Fixture::new(), &RecordingSignaller::new());
         let t = e.turn(TURN);
@@ -1927,7 +1918,7 @@ fn startup_reconcile_failed_lead_footer_escalates_with_live_snippet() {
         let bodies = escalation_bodies(&e);
         assert_eq!(bodies, vec![expected], "timed_out={timed_out}");
         assert!(e.completed(&wakes));
-        assert!(e.board.get_cursor("lead:alpha", "build-alpha").unwrap() > cursor0);
+        assert!(e.board.get_cursor("lead:alpha", "alpha").unwrap() > cursor0);
         no_stuck_rows(&e);
 
         // Rerun: already finalized, nothing duplicated or rewritten.

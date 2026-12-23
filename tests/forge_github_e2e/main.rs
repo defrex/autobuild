@@ -728,6 +728,7 @@ fn external_merge_auto_finalizes_without_director_turn() {
     let prompt = autobuild::runner::compose_lead_prompt_with(
         &autobuild::config::resolve_layout(&root).layout().unwrap(),
         &build(&root, "feat"),
+        "feat",
         None,
         &[],
         &[],

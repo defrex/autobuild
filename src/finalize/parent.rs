@@ -16,7 +16,8 @@ use crate::board::finalize::{
     complete_if_settled_tx, post_all_tx,
 };
 use crate::board::lifecycle::acquire_lease_tx;
-use crate::board::{Attachment, Board, Build, PostOptions, build_channel_id};
+use crate::board::queries::channel_for_build_conn;
+use crate::board::{Attachment, Board, Build, PostOptions};
 use crate::git::{self, BoundedGit, FetchOutcome, InheritLock, sync::QUIET_GIT_CONFIG};
 use crate::worktree_lock::{LockDiag, WorktreeLock, describe_holder};
 
@@ -662,12 +663,7 @@ pub(super) fn publish_parent_tx(
                     .to_string(),
             );
         }
-        let parent_ch = build_channel_id(&parent.slug);
-        if Board::get_channel_tx(tx, &parent_ch)?.is_none() {
-            result.error = Some(format!(
-                "parent build channel `#{parent_ch}` does not exist"
-            ));
-        } else {
+        if let Some(parent_ch) = channel_for_build_conn(tx, &parent.id)? {
             posts.push(StepPost {
                 channel: parent_ch,
                 author: author.to_string(),
@@ -681,6 +677,11 @@ pub(super) fn publish_parent_tx(
                     .collect(),
                 options: PostOptions::default(),
             });
+        } else {
+            result.error = Some(format!(
+                "parent build `{}` has no build channel",
+                parent.slug
+            ));
         }
     }
     finish_parent_tx(

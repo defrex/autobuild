@@ -1334,7 +1334,7 @@ mod tests {
         // The quoted notice text must track the body the daemon actually posts (ADR 013).
         let quoted = "has used N/B turns. Review whether it is making progress; it keeps running.";
         assert!(canonical.contains(quoted));
-        let posted = crate::board::lifecycle::review_notice_body("x", 7, 9);
+        let posted = crate::board::lifecycle::review_notice_body("x", "x", 7, 9);
         assert!(posted.contains(&quoted.replace("N/B", "7/9")), "{posted}");
     }
 

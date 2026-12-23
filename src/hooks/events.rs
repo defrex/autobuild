@@ -105,7 +105,9 @@ fn str_field<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// The catalog event a journal row is, or `None` for a row this release does not deliver.
-pub fn classify(source: &str, payload: &Value) -> Option<&'static str> {
+/// `build_id` is the row's `board_events.build_id`; for a message the trigger fills it from the
+/// channel's stored build link, so a build channel is recognized under any name (ADR 028).
+pub fn classify(source: &str, build_id: Option<&str>, payload: &Value) -> Option<&'static str> {
     match source {
         "message" => {
             let channel = str_field(payload, "channel")?;
@@ -114,7 +116,7 @@ pub fn classify(source: &str, payload: &Value) -> Option<&'static str> {
                 "intake" => "message.intake",
                 "merges" => "message.merges",
                 "escalations" => "message.escalations",
-                c if c.starts_with("build-") => "message.build",
+                _ if build_id.is_some() => "message.build",
                 _ => "message.other",
             })
         }
@@ -262,22 +264,33 @@ mod tests {
             ("intake", "message.intake"),
             ("merges", "message.merges"),
             ("escalations", "message.escalations"),
-            ("build-x", "message.build"),
             ("random", "message.other"),
+            // A `build-` name alone is not a build channel; the stored link decides.
+            ("build-foo", "message.other"),
         ] {
             assert_eq!(
-                classify("message", &json!({ "channel": channel })),
+                classify("message", None, &json!({ "channel": channel })),
                 Some(want)
             );
         }
-        assert_eq!(classify("message", &json!({})), None);
+        // Any name linked to a build is a build channel: new (`<slug>`) and legacy forms.
+        for channel in ["fix-login", "build-fix-login"] {
+            assert_eq!(
+                classify("message", Some("bld_1"), &json!({ "channel": channel })),
+                Some("message.build")
+            );
+        }
+        assert_eq!(classify("message", None, &json!({})), None);
     }
 
     #[test]
     fn classify_build_sources() {
-        assert_eq!(classify("build_insert", &json!({})), Some("build.started"));
         assert_eq!(
-            classify("build_stage", &json!({"to": "x"})),
+            classify("build_insert", None, &json!({})),
+            Some("build.started")
+        );
+        assert_eq!(
+            classify("build_stage", None, &json!({"to": "x"})),
             Some("build.stage_changed")
         );
         for status in [
@@ -290,29 +303,38 @@ mod tests {
         ] {
             let want = format!("build.{status}");
             assert_eq!(
-                classify("build_status", &json!({ "to": status })),
+                classify("build_status", None, &json!({ "to": status })),
                 Some(want.as_str())
             );
         }
-        assert_eq!(classify("build_status", &json!({"to": "weird"})), None);
         assert_eq!(
-            classify("build_orphaned", &json!({})),
+            classify("build_status", None, &json!({"to": "weird"})),
+            None
+        );
+        assert_eq!(
+            classify("build_orphaned", None, &json!({})),
             Some("build.orphaned")
         );
         assert_eq!(
-            classify("director_failover", &json!({})),
+            classify("director_failover", None, &json!({})),
             Some("director.failover")
         );
         assert_eq!(
-            classify("director_gave_up", &json!({})),
+            classify("director_gave_up", None, &json!({})),
             Some("director.gave_up")
         );
-        assert_eq!(classify("future_source", &json!({})), None);
+        assert_eq!(classify("future_source", None, &json!({})), None);
     }
 
     #[test]
     fn classify_briefing() {
-        let b = |text: Value| classify("briefing", &json!({ "text": text, "had_text": false }));
+        let b = |text: Value| {
+            classify(
+                "briefing",
+                None,
+                &json!({ "text": text, "had_text": false }),
+            )
+        };
         assert_eq!(
             b(json!("NEEDS YOUR INPUT\n1. x")),
             Some("briefing.needs_input")
@@ -339,8 +361,10 @@ mod tests {
     }
 
     fn golden(source: &str, payload: Value) -> Value {
-        let r = row(42, source, payload);
-        let event = classify(&r.source, &r.payload).unwrap();
+        let mut r = row(42, source, payload);
+        // Mirror the trigger: a message row carries its channel's linked build id.
+        r.build_id = r.payload["build"]["id"].as_str().map(str::to_string);
+        let event = classify(&r.source, r.build_id.as_deref(), &r.payload).unwrap();
         let line = envelope_line(&envelope(&r, event, "/repo"));
         assert_eq!(line.last(), Some(&b'\n'));
         assert_eq!(line.iter().filter(|b| **b == b'\n').count(), 1);

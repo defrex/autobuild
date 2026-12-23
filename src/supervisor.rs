@@ -19,7 +19,7 @@ use crate::board::lifecycle::{
 };
 use crate::board::{
     Board, Build, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, RunnerOverride, SpecialistJob,
-    Timer, TimerKind, build_channel_id, new_turn_id, now_rfc3339, turn_transcript_rel_path,
+    Timer, TimerKind, new_turn_id, now_rfc3339, turn_transcript_rel_path,
 };
 use crate::config::layout::{LayoutConflict, is_present, read_present};
 use crate::config::{
@@ -1629,7 +1629,7 @@ impl Supervisor {
             }
 
             let write_lease_key = format!("worktree-write:{}", build.slug);
-            let ch_id = build_channel_id(&build.slug);
+            let ch_id = board.build_channel(&build)?;
             let channel = board.get_channel(&ch_id)?;
             let recent = board.read_recent_messages(Some(&ch_id), job.thread_id, 25)?;
             let last_msg_before = board.latest_message_id(&ch_id)?;
@@ -1719,6 +1719,7 @@ impl Supervisor {
             let mut fresh_prompt = match compose_specialist_prompt_config(
                 &self.prompt_layout()?,
                 &build,
+                &ch_id,
                 &job,
                 channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
                 &recent,
@@ -2041,35 +2042,56 @@ impl Supervisor {
                 job.id
             ));
         }
-        let ch = build_channel_id(&build.slug);
-        let msg_id = match board.post_message_with_options(
-            &ch,
-            job.thread_id,
-            "system",
-            &format!(
-                "Specialist `{}` ({}) failed to launch: launch capture failed: {err:#}",
-                job.role, job.id
-            ),
-            &[],
-            PostOptions {
-                suppress_lead_wake: true,
-                suppress_mentions: true,
-                ..PostOptions::default()
-            },
-        ) {
-            Ok(m) => Some(m.id),
+        // A missing build channel only skips the notice: the `specialist_done` wake still goes
+        // out so the Lead learns the job ended.
+        let ch = match board.channel_for_build(&build.id) {
+            Ok(Some(ch)) => Some(ch),
+            Ok(None) => {
+                self.log_sink.log(format!(
+                    "[ab up] build `{}` has no build channel, skipping launch-failure notice for `{}`",
+                    build.slug, job.id
+                ));
+                None
+            }
             Err(e) => {
+                self.log_sink.log(format!(
+                    "[ab up] build channel lookup for `{}` failed, skipping launch-failure notice for `{}`: {e:#}",
+                    build.slug, job.id
+                ));
+                None
+            }
+        };
+        let msg_id = match ch.as_deref().map(|ch| {
+            board.post_message_with_options(
+                ch,
+                job.thread_id,
+                "system",
+                &format!(
+                    "Specialist `{}` ({}) failed to launch: launch capture failed: {err:#}",
+                    job.role, job.id
+                ),
+                &[],
+                PostOptions {
+                    suppress_lead_wake: true,
+                    suppress_mentions: true,
+                    ..PostOptions::default()
+                },
+            )
+        }) {
+            Some(Ok(m)) => Some(m.id),
+            Some(Err(e)) => {
                 self.log_sink.log(format!(
                     "[ab up] failed to post launch failure notice for `{}`: {e:#}",
                     job.id
                 ));
                 None
             }
+            None => None,
         };
         if let Err(e) = board.enqueue_wake(
             &format!("lead:{}", build.slug),
             "specialist_done",
-            Some(&ch),
+            ch.as_deref(),
             msg_id,
         ) {
             self.log_sink.log(format!(
@@ -2153,6 +2175,10 @@ impl Supervisor {
             return Ok(false);
         }
 
+        // Resolve the build channel (ADR 028) before taking the lease or claiming wakes, so a
+        // missing channel leaves nothing to roll back.
+        let ch = board.build_channel(&build)?;
+
         let lease_key = format!("turn:{target}");
         let lease_holder = format!("supervisor:{}", &Uuid::new_v4().simple().to_string()[..12]);
         let lease_ttl = self.turn_lease_ttl_seconds()?;
@@ -2183,7 +2209,6 @@ impl Supervisor {
             }
         };
 
-        let ch = build_channel_id(slug);
         let cursor = board.get_cursor(&target, &ch)?;
         let dm = DmTurnRead::load(board, &target)?;
         let cross_channel_msgs = board.cross_channel_wake_messages(
@@ -2220,6 +2245,7 @@ impl Supervisor {
                 compose_lead_prompt_with(
                     &layout,
                     &build,
+                    &ch,
                     channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
                     &unread,
                     &cross_channel_msgs,

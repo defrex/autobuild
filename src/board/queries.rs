@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
-use rusqlite::{OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use uuid::Uuid;
 
 use crate::config::TicketsConfig;
@@ -14,7 +14,7 @@ use super::{
     ChannelUnread, CommandResultRecord, CreateTicketOptions, DrainedWork, IntegrationLandingUpdate,
     Lease, MergeBuildOutcome, Message, MirroredRemoveOutcome, MirroredUpsertOutcome, PostOptions,
     SnapshotReconcileStats, SpecialistJob, Ticket, TicketMutationOutcome, Timer, TimerCancel,
-    TimerEntry, TurnRun, TurnUsage, UpdateTicketOptions, VerifyReceipt, Wake, build_channel_id,
+    TimerEntry, TurnRun, TurnUsage, UpdateTicketOptions, VerifyReceipt, Wake,
     dedup_case_insensitive, new_turn_id, normalize_channel_id, now_rfc3339, timer_kind,
     turn_transcript_rel_path, validate_ticket_kind, validate_ticket_priority,
     validate_ticket_status,
@@ -578,6 +578,31 @@ fn timestamps_equal_rfc3339(incoming: &str, existing: &str) -> bool {
         return false;
     };
     inc.with_timezone(&Utc) == ext.with_timezone(&Utc)
+}
+
+/// The `kind = 'build'` channel linked to `build_id` through `channels.build_id`, whatever its
+/// name (ADR 028). Works on a `Transaction` through deref.
+pub(crate) fn channel_for_build_conn(conn: &Connection, build_id: &str) -> Result<Option<String>> {
+    conn.prepare_cached(
+        "SELECT id FROM channels WHERE kind = 'build' AND build_id = ?1 ORDER BY created_at, id LIMIT 1",
+    )?
+    .query_row(params![build_id], |r| r.get(0))
+    .optional()
+    .map_err(Into::into)
+}
+
+/// `(build_id, slug)` of the build linked to the `kind = 'build'` channel `channel_id`.
+pub(crate) fn build_for_channel_conn(
+    conn: &Connection,
+    channel_id: &str,
+) -> Result<Option<(String, String)>> {
+    conn.prepare_cached(
+        "SELECT b.id, b.slug FROM channels c JOIN builds b ON b.id = c.build_id
+         WHERE c.id = ?1 AND c.kind = 'build'",
+    )?
+    .query_row(params![channel_id], |r| Ok((r.get(0)?, r.get(1)?)))
+    .optional()
+    .map_err(Into::into)
 }
 
 fn row_to_channel(row: &Row<'_>) -> rusqlite::Result<Channel> {
@@ -2176,9 +2201,20 @@ impl Board {
         turns_budget: i64,
     ) -> Result<Build> {
         let id = format!("bld_{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let ch_id = build_channel_id(slug);
+        // ADR 028: a new build's channel is named by its slug.
+        let ch_id = slug.to_string();
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        let taken: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM channels WHERE id = ?1",
+                params![ch_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(kind) = taken {
+            anyhow::bail!("channel #{ch_id} already exists (kind {kind})");
+        }
         tx.execute(
             "INSERT INTO builds (
                 id, slug, ticket_id, target_branch, branch, worktree_path,
@@ -2399,11 +2435,11 @@ impl Board {
                AND (status = 'pending' OR (status = 'running' AND claimed_by_turn_id IS NULL))",
             params![lead_target, now],
         )?;
-        let channel_id = build_channel_id(slug);
+        let channel_id = channel_for_build_conn(tx, build_id)?;
         let timers = tx.execute(
             "UPDATE timers
              SET status = 'cancelled'
-             WHERE status = 'pending' AND (target = ?1 OR channel_id = ?2)",
+             WHERE status = 'pending' AND (target = ?1 OR (?2 IS NOT NULL AND channel_id = ?2))",
             params![lead_target, channel_id],
         )?;
         Ok(DrainedWork {
@@ -2661,6 +2697,28 @@ impl Board {
 
     // --- Channels & Messages ---
 
+    /// The id of the `kind = 'build'` channel linked to `build_id` (ADR 028), in either naming
+    /// form: `<slug>` for new builds, legacy `build-<slug>` for older ones.
+    pub fn channel_for_build(&self, build_id: &str) -> Result<Option<String>> {
+        channel_for_build_conn(self.conn(), build_id)
+    }
+
+    /// The build's channel id; errors when the build has no linked build channel.
+    pub fn build_channel(&self, build: &Build) -> Result<String> {
+        self.channel_for_build(&build.id)?
+            .with_context(|| format!("build `{}` has no build channel", build.slug))
+    }
+
+    /// The build linked to `channel_id` when it is a `kind = 'build'` channel (ADR 028).
+    /// Accepts a leading `#`.
+    pub fn build_for_channel(&self, channel_id: &str) -> Result<Option<Build>> {
+        let cid = normalize_channel_id(channel_id);
+        match build_for_channel_conn(self.conn(), &cid)? {
+            Some((build_id, _)) => self.get_build_by_slug(&build_id),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_channel(&self, channel_id: &str) -> Result<Option<Channel>> {
         let cid = normalize_channel_id(channel_id);
         self.conn()
@@ -2684,6 +2742,17 @@ impl Board {
                 tx.query_row("SELECT kind FROM channels WHERE id = ?1", [name], |r| {
                     r.get(0)
                 })?;
+            if kind == "build" {
+                // ADR 028: a new build's channel is named by its slug, so a configured channel
+                // can collide with one. Say which build, and how to fix it.
+                let owner = match build_for_channel_conn(&tx, name)? {
+                    Some((_, slug)) => format!("build `{slug}`'s channel"),
+                    None => "a build channel".to_string(),
+                };
+                anyhow::bail!(
+                    "custom channel [channels.{name}] conflicts with {owner} #{name}; rename or remove it in autobuild.toml"
+                );
+            }
             if kind != "custom" {
                 anyhow::bail!("channel {name} already exists with kind {kind}");
             }
@@ -2977,6 +3046,18 @@ impl Board {
         } else {
             None
         };
+        // ADR 028: a build channel resolves to its build through the stored link, never its name.
+        let build_slug: Option<String> = if channel.kind == "build" {
+            match channel.build_id.as_deref() {
+                Some(build_id) => tx
+                    .prepare_cached("SELECT slug FROM builds WHERE id = ?1")?
+                    .query_row(params![build_id], |r| r.get(0))
+                    .optional()?,
+                None => None,
+            }
+        } else {
+            None
+        };
         let mentions = if options.suppress_mentions {
             Vec::new()
         } else {
@@ -3012,7 +3093,7 @@ impl Board {
             if m == "director" && author != "director" {
                 wake_targets.push(("director".to_string(), "mention".to_string()));
             } else if m == "lead" {
-                if let Some(slug) = cid.strip_prefix("build-") {
+                if let Some(slug) = build_slug.as_deref() {
                     let target = format!("lead:{slug}");
                     if target != author {
                         wake_targets.push((target, "mention".to_string()));
@@ -3047,7 +3128,7 @@ impl Board {
 
         // Default channel routing when not explicitly @mentioned:
         // - Human messages in #general or messages in #merges / #escalations / #intake wake director.
-        // - Non-lead messages in #build-<slug> wake lead:<slug>.
+        // - Non-lead messages in a build's channel wake lead:<slug>.
         if channel.kind == "repo"
             && matches!(
                 cid.as_str(),
@@ -3071,7 +3152,7 @@ impl Board {
             wake_targets.retain(|(t, _)| t != "director");
         }
 
-        if let Some(slug) = cid.strip_prefix("build-") {
+        if let Some(slug) = build_slug.as_deref() {
             let lead_actor = format!("lead:{slug}");
             if author != lead_actor && !wake_targets.iter().any(|(t, _)| t == &lead_actor) {
                 wake_targets.push((lead_actor.clone(), default_reason.to_string()));
@@ -4693,7 +4774,7 @@ mod tests {
 
         // Plain post by running coder -> suppressed.
         board
-            .post_message("build-demo", None, "coder:demo", "progress update", &[])
+            .post_message("demo", None, "coder:demo", "progress update", &[])
             .unwrap();
         assert!(
             board
@@ -4705,7 +4786,7 @@ mod tests {
         // Explicit @lead / @lead:demo mentions by running coder -> suppressed.
         board
             .post_message(
-                "build-demo",
+                "demo",
                 None,
                 "coder:demo",
                 "@lead @lead:demo finished coding",
@@ -4722,7 +4803,7 @@ mod tests {
         // Escalation to @director while running -> wakes director, NOT lead:demo.
         board
             .post_message(
-                "build-demo",
+                "demo",
                 None,
                 "coder:demo",
                 "@director @lead need decision",
@@ -4742,7 +4823,7 @@ mod tests {
         // Explicit suppress_lead_wake option suppresses even director/system posts.
         board
             .post_message_with_options(
-                "build-demo",
+                "demo",
                 None,
                 "director",
                 "Queued specialist `coder`.",
@@ -4760,12 +4841,12 @@ mod tests {
                 .is_empty()
         );
 
-        // Normal user and director messages in #build-demo still wake lead:demo immediately.
+        // Normal user and director messages in #demo still wake lead:demo immediately.
         board
-            .post_message("build-demo", None, "user", "please check this", &[])
+            .post_message("demo", None, "user", "please check this", &[])
             .unwrap();
         board
-            .post_message("build-demo", None, "director", "priority update", &[])
+            .post_message("demo", None, "director", "priority update", &[])
             .unwrap();
         // Repo-channel @lead:demo mention wakes lead:demo immediately.
         board
@@ -4786,7 +4867,7 @@ mod tests {
             .finish_specialist_job(&job.id, true, Some(0), None, None)
             .unwrap();
         board
-            .post_message("build-demo", None, "coder:demo", "follow-up note", &[])
+            .post_message("demo", None, "coder:demo", "follow-up note", &[])
             .unwrap();
         let after_finish = board.list_pending_wakes(Some("lead:demo")).unwrap();
         assert_eq!(after_finish.len(), 1);
@@ -4848,7 +4929,7 @@ mod tests {
         // running-specialist suppression check without the explicit external-agent exemption.
         for author in ["external:demo", "external:claude", "external"] {
             board
-                .post_message("build-demo", None, author, "context for you", &[])
+                .post_message("demo", None, author, "context for you", &[])
                 .unwrap();
             let wakes = board.list_pending_wakes(Some("lead:demo")).unwrap();
             assert_eq!(wakes.len(), 1, "{author}");
@@ -4865,7 +4946,7 @@ mod tests {
 
         // Mention precedence in build channels too.
         board
-            .post_message("build-demo", None, "external:claude", "@lead look", &[])
+            .post_message("demo", None, "external:claude", "@lead look", &[])
             .unwrap();
         let wakes = board.list_pending_wakes(Some("lead:demo")).unwrap();
         assert_eq!(wakes.len(), 1);
@@ -4880,7 +4961,7 @@ mod tests {
             .mark_build_merged(&build.id, "director", "sha_x")
             .unwrap();
         board
-            .post_message("build-demo", None, "external:claude", "late note", &[])
+            .post_message("demo", None, "external:claude", "late note", &[])
             .unwrap();
         assert!(
             board
@@ -5020,7 +5101,7 @@ mod tests {
             .unwrap();
         for author in ["director", "user"] {
             let id = board
-                .post_message("build-x", None, author, "@external:claude look", &[])
+                .post_message("x", None, author, "@external:claude look", &[])
                 .unwrap()
                 .id;
             let mut targets: Vec<(String, Option<i64>)> = board
@@ -5094,13 +5175,7 @@ mod tests {
             .unwrap();
         clear_wakes(&mut board);
         board
-            .post_message(
-                "build-done",
-                None,
-                "director",
-                "@external:claude merged",
-                &[],
-            )
+            .post_message("done", None, "director", "@external:claude merged", &[])
             .unwrap();
         assert_eq!(
             board
@@ -5139,69 +5214,63 @@ mod tests {
 
         // Kickoff from director (#1), then lead posts (#2) before cursor is set.
         let m1 = board
-            .post_message("build-curs", None, "director", "kickoff", &[])
+            .post_message("curs", None, "director", "kickoff", &[])
             .unwrap();
         let m2 = board
-            .post_message(
-                "build-curs",
-                None,
-                "lead:curs",
-                "Queued specialist `coder`.",
-                &[],
-            )
+            .post_message("curs", None, "lead:curs", "Queued specialist `coder`.", &[])
             .unwrap();
         // Cursor must NOT skip director's unread message #1.
-        assert_eq!(board.get_cursor("lead:curs", "build-curs").unwrap(), 0);
+        assert_eq!(board.get_cursor("lead:curs", "curs").unwrap(), 0);
 
         // Lead finishes turn 1: set cursor to last_seen (m1) then advance past own contiguous posts.
-        board.set_cursor("lead:curs", "build-curs", m1.id).unwrap();
+        board.set_cursor("lead:curs", "curs", m1.id).unwrap();
         let adv = board
-            .advance_cursor_past_own_messages("lead:curs", "build-curs")
+            .advance_cursor_past_own_messages("lead:curs", "curs")
             .unwrap();
         assert_eq!(adv, m2.id);
-        assert_eq!(board.get_cursor("lead:curs", "build-curs").unwrap(), m2.id);
+        assert_eq!(board.get_cursor("lead:curs", "curs").unwrap(), m2.id);
 
         // Posting another own message when caught up advances cursor immediately.
         let m3 = board
-            .post_message("build-curs", None, "lead:curs", "another note", &[])
+            .post_message("curs", None, "lead:curs", "another note", &[])
             .unwrap();
-        assert_eq!(board.get_cursor("lead:curs", "build-curs").unwrap(), m3.id);
+        assert_eq!(board.get_cursor("lead:curs", "curs").unwrap(), m3.id);
 
         // Interleaved user message followed by lead message must NOT skip user's message.
         let m4 = board
-            .post_message("build-curs", None, "user", "urgent input", &[])
+            .post_message("curs", None, "user", "urgent input", &[])
             .unwrap();
         let _m5 = board
-            .post_message("build-curs", None, "lead:curs", "mid-turn post", &[])
+            .post_message("curs", None, "lead:curs", "mid-turn post", &[])
             .unwrap();
-        assert_eq!(board.get_cursor("lead:curs", "build-curs").unwrap(), m3.id);
+        assert_eq!(board.get_cursor("lead:curs", "curs").unwrap(), m3.id);
         assert_eq!(
             board
-                .advance_cursor_past_own_messages("lead:curs", "build-curs")
+                .advance_cursor_past_own_messages("lead:curs", "curs")
                 .unwrap(),
             m3.id
         );
 
         // High-volume (>100 messages) SQL lookup still finds specialist post accurately.
-        let baseline = board.latest_message_id("build-curs").unwrap();
+        let baseline = board.latest_message_id("curs").unwrap();
         for i in 0..115 {
             board
-                .post_message("build-curs", None, "system", &format!("log {i}"), &[])
+                .post_message("curs", None, "system", &format!("log {i}"), &[])
                 .unwrap();
         }
         let report = board
-            .post_message("build-curs", None, "coder:curs", "final report", &[])
+            .post_message("curs", None, "coder:curs", "final report", &[])
             .unwrap();
-        assert_eq!(board.latest_message_id("build-curs").unwrap(), report.id);
+        assert_eq!(board.latest_message_id("curs").unwrap(), report.id);
         assert_eq!(
             board
-                .latest_message_id_by_author_since("build-curs", "coder:curs", baseline)
+                .latest_message_id_by_author_since("curs", "coder:curs", baseline)
                 .unwrap(),
             Some(report.id)
         );
         assert_eq!(
             board
-                .latest_message_id_by_author_since("build-curs", "tester:curs", baseline)
+                .latest_message_id_by_author_since("curs", "tester:curs", baseline)
                 .unwrap(),
             None
         );
@@ -5837,7 +5906,7 @@ Unquoted prose @lead:recovered\r\n";
             .unwrap();
 
         let m_build = board
-            .post_message("build-alpha", None, "director", "inside build channel", &[])
+            .post_message("alpha", None, "director", "inside build channel", &[])
             .unwrap();
         let m_merges_1 = board
             .post_message("merges", None, "director", "rebase directive 1", &[])
@@ -5866,7 +5935,7 @@ Unquoted prose @lead:recovered\r\n";
             make_wake(1, Some("escalations"), Some(m_esc_2.id)),
             make_wake(2, Some("#escalations"), Some(m_esc_2.id)),
             // Covered channel with Some(channel_id) (with '#' prefix).
-            make_wake(3, Some("#build-alpha"), Some(m_build.id)),
+            make_wake(3, Some("#alpha"), Some(m_build.id)),
             // Covered channel with None channel_id -> still filtered via loaded msg.channel_id.
             make_wake(4, None, Some(m_build.id)),
             // External message with None channel_id -> resolved and included.
@@ -5879,7 +5948,7 @@ Unquoted prose @lead:recovered\r\n";
         ];
 
         let msgs = board
-            .cross_channel_wake_messages(&wakes, "lead:alpha", &["build-alpha"])
+            .cross_channel_wake_messages(&wakes, "lead:alpha", &["alpha"])
             .unwrap();
         let ids: Vec<i64> = msgs.iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![m_merges_1.id, m_esc_2.id]);
@@ -6141,7 +6210,7 @@ Unquoted prose @lead:recovered\r\n";
         assert!(
             channels
                 .iter()
-                .any(|c| c.id == "build-alpha" && c.kind == "build")
+                .any(|c| c.id == "alpha" && c.kind == "build")
         );
 
         let m1 = board
@@ -6154,13 +6223,7 @@ Unquoted prose @lead:recovered\r\n";
             .post_message("general", None, "lead:alpha", "regular update", &[])
             .unwrap();
         let _m4 = board
-            .post_message(
-                "build-alpha",
-                None,
-                "lead:alpha",
-                "ping @user and @director",
-                &[],
-            )
+            .post_message("alpha", None, "lead:alpha", "ping @user and @director", &[])
             .unwrap();
 
         // Self messages excluded; @user mention counted using stored handle without '@'.
@@ -6168,12 +6231,7 @@ Unquoted prose @lead:recovered\r\n";
             board.unread_count_for_channel("user", "#general").unwrap(),
             2
         );
-        assert_eq!(
-            board
-                .unread_count_for_channel("user", "build-alpha")
-                .unwrap(),
-            1
-        );
+        assert_eq!(board.unread_count_for_channel("user", "alpha").unwrap(), 1);
 
         let unreads = board.list_channel_unreads("user").unwrap();
         let general_unread = unreads.iter().find(|u| u.channel_id == "general").unwrap();
@@ -6181,10 +6239,7 @@ Unquoted prose @lead:recovered\r\n";
         assert_eq!(general_unread.mention_count, 1);
         assert_eq!(general_unread.latest_message_id, m3.id);
 
-        let b_alpha = unreads
-            .iter()
-            .find(|u| u.channel_id == "build-alpha")
-            .unwrap();
+        let b_alpha = unreads.iter().find(|u| u.channel_id == "alpha").unwrap();
         assert_eq!(b_alpha.unread_count, 1);
         assert_eq!(b_alpha.mention_count, 1);
 
@@ -6276,7 +6331,7 @@ Unquoted prose @lead:recovered\r\n";
 
         // Edit pinned_summary -> channels_digest changes.
         board
-            .set_pinned_summary("build-snap-test", "Pinned rolling summary")
+            .set_pinned_summary("snap-test", "Pinned rolling summary")
             .unwrap();
         let s5 = board.change_snapshot("user").unwrap();
         assert_ne!(s4.channels_digest, s5.channels_digest);
@@ -8416,7 +8471,7 @@ mod dm_channel_tests {
         let channels = board.list_channels().unwrap();
         for (id, kind) in [
             ("general", "repo"),
-            ("build-alpha", "build"),
+            ("alpha", "build"),
             ("feedback", "custom"),
         ] {
             let ch = channels.iter().find(|c| c.id == id).unwrap();
@@ -8435,7 +8490,7 @@ mod dm_channel_tests {
         assert!(
             channels
                 .iter()
-                .find(|c| c.id == "build-alpha")
+                .find(|c| c.id == "alpha")
                 .unwrap()
                 .build_id
                 .is_some()
