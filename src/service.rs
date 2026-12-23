@@ -4270,7 +4270,7 @@ impl Service {
                         options: quiet,
                     },
                     ForgePost {
-                        channel: board.build_channel(&build)?,
+                        channel: board.build_channel(build)?,
                         body: notice,
                         options: quiet,
                     },
@@ -4314,7 +4314,7 @@ impl Service {
                             &[],
                             PostOptions::default(),
                         );
-                        if let Ok(ch) = board.build_channel(&build) {
+                        if let Ok(ch) = board.build_channel(build) {
                             let _ = board.post_message_with_options(
                                 &ch,
                                 None,
