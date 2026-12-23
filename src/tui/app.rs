@@ -1,7 +1,7 @@
 //! Pure TUI application state: Builds Gantt tree, Director Briefing + Chat,
 //! full-screen the Channels tab (`#channels` + `@agents`), and `@director` composer.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -440,6 +440,10 @@ pub struct App {
     pub builds: Vec<Build>,
     pub build_turn_runs: BTreeMap<String, Vec<TurnRun>>,
     pub queued_build_ids: HashSet<String>,
+    /// Chronological non-build turns per channel id (Agents pane channel rows, ADR 029).
+    pub channel_turns: BTreeMap<String, Vec<TurnRun>>,
+    /// Non-build channels with a pending non-Lead wake (`QUEUED`).
+    pub queued_channels: BTreeSet<String>,
     pub tickets: Vec<Ticket>,
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
@@ -629,6 +633,8 @@ impl App {
             builds: Vec::new(),
             build_turn_runs: BTreeMap::new(),
             queued_build_ids: HashSet::new(),
+            channel_turns: BTreeMap::new(),
+            queued_channels: BTreeSet::new(),
             tickets: Vec::new(),
             channels: Vec::new(),
             active_turn_runs: Vec::new(),
@@ -777,6 +783,8 @@ impl App {
         self.builds = snap.builds;
         self.build_turn_runs = snap.build_turn_runs;
         self.queued_build_ids = snap.queued_build_ids;
+        self.channel_turns = snap.channel_turns;
+        self.queued_channels = snap.queued_channels;
         self.tickets = snap.tickets;
         self.channels = snap.channels;
         self.active_turn_runs = snap.active_turn_runs;
@@ -4319,6 +4327,8 @@ mod tests {
             builds,
             build_turn_runs: BTreeMap::new(),
             queued_build_ids: HashSet::new(),
+            channel_turns: BTreeMap::new(),
+            queued_channels: Default::default(),
             tickets: Vec::new(),
             channels,
             active_turn_runs: Vec::new(),
