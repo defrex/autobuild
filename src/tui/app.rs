@@ -238,7 +238,7 @@ pub struct HitRegions {
     pub tab_regions: Vec<(Rect, ScreenTab)>,
     pub modal_sidebar: Option<Rect>,
     pub modal_feed_rows: Vec<(u16, FeedItem)>,
-    /// The `+ New` row of the Channels sidebar's `DIRECT` section (ADR 025).
+    /// The `+ New` row of the Channels sidebar's `CHATS` section (ADR 025).
     pub new_dm_button: Option<Rect>,
     pub dm_picker: super::dm::DmPickerHits,
     pub modal_view: Option<Rect>,
@@ -584,7 +584,7 @@ pub struct App {
     /// The foreground `ab up` TUI, whose draft flag the supervisor reads.
     pub restart_foreground: bool,
 
-    /// The open `New message` DM picker (ADR 025, interface.md §2).
+    /// The open `New chat` DM picker (ADR 025, interface.md §2).
     pub dm_picker: Option<super::dm::DmPicker>,
     /// Enabled reactive custom roles `(name, description)` the user can DM.
     pub dm_reactive_roles: Vec<(String, String)>,
@@ -716,7 +716,7 @@ impl App {
     /// Whether a centered overlay modal is open. This is the single list of overlay modals:
     /// every overlay must be added here, because an open modal defers a `when_idle` restart
     /// through [`App::has_unsent_draft`]. The Channels and Tickets tabs are top-level tabs, not
-    /// modals, and never count. Overlays: the Update modal and the `New message` DM picker.
+    /// modals, and never count. Overlays: the Update modal and the `New chat` DM picker.
     pub fn modal_open(&self) -> bool {
         #[cfg(test)]
         if self.test_modal_open {
@@ -1448,7 +1448,7 @@ impl App {
             .iter()
             .filter(|c| {
                 if c.kind == "dm" {
-                    // DMs render in their own `DIRECT` section (`visible_dms`).
+                    // DMs render in their own `CHATS` section (`visible_dms`).
                     return false;
                 }
                 if c.kind == "repo" || c.kind == "custom" {

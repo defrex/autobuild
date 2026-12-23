@@ -14,7 +14,7 @@ ADR 025 DMs only reach agents that already exist: the Director, reactive custom 
 
 ### 1. Terminology
 
-Mission Control calls DMs **chats**: the `New chat` picker, the `+ New` sidebar row, "archive". The Board kind stays `dm` and the CLI stays `ab dm` (no migration rename).
+Mission Control calls DMs **chats**: the `CHATS` sidebar section, the `New chat` picker, the `+ New` sidebar row, "archive". The Board kind stays `dm` and the CLI stays `ab dm` (no migration rename).
 
 ### 2. Chat agents
 
@@ -58,7 +58,7 @@ Mission Control calls DMs **chats**: the `New chat` picker, the `+ New` sidebar 
 
 - Any chat (any peer kind) can be archived by the user. This adds a nullable `channels.archived_at TEXT` column (`kind = 'dm'` only), set by `ab dm archive <peer>`.
 - **An archived chat:**
-  - is read-only and hidden from the `DIRECT` section;
+  - is read-only and hidden from the `CHATS` section;
   - has its history kept;
   - has pending wakes for it dropped;
   - has any running turn of a chat agent cancelled, the same way an aborted build's turns are.

@@ -1,5 +1,5 @@
 //! Direct messages in Mission Control (ADR 025, `interface.md` §2 "Direct messages"): the
-//! `DIRECT` sidebar section's visibility rules, the `New message` picker and opening a DM.
+//! `CHATS` sidebar section's visibility rules, the `New chat` picker and opening a DM.
 //!
 //! A DM is a `kind = "dm"` channel whose peer comes from `channels.peer` (never the id). Opening
 //! one runs `Service::dm_open` as `user`: off the UI thread in the live loop, synchronously in
@@ -27,7 +27,7 @@ impl DmGroup {
     }
 }
 
-/// One row of the `New message` picker.
+/// One row of the `New chat` picker.
 #[derive(Debug, Clone)]
 pub struct DmCandidate {
     /// The peer actor (`director`, a reactive role name, `lead:<slug>`).
@@ -83,7 +83,7 @@ impl App {
         })
     }
 
-    /// DMs shown under `DIRECT`: rows with a peer that is still DM-able, plus a read-only DM
+    /// DMs shown under `CHATS`: rows with a peer that is still DM-able, plus a read-only DM
     /// while it stays selected in the open Channels tab (like a finished build channel).
     pub fn visible_dms(&self) -> Vec<&TuiChannelSummary> {
         self.channels

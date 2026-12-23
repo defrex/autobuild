@@ -1820,7 +1820,7 @@ fn push_reply_indicator(lines: &mut LinkedLines, reply_line: Line<'static>, gap:
     );
 }
 
-/// The centered `New message` DM picker (ADR 025, `interface.md` §2 "Direct messages").
+/// The centered `New chat` DM picker (ADR 025, `interface.md` §2 "Direct messages").
 fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     let Some(picker) = &app.dm_picker else {
         return;
@@ -1856,7 +1856,7 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
         .title(Span::styled(
-            " New message ",
+            " New chat ",
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
@@ -2840,10 +2840,10 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         ]));
     }
 
-    // DIRECT section (ADR 025): one `@<peer>` row per visible DM, then `+ New`.
+    // CHATS section (ADR 025): one `@<peer>` row per visible DM, then `+ New`.
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        " DIRECT",
+        " CHATS",
         Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::BOLD),

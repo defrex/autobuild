@@ -2434,7 +2434,7 @@ fn populate_custom_reactive_role(
     Ok(())
 }
 
-/// A short, already answered DM with the Director (ADR 025), so the showcase's `DIRECT` section
+/// A short, already answered DM with the Director (ADR 025), so the showcase's `CHATS` section
 /// has a row.
 fn populate_dm_director(board: &mut Board) -> Result<()> {
     let id = board.ensure_dm_channel("director")?;
