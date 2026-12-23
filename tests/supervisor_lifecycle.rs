@@ -1911,7 +1911,7 @@ fn assume_dead_cli_queues_without_supervisor_and_next_startup_applies_it() {
     let audit: i64 = b
         .conn()
         .query_row(
-            "SELECT COUNT(*) FROM messages WHERE body LIKE '%host decommissioned%' AND channel_id IN ('build-held', 'escalations')",
+            "SELECT COUNT(*) FROM messages WHERE body LIKE '%host decommissioned%' AND channel_id IN ('held', 'escalations')",
             [],
             |r| r.get(0),
         )
