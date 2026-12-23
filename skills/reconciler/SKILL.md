@@ -19,9 +19,9 @@ You are the **Reconciler** for this Build (`AB_BUILD`), working inside the build
    If the primary config named in your prompt's `## Autobuild Setup` sets `[forge] provider` to something other than `local` but no PR is linked yet, push only when the assignment asks you to.
    If the assignment explicitly says to keep the build local, or none of these conditions holds, never push.
    If you comment on the PR (e.g. to note the rebase), follow the attribution rule below.
-5. Post the new `HEAD` SHA, new Verify Receipt ID, whether you pushed the linked PR, and a brief note on whether any conflict resolution was non-trivial (warranting re-review) to `#build-<slug>` via `ab msg post build-<slug> "..."`.
+5. Post the new `HEAD` SHA, new Verify Receipt ID, whether you pushed the linked PR, and a brief note on whether any conflict resolution was non-trivial (warranting re-review) to your build channel via `ab msg post <build-channel> "..."` (its id is the `Channel` in your prompt's `## Build Context`).
 
-- **Ticket references:** in `#build-<slug>` reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.
+- **Ticket references:** in build-channel reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.
 - **Skill-merge assignments:** when the Lead hands you conflicts from `ab skills upgrade`, follow Skill-Merge Resolution instead of steps 1–2; steps 3–5 still apply.
 
 ## Skill-Merge Resolution (skill upgrade builds)

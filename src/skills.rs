@@ -1345,7 +1345,7 @@ mod tests {
         assert_midturn_check_documented(canonical, "lead");
         assert!(canonical.contains("before posting your merge request to `#merges`"));
         assert!(canonical.contains("#merges"));
-        assert!(canonical.contains("ab msg read build-<slug> --since"));
+        assert!(canonical.contains("ab msg read <build-channel> --since"));
         assert!(canonical.contains(
             "Run the newer-messages check (below) first; if it stops you, end the turn without posting."
         ));
@@ -1594,7 +1594,7 @@ mod tests {
         }
         for (role, canonical) in &skills[2..] {
             assert!(
-                canonical.contains("in `#build-<slug>` reports"),
+                canonical.contains("in build-channel reports"),
                 "{role} skill must scope ticket links to build reports"
             );
         }
@@ -2912,6 +2912,7 @@ mod tests {
             "#intake",
             "#merges",
             "#escalations",
+            "| `#<slug>` |",
             "#build-<slug>",
             ".autobuild/board.db",
             "Verify Receipt",

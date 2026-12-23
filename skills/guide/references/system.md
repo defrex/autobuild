@@ -44,7 +44,7 @@ The exceptions are the files you own in it: `.autobuild/local.toml` and, in a pe
 | `#intake` | Ticket notices (a ticket became `ready`) and system notices such as skill upgrades. |
 | `#merges` | Merge requests from Leads and the Director's landing decisions. |
 | `#escalations` | Problems a Lead cannot resolve inside its build. |
-| `#build-<slug>` | One channel per build: plans, reports, reviews and status. |
+| `#<slug>` | One channel per build, named by its slug: plans, reports, reviews and status. Builds started before this naming keep `#build-<slug>`; `ab build show <slug>` prints the channel. |
 | `#<name>` | A declarative custom channel (`[channels.<name>]`), answered by its `responder` (`director` or a reactive custom role) when one is set. |
 
 - A **wake** is a durable trigger that starts an agent turn: an `@mention`, a message in a watched channel, a specialist completion, a ticket event, a timer or a health check.
@@ -58,7 +58,7 @@ The exceptions are the files you own in it: `.autobuild/local.toml` and, in a pe
 - `ab msg post` detects well-known agent harnesses from their environment and attributes the post automatically (for example `external:claude` or `external:codex`).
 - An agent can name itself with `ab msg post <channel> "<text>" --as <name>`; a human typing in an agent-tagged shell can pass `--as user`.
 - Autobuild role names (`director`, `lead`, specialists, `system`) are refused by `--as`, and agents inside Autobuild turns cannot post as `user` or as an external agent.
-- External agent posts wake the Director (repo channels) or the build's Lead (`#build-<slug>`) with reason `external_agent_message`.
+- External agent posts wake the Director (repo channels) or the build's Lead (its build channel) with reason `external_agent_message`.
 - Text output and agent prompts mark these authors `[external agent]`; the terminal UI shows `<name> [external]`; `--json` keeps the raw author.
 - The Director, a Lead or another agent reaches an external agent by mentioning `@external:<name>` (or `@external`) in any channel; a message without the mention never reaches it.
 - Mentions are never dispatched as Autobuild turns: they stay pending until the external agent acknowledges them.
@@ -88,7 +88,7 @@ ab wait --ack --timeout 0
 ## Build Lifecycle
 
 1. The Director runs `ab build start <ticket>`.
-   Autobuild takes a ticket lease, creates branch `ab/<slug>` in a worktree outside the checkout at `<XDG_STATE_HOME or ~/.local/state>/autobuild/worktrees/<repo>-<hash12>/<slug>` (the path is recorded on the build), opens `#build-<slug>`, runs `[commands].setup` in the worktree, and wakes the Lead.
+   Autobuild takes a ticket lease, creates branch `ab/<slug>` in a worktree outside the checkout at `<XDG_STATE_HOME or ~/.local/state>/autobuild/worktrees/<repo>-<hash12>/<slug>` (the path is recorded on the build), opens the build channel `#<slug>`, runs `[commands].setup` in the worktree, and wakes the Lead.
 2. The Lead spawns `planner` and `plan-reviewer` until the plan is approved.
 3. The Lead spawns `coder`, which commits and runs `ab verify`.
    `ab verify` runs `[verify].commands` in the worktree and records a tamper-evident Verify Receipt bound to the exact commit.

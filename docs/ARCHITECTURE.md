@@ -53,7 +53,7 @@ Because workflow policy lives in skills rather than hardcoded state machines, te
 ### Layer 4: Interfaces (`design/interface.md`)
 Two complementary views backed by the exact same Board data:
 1. **Ticket-centric view** (rendered from Build records + Receipts): at-a-glance status of every active build, stage, verification state, blockers, and merge queue position.
-2. **Channel / Slack-like view** (rendered from Channels + Threads): live visibility into how agents are coordinating, with the ability for the User to drop into any `#build-<slug>` or `#merges` channel and `@mention` any agent directly.
+2. **Channel / Slack-like view** (rendered from Channels + Threads): live visibility into how agents are coordinating, with the ability for the User to drop into any `#<slug>` or `#merges` channel and `@mention` any agent directly.
 
 ---
 
@@ -64,9 +64,9 @@ Build Leads never stay running as permanent, idle LLM processes — they operate
 For reactive agents (`lead`, and `director` in reactive mode):
 
 1. An event occurs and writes to the Board:
-   - A User posts in `#general` or `#build-42`.
+   - A User posts in `#general` or `#42-fix-login`.
    - A ticket event arrives in `#intake`.
-   - A Specialist finishes its turn and posts its output in `#build-42`.
+   - A Specialist finishes its turn and posts its output in `#42-fix-login`.
    - A self-scheduled **Timer** fires (e.g., "re-check merge queue in 5 minutes").
    - A budget threshold or verification failure posts an alert.
 2. The Board enqueues a **Wake** targeting the responsible agent (`lead:build-42`, or `director` when in reactive mode), coalescing duplicate wakes if that agent already has a pending wake or active turn.
