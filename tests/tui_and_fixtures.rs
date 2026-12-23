@@ -480,13 +480,13 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     assert!(!claude.contains("✓ tool"), "{claude}");
     assert!(!claude.contains("[usage]"), "{claude}");
 
-    // Opening the seeded `@director` DM from the New message picker (ADR 025).
+    // Opening the seeded `@director` DM from the New chat picker (ADR 025).
     let dm = assert_identical(Some("ctrl+n,d,i,r,e,Enter"));
-    assert!(dm.contains("@director · direct message"), "{dm}");
+    assert!(dm.contains("┌ @director ─"), "{dm}");
     assert!(dm.contains("Only the T-6 merge window"), "{dm}");
-    assert!(dm.contains(" DIRECT"), "{dm}");
+    assert!(dm.contains(" CHATS"), "{dm}");
     let picker = assert_identical(Some("ctrl+n"));
-    assert!(picker.contains("New message"), "{picker}");
+    assert!(picker.contains("New chat"), "{picker}");
     assert!(
         picker.contains("REPO AGENTS") && picker.contains("BUILD LEADS"),
         "{picker}"

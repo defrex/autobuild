@@ -786,7 +786,7 @@ pub(crate) fn open_dm(repo_root: &Path, peer: &str) -> Result<String> {
 }
 
 /// Enabled reactive custom roles as `(name, description)`, in name order: the DM-able roles of
-/// the New message picker (ADR 025 §2).
+/// the New chat picker (ADR 025 §2).
 pub(crate) fn dm_reactive_roles(config: &crate::config::Config) -> Vec<(String, String)> {
     config
         .enabled_reactive_names()

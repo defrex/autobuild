@@ -105,7 +105,7 @@ fn picker_lists_groups_filters_and_tags() {
     assert!(c[1].running && !c[1].existing);
     let (_, frame) = render(&app, 120, 40);
     for needle in [
-        "New message",
+        "New chat",
         "To: @",
         "REPO AGENTS",
         "BUILD LEADS",
@@ -181,9 +181,9 @@ fn sidebar_shows_direct_section_and_mouse_opens_and_cancels() {
     let mut app = app();
     keys(&mut app, "3");
     let (hits, frame) = render(&app, 120, 40);
-    assert!(frame.contains(" DIRECT"), "{frame}");
+    assert!(frame.contains(" CHATS"), "{frame}");
     assert!(frame.contains("○ @director"), "{frame}");
-    assert!(frame.contains("+ New message"), "{frame}");
+    assert!(frame.contains("+ New "), "{frame}");
     assert!(frame.contains("^N"), "{frame}");
     let button = hits.new_dm_button.unwrap();
     app.handle_mouse(click(button.x + 2, button.y), &hits);
@@ -281,7 +281,7 @@ fn reply_indicator_follows_the_dm_peer() {
     app.loaded_channel_id = Some("dm-director".into());
     app.loaded_channel_reply_state = crate::tui::data::ChannelReplyState::Queued;
     let (_, frame) = render(&app, 120, 40);
-    assert!(frame.contains("@director · direct message"), "{frame}");
+    assert!(frame.contains("┌ @director ─"), "{frame}");
     assert!(frame.contains("waiting for director"), "{frame}");
 }
 
@@ -316,7 +316,7 @@ fn headless(root: &Path, script: &str) -> (App, String) {
 fn headless_open_of_an_existing_dm_loads_its_messages() {
     let ws = showcase();
     let (app, frame) = headless(ws.repo_root(), "Ctrl+n,d,i,r,e,Enter");
-    assert!(frame.contains("@director · direct message"), "{frame}");
+    assert!(frame.contains("┌ @director ─"), "{frame}");
     assert!(app.is_feed_channel_composer_active());
     assert_eq!(app.loaded_channel_id.as_deref(), Some("dm-director"));
     assert!(frame.contains("Only the T-6 merge window"), "{frame}");
@@ -339,7 +339,7 @@ fn headless_open_of_a_new_dm_is_local_empty_and_read_only() {
     );
     // Open `#general` first, so stale messages would show if the feed were not reset.
     let (app, frame) = headless(ws.repo_root(), "3,Ctrl+n,f,e,e,d,Enter");
-    assert!(frame.contains("@feedback · direct message"), "{frame}");
+    assert!(frame.contains("┌ @feedback ─"), "{frame}");
     assert!(
         app.channels.iter().any(|c| c.id == "dm-feedback"
             && c.kind == "dm"
