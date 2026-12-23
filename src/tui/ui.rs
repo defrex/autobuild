@@ -1843,7 +1843,7 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
         [&str; 3],
     ) = match &picker.model_step {
         Some(step) => (
-            format!(" New · {} ", step.label),
+            format!(" New chat · {} ", step.label),
             " Model: ",
             step.query.as_str(),
             step.selected,
@@ -1861,7 +1861,7 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
             ["↑/↓ select", "enter start", "esc back"],
         ),
         None => (
-            " New message ".to_string(),
+            " New chat ".to_string(),
             " To: @",
             picker.query.as_str(),
             picker.selected,
@@ -2910,6 +2910,7 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
     }
 
     // DIRECT section (ADR 025): one `@<peer>` row per visible DM, then `+ New`.
+    let mut dm_close_lines: Vec<(usize, String)> = Vec::new();
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         " DIRECT",
@@ -2928,9 +2929,15 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         row_items.push((lines.len(), item));
         let peer = ch.peer.as_deref().unwrap_or_default();
         let running = app.active_turn_runs.iter().any(|t| t.actor == peer);
-        let name_budget = inner_w.saturating_sub(4).max(4);
+        // DESIGN STUB: a `×` close button on the hovered or selected chat row.
+        let show_close = is_hovered || is_selected;
+        let close_w = if show_close { 2 } else { 0 };
+        if show_close {
+            dm_close_lines.push((lines.len(), ch.id.clone()));
+        }
+        let name_budget = inner_w.saturating_sub(4 + close_w).max(4);
         let display_name = truncate_ellipsis(&format!("@{peer}"), name_budget);
-        let pad_len = inner_w.saturating_sub(4 + display_name.chars().count());
+        let pad_len = inner_w.saturating_sub(4 + close_w + display_name.chars().count());
         let bg = if is_selected && focused {
             Some(Color::Rgb(35, 45, 60))
         } else if is_selected {
@@ -2971,6 +2978,10 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
             Span::styled(dot, with_bg(Style::default().fg(dot_color))),
             Span::styled(display_name, with_bg(name_style)),
             Span::styled(" ".repeat(pad_len), with_bg(Style::default())),
+            Span::styled(
+                if show_close { "× " } else { "" },
+                with_bg(Style::default().fg(Color::DarkGray)),
+            ),
         ]));
     }
     let new_dm_line = lines.len();
@@ -3099,6 +3110,13 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
             let y = inner.y + (new_dm_line - scroll) as u16;
             hits.new_dm_button = Some(Rect::new(inner.x, y, inner.width, 1));
         }
+        for (line, id) in dm_close_lines {
+            if line >= scroll && line < scroll + visible_h {
+                let y = inner.y + (line - scroll) as u16;
+                let x = inner.x + inner.width.saturating_sub(3);
+                hits.dm_close_buttons.push((Rect::new(x, y, 3, 1), id));
+            }
+        }
     }
 
     let lines_below = lines
@@ -3106,7 +3124,13 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         .saturating_sub((scroll_y as usize).saturating_add(visible_h));
     frame.render_widget(Paragraph::new(lines).scroll((scroll_y, 0)), inner);
     if area.height >= 2 && area.width >= 4 {
-        let hints: &[&str] = if focused { &["↑/↓ select"] } else { &[] };
+        let hints: &[&str] = if focused && app.selected_dm_peer().is_some() {
+            &["↑/↓ select", "x close"]
+        } else if focused {
+            &["↑/↓ select"]
+        } else {
+            &[]
+        };
         draw_bottom_border_items(
             frame,
             area.bottom() - 1,

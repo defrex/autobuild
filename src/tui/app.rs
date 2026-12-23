@@ -240,6 +240,8 @@ pub struct HitRegions {
     pub modal_feed_rows: Vec<(u16, FeedItem)>,
     /// The `+ New` row of the Channels sidebar's `DIRECT` section (ADR 025).
     pub new_dm_button: Option<Rect>,
+    /// DESIGN STUB: `×` close buttons on DM rows: `(rect, channel id)`.
+    pub dm_close_buttons: Vec<(Rect, String)>,
     pub dm_picker: super::dm::DmPickerHits,
     pub modal_view: Option<Rect>,
     pub modal_view_max_scroll: u16,
@@ -591,6 +593,8 @@ pub struct App {
     /// DESIGN STUB: harnesses for raw agent DMs, and the runner/model of each started one.
     pub dm_harnesses: Vec<super::data::DmHarness>,
     pub dm_agent_meta: BTreeMap<String, (String, Option<String>)>,
+    /// DESIGN STUB: chats the user closed this session (hidden from `DIRECT`).
+    pub closed_dms: std::collections::BTreeSet<String>,
     /// The peer of a DM open running off the UI thread; a second open is ignored meanwhile.
     pub dm_open_pending: Option<String>,
 
@@ -712,6 +716,7 @@ impl App {
             dm_reactive_roles: Vec::new(),
             dm_harnesses: Vec::new(),
             dm_agent_meta: BTreeMap::new(),
+            closed_dms: std::collections::BTreeSet::new(),
             dm_open_pending: None,
             #[cfg(test)]
             test_modal_open: false,
@@ -2117,6 +2122,14 @@ impl App {
                 KeyCode::Char('n') if self.channels_focus == ChannelsFocus::List => {
                     return self.open_dm_picker();
                 }
+                KeyCode::Char('x') if self.channels_focus == ChannelsFocus::List => {
+                    if let FeedLoadTarget::Channel(id) = &self.selected_feed
+                        && self.selected_dm_peer().is_some()
+                    {
+                        return self.close_dm(&id.clone());
+                    }
+                    return AppAction::None;
+                }
                 KeyCode::Char('r') => {
                     if matches!(self.selected_feed, FeedLoadTarget::Agent(_)) {
                         self.agent_raw_mode = !self.agent_raw_mode;
@@ -2815,6 +2828,11 @@ impl App {
             && hits.new_dm_button.is_some_and(|r| r.contains(pos))
         {
             return self.open_dm_picker();
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && let Some((_, id)) = hits.dm_close_buttons.iter().find(|(r, _)| r.contains(pos))
+        {
+            return self.close_dm(&id.clone());
         }
         // The top-bar update badge is clickable from any screen, including while typing.
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))

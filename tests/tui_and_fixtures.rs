@@ -486,7 +486,7 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     assert!(dm.contains("Only the T-6 merge window"), "{dm}");
     assert!(dm.contains(" DIRECT"), "{dm}");
     let picker = assert_identical(Some("ctrl+n"));
-    assert!(picker.contains("New message"), "{picker}");
+    assert!(picker.contains("New chat"), "{picker}");
     assert!(
         picker.contains("REPO AGENTS") && picker.contains("BUILD LEADS"),
         "{picker}"

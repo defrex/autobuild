@@ -113,7 +113,7 @@ impl App {
     pub fn visible_dms(&self) -> Vec<&TuiChannelSummary> {
         self.channels
             .iter()
-            .filter(|c| c.kind == "dm")
+            .filter(|c| c.kind == "dm" && !self.closed_dms.contains(&c.id))
             .filter(|c| {
                 let Some(peer) = c.peer.as_deref() else {
                     return false;
@@ -250,7 +250,44 @@ impl App {
             return AppAction::None;
         }
         self.close_dm_picker();
+        // Re-picking a closed chat's peer reopens it with its history.
+        self.closed_dms
+            .remove(&crate::board::dm_channel_id(&c.peer));
         AppAction::OpenDm { peer: c.peer }
+    }
+
+    /// DESIGN STUB: closes the chat `id`: hides it from `DIRECT` (history stays on the Board).
+    /// A role chat comes back by picking its peer again; a raw agent chat is gone for good
+    /// (a new chat starts a new agent). Selection moves to the next sidebar item.
+    pub fn close_dm(&mut self, id: &str) -> AppAction {
+        let selected = matches!(&self.selected_feed, FeedLoadTarget::Channel(sel) if sel == id);
+        self.closed_dms.insert(id.to_string());
+        if !selected {
+            return AppAction::None;
+        }
+        // Next chat down, else the one above, else back to `#general`.
+        let dms: Vec<String> = self
+            .channels
+            .iter()
+            .filter(|c| c.kind == "dm")
+            .map(|c| c.id.clone())
+            .collect();
+        let at = dms.iter().position(|c| c == id).unwrap_or(0);
+        let visible: Vec<String> = self.visible_dms().iter().map(|c| c.id.clone()).collect();
+        let next = dms[at..]
+            .iter()
+            .chain(dms[..at].iter().rev())
+            .find(|c| visible.contains(c))
+            .cloned()
+            .or_else(|| Some("general".to_string()))
+            .map(FeedItem::Channel);
+        match next {
+            Some(item) => {
+                self.channels_focus = ChannelsFocus::List;
+                self.select_feed_item(&item)
+            }
+            None => AppAction::None,
+        }
     }
 
     /// DESIGN STUB: the model step's rows: the harness default, models the config already

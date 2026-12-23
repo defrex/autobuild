@@ -105,7 +105,7 @@ fn picker_lists_groups_filters_and_tags() {
     assert!(c[1].running && !c[1].existing);
     let (_, frame) = render(&app, 120, 40);
     for needle in [
-        "New message",
+        "New chat",
         "To: @",
         "REPO AGENTS",
         "BUILD LEADS",
