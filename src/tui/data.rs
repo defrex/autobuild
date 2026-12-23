@@ -74,6 +74,8 @@ pub struct TuiDataSnapshot {
     pub active_turn_runs: Vec<TurnRun>,
     /// Enabled reactive custom roles `(name, description)` the user can DM (ADR 025 §2).
     pub dm_reactive_roles: Vec<(String, String)>,
+    /// DESIGN STUB: agent harnesses on PATH the user can start a raw DM session with.
+    pub dm_harnesses: Vec<DmHarness>,
 
     // Always-available Director Briefing & `#general` conversation for Build mode
     pub director_briefing: Option<String>,
@@ -146,6 +148,7 @@ pub struct TuiDataLoader {
     db_path: PathBuf,
     channel_config: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
     dm_reactive_roles: Vec<(String, String)>,
+    dm_harnesses: Vec<DmHarness>,
     last_snapshot: Option<BoardChangeSnapshot>,
     last_feed_target: Option<FeedLoadTarget>,
     tailed_turn: Option<TurnRun>,
@@ -176,6 +179,7 @@ impl TuiDataLoader {
             db_path,
             channel_config: Default::default(),
             dm_reactive_roles: Vec::new(),
+            dm_harnesses: Vec::new(),
             last_snapshot: None,
             last_feed_target: None,
             tailed_turn: None,
@@ -310,6 +314,7 @@ impl TuiDataLoader {
         board.ensure_custom_channels(&config.channels)?;
         self.channel_config = active_channel_config(&config);
         self.dm_reactive_roles = dm_reactive_roles(&config);
+        self.dm_harnesses = dm_harnesses(&config, std::env::var_os("PATH").as_deref());
         drop(board);
         let board = Board::open(&self.db_path)?;
         let snapshot_token = board.change_snapshot("user")?;
@@ -581,6 +586,7 @@ impl TuiDataLoader {
             loaded_channel_reply_state,
             channel_config: self.channel_config.clone(),
             dm_reactive_roles: self.dm_reactive_roles.clone(),
+            dm_harnesses: self.dm_harnesses.clone(),
             loaded_agent_turn: self.tailed_turn.clone().or(target_agent_turn),
             loaded_agent_events: self.live_events.iter().cloned().collect(),
             loaded_agent_raw_lines: self.raw_lines.clone(),
@@ -787,6 +793,78 @@ pub(crate) fn open_dm(repo_root: &Path, peer: &str) -> Result<String> {
 
 /// Enabled reactive custom roles as `(name, description)`, in name order: the DM-able roles of
 /// the New message picker (ADR 025 §2).
+/// DESIGN STUB: one agent harness the user can open a raw DM session with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmHarness {
+    /// Runner name (`claude`, `codex`, `agy`).
+    pub runner: String,
+    /// Product name (`Claude Code`, `Codex`, `Antigravity`).
+    pub label: String,
+    /// Models this config already uses with the runner: `(model, where)`.
+    pub models: Vec<(String, String)>,
+}
+
+/// Built-in harnesses found on `path`, each with the models the config pairs with it.
+pub(crate) fn dm_harnesses(
+    config: &crate::config::Config,
+    path: Option<&std::ffi::OsStr>,
+) -> Vec<DmHarness> {
+    let mut uses: Vec<(String, String, String)> = Vec::new();
+    let mut add = |runner: &str, model: Option<&String>, at: String| {
+        if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+            uses.push((runner.to_string(), m.clone(), at));
+        }
+    };
+    add(
+        &config.director.runner,
+        config.director.model.as_ref(),
+        "director".into(),
+    );
+    if let Some(f) = &config.director.fallback {
+        add(&f.runner, f.model.as_ref(), "director.fallback".into());
+    }
+    let default_runner = config
+        .roles
+        .get("default")
+        .and_then(|r| r.runner.clone())
+        .unwrap_or_else(|| "claude".into());
+    for (name, role) in &config.roles {
+        let runner = role
+            .runner
+            .clone()
+            .unwrap_or_else(|| default_runner.clone());
+        add(&runner, role.model.as_ref(), format!("roles.{name}"));
+    }
+    [
+        ("claude", "Claude Code"),
+        ("codex", "Codex"),
+        ("agy", "Antigravity"),
+    ]
+    .into_iter()
+    .filter(|(runner, _)| crate::doctor::runners::find_on_path(runner, path).is_some())
+    .map(|(runner, label)| {
+        let mut models: Vec<(String, String)> = Vec::new();
+        for (r, m, at) in &uses {
+            if r != runner {
+                continue;
+            }
+            match models.iter_mut().find(|(mm, _)| mm == m) {
+                Some((_, w)) => {
+                    w.push_str(", ");
+                    w.push_str(at);
+                }
+                None => models.push((m.clone(), at.clone())),
+            }
+        }
+        DmHarness {
+            runner: runner.into(),
+            label: label.into(),
+            models,
+        }
+    })
+    .collect()
+}
+
 pub(crate) fn dm_reactive_roles(config: &crate::config::Config) -> Vec<(String, String)> {
     config
         .enabled_reactive_names()

@@ -15,6 +15,8 @@ use super::data::{ChannelReplyState, FeedLoadTarget, TuiChannelSummary};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmGroup {
     Repo,
+    /// DESIGN STUB: a raw harness session (no role), started with a chosen model.
+    Agent,
     Lead,
 }
 
@@ -22,6 +24,7 @@ impl DmGroup {
     pub fn label(self) -> &'static str {
         match self {
             Self::Repo => "REPO AGENTS",
+            Self::Agent => "NEW AGENT",
             Self::Lead => "BUILD LEADS",
         }
     }
@@ -39,12 +42,31 @@ pub struct DmCandidate {
     pub running: bool,
     /// A DM with the peer already exists (`open`).
     pub existing: bool,
+    /// DESIGN STUB: `Some((runner, label))` for a `NEW AGENT` harness row.
+    pub harness: Option<(String, String)>,
+}
+
+/// DESIGN STUB: the picker's second step after choosing a harness: pick its model.
+#[derive(Debug, Clone, Default)]
+pub struct ModelStep {
+    pub runner: String,
+    pub label: String,
+    pub query: String,
+    pub selected: usize,
+}
+
+/// One row of the model step: `None` is the harness's own default.
+#[derive(Debug, Clone)]
+pub struct ModelOption {
+    pub model: Option<String>,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct DmPicker {
     pub query: String,
     pub selected: usize,
+    pub model_step: Option<ModelStep>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,7 +95,10 @@ impl App {
     /// Whether `peer` can be DM'd right now (ADR 025 §2): the Director, an enabled reactive
     /// role, or the Lead of a build that is not `merged`/`aborted`.
     fn peer_is_dm_able(&self, peer: &str) -> bool {
-        if peer == "director" || self.dm_reactive_roles.iter().any(|(n, _)| n == peer) {
+        if peer == "director"
+            || self.dm_reactive_roles.iter().any(|(n, _)| n == peer)
+            || crate::board::is_stub_agent_peer(peer)
+        {
             return true;
         }
         peer.strip_prefix("lead:").is_some_and(|slug| {
@@ -129,6 +154,7 @@ impl App {
                 peer,
                 group,
                 detail,
+                harness: None,
             });
         };
         push(
@@ -139,6 +165,7 @@ impl App {
         for (name, desc) in &self.dm_reactive_roles {
             push(name.clone(), DmGroup::Repo, desc.clone());
         }
+
         for b in &self.builds {
             if matches!(b.status.as_str(), "merged" | "aborted") {
                 continue;
@@ -151,6 +178,24 @@ impl App {
                 .unwrap_or_else(|| b.stage.clone());
             push(format!("lead:{}", b.slug), DmGroup::Lead, title);
         }
+        // DESIGN STUB: `NEW AGENT` harness rows sit between repo agents and build leads.
+        let at = out
+            .iter()
+            .position(|c| c.group == DmGroup::Lead)
+            .unwrap_or(out.len());
+        let harness_rows: Vec<DmCandidate> = self
+            .dm_harnesses
+            .iter()
+            .map(|h| DmCandidate {
+                peer: h.runner.clone(),
+                group: DmGroup::Agent,
+                detail: h.runner.clone(),
+                running: false,
+                existing: false,
+                harness: Some((h.runner.clone(), h.label.clone())),
+            })
+            .collect();
+        out.splice(at..at, harness_rows);
         out
     }
 
@@ -163,7 +208,12 @@ impl App {
             .unwrap_or_default();
         self.dm_candidates()
             .into_iter()
-            .filter(|c| q.is_empty() || fuzzy_match(&q, &c.peer) || fuzzy_match(&q, &c.detail))
+            .filter(|c| {
+                q.is_empty()
+                    || fuzzy_match(&q, &c.peer)
+                    || fuzzy_match(&q, &c.detail)
+                    || c.harness.as_ref().is_some_and(|(_, l)| fuzzy_match(&q, l))
+            })
             .collect()
     }
 
@@ -179,11 +229,108 @@ impl App {
     }
 
     fn pick_dm(&mut self, idx: usize) -> AppAction {
+        if self
+            .dm_picker
+            .as_ref()
+            .is_some_and(|p| p.model_step.is_some())
+        {
+            return self.pick_model(idx);
+        }
         let Some(c) = self.filtered_dm_candidates().into_iter().nth(idx) else {
             return AppAction::None;
         };
+        if let Some((runner, label)) = c.harness {
+            if let Some(p) = self.dm_picker.as_mut() {
+                p.model_step = Some(ModelStep {
+                    runner,
+                    label,
+                    ..ModelStep::default()
+                });
+            }
+            return AppAction::None;
+        }
         self.close_dm_picker();
         AppAction::OpenDm { peer: c.peer }
+    }
+
+    /// DESIGN STUB: the model step's rows: the harness default, models the config already
+    /// uses with this runner (filtered by the query), then the typed query as a custom model.
+    pub fn model_options(&self) -> Vec<ModelOption> {
+        let Some(step) = self.dm_picker.as_ref().and_then(|p| p.model_step.as_ref()) else {
+            return Vec::new();
+        };
+        let q = step.query.trim();
+        let mut out = Vec::new();
+        if q.is_empty() || fuzzy_match(q, "default") {
+            out.push(ModelOption {
+                model: None,
+                detail: format!("{}'s own default", step.runner),
+            });
+        }
+        if let Some(h) = self.dm_harnesses.iter().find(|h| h.runner == step.runner) {
+            for (m, at) in &h.models {
+                if q.is_empty() || fuzzy_match(q, m) {
+                    out.push(ModelOption {
+                        model: Some(m.clone()),
+                        detail: format!("used by {at}"),
+                    });
+                }
+            }
+        }
+        if !q.is_empty() && !out.iter().any(|o| o.model.as_deref() == Some(q)) {
+            out.push(ModelOption {
+                model: Some(q.to_string()),
+                detail: "custom model".into(),
+            });
+        }
+        out
+    }
+
+    /// DESIGN STUB: starts a raw agent DM: picks the next free `<runner>-<n>` peer and opens
+    /// it. Fixture-only until the backend lands.
+    fn pick_model(&mut self, idx: usize) -> AppAction {
+        let Some(opt) = self.model_options().into_iter().nth(idx) else {
+            return AppAction::None;
+        };
+        let Some(step) = self.dm_picker.as_ref().and_then(|p| p.model_step.clone()) else {
+            return AppAction::None;
+        };
+        self.close_dm_picker();
+        if self.fixture_label.is_none() {
+            let now = self.instant_now();
+            self.show_toast(
+                ToastKind::Warn(
+                    "Raw agent DMs are a fixture-only prototype for now (`ab ui --fixture`)".into(),
+                ),
+                now,
+            );
+            return AppAction::None;
+        }
+        let taken = |p: &str| {
+            self.dm_agent_meta.contains_key(p)
+                || self.channels.iter().any(|c| c.peer.as_deref() == Some(p))
+        };
+        let peer = (1..)
+            .map(|n| format!("{}-{n}", step.runner))
+            .find(|p| !taken(p))
+            .unwrap_or_default();
+        self.dm_agent_meta
+            .insert(peer.clone(), (step.runner.clone(), opt.model));
+        AppAction::OpenDm { peer }
+    }
+
+    /// DESIGN STUB: `@claude-1 · claude-opus-5-5`-style detail for a raw agent peer.
+    pub fn dm_agent_model_label(&self, peer: &str) -> Option<String> {
+        let (runner, model) = self.dm_agent_meta.get(peer)?;
+        Some(model.clone().unwrap_or_else(|| format!("{runner} default")))
+    }
+
+    fn picker_len(&self) -> usize {
+        match self.dm_picker.as_ref() {
+            Some(p) if p.model_step.is_some() => self.model_options().len(),
+            Some(_) => self.filtered_dm_candidates().len(),
+            None => 0,
+        }
     }
 
     /// Switches to the Channels tab and selects the DM `id` with `peer` (inserting a local row
@@ -251,29 +398,42 @@ impl App {
     }
 
     pub fn handle_dm_picker_key(&mut self, key: KeyEvent) -> AppAction {
-        let n = self.filtered_dm_candidates().len();
+        let n = self.picker_len();
         let Some(picker) = self.dm_picker.as_mut() else {
             return AppAction::None;
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let down = |p: &mut DmPicker| p.selected = (p.selected + 1).min(n.saturating_sub(1));
-        match key.code {
-            KeyCode::Esc => self.close_dm_picker(),
-            KeyCode::Enter => {
-                let idx = picker.selected;
-                return self.pick_dm(idx);
+        if key.code == KeyCode::Esc {
+            // Esc steps back from the model step, else closes the picker.
+            if picker.model_step.take().is_none() {
+                self.close_dm_picker();
             }
-            KeyCode::Char('p' | 'P') if ctrl => picker.selected = picker.selected.saturating_sub(1),
-            KeyCode::Char('n' | 'N') if ctrl => down(picker),
-            KeyCode::Up | KeyCode::BackTab => picker.selected = picker.selected.saturating_sub(1),
-            KeyCode::Down | KeyCode::Tab => down(picker),
+            return AppAction::None;
+        }
+        if key.code == KeyCode::Enter {
+            let idx = match &picker.model_step {
+                Some(m) => m.selected,
+                None => picker.selected,
+            };
+            return self.pick_dm(idx);
+        }
+        let (query, selected) = match picker.model_step.as_mut() {
+            Some(m) => (&mut m.query, &mut m.selected),
+            None => (&mut picker.query, &mut picker.selected),
+        };
+        let down = |sel: &mut usize| *sel = (*sel + 1).min(n.saturating_sub(1));
+        match key.code {
+            KeyCode::Char('p' | 'P') if ctrl => *selected = selected.saturating_sub(1),
+            KeyCode::Char('n' | 'N') if ctrl => down(selected),
+            KeyCode::Up | KeyCode::BackTab => *selected = selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Tab => down(selected),
             KeyCode::Backspace => {
-                picker.query.pop();
-                picker.selected = 0;
+                query.pop();
+                *selected = 0;
             }
             KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                picker.query.push(ch);
-                picker.selected = 0;
+                query.push(ch);
+                *selected = 0;
             }
             _ => {}
         }
@@ -300,24 +460,32 @@ impl App {
             }
             MouseEventKind::Moved => {
                 if let Some(idx) = row_at(pos)
-                    && let Some(p) = self.dm_picker.as_mut()
+                    && let Some(sel) = self.picker_selected_mut()
                 {
-                    p.selected = idx;
+                    *sel = idx;
                 }
             }
             MouseEventKind::ScrollDown => {
-                let n = self.filtered_dm_candidates().len();
-                if let Some(p) = self.dm_picker.as_mut() {
-                    p.selected = (p.selected + 1).min(n.saturating_sub(1));
+                let n = self.picker_len();
+                if let Some(sel) = self.picker_selected_mut() {
+                    *sel = (*sel + 1).min(n.saturating_sub(1));
                 }
             }
             MouseEventKind::ScrollUp => {
-                if let Some(p) = self.dm_picker.as_mut() {
-                    p.selected = p.selected.saturating_sub(1);
+                if let Some(sel) = self.picker_selected_mut() {
+                    *sel = sel.saturating_sub(1);
                 }
             }
             _ => {}
         }
         AppAction::None
+    }
+
+    fn picker_selected_mut(&mut self) -> Option<&mut usize> {
+        let p = self.dm_picker.as_mut()?;
+        Some(match p.model_step.as_mut() {
+            Some(m) => &mut m.selected,
+            None => &mut p.selected,
+        })
     }
 }

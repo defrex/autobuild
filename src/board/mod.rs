@@ -1179,6 +1179,16 @@ pub fn build_channel_id(slug: &str) -> String {
 
 /// The channel id of the DM with `peer` (ADR 025): `dm-<peer>` with `:` replaced by `-`.
 /// This is the only id builder; code reads the peer from `channels.peer` and never parses it.
+/// DESIGN STUB (ad-hoc agent DMs): `<harness>-<n>` peers (`claude-1`, `codex-2`, `agy-1`) are
+/// raw harness sessions with no role. Fixture-only until the backend lands.
+pub fn is_stub_agent_peer(peer: &str) -> bool {
+    peer.rsplit_once('-').is_some_and(|(h, n)| {
+        matches!(h, "claude" | "codex" | "agy")
+            && !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
 pub fn dm_channel_id(peer: &str) -> String {
     format!("dm-{}", peer.replace(':', "-"))
 }

@@ -588,6 +588,9 @@ pub struct App {
     pub dm_picker: Option<super::dm::DmPicker>,
     /// Enabled reactive custom roles `(name, description)` the user can DM.
     pub dm_reactive_roles: Vec<(String, String)>,
+    /// DESIGN STUB: harnesses for raw agent DMs, and the runner/model of each started one.
+    pub dm_harnesses: Vec<super::data::DmHarness>,
+    pub dm_agent_meta: BTreeMap<String, (String, Option<String>)>,
     /// The peer of a DM open running off the UI thread; a second open is ignored meanwhile.
     pub dm_open_pending: Option<String>,
 
@@ -707,6 +710,8 @@ impl App {
             restart_foreground: false,
             dm_picker: None,
             dm_reactive_roles: Vec::new(),
+            dm_harnesses: Vec::new(),
+            dm_agent_meta: BTreeMap::new(),
             dm_open_pending: None,
             #[cfg(test)]
             test_modal_open: false,
@@ -777,6 +782,7 @@ impl App {
         self.loaded_channel_reply_state = snap.loaded_channel_reply_state;
         self.channel_config = snap.channel_config;
         self.dm_reactive_roles = snap.dm_reactive_roles;
+        self.dm_harnesses = snap.dm_harnesses;
         let prev_turn = self.loaded_agent_turn.as_ref().map(|t| t.id.clone());
         let prev_epoch = self.loaded_agent_epoch;
         self.loaded_agent_turn = snap.loaded_agent_turn.clone();
@@ -4229,6 +4235,7 @@ mod tests {
             channels,
             active_turn_runs: Vec::new(),
             dm_reactive_roles: Vec::new(),
+            dm_harnesses: Vec::new(),
             director_briefing: None,
             director_messages: Vec::new(),
             director_active: false,

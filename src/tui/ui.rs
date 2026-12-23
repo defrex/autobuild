@@ -1821,22 +1821,90 @@ fn push_reply_indicator(lines: &mut LinkedLines, reply_line: Line<'static>, gap:
 }
 
 /// The centered `New message` DM picker (ADR 025, `interface.md` §2 "Direct messages").
+/// DESIGN STUB: a `NEW AGENT` harness row leads to a second step that picks its model.
 fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     let Some(picker) = &app.dm_picker else {
         return;
     };
-    let candidates = app.filtered_dm_candidates();
+    struct Row {
+        group: Option<&'static str>,
+        handle: String,
+        detail: String,
+        tag: &'static str,
+        tag_color: Color,
+    }
+    let (title, prompt, query, selected, rows, empty, hints): (
+        String,
+        &str,
+        &str,
+        usize,
+        Vec<Row>,
+        &str,
+        [&str; 3],
+    ) = match &picker.model_step {
+        Some(step) => (
+            format!(" New · {} ", step.label),
+            " Model: ",
+            step.query.as_str(),
+            step.selected,
+            app.model_options()
+                .into_iter()
+                .map(|o| Row {
+                    group: Some("MODEL"),
+                    handle: o.model.unwrap_or_else(|| "default".into()),
+                    detail: o.detail,
+                    tag: "",
+                    tag_color: Color::DarkGray,
+                })
+                .collect(),
+            "  Type a model name.",
+            ["↑/↓ select", "enter start", "esc back"],
+        ),
+        None => (
+            " New message ".to_string(),
+            " To: @",
+            picker.query.as_str(),
+            picker.selected,
+            app.filtered_dm_candidates()
+                .into_iter()
+                .map(|c| {
+                    let (tag, tag_color) = if c.running {
+                        ("● live ", Color::Green)
+                    } else if c.existing {
+                        ("open ", Color::DarkGray)
+                    } else if c.harness.is_some() {
+                        ("model › ", Color::DarkGray)
+                    } else {
+                        ("", Color::DarkGray)
+                    };
+                    Row {
+                        group: Some(c.group.label()),
+                        handle: match &c.harness {
+                            Some((_, label)) => format!("+ {label}"),
+                            None => format!("@{}", c.peer),
+                        },
+                        detail: c.detail,
+                        tag,
+                        tag_color,
+                    }
+                })
+                .collect(),
+            "  No agent matches.",
+            ["↑/↓ select", "enter open", "esc cancel"],
+        ),
+    };
+
     let w = area.width.saturating_sub(4).min(64);
     let list_rows = {
         let mut groups = 0;
         let mut last = None;
-        for c in &candidates {
-            if last != Some(c.group) {
+        for r in &rows {
+            if last != Some(r.group) {
                 groups += 1;
-                last = Some(c.group);
+                last = Some(r.group);
             }
         }
-        candidates.len() + groups * 2
+        rows.len().max(1) + groups * 2
     };
     let h = ((list_rows as u16) + 6)
         .max(9)
@@ -1856,7 +1924,7 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
         .title(Span::styled(
-            " New message ",
+            title,
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
@@ -1867,9 +1935,15 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(vec![
-        Span::styled(" To: ", Style::default().fg(Color::DarkGray)),
-        Span::styled("@", Style::default().fg(Color::Cyan)),
-        Span::styled(picker.query.clone(), Style::default().fg(Color::White)),
+        Span::styled(
+            prompt.trim_end_matches('@').to_string(),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled(
+            if prompt.ends_with('@') { "@" } else { "" },
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::styled(query.to_string(), Style::default().fg(Color::White)),
         Span::styled("█", Style::default().fg(Color::Cyan)),
     ]));
     lines.push(Line::from(Span::styled(
@@ -1878,34 +1952,36 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
     )));
 
     let mut row_lines: Vec<(usize, usize)> = Vec::new();
-    if candidates.is_empty() {
+    if rows.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  No agent matches.",
+            empty,
             Style::default().fg(Color::DarkGray),
         )));
     }
     let mut last_group = None;
-    let handle_w = candidates
+    let handle_w = rows
         .iter()
-        .map(|c| c.peer.chars().count() + 1)
+        .map(|r| r.handle.chars().count())
         .max()
         .unwrap_or(8)
         .min(iw / 2)
         .max(8);
-    for (idx, c) in candidates.iter().enumerate() {
-        if last_group != Some(c.group) {
+    for (idx, r) in rows.iter().enumerate() {
+        if last_group != Some(r.group) {
             if last_group.is_some() {
                 lines.push(Line::from(""));
             }
-            lines.push(Line::from(Span::styled(
-                format!(" {}", c.group.label()),
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            last_group = Some(c.group);
+            if let Some(g) = r.group {
+                lines.push(Line::from(Span::styled(
+                    format!(" {g}"),
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            last_group = Some(r.group);
         }
-        let sel = idx == picker.selected;
+        let sel = idx == selected;
         let bg = sel.then_some(Color::Rgb(35, 45, 60));
         let with_bg = |mut s: Style| {
             if let Some(c) = bg {
@@ -1913,19 +1989,12 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
             }
             s
         };
-        let (tag, tag_color) = if c.running {
-            ("● live ", Color::Green)
-        } else if c.existing {
-            ("open ", Color::DarkGray)
-        } else {
-            ("", Color::DarkGray)
-        };
-        let handle = truncate_ellipsis(&format!("@{}", c.peer), handle_w);
+        let handle = truncate_ellipsis(&r.handle, handle_w);
         let handle_pad = handle_w.saturating_sub(handle.chars().count()) + 2;
-        let detail_budget = iw.saturating_sub(3 + handle_w + 2 + tag.chars().count() + 1);
-        let detail = truncate_ellipsis(&c.detail, detail_budget.max(1));
+        let detail_budget = iw.saturating_sub(3 + handle_w + 2 + r.tag.chars().count() + 1);
+        let detail = truncate_ellipsis(&r.detail, detail_budget.max(1));
         let pad =
-            iw.saturating_sub(3 + handle_w + 2 + detail.chars().count() + tag.chars().count());
+            iw.saturating_sub(3 + handle_w + 2 + detail.chars().count() + r.tag.chars().count());
         row_lines.push((lines.len(), idx));
         lines.push(Line::from(vec![
             Span::styled(
@@ -1945,14 +2014,14 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
             Span::styled(" ".repeat(handle_pad), with_bg(Style::default())),
             Span::styled(detail, with_bg(Style::default().fg(Color::DarkGray))),
             Span::styled(" ".repeat(pad), with_bg(Style::default())),
-            Span::styled(tag, with_bg(Style::default().fg(tag_color))),
+            Span::styled(r.tag, with_bg(Style::default().fg(r.tag_color))),
         ]));
     }
 
     let visible_h = inner.height as usize;
     let sel_line = row_lines
         .iter()
-        .find(|(_, i)| *i == picker.selected)
+        .find(|(_, i)| *i == selected)
         .map(|(l, _)| *l)
         .unwrap_or(0);
     let scroll = (sel_line + 1).saturating_sub(visible_h);
@@ -1971,7 +2040,7 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
         rect.x.saturating_add(1),
         rect.width.saturating_sub(2),
         rect.x.saturating_add(1),
-        &["↑/↓ select", "enter open", "esc cancel"],
+        &hints,
         None,
         0,
     );
@@ -3072,7 +3141,10 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     format!("{}{suffix}", truncate_display_width(&prefix, prefix_budget))
                 }
             } else if let Some(peer) = app.selected_dm_peer() {
-                format!("@{peer}")
+                match app.dm_agent_model_label(peer) {
+                    Some(model) => format!("@{peer} · {model}"),
+                    None => format!("@{peer}"),
+                }
             } else {
                 format!("#{cid}")
             };

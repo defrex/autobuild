@@ -2880,7 +2880,10 @@ impl Service {
     /// custom role, or the Lead of a build that is not `merged`/`aborted`. Anything else is
     /// read-only, with the reason shown to the user.
     fn dm_peer_state(&self, board: &Board, peer: &str) -> Result<DmPeerState> {
-        if peer == "director" || self.config.custom_reactive(peer).is_some() {
+        if peer == "director"
+            || self.config.custom_reactive(peer).is_some()
+            || crate::board::is_stub_agent_peer(peer)
+        {
             return Ok(DmPeerState::Active);
         }
         if let Some(slug) = peer.strip_prefix("lead:") {
