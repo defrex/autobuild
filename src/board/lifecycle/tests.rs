@@ -2148,7 +2148,7 @@ fn review_notice_body_mentions_only_director() {
     assert!(body.starts_with("@director "));
     // ADR 028: the notice names the build's actual channel, in either naming form.
     assert!(body.contains("Check `#alpha`."), "{body}");
-    assert!(review_notice_body("alpha", "alpha", 25, 75).contains("Check `#alpha`."));
+    assert!(review_notice_body("alpha", "build-alpha", 25, 75).contains("Check `#build-alpha`."));
     assert!(body.contains("Build `alpha` has used 25/75 turns."));
     assert!(body.contains("it keeps running"));
     assert!(!body.contains("@lead"));

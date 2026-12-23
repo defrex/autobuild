@@ -172,7 +172,7 @@ Execution queue for Specialists spawned by a Build Lead, plus full telemetry for
 - `turn_runs`:
   - `id TEXT PRIMARY KEY`
   - `actor TEXT NOT NULL`
-  - `build_id TEXT REFERENCES builds(id)` (`kind = 'build'` only; `idx_channels_build ON (build_id)`). The only build ↔ channel link: `Board::channel_for_build` / `build_for_channel` resolve it in both naming forms, and routing, prompts, the CLI, hooks, forge notices and the TUI never parse a channel name. A build's slug shares one namespace with channel ids (ADR 028 §3; see `ab build start`).
+  - `build_id TEXT REFERENCES builds(id)`
   - `runner TEXT NOT NULL`, `model TEXT`
   - `started_at TEXT NOT NULL`, `ended_at TEXT`
   - `exit_code INTEGER`, `duration_ms INTEGER`, `transcript_path TEXT` (populated immediately on turn start as `runs/<turn_id>.log` so live UI tailers can stream while `ended_at IS NULL`)

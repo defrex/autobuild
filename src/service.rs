@@ -4263,18 +4263,28 @@ impl Service {
                     suppress_lead_wake: true,
                     ..PostOptions::default()
                 };
-                let notices = [
-                    ForgePost {
-                        channel: "merges".to_string(),
-                        body: notice.clone(),
-                        options: quiet,
-                    },
-                    ForgePost {
-                        channel: board.build_channel(build)?,
+                let mut notices = vec![ForgePost {
+                    channel: "merges".to_string(),
+                    body: notice.clone(),
+                    options: quiet,
+                }];
+                // The forge has already queued the merge: a missing (or unreadable) build
+                // channel must not skip recording the queued approval or releasing the lease.
+                let mut channel_warning = None;
+                match board.channel_for_build(&build.id) {
+                    Ok(Some(channel)) => notices.push(ForgePost {
+                        channel,
                         body: notice,
                         options: quiet,
-                    },
-                ];
+                    }),
+                    Ok(None) => {}
+                    Err(err) => {
+                        channel_warning = Some(format!(
+                            "could not resolve the build channel for `{}`; the queued notice was posted to #merges only: {err:#}",
+                            build.slug
+                        ));
+                    }
+                }
                 let recorded = board.record_merge_queued(&QueuedMergeRequest {
                     build_id: &build.id,
                     actor: &self.actor,
@@ -4289,6 +4299,7 @@ impl Service {
                     .iter()
                     .map(|d| crate::forge::neutralize_mentions(d))
                     .collect();
+                warnings.extend(channel_warning);
                 let updated = match recorded? {
                     QueuedMergeOutcome::Recorded(b) => b,
                     QueuedMergeOutcome::AlreadyQueued(b) => {

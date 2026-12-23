@@ -2088,6 +2088,35 @@ fn merge_approve_queued_then_event_pr_merged_finalizes() {
     assert_eq!(count_msgs(&root, "merges", "Merged `feat` (PR #42)"), 1);
 }
 
+/// #1739 review: a queued forge merge whose build channel row is gone still records the
+/// queued approval, posts to `#merges`, and releases the merge lock.
+#[test]
+fn merge_approve_queued_without_build_channel_records_and_releases_lease() {
+    let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&["--merge-mode", "queued"]);
+    {
+        let b = board(&root);
+        let build = b.get_build_by_slug("feat").unwrap().unwrap();
+        let conn = b.conn();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute(
+            "DELETE FROM channels WHERE kind = 'build' AND build_id = ?1",
+            [&build.id],
+        )
+        .unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        assert!(b.channel_for_build(&build.id).unwrap().is_none());
+    }
+    let res = svc(&root, "director", None)
+        .merge_approve_with("feat", &approve_opts(None, true, false))
+        .unwrap();
+    assert_eq!(res.outcome, "queued");
+    let b = board(&root);
+    let build = b.get_build_by_slug("feat").unwrap().unwrap();
+    assert_eq!(build.merge_approved_by.as_deref(), Some("director"));
+    assert!(b.get_active_lease("merge:main").unwrap().is_none());
+    assert_eq!(count_msgs(&root, "merges", "queued for merge"), 1);
+}
+
 /// Review #1508 finding 1: only an explicit `merged` / `already_merged` confirms a landing.
 #[test]
 fn merge_approve_unknown_or_missing_status_fails_closed() {
