@@ -93,6 +93,8 @@ pub enum OutcomeCause {
     Liveness,
     /// The build was merged while the turn ran (the finalizer cancelled it).
     BuildMerged,
+    /// The user archived the chat agent's DM while the turn ran (ADR 027 §4).
+    ChatArchived,
 }
 
 impl OutcomeCause {
@@ -105,6 +107,7 @@ impl OutcomeCause {
             Self::Timeout => "timeout",
             Self::Liveness => "liveness",
             Self::BuildMerged => "build-merged",
+            Self::ChatArchived => "chat-archived",
         }
     }
 
@@ -117,6 +120,7 @@ impl OutcomeCause {
             "timeout" => Some(Self::Timeout),
             "liveness" => Some(Self::Liveness),
             "build-merged" => Some(Self::BuildMerged),
+            "chat-archived" => Some(Self::ChatArchived),
             _ => None,
         }
     }
@@ -1204,6 +1208,8 @@ pub enum LaunchRefusal {
     /// The build is `merged` or `aborted` (launch serialization against finalization).
     BuildFinished,
     RolePaused,
+    /// The actor is a chat agent whose DM was archived (ADR 027 §4); its wakes were retired.
+    ChatArchived,
 }
 
 impl fmt::Display for LaunchRefusal {
@@ -1220,6 +1226,7 @@ impl fmt::Display for LaunchRefusal {
             Self::RunnerChanged => f.write_str("runner override changed before launch"),
             Self::RolePaused => f.write_str("custom role circuit breaker is paused"),
             Self::BuildFinished => f.write_str("build is merged or aborted"),
+            Self::ChatArchived => f.write_str("chat is archived"),
         }
     }
 }
@@ -1343,6 +1350,19 @@ impl Board {
         }
         if let Some(hold) = hold_blocks_launch_tx(&tx, spec.actor, spec.build_id)? {
             return Ok(Err(LaunchRefusal::Held(hold)));
+        }
+        // ADR 027 §4: serialized against `archive_dm` (both `BEGIN IMMEDIATE`): either the
+        // archive sees this turn's open row and the supervisor cancels it, or this launch sees
+        // `archived_at` and refuses, retiring the actor's unowned wakes.
+        if super::chat_agents::chat_is_archived_on(&tx, spec.actor)? {
+            tx.execute(
+                "UPDATE wakes SET status = 'done', processed_at = ?2
+                 WHERE target = ?1 AND status IN ('pending', 'running')
+                   AND claimed_by_turn_id IS NULL",
+                params![spec.actor, now],
+            )?;
+            tx.commit()?;
+            return Ok(Err(LaunchRefusal::ChatArchived));
         }
         if let Some(cap) = role_limit
             && !super::role_circuit_breakers::admit_role_tx(&tx, spec.actor, cap, launch)?
@@ -2533,13 +2553,17 @@ impl Board {
         requeued += tx.execute(
             "UPDATE wakes SET status = 'pending', claimed_by_turn_id = NULL
              WHERE status = 'running' AND claimed_by_turn_id IN (
-                 SELECT id FROM turn_runs WHERE ended_at IS NOT NULL AND outcome = 'interrupted')",
+                 SELECT id FROM turn_runs WHERE ended_at IS NOT NULL AND outcome = 'interrupted'
+                   AND (outcome_cause IS NULL OR outcome_cause <> 'chat-archived'))",
             [],
         )?;
+        // A chat-archived interruption completes its wakes, as the completion tx does.
         let completed = tx.execute(
             "UPDATE wakes SET status = 'done', processed_at = ?1
              WHERE status = 'running' AND claimed_by_turn_id IN (
-                 SELECT id FROM turn_runs WHERE ended_at IS NOT NULL AND (outcome IS NULL OR outcome <> 'interrupted'))",
+                 SELECT id FROM turn_runs WHERE ended_at IS NOT NULL
+                   AND (outcome IS NULL OR outcome <> 'interrupted'
+                        OR outcome_cause = 'chat-archived'))",
             params![now],
         )?;
         tx.commit()?;

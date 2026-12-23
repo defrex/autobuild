@@ -136,6 +136,34 @@ pub(crate) fn admit_role_tx(
         turns_in_window = excluded.turns_in_window, updated_at = excluded.updated_at",
         params![role, timestamp, reason, count],
     )?;
+    // ADR 027 §3: a chat agent's pause is reported in its own chat (if still open), never in
+    // `#escalations`, and wakes nobody.
+    if super::chat_agents::chat_agent_on(tx, role)?.is_some() {
+        let dm: Option<String> = tx
+            .query_row(
+                "SELECT id FROM channels WHERE kind = 'dm' AND peer = ?1 AND archived_at IS NULL",
+                [role],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(dm) = dm {
+            Board::post_message_with_options_tx(
+                tx,
+                &dm,
+                None,
+                "system",
+                &format!("Paused: {reason}. Run `ab role resume {role}` to resume."),
+                &[],
+                PostOptions {
+                    suppress_mentions: true,
+                    suppress_director_wake: true,
+                    ..Default::default()
+                },
+                &timestamp,
+            )?;
+        }
+        return Ok(false);
+    }
     let message_id = Board::post_message_with_options_tx(
         tx,
         "escalations",
@@ -292,5 +320,87 @@ mod tests {
                 .unwrap();
             assert_eq!(before, after);
         }
+    }
+
+    fn chat_pause(archived: bool) -> (tempfile::TempDir, Board) {
+        let (dir, mut board) = board();
+        board.create_chat_agent("claude", None).unwrap();
+        board
+            .post_message("dm-claude-1", None, "user", "hi", &[])
+            .unwrap();
+        if archived {
+            board.archive_dm("claude-1").unwrap();
+        }
+        board
+            .conn()
+            .execute(
+                "INSERT INTO turn_runs (id, actor, runner, started_at) VALUES ('one', 'claude-1', 'claude', ?1)",
+                [at().to_rfc3339()],
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let tx = board.write_tx().unwrap();
+            assert!(!admit_role_tx(&tx, "claude-1", 1, at()).unwrap());
+            tx.commit().unwrap();
+        }
+        (dir, board)
+    }
+
+    fn count(board: &Board, channel: &str, author: &str) -> i64 {
+        board
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND author = ?2",
+                [channel, author],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn chat_agent_pause_posts_one_notice_in_its_dm_and_wakes_nobody() {
+        let (_dir, board) = chat_pause(false);
+        assert_eq!(count(&board, "dm-claude-1", "system"), 1);
+        let body: String = board
+            .conn()
+            .query_row(
+                "SELECT body FROM messages WHERE channel_id = 'dm-claude-1' AND author = 'system'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            body,
+            "Paused: 1/1 turns in the last hour. Run `ab role resume claude-1` to resume."
+        );
+        assert_eq!(count(&board, "escalations", "system"), 0);
+        assert!(
+            board
+                .list_pending_wakes(Some("director"))
+                .unwrap()
+                .is_empty()
+        );
+        // The user's wake is kept for after `ab role resume`.
+        assert_eq!(board.list_pending_wakes(Some("claude-1")).unwrap().len(), 1);
+        assert!(
+            board
+                .role_circuit_breaker("claude-1")
+                .unwrap()
+                .unwrap()
+                .paused
+        );
+    }
+
+    #[test]
+    fn archived_chat_agent_pause_posts_nothing() {
+        let (_dir, board) = chat_pause(true);
+        assert_eq!(count(&board, "dm-claude-1", "system"), 0);
+        assert_eq!(count(&board, "escalations", "system"), 0);
+        assert!(
+            board
+                .list_pending_wakes(Some("director"))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

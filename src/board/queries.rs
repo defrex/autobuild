@@ -588,6 +588,7 @@ fn row_to_channel(row: &Row<'_>) -> rusqlite::Result<Channel> {
         peer: row.get("peer")?,
         pinned_summary: row.get("pinned_summary")?,
         created_at: row.get("created_at")?,
+        archived_at: row.get("archived_at")?,
     })
 }
 
@@ -2962,12 +2963,14 @@ impl Board {
             .with_context(|| format!("channel not found: #{cid}"))?;
         // ADR 025 §4: a DM is one-to-one. Only `user` and the peer may post; refuse anyone
         // else before any row is written, so a refused post leaves no message or event.
+        // `system` may also post (ADR 027 §3: chat-agent failure and breaker notices); it wakes
+        // nobody, because DM routing wakes only on `user`.
         let dm_peer = if channel.kind == "dm" {
             let peer = channel
                 .peer
                 .clone()
                 .with_context(|| format!("DM channel #{cid} has no peer"))?;
-            if author != "user" && author != peer {
+            if author != "user" && author != "system" && author != peer {
                 anyhow::bail!("permission denied: only `user` and `{peer}` may post in #{cid}");
             }
             Some(peer)
@@ -4213,7 +4216,7 @@ impl Board {
         let mut channels_h = Fnv1a128::new();
         {
             let mut stmt = self.conn().prepare(
-                "SELECT id, kind, build_id, pinned_summary, created_at, peer
+                "SELECT id, kind, build_id, pinned_summary, created_at, peer, archived_at
                  FROM channels
                  ORDER BY id ASC",
             )?;
@@ -4225,6 +4228,7 @@ impl Board {
                 channels_h.hash_opt_str(row.get::<_, Option<String>>(3)?.as_deref());
                 channels_h.hash_str(&row.get::<_, String>(4)?);
                 channels_h.hash_opt_str(row.get::<_, Option<String>>(5)?.as_deref());
+                channels_h.hash_opt_str(row.get::<_, Option<String>>(6)?.as_deref());
             }
         }
 
@@ -8318,7 +8322,6 @@ mod dm_channel_tests {
             "lead:x",
             "external",
             "external:bot",
-            "system",
             "triage",
         ] {
             let err = post(&mut board, "dm-feedback", author, "nope").unwrap_err();
@@ -8337,6 +8340,8 @@ mod dm_channel_tests {
         assert_eq!(events_before, events_after);
         post(&mut board, "dm-feedback", "user", "ok").unwrap();
         post(&mut board, "dm-feedback", "feedback", "ok").unwrap();
+        // ADR 027 §3: `system` may post notices in a DM (`ab msg post --as system` stays refused).
+        post(&mut board, "dm-feedback", "system", "notice").unwrap();
 
         // A malformed DM row with no peer refuses every post.
         board
