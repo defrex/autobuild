@@ -1482,8 +1482,9 @@ impl App {
     /// Running agents shown under `AGENTS` in the Channels tab sidebar, plus a sticky finished
     /// agent while the Channels tab is open and it remains selected.
     pub fn visible_agents(&self) -> Vec<(&TurnRun, bool)> {
-        let mut out: Vec<(&TurnRun, bool)> =
-            self.active_turn_runs.iter().map(|t| (t, true)).collect();
+        // DESIGN STUB (unified dashboard): running agents live in the Agents pane, so the sidebar
+        // lists none; only an agent stream opened from elsewhere (pinned) still appears.
+        let mut out: Vec<(&TurnRun, bool)> = Vec::new();
 
         if self.channels_open
             && let Some(pinned) = &self.pinned_agent_turn

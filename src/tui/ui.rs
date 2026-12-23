@@ -3216,21 +3216,17 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         ]));
     }
 
-    // AGENTS section (running agents only, plus sticky focused agent if just finished)
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        " AGENTS",
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
-    )));
-
-    if agents.is_empty() {
+    // AGENTS section: DESIGN STUB (unified dashboard) — only an opened agent stream.
+    if !agents.is_empty() {
+        lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "  (none running)",
-            Style::default().fg(Color::DarkGray),
+            " AGENTS",
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
         )));
-    } else {
+    }
+    {
         let now = app.now();
         for (turn, running) in &agents {
             let item = FeedItem::Agent {
