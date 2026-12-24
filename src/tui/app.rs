@@ -1,5 +1,5 @@
-//! Pure TUI application state: Builds Gantt tree, Director Briefing + Chat,
-//! full-screen the Channels tab (`#channels` + `@agents`), and `@director` composer.
+//! Pure TUI application state: the single-screen Dashboard (Agents pane, channel list and
+//! selected channel with its composer) and the Tickets tab.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -175,11 +175,6 @@ pub struct BuildTreeRow<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedItem {
     Channel(String),
-    Agent {
-        turn_id: String,
-        actor: String,
-        running: bool,
-    },
 }
 
 /// The live surface a rendered ticket link belongs to. Hit regions come from the last frame,
@@ -490,9 +485,6 @@ pub struct App {
     // Dashboard channel state
     pub dashboard_focus: DashboardFocus,
     pub selected_feed: FeedLoadTarget,
-    /// Sticky agent turn kept visible in the Channels sidebar if a focused running agent finishes
-    /// while the Channels tab is open, cleared automatically when switching feeds or closing the Channels tab.
-    pub pinned_agent_turn: Option<TurnRun>,
     pub feed_scroll: u16,
     pub feed_max_scroll: u16,
     pub feed_follow_bottom: bool,
@@ -650,7 +642,6 @@ impl App {
             agents_page_rows: 0,
             dashboard_focus: DashboardFocus::Agents,
             selected_feed: FeedLoadTarget::Channel("general".to_string()),
-            pinned_agent_turn: None,
             feed_scroll: 0,
             feed_max_scroll: 0,
             feed_follow_bottom: true,
@@ -786,37 +777,6 @@ impl App {
             || prev_epoch != self.loaded_agent_epoch
         {
             self.bump_view_epoch();
-        }
-
-        // Sticky focused agent handling: if the currently selected `@agent` stopped running
-        // while the Channels tab is open, keep it pinned until the user switches feeds or closes
-        // the Channels tab.
-        if self.tickets_open {
-            self.pinned_agent_turn = None;
-        } else {
-            match &self.selected_feed {
-                FeedLoadTarget::Agent(turn_id) => {
-                    let still_running = self.active_turn_runs.iter().any(|t| t.id == *turn_id);
-                    if still_running {
-                        self.pinned_agent_turn = None;
-                    } else if let Some(turn) = &snap.loaded_agent_turn {
-                        if turn.id == *turn_id {
-                            self.pinned_agent_turn = Some(turn.clone());
-                        } else {
-                            self.pinned_agent_turn = None;
-                        }
-                    } else if self
-                        .pinned_agent_turn
-                        .as_ref()
-                        .is_some_and(|p| p.id != *turn_id)
-                    {
-                        self.pinned_agent_turn = None;
-                    }
-                }
-                FeedLoadTarget::Channel(_) => {
-                    self.pinned_agent_turn = None;
-                }
-            }
         }
 
         // Maintain valid selections for Channels and Tickets.
@@ -1422,27 +1382,7 @@ impl App {
             .collect()
     }
 
-    /// Running agents shown under `AGENTS` in the Channels tab sidebar, plus a sticky finished
-    /// agent while the Channels tab is open and it remains selected.
-    pub fn visible_agents(&self) -> Vec<(&TurnRun, bool)> {
-        let mut out: Vec<(&TurnRun, bool)> =
-            self.active_turn_runs.iter().map(|t| (t, true)).collect();
-
-        if !self.tickets_open
-            && let Some(pinned) = &self.pinned_agent_turn
-            && !out.iter().any(|(t, _)| t.id == pinned.id)
-        {
-            out.push((pinned, false));
-        }
-
-        out
-    }
-
     fn reconcile_selected_feed(&mut self) {
-        if self.tickets_open {
-            self.pinned_agent_turn = None;
-        }
-
         let target_visible = match &self.selected_feed {
             FeedLoadTarget::Channel(cid) => {
                 self.visible_channels().iter().any(|c| c.id == *cid)
@@ -1465,7 +1405,6 @@ impl App {
             if self.selected_feed != next_target {
                 self.bump_view_epoch();
                 self.selected_feed = next_target;
-                self.pinned_agent_turn = None;
                 self.loaded_channel_id = None;
                 self.loaded_channel_pinned_summary = None;
                 self.loaded_channel_messages.clear();
@@ -1718,7 +1657,6 @@ impl App {
                 self.tickets_open = true;
                 self.feed_receipt_view = false;
                 self.hovered_feed_item = None;
-                self.pinned_agent_turn = None;
                 self.reconcile_selected_feed();
                 self.reconcile_selected_ticket();
             }
@@ -1744,7 +1682,7 @@ impl App {
         }
     }
 
-    /// Flattened navigable items in the Channels tab sidebar (`CHANNELS` followed by `AGENTS`).
+    /// Flattened navigable items in the channel list (`CHANNELS` followed by `CHATS`).
     pub fn feed_items(&self) -> Vec<FeedItem> {
         let mut items: Vec<FeedItem> = self
             .visible_channels()
@@ -1756,14 +1694,6 @@ impl App {
                 .into_iter()
                 .map(|c| FeedItem::Channel(c.id.clone())),
         );
-
-        for (turn, running) in self.visible_agents() {
-            items.push(FeedItem::Agent {
-                turn_id: turn.id.clone(),
-                actor: turn.actor.clone(),
-                running,
-            });
-        }
         items
     }
 
@@ -1773,8 +1703,7 @@ impl App {
             .iter()
             .position(|item| match (item, &self.selected_feed) {
                 (FeedItem::Channel(cid), FeedLoadTarget::Channel(sel)) => cid == sel,
-                (FeedItem::Agent { turn_id, .. }, FeedLoadTarget::Agent(sel)) => turn_id == sel,
-                _ => false,
+                (FeedItem::Channel(_), FeedLoadTarget::Agent(_)) => false,
             })
     }
 
@@ -1794,10 +1723,33 @@ impl App {
             self.loaded_channel_reply_state = ChannelReplyState::Idle;
         }
         self.selected_feed = FeedLoadTarget::Channel(channel_id);
-        self.pinned_agent_turn = None;
         self.feed_receipt_view = false;
         self.feed_scroll = 0;
         self.feed_follow_bottom = true;
+    }
+
+    /// Opens a turn's `@agent` stream in the Dashboard's channel pane and focuses it. The stream
+    /// stays selected after the turn finishes, until another channel is selected.
+    pub fn open_agent_stream(&mut self, turn_id: String) -> AppAction {
+        if self.tickets_open {
+            self.switch_tab(ScreenTab::Dashboard);
+        }
+        self.tabs_focused = false;
+        self.set_focus(DashboardFocus::Channel);
+        let next_target = FeedLoadTarget::Agent(turn_id);
+        if self.selected_feed == next_target {
+            return AppAction::None;
+        }
+        self.bump_view_epoch();
+        self.selected_feed = next_target;
+        self.loaded_channel_build = None;
+        self.loaded_channel_receipt = None;
+        self.loaded_channel_reply_state = ChannelReplyState::Idle;
+        self.feed_receipt_view = false;
+        self.feed_scroll = 0;
+        self.feed_follow_bottom = true;
+        self.feed_pinned_scroll = 0;
+        AppAction::SelectionChanged
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> AppAction {
@@ -2507,16 +2459,10 @@ impl App {
     pub(super) fn select_feed_item(&mut self, item: &FeedItem) -> AppAction {
         let next_target = match item {
             FeedItem::Channel(cid) => FeedLoadTarget::Channel(cid.clone()),
-            FeedItem::Agent { turn_id, .. } => FeedLoadTarget::Agent(turn_id.clone()),
         };
         if self.selected_feed != next_target {
             self.bump_view_epoch();
             self.selected_feed = next_target;
-            if !matches!(&self.selected_feed, FeedLoadTarget::Agent(tid)
-                if self.pinned_agent_turn.as_ref().is_some_and(|p| p.id == *tid))
-            {
-                self.pinned_agent_turn = None;
-            }
             self.loaded_channel_build = None;
             self.loaded_channel_receipt = None;
             self.loaded_channel_reply_state = ChannelReplyState::Idle;
@@ -4141,12 +4087,12 @@ mod tests {
     }
 
     #[test]
-    fn apply_snapshot_keeps_agent_pin_on_transient_none_and_preserves_loaded_data() {
+    fn apply_snapshot_keeps_agent_stream_on_transient_none_and_preserves_loaded_data() {
         let mut app = App::new(None);
         let turn = make_test_turn("turn_1", "coder:alpha", true);
 
-        // Open the Channels tab inspecting a finished pinned agent.
-        app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
+        // Inspect a finished agent's stream on the Dashboard.
+        app.open_agent_stream("turn_1".to_string());
         let mut snap = make_test_snapshot(
             vec![make_test_build("alpha", "active")],
             make_test_channels(&["alpha"]),
@@ -4155,44 +4101,59 @@ mod tests {
         snap.loaded_agent_raw_lines = vec!["line 1".to_string()];
         app.apply_snapshot(snap);
         assert_eq!(
-            app.pinned_agent_turn.as_ref().map(|t| t.id.as_str()),
-            Some("turn_1")
-        );
-        assert_eq!(
             app.selected_feed,
             FeedLoadTarget::Agent("turn_1".to_string())
         );
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
         assert_eq!(app.loaded_agent_raw_lines, vec!["line 1".to_string()]);
 
-        // Transient `loaded_agent_turn: None` while Channels is open must NOT drop the pin or kick
-        // `selected_feed` back to `#general`.
+        // A transient `loaded_agent_turn: None` must NOT kick `selected_feed` back to `#general`.
         let transient_snap = make_test_snapshot(
             vec![make_test_build("alpha", "active")],
             make_test_channels(&["alpha"]),
         );
         app.apply_snapshot(transient_snap);
         assert_eq!(
-            app.pinned_agent_turn.as_ref().map(|t| t.id.as_str()),
-            Some("turn_1")
-        );
-        assert_eq!(
             app.selected_feed,
             FeedLoadTarget::Agent("turn_1".to_string())
         );
-        assert_eq!(app.visible_agents().len(), 1);
 
-        // When `loaded_agent_turn` is `Some` with a different turn ID, clear the pin; the
-        // explicitly opened `@agent` stream stays selected (ADR 029).
+        // A snapshot carrying a different turn still leaves the explicitly opened `@agent`
+        // stream selected (ADR 029).
         let mut mismatched_snap = make_test_snapshot(
             vec![make_test_build("alpha", "active")],
             make_test_channels(&["alpha"]),
         );
         mismatched_snap.loaded_agent_turn = Some(make_test_turn("turn_other", "coder:beta", true));
         app.apply_snapshot(mismatched_snap);
-        assert!(app.pinned_agent_turn.is_none());
         assert_eq!(
             app.selected_feed,
             FeedLoadTarget::Agent("turn_1".to_string())
+        );
+    }
+
+    #[test]
+    fn open_agent_stream_leaves_tickets_and_focuses_the_channel_pane() {
+        let mut app = App::new(None);
+        app.switch_tab(ScreenTab::Tickets);
+        app.tabs_focused = true;
+        assert_eq!(
+            app.open_agent_stream("turn_9".to_string()),
+            AppAction::SelectionChanged
+        );
+        assert!(!app.tickets_open);
+        assert!(!app.tabs_focused);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
+        assert_eq!(
+            app.selected_feed,
+            FeedLoadTarget::Agent("turn_9".to_string())
+        );
+        // Reopening the same stream is a no-op; selecting a channel replaces it.
+        assert_eq!(app.open_agent_stream("turn_9".to_string()), AppAction::None);
+        app.select_channel("general".to_string());
+        assert_eq!(
+            app.selected_feed,
+            FeedLoadTarget::Channel("general".to_string())
         );
     }
 

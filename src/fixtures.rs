@@ -2387,7 +2387,7 @@ runner = "agy"
 const FEEDBACK_LIVE_TURN_ID: &str = "trn_fix_feedback_live";
 
 /// A short `#user-feedback` exchange already answered by `feedback`, plus its live turn (started
-/// after every other seeded turn so existing AGENTS rows keep their order).
+/// after every other seeded turn so earlier turns keep their order).
 fn populate_custom_reactive_role(
     repo_root: &Path,
     board: &mut Board,
@@ -3219,11 +3219,8 @@ mod tests {
         for keys in ["", "[,Left,Left", "]"] {
             assert_eq!(render(&a, keys), render(&b, keys), "keys {keys:?}");
         }
-        // 18 channels and the `@director` DM precede the first AGENTS row.
-        let agent_keys = format!("Tab{}", ",j".repeat(19));
-        let agent = render(&a, &agent_keys);
-        assert!(agent.contains("[RUNNING · 05:30"), "{agent}");
-        assert_eq!(agent, render(&b, &agent_keys));
+        // Agent streams (no longer reachable by keys, ADR 029) are covered at the same fixed
+        // clock by `tui::tests::showcase_agent_streams_render_parsed_at_the_fixed_clock`.
     }
 
     /// The fixture pins its display zone to UTC; changing the stored zone re-renders every

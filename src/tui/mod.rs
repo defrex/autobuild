@@ -1170,29 +1170,135 @@ mod tests {
         assert!(frame.contains("(no messages)"));
     }
 
+    /// Renders `app` at 120x32 and returns the frame text.
+    fn render_app_text(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal
+            .draw(|frame| {
+                ui::render(frame, app);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf.cell((x, y)).unwrap().symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Opens the showcase `@<actor>` stream (unreachable by keys since ADR 029) at the fixed
+    /// fixture clock and renders a 160x50 frame.
+    fn render_showcase_agent_stream(ws: &FixtureWorkspace, actor: &str) -> String {
+        let mut loader = TuiDataLoader::new(ws.repo_root().to_path_buf());
+        let mut app = App::new(Some("showcase".to_string()));
+        app.set_fixed_now(Some(fixture_fixed_now()));
+        app.apply_snapshot(loader.load_full(app.active_feed_load_target()).unwrap());
+        let turn_id = app
+            .active_turn_runs
+            .iter()
+            .find(|t| t.actor == actor)
+            .unwrap_or_else(|| panic!("no running @{actor}"))
+            .id
+            .clone();
+        assert_eq!(app.open_agent_stream(turn_id), AppAction::SelectionChanged);
+        app.apply_snapshot(loader.load_full(app.active_feed_load_target()).unwrap());
+        let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
+        terminal
+            .draw(|frame| {
+                ui::render(frame, &app);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The live coder streams render at the fixed fixture clock, identically across separately
+    /// built fixtures: `RUNNING · elapsed`, the runner line, and the parsed stream.
     #[test]
-    fn sticky_agent_stays_pinned_after_finishing_until_defocused() {
+    fn showcase_agent_streams_render_parsed_at_the_fixed_clock() {
+        let fixed = fixture_fixed_now();
+        let a = FixtureWorkspace::create_at(FixtureScenario::Showcase, false, fixed).unwrap();
+        let b = FixtureWorkspace::create_at(FixtureScenario::Showcase, false, fixed).unwrap();
+
+        let agent = render_showcase_agent_stream(&a, "coder:t-102-streaming-log-tailer");
+        assert_eq!(
+            agent,
+            render_showcase_agent_stream(&b, "coder:t-102-streaming-log-tailer")
+        );
+        assert!(
+            agent.contains("@coder:t-102-streaming-log-tailer [RUNNING · 05:30"),
+            "agent feed must be open with fixed-clock elapsed:\n{agent}"
+        );
+        assert!(
+            agent.contains("runner: agy · model: gemini-2.5-pro"),
+            "{agent}"
+        );
+        // Parsed stream: coalesced `text_delta` frames, a compact edit, a failed command, and
+        // no per-step usage rows.
+        assert!(agent.contains("✓ Edit  src/tui/data.rs · 12ms"), "{agent}");
+        assert!(
+            !agent.contains("    + const MAX_LIVE_EVENTS: usize = 300;"),
+            "{agent}"
+        );
+        assert!(agent.contains("✗ Run  cargo test tailer · 4.2s"), "{agent}");
+        assert!(
+            agent.contains("Implementing incremental offset reader with partial-line"),
+            "{agent}"
+        );
+        assert!(!agent.contains("[usage]"), "{agent}");
+
+        // The `claude` `stream-json` coder: `tool_result`s recover their tool names from the
+        // calls.
+        let claude = render_showcase_agent_stream(&a, "coder:t-109-worktree-gc-sweep");
+        assert_eq!(
+            claude,
+            render_showcase_agent_stream(&b, "coder:t-109-worktree-gc-sweep")
+        );
+        assert!(
+            claude.contains("@coder:t-109-worktree-gc-sweep [RUNNING · 04:50"),
+            "{claude}"
+        );
+        assert!(
+            claude.contains("runner: claude · model: claude-opus-5-5"),
+            "{claude}"
+        );
+        assert!(claude.contains("✓ Read"), "{claude}");
+        assert!(claude.contains("✗ Bash"), "{claude}");
+        assert!(claude.contains("✓ Edit  src/worktree.rs"), "{claude}");
+        assert!(!claude.contains("error[E0425]"), "{claude}");
+        assert!(!claude.contains("✓ tool"), "{claude}");
+        assert!(!claude.contains("[usage]"), "{claude}");
+    }
+
+    #[test]
+    fn agent_stream_stays_open_after_finishing_until_another_selection() {
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
         let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
         let mut app = App::new(Some("showcase".to_string()));
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
-        // Select the first running agent inside the Channels tab (`@coder:t-102-streaming-log-tailer`).
+        // Open the first running agent's stream (`@coder:t-102-streaming-log-tailer`).
         // 8 build workers + `@director` + the reactive custom role `@feedback`.
         let initial_running = app.active_turn_runs.len();
         assert_eq!(initial_running, 10);
         assert!(app.active_turn_runs.iter().any(|t| t.actor == "feedback"));
         let active_id = app.active_turn_runs[0].id.clone();
-        app.selected_feed = data::FeedLoadTarget::Agent(active_id.clone());
+        let actor = app.active_turn_runs[0].actor.clone();
+        app.open_agent_stream(active_id.clone());
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
-        assert_eq!(app.visible_agents().len(), initial_running);
-        assert!(
-            app.visible_agents()
-                .iter()
-                .any(|(t, running)| t.id == active_id && *running)
-        );
+        assert!(render_app_text(&app).contains(&format!("@{actor} [RUNNING · ")));
 
         // Finish that turn on the Board.
         let mut board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
@@ -1201,25 +1307,27 @@ mod tests {
             .unwrap();
         drop(board);
 
-        // Reload: agent is no longer active, yet stays pinned because it is focused.
+        // Reload: the agent is no longer active, yet its stream stays open as finished.
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
         assert_eq!(app.active_turn_runs.len(), initial_running - 1);
-        assert_eq!(app.visible_agents().len(), initial_running);
-        assert!(
-            app.visible_agents()
-                .iter()
-                .any(|(t, running)| t.id == active_id && !*running)
+        assert_eq!(
+            app.selected_feed,
+            data::FeedLoadTarget::Agent(active_id.clone())
         );
+        let txt = render_app_text(&app);
+        assert!(txt.contains(&format!("@{actor} [")), "{txt}");
+        assert!(!txt.contains(&format!("@{actor} [RUNNING")), "{txt}");
 
-        // Switching to `#general` clears the sticky finished agent immediately.
+        // Switching to `#general` drops the finished stream immediately.
         app.select_channel("general".to_string());
-        assert_eq!(app.visible_agents().len(), initial_running - 1);
-        assert!(!app.visible_agents().iter().any(|(t, _)| t.id == active_id));
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+        assert!(!render_app_text(&app).contains(&format!("@{actor} [")));
     }
 
     #[test]
-    fn sticky_finished_agent_clears_when_feeds_close_and_does_not_resurrect() {
+    fn finished_agent_stream_survives_leaving_the_dashboard_until_another_selection() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
         enum CloseMethod {
@@ -1239,16 +1347,15 @@ mod tests {
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
 
-            let initial_running = app.active_turn_runs.len();
             let active_id = app.active_turn_runs[0].id.clone();
+            let actor = app.active_turn_runs[0].actor.clone();
 
-            // Focus the channel list and open the running agent's stream.
-            app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-            app.selected_feed = data::FeedLoadTarget::Agent(active_id.clone());
+            // Open the running agent's stream.
+            app.open_agent_stream(active_id.clone());
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
 
-            // Finish that turn on the Board and reload while the Channels tab is open.
+            // Finish that turn on the Board and reload while the stream is open.
             let mut board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
             board
                 .finish_turn_run(&active_id, Some(0), 9000, None, None)
@@ -1257,28 +1364,24 @@ mod tests {
 
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
-            assert!(
-                app.visible_agents()
-                    .iter()
-                    .any(|(t, running)| t.id == active_id && !*running)
-            );
+            assert!(!app.active_turn_runs.iter().any(|t| t.id == active_id));
+            assert!(render_app_text(&app).contains(&format!("@{actor} [")));
 
-            // Switching List <-> View inside the Channels tab keeps the finished agent pinned.
+            // Cycling focus inside the Dashboard keeps the finished stream selected.
             app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-            assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
-            assert!(
-                app.visible_agents()
-                    .iter()
-                    .any(|(t, running)| t.id == active_id && !*running)
+            assert_eq!(app.dashboard_focus, DashboardFocus::Agents);
+            assert_eq!(
+                app.selected_feed,
+                data::FeedLoadTarget::Agent(active_id.clone())
             );
 
-            // Close the Channels tab using each supported exit path.
+            // Leave the Dashboard using each supported exit path.
             match method {
                 CloseMethod::Esc => {
-                    // Esc focuses top-level tabs; Left switches back to Dashboard.
+                    // Esc focuses top-level tabs; Right switches to Tickets.
                     app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
                     assert!(app.tabs_focused);
-                    app.handle_key(parse_key_sequence("Left").unwrap()[0]);
+                    app.handle_key(parse_key_sequence("Right").unwrap()[0]);
                     app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
                 }
                 CloseMethod::KeyTwo => {
@@ -1312,9 +1415,6 @@ mod tests {
             }
 
             assert!(app.tickets_open);
-            assert!(app.pinned_agent_turn.is_none());
-            assert_eq!(app.visible_agents().len(), initial_running - 1);
-            assert!(!app.visible_agents().iter().any(|(t, _)| t.id == active_id));
             // The explicitly opened `@agent` stream stays selected (ADR 029).
             assert_eq!(
                 app.selected_feed,
@@ -1326,16 +1426,13 @@ mod tests {
             app.handle_key(parse_key_sequence("1").unwrap()[0]);
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
-            assert_eq!(
-                app.pinned_agent_turn.as_ref().map(|t| t.id.as_str()),
-                Some(active_id.as_str())
-            );
+            let txt = render_app_text(&app);
+            assert!(txt.contains(&format!("@{actor} [")), "{txt}");
+            assert!(!txt.contains(&format!("@{actor} [RUNNING")), "{txt}");
             app.select_channel("general".to_string());
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
-            assert!(app.pinned_agent_turn.is_none());
-            assert_eq!(app.visible_agents().len(), initial_running - 1);
-            assert!(!app.visible_agents().iter().any(|(t, _)| t.id == active_id));
+            assert!(!render_app_text(&app).contains(&format!("@{actor} [")));
         }
     }
 
@@ -1403,7 +1500,6 @@ mod tests {
 
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
-        assert!(app.pinned_agent_turn.is_none());
         assert_eq!(app.selected_feed, data::FeedLoadTarget::Agent(agent_id));
     }
 

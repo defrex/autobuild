@@ -2811,17 +2811,24 @@ fn agent_display_name(turn: &TurnRun) -> String {
     }
 }
 
-/// Right-hand tag of an agent row: elapsed time while running, `held` for a held
-/// turn, otherwise the turn outcome (`succeeded`, `interrupted/shutdown`, ...).
-fn agent_right_tag(turn: &TurnRun, running: bool, now: DateTime<Utc>) -> String {
-    if turn.reconcile_hold.is_some() && turn.ended_at.is_none() {
-        " held".to_string()
+/// State shown in an `@agent` stream title: `HELD` for a held turn, elapsed time while
+/// running, otherwise the turn outcome and duration.
+fn agent_stream_state(turn: &TurnRun, now: DateTime<Utc>) -> String {
+    let running = turn.ended_at.is_none();
+    if running && turn.reconcile_hold.is_some() {
+        format!("HELD · {}", format_elapsed(&turn.started_at, now))
     } else if running {
-        format!(" {}", format_elapsed(&turn.started_at, now))
-    } else if turn.ended_at.is_some() && turn.outcome.is_some() {
-        format!(" {}", turn.outcome_label())
+        format!("RUNNING · {}", format_elapsed(&turn.started_at, now))
     } else {
-        " done".to_string()
+        let outcome = if turn.outcome.is_some() {
+            turn.outcome_label().to_uppercase()
+        } else {
+            "DONE".to_string()
+        };
+        format!(
+            "{outcome} · {:.1}s",
+            turn.duration_ms.unwrap_or(0) as f64 / 1000.0
+        )
     }
 }
 
@@ -2829,7 +2836,6 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
     hits.modal_sidebar = Some(area);
     let focused = !app.tabs_focused && app.dashboard_focus == DashboardFocus::List;
     let channels = app.visible_channels();
-    let agents = app.visible_agents();
     let title = "Channels".to_string();
     let block = pane_block(title, focused);
     let inner = block.inner(area);
@@ -2992,100 +2998,6 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
             Span::raw(" ".repeat(pad_len)),
             Span::styled(key, Style::default().fg(Color::DarkGray)),
         ]));
-    }
-
-    // AGENTS section (running agents only, plus sticky focused agent if just finished)
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        " AGENTS",
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
-    )));
-
-    if agents.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  (none running)",
-            Style::default().fg(Color::DarkGray),
-        )));
-    } else {
-        let now = app.now();
-        for (turn, running) in &agents {
-            let item = FeedItem::Agent {
-                turn_id: turn.id.clone(),
-                actor: turn.actor.clone(),
-                running: *running,
-            };
-            let is_selected =
-                matches!(&app.selected_feed, FeedLoadTarget::Agent(sel) if *sel == turn.id);
-            let is_hovered = app.hovered_feed_item.as_ref() == Some(&item);
-            if is_selected {
-                selected_row = Some(lines.len());
-            }
-            row_items.push((lines.len(), item));
-
-            let right_tag = agent_right_tag(turn, *running, now);
-            let right_w = right_tag.chars().count();
-            let name_budget = inner_w.saturating_sub(4 + right_w).max(4);
-            let raw_actor = agent_display_name(turn);
-            let display_actor = truncate_ellipsis(&raw_actor, name_budget);
-            let pad_len = inner_w.saturating_sub(4 + display_actor.chars().count() + right_w);
-
-            let bg = if is_selected && focused {
-                Some(Color::Rgb(35, 45, 60))
-            } else if is_selected {
-                Some(Color::Rgb(28, 32, 40))
-            } else if is_hovered {
-                Some(Color::Rgb(22, 27, 35))
-            } else {
-                None
-            };
-            let with_bg = |mut s: Style| {
-                if let Some(c) = bg {
-                    s = s.bg(c);
-                }
-                s
-            };
-
-            let dot = if *running { "● " } else { "○ " };
-            let dot_color = if *running {
-                GanttPhase::from_actor(&turn.actor).color()
-            } else {
-                Color::DarkGray
-            };
-            let pointer = if is_selected { "▸ " } else { "  " };
-            let actor_style = if is_selected {
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else if *running {
-                Style::default().fg(Color::White)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-
-            lines.push(Line::from(vec![
-                Span::styled(
-                    pointer,
-                    with_bg(Style::default().fg(if is_selected && focused {
-                        Color::Cyan
-                    } else {
-                        Color::DarkGray
-                    })),
-                ),
-                Span::styled(dot, with_bg(Style::default().fg(dot_color))),
-                Span::styled(display_actor, with_bg(actor_style)),
-                Span::styled(" ".repeat(pad_len), with_bg(Style::default())),
-                Span::styled(
-                    right_tag,
-                    with_bg(Style::default().fg(if *running {
-                        Color::Green
-                    } else {
-                        Color::DarkGray
-                    })),
-                ),
-            ]));
-        }
     }
 
     let visible_h = inner.height as usize;
@@ -3464,16 +3376,9 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
             let now = app.now();
             let (title, meta_line) = if let Some(turn) = &app.loaded_agent_turn {
                 let running = turn.ended_at.is_none();
-                let state = if running {
-                    format!("RUNNING · {}", format_elapsed(&turn.started_at, now))
-                } else {
-                    format!(
-                        "DONE · {:.1}s",
-                        turn.duration_ms.unwrap_or(0) as f64 / 1000.0
-                    )
-                };
+                let state = agent_stream_state(turn, now);
                 let mode_str = if app.agent_raw_mode { "raw" } else { "parsed" };
-                let title = format!("@{} [{state} · {mode_str}]", turn.actor);
+                let title = format!("{} [{state} · {mode_str}]", agent_display_name(turn));
                 // Live totals stand in until the turn records its final count.
                 let tok = turn
                     .total_tokens
@@ -5288,7 +5193,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_rows_mark_resumed_held_and_finished_turns() {
+    fn agent_stream_title_marks_resumed_held_and_finished_turns() {
         let now = Utc::now();
         let mut t = TurnRun {
             id: "trn_b".into(),
@@ -5299,20 +5204,20 @@ mod tests {
         assert_eq!(agent_display_name(&t), "@lead:x");
         t.resumed_from_turn_id = Some("trn_a".into());
         assert_eq!(agent_display_name(&t), "↻ @lead:x");
-        assert!(agent_right_tag(&t, true, now).starts_with(' '));
-        assert_ne!(agent_right_tag(&t, true, now), " held");
+        assert!(agent_stream_state(&t, now).starts_with("RUNNING · "));
 
         t.reconcile_hold = Some("pid 7: environ: Permission denied".into());
-        assert_eq!(agent_right_tag(&t, true, now), " held");
+        assert!(agent_stream_state(&t, now).starts_with("HELD · "));
 
         t.reconcile_hold = None;
         t.ended_at = Some(now.to_rfc3339());
+        t.duration_ms = Some(1_500);
         t.outcome = Some("interrupted".into());
         t.outcome_cause = Some("shutdown".into());
-        assert_eq!(agent_right_tag(&t, false, now), " interrupted/shutdown");
+        assert_eq!(agent_stream_state(&t, now), "INTERRUPTED/SHUTDOWN · 1.5s");
         t.outcome = None;
         t.outcome_cause = None;
-        assert_eq!(agent_right_tag(&t, false, now), " done");
+        assert_eq!(agent_stream_state(&t, now), "DONE · 1.5s");
     }
     use crate::board::{CommandResultRecord, VerifyReceipt};
     use crate::tui::palette::{DEFAULT_PULSE_PEAK, DEFAULT_PULSE_TROUGH};
@@ -6764,13 +6669,20 @@ mod tests {
             .unwrap_or_else(|| panic!("{}", buffer_to_string(&buf)));
         assert_eq!(buf.cell((x + 2, y)).unwrap().fg, Color::Cyan);
         assert!(
-            app.visible_agents()
+            app.active_turn_runs
                 .iter()
-                .any(|(t, running)| t.actor == "feedback" && *running),
+                .any(|t| t.actor == "feedback" && t.id == turn.id),
             "running reactive role is a live @feedback stream"
         );
-        let txt = buffer_to_string(&buf);
-        assert!(txt.contains("@feedback"), "{txt}");
+        app.open_agent_stream(turn.id.clone());
+        app.apply_snapshot(
+            loader
+                .load_full(Some(&FeedLoadTarget::Agent(turn.id.clone())))
+                .unwrap(),
+        );
+        let txt = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(txt.contains("@feedback [RUNNING · "), "{txt}");
+        app.select_channel("user-feedback".into());
 
         // Disabling the role leaves the channel without an active responder.
         std::fs::write(&config_path, format!("{active}enabled=false\n")).unwrap();

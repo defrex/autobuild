@@ -389,9 +389,11 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
 
 /// T-47: headless `--fixture --dump-frame` uses a fixed clock shared by the fixture builder
 /// and the renderer, so dumps from separate processes are byte-identical. Covers the default
-/// frame, an opened agent feed (`RUNNING · elapsed` + HH:MM chat lines), and clock-sensitive
-/// zoom/pan key replay under two host `TZ` values (the fixture stores a fixed UTC display
-/// zone), and asserts fixed-time evidence rather than mere equality.
+/// frame (HH:MM chat lines), the `@director` DM, and clock-sensitive zoom/pan key replay
+/// under two host `TZ` values (the fixture stores a fixed UTC display zone), and asserts
+/// fixed-time evidence rather than mere equality. Agent streams are no longer reachable by
+/// keys (ADR 029); `tui::tests::showcase_agent_streams_render_parsed_at_the_fixed_clock`
+/// covers them at the same fixed clock.
 #[test]
 fn fixture_dump_frame_is_byte_identical_across_processes() {
     let workdir = TempDir::new().unwrap();
@@ -431,51 +433,6 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     assert!(home.contains("Pinned · 12:00"), "{home}");
     assert!(home.contains("12:00 director"), "{home}");
     assert!(home.contains("-15m"), "{home}");
-
-    // Agent feed for the live coder turn (first AGENTS entry after 18 channels and the
-    // `@director` DM).
-    let agent_keys = format!("Tab{}", ",j".repeat(19));
-    let agent = assert_identical(Some(&agent_keys));
-    assert!(
-        agent.contains("@coder:t-102-streaming-log-tailer [RUNNING · 05:30"),
-        "agent feed must be open with fixed-clock elapsed:\n{agent}"
-    );
-    assert!(
-        agent.contains("runner: agy · model: gemini-2.5-pro"),
-        "{agent}"
-    );
-    // Parsed stream: coalesced `text_delta` frames, a compact edit, a failed command, and
-    // no per-step usage rows.
-    assert!(agent.contains("✓ Edit  src/tui/data.rs · 12ms"), "{agent}");
-    assert!(
-        !agent.contains("    + const MAX_LIVE_EVENTS: usize = 300;"),
-        "{agent}"
-    );
-    assert!(agent.contains("✗ Run  cargo test tailer · 4.2s"), "{agent}");
-    assert!(
-        agent.contains("Implementing incremental offset reader with partial-line"),
-        "{agent}"
-    );
-    assert!(!agent.contains("[usage]"), "{agent}");
-
-    // The next AGENTS entry is the `claude` `stream-json` coder: `tool_result`s recover their
-    // tool names from the calls.
-    let claude_keys = format!("Tab{}", ",j".repeat(20));
-    let claude = assert_identical(Some(&claude_keys));
-    assert!(
-        claude.contains("@coder:t-109-worktree-gc-sweep [RUNNING · 04:50"),
-        "{claude}"
-    );
-    assert!(
-        claude.contains("runner: claude · model: claude-opus-5-5"),
-        "{claude}"
-    );
-    assert!(claude.contains("✓ Read"), "{claude}");
-    assert!(claude.contains("✗ Bash"), "{claude}");
-    assert!(claude.contains("✓ Edit  src/worktree.rs"), "{claude}");
-    assert!(!claude.contains("error[E0425]"), "{claude}");
-    assert!(!claude.contains("✓ tool"), "{claude}");
-    assert!(!claude.contains("[usage]"), "{claude}");
 
     // Opening the seeded `@director` DM from the New chat picker (ADR 025).
     let dm = assert_identical(Some("ctrl+n,d,i,r,e,Enter"));

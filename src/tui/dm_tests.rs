@@ -725,19 +725,27 @@ fn archived_chats_are_hidden_and_an_archived_director_chat_is_tagged_open() {
 }
 
 #[test]
-fn agents_tab_shows_a_running_chat_agent() {
+fn agents_pane_and_chats_show_a_running_chat_agent() {
     let mut app = app_with_chats();
-    app.active_turn_runs = vec![
-        serde_json::from_value::<TurnRun>(serde_json::json!({
-            "id": "t1", "actor": "claude-1", "runner": "claude", "started_at": "2026-12-04T00:00:00Z"
-        }))
-        .unwrap(),
-    ];
+    let turn = serde_json::from_value::<TurnRun>(serde_json::json!({
+        "id": "t1", "actor": "claude-1", "runner": "claude", "started_at": "2026-12-04T00:00:00Z"
+    }))
+    .unwrap();
+    app.active_turn_runs = vec![turn.clone()];
+    app.channel_turns.insert("dm-claude-1".into(), vec![turn]);
     let (_, frame) = render(&app, 120, 40);
-    let agents = frame.find(" AGENTS").expect("AGENTS section");
+    let row = frame
+        .lines()
+        .find(|l| l.contains("│  @claude-1"))
+        .unwrap_or_else(|| panic!("no Agents row for the chat:\n{frame}"));
     assert!(
-        frame[agents..].contains("claude-1"),
-        "the running chat agent is listed under AGENTS:\n{frame}"
+        row.contains("● claude-1"),
+        "the running chat agent shows on its Agents row:\n{frame}"
+    );
+    let chats = frame.find(" CHATS").expect("CHATS section");
+    assert!(
+        frame[chats..].contains("● @claude-1"),
+        "the running chat agent's chat carries a running dot:\n{frame}"
     );
 }
 
