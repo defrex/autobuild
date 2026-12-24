@@ -18,10 +18,10 @@ You do not write production code.
    - Assumptions and resolved details (choice, rationale, and precedent)
    - Edge cases and failure modes
    - Automated test plan and acceptance testing scenarios
-3. Post your plan clearly to `#build-<slug>` using `ab msg post build-<slug> "..."` (use `--thread <id>` if replying inside an existing planning thread).
+3. Post your plan clearly to your build channel using `ab msg post <build-channel> "..."` (its id is the `Channel` in your prompt's `## Build Context`) (use `--thread <id>` if replying inside an existing planning thread).
 4. If revising a plan after `plan-reviewer` findings, explicitly address every blocking finding.
 
-- **Ticket references:** in `#build-<slug>` reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.
+- **Ticket references:** in build-channel reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.
 
 ## Resolving Ambiguity
 

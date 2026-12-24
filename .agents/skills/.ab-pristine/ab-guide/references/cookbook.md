@@ -215,11 +215,11 @@ ab ticket update <id> --priority urgent
 ab ticket update <id> --status ready
 ab build update --blocked "<waiting on what>"
 ab build update --unblock
-ab msg post build-<slug> "@lead:<slug> <steering instruction>"
+ab msg post <slug> "@lead:<slug> <steering instruction>"   # older builds: build-<slug>
 ab timer set --in 30m --note "<what to check>"
 ```
 
-- Steer a running build by posting to `#build-<slug>` with an `@lead:<slug>` mention, or ask the Director in `#general`.
+- Steer a running build by posting to its build channel (`#<slug>`; older builds `#build-<slug>`) with an `@lead:<slug>` mention, or ask the Director in `#general`.
 - Reopen finished work by moving its ticket back to `ready` (or filing a follow-up).
 - A Lead waiting on something external sets a timer instead of polling.
 - Coordinators see their pending timers under `## Pending Timers` and cancel a check-in (`ab timer cancel <id>`) once its reason resolves.
@@ -270,7 +270,7 @@ events = ["message.escalations", "briefing.needs_input"]
 1. File the node with its criteria in the body: the metric command, the direction, the minimum gain that beats noise, the candidate budget and the stop condition.
 2. File each candidate as a child, describing one strategy to try.
 3. The Director starts the node build, then each candidate with `--target ab/<node-slug>`.
-4. When a candidate is verified, its Lead runs the metric command on its `HEAD` and on the node branch, and posts both numbers to `#build-<node-slug>` mentioning `@lead:<node-slug>`.
+4. When a candidate is verified, its Lead runs the metric command on its `HEAD` and on the node branch, and posts both numbers to the node's build channel mentioning `@lead:<node-slug>`.
 5. The node's Lead accepts or rejects it against the criteria and says so in `#merges`.
    The Director runs `ab merge approve <child>` for an accepted candidate and `ab build abort <child> --reason "<rationale>"` for a rejected one.
    Aborting resets the candidate's ticket to `ready`, so the Director also closes it with `ab ticket update <child-id> --status closed` to keep the rejected strategy from being dispatched again.

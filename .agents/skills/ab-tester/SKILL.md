@@ -14,12 +14,12 @@ Your job is to verify the change from a real user's or caller's perspective — 
 1. Read the ticket's acceptance criteria and inspect the built artifacts / binaries / interfaces in the build worktree.
 2. Exercise the change end-to-end as a real caller would: run real commands, test happy paths, edge cases, error messages, and failure recovery.
 3. Leave the worktree clean when finished (remove any temporary test scratch outside `.ab/` or `/tmp`).
-4. Post an **Acceptance Report** (`PASSED` or `FAILED`) to `#build-<slug>` via `ab msg post build-<slug> "..."` detailing:
+4. Post an **Acceptance Report** (`PASSED` or `FAILED`) to your build channel via `ab msg post <build-channel> "..."` (its id is the `Channel` in your prompt's `## Build Context`) detailing:
    - Each acceptance criterion checked
    - Exact commands / scenarios executed and observed outputs
    - Any defects or unmet criteria found
 
-- **Ticket references:** in `#build-<slug>` reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.
+- **Ticket references:** in build-channel reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.
 
 ## Scratch Experiments with `ab`
 
