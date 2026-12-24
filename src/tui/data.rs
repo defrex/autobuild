@@ -2226,6 +2226,26 @@ mod tests {
         assert_eq!(attachment_files(dir.path()).len(), 2);
     }
 
+    /// `#general` posts go through the one channel send path: authored by `user`, waking the
+    /// Director like any other channel post (ADR 029).
+    #[test]
+    fn general_post_is_authored_by_user_and_wakes_the_director() {
+        let (dir, board) = setup_board();
+        drop(board);
+        let loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let msg = loader.post_channel_message("general", "hi", &[]).unwrap();
+        assert_eq!(msg.channel_id, "general");
+        assert_eq!(msg.author, "user");
+        let board = Board::open(&crate::config::board_db_path(dir.path())).unwrap();
+        let wakes = board.list_pending_wakes(Some("director")).unwrap();
+        assert!(
+            wakes
+                .iter()
+                .any(|w| w.channel_id.as_deref() == Some("general") && w.message_id == Some(msg.id)),
+            "{wakes:?}"
+        );
+    }
+
     #[test]
     fn failed_board_post_removes_written_images() {
         let (dir, board) = setup_board();

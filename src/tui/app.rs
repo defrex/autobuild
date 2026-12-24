@@ -377,13 +377,13 @@ pub enum AppAction {
         draft: DirectorDraft,
     },
     /// Read an image (or text) from the OS clipboard off the UI thread (live mode only).
-    /// `channel_id` is the draft the result lands in (`"general"` for the Dashboard).
+    /// `channel_id` is the draft the result lands in.
     ReadClipboard {
         channel_id: String,
     },
     /// Load a dropped/pasted local image path off the UI thread (live mode only). `raw` is the
     /// original pasted text, inserted verbatim if the path is not a readable image.
-    /// `channel_id` is the draft the result lands in (`"general"` for the Dashboard).
+    /// `channel_id` is the draft the result lands in.
     IngestPath {
         path: PathBuf,
         raw: String,
