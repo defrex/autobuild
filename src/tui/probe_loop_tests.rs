@@ -759,7 +759,7 @@ fn composing_ab() -> Harness {
     let mut h = Harness::new();
     h.send(0, b"iab");
     h.run_until(10);
-    assert_eq!(h.app.focus, FocusPane::DirectorInput);
+    assert_eq!(h.app.dashboard_focus, DashboardFocus::Channel);
     assert_eq!(h.draft(), "ab");
     h
 }
@@ -771,7 +771,7 @@ fn c1_whole_reply_joined_and_split_leaves_draft_untouched() {
     h.send(100, &[BG_BEL, CY_ST].concat());
     h.run_until(400);
     assert_eq!(h.draft(), "ab");
-    assert_eq!(h.app.focus, FocusPane::DirectorInput);
+    assert_eq!(h.app.dashboard_focus, DashboardFocus::Channel);
     assert_eq!(h.app.pulse_palette, PALETTE_D);
 
     // Split: every ESC in its own read.
@@ -788,7 +788,7 @@ fn c1_whole_reply_joined_and_split_leaves_draft_untouched() {
     }
     h.run_until(400);
     assert_eq!(h.draft(), "ab");
-    assert_eq!(h.app.focus, FocusPane::DirectorInput);
+    assert_eq!(h.app.dashboard_focus, DashboardFocus::Channel);
     assert_eq!(h.app.pulse_palette, PALETTE_D);
 }
 
@@ -816,7 +816,7 @@ fn c3_mid_header_gap_joined_types_4_semicolon() {
     h.send(300, b"6;rgb:1e1e/6464/c8c8\x07");
     h.run_until(400);
     assert_eq!(h.draft(), "ab4;", "Alt+] ignored; 4 and ; typed");
-    assert_eq!(h.app.focus, FocusPane::DirectorInput);
+    assert_eq!(h.app.dashboard_focus, DashboardFocus::Channel);
     assert_eq!(h.app.pulse_palette, PALETTE_DC);
 }
 
@@ -850,7 +850,7 @@ fn c4_committed_gaps_never_leak() {
     h.send(1_800, b"64/c8c8\x07");
     h.run_until(2_000);
     assert_eq!(h.draft(), "ab");
-    assert_eq!(h.app.focus, FocusPane::DirectorInput);
+    assert_eq!(h.app.dashboard_focus, DashboardFocus::Channel);
     assert_eq!(h.app.pulse_palette, PALETTE_DC);
 }
 
@@ -893,13 +893,13 @@ fn c6b_truncation_bound_delivers_exactly_last_k_of_48_typed() {
 #[test]
 fn c7_main_screen_esc_gap_bracket_zooms_out_without_opening_modal() {
     let mut h = Harness::new();
-    assert_eq!(h.app.focus, FocusPane::Builds);
+    assert_eq!(h.app.dashboard_focus, DashboardFocus::Agents);
     h.send(100, b"\x1b");
     h.send(300, b"]~~");
     h.run_until(400);
     assert!(h.app.tabs_focused);
     assert_eq!(h.app.gantt_window, GanttWindow::Minutes(15));
-    assert!(!h.app.channels_open);
+    assert!(!h.app.tickets_open);
 }
 
 // --- C8–C10: paste / Ctrl+V while a reply is in flight (T-57) ----------------------------
@@ -959,7 +959,7 @@ fn c8_paste_and_ctrl_v_during_committed_reply() {
         h.send(300, b"6464/c8c8\x07");
         h.run_until(400);
         assert_eq!(h.draft(), "ab", "{ev:?}");
-        assert_eq!(h.app.focus, FocusPane::DirectorInput, "{ev:?}");
+        assert_eq!(h.app.dashboard_focus, DashboardFocus::Channel, "{ev:?}");
         assert_eq!(
             h.app.pulse_palette, PALETTE_DC,
             "{ev:?}: reply still consumed"
@@ -981,8 +981,8 @@ fn c9_paste_and_ctrl_v_during_st_pending() {
         h.run_until(400);
         assert_eq!(h.draft(), "ab", "{ev:?}");
         assert_eq!(
-            h.app.focus,
-            FocusPane::DirectorInput,
+            h.app.dashboard_focus,
+            DashboardFocus::Channel,
             "{ev:?}: held ST Esc never reached the composer"
         );
         assert_eq!(h.app.pulse_palette, PALETTE_DC, "{ev:?}");
@@ -1011,7 +1011,7 @@ fn c10_paste_and_ctrl_v_during_holding() {
         h.send(100, b"\x1b]");
         h.src.schedule(120, ev.clone());
         h.run_until(300);
-        assert_eq!(h.app.focus, FocusPane::DirectorInput, "{ev:?}");
+        assert_eq!(h.app.dashboard_focus, DashboardFocus::Channel, "{ev:?}");
         assert_eq!(h.draft(), "ab", "{ev:?}");
         assert_paste_handled(&mut h, &ev, notice);
     }
@@ -1044,8 +1044,8 @@ fn l8_outputs_after_quit_are_dropped() {
     assert!(flags.quit_now);
     assert!(out.is_empty());
     assert_eq!(
-        h.app.focus,
-        FocusPane::Builds,
+        h.app.dashboard_focus,
+        DashboardFocus::Agents,
         "`i` after Quit was not dispatched"
     );
 }

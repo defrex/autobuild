@@ -25,8 +25,8 @@ use crate::runner_overrides::{
 use crate::updates::RUNNING_VERSION;
 
 use super::app::{
-    App, BuildTreeRow, ChannelsFocus, FeedItem, FocusPane, HitRegions, LinkOwner, LinkTarget,
-    ScreenTab, StatusTone, TicketLinkHit, TicketsFocus,
+    App, BuildTreeRow, DashboardFocus, FeedItem, HitRegions, LinkOwner, LinkTarget, ScreenTab,
+    StatusTone, TicketLinkHit, TicketsFocus,
 };
 use super::attachments::layout_chips;
 use super::composer::{Composer, ComposerGeometry};
@@ -41,9 +41,6 @@ use super::selection::{
 };
 use super::update::{UPDATE_MODAL_HINTS, UpdateBadge, UpdateButton, UpdateModalHits};
 
-/// Minimum terminal width to render `#general` feed and Pinned side-by-side on Dashboard;
-/// narrower terminals stack them vertically automatically.
-const SIDE_BY_SIDE_MIN_WIDTH: u16 = 96;
 /// Minimum channel pane width to render channel feed and Pinned side-by-side in Channels.
 const FEED_SIDE_BY_SIDE_MIN_WIDTH: u16 = 72;
 /// Below this width the Channels tab shows the list or the channel, not both.
@@ -73,8 +70,7 @@ pub(super) fn render_with_version(frame: &mut Frame, app: &App, version: &str) -
 
     render_header(frame, header, app, &mut hits, version);
     match app.active_tab() {
-        ScreenTab::Dashboard => render_body(frame, content, app, &mut hits),
-        ScreenTab::Channels => render_channels_screen(frame, content, app, &mut hits),
+        ScreenTab::Dashboard => render_dashboard(frame, content, app, &mut hits),
         ScreenTab::Tickets => render_tickets_screen(frame, content, app, &mut hits),
     }
     apply_ticket_link_hover(frame, app, &hits);
@@ -197,14 +193,13 @@ const HEADER_PRODUCT: &str = "Autobuild";
 /// Gap between the header title (`Autobuild <version>`) and the update badge.
 const UPDATE_BADGE_GAP: &str = "  ";
 
-/// The top-right navigation tabs, in order (`1`/`2`/`3` jump to them).
-const HEADER_TABS: [(ScreenTab, &str); 3] = [
+/// The top-right navigation tabs, in order (`1`/`2` jump to them).
+const HEADER_TABS: [(ScreenTab, &str); 2] = [
     (ScreenTab::Dashboard, "Dashboard"),
     (ScreenTab::Tickets, "Tickets"),
-    (ScreenTab::Channels, "Channels"),
 ];
 
-/// Width of the tabs (` Dashboard   Tickets   Channels `), whatever their state: each label
+/// Width of the tabs (` Dashboard   Tickets `), whatever their state: each label
 /// is padded by a cell on both sides and the tabs are one cell apart.
 fn header_tabs_width() -> usize {
     HEADER_TABS
@@ -356,9 +351,6 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
                     height: 1,
                 };
                 hits.tab_regions.push((rect, tab));
-                if app.channels_open && tab == ScreenTab::Dashboard {
-                    hits.back_to_builds = Some(rect);
-                }
             }
         }
     }
@@ -366,15 +358,17 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
     frame.render_widget(Paragraph::new(Line::from(all_spans)), area);
 }
 
-fn render_body(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+/// The single-screen Dashboard (ADR 029): the Agents pane over the channel list and the
+/// selected channel.
+fn render_dashboard(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     let agents_h = agents_pane_height(app, area);
     let split = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(agents_h), Constraint::Min(6)])
+        .constraints([Constraint::Length(agents_h), Constraint::Min(4)])
         .split(area);
 
     render_agents_pane(frame, split[0], app, hits);
-    render_director_section(frame, split[1], app, hits);
+    render_channels_screen(frame, split[1], app, hits);
 }
 
 /// Height of the Agents pane over a `content` area: borders, ruler and one line per row
@@ -1594,184 +1588,6 @@ fn build_channel_gantt_row(
     Line::from(spans)
 }
 
-fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    let section_focused =
-        !app.tabs_focused && !app.channels_open && app.focus == FocusPane::DirectorInput;
-
-    let outer_border_style = pane_border_style(section_focused);
-    let block = pane_block("#general".to_string(), section_focused);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if inner.width < 6 || inner.height < 2 {
-        return;
-    }
-
-    let internal_div_style = Style::default().fg(Color::DarkGray);
-    let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-
-    if area.width >= SIDE_BY_SIDE_MIN_WIDTH {
-        let split = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(54),
-                Constraint::Length(1),
-                Constraint::Min(20),
-            ])
-            .split(inner);
-        let feed_col = split[0];
-        let div_col = split[1];
-        let pinned_col = split[2];
-
-        // Vertical divider between feed (left) and pinned message (right) with clean frame junctions.
-        let div_x = div_col.x;
-        put_border_cell(frame, div_x, area.y, "┬", outer_border_style);
-        for y in div_col.y..div_col.y.saturating_add(div_col.height) {
-            put_border_cell(frame, div_x, y, "│", internal_div_style);
-        }
-        put_border_cell(frame, div_x, bottom_y, "┴", outer_border_style);
-
-        render_general_feed_column(
-            frame,
-            feed_col,
-            app,
-            hits,
-            area.x,
-            outer_border_style,
-            div_x,
-            internal_div_style,
-        );
-        let pinned_metrics = render_general_pinned_content(frame, pinned_col, app, hits, true);
-        if pinned_metrics.lines_below > 0 {
-            draw_bottom_border_items(
-                frame,
-                bottom_y,
-                pinned_col.x,
-                pinned_col.width,
-                pinned_col.x,
-                &[],
-                None,
-                pinned_metrics.lines_below,
-            );
-        }
-    } else {
-        let pinned_w = inner.width.saturating_sub(2) as usize;
-        let pinned_rows = prewrap_rows(build_general_pinned_lines(app, true, pinned_w), pinned_w)
-            .lines
-            .len();
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(stacked_pinned_height(pinned_rows, inner.height, 38)),
-                Constraint::Length(1),
-                Constraint::Min(4),
-            ])
-            .split(inner);
-        let pinned_area = split[0];
-        let div_row = split[1];
-        let feed_area = split[2];
-
-        let right_border_x = area.x.saturating_add(area.width.saturating_sub(1));
-        put_border_cell(frame, area.x, div_row.y, "├", outer_border_style);
-        for x in div_row.x..div_row.x.saturating_add(div_row.width) {
-            put_border_cell(frame, x, div_row.y, "─", internal_div_style);
-        }
-        put_border_cell(frame, right_border_x, div_row.y, "┤", outer_border_style);
-
-        let pinned_metrics = render_general_pinned_content(frame, pinned_area, app, hits, true);
-        if pinned_metrics.lines_below > 0 {
-            draw_bottom_border_items(
-                frame,
-                div_row.y,
-                div_row.x,
-                div_row.width,
-                div_row.x,
-                &[],
-                None,
-                pinned_metrics.lines_below,
-            );
-        }
-        render_general_feed_column(
-            frame,
-            feed_area,
-            app,
-            hits,
-            area.x,
-            outer_border_style,
-            right_border_x,
-            outer_border_style,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_general_feed_column(
-    frame: &mut Frame,
-    area: Rect,
-    app: &App,
-    hits: &mut HitRegions,
-    left_border_x: u16,
-    left_junction_style: Style,
-    right_border_x: u16,
-    right_junction_style: Style,
-) {
-    let input_h = compute_director_input_height(app, area);
-    let chat_split = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(2), Constraint::Length(input_h)])
-        .split(area);
-
-    let metrics = render_general_messages_content(frame, chat_split[0], app, hits);
-    render_inline_general_composer(
-        frame,
-        chat_split[1],
-        app,
-        hits,
-        left_border_x,
-        left_junction_style,
-        right_border_x,
-        right_junction_style,
-        metrics.lines_below,
-    );
-}
-
-fn render_general_pinned_content(
-    frame: &mut Frame,
-    area: Rect,
-    app: &App,
-    hits: &mut HitRegions,
-    show_inner_header: bool,
-) -> ScrollRenderMetrics {
-    hits.briefing_pane = Some(area);
-    if area.width < 4 || area.height < 1 {
-        return ScrollRenderMetrics::default();
-    }
-    let inner = Rect::new(
-        area.x.saturating_add(1),
-        area.y,
-        area.width.saturating_sub(2),
-        area.height,
-    );
-    if inner.width < 2 || inner.height < 1 {
-        return ScrollRenderMetrics::default();
-    }
-
-    let mut lines = build_general_pinned_lines(app, show_inner_header, inner.width as usize);
-    lines.set_block(BlockKey::Whole.id());
-    let metrics = render_scrollable_linked(
-        frame,
-        inner,
-        lines,
-        app.briefing_scroll,
-        false,
-        Some(&LinkOwner::Dashboard),
-        Some((SelectPane::DashboardPinned, area)),
-        hits,
-    );
-    hits.briefing_max_scroll = metrics.max_scroll;
-    metrics
-}
-
 fn build_general_pinned_lines(app: &App, show_inner_header: bool, width: usize) -> LinkedLines {
     let mut lines: Vec<Line<'static>> = Vec::new();
     if show_inner_header {
@@ -1799,7 +1615,10 @@ fn build_general_pinned_lines(app: &App, show_inner_header: bool, width: usize) 
     lines.extend(runner_override_lines(app));
     let mut linked = LinkedLines::from_lines(lines);
     linked.append(markdown::render_briefing_linked(
-        app.director_briefing.as_deref().unwrap_or_default(),
+        app.loaded_channel_pinned_summary
+            .as_deref()
+            .filter(|_| app.loaded_channel_id.as_deref() == Some("general"))
+            .unwrap_or_default(),
         width,
         app.display_tz,
     ));
@@ -1974,49 +1793,6 @@ fn channel_reply_indicator(
             ),
         ])),
     }
-}
-
-fn render_general_messages_content(
-    frame: &mut Frame,
-    area: Rect,
-    app: &App,
-    hits: &mut HitRegions,
-) -> ScrollRenderMetrics {
-    hits.director_chat_pane = Some(area);
-    if area.width < 4 || area.height < 1 {
-        return ScrollRenderMetrics::default();
-    }
-    let inner = Rect::new(
-        area.x.saturating_add(1),
-        area.y,
-        area.width.saturating_sub(2),
-        area.height,
-    );
-    if inner.width < 2 || inner.height < 1 {
-        return ScrollRenderMetrics::default();
-    }
-
-    let mut lines = render_message_lines_inner(
-        &app.director_messages,
-        inner.width as usize,
-        false,
-        app.display_tz,
-    );
-    if let Some(reply_line) = channel_reply_indicator(app.general_reply_state, "director", app) {
-        push_reply_indicator(&mut lines, reply_line, !app.director_messages.is_empty());
-    }
-    let metrics = render_scrollable_linked(
-        frame,
-        inner,
-        lines,
-        app.director_chat_scroll,
-        app.director_chat_follow_bottom,
-        Some(&LinkOwner::Dashboard),
-        Some((SelectPane::DashboardChat, area)),
-        hits,
-    );
-    hits.director_chat_max_scroll = metrics.max_scroll;
-    metrics
 }
 
 /// Appends the animated reply indicator as never-copied decor rows, so its pulse never
@@ -3006,7 +2782,7 @@ fn render_channels_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut H
     // Too narrow for the list beside a readable channel: show one pane at a time, the list
     // while it has focus and the selected channel otherwise (Tab, ←/→ and Enter switch).
     if area.width < CHANNELS_SPLIT_MIN_WIDTH {
-        if !app.tabs_focused && app.channels_focus == ChannelsFocus::List {
+        if !app.tabs_focused && app.dashboard_focus == DashboardFocus::List {
             render_channels_sidebar(frame, area, app, hits);
         } else {
             render_feed_view(frame, area, app, hits);
@@ -3051,7 +2827,7 @@ fn agent_right_tag(turn: &TurnRun, running: bool, now: DateTime<Utc>) -> String 
 
 fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.modal_sidebar = Some(area);
-    let focused = !app.tabs_focused && app.channels_focus == ChannelsFocus::List;
+    let focused = !app.tabs_focused && app.dashboard_focus == DashboardFocus::List;
     let channels = app.visible_channels();
     let agents = app.visible_agents();
     let title = "Channels".to_string();
@@ -3367,7 +3143,7 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
 
 fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.modal_view = Some(area);
-    let focused = !app.tabs_focused && app.channels_focus == ChannelsFocus::View;
+    let focused = !app.tabs_focused && app.dashboard_focus == DashboardFocus::Channel;
 
     match &app.selected_feed {
         FeedLoadTarget::Channel(cid) => {
@@ -3522,13 +3298,9 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                             .and_then(|b| build_overrides_summary(app, &b.slug))
                     })
                     .flatten();
-                let has_pinned = pinned_text.is_some()
-                    || build_overrides.is_some()
-                    || (is_general
-                        && (!app.runner_overrides.is_empty()
-                            || !app.build_runner_overrides.is_empty()
-                            || !app.spawn_runner_overrides.is_empty()
-                            || app.director_fallback_hold.is_some()));
+                // `#general` always shows its Pinned briefing (`Nothing needs your input` when
+                // empty), as the Director's standing summary.
+                let has_pinned = is_general || pinned_text.is_some() || build_overrides.is_some();
 
                 if has_pinned && area.width >= FEED_SIDE_BY_SIDE_MIN_WIDTH {
                     let split = Layout::default()
@@ -4048,10 +3820,6 @@ fn compute_composer_height(composer: &Composer, col_area: Rect) -> u16 {
     desired.clamp(2, max_h)
 }
 
-fn compute_director_input_height(app: &App, col_area: Rect) -> u16 {
-    compute_composer_height(app.draft_for("general"), col_area)
-}
-
 fn director_input_text_width(box_width: u16) -> usize {
     // Subtract 2 horizontal padding cols + 2 prefix cols (`> ` / `  `) + 1 trailing cursor col
     (box_width as usize).saturating_sub(5).max(8)
@@ -4269,35 +4037,6 @@ fn render_feed_channel_pinned(
     );
     hits.modal_pinned_max_scroll = metrics.max_scroll;
     metrics
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_inline_general_composer(
-    frame: &mut Frame,
-    area: Rect,
-    app: &App,
-    hits: &mut HitRegions,
-    left_border_x: u16,
-    left_junction_style: Style,
-    right_border_x: u16,
-    right_junction_style: Style,
-    lines_below: usize,
-) {
-    hits.director_input_pane = Some(area);
-    let focused = !app.tabs_focused && !app.channels_open && app.focus == FocusPane::DirectorInput;
-    hits.composer_owner = Some("general".to_string());
-    hits.composer_geometry = render_inline_channel_composer(
-        frame,
-        area,
-        app.draft_for("general"),
-        focused,
-        hits,
-        left_border_x,
-        left_junction_style,
-        right_border_x,
-        right_junction_style,
-        lines_below,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4697,31 +4436,30 @@ fn render_update_modal(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let has_receipt = app.channels_open && app.active_channel_receipt().is_some();
+    let has_receipt = !app.tickets_open && app.active_channel_receipt().is_some();
     let hints = if app.update_modal.is_some() {
         UPDATE_MODAL_HINTS
     } else if app.tabs_focused {
-        "←/→: switch tab  Tab/Enter: focus pane  1-3: jump  q: quit"
+        "←/→: switch tab  Tab/Enter: focus pane  1-2: jump  q: quit"
+    } else if app.agents_pane_focused() {
+        // Checked before the receipt hints: the Agents pane keeps its own keys.
+        "↑/↓: zoom  ←/→: scroll  click: open channel  i: message  Tab: channels  Esc: tabs  q: quit"
     } else if app.is_feed_channel_composer_active() && app.selected_dm_peer().is_some() {
-        "Enter: send  Shift+Enter: newline  Ctrl-X: archive  Tab: channels list  Esc: tabs  Ctrl-U: clear"
+        "Enter: send  Shift+Enter: newline  Ctrl-X: archive  Tab: agents  Esc: tabs  Ctrl-U: clear"
     } else if app.is_feed_channel_composer_active() {
         if has_receipt {
-            "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: channels list  Esc: tabs  Ctrl-U: clear"
+            "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: agents  Esc: tabs  Ctrl-U: clear"
         } else {
-            "Enter: send  Shift+Enter: newline  Tab: channels list  Esc: tabs  Ctrl-U: clear"
+            "Enter: send  Shift+Enter: newline  Tab: agents  Esc: tabs  Ctrl-U: clear"
         }
-    } else if has_receipt && !app.tickets_open {
+    } else if has_receipt {
         if app.feed_receipt_view {
             "Tab: pane  v: messages  Esc: tabs  q: quit"
         } else {
             "Tab: pane  v: receipt  Esc: tabs  q: quit"
         }
-    } else if app.channels_open || app.tickets_open {
-        "Tab: pane  Esc: tabs  q: quit"
-    } else if app.focus == FocusPane::DirectorInput {
-        "Enter: send  Shift+Enter: newline  Ctrl-V: paste image  Tab: builds  Esc: tabs  Ctrl-U: clear"
     } else {
-        "↑/↓: zoom  ←/→: scroll  click: open channel  Tab: #general  Esc: tabs  q: quit"
+        "Tab: pane  Esc: tabs  q: quit"
     };
 
     // (separator, text, color, is_warning)
@@ -5911,10 +5649,11 @@ mod tests {
     #[test]
     fn briefing_pane_keeps_structured_headers_and_renders_gfm_inline_markdown() {
         let mut app = App::new(None);
-        app.director_briefing = Some(
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_pinned_summary = Some(
             "NEEDS YOUR INPUT\n1. Review *italic* and ~~old~~ [spec](https://example.com) with @user\n\nFYI\n- **Done** `cargo test` in build-<slug>".to_string(),
         );
-        let buf = render_app_buffer(&app, 120, 32);
+        let buf = render_app_buffer(&app, 200, 32);
         let text = buffer_to_string(&buf);
         assert!(text.contains("NEEDS YOUR INPUT"), "missing header:\n{text}");
         assert!(
@@ -5959,8 +5698,9 @@ mod tests {
     #[test]
     fn briefing_shows_runner_overrides_and_fallback_hold_only_when_present() {
         let mut app = App::new(None);
-        app.director_briefing = Some("FYI\n- all quiet".to_string());
-        let text = buffer_to_string(&render_app_buffer(&app, 140, 32));
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_pinned_summary = Some("FYI\n- all quiet".to_string());
+        let text = buffer_to_string(&render_app_buffer(&app, 220, 32));
         assert!(!text.contains("overrides:"), "hidden when empty:\n{text}");
         assert!(!text.contains("fallback hold"), "{text}");
 
@@ -5985,7 +5725,7 @@ mod tests {
             until: "2099-01-01T00:00:00+00:00".into(),
             timer_id: Some("tmr_hold".into()),
         });
-        let buf = render_app_buffer(&app, 140, 32);
+        let buf = render_app_buffer(&app, 220, 32);
         let text = buffer_to_string(&buf);
         assert!(
             text.contains("overrides: coder→codex · director→codex (system, pending)"),
@@ -6060,7 +5800,6 @@ mod tests {
     #[test]
     fn build_channel_pinned_shows_only_its_own_build_overrides() {
         let mut app = app_with_build_overrides();
-        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Channel("a".to_string());
         app.loaded_channel_id = Some("a".to_string());
         app.loaded_channel_build = app.builds.iter().find(|b| b.slug == "a").cloned();
@@ -6103,7 +5842,8 @@ mod tests {
     #[test]
     fn general_pinned_labels_build_overrides_by_ticket_id() {
         let mut app = app_with_build_overrides();
-        app.director_briefing = Some("FYI\n- all quiet".to_string());
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_pinned_summary = Some("FYI\n- all quiet".to_string());
         app.runner_overrides = vec![crate::board::RunnerOverride {
             scope: "coder".into(),
             runner: "codex".into(),
@@ -6129,7 +5869,6 @@ mod tests {
         );
 
         // Channels `#general` Pinned pane.
-        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Channel("general".to_string());
         app.loaded_channel_id = Some("general".to_string());
         let text = buffer_to_string(&render_app_buffer(&app, 300, 40));
@@ -6147,7 +5886,6 @@ mod tests {
     #[test]
     fn agent_view_meta_shows_runner_args_and_override_provenance() {
         let mut app = App::new(None);
-        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
         app.loaded_agent_turn = Some(TurnRun {
             id: "turn_1".to_string(),
@@ -6197,7 +5935,6 @@ mod tests {
         use super::super::data::TuiChannelSummary;
 
         let mut app = App::new(None);
-        app.channels_open = true;
         app.channels = vec![TuiChannelSummary {
             id: "demo".to_string(),
             kind: "build".to_string(),
@@ -6878,23 +6615,25 @@ mod tests {
     #[test]
     fn general_reply_indicator_is_detached_from_background_director_turns() {
         let mut app = App::new(None);
-        app.director_messages = vec![make_message("Hello")];
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_messages = vec![make_message("Hello")];
 
         // Background Director work without a `#general` reply wake leaves `#general` quiet.
-        app.director_active = true;
-        app.general_reply_state = ChannelReplyState::Idle;
+        app.loaded_channel_reply_state = ChannelReplyState::Idle;
         let bg = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(!bg.contains("working"), "unexpected working badge:\n{bg}");
         assert!(!bg.contains("idle"), "unexpected idle badge:\n{bg}");
         assert!(!bg.contains("replying"), "unexpected replying line:\n{bg}");
 
         // Queued `#general` wake shows muted `○ waiting for director…`.
-        app.general_reply_state = ChannelReplyState::Queued;
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_reply_state = ChannelReplyState::Queued;
         let queued = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(queued.contains("○ waiting for director…"), "{queued}");
 
         // Claimed `#general` wake shows inline `● director is replying…` with steady Cyan `director`.
-        app.general_reply_state = ChannelReplyState::Replying;
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_reply_state = ChannelReplyState::Replying;
         let buf = render_app_buffer(&app, 120, 30);
         let (x, y) = find_substring_pos(&buf, "● director is replying…").unwrap();
         assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Cyan);
@@ -6909,7 +6648,6 @@ mod tests {
 
     fn feeds_channel_app(cid: &str, state: ChannelReplyState) -> App {
         let mut app = App::new(None);
-        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Channel(cid.to_string());
         app.loaded_channel_id = Some(cid.to_string());
         app.loaded_channel_messages = vec![make_message("Hello")];
@@ -7200,7 +6938,8 @@ mod tests {
         }
 
         let mut app = App::new(None);
-        app.general_reply_state = ChannelReplyState::Replying;
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_reply_state = ChannelReplyState::Replying;
         app.anim_elapsed = Duration::from_millis(half);
         let txt = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(txt.contains("◉ director is replying…"), "{txt}");
@@ -7212,7 +6951,8 @@ mod tests {
     #[test]
     fn truecolor_working_indicator_pulses_only_dot_while_word_stays_steady() {
         let mut app = App::new(None);
-        app.general_reply_state = ChannelReplyState::Replying;
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_reply_state = ChannelReplyState::Replying;
         app.truecolor = true;
         let pal = PulsePalette::default();
         let mut seen = Vec::new();
@@ -7257,7 +6997,8 @@ mod tests {
         assert_eq!(pulse_rgb(PULSE_PERIOD / 2, pal), Color::Rgb(23, 58, 108));
 
         let mut app = App::new(None);
-        app.general_reply_state = ChannelReplyState::Replying;
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_reply_state = ChannelReplyState::Replying;
         app.pulse_palette = pal;
         for (elapsed, expected) in [
             (Duration::ZERO, Color::Rgb(30, 100, 200)),
@@ -7287,6 +7028,8 @@ mod tests {
     #[test]
     fn director_and_input_titles_use_dot_separators_and_no_focus_marker() {
         let mut app = App::new(None);
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_pinned_summary = Some("FYI\n- all quiet".to_string());
 
         // Unified `#general` frame with inner `Pinned` header and no `@director` chrome.
         app.director_last_seen_at = None;
@@ -7309,12 +7052,12 @@ mod tests {
 
         // Composer draft tag on the internal divider when unfocused, hidden when focused.
         app.draft_for_mut("general").insert_str("hello channel");
-        app.focus = FocusPane::Builds;
+        app.dashboard_focus = DashboardFocus::Agents;
         let draft = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(draft.contains("├─ draft ─"), "missing draft tag:\n{draft}");
         assert!(!draft.contains("[*] "));
 
-        app.focus = FocusPane::DirectorInput;
+        app.dashboard_focus = DashboardFocus::Channel;
         let focused_input = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(!focused_input.contains("├─ draft ─"), "{focused_input}");
         assert!(!focused_input.contains("[*] "));
@@ -7354,7 +7097,7 @@ mod tests {
         ];
 
         // Dashboard: capture baseline coordinates with focus on Builds.
-        app.focus = FocusPane::Builds;
+        app.dashboard_focus = DashboardFocus::Agents;
         let buf_builds = render_app_buffer(&app, 120, 32);
         let builds_pos = find_substring_pos(&buf_builds, " Agents ").unwrap();
         let general_pos = find_substring_pos(&buf_builds, "┌ #general ").unwrap();
@@ -7371,13 +7114,13 @@ mod tests {
 
         // Zero layout shift across Builds focus, `#general` focus, and top-level Tabs focus.
         for (tabs_focused, focus) in [
-            (false, FocusPane::Builds),
-            (false, FocusPane::DirectorInput),
-            (true, FocusPane::Builds),
-            (true, FocusPane::DirectorInput),
+            (false, DashboardFocus::Agents),
+            (false, DashboardFocus::Channel),
+            (true, DashboardFocus::Agents),
+            (true, DashboardFocus::Channel),
         ] {
             app.tabs_focused = tabs_focused;
-            app.focus = focus;
+            app.dashboard_focus = focus;
             let buf = render_app_buffer(&app, 120, 32);
             let txt = buffer_to_string(&buf);
             assert!(
@@ -7395,7 +7138,7 @@ mod tests {
 
         // Focused `#general` gets Cyan + BOLD styling while Builds reverts to Gray.
         app.tabs_focused = false;
-        app.focus = FocusPane::DirectorInput;
+        app.dashboard_focus = DashboardFocus::Channel;
         let buf_general = render_app_buffer(&app, 120, 32);
         let focused_gen_cell = buf_general
             .cell((general_pos.0 + 2, general_pos.1))
@@ -7419,7 +7162,6 @@ mod tests {
         app.tabs_focused = false;
 
         // Channels tab: plain `Channels` sidebar title, channel view, receipt view, running/done/missing agent.
-        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Channel("t-10-focus".to_string());
         app.loaded_channel_id = Some("t-10-focus".to_string());
         app.loaded_channel_receipt = Some(LoadedVerifyReceipt {
@@ -7439,21 +7181,24 @@ mod tests {
             log_error: None,
         });
 
-        app.channels_focus = ChannelsFocus::List;
+        app.dashboard_focus = DashboardFocus::List;
         let buf_list = render_app_buffer(&app, 120, 32);
         let channels_pos = find_substring_pos(&buf_list, "┌ Channels ─").unwrap();
-        let ch_pos = find_substring_pos(&buf_list, " #t-10-focus ").unwrap();
+        let ch_pos = find_substring_pos(&buf_list, "┌ #t-10-focus ").unwrap();
         assert!(!buffer_to_string(&buf_list).contains("[*] "));
 
-        app.channels_focus = ChannelsFocus::View;
+        app.dashboard_focus = DashboardFocus::Channel;
         let buf_view = render_app_buffer(&app, 120, 32);
         assert!(!buffer_to_string(&buf_view).contains("[*] "));
         assert_eq!(
             find_substring_pos(&buf_view, "┌ Channels ─"),
             Some(channels_pos)
         );
-        assert_eq!(find_substring_pos(&buf_view, " #t-10-focus "), Some(ch_pos));
-        let view_title_cell = buf_view.cell((ch_pos.0 + 1, ch_pos.1)).unwrap();
+        assert_eq!(
+            find_substring_pos(&buf_view, "┌ #t-10-focus "),
+            Some(ch_pos)
+        );
+        let view_title_cell = buf_view.cell((ch_pos.0 + 2, ch_pos.1)).unwrap();
         assert_eq!(view_title_cell.fg, Color::Cyan);
         assert!(view_title_cell.modifier.contains(Modifier::BOLD));
 
@@ -7505,7 +7250,6 @@ mod tests {
     fn agent_view_renders_compact_tools_correlated_results_and_live_tokens() {
         use crate::stream::TurnStreamEvent;
         let mut app = App::new(None);
-        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Agent("turn_s".to_string());
         let long = "The tailer keeps partial lines buffered until a terminator arrives, so every \
                     poll returns whole events and the window never splits a record in half.";
@@ -7586,7 +7330,6 @@ mod tests {
         for (tab, _) in HEADER_TABS {
             let mut app = App::new(None);
             app.tickets_open = tab == ScreenTab::Tickets;
-            app.channels_open = tab == ScreenTab::Channels;
             for height in [8, 9, 32] {
                 let text = buffer_to_string(&render_app_buffer(&app, 100, height));
                 let mut rows = text.lines();
@@ -7792,7 +7535,7 @@ mod tests {
             build_channel("build-gh-42-login", &legacy),
         ];
         app.builds = vec![new, legacy, unloaded];
-        app.focus = FocusPane::Builds;
+        app.dashboard_focus = DashboardFocus::Agents;
 
         let buf = render_app_buffer(&app, 120, 30);
         let frame = buffer_to_string(&buf);
@@ -8877,10 +8620,12 @@ mod tests {
         let border_style = Style::default().fg(Color::DarkGray);
         terminal
             .draw(|frame| {
-                render_inline_general_composer(
+                hits.composer_owner = Some("general".to_string());
+                hits.modal_composer_geometry = render_inline_channel_composer(
                     frame,
                     area,
-                    app,
+                    app.draft_for("general"),
+                    app.is_feed_channel_composer_active(),
                     &mut hits,
                     area.x,
                     border_style,
@@ -8896,25 +8641,32 @@ mod tests {
     #[test]
     fn attachment_strip_adds_one_row_and_keeps_cursor_on_text_rows() {
         let mut app = App::new(None);
-        app.focus = FocusPane::DirectorInput;
+        app.dashboard_focus = DashboardFocus::Channel;
         app.draft_for_mut("general").insert_str("hello");
         let (_, base_hits, _) = render_with_hits(&app, 120, 30);
-        let base_h = base_hits.director_input_pane.unwrap().height;
+        let base_top = base_hits
+            .modal_composer_geometry
+            .as_ref()
+            .unwrap()
+            .inner_rect
+            .y;
         assert!(base_hits.attachment_remove.is_empty());
 
         app.draft_for_mut("general")
             .add_attachment(pending_png("image-1.png"))
             .unwrap();
         let (buf, hits, cursor) = render_with_hits(&app, 120, 30);
-        let pane = hits.director_input_pane.unwrap();
-        assert_eq!(pane.height, base_h + 1, "strip adds exactly one row");
-        let strip_y = pane.y + pane.height - 1;
+        let geom = hits.modal_composer_geometry.as_ref().unwrap();
+        assert_eq!(
+            geom.inner_rect.y + 1,
+            base_top,
+            "strip adds exactly one row"
+        );
+        let strip_y = geom.inner_rect.y + geom.inner_rect.height;
 
         let (chip_x, chip_y) = find_substring_pos(&buf, "[image-1.png ×]").expect("chip rendered");
         assert_eq!(chip_y, strip_y, "chip sits on the bottom inner row");
 
-        let geom = hits.composer_geometry.as_ref().unwrap();
-        assert_eq!(geom.inner_rect.y + geom.inner_rect.height, strip_y);
         assert!(
             cursor.y >= geom.inner_rect.y && cursor.y < strip_y,
             "{cursor:?}"
@@ -8934,7 +8686,15 @@ mod tests {
         // Removing the last attachment collapses the extra row.
         app.draft_for_mut("general").remove_attachment(0);
         let (_, collapsed, _) = render_with_hits(&app, 120, 30);
-        assert_eq!(collapsed.director_input_pane.unwrap().height, base_h);
+        assert_eq!(
+            collapsed
+                .modal_composer_geometry
+                .as_ref()
+                .unwrap()
+                .inner_rect
+                .y,
+            base_top
+        );
         assert!(collapsed.attachment_remove.is_empty());
     }
 
@@ -8946,7 +8706,7 @@ mod tests {
                 .add_attachment(pending_png(&format!("image-{i}.png")))
                 .unwrap();
         }
-        app.focus = FocusPane::Builds;
+        app.dashboard_focus = DashboardFocus::Agents;
         let (buf, hits, _) = render_with_hits(&app, 40, 40);
         let txt = buffer_to_string(&buf);
         assert!(txt.contains("[image-1.png ×]"), "{txt}");
@@ -8995,16 +8755,17 @@ mod tests {
             kind: "image".to_string(),
             reference: "attachments/img_0123456789abcdef.png".to_string(),
         }];
-        app.director_messages = vec![msg];
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_messages = vec![msg];
         let txt = buffer_to_string(&render_app_buffer(&app, 140, 30));
         assert!(txt.contains("[image:img_0123456789abcdef.png]"), "{txt}");
 
-        app.focus = FocusPane::DirectorInput;
+        app.dashboard_focus = DashboardFocus::Channel;
         app.status_notice = Some("Clipboard is empty".to_string());
         app.status_notice_warn = true;
         let buf = render_app_buffer(&app, 140, 30);
         let txt = buffer_to_string(&buf);
-        assert!(txt.contains("Ctrl-V: paste image"), "{txt}");
+        assert!(txt.contains("Enter: send"), "{txt}");
         let (x, y) = find_substring_pos(&buf, "Clipboard is empty").unwrap();
         assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Yellow);
         app.status_notice_warn = false;
@@ -9056,7 +8817,9 @@ mod tests {
     fn display_tz_drives_pinned_header_and_chat_timestamps() {
         let mut app = App::new(None);
         app.director_last_seen_at = Some("2026-01-01T12:00:00Z".to_string());
-        app.director_messages = vec![make_message("hello")];
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_pinned_summary = Some("FYI".to_string());
+        app.loaded_channel_messages = vec![make_message("hello")];
         let utc = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(utc.contains("Pinned · 12:00"), "{utc}");
         assert!(utc.contains("12:00 director"), "{utc}");
@@ -9077,13 +8840,15 @@ mod tests {
                 .unwrap(),
         ));
         app.director_last_seen_at = Some("2026-01-01T12:00:00Z".to_string());
-        app.director_briefing =
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_pinned_summary =
             Some("FYI\n- [12-09 16:01Z](time:2026-12-09T16:01Z) held the merge window".to_string());
-        app.director_messages = vec![make_message(
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_messages = vec![make_message(
             "Defaulting to A at [12-09 16:05Z](time:2026-12-09T16:05Z) unless you say otherwise.",
         )];
 
-        let utc = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        let utc = buffer_to_string(&render_app_buffer(&app, 200, 30));
         assert!(utc.contains("12-09 16:01 held the merge window"), "{utc}");
         assert!(
             utc.contains("Defaulting to A at 12-09 16:05 unless"),
@@ -9092,7 +8857,7 @@ mod tests {
         assert!(!utc.contains("(time:") && !utc.contains("16:01Z"), "{utc}");
 
         app.display_tz = Tz::Asia__Kolkata;
-        let ist = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        let ist = buffer_to_string(&render_app_buffer(&app, 200, 30));
         assert!(ist.contains("12-09 21:31 held the merge window"), "{ist}");
         assert!(
             ist.contains("Defaulting to A at 12-09 21:35 unless"),
@@ -9275,9 +9040,10 @@ mod tests {
     #[test]
     fn director_pane_never_starts_a_row_with_a_bare_chip() {
         let mut app = App::new(None);
-        app.director_messages = vec![two_chip_message()];
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_messages = vec![two_chip_message()];
         let (buf, hits, _) = render_with_hits(&app, 80, 30);
-        let pane = hits.director_chat_pane.expect("director chat pane");
+        let pane = hits.modal_view.expect("#general view");
         // Border + 1 col padding.
         let inner_x = pane.x + 2;
         let mut chips = 0;
@@ -9305,7 +9071,7 @@ mod tests {
     #[test]
     fn long_warning_notice_replaces_footer_hints() {
         let mut app = App::new(None);
-        app.focus = FocusPane::DirectorInput;
+        app.dashboard_focus = DashboardFocus::Channel;
         let notice = format!("wl-paste: {}", "x".repeat(140));
         app.status_notice = Some(notice);
         app.status_notice_warn = true;
@@ -9332,7 +9098,7 @@ mod tests {
     #[test]
     fn long_info_notice_keeps_hints_and_is_ellipsized() {
         let mut app = App::new(None);
-        app.focus = FocusPane::DirectorInput;
+        app.dashboard_focus = DashboardFocus::Channel;
         app.status_notice = Some(format!("Attached {}", "y".repeat(140)));
         app.status_notice_warn = false;
         let (buf, row) = footer_row(&app, 140);
@@ -9345,7 +9111,7 @@ mod tests {
     #[test]
     fn narrow_footer_with_long_warning_does_not_panic() {
         let mut app = App::new(None);
-        app.focus = FocusPane::DirectorInput;
+        app.dashboard_focus = DashboardFocus::Channel;
         app.status_notice = Some("z".repeat(100));
         app.status_notice_warn = true;
         let mut terminal = Terminal::new(TestBackend::new(30, 1)).unwrap();
@@ -9383,8 +9149,8 @@ mod tests {
         let (buf, hits, _) = render_with_hits(&app, 120, 35);
         let txt = buffer_to_string(&buf);
 
-        // Top bar renders all three tabs and hit regions without layout shift on tab focus.
-        assert_eq!(hits.tab_regions.len(), 3);
+        // Top bar renders both tabs and hit regions without layout shift on tab focus.
+        assert_eq!(hits.tab_regions.len(), 2);
         let unfocused_xs: Vec<u16> = hits.tab_regions.iter().map(|(r, _)| r.x).collect();
         app.tabs_focused = true;
         let (focused_buf, focused_hits, _) = render_with_hits(&app, 120, 35);
@@ -9394,7 +9160,7 @@ mod tests {
             unfocused_xs, focused_xs,
             "tab focus must not cause layout shift"
         );
-        assert!(focused_txt.contains("1-3: jump"), "{focused_txt}");
+        assert!(focused_txt.contains("1-2: jump"), "{focused_txt}");
         app.tabs_focused = false;
 
         // Sidebar groups appear in ACTIVE -> QUEUE -> TRIAGE order.
@@ -9461,8 +9227,7 @@ mod tests {
                 archived_at: None,
             })
             .collect();
-        app.channels_open = true;
-        app.channels_focus = ChannelsFocus::List;
+        app.dashboard_focus = DashboardFocus::List;
         app.selected_feed = FeedLoadTarget::Channel("a".to_string());
         app
     }
@@ -9496,8 +9261,8 @@ mod tests {
     #[test]
     fn feeds_draft_tag_and_composer_owner_follow_the_selected_channel() {
         let mut app = two_channel_feeds_app();
-        feed_keys(&mut app, "i,h,i,Tab");
-        assert_eq!(app.channels_focus, ChannelsFocus::List);
+        feed_keys(&mut app, "i,h,i,BackTab");
+        assert_eq!(app.dashboard_focus, DashboardFocus::List);
 
         let (buf, hits, _) = render_with_hits(&app, 120, 32);
         let txt = buffer_to_string(&buf);
@@ -9580,7 +9345,7 @@ mod tests {
         assert_eq!(text, "v receipt");
 
         // Channel composer focused: `^R receipt`; still the only hint once the feed scrolls.
-        app.channels_focus = ChannelsFocus::View;
+        app.dashboard_focus = DashboardFocus::Channel;
         assert!(app.is_feed_channel_composer_active());
         let (text, _, _) = badge_of(&app);
         assert_eq!(text, "^R receipt");
@@ -9616,18 +9381,20 @@ mod tests {
     fn general_frame_omits_pgup_pgdn_hint_but_keeps_scroll_below() {
         let mut app = App::new(None);
         app.tabs_focused = false;
-        app.focus = FocusPane::DirectorInput;
-        app.director_messages = (0..25)
+        app.dashboard_focus = DashboardFocus::Channel;
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_messages = (0..25)
             .map(|i| make_message(&format!("message number {i}")))
             .collect();
         let briefing: Vec<String> = (0..40).map(|i| format!("- item {i}")).collect();
-        app.director_briefing = Some(briefing.join("\n"));
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_pinned_summary = Some(briefing.join("\n"));
 
         // Side-by-side (>= SIDE_BY_SIDE_MIN_WIDTH): `↓ N lines` stays on the Pinned bottom border.
         let (buf, hits, _) = render_with_hits(&app, 120, 32);
         let txt = buffer_to_string(&buf);
-        assert!(hits.director_chat_max_scroll > 0, "{txt}");
-        assert!(hits.briefing_max_scroll > 0, "{txt}");
+        assert!(hits.modal_view_max_scroll > 0, "{txt}");
+        assert!(hits.modal_pinned_max_scroll > 0, "{txt}");
         assert!(!txt.contains("PgUp/PgDn"), "{txt}");
         let (_, y) = find_substring_pos(&buf, "↓ ").expect("Pinned scroll-below indicator");
         let row = row_text(&buf, y);
@@ -9640,8 +9407,8 @@ mod tests {
         // Stacked (< SIDE_BY_SIDE_MIN_WIDTH): no hint on the bottom border either.
         let (buf, hits, _) = render_with_hits(&app, 80, 32);
         let txt = buffer_to_string(&buf);
-        assert!(hits.director_chat_max_scroll > 0, "{txt}");
-        assert!(hits.briefing_max_scroll > 0, "{txt}");
+        assert!(hits.modal_view_max_scroll > 0, "{txt}");
+        assert!(hits.modal_pinned_max_scroll > 0, "{txt}");
         assert!(!txt.contains("PgUp/PgDn"), "{txt}");
         assert!(txt.contains("↓ "), "{txt}");
     }
@@ -9650,7 +9417,7 @@ mod tests {
     fn channel_frames_omit_pgup_pgdn_hint_and_keep_receipt_badge_clicks() {
         let mut app = two_channel_feeds_app();
         with_receipt(&mut app, "a");
-        app.channels_focus = ChannelsFocus::View;
+        app.dashboard_focus = DashboardFocus::Channel;
         app.loaded_channel_messages = (0..25)
             .map(|i| make_message(&format!("message {i}")))
             .collect();
@@ -9700,7 +9467,7 @@ mod tests {
     fn receipt_badge_region_only_exists_when_hints_fit() {
         let mut app = two_channel_feeds_app();
         with_receipt(&mut app, "a");
-        app.channels_focus = ChannelsFocus::View;
+        app.dashboard_focus = DashboardFocus::Channel;
         app.loaded_channel_messages = (0..25)
             .map(|i| make_message(&format!("message {i}")))
             .collect();
@@ -9739,23 +9506,23 @@ mod tests {
     #[test]
     fn feeds_footer_advertises_receipt_keys_only_with_a_receipt() {
         let mut app = two_channel_feeds_app();
-        app.channels_focus = ChannelsFocus::View;
+        app.dashboard_focus = DashboardFocus::Channel;
         assert!(app.is_feed_channel_composer_active());
         let (_, row) = footer_row(&app, 140);
         assert!(row.contains(COMPOSER_HINTS), "{row:?}");
         assert!(!row.contains("Ctrl-R"), "{row:?}");
-        app.channels_focus = ChannelsFocus::List;
+        app.dashboard_focus = DashboardFocus::List;
         let (_, row) = footer_row(&app, 140);
         assert_eq!(row.trim_end(), "Tab: pane  Esc: tabs  q: quit");
 
         with_receipt(&mut app, "a");
         let (_, row) = footer_row(&app, 140);
         assert_eq!(row.trim_end(), "Tab: pane  v: receipt  Esc: tabs  q: quit");
-        app.channels_focus = ChannelsFocus::View;
+        app.dashboard_focus = DashboardFocus::Channel;
         let (_, row) = footer_row(&app, 140);
         assert_eq!(
             row.trim_end(),
-            "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: channels list  Esc: tabs  Ctrl-U: clear"
+            "Enter: send  Shift+Enter: newline  Ctrl-R: receipt  Tab: agents  Esc: tabs  Ctrl-U: clear"
         );
         app.feed_receipt_view = true;
         let (_, row) = footer_row(&app, 140);
@@ -9805,16 +9572,14 @@ mod tests {
 
     #[derive(Clone, Copy, Debug)]
     enum PinnedSurface {
-        Dashboard,
         Channels,
     }
 
     impl PinnedSurface {
-        const ALL: [PinnedSurface; 2] = [PinnedSurface::Dashboard, PinnedSurface::Channels];
+        const ALL: [PinnedSurface; 1] = [PinnedSurface::Channels];
 
         fn owner(self) -> LinkOwner {
             match self {
-                PinnedSurface::Dashboard => LinkOwner::Dashboard,
                 PinnedSurface::Channels => LinkOwner::Channel("general".to_string()),
             }
         }
@@ -9832,9 +9597,6 @@ mod tests {
         let mut hits = HitRegions::default();
         terminal
             .draw(|frame| match surface {
-                PinnedSurface::Dashboard => {
-                    render_general_pinned_content(frame, area, app, &mut hits, false);
-                }
                 PinnedSurface::Channels => {
                     render_feed_channel_pinned(frame, area, app, &mut hits, true, None);
                 }
@@ -9845,7 +9607,8 @@ mod tests {
 
     fn briefing_app(briefing: &str) -> App {
         let mut app = App::new(None);
-        app.director_briefing = Some(briefing.to_string());
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_pinned_summary = Some(briefing.to_string());
         app
     }
 
@@ -10013,7 +9776,6 @@ mod tests {
             briefing.push_str(&format!("\n- item {i} [T-{i}](ticket:T-{i})"));
         }
         let mut app = briefing_app(&briefing);
-        app.briefing_scroll = 5;
         app.feed_pinned_scroll = 5;
         for surface in PinnedSurface::ALL {
             let area = Rect::new(0, 0, 22, 8);
@@ -10032,8 +9794,7 @@ mod tests {
 
     fn feeds_general_app(briefing: &str) -> App {
         let mut app = briefing_app(briefing);
-        app.channels_open = true;
-        app.channels_focus = ChannelsFocus::View;
+        app.dashboard_focus = DashboardFocus::Channel;
         app.selected_feed = FeedLoadTarget::Channel("general".to_string());
         app.loaded_channel_id = Some("general".to_string());
         app.loaded_channel_pinned_summary = Some(briefing.to_string());
@@ -10140,9 +9901,10 @@ mod tests {
         }];
 
         let mut dash = App::new(None);
-        dash.director_messages = vec![msg.clone()];
+        dash.loaded_channel_id = Some("general".into());
+        dash.loaded_channel_messages = vec![msg.clone()];
         let (buf, hits, _) = render_with_hits(&dash, 120, 30);
-        let texts = link_texts(&buf, &hits, &LinkOwner::Dashboard);
+        let texts = link_texts(&buf, &hits, &LinkOwner::Channel("general".into()));
         assert!(texts.contains(&pairs(&[("T-42", "T-42")])[0]), "{texts:?}");
         assert!(
             texts
@@ -10159,7 +9921,7 @@ mod tests {
         assert_eq!(joined, "wrapped long ticket label");
 
         let mut feeds = two_channel_feeds_app();
-        feeds.channels_focus = ChannelsFocus::View;
+        feeds.dashboard_focus = DashboardFocus::Channel;
         feeds.loaded_channel_id = Some("a".to_string());
         let mut chan_msg = msg.clone();
         chan_msg.channel_id = "a".to_string();
@@ -10266,23 +10028,24 @@ mod tests {
     #[test]
     fn scroll_below_indicator_shows_cyan_arrow_and_muted_line_count_when_scrolled_up() {
         let mut app = App::new(None);
-        app.director_messages = (0..25)
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_messages = (0..25)
             .map(|i| make_message(&format!("message number {i}")))
             .collect();
 
         // Following bottom: no scroll indicator on composer divider.
-        app.director_chat_follow_bottom = true;
+        app.feed_follow_bottom = true;
         let (buf_bottom, hits, _) = render_with_hits(&app, 110, 32);
         let txt_bottom = buffer_to_string(&buf_bottom);
         assert!(
             !txt_bottom.contains("↓ "),
             "unexpected scroll indicator at bottom:\n{txt_bottom}"
         );
-        assert!(hits.director_chat_max_scroll > 5);
+        assert!(hits.modal_view_max_scroll > 5);
 
         // Scrolled up by 1 line: singular `↓ 1 line`, cyan arrow, muted dark-gray text.
-        app.director_chat_follow_bottom = false;
-        app.director_chat_scroll = hits.director_chat_max_scroll - 1;
+        app.feed_follow_bottom = false;
+        app.feed_scroll = hits.modal_view_max_scroll - 1;
         let (buf_one, _, _) = render_with_hits(&app, 110, 32);
         let pos_one = find_substring_pos(&buf_one, "↓ 1 line").expect("singular indicator");
         assert_eq!(
@@ -10295,7 +10058,7 @@ mod tests {
         );
 
         // Scrolled up by 7 lines: plural `↓ 7 lines` and preserves left `draft` tag on divider.
-        app.director_chat_scroll = hits.director_chat_max_scroll - 7;
+        app.feed_scroll = hits.modal_view_max_scroll - 7;
         app.draft_for_mut("general").insert_str("unsent");
         let (buf_many, _, _) = render_with_hits(&app, 110, 32);
         let pos_many = find_substring_pos(&buf_many, "↓ 7 lines").expect("plural indicator");
@@ -10362,7 +10125,7 @@ mod tests {
                 &hits,
             );
         }
-        assert_eq!(app.active_tab(), ScreenTab::Channels);
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
         assert_eq!(app.selected_feed, FeedLoadTarget::Channel(ch_id.clone()));
 
         // 2. Channels `#t-42-auth` header renders `ticket: T-42` / `T-42` and links back to Tickets.
@@ -10433,7 +10196,7 @@ mod tests {
         }];
         app.tickets = vec![mk_ticket("T-42", "Auth flow")];
         app.open_channel_link(&ch_id);
-        assert_eq!(app.active_tab(), ScreenTab::Channels);
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
         app.loaded_channel_id = Some(ch_id.clone());
         app.loaded_channel_build = Some(build);
 

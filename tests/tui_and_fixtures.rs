@@ -434,7 +434,7 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
 
     // Agent feed for the live coder turn (first AGENTS entry after 18 channels and the
     // `@director` DM).
-    let agent_keys = format!("f{}", ",j".repeat(19));
+    let agent_keys = format!("Tab{}", ",j".repeat(19));
     let agent = assert_identical(Some(&agent_keys));
     assert!(
         agent.contains("@coder:t-102-streaming-log-tailer [RUNNING · 05:30"),
@@ -442,10 +442,6 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     );
     assert!(
         agent.contains("runner: agy · model: gemini-2.5-pro"),
-        "{agent}"
-    );
-    assert!(
-        agent.contains("● @director                00:00"),
         "{agent}"
     );
     // Parsed stream: coalesced `text_delta` frames, a compact edit, a failed command, and
@@ -464,7 +460,7 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
 
     // The next AGENTS entry is the `claude` `stream-json` coder: `tool_result`s recover their
     // tool names from the calls.
-    let claude_keys = format!("f{}", ",j".repeat(20));
+    let claude_keys = format!("Tab{}", ",j".repeat(20));
     let claude = assert_identical(Some(&claude_keys));
     assert!(
         claude.contains("@coder:t-109-worktree-gc-sweep [RUNNING · 04:50"),
@@ -569,7 +565,7 @@ fn fixture_ctrl_r_receipt_toggle_and_per_channel_draft_survive_switches() {
             "--fixture",
             "--no-sim",
             "--dump-frame",
-            "160x50",
+            "160x64",
             "--keys",
             keys,
         ];
@@ -587,7 +583,7 @@ fn fixture_ctrl_r_receipt_toggle_and_per_channel_draft_survive_switches() {
 
     // `#t-104-sqlite-wal-checkpoint` (the showcase's ready receipt) is the 9th channel
     // (after the repo channels and `#user-feedback`).
-    let to_t104 = format!("f{}", ",j".repeat(8));
+    let to_t104 = format!("Tab{}", ",j".repeat(8));
     let typed = dump(&format!("{to_t104},i,x,y"));
     assert!(
         typed.contains("┌ #t-104-sqlite-wal-checkpoint ─"),
@@ -608,14 +604,14 @@ fn fixture_ctrl_r_receipt_toggle_and_per_channel_draft_survive_switches() {
     assert!(!receipt.contains("> xy"), "{receipt}");
     assert!(!receipt.contains("xyr"), "{receipt}");
 
-    // 2. Ctrl+R back, Tab to the sidebar, leave the channel: the next one has no draft.
-    let other = dump(&format!("{to_t104},i,x,y,ctrl+r,ctrl+r,Tab,j"));
+    // 2. Ctrl+R back, Shift+Tab to the sidebar, leave the channel: the next one has no draft.
+    let other = dump(&format!("{to_t104},i,x,y,ctrl+r,ctrl+r,BackTab,j"));
     assert!(other.contains("┌ #t-105-observability-v2 ─"), "{other}");
     assert!(!other.contains("> xy"), "{other}");
     assert!(!other.contains("├─ draft ─"), "{other}");
 
     // ...and coming back restores the draft, tagged while the sidebar keeps focus.
-    let back = dump(&format!("{to_t104},i,x,y,ctrl+r,ctrl+r,Tab,j,k"));
+    let back = dump(&format!("{to_t104},i,x,y,ctrl+r,ctrl+r,BackTab,j,k"));
     assert!(back.contains("┌ #t-104-sqlite-wal-checkpoint ─"), "{back}");
     assert!(!back.contains("[Verify Receipt]"), "{back}");
     assert!(back.contains("├─ draft ─"), "{back}");
@@ -670,7 +666,7 @@ fn dump_frame_against_real_initialized_board_renders_and_stays_read_only() {
     let out = build_isolated_ab_command_from_env(
         &canonical,
         // The Channels tab, then the build's channel after the four repo channels.
-        &["ui", "--dump-frame", "110x32", "--keys", "3,j,j,j,j"],
+        &["ui", "--dump-frame", "110x32", "--keys", "Tab,j,j,j,j"],
         std::env::vars_os(),
         &[("AB_REPO_ROOT", canonical.as_os_str())],
     )

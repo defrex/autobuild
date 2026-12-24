@@ -125,8 +125,6 @@ pub fn number_blocks(meta: &mut [RowMeta]) {
 /// survives a switch to other content.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SelectPane {
-    DashboardPinned,
-    DashboardChat,
     TicketMeta(String),
     TicketBody(String),
     FeedView(FeedViewKind),
@@ -575,7 +573,7 @@ mod tests {
         set_block(&mut meta[1..], BlockKey::Msg(2).id());
         number_blocks(&mut meta);
         let hit = SelectableHit {
-            pane: SelectPane::DashboardChat,
+            pane: SelectPane::FeedView(FeedViewKind::Channel("general".into())),
             pane_rect: Rect::new(0, 0, 10, 3),
             text_rect: Rect::new(0, 0, 10, 3),
             scroll_top: 0,
@@ -605,7 +603,7 @@ mod tests {
         set_block(&mut meta, BlockKey::Whole.id());
         number_blocks(&mut meta);
         let hit = SelectableHit {
-            pane: SelectPane::DashboardChat,
+            pane: SelectPane::FeedView(FeedViewKind::Channel("general".into())),
             pane_rect: Rect::new(0, 0, 10, 2),
             text_rect: Rect::new(0, 0, 10, 2),
             scroll_top: 0,

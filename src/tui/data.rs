@@ -86,11 +86,7 @@ pub struct TuiDataSnapshot {
     /// Every chat agent `peer -> (runner, model)`, archived or not (ADR 027).
     pub chat_agents: BTreeMap<String, (String, Option<String>)>,
 
-    // Always-available Director Briefing & `#general` conversation for Build mode
-    pub director_briefing: Option<String>,
-    pub director_messages: Vec<Message>,
-    pub director_active: bool,
-    pub general_reply_state: ChannelReplyState,
+    /// When the Director last posted or worked, for `#general`'s `Pinned · HH:MM` header.
     pub director_last_seen_at: Option<String>,
     /// Active runner overrides (ADR 009) and the Director fallback hold, shown in the Briefing.
     pub runner_overrides: Vec<RunnerOverride>,
@@ -458,24 +454,10 @@ impl TuiDataLoader {
             }
         }
 
-        let director_briefing = channels
-            .iter()
-            .find(|c| c.id == "general")
-            .and_then(|c| c.pinned_summary.clone());
-        let director_messages =
-            board.read_recent_messages(Some("general"), None, MAX_CHANNEL_MESSAGES)?;
-        let director_active = active_turn_runs.iter().any(|t| t.actor == "director");
         let director_wakes = board.list_active_wakes("director")?;
         // Board-backed lookup so the derivation stays correct beyond the display window.
         let latest_director_msg_id =
             board.latest_message_id_by_author_since("general", "director", 0)?;
-        let general_reply_state = compute_channel_reply_state(
-            "general",
-            "director",
-            &director_wakes,
-            &active_turn_runs,
-            latest_director_msg_id,
-        );
         // Board-backed too: the Director's last post may be older than the display window.
         let latest_director_msg_at = latest_director_msg_id
             .map(|id| board.get_message(id))
@@ -501,11 +483,8 @@ impl TuiDataLoader {
                     if let Some(ch) = channels.iter().find(|c| c.id == *cid) {
                         loaded_channel_id = Some(ch.id.clone());
                         loaded_channel_pinned_summary = ch.pinned_summary.clone();
-                        loaded_channel_messages = if ch.id == "general" {
-                            director_messages.clone()
-                        } else {
-                            board.read_recent_messages(Some(&ch.id), None, MAX_CHANNEL_MESSAGES)?
-                        };
+                        loaded_channel_messages =
+                            board.read_recent_messages(Some(&ch.id), None, MAX_CHANNEL_MESSAGES)?;
                         // ADR 028: a build channel resolves to its build through the stored
                         // link; builds past the finished cap are looked up directly.
                         let resolved_build = match (ch.kind.as_str(), ch.build_id.as_deref()) {
@@ -516,7 +495,13 @@ impl TuiDataLoader {
                             _ => None,
                         };
                         loaded_channel_reply_state = if ch.id == "general" {
-                            general_reply_state
+                            compute_channel_reply_state(
+                                "general",
+                                "director",
+                                &director_wakes,
+                                &active_turn_runs,
+                                latest_director_msg_id,
+                            )
                         } else if let Some(r) = reply_responder_for_channel(
                             &ch.id,
                             ch.peer.as_deref(),
@@ -597,10 +582,6 @@ impl TuiDataLoader {
             tickets,
             channels,
             active_turn_runs,
-            director_briefing,
-            director_messages,
-            director_active,
-            general_reply_state,
             director_last_seen_at,
             runner_overrides,
             build_runner_overrides,
@@ -2756,7 +2737,10 @@ mod tests {
         // Unrelated channels stay quiet.
         let snap = load(&mut loader, "intake");
         assert_eq!(snap.loaded_channel_reply_state, ChannelReplyState::Idle);
-        assert_eq!(snap.general_reply_state, ChannelReplyState::Idle);
+        assert_eq!(
+            load(&mut loader, "general").loaded_channel_reply_state,
+            ChannelReplyState::Idle
+        );
 
         let turn = board
             .start_turn_run(None, &lead, Some(&build.id), "codex", None, None)
@@ -2789,7 +2773,10 @@ mod tests {
         mark_wakes_running(&board, "director", &dir_turn.id);
         let snap = load(&mut loader, "intake");
         assert_eq!(snap.loaded_channel_reply_state, ChannelReplyState::Replying);
-        assert_eq!(snap.general_reply_state, ChannelReplyState::Idle);
+        assert_eq!(
+            load(&mut loader, "general").loaded_channel_reply_state,
+            ChannelReplyState::Idle
+        );
         assert_eq!(
             load(&mut loader, &build_ch).loaded_channel_reply_state,
             ChannelReplyState::Idle
@@ -2845,10 +2832,6 @@ mod tests {
                 assert!(!msgs.iter().any(|m| m.body == body), "{ch}: {body}");
             }
             assert_eq!(msgs[0].body, "filler 7", "{ch}");
-            if ch == "general" {
-                let ids = |v: &[Message]| v.iter().map(|m| m.id).collect::<Vec<_>>();
-                assert_eq!(ids(&snap.director_messages), ids(msgs));
-            }
             assert_eq!(
                 snap.loaded_channel_reply_state,
                 ChannelReplyState::Idle,
@@ -2901,12 +2884,11 @@ mod tests {
                 ChannelReplyState::Idle,
                 "{ch}"
             );
-            assert_eq!(snap.general_reply_state, ChannelReplyState::Idle, "{ch}");
             if ch == "general" {
                 // Last-seen time is board-backed too, not derived from the display window.
                 assert!(
                     !snap
-                        .director_messages
+                        .loaded_channel_messages
                         .iter()
                         .any(|m| m.author == "director")
                 );

@@ -558,7 +558,7 @@ fn modal_keys_focus_scroll_close_and_inert_keys() {
 fn u_opens_from_non_composer_surfaces_and_types_in_composers() {
     // Builds pane (the default focus).
     let mut app = available_app();
-    assert_eq!(app.focus, FocusPane::Builds);
+    assert_eq!(app.dashboard_focus, crate::tui::app::DashboardFocus::Agents);
     key(&mut app, "u");
     assert!(app.update_modal.is_some(), "Builds");
 
@@ -577,13 +577,13 @@ fn u_opens_from_non_composer_surfaces_and_types_in_composers() {
     key(&mut app, "u");
     assert!(app.update_modal.is_some(), "Tickets");
 
-    // Channels sidebar.
+    // Channel list.
     let mut app = available_app();
-    key(&mut app, "3");
-    assert_eq!(app.active_tab(), ScreenTab::Channels);
+    key(&mut app, "Tab");
+    assert_eq!(app.active_tab(), ScreenTab::Dashboard);
     assert!(!app.is_feed_channel_composer_active());
     key(&mut app, "u");
-    assert!(app.update_modal.is_some(), "Channels sidebar");
+    assert!(app.update_modal.is_some(), "channel list");
 
     // Dashboard composer types `u`.
     let mut app = available_app();
@@ -592,11 +592,10 @@ fn u_opens_from_non_composer_surfaces_and_types_in_composers() {
     assert!(app.update_modal.is_none());
     assert_eq!(app.draft_for("general").text(), "u");
 
-    // Channels-tab channel composer types `u`.
+    // A non-`#general` channel composer types `u`.
     let mut app = available_app();
-    key(&mut app, "3");
     app.selected_feed = FeedLoadTarget::Channel("general".into());
-    app.channels_focus = crate::tui::app::ChannelsFocus::View;
+    app.dashboard_focus = crate::tui::app::DashboardFocus::Channel;
     assert!(app.is_feed_channel_composer_active());
     key(&mut app, "u");
     assert!(app.update_modal.is_none());
@@ -1043,7 +1042,7 @@ fn upgrading_badge_click_navigates_to_build_feed_or_issue() {
     app.channels.push(build_channel("build-up", "bld_up"));
     let (hits, _) = render(&mut app, 120, 20);
     click_rect(&mut app, hits.update_badge.unwrap(), &hits);
-    assert_eq!(app.active_tab(), ScreenTab::Channels);
+    assert_eq!(app.active_tab(), ScreenTab::Dashboard);
     assert_eq!(
         app.selected_feed,
         FeedLoadTarget::Channel("build-up".into())
@@ -1167,7 +1166,7 @@ fn header_badge_omitted_when_tabs_need_the_room() {
 
 #[test]
 fn badge_width_threshold_tracks_version_length() {
-    let tabs = "   Dashboard   Tickets   Channels";
+    let tabs = "   Dashboard   Tickets";
     // Short release, a 12-char prerelease (the former 81-column boundary), and longer ones.
     for v in [
         "2.0.1",
@@ -1182,7 +1181,7 @@ fn badge_width_threshold_tracks_version_length() {
         let w = ratatui::text::Span::raw(format!("{} [FIXTURE: update]", title())).width()
             + ratatui::text::Span::raw("  ").width()
             + ratatui::text::Span::raw(format!("↑ {v}")).width()
-            + ratatui::text::Span::raw(" Dashboard   Tickets   Channels ").width()
+            + ratatui::text::Span::raw(" Dashboard   Tickets ").width()
             + 2;
         let w = u16::try_from(w).unwrap();
 
@@ -1243,8 +1242,8 @@ fn header_title_is_bold_white_and_version_is_muted() {
 fn prerelease_version_renders_intact_and_drives_badge_and_fallback() {
     let v = "2.0.1-alpha.3";
     let title = format!("Autobuild {v}");
-    let tabs = "   Dashboard   Tickets   Channels";
-    let tabs_w = cells(" Dashboard   Tickets   Channels ") + 2;
+    let tabs = "   Dashboard   Tickets";
+    let tabs_w = cells(" Dashboard   Tickets ") + 2;
     let header_of = |frame: &str| frame.lines().next().unwrap().trim_end().to_string();
 
     // (a) The full prerelease title, then the badge, then the fixture label.

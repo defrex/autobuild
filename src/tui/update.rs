@@ -19,7 +19,7 @@ use crate::board::restart::{RestartMode, RestartRequest, SupervisorRuntime};
 use crate::board::{Build, Ticket};
 use crate::updates::{AvailableUpdate, RUNNING_VERSION, Version};
 
-use super::app::{App, AppAction, FocusPane, HitRegions};
+use super::app::{App, AppAction, HitRegions};
 use super::data::TuiChannelSummary;
 
 /// Ticket statuses that count as open for the upgrade-ticket rule.
@@ -387,11 +387,7 @@ impl App {
 
     /// True while a composer captures typed characters (`u` types a `u` there).
     fn composer_capturing_keys(&self) -> bool {
-        (self.focus == FocusPane::DirectorInput
-            && !self.tabs_focused
-            && !self.tickets_open
-            && !self.channels_open)
-            || self.is_feed_channel_composer_active()
+        self.is_feed_channel_composer_active()
     }
 
     /// `u` outside composers opens the modal while the badge is `↑ <ver>`. `None` when the key

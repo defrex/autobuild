@@ -3220,7 +3220,7 @@ mod tests {
             assert_eq!(render(&a, keys), render(&b, keys), "keys {keys:?}");
         }
         // 18 channels and the `@director` DM precede the first AGENTS row.
-        let agent_keys = format!("f{}", ",j".repeat(19));
+        let agent_keys = format!("Tab{}", ",j".repeat(19));
         let agent = render(&a, &agent_keys);
         assert!(agent.contains("[RUNNING · 05:30"), "{agent}");
         assert_eq!(agent, render(&b, &agent_keys));
@@ -3236,7 +3236,8 @@ mod tests {
             crate::tui::render_frame_to_string_at(
                 ws.repo_root(),
                 160,
-                50,
+                // Tall enough for the whole `#general` Pinned briefing below the Agents pane.
+                80,
                 &[],
                 Some("showcase"),
                 Some(fixed),
@@ -3423,7 +3424,6 @@ mod tests {
                     "#{} starts with a reply indicator",
                     ch.id
                 );
-                assert_eq!(snap.general_reply_state, ChannelReplyState::Idle);
                 checked += 1;
             }
             assert!(checked > 4, "expected repo + build channels, got {checked}");
@@ -3608,8 +3608,7 @@ mod tests {
             // Isolation: other channels (and Dashboard #general) stay quiet meanwhile.
             assert_eq!(h.state(BUILD_CH), ChannelReplyState::Idle);
             assert_eq!(h.state("merges"), ChannelReplyState::Idle);
-            let snap = h.loader.load_full(None).unwrap();
-            assert_eq!(snap.general_reply_state, ChannelReplyState::Idle);
+            assert_eq!(h.state("general"), ChannelReplyState::Idle);
 
             h.sim.step(&mut h.board, 2).unwrap();
             assert_eq!(h.state("intake"), ChannelReplyState::Replying);

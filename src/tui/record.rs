@@ -588,7 +588,7 @@ mod tests {
     fn recording_is_deterministic_and_typed_messages_get_scripted_replies() {
         let script = r##"{"size":"100x30","fps":10,"duration":6,"speed":10,"sim_every":0.5,
             "steps":[
-              {"at":0.2,"keys":"Tab"},
+              {"at":0.2,"keys":"i"},
               {"at":0.3,"type":"Ship it"},
               {"at":0.1,"reply":{"channel":"general","body":"On it, routing to T-7."}},
               {"at":1.5,"keys":"Enter"},
