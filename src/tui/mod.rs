@@ -943,6 +943,10 @@ mod update_frame_tests;
 mod dm_tests;
 
 #[cfg(test)]
+#[path = "dashboard_tests.rs"]
+mod dashboard_tests;
+
+#[cfg(test)]
 #[path = "narrow_layout_tests.rs"]
 mod narrow_layout_tests;
 
