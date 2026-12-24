@@ -1,6 +1,6 @@
 //! Board snapshot loader, per-agent live transcript tailer, and Director messaging for the TUI.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -71,6 +71,11 @@ pub struct TuiDataSnapshot {
     pub build_turn_runs: BTreeMap<String, Vec<TurnRun>>,
     /// Build IDs that currently have a queued specialist job or pending wake waiting for a turn slot.
     pub queued_build_ids: HashSet<String>,
+    /// Chronological non-build turns per channel id for the Agents pane's channel rows
+    /// (ADR 029; see [`attribute_channel_turns`]).
+    pub channel_turns: BTreeMap<String, Vec<TurnRun>>,
+    /// Non-build channels with a pending non-Lead wake (`QUEUED` on the Agents pane).
+    pub queued_channels: BTreeSet<String>,
     pub tickets: Vec<Ticket>,
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
@@ -81,11 +86,7 @@ pub struct TuiDataSnapshot {
     /// Every chat agent `peer -> (runner, model)`, archived or not (ADR 027).
     pub chat_agents: BTreeMap<String, (String, Option<String>)>,
 
-    // Always-available Director Briefing & `#general` conversation for Build mode
-    pub director_briefing: Option<String>,
-    pub director_messages: Vec<Message>,
-    pub director_active: bool,
-    pub general_reply_state: ChannelReplyState,
+    /// When the Director last posted or worked, for `#general`'s `Pinned · HH:MM` header.
     pub director_last_seen_at: Option<String>,
     /// Active runner overrides (ADR 009) and the Director fallback hold, shown in the Briefing.
     pub runner_overrides: Vec<RunnerOverride>,
@@ -277,17 +278,9 @@ impl TuiDataLoader {
         true
     }
 
-    /// Posts a message as `user` to `#general` (automatically waking `director`), first
+    /// Posts a message as `user` to `channel_id` (a `#general` post wakes `director`), first
     /// persisting any pending images under `.autobuild/artifacts/attachments/`. Images are only
     /// written on send; if the post fails, the files written for it are removed.
-    pub fn post_director_message(
-        &self,
-        body: &str,
-        pending: &[PendingAttachment],
-    ) -> Result<Message> {
-        self.post_channel_message("general", body, pending)
-    }
-
     pub fn post_channel_message(
         &self,
         channel_id: &str,
@@ -360,6 +353,8 @@ impl TuiDataLoader {
 
         // Single query for all recent turn_runs across builds, grouped and ordered chronologically.
         let recent_turns = board.list_turn_runs(None, MAX_GANTT_TURN_RUNS)?;
+        // Channel rows share the Gantt's turn horizon: the oldest of the recent turns.
+        let channel_turns_since = recent_turns.last().map(|t| t.started_at.clone());
         let mut latest_director_turn_at: Option<String> = None;
         let mut build_turn_runs: BTreeMap<String, Vec<TurnRun>> = BTreeMap::new();
         for turn in recent_turns.into_iter().rev() {
@@ -403,6 +398,16 @@ impl TuiDataLoader {
             .into_iter()
             .map(|a| (a.peer, (a.runner, a.model)))
             .collect();
+
+        let channel_turns = match channel_turns_since.as_deref() {
+            Some(since) => attribute_channel_turns(
+                board.list_channel_turns(since, MAX_GANTT_TURN_RUNS)?,
+                &channels,
+                &self.channel_config,
+            ),
+            None => BTreeMap::new(),
+        };
+        let queued_channels = board.list_queued_channels()?;
 
         let active_turn_runs = board.list_active_turn_runs()?;
         let pending_wakes = board.list_pending_wakes(None)?;
@@ -449,24 +454,10 @@ impl TuiDataLoader {
             }
         }
 
-        let director_briefing = channels
-            .iter()
-            .find(|c| c.id == "general")
-            .and_then(|c| c.pinned_summary.clone());
-        let director_messages =
-            board.read_recent_messages(Some("general"), None, MAX_CHANNEL_MESSAGES)?;
-        let director_active = active_turn_runs.iter().any(|t| t.actor == "director");
         let director_wakes = board.list_active_wakes("director")?;
         // Board-backed lookup so the derivation stays correct beyond the display window.
         let latest_director_msg_id =
             board.latest_message_id_by_author_since("general", "director", 0)?;
-        let general_reply_state = compute_channel_reply_state(
-            "general",
-            "director",
-            &director_wakes,
-            &active_turn_runs,
-            latest_director_msg_id,
-        );
         // Board-backed too: the Director's last post may be older than the display window.
         let latest_director_msg_at = latest_director_msg_id
             .map(|id| board.get_message(id))
@@ -492,11 +483,8 @@ impl TuiDataLoader {
                     if let Some(ch) = channels.iter().find(|c| c.id == *cid) {
                         loaded_channel_id = Some(ch.id.clone());
                         loaded_channel_pinned_summary = ch.pinned_summary.clone();
-                        loaded_channel_messages = if ch.id == "general" {
-                            director_messages.clone()
-                        } else {
-                            board.read_recent_messages(Some(&ch.id), None, MAX_CHANNEL_MESSAGES)?
-                        };
+                        loaded_channel_messages =
+                            board.read_recent_messages(Some(&ch.id), None, MAX_CHANNEL_MESSAGES)?;
                         // ADR 028: a build channel resolves to its build through the stored
                         // link; builds past the finished cap are looked up directly.
                         let resolved_build = match (ch.kind.as_str(), ch.build_id.as_deref()) {
@@ -507,7 +495,13 @@ impl TuiDataLoader {
                             _ => None,
                         };
                         loaded_channel_reply_state = if ch.id == "general" {
-                            general_reply_state
+                            compute_channel_reply_state(
+                                "general",
+                                "director",
+                                &director_wakes,
+                                &active_turn_runs,
+                                latest_director_msg_id,
+                            )
                         } else if let Some(r) = reply_responder_for_channel(
                             &ch.id,
                             ch.peer.as_deref(),
@@ -583,13 +577,11 @@ impl TuiDataLoader {
             builds,
             build_turn_runs,
             queued_build_ids,
+            channel_turns,
+            queued_channels,
             tickets,
             channels,
             active_turn_runs,
-            director_briefing,
-            director_messages,
-            director_active,
-            general_reply_state,
             director_last_seen_at,
             runner_overrides,
             build_runner_overrides,
@@ -988,6 +980,51 @@ pub(crate) fn reply_responder_for_channel(
         });
     }
     None
+}
+
+/// Attributes non-build turns to channels for the Agents pane (ADR 029). A turn belongs to every
+/// channel of the wakes it claimed. A turn that claimed none falls back to its agent's home:
+/// `#general` for the Director (not its chat), else every channel whose *active* responder
+/// (`configured` = [`active_channel_config`]) is the actor, else the chat whose peer is the
+/// actor. Anything else is dropped. Unknown or archived channel ids are kept; the renderer only
+/// draws rows for channels it lists.
+pub(crate) fn attribute_channel_turns(
+    turns: Vec<crate::board::ChannelTurn>,
+    channels: &[TuiChannelSummary],
+    configured: &BTreeMap<String, crate::config::ChannelConfig>,
+) -> BTreeMap<String, Vec<TurnRun>> {
+    let mut out: BTreeMap<String, Vec<TurnRun>> = BTreeMap::new();
+    for ct in turns {
+        let homes: Vec<String> = if !ct.claimed_channels.is_empty() {
+            ct.claimed_channels
+        } else if ct.turn.actor == "director" {
+            vec!["general".to_string()]
+        } else {
+            let responder_channels: Vec<String> = configured
+                .iter()
+                .filter(|(_, c)| {
+                    c.enabled && c.responder.as_deref() == Some(ct.turn.actor.as_str())
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !responder_channels.is_empty() {
+                responder_channels
+            } else {
+                channels
+                    .iter()
+                    .filter(|c| c.kind == "dm" && c.peer.as_deref() == Some(ct.turn.actor.as_str()))
+                    .map(|c| c.id.clone())
+                    .collect()
+            }
+        };
+        for home in homes {
+            out.entry(home).or_default().push(ct.turn.clone());
+        }
+    }
+    for turns in out.values_mut() {
+        turns.sort_by(|a, b| a.started_at.cmp(&b.started_at).then(a.id.cmp(&b.id)));
+    }
+    out
 }
 
 /// The id of `build_id`'s build channel among `channels` (ADR 028: matched by the stored link,
@@ -1861,6 +1898,204 @@ mod tests {
         );
     }
 
+    fn ch_turn(id: &str, actor: &str, claimed: &[&str]) -> crate::board::ChannelTurn {
+        crate::board::ChannelTurn {
+            turn: TurnRun {
+                id: id.to_string(),
+                actor: actor.to_string(),
+                runner: "claude".to_string(),
+                started_at: format!("2026-01-01T00:00:{:02}Z", id.len()),
+                ..Default::default()
+            },
+            claimed_channels: claimed.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    fn summary(id: &str, kind: &str, peer: Option<&str>) -> TuiChannelSummary {
+        TuiChannelSummary {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            build_id: None,
+            pinned_summary: None,
+            peer: peer.map(str::to_string),
+            archived_at: None,
+        }
+    }
+
+    fn attribution_fixture() -> (
+        Vec<TuiChannelSummary>,
+        BTreeMap<String, crate::config::ChannelConfig>,
+    ) {
+        let channels = vec![
+            summary("general", "repo", None),
+            summary("intake", "repo", None),
+            summary("user-feedback", "custom", None),
+            summary("dm-director", "dm", Some("director")),
+            summary("dm-claude-1", "dm", Some("claude-1")),
+        ];
+        let mut config = BTreeMap::new();
+        config.insert(
+            "user-feedback".to_string(),
+            crate::config::ChannelConfig {
+                responder: Some("feedback".to_string()),
+                ..Default::default()
+            },
+        );
+        config.insert(
+            "director-room".to_string(),
+            crate::config::ChannelConfig {
+                responder: Some("director".to_string()),
+                ..Default::default()
+            },
+        );
+        (channels, config)
+    }
+
+    fn attributed_ids(map: &BTreeMap<String, Vec<TurnRun>>) -> BTreeMap<&str, Vec<&str>> {
+        map.iter()
+            .map(|(k, v)| (k.as_str(), v.iter().map(|t| t.id.as_str()).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn attribute_channel_turns_falls_back_to_general_for_the_director() {
+        let (channels, config) = attribution_fixture();
+        let map = attribute_channel_turns(vec![ch_turn("d", "director", &[])], &channels, &config);
+        // Not the Director's chat, and not a custom channel it responds to.
+        assert_eq!(
+            attributed_ids(&map),
+            BTreeMap::from([("general", vec!["d"])])
+        );
+    }
+
+    #[test]
+    fn attribute_channel_turns_falls_back_to_responder_channels_for_a_reactive_role() {
+        let (channels, config) = attribution_fixture();
+        let map = attribute_channel_turns(vec![ch_turn("f", "feedback", &[])], &channels, &config);
+        assert_eq!(
+            attributed_ids(&map),
+            BTreeMap::from([("user-feedback", vec!["f"])])
+        );
+    }
+
+    #[test]
+    fn attribute_channel_turns_falls_back_to_the_chat_for_a_chat_agent() {
+        let (channels, config) = attribution_fixture();
+        let map = attribute_channel_turns(
+            vec![
+                ch_turn("c", "claude-1", &[]),
+                ch_turn("nobody", "ghost", &[]),
+            ],
+            &channels,
+            &config,
+        );
+        assert_eq!(
+            attributed_ids(&map),
+            BTreeMap::from([("dm-claude-1", vec!["c"])]),
+            "a turn with no home is dropped"
+        );
+    }
+
+    #[test]
+    fn attribute_channel_turns_claimed_channels_beat_the_fallback() {
+        let (channels, config) = attribution_fixture();
+        let map = attribute_channel_turns(
+            vec![
+                ch_turn("d", "director", &["intake"]),
+                ch_turn("dm", "director", &["dm-director"]),
+            ],
+            &channels,
+            &config,
+        );
+        assert_eq!(
+            attributed_ids(&map),
+            BTreeMap::from([("dm-director", vec!["dm"]), ("intake", vec!["d"])])
+        );
+    }
+
+    #[test]
+    fn attribute_channel_turns_multi_channel_turn_appears_on_each() {
+        let (channels, config) = attribution_fixture();
+        let map = attribute_channel_turns(
+            vec![
+                ch_turn("a", "director", &["general", "merges"]),
+                ch_turn("bb", "director", &["general"]),
+            ],
+            &channels,
+            &config,
+        );
+        assert_eq!(
+            attributed_ids(&map),
+            BTreeMap::from([("general", vec!["a", "bb"]), ("merges", vec!["a"])])
+        );
+    }
+
+    #[test]
+    fn load_full_populates_channel_turns_and_queued_channels() {
+        let (dir, mut board) = setup_board();
+        let build = board
+            .create_build("demo", None, "main", "ab/demo", "/tmp/d", None, 25)
+            .unwrap();
+        board
+            .start_turn_run(
+                Some("trn_build"),
+                "lead:demo",
+                Some(&build.id),
+                "claude",
+                None,
+                None,
+            )
+            .unwrap();
+        board
+            .start_turn_run(Some("trn_dir"), "director", None, "claude", None, None)
+            .unwrap();
+        let w = board
+            .enqueue_wake("director", "user_message", Some("intake"), None)
+            .unwrap();
+        board
+            .conn()
+            .execute(
+                "UPDATE wakes SET status = 'done', claimed_by_turn_id = 'trn_dir' WHERE id = ?1",
+                rusqlite::params![w.id],
+            )
+            .unwrap();
+        board
+            .start_turn_run(
+                Some("trn_unclaimed"),
+                "director",
+                None,
+                "claude",
+                None,
+                None,
+            )
+            .unwrap();
+        board
+            .enqueue_wake("director", "user_message", Some("merges"), None)
+            .unwrap();
+        board
+            .enqueue_wake("lead:demo", "user_message", Some("general"), None)
+            .unwrap();
+        drop(board);
+
+        let snap = TuiDataLoader::new(dir.path().to_path_buf())
+            .load_full(None)
+            .unwrap();
+        assert_eq!(
+            attributed_ids(&snap.channel_turns),
+            BTreeMap::from([
+                ("general", vec!["trn_unclaimed"]),
+                ("intake", vec!["trn_dir"])
+            ])
+        );
+        assert_eq!(
+            snap.queued_channels
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["merges"]
+        );
+    }
+
     #[test]
     fn receipt_log_handles_missing_traversal_directory_and_truncation() {
         let (dir, _board) = setup_board();
@@ -1956,13 +2191,13 @@ mod tests {
     }
 
     #[test]
-    fn post_director_message_persists_images_and_attaches_refs() {
+    fn post_channel_message_persists_images_and_attaches_refs() {
         let (dir, board) = setup_board();
         drop(board);
         let loader = TuiDataLoader::new(dir.path().to_path_buf());
         let img = pending_png(3);
         let msg = loader
-            .post_director_message("  look at this  ", std::slice::from_ref(&img))
+            .post_channel_message("general", "  look at this  ", std::slice::from_ref(&img))
             .unwrap();
         assert_eq!(msg.body, "look at this");
         assert_eq!(msg.attachments.len(), 1);
@@ -1977,16 +2212,38 @@ mod tests {
         assert_eq!(fs::read(&resolved).unwrap(), img.bytes);
 
         // Image-only posts work; empty posts without images bail.
-        let only = loader.post_director_message("", &[pending_png(4)]).unwrap();
+        let only = loader
+            .post_channel_message("general", "", &[pending_png(4)])
+            .unwrap();
         assert_eq!(only.body, "");
         assert_eq!(only.attachments.len(), 1);
-        assert!(loader.post_director_message("   ", &[]).is_err());
+        assert!(loader.post_channel_message("general", "   ", &[]).is_err());
 
         let svc = Service::for_repo(dir.path().to_path_buf(), "user".to_string(), None).unwrap();
         let read = svc.msg_read("general", None, None, 50).unwrap();
         assert_eq!(read.len(), 2);
         assert_eq!(read[0].attachments.len(), 1);
         assert_eq!(attachment_files(dir.path()).len(), 2);
+    }
+
+    /// `#general` posts go through the one channel send path: authored by `user`, waking the
+    /// Director like any other channel post (ADR 029).
+    #[test]
+    fn general_post_is_authored_by_user_and_wakes_the_director() {
+        let (dir, board) = setup_board();
+        drop(board);
+        let loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let msg = loader.post_channel_message("general", "hi", &[]).unwrap();
+        assert_eq!(msg.channel_id, "general");
+        assert_eq!(msg.author, "user");
+        let board = Board::open(&crate::config::board_db_path(dir.path())).unwrap();
+        let wakes = board.list_pending_wakes(Some("director")).unwrap();
+        assert!(
+            wakes
+                .iter()
+                .any(|w| w.channel_id.as_deref() == Some("general") && w.message_id == Some(msg.id)),
+            "{wakes:?}"
+        );
     }
 
     #[test]
@@ -1999,7 +2256,7 @@ mod tests {
         let loader = TuiDataLoader::new(dir.path().to_path_buf());
         assert!(
             loader
-                .post_director_message("hi", &[pending_png(1)])
+                .post_channel_message("general", "hi", &[pending_png(1)])
                 .is_err()
         );
         assert!(attachment_files(dir.path()).is_empty(), "no orphaned files");
@@ -2022,7 +2279,7 @@ mod tests {
             }
             let loader = TuiDataLoader::new(dir.path().to_path_buf());
             let err = loader
-                .post_director_message("hi", &[pending_png(1)])
+                .post_channel_message("general", "hi", &[pending_png(1)])
                 .unwrap_err();
             assert!(format!("{err:#}").contains("escapes"), "{case}: {err:#}");
             assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0, "{case}");
@@ -2058,7 +2315,7 @@ mod tests {
         let loader = TuiDataLoader::new(dir.path().to_path_buf());
         attachments::force_next_attachment_name(Some("img_evil.png"));
         let err = loader
-            .post_director_message("hi", &[pending_png(1)])
+            .post_channel_message("general", "hi", &[pending_png(1)])
             .unwrap_err();
         let kind = err
             .chain()
@@ -2073,20 +2330,23 @@ mod tests {
         // Through the app-level dispatch, the same failing post keeps text and attachments.
         let mut app = App::new(None);
         app.handle_key(crate::tui::parse_key_sequence("i").unwrap()[0]);
-        app.composer.insert_str("hi");
-        app.composer.add_attachment(pending_png(1)).unwrap();
-        let AppAction::SendDirectorMessage(draft) =
+        app.draft_for_mut("general").insert_str("hi");
+        app.draft_for_mut("general")
+            .add_attachment(pending_png(1))
+            .unwrap();
+        let AppAction::SendChannelMessage { channel_id, draft } =
             app.handle_key(crate::tui::parse_key_sequence("Enter").unwrap()[0])
         else {
             panic!("expected send");
         };
+        assert_eq!(channel_id, "general");
         attachments::force_next_attachment_name(Some("img_evil.png"));
-        let refresh = crate::tui::dispatch_director_send(&mut app, &draft, |d| {
-            loader.post_director_message(&d.text, &d.attachments)
+        let refresh = crate::tui::dispatch_channel_send(&mut app, &channel_id, &draft, |cid, d| {
+            loader.post_channel_message(cid, &d.text, &d.attachments)
         });
         assert!(!refresh);
-        assert_eq!(app.composer.text(), "hi");
-        assert_eq!(app.composer.attachments().len(), 1);
+        assert_eq!(app.draft_for("general").text(), "hi");
+        assert_eq!(app.draft_for("general").attachments().len(), 1);
         assert!(
             app.status_notice
                 .as_deref()
@@ -2497,7 +2757,10 @@ mod tests {
         // Unrelated channels stay quiet.
         let snap = load(&mut loader, "intake");
         assert_eq!(snap.loaded_channel_reply_state, ChannelReplyState::Idle);
-        assert_eq!(snap.general_reply_state, ChannelReplyState::Idle);
+        assert_eq!(
+            load(&mut loader, "general").loaded_channel_reply_state,
+            ChannelReplyState::Idle
+        );
 
         let turn = board
             .start_turn_run(None, &lead, Some(&build.id), "codex", None, None)
@@ -2530,7 +2793,10 @@ mod tests {
         mark_wakes_running(&board, "director", &dir_turn.id);
         let snap = load(&mut loader, "intake");
         assert_eq!(snap.loaded_channel_reply_state, ChannelReplyState::Replying);
-        assert_eq!(snap.general_reply_state, ChannelReplyState::Idle);
+        assert_eq!(
+            load(&mut loader, "general").loaded_channel_reply_state,
+            ChannelReplyState::Idle
+        );
         assert_eq!(
             load(&mut loader, &build_ch).loaded_channel_reply_state,
             ChannelReplyState::Idle
@@ -2586,10 +2852,6 @@ mod tests {
                 assert!(!msgs.iter().any(|m| m.body == body), "{ch}: {body}");
             }
             assert_eq!(msgs[0].body, "filler 7", "{ch}");
-            if ch == "general" {
-                let ids = |v: &[Message]| v.iter().map(|m| m.id).collect::<Vec<_>>();
-                assert_eq!(ids(&snap.director_messages), ids(msgs));
-            }
             assert_eq!(
                 snap.loaded_channel_reply_state,
                 ChannelReplyState::Idle,
@@ -2642,12 +2904,11 @@ mod tests {
                 ChannelReplyState::Idle,
                 "{ch}"
             );
-            assert_eq!(snap.general_reply_state, ChannelReplyState::Idle, "{ch}");
             if ch == "general" {
                 // Last-seen time is board-backed too, not derived from the display window.
                 assert!(
                     !snap
-                        .director_messages
+                        .loaded_channel_messages
                         .iter()
                         .any(|m| m.author == "director")
                 );

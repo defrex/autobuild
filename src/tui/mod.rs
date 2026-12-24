@@ -42,7 +42,7 @@ use crate::supervisor::{SupervisorLogBuffer, SupervisorLogSink};
 
 use crate::board::Message;
 pub use app::{
-    App, AppAction, BuildStatusInfo, BuildTreeRow, ChannelsFocus, FeedItem, FocusPane, GanttWindow,
+    App, AppAction, BuildStatusInfo, BuildTreeRow, DashboardFocus, FeedItem, GanttWindow,
     HitRegions, ScriptEvent, StatusTone, parse_frame_size, parse_input_script, parse_key_sequence,
 };
 use clipboard::{IngestJob, IngestWorker};
@@ -265,22 +265,10 @@ fn dispatch_event(
                 flags.dm_op = Some(op);
             }
         }
-        AppAction::SendDirectorMessage(draft) => {
-            flags.force_refresh |= dispatch_director_send(app, &draft, |d| {
-                loader.post_director_message(&d.text, &d.attachments)
-            });
-        }
         AppAction::SendChannelMessage { channel_id, draft } => {
-            match loader.post_channel_message(&channel_id, &draft.text, &draft.attachments) {
-                Ok(_) => {
-                    app.last_error = None;
-                    app.finish_channel_send(&channel_id, Ok(draft.attachments.len()));
-                    flags.force_refresh = true;
-                }
-                Err(err) => {
-                    app.finish_channel_send(&channel_id, Err(format!("{err:#}")));
-                }
-            }
+            flags.force_refresh |= dispatch_channel_send(app, &channel_id, &draft, |cid, d| {
+                loader.post_channel_message(cid, &d.text, &d.attachments)
+            });
         }
         AppAction::ReadClipboard { channel_id } => {
             let res = ingest.submit(IngestJob::Clipboard);
@@ -680,21 +668,23 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
     Ok(exit)
 }
 
-/// Posts `draft` exactly once via `post` and applies the result to `app` (the draft is only
-/// cleared on success). Returns true when the Board should be refreshed.
-pub(crate) fn dispatch_director_send(
+/// Posts `draft` to `channel_id` exactly once via `post` and applies the result to `app` (the
+/// channel's draft is only cleared on success). Returns true when the Board should be
+/// refreshed.
+pub(crate) fn dispatch_channel_send(
     app: &mut App,
+    channel_id: &str,
     draft: &DirectorDraft,
-    post: impl FnOnce(&DirectorDraft) -> Result<Message>,
+    post: impl FnOnce(&str, &DirectorDraft) -> Result<Message>,
 ) -> bool {
-    match post(draft) {
+    match post(channel_id, draft) {
         Ok(_) => {
             app.last_error = None;
-            app.finish_director_send(Ok(draft.attachments.len()));
+            app.finish_channel_send(channel_id, Ok(draft.attachments.len()));
             true
         }
         Err(err) => {
-            app.finish_director_send(Err(format!("{err:#}")));
+            app.finish_channel_send(channel_id, Err(format!("{err:#}")));
             false
         }
     }
@@ -779,9 +769,6 @@ fn apply_headless_action(
             let target = app.active_feed_load_target().cloned();
             let snap = loader.load_full(target.as_ref())?;
             app.apply_snapshot(snap);
-        }
-        AppAction::SendDirectorMessage(draft) => {
-            app.finish_director_send(Ok(draft.attachments.len()));
         }
         AppAction::SendChannelMessage { channel_id, draft } => {
             app.finish_channel_send(&channel_id, Ok(draft.attachments.len()));
@@ -956,6 +943,10 @@ mod update_frame_tests;
 mod dm_tests;
 
 #[cfg(test)]
+#[path = "dashboard_tests.rs"]
+mod dashboard_tests;
+
+#[cfg(test)]
 #[path = "narrow_layout_tests.rs"]
 mod narrow_layout_tests;
 
@@ -1000,7 +991,7 @@ mod tests {
         let divider_row = |frame: &str| {
             frame
                 .lines()
-                .position(|l| l.starts_with("├────"))
+                .position(|l| l.contains("├────"))
                 .unwrap_or_else(|| panic!("no composer divider in frame:\n{frame}"))
         };
         let base = render("i,a");
@@ -1085,7 +1076,7 @@ mod tests {
 
         let frame =
             render_frame_to_string(fixture.repo_root(), 160, 60, &[], Some("showcase")).unwrap();
-        let needle = format!("{} Retry budget", ticket.id);
+        let needle = "#t-113-verify-retry-budget".to_string();
         let line = frame
             .lines()
             .find(|l| l.contains(&needle))
@@ -1096,7 +1087,7 @@ mod tests {
         assert!(!line.contains("queue"), "{line}");
 
         // Neighbouring rows still render as before in the same frame.
-        assert!(frame.contains("├─T-4 Incremental transcript"), "{frame}");
+        assert!(frame.contains("├─#t-102-streaming-log-tailer"), "{frame}");
         assert!(frame.contains("╍ blocked ╍"), "{frame}");
     }
 
@@ -1113,16 +1104,16 @@ mod tests {
             render_frame_to_string(fixture.repo_root(), 120, 40, &[], Some("showcase")).unwrap();
         assert!(frame_120.contains(&format!("Autobuild {}", crate::updates::RUNNING_VERSION)));
         assert!(frame_120.contains("[FIXTURE: showcase]"));
-        assert!(frame_120.contains(" Builds "));
-        assert!(!frame_120.contains("Builds ("));
+        assert!(frame_120.contains(" Agents "));
+        assert!(!frame_120.contains("Agents ("));
         assert!(!frame_120.contains("window:"));
         assert!(!frame_120.contains("[*] "));
-        // BUILD column shows `<ticket_id> <title>` rather than raw slugs.
-        assert!(frame_120.contains("◈ T-1 Observability v2"));
+        // CHANNEL column shows each ticket row's channel id (ADR 029).
+        assert!(frame_120.contains("◈ #t-105-observability-v2"));
         assert!(frame_120.contains("COLLECTING"));
         assert!(frame_120.contains("QUEUED"));
-        assert!(frame_120.contains("├─T-4 Incremental transcript"));
-        assert!(!frame_120.contains("t-102-streaming-log-tailer"));
+        assert!(frame_120.contains("├─#t-102-streaming-log-tailer"));
+        assert!(!frame_120.contains("Observability v2 integration"));
         assert!(frame_120.contains("Dashboard"));
         assert!(frame_120.contains("Channels"));
         assert!(frame_120.contains("NEEDS YOUR INPUT"));
@@ -1133,20 +1124,22 @@ mod tests {
         assert!(!frame_120.contains("┌ @director ─"));
         assert!(!frame_120.contains("● working"));
         assert!(!frame_120.contains("last seen"));
-        // Dark-tinted inline phase cards + dashed tails (no legend needed); footer shows `[/]: window` when Builds focused.
+        // Dark-tinted inline phase cards + dashed tails (no legend needed); the footer shows the
+        // zoom keys while the Agents pane is focused.
         assert!(frame_120.contains("▎plan"));
         assert!(frame_120.contains("╍ blocked ╍"));
-        assert!(frame_120.contains("[/]: window"));
+        assert!(frame_120.contains("↑/↓: zoom"));
 
-        // Scripted keys: `j,Tab` changes build selection and focuses `#general` input; `f` opens the Channels tab.
-        let keys = parse_key_sequence("j,Tab").unwrap();
+        // Scripted keys: `j` zooms out and `BackTab` focuses the `#general` composer; `Tab`
+        // focuses the channel list.
+        let keys = parse_key_sequence("j,BackTab").unwrap();
         let frame_80 =
             render_frame_to_string(fixture.repo_root(), 80, 24, &keys, Some("showcase")).unwrap();
         assert!(frame_80.contains("Pinned · "));
         assert!(!frame_80.contains("[*] "));
         assert_ne!(frame_120, frame_80);
 
-        let modal_keys = parse_key_sequence("f").unwrap();
+        let modal_keys = parse_key_sequence("Tab").unwrap();
         let frame_modal =
             render_frame_to_string(fixture.repo_root(), 120, 40, &modal_keys, Some("showcase"))
                 .unwrap();
@@ -1171,40 +1164,145 @@ mod tests {
             render_frame_to_string(fixture.repo_root(), 100, 30, &[], Some("empty")).unwrap();
         assert!(frame.contains(&format!("Autobuild {}", crate::updates::RUNNING_VERSION)));
         assert!(frame.contains("[FIXTURE: empty]"));
-        assert!(frame.contains(" Builds "));
-        assert!(!frame.contains("Builds ("));
+        assert!(frame.contains(" Agents "));
+        assert!(!frame.contains("Agents ("));
         assert!(!frame.contains("[*] "));
-        assert!(frame.contains("(no active builds"));
+        assert!(frame.contains("(no agents running — post in #general below)"));
         assert!(frame.contains("┌ #general ─"));
         assert!(frame.contains("Pinned"));
         assert!(frame.contains("Nothing needs your input"));
         assert!(frame.contains("(no messages)"));
     }
 
+    /// Renders `app` at 120x32 and returns the frame text.
+    fn render_app_text(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal
+            .draw(|frame| {
+                ui::render(frame, app);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf.cell((x, y)).unwrap().symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Opens the showcase `@<actor>` stream (unreachable by keys since ADR 029) at the fixed
+    /// fixture clock and renders a 160x50 frame.
+    fn render_showcase_agent_stream(ws: &FixtureWorkspace, actor: &str) -> String {
+        let mut loader = TuiDataLoader::new(ws.repo_root().to_path_buf());
+        let mut app = App::new(Some("showcase".to_string()));
+        app.set_fixed_now(Some(fixture_fixed_now()));
+        app.apply_snapshot(loader.load_full(app.active_feed_load_target()).unwrap());
+        let turn_id = app
+            .active_turn_runs
+            .iter()
+            .find(|t| t.actor == actor)
+            .unwrap_or_else(|| panic!("no running @{actor}"))
+            .id
+            .clone();
+        assert_eq!(app.open_agent_stream(turn_id), AppAction::SelectionChanged);
+        app.apply_snapshot(loader.load_full(app.active_feed_load_target()).unwrap());
+        let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
+        terminal
+            .draw(|frame| {
+                ui::render(frame, &app);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The live coder streams render at the fixed fixture clock, identically across separately
+    /// built fixtures: `RUNNING · elapsed`, the runner line, and the parsed stream.
     #[test]
-    fn sticky_agent_stays_pinned_after_finishing_until_defocused() {
+    fn showcase_agent_streams_render_parsed_at_the_fixed_clock() {
+        let fixed = fixture_fixed_now();
+        let a = FixtureWorkspace::create_at(FixtureScenario::Showcase, false, fixed).unwrap();
+        let b = FixtureWorkspace::create_at(FixtureScenario::Showcase, false, fixed).unwrap();
+
+        let agent = render_showcase_agent_stream(&a, "coder:t-102-streaming-log-tailer");
+        assert_eq!(
+            agent,
+            render_showcase_agent_stream(&b, "coder:t-102-streaming-log-tailer")
+        );
+        assert!(
+            agent.contains("@coder:t-102-streaming-log-tailer [RUNNING · 05:30"),
+            "agent feed must be open with fixed-clock elapsed:\n{agent}"
+        );
+        assert!(
+            agent.contains("runner: agy · model: gemini-2.5-pro"),
+            "{agent}"
+        );
+        // Parsed stream: coalesced `text_delta` frames, a compact edit, a failed command, and
+        // no per-step usage rows.
+        assert!(agent.contains("✓ Edit  src/tui/data.rs · 12ms"), "{agent}");
+        assert!(
+            !agent.contains("    + const MAX_LIVE_EVENTS: usize = 300;"),
+            "{agent}"
+        );
+        assert!(agent.contains("✗ Run  cargo test tailer · 4.2s"), "{agent}");
+        assert!(
+            agent.contains("Implementing incremental offset reader with partial-line"),
+            "{agent}"
+        );
+        assert!(!agent.contains("[usage]"), "{agent}");
+
+        // The `claude` `stream-json` coder: `tool_result`s recover their tool names from the
+        // calls.
+        let claude = render_showcase_agent_stream(&a, "coder:t-109-worktree-gc-sweep");
+        assert_eq!(
+            claude,
+            render_showcase_agent_stream(&b, "coder:t-109-worktree-gc-sweep")
+        );
+        assert!(
+            claude.contains("@coder:t-109-worktree-gc-sweep [RUNNING · 04:50"),
+            "{claude}"
+        );
+        assert!(
+            claude.contains("runner: claude · model: claude-opus-5-5"),
+            "{claude}"
+        );
+        assert!(claude.contains("✓ Read"), "{claude}");
+        assert!(claude.contains("✗ Bash"), "{claude}");
+        assert!(claude.contains("✓ Edit  src/worktree.rs"), "{claude}");
+        assert!(!claude.contains("error[E0425]"), "{claude}");
+        assert!(!claude.contains("✓ tool"), "{claude}");
+        assert!(!claude.contains("[usage]"), "{claude}");
+    }
+
+    #[test]
+    fn agent_stream_stays_open_after_finishing_until_another_selection() {
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
         let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
         let mut app = App::new(Some("showcase".to_string()));
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
-        // Select the first running agent inside the Channels tab (`@coder:t-102-streaming-log-tailer`).
+        // Open the first running agent's stream (`@coder:t-102-streaming-log-tailer`).
         // 8 build workers + `@director` + the reactive custom role `@feedback`.
         let initial_running = app.active_turn_runs.len();
         assert_eq!(initial_running, 10);
         assert!(app.active_turn_runs.iter().any(|t| t.actor == "feedback"));
         let active_id = app.active_turn_runs[0].id.clone();
-        app.channels_open = true;
-        app.selected_feed = data::FeedLoadTarget::Agent(active_id.clone());
+        let actor = app.active_turn_runs[0].actor.clone();
+        app.open_agent_stream(active_id.clone());
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
-        assert_eq!(app.visible_agents().len(), initial_running);
-        assert!(
-            app.visible_agents()
-                .iter()
-                .any(|(t, running)| t.id == active_id && *running)
-        );
+        assert!(render_app_text(&app).contains(&format!("@{actor} [RUNNING · ")));
 
         // Finish that turn on the Board.
         let mut board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
@@ -1213,37 +1311,39 @@ mod tests {
             .unwrap();
         drop(board);
 
-        // Reload: agent is no longer active, yet stays pinned because it is focused.
+        // Reload: the agent is no longer active, yet its stream stays open as finished.
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
         assert_eq!(app.active_turn_runs.len(), initial_running - 1);
-        assert_eq!(app.visible_agents().len(), initial_running);
-        assert!(
-            app.visible_agents()
-                .iter()
-                .any(|(t, running)| t.id == active_id && !*running)
+        assert_eq!(
+            app.selected_feed,
+            data::FeedLoadTarget::Agent(active_id.clone())
         );
+        let txt = render_app_text(&app);
+        assert!(txt.contains(&format!("@{actor} [")), "{txt}");
+        assert!(!txt.contains(&format!("@{actor} [RUNNING")), "{txt}");
 
-        // Switching to `#general` clears the sticky finished agent immediately.
+        // Switching to `#general` drops the finished stream immediately.
         app.select_channel("general".to_string());
-        assert_eq!(app.visible_agents().len(), initial_running - 1);
-        assert!(!app.visible_agents().iter().any(|(t, _)| t.id == active_id));
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+        assert!(!render_app_text(&app).contains(&format!("@{actor} [")));
     }
 
     #[test]
-    fn sticky_finished_agent_clears_when_feeds_close_and_does_not_resurrect() {
+    fn finished_agent_stream_survives_leaving_the_dashboard_until_another_selection() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
         enum CloseMethod {
             Esc,
-            KeyF,
-            ClickBackPill,
+            KeyTwo,
+            ClickTicketsTab,
         }
 
         for method in [
             CloseMethod::Esc,
-            CloseMethod::KeyF,
-            CloseMethod::ClickBackPill,
+            CloseMethod::KeyTwo,
+            CloseMethod::ClickTicketsTab,
         ] {
             let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
             let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
@@ -1251,16 +1351,15 @@ mod tests {
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
 
-            let initial_running = app.active_turn_runs.len();
             let active_id = app.active_turn_runs[0].id.clone();
+            let actor = app.active_turn_runs[0].actor.clone();
 
-            // Open the Channels tab and focus the running agent.
-            app.handle_key(parse_key_sequence("f").unwrap()[0]);
-            app.selected_feed = data::FeedLoadTarget::Agent(active_id.clone());
+            // Open the running agent's stream.
+            app.open_agent_stream(active_id.clone());
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
 
-            // Finish that turn on the Board and reload while the Channels tab is open.
+            // Finish that turn on the Board and reload while the stream is open.
             let mut board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
             board
                 .finish_turn_run(&active_id, Some(0), 9000, None, None)
@@ -1269,34 +1368,30 @@ mod tests {
 
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
-            assert!(
-                app.visible_agents()
-                    .iter()
-                    .any(|(t, running)| t.id == active_id && !*running)
-            );
+            assert!(!app.active_turn_runs.iter().any(|t| t.id == active_id));
+            assert!(render_app_text(&app).contains(&format!("@{actor} [")));
 
-            // Switching List <-> View inside the Channels tab keeps the finished agent pinned.
+            // Cycling focus inside the Dashboard keeps the finished stream selected.
             app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-            assert_eq!(app.channels_focus, ChannelsFocus::View);
-            assert!(
-                app.visible_agents()
-                    .iter()
-                    .any(|(t, running)| t.id == active_id && !*running)
+            assert_eq!(app.dashboard_focus, DashboardFocus::Agents);
+            assert_eq!(
+                app.selected_feed,
+                data::FeedLoadTarget::Agent(active_id.clone())
             );
 
-            // Close the Channels tab using each supported exit path.
+            // Leave the Dashboard using each supported exit path.
             match method {
                 CloseMethod::Esc => {
-                    // Esc focuses top-level tabs; Left switches back to Dashboard.
+                    // Esc focuses top-level tabs; Right switches to Tickets.
                     app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
                     assert!(app.tabs_focused);
-                    app.handle_key(parse_key_sequence("Left").unwrap()[0]);
+                    app.handle_key(parse_key_sequence("Right").unwrap()[0]);
                     app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
                 }
-                CloseMethod::KeyF => {
-                    app.handle_key(parse_key_sequence("f").unwrap()[0]);
+                CloseMethod::KeyTwo => {
+                    app.handle_key(parse_key_sequence("2").unwrap()[0]);
                 }
-                CloseMethod::ClickBackPill => {
+                CloseMethod::ClickTicketsTab => {
                     let backend = TestBackend::new(120, 32);
                     let mut terminal = Terminal::new(backend).unwrap();
                     let mut hits = HitRegions::default();
@@ -1305,7 +1400,12 @@ mod tests {
                             hits = ui::render(frame, &app);
                         })
                         .unwrap();
-                    let back = hits.back_to_builds.expect("back_to_builds pill");
+                    let back = hits
+                        .tab_regions
+                        .iter()
+                        .find(|(_, tab)| *tab == crate::tui::app::ScreenTab::Tickets)
+                        .map(|(r, _)| *r)
+                        .expect("Tickets tab");
                     app.handle_mouse(
                         MouseEvent {
                             kind: MouseEventKind::Down(MouseButton::Left),
@@ -1318,22 +1418,25 @@ mod tests {
                 }
             }
 
-            assert!(!app.channels_open);
-            assert!(app.pinned_agent_turn.is_none());
-            assert_eq!(app.visible_agents().len(), initial_running - 1);
-            assert!(!app.visible_agents().iter().any(|(t, _)| t.id == active_id));
-            assert!(matches!(
+            assert!(app.tickets_open);
+            // The explicitly opened `@agent` stream stays selected (ADR 029).
+            assert_eq!(
                 app.selected_feed,
-                data::FeedLoadTarget::Channel(_)
-            ));
+                data::FeedLoadTarget::Agent(active_id.clone())
+            );
 
-            // Re-opening Channels (`f`) + snapshot reload must NOT resurrect the finished agent.
-            app.handle_key(parse_key_sequence("f").unwrap()[0]);
+            // Back on the Dashboard (`1`), the still-selected stream is shown again as finished,
+            // and selecting a channel drops it for good.
+            app.handle_key(parse_key_sequence("1").unwrap()[0]);
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
-            assert!(app.pinned_agent_turn.is_none());
-            assert_eq!(app.visible_agents().len(), initial_running - 1);
-            assert!(!app.visible_agents().iter().any(|(t, _)| t.id == active_id));
+            let txt = render_app_text(&app);
+            assert!(txt.contains(&format!("@{actor} [")), "{txt}");
+            assert!(!txt.contains(&format!("@{actor} [RUNNING")), "{txt}");
+            app.select_channel("general".to_string());
+            let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+            app.apply_snapshot(snap);
+            assert!(!render_app_text(&app).contains(&format!("@{actor} [")));
         }
     }
 
@@ -1348,7 +1451,6 @@ mod tests {
         // Open `#t-102-streaming-log-tailer` in the Channels tab.
         let target_slug = "t-102-streaming-log-tailer";
         let target_ch = target_slug.to_string();
-        app.handle_key(parse_key_sequence("f").unwrap()[0]);
         app.select_channel(target_ch.clone());
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
@@ -1370,27 +1472,28 @@ mod tests {
             data::FeedLoadTarget::Channel(target_ch.clone())
         );
 
-        // Close the Channels tab (`Esc` -> `Left`, then `Tab` into Dashboard): finished build channel
-        // drops and `selected_feed` falls back.
+        // Leave the Dashboard (`Esc` -> `Left` to Tickets, then `Tab` into it): the finished build
+        // channel drops and `selected_feed` falls back.
         app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
         assert!(app.tabs_focused);
         app.handle_key(parse_key_sequence("Left").unwrap()[0]);
         app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-        assert!(!app.channels_open);
+        assert!(app.tickets_open);
         assert!(!app.visible_channels().iter().any(|c| c.id == target_ch));
         assert_ne!(
             app.selected_feed,
             data::FeedLoadTarget::Channel(target_ch.clone())
         );
 
-        // Re-opening Channels (`f`) + reload does NOT resurrect the finished channel.
-        app.handle_key(parse_key_sequence("f").unwrap()[0]);
+        // Back on the Dashboard (`1`), a reload does NOT resurrect the finished channel.
+        app.handle_key(parse_key_sequence("1").unwrap()[0]);
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
         assert!(!app.visible_channels().iter().any(|c| c.id == target_ch));
 
-        // Close Channels via `1` and verify an agent finishing while `channels_open == false` clears stale state.
-        app.handle_key(parse_key_sequence("1").unwrap()[0]);
+        // Leave for Tickets via `2`: an agent finishing meanwhile leaves no sticky pin, and the
+        // explicitly opened `@agent` stream stays selected.
+        app.handle_key(parse_key_sequence("2").unwrap()[0]);
         let agent_id = app.active_turn_runs[0].id.clone();
         app.selected_feed = data::FeedLoadTarget::Agent(agent_id.clone());
         let mut board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
@@ -1401,11 +1504,7 @@ mod tests {
 
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
-        assert!(app.pinned_agent_turn.is_none());
-        assert!(matches!(
-            app.selected_feed,
-            data::FeedLoadTarget::Channel(_)
-        ));
+        assert_eq!(app.selected_feed, data::FeedLoadTarget::Agent(agent_id));
     }
 
     #[test]
@@ -1418,7 +1517,7 @@ mod tests {
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
-        let mut terminal = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(160, 64)).unwrap();
         let draw = |terminal: &mut Terminal<TestBackend>, app: &App| {
             let mut hits = HitRegions::default();
             terminal
@@ -1461,10 +1560,14 @@ mod tests {
             .clone();
         assert!(hits.ticket_links.len() >= 5, "{:?}", hits.ticket_links);
 
-        // Links in selectable panes open on release: Down arms, Up on the same link opens.
-        for kind in [
-            MouseEventKind::Down(MouseButton::Left),
-            MouseEventKind::Up(MouseButton::Left),
+        // Links in selectable panes open on release: Down arms, Up on the same link opens
+        // (switching to Tickets).
+        for (kind, expected) in [
+            (MouseEventKind::Down(MouseButton::Left), AppAction::None),
+            (
+                MouseEventKind::Up(MouseButton::Left),
+                AppAction::SelectionChanged,
+            ),
         ] {
             let action = app.handle_mouse(
                 MouseEvent {
@@ -1475,7 +1578,7 @@ mod tests {
                 },
                 &hits,
             );
-            assert_eq!(action, AppAction::None);
+            assert_eq!(action, expected);
         }
         // A snapshot refresh keeps the pinned non-sidebar ticket.
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
@@ -1491,8 +1594,10 @@ mod tests {
         assert_eq!(app.pinned_ticket_id.as_deref(), Some(done.id.as_str()));
     }
 
+    /// ADR 029: clicking an Agents row opens its channel with the composer focused; clicks
+    /// elsewhere in the pane focus it; the wheel scrolls rows; hovering selects nothing.
     #[test]
-    fn mouse_hover_click_focus_double_click_and_scroll_work() {
+    fn mouse_agents_row_click_opens_its_channel_and_focus_clicks_work() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
@@ -1509,115 +1614,68 @@ mod tests {
                 hits = ui::render(frame, &app);
             })
             .unwrap();
+        app.sync_layout_metrics(&hits);
 
-        assert!(hits.build_rows.len() >= 3);
-        let (row2_y, row2_slug) = hits.build_rows[1].clone();
-        let builds_x = hits.builds_pane.unwrap().x + 4;
+        assert!(hits.agents_rows.len() >= 3);
+        let (row2_y, row2_channel) = hits.agents_rows[1].clone();
+        let pane = hits.agents_pane.unwrap();
+        let mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let click = |column, row| mouse(MouseEventKind::Down(MouseButton::Left), column, row);
 
-        // Hover over row 2 sets hovered_build_slug.
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Moved,
-                column: builds_x,
-                row: row2_y,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
-        assert_eq!(app.hovered_build_slug.as_deref(), Some(row2_slug.as_str()));
+        // Hovering a row changes nothing.
+        let before = app.dashboard_focus;
+        app.handle_mouse(mouse(MouseEventKind::Moved, pane.x + 4, row2_y), &hits);
+        assert_eq!(app.dashboard_focus, before);
 
-        // Click @director input box focuses DirectorInput.
-        let input_rect = hits.director_input_pane.unwrap();
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: input_rect.x + 2,
-                row: input_rect.y + 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
-        assert_eq!(app.focus, FocusPane::DirectorInput);
+        // A click in the `#general` view below focuses the channel.
+        let view_rect = hits.modal_view.unwrap();
+        app.handle_mouse(click(view_rect.x + 2, view_rect.y + 1), &hits);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
+        assert!(app.is_feed_channel_composer_active());
 
-        // Click Pinned area inside `#general` also focuses the unified `#general` input.
-        let briefing_rect = hits.briefing_pane.unwrap();
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: briefing_rect.x + 2,
-                row: briefing_rect.y + 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
-        assert_eq!(app.focus, FocusPane::DirectorInput);
+        // A click on the pane's ruler (no row) focuses the Agents pane.
+        app.handle_mouse(click(pane.x + 4, pane.y + 1), &hits);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Agents);
+        assert_eq!(app.active_tab(), crate::tui::app::ScreenTab::Dashboard);
 
-        // Single-click row 2 focuses Builds and selects row 2.
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: builds_x,
-                row: row2_y,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
-        assert_eq!(app.focus, FocusPane::Builds);
-        assert_eq!(app.selected_build_slug.as_deref(), Some(row2_slug.as_str()));
-        assert!(!app.channels_open);
+        // The wheel scrolls rows within bounds.
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, pane.x + 4, row2_y), &hits);
+        assert_eq!(app.agents_scroll, 1.min(app.agents_max_scroll));
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, pane.x + 4, row2_y), &hits);
+        assert_eq!(app.agents_scroll, 0);
 
-        // Immediate second click (double-click) opens the Channels tab to that build's channel.
-        let act = app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: builds_x,
-                row: row2_y,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
+        // One click on row 2 opens its channel with the composer focused.
+        let act = app.handle_mouse(click(pane.x + 4, row2_y), &hits);
         assert_eq!(act, AppAction::SelectionChanged);
-        assert!(app.channels_open);
-
-        // Re-render full-screen the Channels tab and verify clicking `[← Builds]` returns to Build mode.
-        terminal
-            .draw(|frame| {
-                hits = ui::render(frame, &app);
-            })
-            .unwrap();
-        let back_rect = hits
-            .back_to_builds
-            .expect("back_to_builds pill expected in the Channels tab");
-        let act = app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: back_rect.x + 1,
-                row: back_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
+        assert_eq!(
+            app.selected_feed,
+            crate::tui::data::FeedLoadTarget::Channel(row2_channel)
         );
-        assert_eq!(act, AppAction::SelectionChanged);
-        assert!(!app.channels_open);
+        assert!(app.is_feed_channel_composer_active());
     }
 
-    /// `j` presses (comma-terminated, ready for a trailing key) that move the Builds
-    /// selection from row 0 to `slug`, derived from the real visible row order so fixture
-    /// additions don't silently shift hardcoded key counts.
+    /// Keys that select build `slug`'s channel
+    /// in the channel list with the list focused, derived from the real sidebar order so
+    /// fixture additions don't silently shift hardcoded key counts.
     fn keys_to_select_build(repo_root: &Path, slug: &str) -> String {
         let mut loader = TuiDataLoader::new(repo_root.to_path_buf());
         let mut app = App::new(Some("showcase".to_string()));
         let snap = loader.load_full(None).unwrap();
         app.apply_snapshot(snap);
-        let rows = app.visible_build_rows();
-        let idx = rows
+        let build = app.builds.iter().find(|b| b.slug == slug).unwrap();
+        let channel = crate::tui::data::build_channel_in(&app.channels, &build.id).unwrap();
+        let items = app.feed_items();
+        let idx = items
             .iter()
-            .position(|r| r.build.slug == slug)
-            .unwrap_or_else(|| {
-                let slugs: Vec<&str> = rows.iter().map(|r| r.build.slug.as_str()).collect();
-                panic!("build {slug} not in visible rows: {slugs:?}")
-            });
-        "j,".repeat(idx)
+            .position(|i| *i == crate::tui::app::FeedItem::Channel(channel.clone()))
+            .unwrap_or_else(|| panic!("channel {channel} not in the sidebar: {items:?}"));
+        format!("Tab{}", ",j".repeat(idx))
     }
 
     #[test]
@@ -1631,7 +1689,7 @@ mod tests {
 
         // 1. Open `#t-104-sqlite-wal-checkpoint` -> build header + `v receipt`
         let to_t104 = keys_to_select_build(fixture.repo_root(), "t-104-sqlite-wal-checkpoint");
-        let open_t104 = parse_key_sequence(&format!("{to_t104}Enter")).unwrap();
+        let open_t104 = parse_key_sequence(&to_t104).unwrap();
         let frame_msgs =
             render_frame_to_string(fixture.repo_root(), 120, 40, &open_t104, Some("showcase"))
                 .unwrap();
@@ -1649,11 +1707,12 @@ mod tests {
         assert_eq!(footer, "Tab: pane  v: receipt  Esc: tabs  q: quit");
 
         // 2. Press `v` -> Verify Receipt inspector with commands, durations, and matching log excerpt.
-        let open_receipt = parse_key_sequence(&format!("{to_t104}Enter,v")).unwrap();
+        let open_receipt = parse_key_sequence(&format!("{to_t104},v")).unwrap();
+        // Tall enough for the log excerpt below the Agents pane.
         let frame_rcpt = render_frame_to_string(
             fixture.repo_root(),
             120,
-            40,
+            64,
             &open_receipt,
             Some("showcase"),
         )
@@ -1679,7 +1738,7 @@ mod tests {
         assert!(frame_rcpt.contains("test result: ok. 142 passed"));
 
         // 3. Press `v` again -> cleanly toggles back to channel messages.
-        let toggle_back = parse_key_sequence(&format!("{to_t104}Enter,v,v")).unwrap();
+        let toggle_back = parse_key_sequence(&format!("{to_t104},v,v")).unwrap();
         let frame_back =
             render_frame_to_string(fixture.repo_root(), 120, 40, &toggle_back, Some("showcase"))
                 .unwrap();
@@ -1689,11 +1748,8 @@ mod tests {
 
         // 4. Build without receipt (`t-102-streaming-log-tailer`, row 2: the first child of the
         //    promoted integration root) -> no `v receipt`, `v` is no-op.
-        assert_eq!(
-            keys_to_select_build(fixture.repo_root(), "t-102-streaming-log-tailer"),
-            "j,"
-        );
-        let no_rcpt_keys = parse_key_sequence("j,Enter,v").unwrap();
+        let to_t102 = keys_to_select_build(fixture.repo_root(), "t-102-streaming-log-tailer");
+        let no_rcpt_keys = parse_key_sequence(&format!("{to_t102},v")).unwrap();
         let frame_no_rcpt = render_frame_to_string(
             fixture.repo_root(),
             120,
@@ -1713,7 +1769,7 @@ mod tests {
         );
 
         // 5. Repo channel (`#general`) -> no `v receipt`, `v` is no-op.
-        let general_keys = parse_key_sequence("f,v").unwrap();
+        let general_keys = parse_key_sequence("Tab,v").unwrap();
         let frame_gen = render_frame_to_string(
             fixture.repo_root(),
             120,
@@ -1746,8 +1802,7 @@ mod tests {
         app.apply_snapshot(snap);
 
         // Open `#t-104-sqlite-wal-checkpoint` and load its build + receipt.
-        app.channels_open = true;
-        app.channels_focus = ChannelsFocus::List;
+        app.dashboard_focus = DashboardFocus::List;
         app.select_channel("t-104-sqlite-wal-checkpoint".to_string());
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
@@ -1875,7 +1930,8 @@ mod tests {
         let wakes_before = board.list_pending_wakes(None).unwrap().len();
         drop(board);
 
-        let keys_receipt = parse_key_sequence("Enter,v").unwrap();
+        let to_build = keys_to_select_build(dir.path(), &build.slug);
+        let keys_receipt = parse_key_sequence(&format!("{to_build},v")).unwrap();
         for (w, h) in [(120, 40), (80, 24)] {
             let frame = render_frame_to_string(dir.path(), w, h, &keys_receipt, None).unwrap();
             assert!(
@@ -2023,8 +2079,8 @@ mod tests {
 
         let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
         let mut app = App::new(None);
-        app.channels_open = true;
         app.select_channel(build_ch.clone());
+        app.dashboard_focus = DashboardFocus::List;
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
@@ -2060,7 +2116,7 @@ mod tests {
 
         // 2. Focus channel View via `Tab` (composer active), then scroll messages via `PageUp`.
         app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-        assert_eq!(app.channels_focus, ChannelsFocus::View);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
         assert!(app.is_feed_channel_composer_active());
         app.handle_key(parse_key_sequence("PageUp").unwrap()[0]);
         assert!(!app.feed_follow_bottom);
@@ -2136,9 +2192,9 @@ mod tests {
         assert!(rows_back.iter().any(|(_, r)| r.contains("Pinned")));
         assert!(rows_back.iter().any(|(_, r)| r.contains("MSG-24")));
 
-        // 5. Return to Channels sidebar (`Tab`) so `v` toggles Verify Receipt (hiding Pinned) and restores it.
-        app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-        assert_eq!(app.channels_focus, ChannelsFocus::List);
+        // 5. Return to the channel list (`Shift+Tab`) so `v` toggles Verify Receipt (hiding Pinned) and restores it.
+        app.handle_key(parse_key_sequence("BackTab").unwrap()[0]);
+        assert_eq!(app.dashboard_focus, DashboardFocus::List);
         app.handle_key(parse_key_sequence("v").unwrap()[0]);
         assert!(app.feed_receipt_view);
         let (_, hits_rcpt) = render_test_frame(&mut app, 100, 28);
@@ -2227,7 +2283,6 @@ mod tests {
 
         let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
         let mut app = App::new(None);
-        app.channels_open = true;
         app.select_channel(build_ch);
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
@@ -2311,21 +2366,21 @@ mod tests {
 
         let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
         let mut app = App::new(None);
-        app.channels_open = true;
 
+        // Heights add the Agents pane above the channel area.
         // 1. Build channel: stacked at 80x24 shows Pinned + messages; tiny height omits Pinned gracefully.
         app.select_channel(build_ch);
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
-        let (buf_b24, hits_b24) = render_test_frame(&mut app, 80, 24);
+        let (buf_b24, hits_b24) = render_test_frame(&mut app, 80, 31);
         assert!(hits_b24.modal_pinned_pane.is_some());
         let rows_b24 = pane_inner_rows(&buf_b24, hits_b24.modal_view.unwrap());
         assert!(rows_b24.iter().any(|(_, r)| r.contains("Pinned")));
         assert!(rows_b24.iter().any(|(_, r)| r.contains("BUILD-MSG-LATEST")));
 
         // At 80x11, content_area.height < 7: stacked Pinned omits gracefully, messages remain visible.
-        let (buf_b11, hits_b11) = render_test_frame(&mut app, 80, 11);
+        let (buf_b11, hits_b11) = render_test_frame(&mut app, 80, 15);
         assert!(hits_b11.modal_pinned_pane.is_none());
         let rows_b11 = pane_inner_rows(&buf_b11, hits_b11.modal_view.unwrap());
         assert!(
@@ -2338,13 +2393,13 @@ mod tests {
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
-        let (buf_m14, hits_m14) = render_test_frame(&mut app, 80, 14);
+        let (buf_m14, hits_m14) = render_test_frame(&mut app, 80, 20);
         assert!(hits_m14.modal_pinned_pane.is_some());
         let rows_m14 = pane_inner_rows(&buf_m14, hits_m14.modal_view.unwrap());
         assert!(rows_m14.iter().any(|(_, r)| r.contains("Pinned")));
         assert!(rows_m14.iter().any(|(_, r)| r.contains("MERGE-MSG-LATEST")));
 
-        let (buf_m9, hits_m9) = render_test_frame(&mut app, 80, 9);
+        let (buf_m9, hits_m9) = render_test_frame(&mut app, 80, 14);
         assert!(hits_m9.modal_pinned_pane.is_none());
         let rows_m9 = pane_inner_rows(&buf_m9, hits_m9.modal_view.unwrap());
         assert!(
@@ -2488,7 +2543,8 @@ mod tests {
             (out.join("\n"), hits)
         };
 
-        for (w, h) in [(120, 40), (80, 24)] {
+        // Each height adds the Agents pane (6 rows here) above the original channel area.
+        for (w, h) in [(120, 46), (80, 30)] {
             let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
             let mut app = App::new(None);
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
@@ -2515,12 +2571,13 @@ mod tests {
             );
 
             // Scroll `@director` chat up 1 tick (3 rows) via mouse wheel to verify the GFM table header rule `┼`.
-            let chat_rect = hits.director_chat_pane.expect("director_chat_pane");
+            // Messages sit below the stacked Pinned pane: wheel over them, above the composer.
+            let chat_rect = hits.modal_view.expect("#general view");
             app.handle_mouse(
                 MouseEvent {
                     kind: MouseEventKind::ScrollUp,
                     column: chat_rect.x + 2,
-                    row: chat_rect.y + 1,
+                    row: chat_rect.bottom() - 4,
                     modifiers: KeyModifiers::NONE,
                 },
                 &hits,
@@ -2537,7 +2594,7 @@ mod tests {
                     MouseEvent {
                         kind: MouseEventKind::ScrollUp,
                         column: chat_rect.x + 2,
-                        row: chat_rect.y + 1,
+                        row: chat_rect.bottom() - 4,
                         modifiers: KeyModifiers::NONE,
                     },
                     &hits,
@@ -2548,7 +2605,7 @@ mod tests {
                 build_top.contains("Director Update") && !build_top.contains("## Director Update"),
                 "heading should render cleanly at top of @director chat at {w}x{h}:\n{build_top}"
             );
-            if h >= 30 {
+            if h >= 40 {
                 assert!(
                     build_top.contains("[x] Parsed tables")
                         && build_top.contains("[ ] Shipped release"),
@@ -2560,7 +2617,7 @@ mod tests {
                     MouseEvent {
                         kind: MouseEventKind::ScrollDown,
                         column: chat_rect.x + 2,
-                        row: chat_rect.y + 1,
+                        row: chat_rect.bottom() - 4,
                         modifiers: KeyModifiers::NONE,
                     },
                     &hits,
@@ -2573,16 +2630,16 @@ mod tests {
                 );
             }
 
-            app.focus = FocusPane::DirectorInput;
+            app.dashboard_focus = DashboardFocus::Channel;
             let page_down = parse_key_sequence("PageDown").unwrap()[0];
             for _ in 0..40 {
-                if app.director_chat_follow_bottom {
+                if app.feed_follow_bottom {
                     break;
                 }
                 app.handle_key(page_down);
             }
             assert!(
-                app.director_chat_follow_bottom,
+                app.feed_follow_bottom,
                 "PageDown should reach `#general` chat bottom at {w}x{h}"
             );
             let (build_back_bottom, _) = render_app_text(&app, w, h);
@@ -2591,9 +2648,9 @@ mod tests {
                 "PageDown should return `#general` chat to bottom at {w}x{h}:\n{build_back_bottom}"
             );
 
-            // 2. Channels tab: open `#t-20-markdown-demo` (Enter on the single build).
-            app.focus = FocusPane::Builds;
-            let act = app.handle_key(parse_key_sequence("Enter").unwrap()[0]);
+            // 2. Channels tab: open `#t-20-markdown-demo` (a click on its Agents row).
+            let channel = data::build_channel_in(&app.channels, &app.builds[0].id).unwrap();
+            let act = app.open_channel_link(&channel);
             assert_eq!(act, AppAction::SelectionChanged);
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
@@ -2612,7 +2669,7 @@ mod tests {
                 feed_bottom.contains("https://example.org/pr"),
                 "missing link URL in reply at {w}x{h}:\n{feed_bottom}"
             );
-            if h >= 30 {
+            if h >= 40 {
                 assert!(
                     feed_bottom.contains("┼"),
                     "missing GFM table separator in Feed at {w}x{h}:\n{feed_bottom}"
@@ -2637,7 +2694,7 @@ mod tests {
             }
 
             // Scroll Feed view to top with PageUp presses (while channel composer is focused) and verify Pinned + top blocks.
-            app.channels_focus = ChannelsFocus::View;
+            app.dashboard_focus = DashboardFocus::Channel;
             let page_up = parse_key_sequence("PageUp").unwrap()[0];
             for _ in 0..20 {
                 app.handle_key(page_up);
@@ -2659,7 +2716,7 @@ mod tests {
 
             // Scroll slightly down via mouse wheel to verify blockquote & code block bars render cleanly.
             let view_rect = feed_hits.modal_view.unwrap();
-            let ticks = if h >= 30 { 3 } else { 2 };
+            let ticks = if h >= 40 { 3 } else { 2 };
             for _ in 0..ticks {
                 app.handle_mouse(
                     MouseEvent {
@@ -2712,14 +2769,14 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_director_send_posts_once_and_keeps_draft_until_success() {
+    fn dispatch_channel_send_posts_once_and_keeps_draft_until_success() {
         use crate::tui::composer::PendingAttachment;
         use std::cell::Cell;
 
         let mut app = App::new(None);
         app.handle_key(parse_key_sequence("i").unwrap()[0]);
-        app.composer.insert_str("hello");
-        app.composer
+        app.draft_for_mut("general").insert_str("hello");
+        app.draft_for_mut("general")
             .add_attachment(PendingAttachment {
                 display_name: "image-1.png".to_string(),
                 ext: "png",
@@ -2729,25 +2786,25 @@ mod tests {
         let calls = Cell::new(0);
         let enter = parse_key_sequence("Enter").unwrap()[0];
 
-        let AppAction::SendDirectorMessage(draft) = app.handle_key(enter) else {
+        let AppAction::SendChannelMessage { draft, .. } = app.handle_key(enter) else {
             panic!("expected send");
         };
         // Enter while pending never yields a second send.
         assert_eq!(app.handle_key(enter), AppAction::None);
-        let refresh = dispatch_director_send(&mut app, &draft, |_| {
+        let refresh = dispatch_channel_send(&mut app, "general", &draft, |_, _| {
             calls.set(calls.get() + 1);
             anyhow::bail!("board locked")
         });
         assert!(!refresh);
         assert_eq!(calls.get(), 1);
-        assert_eq!(app.composer.text(), "hello");
-        assert_eq!(app.composer.attachments().len(), 1);
+        assert_eq!(app.draft_for("general").text(), "hello");
+        assert_eq!(app.draft_for("general").attachments().len(), 1);
 
-        let AppAction::SendDirectorMessage(retry) = app.handle_key(enter) else {
+        let AppAction::SendChannelMessage { draft: retry, .. } = app.handle_key(enter) else {
             panic!("expected retry");
         };
         assert_eq!(retry, draft);
-        let refresh = dispatch_director_send(&mut app, &retry, |d| {
+        let refresh = dispatch_channel_send(&mut app, "general", &retry, |_, d| {
             calls.set(calls.get() + 1);
             assert_eq!(d.attachments.len(), 1);
             Ok(Message {
@@ -2763,7 +2820,7 @@ mod tests {
         });
         assert!(refresh);
         assert_eq!(calls.get(), 2);
-        assert!(!app.composer.has_draft());
+        assert!(!app.draft_for("general").has_draft());
         assert_eq!(
             app.status_notice.as_deref(),
             Some("Sent to #general (+1 image)")

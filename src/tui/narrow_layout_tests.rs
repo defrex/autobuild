@@ -24,9 +24,9 @@ fn dump(ws: &FixtureWorkspace, w: u16, h: u16, script: &str) -> Vec<String> {
     .collect()
 }
 
-/// Keys that open the Channels tab with its list focused, then select `#t-103-…` (after
+/// Keys that focus the channel list below the Agents pane, then select `#t-103-…` (after
 /// the repo channels and the custom `#user-feedback`).
-const OPEN_BUILD_CHANNEL_LIST: &str = "Esc,3,Enter,j,j,j,j,j,j,j";
+const OPEN_BUILD_CHANNEL_LIST: &str = "Tab,j,j,j,j,j,j,j";
 
 #[test]
 fn narrow_builds_pane_collapses_status_and_keeps_half_the_width_for_the_timeline() {
@@ -56,7 +56,11 @@ fn narrow_builds_pane_collapses_status_and_keeps_half_the_width_for_the_timeline
 fn narrow_channels_tab_shows_the_list_or_the_channel_never_both() {
     let ws = workspace();
     let list = dump(&ws, 46, 30, OPEN_BUILD_CHANNEL_LIST);
-    assert!(list[2].starts_with("┌ Channels "), "{}", list[2]);
+    assert!(
+        list.iter().any(|l| l.starts_with("┌ Channels ")),
+        "{}",
+        list.join("\n")
+    );
     assert!(
         list.iter()
             .any(|l| l.contains("▸ #t-103-webhook-retry-backoff"))
@@ -68,19 +72,34 @@ fn narrow_channels_tab_shows_the_list_or_the_channel_never_both() {
 
     let channel = dump(&ws, 46, 30, &format!("{OPEN_BUILD_CHANNEL_LIST},Enter"));
     assert!(
-        channel[2].starts_with("┌ #t-103-webhook-retry-backoff "),
+        channel
+            .iter()
+            .any(|l| l.starts_with("┌ #t-103-webhook-retry-backoff ")),
         "{}",
-        channel[2]
+        channel.join("\n")
     );
     assert!(!channel.iter().any(|l| l.contains("CHANNELS")));
 
-    // Tab returns to the list.
-    let back = dump(&ws, 46, 30, &format!("{OPEN_BUILD_CHANNEL_LIST},Enter,Tab"));
-    assert!(back[2].starts_with("┌ Channels "), "{}", back[2]);
+    // Shift+Tab returns to the list.
+    let back = dump(
+        &ws,
+        46,
+        30,
+        &format!("{OPEN_BUILD_CHANNEL_LIST},Enter,BackTab"),
+    );
+    assert!(
+        back.iter().any(|l| l.starts_with("┌ Channels ")),
+        "{}",
+        back.join("\n")
+    );
 
     // Wide enough, both panes share the row again.
     let wide = dump(&ws, 100, 30, &format!("{OPEN_BUILD_CHANNEL_LIST},Enter"));
-    assert!(wide[2].contains("┐┌ #t-103"), "{}", wide[2]);
+    assert!(
+        wide.iter().any(|l| l.contains("┐┌ #t-103")),
+        "{}",
+        wide.join("\n")
+    );
 }
 
 #[test]
@@ -99,7 +118,7 @@ fn stacked_pinned_pane_is_only_as_tall_as_its_content() {
 #[test]
 fn narrow_footer_drops_whole_hints_instead_of_cutting_one() {
     let ws = workspace();
-    let full = "←/→: switch tab  Tab/Enter: focus pane  1-3: jump  q: quit";
+    let full = "←/→: switch tab  Tab/Enter: focus pane  1-2: jump  q: quit";
     let frame = dump(&ws, 46, 20, "Esc");
     let footer = frame.last().unwrap().trim_end();
     assert_eq!(footer, "←/→: switch tab  Tab/Enter: focus pane");

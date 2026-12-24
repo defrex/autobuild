@@ -10,7 +10,9 @@ use super::*;
 use crate::board::{Board, Build, TurnRun};
 use crate::config::board_db_path;
 use crate::fixtures::{FixtureScenario, FixtureWorkspace, fixture_fixed_now};
-use crate::tui::app::{ChannelsFocus, FeedItem, ScreenTab, parse_input_script, parse_key_sequence};
+use crate::tui::app::{
+    DashboardFocus, FeedItem, ScreenTab, parse_input_script, parse_key_sequence,
+};
 use crate::tui::data;
 use crate::tui::data::{FeedLoadTarget, TuiChannelSummary, reply_responder_for_channel};
 use crate::tui::dm::{DmGroup, DmOp, DmOpDone};
@@ -163,13 +165,12 @@ fn picker_keys_move_the_selection_and_enter_opens() {
 #[test]
 fn n_opens_the_picker_only_from_the_channels_list() {
     let mut app = app();
-    keys(&mut app, "3");
-    assert!(app.channels_open);
-    app.channels_focus = ChannelsFocus::List;
+    assert!(!app.tickets_open);
+    app.dashboard_focus = DashboardFocus::List;
     keys(&mut app, "n");
     assert!(app.dm_picker.is_some());
     keys(&mut app, "Esc");
-    app.channels_focus = ChannelsFocus::View;
+    app.dashboard_focus = DashboardFocus::Channel;
     keys(&mut app, "n");
     assert!(app.dm_picker.is_none(), "`n` types in the channel composer");
     // Ctrl+N opens it from inside a composer too.
@@ -181,7 +182,6 @@ fn n_opens_the_picker_only_from_the_channels_list() {
 #[test]
 fn sidebar_shows_direct_section_and_mouse_opens_and_cancels() {
     let mut app = app();
-    keys(&mut app, "3");
     let (hits, frame) = render(&app, 120, 40);
     assert!(frame.contains(" CHATS"), "{frame}");
     assert!(frame.contains("○ @director"), "{frame}");
@@ -216,10 +216,10 @@ fn visible_dms_hide_peerless_rows_and_read_only_dms_unless_selected() {
     assert!(!app.visible_channels().iter().any(|c| c.kind == "dm"));
     // Sticky only while selected in the open Channels tab.
     app.focus_dm_channel("dm-lead-done", "lead:done");
-    assert!(app.channels_open);
+    assert!(!app.tickets_open);
     assert_eq!(ids(&app), ["dm-director", "dm-lead-done", "dm-lead-x"]);
-    keys(&mut app, "Esc,1");
-    assert!(!app.channels_open);
+    keys(&mut app, "Esc,2");
+    assert!(app.tickets_open);
     assert_eq!(ids(&app), ["dm-director", "dm-lead-x"]);
     // A peerless row is never shown, even when selected.
     app.focus_dm_channel("dm-ghost", "ghost");
@@ -245,7 +245,7 @@ fn finish_dm_op_always_clears_pending_and_reports_errors() {
         result: Ok(("director".into(), "dm-director".into())),
     }));
     assert!(app.dm_op_pending.is_none());
-    assert_eq!(app.active_tab(), ScreenTab::Channels);
+    assert_eq!(app.active_tab(), ScreenTab::Dashboard);
     assert_eq!(
         app.selected_feed,
         FeedLoadTarget::Channel("dm-director".into())
@@ -341,7 +341,7 @@ fn headless_open_of_a_new_dm_is_local_empty_and_read_only() {
             .is_none()
     );
     // Open `#general` first, so stale messages would show if the feed were not reset.
-    let (app, frame) = headless(ws.repo_root(), "3,Ctrl+n,f,e,e,d,Enter");
+    let (app, frame) = headless(ws.repo_root(), "Ctrl+n,f,e,e,d,Enter");
     assert!(frame.contains("┌ @feedback ─"), "{frame}");
     assert!(
         app.channels.iter().any(|c| c.id == "dm-feedback"
@@ -581,7 +581,7 @@ fn x_archives_the_selected_chat_and_moves_to_the_next_then_previous_then_general
         |app: &App| -> Vec<String> { app.visible_dms().iter().map(|c| c.id.clone()).collect() };
     let mut app = app_with_chats();
     app.focus_dm_channel("dm-claude-1", "claude-1");
-    app.channels_focus = ChannelsFocus::List;
+    app.dashboard_focus = DashboardFocus::List;
     let (_, frame) = render(&app, 120, 40);
     assert!(frame.contains("x archive"), "{frame}");
     let action = keys(&mut app, "x");
@@ -625,7 +625,7 @@ fn x_archives_the_selected_chat_and_moves_to_the_next_then_previous_then_general
     app.channels.retain(|c| c.id != "dm-codex-1");
     keys(&mut app, "x");
     assert_eq!(app.selected_feed, FeedLoadTarget::Channel("general".into()));
-    assert_eq!(app.channels_focus, ChannelsFocus::List);
+    assert_eq!(app.dashboard_focus, DashboardFocus::List);
 }
 
 #[test]
@@ -662,9 +662,8 @@ fn ctrl_x_archives_from_the_composer_and_a_failed_archive_unhides_the_chat() {
 #[test]
 fn close_buttons_archive_the_selected_and_the_hovered_chat() {
     let mut app = app_with_chats();
-    keys(&mut app, "3");
     app.focus_dm_channel("dm-director", "director");
-    app.channels_focus = ChannelsFocus::List;
+    app.dashboard_focus = DashboardFocus::List;
     app.hovered_feed_item = Some(FeedItem::Channel("dm-codex-1".into()));
     let (hits, frame) = render(&app, 120, 40);
     assert!(frame.contains('×'), "{frame}");
@@ -726,20 +725,27 @@ fn archived_chats_are_hidden_and_an_archived_director_chat_is_tagged_open() {
 }
 
 #[test]
-fn agents_tab_shows_a_running_chat_agent() {
+fn agents_pane_and_chats_show_a_running_chat_agent() {
     let mut app = app_with_chats();
-    app.active_turn_runs = vec![
-        serde_json::from_value::<TurnRun>(serde_json::json!({
-            "id": "t1", "actor": "claude-1", "runner": "claude", "started_at": "2026-12-04T00:00:00Z"
-        }))
-        .unwrap(),
-    ];
-    keys(&mut app, "3");
+    let turn = serde_json::from_value::<TurnRun>(serde_json::json!({
+        "id": "t1", "actor": "claude-1", "runner": "claude", "started_at": "2026-12-04T00:00:00Z"
+    }))
+    .unwrap();
+    app.active_turn_runs = vec![turn.clone()];
+    app.channel_turns.insert("dm-claude-1".into(), vec![turn]);
     let (_, frame) = render(&app, 120, 40);
-    let agents = frame.find(" AGENTS").expect("AGENTS section");
+    let row = frame
+        .lines()
+        .find(|l| l.contains("│  @claude-1"))
+        .unwrap_or_else(|| panic!("no Agents row for the chat:\n{frame}"));
     assert!(
-        frame[agents..].contains("claude-1"),
-        "the running chat agent is listed under AGENTS:\n{frame}"
+        row.contains("● claude-1"),
+        "the running chat agent shows on its Agents row:\n{frame}"
+    );
+    let chats = frame.find(" CHATS").expect("CHATS section");
+    assert!(
+        frame[chats..].contains("● @claude-1"),
+        "the running chat agent's chat carries a running dot:\n{frame}"
     );
 }
 

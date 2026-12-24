@@ -53,7 +53,7 @@ fn click_badge() -> String {
 }
 
 /// The top-right navigation tabs, whatever their state.
-const TABS: &str = " Dashboard   Tickets   Channels ";
+const TABS: &str = " Dashboard   Tickets ";
 
 fn next() -> String {
     fixture_next_version(RUNNING_VERSION)
@@ -110,7 +110,7 @@ fn update_fixture_header_shows_the_badge_and_showcase_does_not() {
         h.starts_with(&format!("{}  ↑ {} [FIXTURE: update]", title(), next())),
         "{h}"
     );
-    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
+    assert!(h.ends_with("   Dashboard   Tickets"), "{h}");
     assert!(!h.contains("Issues") && !h.contains("Feeds"), "{h}");
 
     let show = workspace(FixtureScenario::Showcase);
@@ -140,26 +140,26 @@ fn update_fixture_header_shows_the_badge_and_showcase_does_not() {
         h.starts_with(&format!("{} ", title())) && !h.contains("FIXTURE"),
         "{h}"
     );
-    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
+    assert!(h.ends_with("   Dashboard   Tickets"), "{h}");
     let title_w = cells(&title()) + cells(TABS) + 2;
     let frame = dump(&ws, u16::try_from(title_w).unwrap(), 20, "");
     let h = header(&frame);
     assert!(h.starts_with(&format!("{} ", title())), "{h}");
-    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
+    assert!(h.ends_with("   Dashboard   Tickets"), "{h}");
     let frame = dump(&ws, u16::try_from(title_w - 1).unwrap(), 20, "");
     let h = header(&frame);
     assert!(
         h.starts_with("Autobuild ") && !h.contains(RUNNING_VERSION),
         "{h}"
     );
-    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{h}");
-    // Any version-bearing title needs at least 45 columns, so 44 always shows bare `Autobuild`.
-    let frame = dump(&ws, 44, 20, "");
+    assert!(h.ends_with("   Dashboard   Tickets"), "{h}");
+    // Any version-bearing title needs at least 34 columns, so 33 always shows bare `Autobuild`.
+    let frame = dump(&ws, 33, 20, "");
     let h = header(&frame);
-    assert_eq!(h, "Autobuild    Dashboard   Tickets   Channels");
+    assert_eq!(h, "Autobuild    Dashboard   Tickets");
 
     // The badge needs exactly `Autobuild <version> [FIXTURE: update]` + the 2-cell badge gap +
-    // `↑ <next>` + the ` Dashboard   Tickets   Channels ` tabs + a 2-cell minimum gap, so it
+    // `↑ <next>` + the ` Dashboard   Tickets ` tabs + a 2-cell minimum gap, so it
     // shows at `w` and drops at `w - 1`.
     let w = cells(&format!("{} [FIXTURE: update]", title()))
         + cells("  ")
@@ -175,7 +175,7 @@ fn update_fixture_header_shows_the_badge_and_showcase_does_not() {
         h.starts_with(&format!("{}  ↑ {} [FIXTURE: update]", title(), next())),
         "{w}: {h}"
     );
-    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{w}: {h}");
+    assert!(h.ends_with("   Dashboard   Tickets"), "{w}: {h}");
     let frame = dump(&ws, w - 1, 20, "");
     let h = header(&frame);
     assert!(
@@ -183,7 +183,7 @@ fn update_fixture_header_shows_the_badge_and_showcase_does_not() {
         "{w}: {h}"
     );
     assert!(!h.contains('↑'), "{w}: {h}");
-    assert!(h.ends_with("   Dashboard   Tickets   Channels"), "{w}: {h}");
+    assert!(h.ends_with("   Dashboard   Tickets"), "{w}: {h}");
 }
 
 #[test]

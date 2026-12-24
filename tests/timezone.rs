@@ -284,7 +284,13 @@ fn message_header(frame: &str, body: &str) -> String {
         .iter()
         .position(|l| l.contains(body))
         .unwrap_or_else(|| panic!("message not rendered:\n{frame}"));
-    let header = lines[idx - 1].trim_start_matches('│').trim_start();
+    // The `#general` view sits right of the channel list (`│ … ││ HH:MM user`).
+    let row = lines[idx - 1];
+    let header = row
+        .split_once("││")
+        .map_or(row, |(_, view)| view)
+        .trim_start_matches('│')
+        .trim_start();
     header.chars().take(5).collect()
 }
 

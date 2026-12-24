@@ -1,7 +1,7 @@
-//! Pure TUI application state: Builds Gantt tree, Director Briefing + Chat,
-//! full-screen the Channels tab (`#channels` + `@agents`), and `@director` composer.
+//! Pure TUI application state: the single-screen Dashboard (Agents pane, channel list and
+//! selected channel with its composer) and the Tickets tab.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -36,7 +36,6 @@ use super::update::{UpdateJobs, UpdateModal, UpdateModalHits};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenTab {
     Dashboard,
-    Channels,
     Tickets,
 }
 
@@ -46,16 +45,13 @@ pub enum TicketsFocus {
     Detail,
 }
 
+/// Keyboard focus on the Dashboard (ADR 029): the Agents pane, the channel list, or the
+/// selected channel (its composer, or the read-only receipt / `@agent` view).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FocusPane {
-    Builds,
-    DirectorInput,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChannelsFocus {
+pub enum DashboardFocus {
+    Agents,
     List,
-    View,
+    Channel,
 }
 
 /// The most time one Gantt column covers in the `Auto` window (see
@@ -179,20 +175,13 @@ pub struct BuildTreeRow<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedItem {
     Channel(String),
-    Agent {
-        turn_id: String,
-        actor: String,
-        running: bool,
-    },
 }
 
 /// The live surface a rendered ticket link belongs to. Hit regions come from the last frame,
 /// so clicks and hovers only act on links whose owner is still on screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkOwner {
-    /// Dashboard `#general` messages and Pinned briefing.
-    Dashboard,
-    /// A Channels `#channel` (messages and Pinned), by channel id.
+    /// The Dashboard's selected `#channel` (messages and Pinned), by channel id.
     Channel(String),
     /// The Tickets detail pane, by the shown ticket id.
     Ticket(String),
@@ -220,19 +209,21 @@ pub struct TicketLinkHit {
 /// and smooth scroll-wheel clamping.
 #[derive(Debug, Clone, Default)]
 pub struct HitRegions {
-    pub builds_pane: Option<Rect>,
-    /// Timeline columns of the Builds Gantt (`0` when it was not drawn).
+    /// The Agents pane (ADR 029).
+    pub agents_pane: Option<Rect>,
+    /// Timeline columns of the Agents pane Gantt (`0` when it was not drawn).
     pub gantt_bar_cols: usize,
-    pub build_rows: Vec<(u16, String)>,
-    pub briefing_pane: Option<Rect>,
-    pub briefing_max_scroll: u16,
-    pub director_chat_pane: Option<Rect>,
-    pub director_chat_max_scroll: u16,
-    pub director_input_pane: Option<Rect>,
-    pub composer_geometry: Option<ComposerGeometry>,
+    /// Visible Agents pane rows `(screen y, channel id)`: ticket rows (by their build channel)
+    /// and channel rows. A ticket row whose build has no channel records nothing.
+    pub agents_rows: Vec<(u16, String)>,
+    /// Clickable `◈` integration-branch toggles `(rect, build slug)`.
+    pub branch_toggles: Vec<(Rect, String)>,
+    /// Rows the Agents pane can scroll (`0` when everything fits).
+    pub agents_max_scroll: usize,
+    /// Visible row slots of the Agents pane (below the ruler), for `PageUp` / `PageDown`.
+    pub agents_page_rows: usize,
     /// `×` remove hit regions on the composer's attachment strip: `(rect, attachment index)`.
     pub attachment_remove: Vec<(Rect, usize)>,
-    pub back_to_builds: Option<Rect>,
     pub tab_regions: Vec<(Rect, ScreenTab)>,
     pub modal_sidebar: Option<Rect>,
     pub modal_feed_rows: Vec<(u16, FeedItem)>,
@@ -381,19 +372,18 @@ static EMPTY_COMPOSER: LazyLock<Composer> = LazyLock::new(Composer::new);
 pub enum AppAction {
     None,
     SelectionChanged,
-    SendDirectorMessage(DirectorDraft),
     SendChannelMessage {
         channel_id: String,
         draft: DirectorDraft,
     },
     /// Read an image (or text) from the OS clipboard off the UI thread (live mode only).
-    /// `channel_id` is the draft the result lands in (`"general"` for the Dashboard).
+    /// `channel_id` is the draft the result lands in.
     ReadClipboard {
         channel_id: String,
     },
     /// Load a dropped/pasted local image path off the UI thread (live mode only). `raw` is the
     /// original pasted text, inserted verbatim if the path is not a readable image.
-    /// `channel_id` is the draft the result lands in (`"general"` for the Dashboard).
+    /// `channel_id` is the draft the result lands in.
     IngestPath {
         path: PathBuf,
         raw: String,
@@ -440,15 +430,15 @@ pub struct App {
     pub builds: Vec<Build>,
     pub build_turn_runs: BTreeMap<String, Vec<TurnRun>>,
     pub queued_build_ids: HashSet<String>,
+    /// Chronological non-build turns per channel id (Agents pane channel rows, ADR 029).
+    pub channel_turns: BTreeMap<String, Vec<TurnRun>>,
+    /// Non-build channels with a pending non-Lead wake (`QUEUED`).
+    pub queued_channels: BTreeSet<String>,
     pub tickets: Vec<Ticket>,
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
 
-    // Always-available Director Briefing + Chat (`#general`)
-    pub director_briefing: Option<String>,
-    pub director_messages: Vec<Message>,
-    pub director_active: bool,
-    pub general_reply_state: ChannelReplyState,
+    // `#general` freshness for its Pinned header
     pub director_last_seen_at: Option<String>,
     pub runner_overrides: Vec<RunnerOverride>,
     pub build_runner_overrides: Vec<BuildRunnerOverride>,
@@ -457,7 +447,7 @@ pub struct App {
     /// The Board's stored display timezone; UTC until the first snapshot.
     pub display_tz: chrono_tz::Tz,
 
-    // Loaded Channels tab content (when `channels_open` is true)
+    // Loaded content of the Dashboard's selected channel
     pub loaded_channel_id: Option<String>,
     pub loaded_channel_pinned_summary: Option<String>,
     pub loaded_channel_messages: Vec<Message>,
@@ -479,28 +469,22 @@ pub struct App {
 
     // Main screen navigation & layout state
     pub tabs_focused: bool,
-    pub focus: FocusPane,
     pub gantt_window: GanttWindow,
     pub gantt_scroll_offset_secs: i64,
     /// Timeline columns of the last rendered Gantt (`0` before the first frame), so keyboard
     /// zoom and scroll use the window the user sees.
     pub gantt_bar_cols: usize,
     pub collapsed_branches: HashSet<String>,
-    pub selected_build_slug: Option<String>,
+    /// First visible row of the Agents pane (ticket rows, then channel rows).
+    pub agents_scroll: usize,
+    /// Rows the Agents pane can scroll in the last frame.
+    pub agents_max_scroll: usize,
+    /// Visible row slots of the Agents pane in the last frame (`PageUp` / `PageDown` step).
+    pub agents_page_rows: usize,
 
-    pub briefing_scroll: u16,
-    pub briefing_max_scroll: u16,
-    pub director_chat_scroll: u16,
-    pub director_chat_max_scroll: u16,
-    pub director_chat_follow_bottom: bool,
-
-    // Channels tab state (`f` or `Enter` on a build, or the top-level `Channels` tab)
-    pub channels_open: bool,
-    pub channels_focus: ChannelsFocus,
+    // Dashboard channel state
+    pub dashboard_focus: DashboardFocus,
     pub selected_feed: FeedLoadTarget,
-    /// Sticky agent turn kept visible in the Channels sidebar if a focused running agent finishes
-    /// while the Channels tab is open, cleared automatically when switching feeds or closing the Channels tab.
-    pub pinned_agent_turn: Option<TurnRun>,
     pub feed_scroll: u16,
     pub feed_max_scroll: u16,
     pub feed_follow_bottom: bool,
@@ -524,17 +508,13 @@ pub struct App {
     /// position in the current frame renders with the hover style.
     pub hovered_ticket_link: Option<(LinkOwner, Position)>,
 
-    // Single @director composer input (also shared when viewing `#general` in Channels)
-    pub composer: Composer,
-    pub last_composer_width: usize,
-    /// Per-channel drafts for non-`#general` channels in the Channels tab, keyed by channel id.
-    /// Never holds `"general"`, which shares `composer` with the Dashboard.
+    /// Per-channel drafts keyed by channel id. `#general` keeps one draft wherever it is shown.
     pub channel_drafts: HashMap<String, Composer>,
     pub last_feed_composer_width: usize,
     pub status_notice: Option<String>,
     /// Renders `status_notice` as a warning instead of a success notice.
     pub status_notice_warn: bool,
-    /// A `SendDirectorMessage` was returned and its result has not been applied yet.
+    /// A `SendChannelMessage` was returned and its result has not been applied yet.
     pub send_pending: bool,
     /// Ingest outcomes that arrived while a send was pending, with their target channel;
     /// applied after it finishes.
@@ -542,10 +522,8 @@ pub struct App {
     /// Target channel draft of each in-flight ingest request, keyed by the worker's job id.
     pub ingest_targets: HashMap<u64, String>,
 
-    // Mouse hover & double-click tracking
-    pub hovered_build_slug: Option<String>,
+    // Mouse hover tracking
     pub hovered_feed_item: Option<FeedItem>,
-    pub last_build_click: Option<(String, Instant)>,
 
     pub should_quit: bool,
     pub fixture_label: Option<String>,
@@ -629,13 +607,11 @@ impl App {
             builds: Vec::new(),
             build_turn_runs: BTreeMap::new(),
             queued_build_ids: HashSet::new(),
+            channel_turns: BTreeMap::new(),
+            queued_channels: BTreeSet::new(),
             tickets: Vec::new(),
             channels: Vec::new(),
             active_turn_runs: Vec::new(),
-            director_briefing: None,
-            director_messages: Vec::new(),
-            director_active: false,
-            general_reply_state: ChannelReplyState::Idle,
             director_last_seen_at: None,
             runner_overrides: Vec::new(),
             build_runner_overrides: Vec::new(),
@@ -657,21 +633,15 @@ impl App {
             loaded_agent_raw_start: 0,
             loaded_agent_live_tokens: None,
             tabs_focused: false,
-            focus: FocusPane::Builds,
             gantt_window: GanttWindow::Auto,
             gantt_bar_cols: 0,
             gantt_scroll_offset_secs: 0,
             collapsed_branches: HashSet::new(),
-            selected_build_slug: None,
-            briefing_scroll: 0,
-            briefing_max_scroll: 0,
-            director_chat_scroll: 0,
-            director_chat_max_scroll: 0,
-            director_chat_follow_bottom: true,
-            channels_open: false,
-            channels_focus: ChannelsFocus::List,
+            agents_scroll: 0,
+            agents_max_scroll: 0,
+            agents_page_rows: 0,
+            dashboard_focus: DashboardFocus::Agents,
             selected_feed: FeedLoadTarget::Channel("general".to_string()),
-            pinned_agent_turn: None,
             feed_scroll: 0,
             feed_max_scroll: 0,
             feed_follow_bottom: true,
@@ -687,8 +657,6 @@ impl App {
             ticket_detail_max_scroll: 0,
             pinned_ticket_id: None,
             hovered_ticket_link: None,
-            composer: Composer::new(),
-            last_composer_width: 60,
             channel_drafts: HashMap::new(),
             last_feed_composer_width: 60,
             status_notice: None,
@@ -696,9 +664,7 @@ impl App {
             send_pending: false,
             deferred_ingest: Vec::new(),
             ingest_targets: HashMap::new(),
-            hovered_build_slug: None,
             hovered_feed_item: None,
-            last_build_click: None,
             should_quit: false,
             fixture_label,
             supervisor_logs: Vec::new(),
@@ -752,8 +718,7 @@ impl App {
     /// drag, an open modal, or an update job (upgrade ticket filing or restart request) in
     /// flight.
     pub fn has_unsent_draft(&self) -> bool {
-        self.composer.has_draft()
-            || self.channel_drafts.values().any(|c| c.has_draft())
+        self.channel_drafts.values().any(|c| c.has_draft())
             || self.send_pending
             || !self.ingest_targets.is_empty()
             || self.mouse_press.is_some()
@@ -777,13 +742,11 @@ impl App {
         self.builds = snap.builds;
         self.build_turn_runs = snap.build_turn_runs;
         self.queued_build_ids = snap.queued_build_ids;
+        self.channel_turns = snap.channel_turns;
+        self.queued_channels = snap.queued_channels;
         self.tickets = snap.tickets;
         self.channels = snap.channels;
         self.active_turn_runs = snap.active_turn_runs;
-        self.director_briefing = snap.director_briefing;
-        self.director_messages = snap.director_messages;
-        self.director_active = snap.director_active;
-        self.general_reply_state = snap.general_reply_state;
         self.director_last_seen_at = snap.director_last_seen_at;
         self.runner_overrides = snap.runner_overrides;
         self.build_runner_overrides = snap.build_runner_overrides;
@@ -816,39 +779,7 @@ impl App {
             self.bump_view_epoch();
         }
 
-        // Sticky focused agent handling: if the currently selected `@agent` stopped running
-        // while the Channels tab is open, keep it pinned until the user switches feeds or closes
-        // the Channels tab.
-        if !self.channels_open {
-            self.pinned_agent_turn = None;
-        } else {
-            match &self.selected_feed {
-                FeedLoadTarget::Agent(turn_id) => {
-                    let still_running = self.active_turn_runs.iter().any(|t| t.id == *turn_id);
-                    if still_running {
-                        self.pinned_agent_turn = None;
-                    } else if let Some(turn) = &snap.loaded_agent_turn {
-                        if turn.id == *turn_id {
-                            self.pinned_agent_turn = Some(turn.clone());
-                        } else {
-                            self.pinned_agent_turn = None;
-                        }
-                    } else if self
-                        .pinned_agent_turn
-                        .as_ref()
-                        .is_some_and(|p| p.id != *turn_id)
-                    {
-                        self.pinned_agent_turn = None;
-                    }
-                }
-                FeedLoadTarget::Channel(_) => {
-                    self.pinned_agent_turn = None;
-                }
-            }
-        }
-
-        // Maintain valid selections for Builds and Channels.
-        self.reconcile_selected_build();
+        // Maintain valid selections for Channels and Tickets.
         self.reconcile_selected_feed();
         self.reconcile_selected_ticket();
 
@@ -896,47 +827,38 @@ impl App {
         }
     }
 
-    /// True while the currently visible channel (Dashboard `#general`, or the Channels-selected
-    /// `#channel`) shows a Replying indicator, which drives the fast animation poll. The
-    /// Tickets tab shows no channel, and the Verify Receipt inspector hides the indicator, so
-    /// neither ever requests the fast poll.
+    /// True while the Dashboard's selected channel shows a Replying indicator, which drives the
+    /// fast animation poll. The Tickets tab shows no channel, and the Verify Receipt inspector
+    /// hides the indicator, so neither ever requests the fast poll.
     pub fn visible_channel_replying(&self) -> bool {
         match self.active_tab() {
-            ScreenTab::Channels => {
+            ScreenTab::Dashboard => {
                 let receipt_view =
                     self.feed_receipt_view && self.active_channel_receipt().is_some();
                 !receipt_view && self.active_channel_reply_state() == ChannelReplyState::Replying
             }
-            ScreenTab::Dashboard => self.general_reply_state == ChannelReplyState::Replying,
             ScreenTab::Tickets => false,
         }
     }
 
-    /// True when the Channels tab's right pane is focused on a `#channel` (not receipt view)
-    /// so its inline channel composer is actively capturing input.
+    /// True when the Dashboard's selected `#channel` is focused (not receipt view) so its
+    /// inline composer is actively capturing input.
     pub fn is_feed_channel_composer_active(&self) -> bool {
-        self.channels_open
+        !self.tickets_open
             && !self.tabs_focused
-            && self.channels_focus == ChannelsFocus::View
+            && self.dashboard_focus == DashboardFocus::Channel
             && matches!(self.selected_feed, FeedLoadTarget::Channel(_))
             && !(self.feed_receipt_view && self.active_channel_receipt().is_some())
     }
 
-    /// The draft for `channel_id` (`#general` shares the Dashboard composer). Channels
-    /// without a stored draft read as an empty composer.
+    /// The draft for `channel_id`. Channels without a stored draft read as an empty composer.
     pub fn draft_for(&self, channel_id: &str) -> &Composer {
-        if channel_id == "general" {
-            return &self.composer;
-        }
         self.channel_drafts
             .get(channel_id)
             .unwrap_or_else(|| &*EMPTY_COMPOSER)
     }
 
-    fn draft_for_mut(&mut self, channel_id: &str) -> &mut Composer {
-        if channel_id == "general" {
-            return &mut self.composer;
-        }
+    pub(crate) fn draft_for_mut(&mut self, channel_id: &str) -> &mut Composer {
         self.channel_drafts
             .entry(channel_id.to_owned())
             .or_default()
@@ -950,19 +872,16 @@ impl App {
         }
     }
 
-    /// The channel whose draft a paste or clipboard read targets right now: the Channels-selected
-    /// channel while its composer is active, otherwise the Dashboard's `#general`.
-    fn paste_target(&self) -> String {
-        if self.is_feed_channel_composer_active()
-            && let Some(cid) = self.selected_channel_id()
-        {
-            return cid.to_owned();
+    /// The channel whose draft a paste or clipboard read targets right now: the selected
+    /// channel while its composer is active, otherwise none.
+    fn paste_target(&self) -> Option<String> {
+        if !self.is_feed_channel_composer_active() {
+            return None;
         }
-        "general".to_owned()
+        self.selected_channel_id().map(str::to_owned)
     }
 
-    /// Returns the composer associated with the currently selected channel in Channels
-    /// (`#general` shares the Dashboard composer; other channels keep their own draft).
+    /// Returns the draft of the currently selected channel in Channels.
     pub fn active_feed_composer(&self) -> &Composer {
         self.selected_channel_id()
             .map_or(&*EMPTY_COMPOSER, |cid| self.draft_for(cid))
@@ -981,9 +900,6 @@ impl App {
         if hits.selection_invalid {
             self.selection_lost();
         }
-        if let Some(geom) = &hits.composer_geometry {
-            self.last_composer_width = geom.text_width;
-        }
         if let Some(geom) = &hits.modal_composer_geometry {
             self.last_feed_composer_width = geom.text_width;
         }
@@ -991,20 +907,15 @@ impl App {
         if hits.gantt_bar_cols > 0 {
             self.gantt_bar_cols = hits.gantt_bar_cols;
         }
-        self.briefing_max_scroll = hits.briefing_max_scroll;
-        self.briefing_scroll = self.briefing_scroll.min(self.briefing_max_scroll);
+        if hits.agents_pane.is_some() {
+            self.agents_max_scroll = hits.agents_max_scroll;
+            self.agents_page_rows = hits.agents_page_rows;
+            self.agents_scroll = self.agents_scroll.min(self.agents_max_scroll);
+        }
         self.feed_pinned_max_scroll = hits.modal_pinned_max_scroll;
         self.feed_pinned_scroll = self.feed_pinned_scroll.min(self.feed_pinned_max_scroll);
         self.ticket_detail_max_scroll = hits.tickets_detail_max_scroll;
         self.ticket_detail_scroll = self.ticket_detail_scroll.min(self.ticket_detail_max_scroll);
-
-        self.director_chat_max_scroll = hits.director_chat_max_scroll;
-        if self.director_chat_follow_bottom {
-            self.director_chat_scroll = self.director_chat_max_scroll;
-        } else {
-            self.director_chat_scroll =
-                self.director_chat_scroll.min(self.director_chat_max_scroll);
-        }
 
         self.feed_max_scroll = hits.modal_view_max_scroll;
         if self.feed_follow_bottom {
@@ -1181,32 +1092,21 @@ impl App {
         }
     }
 
-    /// Returns the feed target to load/tail when the Channels tab is open, or `None` when closed.
+    /// Returns the feed target to load/tail while the Dashboard is shown, or `None` on Tickets.
     pub fn active_feed_load_target(&self) -> Option<&FeedLoadTarget> {
-        if self.channels_open {
+        if !self.tickets_open {
             Some(&self.selected_feed)
         } else {
             None
         }
     }
 
-    /// Builds shown in the top Gantt pane: active (non-merged, non-aborted) builds,
-    /// plus the currently selected build if it transitioned to merged/aborted while the Builds
-    /// pane is focused.
+    /// Builds shown as ticket rows in the Agents pane: every build that is not merged or
+    /// aborted (ADR 029: no row selection, so no sticky finished build).
     pub fn visible_builds(&self) -> Vec<&Build> {
-        let sticky_selected = !self.tabs_focused
-            && !self.channels_open
-            && !self.tickets_open
-            && self.focus == FocusPane::Builds;
         self.builds
             .iter()
-            .filter(|b| {
-                let is_done = matches!(b.status.as_str(), "merged" | "aborted");
-                if !is_done {
-                    return true;
-                }
-                sticky_selected && self.selected_build_slug.as_deref() == Some(b.slug.as_str())
-            })
+            .filter(|b| !matches!(b.status.as_str(), "merged" | "aborted"))
             .collect()
     }
 
@@ -1452,12 +1352,6 @@ impl App {
         }
     }
 
-    pub fn selected_build_index(&self) -> Option<usize> {
-        let rows = self.visible_build_rows();
-        let slug = self.selected_build_slug.as_deref()?;
-        rows.iter().position(|r| r.build.slug == slug)
-    }
-
     /// Channels shown in the Channels tab sidebar: repo channels first, then build channels
     /// for active builds (or the currently selected build channel while the Channels tab is open).
     pub fn visible_channels(&self) -> Vec<&TuiChannelSummary> {
@@ -1478,7 +1372,7 @@ impl App {
                 if c.kind == "repo" || c.kind == "custom" {
                     return true;
                 }
-                if self.channels_open
+                if !self.tickets_open
                     && matches!(&self.selected_feed, FeedLoadTarget::Channel(sel) if *sel == c.id)
                 {
                     return true;
@@ -1488,42 +1382,14 @@ impl App {
             .collect()
     }
 
-    /// Running agents shown under `AGENTS` in the Channels tab sidebar, plus a sticky finished
-    /// agent while the Channels tab is open and it remains selected.
-    pub fn visible_agents(&self) -> Vec<(&TurnRun, bool)> {
-        let mut out: Vec<(&TurnRun, bool)> =
-            self.active_turn_runs.iter().map(|t| (t, true)).collect();
-
-        if self.channels_open
-            && let Some(pinned) = &self.pinned_agent_turn
-            && !out.iter().any(|(t, _)| t.id == pinned.id)
-        {
-            out.push((pinned, false));
-        }
-
-        out
-    }
-
-    fn reconcile_selected_build(&mut self) {
-        if self.selected_build_index().is_none() {
-            self.selected_build_slug = self
-                .visible_build_rows()
-                .first()
-                .map(|r| r.build.slug.clone());
-        }
-    }
-
     fn reconcile_selected_feed(&mut self) {
-        if !self.channels_open {
-            self.pinned_agent_turn = None;
-        }
-
         let target_visible = match &self.selected_feed {
             FeedLoadTarget::Channel(cid) => {
                 self.visible_channels().iter().any(|c| c.id == *cid)
                     || self.visible_dms().iter().any(|c| c.id == *cid)
             }
-            FeedLoadTarget::Agent(tid) => self.visible_agents().iter().any(|(t, _)| t.id == *tid),
+            // An `@agent` stream is opened explicitly and stays until another selection.
+            FeedLoadTarget::Agent(_) => true,
         };
 
         if !target_visible {
@@ -1539,7 +1405,6 @@ impl App {
             if self.selected_feed != next_target {
                 self.bump_view_epoch();
                 self.selected_feed = next_target;
-                self.pinned_agent_turn = None;
                 self.loaded_channel_id = None;
                 self.loaded_channel_pinned_summary = None;
                 self.loaded_channel_messages.clear();
@@ -1694,8 +1559,7 @@ impl App {
     /// Tickets with nothing selected).
     pub fn link_owner(&self) -> Option<LinkOwner> {
         match self.active_tab() {
-            ScreenTab::Dashboard => Some(LinkOwner::Dashboard),
-            ScreenTab::Channels => match &self.selected_feed {
+            ScreenTab::Dashboard => match &self.selected_feed {
                 FeedLoadTarget::Channel(cid)
                     if !(self.feed_receipt_view && self.active_channel_receipt().is_some()) =>
                 {
@@ -1714,8 +1578,8 @@ impl App {
         }
     }
 
-    /// Opens a channel link: switches to the Channels tab directly onto `channel_id` and focuses
-    /// the channel pane. An unknown channel leaves the screen unchanged with a warning notice.
+    /// Opens a channel link: switches to the Dashboard with `channel_id` selected and its pane
+    /// focused. An unknown channel leaves the screen unchanged with a warning notice.
     pub(crate) fn open_channel_link(&mut self, channel_id: &str) -> AppAction {
         if !self.channels.iter().any(|c| c.id == channel_id) {
             self.set_notice(format!("Channel #{channel_id} not found"), true);
@@ -1726,10 +1590,9 @@ impl App {
         self.hovered_ticket_id = None;
         self.pinned_ticket_id = None;
         self.hovered_ticket_link = None;
+        self.tabs_focused = false;
         self.select_channel(channel_id.to_string());
-        self.channels_open = true;
-        self.channels_focus = ChannelsFocus::View;
-        self.reconcile_selected_build();
+        self.dashboard_focus = DashboardFocus::Channel;
         AppAction::SelectionChanged
     }
 
@@ -1771,105 +1634,55 @@ impl App {
     pub fn active_tab(&self) -> ScreenTab {
         if self.tickets_open {
             ScreenTab::Tickets
-        } else if self.channels_open {
-            ScreenTab::Channels
         } else {
             ScreenTab::Dashboard
         }
     }
 
     pub(super) fn switch_tab(&mut self, tab: ScreenTab) -> AppAction {
-        if tab != self.active_tab() {
+        let prev_tab = self.active_tab();
+        if tab != prev_tab {
             self.bump_view_epoch();
+            self.hovered_ticket_link = None;
         }
         match tab {
             ScreenTab::Dashboard => {
-                let was_channels = self.channels_open;
                 self.tickets_open = false;
                 self.hovered_ticket_id = None;
                 self.pinned_ticket_id = None;
                 self.hovered_ticket_link = None;
-                if was_channels {
-                    self.close_channels();
-                    AppAction::SelectionChanged
-                } else {
-                    AppAction::None
-                }
-            }
-            ScreenTab::Channels => {
-                self.tickets_open = false;
-                self.hovered_ticket_id = None;
-                self.pinned_ticket_id = None;
-                self.hovered_ticket_link = None;
-                if !self.channels_open {
-                    self.open_channels_list();
-                    AppAction::SelectionChanged
-                } else {
-                    AppAction::None
-                }
+                self.reconcile_selected_feed();
             }
             ScreenTab::Tickets => {
-                let was_channels = self.channels_open;
-                if was_channels {
-                    self.close_channels();
-                }
                 self.tickets_open = true;
-                self.reconcile_selected_build();
+                self.feed_receipt_view = false;
+                self.hovered_feed_item = None;
+                self.reconcile_selected_feed();
                 self.reconcile_selected_ticket();
-                if was_channels {
-                    AppAction::SelectionChanged
-                } else {
-                    AppAction::None
-                }
             }
         }
-    }
-
-    fn set_focus(&mut self, next: FocusPane) {
-        self.focus = next;
-        self.reconcile_selected_build();
-    }
-
-    fn open_channels_list(&mut self) {
-        self.bump_view_epoch();
-        self.reconcile_selected_feed();
-        self.channels_open = true;
-        self.feed_receipt_view = false;
-        self.channels_focus = ChannelsFocus::List;
-        self.reconcile_selected_build();
-    }
-
-    fn open_build_feed(&mut self, slug: &str) -> bool {
-        let ch_id = self
-            .builds
-            .iter()
-            .find(|b| b.slug == slug)
-            .and_then(|b| build_channel_in(&self.channels, &b.id));
-        if let Some(ch_id) = ch_id {
-            self.bump_view_epoch();
-            self.select_channel(ch_id);
-            self.channels_open = true;
-            self.channels_focus = ChannelsFocus::List;
-            self.reconcile_selected_build();
-            true
+        // Leaving or entering the Dashboard changes which feed is loaded and tailed.
+        if tab != prev_tab {
+            AppAction::SelectionChanged
         } else {
-            false
+            AppAction::None
         }
     }
 
-    fn close_channels(&mut self) {
-        // Reconcile while `channels_open` is still true so a build that finished during Feed
-        // inspection cannot become sticky on return to Build mode.
-        self.reconcile_selected_build();
-        self.bump_view_epoch();
-        self.channels_open = false;
-        self.feed_receipt_view = false;
-        self.hovered_feed_item = None;
-        self.pinned_agent_turn = None;
-        self.reconcile_selected_feed();
+    fn set_focus(&mut self, next: DashboardFocus) {
+        self.dashboard_focus = next;
     }
 
-    /// Flattened navigable items in the Channels tab sidebar (`CHANNELS` followed by `AGENTS`).
+    /// Focuses the selected channel's composer (`i` / `/`), when a channel is selected.
+    fn focus_channel_composer(&mut self) {
+        if matches!(self.selected_feed, FeedLoadTarget::Channel(_)) {
+            self.feed_receipt_view = false;
+            self.set_focus(DashboardFocus::Channel);
+            self.status_notice = None;
+        }
+    }
+
+    /// Flattened navigable items in the channel list (`CHANNELS` followed by `CHATS`).
     pub fn feed_items(&self) -> Vec<FeedItem> {
         let mut items: Vec<FeedItem> = self
             .visible_channels()
@@ -1881,14 +1694,6 @@ impl App {
                 .into_iter()
                 .map(|c| FeedItem::Channel(c.id.clone())),
         );
-
-        for (turn, running) in self.visible_agents() {
-            items.push(FeedItem::Agent {
-                turn_id: turn.id.clone(),
-                actor: turn.actor.clone(),
-                running,
-            });
-        }
         items
     }
 
@@ -1898,8 +1703,7 @@ impl App {
             .iter()
             .position(|item| match (item, &self.selected_feed) {
                 (FeedItem::Channel(cid), FeedLoadTarget::Channel(sel)) => cid == sel,
-                (FeedItem::Agent { turn_id, .. }, FeedLoadTarget::Agent(sel)) => turn_id == sel,
-                _ => false,
+                (FeedItem::Channel(_), FeedLoadTarget::Agent(_)) => false,
             })
     }
 
@@ -1919,10 +1723,33 @@ impl App {
             self.loaded_channel_reply_state = ChannelReplyState::Idle;
         }
         self.selected_feed = FeedLoadTarget::Channel(channel_id);
-        self.pinned_agent_turn = None;
         self.feed_receipt_view = false;
         self.feed_scroll = 0;
         self.feed_follow_bottom = true;
+    }
+
+    /// Opens a turn's `@agent` stream in the Dashboard's channel pane and focuses it. The stream
+    /// stays selected after the turn finishes, until another channel is selected.
+    pub fn open_agent_stream(&mut self, turn_id: String) -> AppAction {
+        if self.tickets_open {
+            self.switch_tab(ScreenTab::Dashboard);
+        }
+        self.tabs_focused = false;
+        self.set_focus(DashboardFocus::Channel);
+        let next_target = FeedLoadTarget::Agent(turn_id);
+        if self.selected_feed == next_target {
+            return AppAction::None;
+        }
+        self.bump_view_epoch();
+        self.selected_feed = next_target;
+        self.loaded_channel_build = None;
+        self.loaded_channel_receipt = None;
+        self.loaded_channel_reply_state = ChannelReplyState::Idle;
+        self.feed_receipt_view = false;
+        self.feed_scroll = 0;
+        self.feed_follow_bottom = true;
+        self.feed_pinned_scroll = 0;
+        AppAction::SelectionChanged
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> AppAction {
@@ -1967,15 +1794,15 @@ impl App {
             return self.handle_tickets_key(key);
         }
 
-        if self.channels_open {
+        if self.dashboard_focus != DashboardFocus::Agents {
             return self.handle_channels_key(key);
         }
+        self.handle_agents_key(key)
+    }
 
-        if self.focus == FocusPane::DirectorInput {
-            return self.handle_director_input_key(key);
-        }
-
-        // Main screen global controls
+    /// Agents pane keys (ADR 029): `↑`/`↓` zoom, `←`/`→` pan, `PageUp`/`PageDown` scroll rows,
+    /// `Tab` to the channel list, `Shift+Tab` / `i` to the selected channel.
+    fn handle_agents_key(&mut self, key: KeyEvent) -> AppAction {
         if key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Char('q') => {
@@ -1983,12 +1810,8 @@ impl App {
                     return AppAction::Quit;
                 }
                 KeyCode::Char('i') | KeyCode::Char('/') => {
-                    self.set_focus(FocusPane::DirectorInput);
-                    self.status_notice = None;
+                    self.focus_channel_composer();
                     return AppAction::None;
-                }
-                KeyCode::Char('f') => {
-                    return self.switch_tab(ScreenTab::Channels);
                 }
                 KeyCode::Char('1') => {
                     return self.switch_tab(ScreenTab::Dashboard);
@@ -1996,42 +1819,12 @@ impl App {
                 KeyCode::Char('2') => {
                     return self.switch_tab(ScreenTab::Tickets);
                 }
-                KeyCode::Char('3') => {
-                    return self.switch_tab(ScreenTab::Channels);
-                }
-                KeyCode::Char(' ') => {
-                    if self.focus == FocusPane::Builds
-                        && let Some(slug) = self.selected_build_slug.clone()
-                        && let Some(b) = self.builds.iter().find(|b| b.slug == slug)
-                        && self.is_integration_branch(b)
-                        && !self.collapsed_branches.remove(&slug)
-                    {
-                        self.collapsed_branches.insert(slug);
-                    }
+                KeyCode::Char('[') | KeyCode::Char('k') => {
+                    self.zoom_gantt(true);
                     return AppAction::None;
                 }
-                KeyCode::Char('[') => {
-                    if self.focus == FocusPane::Builds {
-                        let now = self.now();
-                        let cur_win = {
-                            let rows = self.visible_build_rows();
-                            self.gantt_window_secs(&rows, now)
-                        };
-                        self.gantt_window = self.gantt_window.zoom_in_from(cur_win);
-                        self.clamp_gantt_scroll(now);
-                    }
-                    return AppAction::None;
-                }
-                KeyCode::Char(']') => {
-                    if self.focus == FocusPane::Builds {
-                        let now = self.now();
-                        let cur_win = {
-                            let rows = self.visible_build_rows();
-                            self.gantt_window_secs(&rows, now)
-                        };
-                        self.gantt_window = self.gantt_window.zoom_out_from(cur_win);
-                        self.clamp_gantt_scroll(now);
-                    }
+                KeyCode::Char(']') | KeyCode::Char('j') => {
+                    self.zoom_gantt(false);
                     return AppAction::None;
                 }
                 _ => {}
@@ -2039,43 +1832,67 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.set_focus(FocusPane::DirectorInput);
-                self.status_notice = None;
+            KeyCode::Tab => {
+                self.set_focus(DashboardFocus::List);
+                AppAction::None
+            }
+            KeyCode::BackTab => {
+                self.set_focus(DashboardFocus::Channel);
                 AppAction::None
             }
             KeyCode::Esc => {
                 self.tabs_focused = true;
-                self.reconcile_selected_build();
                 AppAction::None
             }
-            KeyCode::Down | KeyCode::Char('j') => self.move_down_main(1),
-            KeyCode::Up | KeyCode::Char('k') => self.move_up_main(1),
+            KeyCode::Up => {
+                self.zoom_gantt(true);
+                AppAction::None
+            }
+            KeyCode::Down => {
+                self.zoom_gantt(false);
+                AppAction::None
+            }
             KeyCode::Left => {
-                if self.focus == FocusPane::Builds {
-                    self.scroll_gantt_left();
-                }
+                self.scroll_gantt_left();
                 AppAction::None
             }
             KeyCode::Right => {
-                if self.focus == FocusPane::Builds {
-                    self.scroll_gantt_right();
-                }
+                self.scroll_gantt_right();
                 AppAction::None
             }
-            KeyCode::PageDown => self.move_down_main(8),
-            KeyCode::PageUp => self.move_up_main(8),
-            KeyCode::Enter => {
-                if self.focus == FocusPane::Builds
-                    && let Some(slug) = self.selected_build_slug.clone()
-                    && self.open_build_feed(&slug)
-                {
-                    return AppAction::SelectionChanged;
-                }
+            KeyCode::PageDown => {
+                self.scroll_agents_rows(self.agents_page_rows.max(1) as isize);
+                AppAction::None
+            }
+            KeyCode::PageUp => {
+                self.scroll_agents_rows(-(self.agents_page_rows.max(1) as isize));
                 AppAction::None
             }
             _ => AppAction::None,
         }
+    }
+
+    /// Zooms the Agents pane timeline window in (`true`) or out, keeping the pan in range.
+    pub(super) fn zoom_gantt(&mut self, zoom_in: bool) {
+        let now = self.now();
+        let cur_win = {
+            let rows = self.visible_build_rows();
+            self.gantt_window_secs(&rows, now)
+        };
+        self.gantt_window = if zoom_in {
+            self.gantt_window.zoom_in_from(cur_win)
+        } else {
+            self.gantt_window.zoom_out_from(cur_win)
+        };
+        self.clamp_gantt_scroll(now);
+    }
+
+    /// Scrolls the Agents pane rows by `delta`, within the last frame's bounds.
+    pub(super) fn scroll_agents_rows(&mut self, delta: isize) {
+        self.agents_scroll = self
+            .agents_scroll
+            .saturating_add_signed(delta)
+            .min(self.agents_max_scroll);
     }
 
     /// Flips the Verify Receipt inspector for the selected channel. Returns `false` (no-op)
@@ -2126,31 +1943,24 @@ impl App {
                     self.tabs_focused = true;
                     return AppAction::None;
                 }
-                KeyCode::Char('1') | KeyCode::Char('f') => {
+                KeyCode::Char('1') => {
                     return self.switch_tab(ScreenTab::Dashboard);
                 }
                 KeyCode::Char('2') => {
                     return self.switch_tab(ScreenTab::Tickets);
                 }
-                KeyCode::Char('3') => {
-                    return self.switch_tab(ScreenTab::Channels);
-                }
                 KeyCode::Char('i') | KeyCode::Char('/') => {
-                    if matches!(self.selected_feed, FeedLoadTarget::Channel(_)) {
-                        self.feed_receipt_view = false;
-                        self.channels_focus = ChannelsFocus::View;
-                        self.status_notice = None;
-                    }
+                    self.focus_channel_composer();
                     return AppAction::None;
                 }
                 KeyCode::Char('v') => {
                     self.toggle_feed_receipt_view();
                     return AppAction::None;
                 }
-                KeyCode::Char('n') if self.channels_focus == ChannelsFocus::List => {
+                KeyCode::Char('n') if self.dashboard_focus == DashboardFocus::List => {
                     return self.open_dm_picker();
                 }
-                KeyCode::Char('x') if self.channels_focus == ChannelsFocus::List => {
+                KeyCode::Char('x') if self.dashboard_focus == DashboardFocus::List => {
                     if let FeedLoadTarget::Channel(id) = &self.selected_feed
                         && self.selected_dm_peer().is_some()
                     {
@@ -2167,18 +1977,18 @@ impl App {
                     return AppAction::None;
                 }
                 KeyCode::Char('g') => {
-                    if self.channels_focus == ChannelsFocus::View {
+                    if self.dashboard_focus == DashboardFocus::Channel {
                         self.feed_follow_bottom = false;
                         self.feed_scroll = 0;
                     }
                     return AppAction::None;
                 }
                 KeyCode::Char('h') | KeyCode::Left => {
-                    self.channels_focus = ChannelsFocus::List;
+                    self.dashboard_focus = DashboardFocus::List;
                     return AppAction::None;
                 }
                 KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
-                    self.channels_focus = ChannelsFocus::View;
+                    self.dashboard_focus = DashboardFocus::Channel;
                     return AppAction::None;
                 }
                 _ => {}
@@ -2186,15 +1996,23 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.channels_focus = match self.channels_focus {
-                    ChannelsFocus::List => ChannelsFocus::View,
-                    ChannelsFocus::View => ChannelsFocus::List,
+            KeyCode::Tab => {
+                self.dashboard_focus = match self.dashboard_focus {
+                    DashboardFocus::List => DashboardFocus::Channel,
+                    DashboardFocus::Channel | DashboardFocus::Agents => DashboardFocus::Agents,
                 };
                 AppAction::None
             }
-            KeyCode::Down | KeyCode::Char('j') => match self.channels_focus {
-                ChannelsFocus::List => {
+            KeyCode::BackTab => {
+                self.dashboard_focus = match self.dashboard_focus {
+                    DashboardFocus::List => DashboardFocus::Agents,
+                    DashboardFocus::Channel | DashboardFocus::Agents => DashboardFocus::List,
+                };
+                AppAction::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => match self.dashboard_focus {
+                DashboardFocus::Agents => AppAction::None,
+                DashboardFocus::List => {
                     let items = self.feed_items();
                     if items.is_empty() {
                         return AppAction::None;
@@ -2203,13 +2021,14 @@ impl App {
                     let next = (curr + 1).min(items.len() - 1);
                     self.select_feed_item(&items[next])
                 }
-                ChannelsFocus::View => {
+                DashboardFocus::Channel => {
                     self.scroll_feed_view_down(1);
                     AppAction::None
                 }
             },
-            KeyCode::Up | KeyCode::Char('k') => match self.channels_focus {
-                ChannelsFocus::List => {
+            KeyCode::Up | KeyCode::Char('k') => match self.dashboard_focus {
+                DashboardFocus::Agents => AppAction::None,
+                DashboardFocus::List => {
                     let items = self.feed_items();
                     if items.is_empty() {
                         return AppAction::None;
@@ -2218,19 +2037,19 @@ impl App {
                     let prev = curr.saturating_sub(1);
                     self.select_feed_item(&items[prev])
                 }
-                ChannelsFocus::View => {
+                DashboardFocus::Channel => {
                     self.scroll_feed_view_up(1);
                     AppAction::None
                 }
             },
             KeyCode::PageDown => {
-                if self.channels_focus == ChannelsFocus::View {
+                if self.dashboard_focus == DashboardFocus::Channel {
                     self.scroll_feed_view_down(10);
                 }
                 AppAction::None
             }
             KeyCode::PageUp => {
-                if self.channels_focus == ChannelsFocus::View {
+                if self.dashboard_focus == DashboardFocus::Channel {
                     self.scroll_feed_view_up(10);
                 }
                 AppAction::None
@@ -2240,9 +2059,16 @@ impl App {
     }
 
     fn handle_feed_channel_input_key(&mut self, key: KeyEvent) -> AppAction {
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            self.channels_focus = ChannelsFocus::List;
-            return AppAction::None;
+        match key.code {
+            KeyCode::Tab => {
+                self.set_focus(DashboardFocus::Agents);
+                return AppAction::None;
+            }
+            KeyCode::BackTab => {
+                self.set_focus(DashboardFocus::List);
+                return AppAction::None;
+            }
+            _ => {}
         }
         if key.code == KeyCode::PageUp {
             if key.modifiers.contains(KeyModifiers::SHIFT)
@@ -2344,9 +2170,6 @@ impl App {
                 KeyCode::Char('2') => {
                     return self.switch_tab(ScreenTab::Tickets);
                 }
-                KeyCode::Char('3') | KeyCode::Char('f') => {
-                    return self.switch_tab(ScreenTab::Channels);
-                }
                 KeyCode::Char('g') => {
                     if self.tickets_focus == TicketsFocus::Detail {
                         self.ticket_detail_scroll = 0;
@@ -2420,11 +2243,7 @@ impl App {
     }
 
     fn handle_tabs_key(&mut self, key: KeyEvent) -> AppAction {
-        const TABS: [ScreenTab; 3] = [
-            ScreenTab::Dashboard,
-            ScreenTab::Tickets,
-            ScreenTab::Channels,
-        ];
+        const TABS: [ScreenTab; 2] = [ScreenTab::Dashboard, ScreenTab::Tickets];
 
         if key.modifiers.is_empty() {
             match key.code {
@@ -2438,21 +2257,12 @@ impl App {
                 KeyCode::Char('2') => {
                     return self.switch_tab(ScreenTab::Tickets);
                 }
-                KeyCode::Char('3') => {
-                    return self.switch_tab(ScreenTab::Channels);
-                }
                 KeyCode::Char('i') | KeyCode::Char('/') => {
-                    if self.active_tab() == ScreenTab::Dashboard {
-                        self.tabs_focused = false;
-                        self.set_focus(FocusPane::DirectorInput);
-                        self.status_notice = None;
-                    } else if self.active_tab() == ScreenTab::Channels
+                    if self.active_tab() == ScreenTab::Dashboard
                         && matches!(self.selected_feed, FeedLoadTarget::Channel(_))
                     {
                         self.tabs_focused = false;
-                        self.feed_receipt_view = false;
-                        self.channels_focus = ChannelsFocus::View;
-                        self.status_notice = None;
+                        self.focus_channel_composer();
                     }
                     return AppAction::None;
                 }
@@ -2480,14 +2290,14 @@ impl App {
             KeyCode::Tab | KeyCode::Enter => {
                 self.tabs_focused = false;
                 if self.active_tab() == ScreenTab::Dashboard {
-                    self.set_focus(FocusPane::Builds);
+                    self.set_focus(DashboardFocus::Agents);
                 }
                 AppAction::None
             }
             KeyCode::BackTab => {
                 self.tabs_focused = false;
                 if self.active_tab() == ScreenTab::Dashboard {
-                    self.set_focus(FocusPane::DirectorInput);
+                    self.set_focus(DashboardFocus::Channel);
                     self.status_notice = None;
                 }
                 AppAction::None
@@ -2497,102 +2307,9 @@ impl App {
         }
     }
 
-    fn handle_director_input_key(&mut self, key: KeyEvent) -> AppAction {
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            self.set_focus(FocusPane::Builds);
-            return AppAction::None;
-        }
-        if key.code == KeyCode::PageUp {
-            if key.modifiers.contains(KeyModifiers::SHIFT)
-                || key.modifiers.contains(KeyModifiers::ALT)
-            {
-                self.briefing_scroll = self.briefing_scroll.saturating_sub(8);
-            } else {
-                let base = if self.director_chat_follow_bottom {
-                    self.director_chat_max_scroll
-                } else {
-                    self.director_chat_scroll.min(self.director_chat_max_scroll)
-                };
-                self.director_chat_follow_bottom = false;
-                self.director_chat_scroll = base.saturating_sub(8);
-            }
-            return AppAction::None;
-        }
-        if key.code == KeyCode::PageDown {
-            if key.modifiers.contains(KeyModifiers::SHIFT)
-                || key.modifiers.contains(KeyModifiers::ALT)
-            {
-                self.briefing_scroll = self
-                    .briefing_scroll
-                    .saturating_add(8)
-                    .min(self.briefing_max_scroll);
-            } else if !self.director_chat_follow_bottom {
-                let next = self.director_chat_scroll.saturating_add(8);
-                if next >= self.director_chat_max_scroll {
-                    self.director_chat_scroll = self.director_chat_max_scroll;
-                    self.director_chat_follow_bottom = true;
-                } else {
-                    self.director_chat_scroll = next;
-                }
-            }
-            return AppAction::None;
-        }
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
-        {
-            return AppAction::ReadClipboard {
-                channel_id: "general".to_owned(),
-            };
-        }
-        match self.composer.handle_key(key, self.last_composer_width) {
-            ComposerEvent::None => AppAction::None,
-            ComposerEvent::Cancel => {
-                self.tabs_focused = true;
-                AppAction::None
-            }
-            ComposerEvent::Submit(draft) => {
-                if self.send_pending {
-                    self.set_notice("Send in progress", true);
-                    return AppAction::None;
-                }
-                self.send_pending = true;
-                AppAction::SendDirectorMessage(draft)
-            }
-        }
-    }
-
     pub(crate) fn set_notice(&mut self, msg: impl Into<String>, warn: bool) {
         self.status_notice = Some(msg.into());
         self.status_notice_warn = warn;
-    }
-
-    /// Applies the result of a `SendDirectorMessage`. The composer (text, attachments, cursor)
-    /// is only cleared on success; on failure the whole draft is kept for an explicit retry.
-    /// `Ok` carries the number of images sent.
-    pub fn finish_director_send(&mut self, result: Result<usize, String>) {
-        self.send_pending = false;
-        match result {
-            Ok(images) => {
-                self.composer.clear();
-                self.set_focus(FocusPane::DirectorInput);
-                self.director_chat_follow_bottom = true;
-                let msg = match images {
-                    0 => "Sent to #general".to_string(),
-                    1 => "Sent to #general (+1 image)".to_string(),
-                    n => format!("Sent to #general (+{n} images)"),
-                };
-                self.set_notice(msg, false);
-            }
-            Err(err) => {
-                self.set_notice(
-                    format!("Send failed: {err} — draft kept (Enter to retry)"),
-                    true,
-                );
-            }
-        }
-        for (target, outcome) in std::mem::take(&mut self.deferred_ingest) {
-            self.apply_ingest_outcome_to(&target, outcome);
-        }
     }
 
     /// Handles a bracketed paste. Pure: never touches the filesystem or clipboard. An exactly
@@ -2603,15 +2320,9 @@ impl App {
         if self.update_modal.is_some() {
             return AppAction::None;
         }
-        let on_dashboard_input = !self.tabs_focused
-            && !self.channels_open
-            && !self.tickets_open
-            && self.focus == FocusPane::DirectorInput;
-        let on_feed_input = self.is_feed_channel_composer_active();
-        if !on_dashboard_input && !on_feed_input {
+        let Some(channel_id) = self.paste_target() else {
             return AppAction::None;
-        }
-        let channel_id = self.paste_target();
+        };
         if text.is_empty() {
             return AppAction::ReadClipboard { channel_id };
         }
@@ -2626,14 +2337,10 @@ impl App {
         AppAction::None
     }
 
-    /// Test shim: applies an outcome to the currently visible composer (the Channels-selected
-    /// channel while Channels is open, otherwise `#general`).
+    /// Test shim: applies an outcome to the selected channel's draft.
     #[cfg(test)]
     pub fn apply_ingest_outcome(&mut self, outcome: IngestOutcome) {
-        let target = match self.selected_channel_id() {
-            Some(cid) if self.channels_open => cid.to_owned(),
-            _ => "general".to_owned(),
-        };
+        let target = self.selected_channel_id().unwrap_or("general").to_owned();
         self.apply_ingest_outcome_to(&target, outcome);
     }
 
@@ -2660,9 +2367,8 @@ impl App {
             return;
         }
         let visible = match self.selected_channel_id() {
-            Some(cid) if self.channels_open => cid,
-            _ if self.channels_open => "",
-            _ => "general",
+            Some(cid) if !self.tickets_open => cid,
+            _ => "",
         };
         let suffix = if channel_id == visible {
             String::new()
@@ -2750,81 +2456,13 @@ impl App {
         }
     }
 
-    fn move_down_main(&mut self, scroll_lines: u16) -> AppAction {
-        match self.focus {
-            FocusPane::Builds => {
-                let visible: Vec<String> = self
-                    .visible_build_rows()
-                    .into_iter()
-                    .map(|r| r.build.slug.clone())
-                    .collect();
-                if visible.is_empty() {
-                    return AppAction::None;
-                }
-                let curr = self
-                    .selected_build_slug
-                    .as_deref()
-                    .and_then(|s| visible.iter().position(|v| v == s))
-                    .unwrap_or(0);
-                let step = if scroll_lines > 1 {
-                    scroll_lines as usize
-                } else {
-                    1
-                };
-                let next = (curr + step).min(visible.len() - 1);
-                if self.selected_build_slug.as_deref() != Some(visible[next].as_str()) {
-                    self.selected_build_slug = Some(visible[next].clone());
-                }
-                AppAction::None
-            }
-            FocusPane::DirectorInput => AppAction::None,
-        }
-    }
-
-    fn move_up_main(&mut self, scroll_lines: u16) -> AppAction {
-        match self.focus {
-            FocusPane::Builds => {
-                let visible: Vec<String> = self
-                    .visible_build_rows()
-                    .into_iter()
-                    .map(|r| r.build.slug.clone())
-                    .collect();
-                if visible.is_empty() {
-                    return AppAction::None;
-                }
-                let curr = self
-                    .selected_build_slug
-                    .as_deref()
-                    .and_then(|s| visible.iter().position(|v| v == s))
-                    .unwrap_or(0);
-                let step = if scroll_lines > 1 {
-                    scroll_lines as usize
-                } else {
-                    1
-                };
-                let prev = curr.saturating_sub(step);
-                if self.selected_build_slug.as_deref() != Some(visible[prev].as_str()) {
-                    self.selected_build_slug = Some(visible[prev].clone());
-                }
-                AppAction::None
-            }
-            FocusPane::DirectorInput => AppAction::None,
-        }
-    }
-
     pub(super) fn select_feed_item(&mut self, item: &FeedItem) -> AppAction {
         let next_target = match item {
             FeedItem::Channel(cid) => FeedLoadTarget::Channel(cid.clone()),
-            FeedItem::Agent { turn_id, .. } => FeedLoadTarget::Agent(turn_id.clone()),
         };
         if self.selected_feed != next_target {
             self.bump_view_epoch();
             self.selected_feed = next_target;
-            if !matches!(&self.selected_feed, FeedLoadTarget::Agent(tid)
-                if self.pinned_agent_turn.as_ref().is_some_and(|p| p.id == *tid))
-            {
-                self.pinned_agent_turn = None;
-            }
             self.loaded_channel_build = None;
             self.loaded_channel_receipt = None;
             self.loaded_channel_reply_state = ChannelReplyState::Idle;
@@ -2912,117 +2550,62 @@ impl App {
             return self.handle_tickets_mouse(mouse, pos, hits);
         }
 
-        if self.channels_open {
-            return self.handle_channels_mouse(mouse, pos, hits);
+        if let Some(action) = self.handle_agents_mouse(mouse, pos, hits) {
+            return action;
         }
+        self.handle_channels_mouse(mouse, pos, hits)
+    }
 
-        match mouse.kind {
-            MouseEventKind::Moved => {
-                self.hovered_feed_item = None;
-                self.hovered_build_slug =
-                    hits.builds_pane.filter(|r| r.contains(pos)).and_then(|_| {
-                        hits.build_rows
-                            .iter()
-                            .find(|(y, _)| *y == mouse.row)
-                            .map(|(_, slug)| slug.clone())
-                    });
-                AppAction::None
-            }
+    /// Agents pane mouse (ADR 029): a `◈` click toggles its integration branch, a row click
+    /// opens that row's channel with the composer focused, any other click focuses the pane,
+    /// and the wheel scrolls rows. `None` when the event is outside the pane.
+    fn handle_agents_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        pos: Position,
+        hits: &HitRegions,
+    ) -> Option<AppAction> {
+        if !hits.agents_pane.is_some_and(|r| r.contains(pos)) {
+            return None;
+        }
+        Some(match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(&(_, idx)) =
-                    hits.attachment_remove.iter().find(|(r, _)| r.contains(pos))
-                {
-                    // A chip drawn by a Channels-tab channel composer (stale frame after leaving
-                    // Channels) must never remove from the Dashboard draft.
-                    if hits.composer_owner.as_deref() != Some("general") {
-                        return AppAction::None;
+                if let Some((_, slug)) = hits.branch_toggles.iter().find(|(r, _)| r.contains(pos)) {
+                    if !self.collapsed_branches.remove(slug) {
+                        self.collapsed_branches.insert(slug.clone());
                     }
-                    // `×` removes that attachment, keeping text and cursor, focusing the composer.
-                    self.composer.remove_attachment(idx);
-                    if self.focus != FocusPane::DirectorInput {
-                        self.set_focus(FocusPane::DirectorInput);
-                    }
-                    return AppAction::None;
+                    return Some(AppAction::None);
                 }
-                if hits.director_input_pane.is_some_and(|r| r.contains(pos)) {
-                    if self.focus != FocusPane::DirectorInput {
-                        self.set_focus(FocusPane::DirectorInput);
-                        self.status_notice = None;
-                    }
-                    if let Some(geom) = &hits.composer_geometry
-                        && geom.inner_rect.contains(pos)
-                    {
-                        self.composer.set_cursor_from_click(pos, geom);
-                    }
-                    return AppAction::None;
+                if let Some((_, cid)) = hits.agents_rows.iter().find(|(y, _)| *y == mouse.row) {
+                    return Some(self.open_channel_link(&cid.clone()));
                 }
-                if hits.briefing_pane.is_some_and(|r| r.contains(pos))
-                    || hits.director_chat_pane.is_some_and(|r| r.contains(pos))
-                {
-                    if self.focus != FocusPane::DirectorInput {
-                        self.set_focus(FocusPane::DirectorInput);
-                        self.status_notice = None;
-                    }
-                    return AppAction::None;
-                }
-                if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
-                    self.set_focus(FocusPane::Builds);
-                    if let Some((_, slug)) = hits.build_rows.iter().find(|(y, _)| *y == mouse.row) {
-                        let slug = slug.clone();
-                        let now = Instant::now();
-                        let is_double_click =
-                            self.last_build_click
-                                .as_ref()
-                                .is_some_and(|(prev_slug, prev_at)| {
-                                    prev_slug == &slug
-                                        && now.duration_since(*prev_at) <= DOUBLE_CLICK_WINDOW
-                                });
-                        self.selected_build_slug = Some(slug.clone());
-                        if is_double_click {
-                            self.last_build_click = None;
-                            if self.open_build_feed(&slug) {
-                                return AppAction::SelectionChanged;
-                            }
-                        } else {
-                            self.last_build_click = Some((slug, now));
-                        }
-                    }
-                    return AppAction::None;
-                }
+                self.focus_agents_pane();
                 AppAction::None
             }
             MouseEventKind::ScrollUp => {
-                if hits.briefing_pane.is_some_and(|r| r.contains(pos)) {
-                    self.scroll_pane(&SelectPane::DashboardPinned, -3, hits.briefing_max_scroll);
-                } else if hits.director_chat_pane.is_some_and(|r| r.contains(pos)) {
-                    self.scroll_pane(
-                        &SelectPane::DashboardChat,
-                        -3,
-                        hits.director_chat_max_scroll,
-                    );
-                } else if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
-                    let prev_focus = self.focus;
-                    self.focus = FocusPane::Builds;
-                    self.move_up_main(1);
-                    self.focus = prev_focus;
-                }
+                self.scroll_agents_rows(-1);
                 AppAction::None
             }
             MouseEventKind::ScrollDown => {
-                if hits.briefing_pane.is_some_and(|r| r.contains(pos)) {
-                    self.scroll_pane(&SelectPane::DashboardPinned, 3, hits.briefing_max_scroll);
-                } else if hits.director_chat_pane.is_some_and(|r| r.contains(pos)) {
-                    self.scroll_pane(&SelectPane::DashboardChat, 3, hits.director_chat_max_scroll);
-                } else if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
-                    let prev_focus = self.focus;
-                    self.focus = FocusPane::Builds;
-                    self.move_down_main(1);
-                    self.focus = prev_focus;
-                }
+                self.scroll_agents_rows(1);
                 AppAction::None
             }
-            _ => AppAction::None,
-        }
+            MouseEventKind::Moved => {
+                self.hovered_feed_item = None;
+                AppAction::None
+            }
+            _ => return None,
+        })
+    }
+
+    /// Whether the Agents pane has keyboard focus.
+    pub fn agents_pane_focused(&self) -> bool {
+        !self.tabs_focused && !self.tickets_open && self.dashboard_focus == DashboardFocus::Agents
+    }
+
+    /// Focuses the Agents pane.
+    fn focus_agents_pane(&mut self) {
+        self.set_focus(DashboardFocus::Agents);
     }
 
     fn handle_tickets_mouse(
@@ -3033,7 +2616,6 @@ impl App {
     ) -> AppAction {
         match mouse.kind {
             MouseEventKind::Moved => {
-                self.hovered_build_slug = None;
                 self.hovered_feed_item = None;
                 self.hovered_ticket_id =
                     hits.tickets_sidebar
@@ -3092,7 +2674,6 @@ impl App {
     ) -> AppAction {
         match mouse.kind {
             MouseEventKind::Moved => {
-                self.hovered_build_slug = None;
                 self.hovered_feed_item =
                     hits.modal_sidebar
                         .filter(|r| r.contains(pos))
@@ -3105,13 +2686,8 @@ impl App {
                 AppAction::None
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                // Clicking the `← Builds` pill in the top bar returns to Build mode.
-                if hits.back_to_builds.is_some_and(|r| r.contains(pos)) {
-                    self.close_channels();
-                    return AppAction::SelectionChanged;
-                }
                 if hits.modal_sidebar.is_some_and(|r| r.contains(pos)) {
-                    self.channels_focus = ChannelsFocus::List;
+                    self.dashboard_focus = DashboardFocus::List;
                     if let Some((_, item)) =
                         hits.modal_feed_rows.iter().find(|(y, _)| *y == mouse.row)
                     {
@@ -3133,7 +2709,7 @@ impl App {
                     if Some(cid.as_str()) == self.selected_channel_id()
                         && self.toggle_feed_receipt_view()
                     {
-                        self.channels_focus = ChannelsFocus::View;
+                        self.dashboard_focus = DashboardFocus::Channel;
                     }
                     return AppAction::None;
                 }
@@ -3142,12 +2718,12 @@ impl App {
                 {
                     if let Some(owner) = &owner {
                         self.draft_for_mut(owner).remove_attachment(idx);
-                        self.channels_focus = ChannelsFocus::View;
+                        self.dashboard_focus = DashboardFocus::Channel;
                     }
                     return AppAction::None;
                 }
                 if hits.modal_view.is_some_and(|r| r.contains(pos)) {
-                    self.channels_focus = ChannelsFocus::View;
+                    self.dashboard_focus = DashboardFocus::Channel;
                     if let Some(owner) = &owner
                         && let Some(geom) = &hits.modal_composer_geometry
                         && geom.inner_rect.contains(pos)
@@ -3295,11 +2871,6 @@ impl App {
     /// `(scroll, follow_bottom)` fields of a pane (`None` follow for panes that never follow).
     fn pane_scroll(&self, pane: &SelectPane) -> (u16, Option<bool>) {
         match pane {
-            SelectPane::DashboardPinned => (self.briefing_scroll, None),
-            SelectPane::DashboardChat => (
-                self.director_chat_scroll,
-                Some(self.director_chat_follow_bottom),
-            ),
             SelectPane::TicketMeta(_) => (0, None),
             SelectPane::TicketBody(_) => (self.ticket_detail_scroll, None),
             SelectPane::FeedView(_) => (self.feed_scroll, Some(self.feed_follow_bottom)),
@@ -3309,13 +2880,6 @@ impl App {
 
     fn set_pane_scroll(&mut self, pane: &SelectPane, scroll: u16, follow: Option<bool>) {
         match pane {
-            SelectPane::DashboardPinned => self.briefing_scroll = scroll,
-            SelectPane::DashboardChat => {
-                self.director_chat_scroll = scroll;
-                if let Some(f) = follow {
-                    self.director_chat_follow_bottom = f;
-                }
-            }
             SelectPane::TicketMeta(_) => {}
             SelectPane::TicketBody(_) => self.ticket_detail_scroll = scroll,
             SelectPane::FeedView(_) => {
@@ -3905,19 +3469,17 @@ mod tests {
         let mut app = fresh();
         assert!(!app.has_unsent_draft());
         // Channels and Tickets are tabs, not modals: open tabs with empty composers never defer.
-        app.channels_open = true;
         assert!(!app.has_unsent_draft());
-        app.channels_open = false;
         app.tickets_open = true;
         assert!(!app.has_unsent_draft());
         assert!(!app.modal_open());
 
         let mut app = fresh();
-        app.composer.insert_str("hi");
+        app.draft_for_mut("general").insert_str("hi");
         assert!(app.has_unsent_draft());
 
         let mut app = fresh();
-        app.composer
+        app.draft_for_mut("general")
             .add_attachment(crate::tui::composer::PendingAttachment {
                 display_name: "image-1".into(),
                 ext: "png",
@@ -4089,12 +3651,20 @@ mod tests {
         assert_eq!(app.channel_for_ticket("T-2").as_deref(), Some("build-beta"));
         assert_eq!(app.channel_for_ticket("T-3"), None);
 
-        assert!(app.open_build_feed("beta"));
+        let beta = app
+            .builds
+            .iter()
+            .find(|b| b.slug == "beta")
+            .unwrap()
+            .id
+            .clone();
+        let channel = build_channel_in(&app.channels, &beta).unwrap();
+        assert_eq!(channel, "build-beta");
+        app.open_channel_link(&channel);
         assert_eq!(
             app.selected_feed,
             FeedLoadTarget::Channel("build-beta".to_string())
         );
-        assert!(!app.open_build_feed("ghost"));
     }
 
     #[test]
@@ -4113,25 +3683,24 @@ mod tests {
             ],
             make_test_channels(&["alpha", "beta"]),
         ));
-        app.focus = FocusPane::Builds;
-        app.selected_build_slug = Some("beta".to_string());
-        app.briefing_max_scroll = 20;
-        app.briefing_scroll = 3;
-        app.director_chat_max_scroll = 20;
-        app.director_chat_follow_bottom = false;
-        app.director_chat_scroll = 3;
+        app.dashboard_focus = DashboardFocus::Agents;
+        app.feed_pinned_max_scroll = 20;
+        app.feed_pinned_scroll = 3;
+        app.feed_max_scroll = 20;
+        app.feed_follow_bottom = false;
+        app.feed_scroll = 3;
         for g in g_keys {
             assert_eq!(app.handle_key(g), AppAction::None);
-            assert_eq!(app.focus, FocusPane::Builds, "{g:?} must not move focus");
-            assert!(!app.tabs_focused, "{g:?} must not focus the tab bar");
             assert_eq!(
-                app.selected_build_slug.as_deref(),
-                Some("beta"),
-                "{g:?} must not move the build selection"
+                app.dashboard_focus,
+                DashboardFocus::Agents,
+                "{g:?} must not move focus"
             );
-            assert_eq!(app.briefing_scroll, 3, "{g:?} must not scroll Pinned");
-            assert_eq!(app.director_chat_scroll, 3, "{g:?} must not scroll chat");
-            assert!(!app.director_chat_follow_bottom, "{g:?} must not follow");
+            assert!(!app.tabs_focused, "{g:?} must not focus the tab bar");
+            assert_eq!(app.gantt_window, GanttWindow::Auto, "{g:?} must not zoom");
+            assert_eq!(app.feed_pinned_scroll, 3, "{g:?} must not scroll Pinned");
+            assert_eq!(app.feed_scroll, 3, "{g:?} must not scroll chat");
+            assert!(!app.feed_follow_bottom, "{g:?} must not follow");
         }
     }
 
@@ -4139,13 +3708,13 @@ mod tests {
     fn director_input_shift_enter_inserts_newline_then_enter_sends_multiline() {
         let mut app = App::new(None);
         assert_eq!(press(&mut app, "i"), AppAction::None);
-        assert_eq!(app.focus, FocusPane::DirectorInput);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
         for k in parse_key_sequence("a,Shift+Enter,b").unwrap() {
             assert_eq!(app.handle_key(k), AppAction::None);
         }
-        assert_eq!(app.composer.text(), "a\nb");
-        assert_eq!(app.focus, FocusPane::DirectorInput);
-        let AppAction::SendDirectorMessage(draft) = press(&mut app, "Enter") else {
+        assert_eq!(app.draft_for("general").text(), "a\nb");
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
+        let AppAction::SendChannelMessage { draft, .. } = press(&mut app, "Enter") else {
             panic!("Enter must send");
         };
         assert_eq!(draft.text, "a\nb");
@@ -4164,7 +3733,7 @@ mod tests {
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         ));
         press(&mut app, "d");
-        assert_eq!(app.composer.text(), "a\nb\nc\nd");
+        assert_eq!(app.draft_for("general").text(), "a\nb\nc\nd");
     }
 
     #[test]
@@ -4185,37 +3754,47 @@ mod tests {
 
     #[test]
     fn tab_and_shift_tab_keep_their_behavior_with_shift_carrying_events() {
-        // Dashboard: Tab and BackTab+SHIFT (legacy `CSI Z` / Kitty) toggle cleanly between
-        // Builds and `#general` input, keeping any unsent draft intact.
+        // Dashboard (ADR 029): Tab cycles Agents -> List -> Channel -> Agents and BackTab+SHIFT
+        // (legacy `CSI Z` / Kitty) cycles back, keeping any unsent draft intact.
         let mut app = App::new(None);
-        assert_eq!(app.focus, FocusPane::Builds);
-        app.handle_key(key_with(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.focus, FocusPane::DirectorInput);
-        app.handle_key(key_with(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert_eq!(app.focus, FocusPane::Builds);
-        app.handle_key(key_with(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert_eq!(app.focus, FocusPane::DirectorInput);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Agents);
+        for expected in [
+            DashboardFocus::List,
+            DashboardFocus::Channel,
+            DashboardFocus::Agents,
+        ] {
+            app.handle_key(key_with(KeyCode::Tab, KeyModifiers::NONE));
+            assert_eq!(app.dashboard_focus, expected);
+        }
+        for expected in [
+            DashboardFocus::Channel,
+            DashboardFocus::List,
+            DashboardFocus::Agents,
+        ] {
+            app.handle_key(key_with(KeyCode::BackTab, KeyModifiers::SHIFT));
+            assert_eq!(app.dashboard_focus, expected);
+        }
 
-        // Composer: Tab / Shift+Tab return focus to Builds while preserving draft text.
+        // Composer: Tab returns focus to Agents while preserving draft text.
         let mut app = App::new(None);
         press(&mut app, "i,a,b");
-        assert_eq!(app.focus, FocusPane::DirectorInput);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
         assert_eq!(
             app.handle_key(key_with(KeyCode::Tab, KeyModifiers::NONE)),
             AppAction::None
         );
-        assert_eq!(app.focus, FocusPane::Builds);
-        assert_eq!(app.composer.text(), "ab");
+        assert_eq!(app.dashboard_focus, DashboardFocus::Agents);
+        assert_eq!(app.draft_for("general").text(), "ab");
 
-        // Re-entering and pressing Shift+Tab also returns to Builds without altering draft.
-        app.handle_key(key_with(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.focus, FocusPane::DirectorInput);
+        // Re-entering and pressing Shift+Tab moves to the list without altering the draft.
+        app.handle_key(key_with(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
         assert_eq!(
             app.handle_key(key_with(KeyCode::BackTab, KeyModifiers::SHIFT)),
             AppAction::None
         );
-        assert_eq!(app.focus, FocusPane::Builds);
-        assert_eq!(app.composer.text(), "ab");
+        assert_eq!(app.dashboard_focus, DashboardFocus::List);
+        assert_eq!(app.draft_for("general").text(), "ab");
     }
 
     #[test]
@@ -4319,16 +3898,14 @@ mod tests {
             builds,
             build_turn_runs: BTreeMap::new(),
             queued_build_ids: HashSet::new(),
+            channel_turns: BTreeMap::new(),
+            queued_channels: Default::default(),
             tickets: Vec::new(),
             channels,
             active_turn_runs: Vec::new(),
             dm_reactive_roles: Vec::new(),
             dm_harnesses: Vec::new(),
             chat_agents: BTreeMap::new(),
-            director_briefing: None,
-            director_messages: Vec::new(),
-            director_active: false,
-            general_reply_state: ChannelReplyState::Idle,
             director_last_seen_at: None,
             runner_overrides: Vec::new(),
             build_runner_overrides: Vec::new(),
@@ -4374,111 +3951,10 @@ mod tests {
         }
     }
 
+    /// ADR 029: no row selection, so a build that finishes leaves the Agents pane at once,
+    /// whatever has focus. Its channel stays listed only while it is selected.
     #[test]
-    fn sticky_finished_build_only_retained_while_builds_pane_focused() {
-        let setup_sticky = || {
-            let mut app = App::new(None);
-            app.apply_snapshot(make_test_snapshot(
-                vec![
-                    make_test_build("alpha", "active"),
-                    make_test_build("beta", "active"),
-                ],
-                make_test_channels(&["alpha", "beta"]),
-            ));
-            assert_eq!(app.focus, FocusPane::Builds);
-            assert_eq!(app.selected_build_slug.as_deref(), Some("alpha"));
-
-            // `alpha` merges while Builds pane is focused: stays sticky and selected.
-            app.apply_snapshot(make_test_snapshot(
-                vec![
-                    make_test_build("alpha", "merged"),
-                    make_test_build("beta", "active"),
-                ],
-                make_test_channels(&["alpha", "beta"]),
-            ));
-            assert_eq!(app.selected_build_slug.as_deref(), Some("alpha"));
-            assert_eq!(
-                app.visible_builds()
-                    .iter()
-                    .map(|b| b.slug.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["alpha", "beta"]
-            );
-            // Sticky build in Builds must NOT leak into visible_channels when Channels is closed.
-            assert!(!app.visible_channels().iter().any(|c| c.id == "alpha"));
-            app
-        };
-
-        // 1. Leaving Builds via Tab (`#general`), 2 (Channels), i (`#general`), f (Channels), or Esc (tabs)
-        //    drops the finished build immediately and returning focus does not resurrect it.
-        for key_seq in ["Tab", "2", "i", "f", "Esc"] {
-            let mut app = setup_sticky();
-            let key = parse_key_sequence(key_seq).unwrap()[0];
-            app.handle_key(key);
-            assert_eq!(
-                app.selected_build_slug.as_deref(),
-                Some("beta"),
-                "leaving Builds via `{key_seq}` should fall back to beta"
-            );
-            assert_eq!(
-                app.visible_builds()
-                    .iter()
-                    .map(|b| b.slug.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["beta"],
-                "leaving Builds via `{key_seq}` should drop merged alpha"
-            );
-
-            // Return focus to Builds; merged alpha must stay gone.
-            if app.tabs_focused {
-                app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-            } else if app.channels_open {
-                app.handle_key(parse_key_sequence("1").unwrap()[0]);
-            } else if app.focus == FocusPane::DirectorInput {
-                app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-            }
-            assert!(!app.tabs_focused);
-            assert!(!app.channels_open);
-            assert_eq!(app.focus, FocusPane::Builds);
-            assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
-            assert_eq!(
-                app.visible_builds()
-                    .iter()
-                    .map(|b| b.slug.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["beta"]
-            );
-        }
-
-        // 2. Leaving Builds via mouse click on `#general`'s Pinned column focuses `#general` input
-        //    and drops the finished build immediately.
-        let mut app = setup_sticky();
-        let hits = HitRegions {
-            briefing_pane: Some(Rect::new(0, 10, 40, 10)),
-            ..HitRegions::default()
-        };
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 5,
-                row: 12,
-                modifiers: KeyModifiers::NONE,
-            },
-            &hits,
-        );
-        assert_eq!(app.focus, FocusPane::DirectorInput);
-        assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
-        assert_eq!(
-            app.visible_builds()
-                .iter()
-                .map(|b| b.slug.as_str())
-                .collect::<Vec<_>>(),
-            vec!["beta"]
-        );
-    }
-
-    #[test]
-    fn build_finishing_while_unfocused_drops_immediately_and_handles_empty_fallback() {
+    fn finished_builds_leave_the_agents_pane_at_once() {
         let mut app = App::new(None);
         app.apply_snapshot(make_test_snapshot(
             vec![
@@ -4487,9 +3963,9 @@ mod tests {
             ],
             make_test_channels(&["alpha", "beta"]),
         ));
-        app.focus = FocusPane::DirectorInput;
+        assert_eq!(app.dashboard_focus, DashboardFocus::Agents);
+        app.open_channel_link("alpha");
 
-        // `alpha` merges while Builds is unfocused -> drops immediately, selects `beta`.
         app.apply_snapshot(make_test_snapshot(
             vec![
                 make_test_build("alpha", "merged"),
@@ -4497,16 +3973,18 @@ mod tests {
             ],
             make_test_channels(&["alpha", "beta"]),
         ));
-        assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
-        assert_eq!(
+        let slugs = |app: &App| {
             app.visible_builds()
                 .iter()
-                .map(|b| b.slug.as_str())
-                .collect::<Vec<_>>(),
-            vec!["beta"]
+                .map(|b| b.slug.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(slugs(&app), ["beta"]);
+        assert!(
+            app.visible_channels().iter().any(|c| c.id == "alpha"),
+            "the selected finished build channel stays listed"
         );
 
-        // Last remaining build (`beta`) aborts while unfocused -> drops to empty / None.
         app.apply_snapshot(make_test_snapshot(
             vec![
                 make_test_build("alpha", "merged"),
@@ -4514,8 +3992,69 @@ mod tests {
             ],
             make_test_channels(&["alpha", "beta"]),
         ));
-        assert!(app.visible_builds().is_empty());
-        assert_eq!(app.selected_build_slug, None);
+        assert!(slugs(&app).is_empty());
+    }
+
+    /// ADR 029: with the Agents pane focused, `↑`/`k`/`[` zoom in, `↓`/`j`/`]` zoom out, and
+    /// `Space` / `Enter` select or open nothing.
+    #[test]
+    fn agents_pane_arrows_zoom_and_space_enter_do_nothing() {
+        let mut app = App::new(None);
+        let now = Utc::now();
+        app.set_fixed_now(Some(now));
+        let mut b = make_test_build("alpha", "active");
+        b.created_at = (now - chrono::Duration::minutes(14)).to_rfc3339();
+        app.builds = vec![b];
+        app.channels = make_test_channels(&["alpha"]);
+        app.dashboard_focus = DashboardFocus::Agents;
+
+        for (keys, expected) in [
+            ("Up", GanttWindow::Minutes(5)),
+            ("Down", GanttWindow::Minutes(15)),
+            ("Down", GanttWindow::Minutes(30)),
+            ("k", GanttWindow::Minutes(15)),
+            ("j", GanttWindow::Minutes(30)),
+            ("[", GanttWindow::Minutes(15)),
+            ("]", GanttWindow::Minutes(30)),
+        ] {
+            app.handle_key(parse_key_sequence(keys).unwrap()[0]);
+            assert_eq!(app.gantt_window, expected, "after {keys}");
+        }
+        for key in ["Space", "Enter"] {
+            assert_eq!(
+                app.handle_key(parse_key_sequence(key).unwrap()[0]),
+                AppAction::None
+            );
+            assert_eq!(
+                app.dashboard_focus,
+                DashboardFocus::Agents,
+                "{key} moves nothing"
+            );
+            assert_eq!(app.selected_feed, FeedLoadTarget::Channel("general".into()));
+            assert!(app.collapsed_branches.is_empty(), "{key} toggles nothing");
+        }
+    }
+
+    /// `PageUp` / `PageDown` scroll the Agents pane rows by its page height, within the bounds
+    /// of the last frame.
+    #[test]
+    fn agents_pane_page_keys_scroll_rows_within_bounds() {
+        let mut app = App::new(None);
+        app.dashboard_focus = DashboardFocus::Agents;
+        app.sync_layout_metrics(&HitRegions {
+            agents_pane: Some(Rect::new(0, 0, 80, 6)),
+            agents_max_scroll: 5,
+            agents_page_rows: 3,
+            ..HitRegions::default()
+        });
+        app.handle_key(parse_key_sequence("PageDown").unwrap()[0]);
+        assert_eq!(app.agents_scroll, 3);
+        app.handle_key(parse_key_sequence("PageDown").unwrap()[0]);
+        assert_eq!(app.agents_scroll, 5, "clamped to the last frame's bound");
+        app.handle_key(parse_key_sequence("PageUp").unwrap()[0]);
+        assert_eq!(app.agents_scroll, 2);
+        app.handle_key(parse_key_sequence("PageUp").unwrap()[0]);
+        assert_eq!(app.agents_scroll, 0);
     }
 
     #[test]
@@ -4525,7 +4064,7 @@ mod tests {
         let mut b = make_test_build("alpha", "active");
         b.created_at = (now - chrono::Duration::minutes(14)).to_rfc3339();
         app.builds = vec![b];
-        app.focus = FocusPane::Builds;
+        app.dashboard_focus = DashboardFocus::Agents;
 
         // Auto window fits 14m inside 15m -> Left/Right stay clamped at 0 (NOW).
         app.handle_key(parse_key_sequence("Left").unwrap()[0]);
@@ -4548,82 +4087,12 @@ mod tests {
     }
 
     #[test]
-    fn sticky_finished_build_enter_esc_round_trip_and_build_finishing_in_feeds() {
-        let mut app = App::new(None);
-        app.apply_snapshot(make_test_snapshot(
-            vec![
-                make_test_build("alpha", "active"),
-                make_test_build("beta", "active"),
-            ],
-            make_test_channels(&["alpha", "beta"]),
-        ));
-
-        // `alpha` merges while Builds is focused -> sticky in Builds.
-        app.apply_snapshot(make_test_snapshot(
-            vec![
-                make_test_build("alpha", "merged"),
-                make_test_build("beta", "active"),
-            ],
-            make_test_channels(&["alpha", "beta"]),
-        ));
-        assert_eq!(app.selected_build_slug.as_deref(), Some("alpha"));
-
-        // Press Enter on sticky finished build -> opens `#alpha` in the Channels tab.
-        let act = app.handle_key(parse_key_sequence("Enter").unwrap()[0]);
-        assert_eq!(act, AppAction::SelectionChanged);
-        assert!(app.channels_open);
-        assert_eq!(
-            app.selected_feed,
-            FeedLoadTarget::Channel("alpha".to_string())
-        );
-        // Channel stays visible in `visible_channels()` while the Channels tab is open.
-        assert!(app.visible_channels().iter().any(|c| c.id == "alpha"));
-
-        // Press Esc -> focuses tabs, then Left -> returns to Dashboard; both finished build and
-        // its channel disappear, and `selected_feed` falls back to repo channel `#general`.
-        assert_eq!(
-            app.handle_key(parse_key_sequence("Esc").unwrap()[0]),
-            AppAction::None
-        );
-        assert!(app.tabs_focused);
-        let act = app.handle_key(parse_key_sequence("Left").unwrap()[0]);
-        assert_eq!(act, AppAction::SelectionChanged);
-        assert!(!app.channels_open);
-        assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
-        assert!(!app.visible_builds().iter().any(|b| b.slug == "alpha"));
-        assert!(!app.visible_channels().iter().any(|c| c.id == "alpha"));
-        assert_eq!(
-            app.selected_feed,
-            FeedLoadTarget::Channel("general".to_string())
-        );
-
-        // Drop back into Builds, then open Channels (`f`) while `beta` is selected, then `beta` merges.
-        app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
-        assert!(!app.tabs_focused);
-        app.handle_key(parse_key_sequence("f").unwrap()[0]);
-        assert!(app.channels_open);
-        app.apply_snapshot(make_test_snapshot(
-            vec![
-                make_test_build("alpha", "merged"),
-                make_test_build("beta", "merged"),
-            ],
-            make_test_channels(&["alpha", "beta"]),
-        ));
-        // Closing Channels via `1` must NOT make `beta` sticky on return to Dashboard.
-        app.handle_key(parse_key_sequence("1").unwrap()[0]);
-        assert!(!app.channels_open);
-        assert!(app.visible_builds().is_empty());
-        assert_eq!(app.selected_build_slug, None);
-    }
-
-    #[test]
-    fn apply_snapshot_keeps_agent_pin_on_transient_none_and_preserves_loaded_data() {
+    fn apply_snapshot_keeps_agent_stream_on_transient_none_and_preserves_loaded_data() {
         let mut app = App::new(None);
         let turn = make_test_turn("turn_1", "coder:alpha", true);
 
-        // Open the Channels tab inspecting a finished pinned agent.
-        app.channels_open = true;
-        app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
+        // Inspect a finished agent's stream on the Dashboard.
+        app.open_agent_stream("turn_1".to_string());
         let mut snap = make_test_snapshot(
             vec![make_test_build("alpha", "active")],
             make_test_channels(&["alpha"]),
@@ -4632,40 +4101,56 @@ mod tests {
         snap.loaded_agent_raw_lines = vec!["line 1".to_string()];
         app.apply_snapshot(snap);
         assert_eq!(
-            app.pinned_agent_turn.as_ref().map(|t| t.id.as_str()),
-            Some("turn_1")
-        );
-        assert_eq!(
             app.selected_feed,
             FeedLoadTarget::Agent("turn_1".to_string())
         );
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
         assert_eq!(app.loaded_agent_raw_lines, vec!["line 1".to_string()]);
 
-        // Transient `loaded_agent_turn: None` while Channels is open must NOT drop the pin or kick
-        // `selected_feed` back to `#general`.
+        // A transient `loaded_agent_turn: None` must NOT kick `selected_feed` back to `#general`.
         let transient_snap = make_test_snapshot(
             vec![make_test_build("alpha", "active")],
             make_test_channels(&["alpha"]),
         );
         app.apply_snapshot(transient_snap);
         assert_eq!(
-            app.pinned_agent_turn.as_ref().map(|t| t.id.as_str()),
-            Some("turn_1")
-        );
-        assert_eq!(
             app.selected_feed,
             FeedLoadTarget::Agent("turn_1".to_string())
         );
-        assert_eq!(app.visible_agents().len(), 1);
 
-        // When `loaded_agent_turn` is `Some` with a different turn ID, clear the pin and reconcile.
+        // A snapshot carrying a different turn still leaves the explicitly opened `@agent`
+        // stream selected (ADR 029).
         let mut mismatched_snap = make_test_snapshot(
             vec![make_test_build("alpha", "active")],
             make_test_channels(&["alpha"]),
         );
         mismatched_snap.loaded_agent_turn = Some(make_test_turn("turn_other", "coder:beta", true));
         app.apply_snapshot(mismatched_snap);
-        assert!(app.pinned_agent_turn.is_none());
+        assert_eq!(
+            app.selected_feed,
+            FeedLoadTarget::Agent("turn_1".to_string())
+        );
+    }
+
+    #[test]
+    fn open_agent_stream_leaves_tickets_and_focuses_the_channel_pane() {
+        let mut app = App::new(None);
+        app.switch_tab(ScreenTab::Tickets);
+        app.tabs_focused = true;
+        assert_eq!(
+            app.open_agent_stream("turn_9".to_string()),
+            AppAction::SelectionChanged
+        );
+        assert!(!app.tickets_open);
+        assert!(!app.tabs_focused);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
+        assert_eq!(
+            app.selected_feed,
+            FeedLoadTarget::Agent("turn_9".to_string())
+        );
+        // Reopening the same stream is a no-op; selecting a channel replaces it.
+        assert_eq!(app.open_agent_stream("turn_9".to_string()), AppAction::None);
+        app.select_channel("general".to_string());
         assert_eq!(
             app.selected_feed,
             FeedLoadTarget::Channel("general".to_string())
@@ -4691,7 +4176,7 @@ mod tests {
     fn input_app() -> App {
         let mut app = App::new(None);
         app.handle_key(parse_key_sequence("i").unwrap()[0]);
-        assert_eq!(app.focus, FocusPane::DirectorInput);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
         app
     }
 
@@ -4727,7 +4212,7 @@ mod tests {
             }
         );
         assert_eq!(
-            app.composer.text(),
+            app.draft_for("general").text(),
             "",
             "path paste leaves the composer untouched"
         );
@@ -4742,13 +4227,13 @@ mod tests {
             let mut app = input_app();
             assert_eq!(app.handle_paste(ws), AppAction::None, "{ws:?}");
             assert_eq!(
-                app.composer.text(),
+                app.draft_for("general").text(),
                 ws,
                 "whitespace paste inserted verbatim"
             );
         }
         assert_eq!(app.handle_paste("hello there"), AppAction::None);
-        assert_eq!(app.composer.text(), "hello there");
+        assert_eq!(app.draft_for("general").text(), "hello there");
 
         // Not focused on the composer: ignored entirely.
         let mut app = App::new(None);
@@ -4765,14 +4250,17 @@ mod tests {
                 channel_id: "general".to_string()
             }
         );
-        assert_eq!(app.composer.text(), "");
+        assert_eq!(app.draft_for("general").text(), "");
     }
 
     #[test]
     fn apply_ingest_outcome_variants_and_notices() {
         let mut app = input_app();
         app.apply_ingest_outcome(png_outcome(None));
-        assert_eq!(app.composer.attachments()[0].display_name, "image-1.png");
+        assert_eq!(
+            app.draft_for("general").attachments()[0].display_name,
+            "image-1.png"
+        );
         assert_eq!(
             app.status_notice.as_deref(),
             Some("Attached image-1.png (9 B)")
@@ -4780,11 +4268,14 @@ mod tests {
         assert!(!app.status_notice_warn);
 
         app.apply_ingest_outcome(png_outcome(Some("shot.png")));
-        assert_eq!(app.composer.attachments()[1].display_name, "shot.png");
+        assert_eq!(
+            app.draft_for("general").attachments()[1].display_name,
+            "shot.png"
+        );
 
         app.apply_ingest_outcome(IngestOutcome::Text("/tmp/x.png".to_string()));
         assert_eq!(
-            app.composer.text(),
+            app.draft_for("general").text(),
             "/tmp/x.png",
             "path fallback inserts raw text"
         );
@@ -4807,42 +4298,48 @@ mod tests {
         for i in 3..=8 {
             app.apply_ingest_outcome(png_outcome(Some(&format!("{i}.png"))));
         }
-        assert_eq!(app.composer.attachments().len(), 8);
+        assert_eq!(app.draft_for("general").attachments().len(), 8);
         app.apply_ingest_outcome(png_outcome(None));
         assert_eq!(
             app.status_notice.as_deref(),
             Some("Max 8 images per message")
         );
         assert!(app.status_notice_warn);
-        assert_eq!(app.composer.attachments().len(), 8);
+        assert_eq!(app.draft_for("general").attachments().len(), 8);
     }
 
     #[test]
     fn failed_send_keeps_draft_and_retry_sends_equal_draft() {
         let mut app = input_app();
-        app.composer.insert_str("hello");
-        app.composer.add_attachment(pending("a.png")).unwrap();
+        app.draft_for_mut("general").insert_str("hello");
+        app.draft_for_mut("general")
+            .add_attachment(pending("a.png"))
+            .unwrap();
         press(&mut app, "Left,Left");
-        let cursor = app.composer.cursor();
+        let cursor = app.draft_for("general").cursor();
 
-        let AppAction::SendDirectorMessage(first) = press(&mut app, "Enter") else {
+        let AppAction::SendChannelMessage { draft: first, .. } = press(&mut app, "Enter") else {
             panic!("expected send");
         };
         assert!(app.send_pending);
         assert_eq!(first.text, "hello");
         assert_eq!(first.attachments, vec![pending("a.png")]);
-        assert_eq!(app.composer.text(), "hello", "Enter does not clear");
+        assert_eq!(
+            app.draft_for("general").text(),
+            "hello",
+            "Enter does not clear"
+        );
 
         // A second Enter while pending does not send again.
         assert_eq!(press(&mut app, "Enter"), AppAction::None);
         assert_eq!(app.status_notice.as_deref(), Some("Send in progress"));
 
-        app.finish_director_send(Err("disk full".to_string()));
+        app.finish_channel_send("general", Err("disk full".to_string()));
         assert!(!app.send_pending);
-        assert_eq!(app.composer.text(), "hello");
-        assert_eq!(app.composer.attachments().len(), 1);
-        assert_eq!(app.composer.cursor(), cursor);
-        assert_eq!(app.focus, FocusPane::DirectorInput);
+        assert_eq!(app.draft_for("general").text(), "hello");
+        assert_eq!(app.draft_for("general").attachments().len(), 1);
+        assert_eq!(app.draft_for("general").cursor(), cursor);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
         assert!(app.status_notice_warn);
         assert!(
             app.status_notice
@@ -4851,14 +4348,14 @@ mod tests {
                 .contains("Send failed: disk full — draft kept")
         );
 
-        let AppAction::SendDirectorMessage(retry) = press(&mut app, "Enter") else {
+        let AppAction::SendChannelMessage { draft: retry, .. } = press(&mut app, "Enter") else {
             panic!("expected retry send");
         };
         assert_eq!(retry, first);
-        app.finish_director_send(Ok(1));
-        assert!(!app.composer.has_draft());
-        assert_eq!(app.composer.cursor(), 0);
-        assert_eq!(app.focus, FocusPane::DirectorInput);
+        app.finish_channel_send("general", Ok(1));
+        assert!(!app.draft_for("general").has_draft());
+        assert_eq!(app.draft_for("general").cursor(), 0);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
         assert_eq!(
             app.status_notice.as_deref(),
             Some("Sent to #general (+1 image)")
@@ -4872,25 +4369,29 @@ mod tests {
         app.apply_snapshot(make_test_snapshot(Vec::new(), make_test_channels(&[])));
 
         // Esc from `#general` input pops focus up to top-level tabs (idempotent).
-        press(&mut app, "Tab");
-        assert_eq!(app.focus, FocusPane::DirectorInput);
+        press(&mut app, "i");
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
         press(&mut app, "Esc");
         assert!(app.tabs_focused);
         assert_eq!(app.active_tab(), ScreenTab::Dashboard);
         press(&mut app, "Esc");
         assert!(app.tabs_focused);
 
-        // Right arrow cycles Dashboard -> Tickets -> Channels; Tab enters Channels list.
-        press(&mut app, "Right");
+        // Right arrow cycles Dashboard -> Tickets -> Dashboard; Tab enters the Agents pane and
+        // Tab again the channel list.
+        let act = press(&mut app, "Right");
+        assert_eq!(act, AppAction::SelectionChanged);
         assert_eq!(app.active_tab(), ScreenTab::Tickets);
         assert!(app.tabs_focused);
         let act = press(&mut app, "Right");
         assert_eq!(act, AppAction::SelectionChanged);
-        assert_eq!(app.active_tab(), ScreenTab::Channels);
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
         assert!(app.tabs_focused);
         press(&mut app, "Tab");
         assert!(!app.tabs_focused);
-        assert_eq!(app.channels_focus, ChannelsFocus::List);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Agents);
+        press(&mut app, "Tab");
+        assert_eq!(app.dashboard_focus, DashboardFocus::List);
 
         // Select `#intake` and press `i`: focuses channel composer; bracketed paste inserts text.
         app.select_channel("intake".to_string());
@@ -4909,7 +4410,7 @@ mod tests {
         assert!(app.active_feed_composer().is_empty());
         assert_eq!(app.status_notice.as_deref(), Some("Sent to #intake"));
 
-        // Esc from Channels-tab channel composer pops straight back to top-level tabs; paste ignored on tabs.
+        // Esc from a channel composer pops straight back to top-level tabs; paste ignored on tabs.
         press(&mut app, "Esc");
         assert!(app.tabs_focused);
         assert_eq!(app.handle_paste("ignored"), AppAction::None);
@@ -4919,22 +4420,22 @@ mod tests {
     #[test]
     fn ingest_result_after_send_joins_the_next_draft() {
         let mut app = input_app();
-        app.composer.insert_str("hi");
+        app.draft_for_mut("general").insert_str("hi");
         app.apply_ingest_outcome(png_outcome(Some("A.png")));
-        let AppAction::SendDirectorMessage(draft) = press(&mut app, "Enter") else {
+        let AppAction::SendChannelMessage { draft, .. } = press(&mut app, "Enter") else {
             panic!("expected send");
         };
-        app.finish_director_send(Ok(1));
+        app.finish_channel_send("general", Ok(1));
         app.apply_ingest_outcome(png_outcome(Some("B.png")));
 
         let names: Vec<_> = app
-            .composer
+            .draft_for("general")
             .attachments()
             .iter()
             .map(|a| a.display_name.as_str())
             .collect();
         assert_eq!(names, vec!["B.png"]);
-        assert_eq!(app.composer.text(), "");
+        assert_eq!(app.draft_for("general").text(), "");
         assert_eq!(draft.attachments.len(), 1);
         assert_eq!(draft.attachments[0].display_name, "A.png");
         assert!(
@@ -4949,32 +4450,32 @@ mod tests {
     fn ingest_results_while_send_pending_are_deferred() {
         for ok in [true, false] {
             let mut app = input_app();
-            app.composer.insert_str("hi");
+            app.draft_for_mut("general").insert_str("hi");
             app.apply_ingest_outcome(png_outcome(Some("A.png")));
             assert!(matches!(
                 press(&mut app, "Enter"),
-                AppAction::SendDirectorMessage(_)
+                AppAction::SendChannelMessage { .. }
             ));
             app.apply_ingest_outcome(png_outcome(Some("B.png")));
             assert_eq!(
-                app.composer.attachments().len(),
+                app.draft_for("general").attachments().len(),
                 1,
                 "deferred while pending"
             );
 
-            app.finish_director_send(if ok { Ok(1) } else { Err("x".to_string()) });
+            app.finish_channel_send("general", if ok { Ok(1) } else { Err("x".to_string()) });
             let names: Vec<_> = app
-                .composer
+                .draft_for("general")
                 .attachments()
                 .iter()
                 .map(|a| a.display_name.as_str())
                 .collect();
             if ok {
                 assert_eq!(names, vec!["B.png"]);
-                assert_eq!(app.composer.text(), "");
+                assert_eq!(app.draft_for("general").text(), "");
             } else {
                 assert_eq!(names, vec!["A.png", "B.png"]);
-                assert_eq!(app.composer.text(), "hi");
+                assert_eq!(app.draft_for("general").text(), "hi");
             }
             assert!(app.deferred_ingest.is_empty());
         }
@@ -4983,20 +4484,24 @@ mod tests {
     #[test]
     fn clicking_remove_drops_chip_and_keeps_text_cursor_and_focus() {
         let mut app = App::new(None);
-        app.composer.insert_str("draft text");
-        app.composer.add_attachment(pending("a.png")).unwrap();
-        app.composer.add_attachment(pending("b.png")).unwrap();
-        let cursor = app.composer.cursor();
+        app.draft_for_mut("general").insert_str("draft text");
+        app.draft_for_mut("general")
+            .add_attachment(pending("a.png"))
+            .unwrap();
+        app.draft_for_mut("general")
+            .add_attachment(pending("b.png"))
+            .unwrap();
+        let cursor = app.draft_for("general").cursor();
         let input = Rect::new(50, 20, 40, 5);
         let text_rect = Rect::new(52, 21, 36, 2);
         let hits = HitRegions {
-            director_input_pane: Some(input),
-            composer_geometry: Some(ComposerGeometry {
+            modal_view: Some(input),
+            modal_composer_geometry: Some(ComposerGeometry {
                 inner_rect: text_rect,
                 text_width: 33,
                 prefix_width: 2,
                 scroll_y: 0,
-                visual_lines: app.composer.wrap_lines(33),
+                visual_lines: app.draft_for("general").wrap_lines(33),
             }),
             attachment_remove: vec![(Rect::new(65, 23, 2, 1), 0), (Rect::new(81, 23, 2, 1), 1)],
             composer_owner: Some("general".to_string()),
@@ -5005,28 +4510,28 @@ mod tests {
 
         // Chip body (strip row, not on `×`): focuses but neither removes nor moves the cursor.
         assert_eq!(click(&mut app, 55, 23, &hits), AppAction::None);
-        assert_eq!(app.focus, FocusPane::DirectorInput);
-        assert_eq!(app.composer.attachments().len(), 2);
-        assert_eq!(app.composer.cursor(), cursor);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
+        assert_eq!(app.draft_for("general").attachments().len(), 2);
+        assert_eq!(app.draft_for("general").cursor(), cursor);
 
         assert_eq!(click(&mut app, 82, 23, &hits), AppAction::None);
         let names: Vec<_> = app
-            .composer
+            .draft_for("general")
             .attachments()
             .iter()
             .map(|a| a.display_name.as_str())
             .collect();
         assert_eq!(names, vec!["a.png"]);
-        assert_eq!(app.composer.text(), "draft text");
-        assert_eq!(app.composer.cursor(), cursor);
-        assert_eq!(app.focus, FocusPane::DirectorInput);
+        assert_eq!(app.draft_for("general").text(), "draft text");
+        assert_eq!(app.draft_for("general").cursor(), cursor);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
 
         // From another pane, clicking `×` also focuses the composer.
-        app.set_focus(FocusPane::Builds);
+        app.set_focus(DashboardFocus::Agents);
         click(&mut app, 65, 23, &hits);
-        assert!(!app.composer.has_attachments());
-        assert_eq!(app.focus, FocusPane::DirectorInput);
-        assert_eq!(app.composer.text(), "draft text");
+        assert!(!app.draft_for("general").has_attachments());
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
+        assert_eq!(app.draft_for("general").text(), "draft text");
     }
 
     fn make_test_ticket(id: &str, title: &str, status: &str) -> crate::board::Ticket {
@@ -5107,14 +4612,14 @@ mod tests {
         let mut app = App::new(None);
         app.apply_snapshot(snap);
 
-        // Esc -> Right -> Right cycles Dashboard -> Tickets -> Channels, then Left back to Tickets.
+        // Esc -> Right -> Right cycles Dashboard -> Tickets -> Dashboard, then Left to Tickets.
         press(&mut app, "Esc");
         assert!(app.tabs_focused);
         assert_eq!(app.active_tab(), ScreenTab::Dashboard);
         press(&mut app, "Right");
         assert_eq!(app.active_tab(), ScreenTab::Tickets);
         press(&mut app, "Right");
-        assert_eq!(app.active_tab(), ScreenTab::Channels);
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
         press(&mut app, "Left");
         assert_eq!(app.active_tab(), ScreenTab::Tickets);
         assert!(app.tabs_focused);
@@ -5179,21 +4684,20 @@ mod tests {
         );
         assert_eq!(app.ticket_detail_scroll, 3);
 
-        // Direct `1` / `2` / `3` tab jumps work cleanly.
+        // Direct `1` / `2` tab jumps work cleanly; `3` and `f` are gone.
         press(&mut app, "1");
         assert_eq!(app.active_tab(), ScreenTab::Dashboard);
         press(&mut app, "2");
         assert_eq!(app.active_tab(), ScreenTab::Tickets);
-        press(&mut app, "3");
-        assert_eq!(app.active_tab(), ScreenTab::Channels);
-        press(&mut app, "2");
+        press(&mut app, "3,f");
         assert_eq!(app.active_tab(), ScreenTab::Tickets);
+        press(&mut app, "1");
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
     }
 
     #[test]
     fn active_channel_reply_state_requires_loaded_channel_to_match_selection() {
         let mut app = App::new(None);
-        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Channel("alpha".to_string());
         app.loaded_channel_id = Some("alpha".to_string());
         app.loaded_channel_reply_state = ChannelReplyState::Queued;
@@ -5212,12 +4716,12 @@ mod tests {
     fn visible_channel_replying_follows_the_channel_on_screen() {
         let mut app = App::new(None);
 
-        // Dashboard: #general Replying -> animate.
-        app.general_reply_state = ChannelReplyState::Replying;
+        // Dashboard on #general Replying -> animate.
+        app.loaded_channel_id = Some("general".to_string());
+        app.loaded_channel_reply_state = ChannelReplyState::Replying;
         assert!(app.visible_channel_replying());
 
         // Channels on #alpha Replying -> animate.
-        app.channels_open = true;
         app.selected_feed = FeedLoadTarget::Channel("alpha".to_string());
         app.loaded_channel_id = Some("alpha".to_string());
         app.loaded_channel_reply_state = ChannelReplyState::Replying;
@@ -5256,9 +4760,9 @@ mod tests {
         assert!(!app.visible_channel_replying());
 
         // Tickets tab shows no channel -> no animation, even while #general is Replying.
-        app.channels_open = false;
         app.tickets_open = true;
-        app.general_reply_state = ChannelReplyState::Replying;
+        app.loaded_channel_id = Some("general".into());
+        app.loaded_channel_reply_state = ChannelReplyState::Replying;
         assert!(!app.visible_channel_replying());
     }
 
@@ -5277,15 +4781,13 @@ mod tests {
             ],
             make_test_channels(&["a", "b"]),
         ));
-        press(&mut app, "3");
-        assert!(app.channels_open);
-        app.channels_focus = ChannelsFocus::List;
+        app.dashboard_focus = DashboardFocus::List;
         app
     }
 
     /// Selects `cid` from the sidebar and focuses its composer with `i`.
     fn focus_channel(app: &mut App, cid: &str) {
-        app.channels_focus = ChannelsFocus::List;
+        app.dashboard_focus = DashboardFocus::List;
         app.select_feed_item(&FeedItem::Channel(cid.to_string()));
         press(app, "i");
         assert!(app.is_feed_channel_composer_active());
@@ -5320,7 +4822,7 @@ mod tests {
     #[test]
     fn feeds_channel_drafts_persist_across_switches() {
         let mut app = feeds_app();
-        app.composer.insert_str("dash");
+        app.draft_for_mut("general").insert_str("dash");
 
         focus_channel(&mut app, CH_A);
         press(&mut app, "a,a");
@@ -5329,7 +4831,7 @@ mod tests {
         assert_eq!(app.active_feed_composer().cursor(), 1);
 
         // Sidebar `j` moves from `#a` to `#b`, whose draft starts empty.
-        press(&mut app, "Tab");
+        press(&mut app, "BackTab");
         assert_eq!(press(&mut app, "j"), AppAction::SelectionChanged);
         assert_eq!(app.selected_feed, FeedLoadTarget::Channel(CH_B.to_string()));
         assert!(app.active_feed_composer().is_empty());
@@ -5337,21 +4839,21 @@ mod tests {
         press(&mut app, "i,b,b");
 
         // Back to `#a`: text, attachment and cursor are intact; `#b` kept its own.
-        press(&mut app, "Tab,k");
+        press(&mut app, "BackTab,k");
         let a = app.active_feed_composer();
         assert_eq!(a.text(), "aa");
         assert_eq!(attachment_names(a), vec!["a.png"]);
         assert_eq!(a.cursor(), 1);
         assert_eq!(app.draft_for(CH_B).text(), "bb");
 
-        // `#general` in Channels still shares the Dashboard draft.
+        // `#general` keeps one draft: the Dashboard's text shows in Channels too.
         press(&mut app, "k");
         assert_eq!(
             app.selected_feed,
             FeedLoadTarget::Channel("general".to_string())
         );
         assert_eq!(app.active_feed_composer().text(), "dash");
-        assert!(!app.channel_drafts.contains_key("general"));
+        assert_eq!(app.channel_drafts["general"].text(), "dash");
     }
 
     #[test]
@@ -5453,10 +4955,10 @@ mod tests {
             }
         );
         app.note_ingest_submit(Ok(3), true, "general".to_string());
-        app.switch_tab(ScreenTab::Channels);
+        app.switch_tab(ScreenTab::Dashboard);
         focus_channel(&mut app, CH_A);
         app.apply_ingest_result(3, png_outcome(Some("dash.png")));
-        assert_eq!(attachment_names(&app.composer), vec!["dash.png"]);
+        assert_eq!(attachment_names(app.draft_for("general")), vec!["dash.png"]);
         assert!(!app.draft_for(CH_A).has_attachments());
         assert!(
             app.status_notice
@@ -5475,7 +4977,7 @@ mod tests {
         app.apply_ingest_result(100, IngestOutcome::Text("lost".to_string()));
         assert_eq!(app.draft_for(CH_A).text(), "hi");
         assert!(!app.draft_for(CH_A).has_attachments());
-        assert!(app.composer.is_empty());
+        assert!(app.draft_for("general").is_empty());
         assert_eq!(
             app.status_notice.as_deref(),
             Some("Dropped clipboard result for an unknown paste")
@@ -5545,7 +5047,7 @@ mod tests {
             panic!("expected SendChannelMessage");
         };
         assert_eq!(channel_id, CH_A);
-        press(&mut app, "Tab,j,i,b,b");
+        press(&mut app, "BackTab,j,i,b,b");
         assert_eq!(app.active_feed_composer().text(), "bb");
 
         app.finish_channel_send(CH_A, Ok(0));
@@ -5569,7 +5071,7 @@ mod tests {
         assert_eq!(app.draft_for(CH_A).text(), "/tmp/raw.png");
         assert!(app.draft_for(CH_B).is_empty());
         app.insert_raw_paste("general", "g");
-        assert_eq!(app.composer.text(), "g");
+        assert_eq!(app.draft_for("general").text(), "g");
     }
 
     #[test]
@@ -5596,7 +5098,7 @@ mod tests {
         assert!(!app.feed_follow_bottom);
         assert!(!app.is_feed_channel_composer_active());
         assert_eq!(app.draft_for(CH_A).text(), "wip", "no `r` typed");
-        assert_eq!(app.channels_focus, ChannelsFocus::View);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
 
         // Ctrl+R again returns to the active composer with the draft intact.
         press(&mut app, "ctrl+r");
@@ -5608,8 +5110,8 @@ mod tests {
         assert_eq!(app.draft_for(CH_A).text(), "wip!");
 
         // From the sidebar, Ctrl+R and `v` both toggle.
-        press(&mut app, "Tab");
-        assert_eq!(app.channels_focus, ChannelsFocus::List);
+        press(&mut app, "BackTab");
+        assert_eq!(app.dashboard_focus, DashboardFocus::List);
         press(&mut app, "ctrl+r");
         assert!(app.feed_receipt_view);
         press(&mut app, "v");
@@ -5660,11 +5162,11 @@ mod tests {
         assert_eq!(app.draft_for(CH_A).attachments().len(), 2);
 
         // A stale cursor click does not move `#b`'s cursor (focus still follows).
-        app.channels_focus = ChannelsFocus::List;
+        app.dashboard_focus = DashboardFocus::List;
         assert_eq!(app.draft_for(CH_B).cursor(), 5);
         click(&mut app, 7, 20, &hits);
         assert_eq!(app.draft_for(CH_B).cursor(), 5);
-        assert_eq!(app.channels_focus, ChannelsFocus::View);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
 
         // Once the frame is redrawn for `#b`, the chip applies to it.
         hits.composer_owner = Some(CH_B.to_string());
@@ -5682,7 +5184,7 @@ mod tests {
         press(&mut app, "h,i");
         app.loaded_channel_id = Some(CH_B.to_string());
         app.loaded_channel_receipt = Some(test_receipt());
-        app.channels_focus = ChannelsFocus::List;
+        app.dashboard_focus = DashboardFocus::List;
 
         let badge = Rect::new(60, 29, 10, 1);
         let mut hits = HitRegions {
@@ -5703,13 +5205,13 @@ mod tests {
         assert_eq!(click(&mut app, 62, 29, &hits), AppAction::None);
         assert!(!app.feed_receipt_view);
         assert_eq!(app.draft_for(CH_B).cursor(), 2);
-        assert_eq!(app.channels_focus, ChannelsFocus::List);
+        assert_eq!(app.dashboard_focus, DashboardFocus::List);
 
         // Badge drawn for the selected channel toggles and focuses the view.
         hits.receipt_toggle = Some((badge, CH_B.to_string()));
         click(&mut app, 62, 29, &hits);
         assert!(app.feed_receipt_view);
-        assert_eq!(app.channels_focus, ChannelsFocus::View);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
         click(&mut app, 69, 29, &hits);
         assert!(!app.feed_receipt_view);
         assert!(app.is_feed_channel_composer_active());
@@ -5719,17 +5221,19 @@ mod tests {
     #[test]
     fn dashboard_chip_click_ignores_feed_owned_hits() {
         let mut app = App::new(None);
-        app.composer.add_attachment(pending("dash.png")).unwrap();
+        app.draft_for_mut("general")
+            .add_attachment(pending("dash.png"))
+            .unwrap();
         let mut hits = HitRegions {
             attachment_remove: vec![(Rect::new(10, 20, 2, 1), 0)],
             composer_owner: Some("x".to_string()),
             ..HitRegions::default()
         };
         assert_eq!(click(&mut app, 10, 20, &hits), AppAction::None);
-        assert_eq!(attachment_names(&app.composer), vec!["dash.png"]);
+        assert_eq!(attachment_names(app.draft_for("general")), vec!["dash.png"]);
         hits.composer_owner = Some("general".to_string());
         click(&mut app, 10, 20, &hits);
-        assert!(!app.composer.has_attachments());
+        assert!(!app.draft_for("general").has_attachments());
     }
 
     // --- T-83: internal ticket links -------------------------------------------------------
@@ -5789,36 +5293,39 @@ mod tests {
             app.ticket_detail_scroll = 7;
             app.tickets_focus = TicketsFocus::List;
             let hits = HitRegions {
-                briefing_pane: Some(Rect::new(0, 10, 40, 10)),
-                director_chat_pane: Some(Rect::new(40, 10, 40, 10)),
+                modal_pinned_pane: Some(Rect::new(0, 10, 40, 10)),
+                modal_view: Some(Rect::new(40, 10, 40, 10)),
                 ticket_links: vec![
-                    link_hit(5, 12, id, LinkOwner::Dashboard),
-                    link_hit(45, 12, id, LinkOwner::Dashboard),
+                    link_hit(5, 12, id, LinkOwner::Channel("general".into())),
+                    link_hit(45, 12, id, LinkOwner::Channel("general".into())),
                 ],
                 ..HitRegions::default()
             };
             for x in [5, 45] {
                 let mut app = app.clone();
-                assert_eq!(click(&mut app, x, 12, &hits), AppAction::None);
+                assert_eq!(click(&mut app, x, 12, &hits), AppAction::SelectionChanged);
                 assert_eq!(app.active_tab(), ScreenTab::Tickets);
                 assert_eq!(app.selected_ticket_id.as_deref(), Some(id));
                 assert_eq!(app.pinned_ticket_id.as_deref(), pinned);
                 assert_eq!(app.tickets_focus, TicketsFocus::Detail);
                 assert_eq!(app.ticket_detail_scroll, 0);
-                assert_eq!(app.focus, FocusPane::Builds, "no composer focus");
+                assert_eq!(
+                    app.dashboard_focus,
+                    DashboardFocus::Agents,
+                    "no composer focus"
+                );
             }
             // Outside the link, the pane-focus fallback still applies.
             let mut app = app.clone();
-            click(&mut app, 20, 15, &hits);
+            click(&mut app, 45, 15, &hits);
             assert_eq!(app.active_tab(), ScreenTab::Dashboard);
-            assert_eq!(app.focus, FocusPane::DirectorInput);
+            assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
         }
     }
 
     #[test]
     fn feeds_link_click_closes_feeds_and_resolves_case_insensitively() {
         let mut app = ticket_app();
-        press(&mut app, "3");
         assert_eq!(
             app.link_owner(),
             Some(LinkOwner::Channel("general".to_string()))
@@ -5833,7 +5340,6 @@ mod tests {
             ..HitRegions::default()
         };
         assert_eq!(click(&mut app, 31, 5, &hits), AppAction::SelectionChanged);
-        assert!(!app.channels_open);
         assert_eq!(app.active_tab(), ScreenTab::Tickets);
         assert_eq!(app.selected_ticket_id.as_deref(), Some("T-42"));
     }
@@ -5842,13 +5348,18 @@ mod tests {
     fn missing_ticket_link_warns_and_keeps_the_screen() {
         let mut app = ticket_app();
         let hits = HitRegions {
-            director_chat_pane: Some(Rect::new(0, 0, 80, 20)),
-            ticket_links: vec![link_hit(5, 5, "T-999", LinkOwner::Dashboard)],
+            modal_view: Some(Rect::new(0, 0, 80, 20)),
+            ticket_links: vec![link_hit(
+                5,
+                5,
+                "T-999",
+                LinkOwner::Channel("general".into()),
+            )],
             ..HitRegions::default()
         };
         assert_eq!(click(&mut app, 5, 5, &hits), AppAction::None);
         assert_eq!(app.active_tab(), ScreenTab::Dashboard);
-        assert_eq!(app.focus, FocusPane::Builds);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Agents);
         assert_eq!(app.status_notice.as_deref(), Some("Ticket T-999 not found"));
         assert!(app.status_notice_warn);
     }
@@ -5856,7 +5367,7 @@ mod tests {
     #[test]
     fn stale_link_hits_from_another_surface_are_ignored() {
         let dash_hits = HitRegions {
-            ticket_links: vec![link_hit(5, 5, "T-1", LinkOwner::Dashboard)],
+            ticket_links: vec![link_hit(5, 5, "T-1", LinkOwner::Channel("general".into()))],
             ..HitRegions::default()
         };
 
@@ -5870,7 +5381,7 @@ mod tests {
         };
         app.select_feed_item(&FeedItem::Channel(CH_B.to_string()));
         assert_eq!(click(&mut app, 5, 5, &a_hits), AppAction::None);
-        assert_eq!(app.active_tab(), ScreenTab::Channels);
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
         assert_eq!(app.selected_channel_id(), Some(CH_B));
 
         // Dashboard rendered, then a Channels agent transcript is shown.
@@ -5879,7 +5390,7 @@ mod tests {
         app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
         assert_eq!(app.link_owner(), None);
         assert_eq!(click(&mut app, 5, 5, &dash_hits), AppAction::None);
-        assert_eq!(app.active_tab(), ScreenTab::Channels);
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
 
         // Dashboard rendered, then the Channels Verify Receipt view is shown.
         let mut app = ticket_app();
@@ -5891,7 +5402,7 @@ mod tests {
         assert_eq!(app.link_owner(), None);
         assert_eq!(click(&mut app, 5, 5, &dash_hits), AppAction::None);
         assert_eq!(click(&mut app, 5, 5, &a_hits), AppAction::None);
-        assert_eq!(app.active_tab(), ScreenTab::Channels);
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
 
         // Ticket T-1 rendered, then T-2 selected.
         let mut app = ticket_app();
@@ -5918,7 +5429,7 @@ mod tests {
     #[test]
     fn link_owner_follows_the_visible_surface() {
         let mut app = ticket_app();
-        assert_eq!(app.link_owner(), Some(LinkOwner::Dashboard));
+        assert_eq!(app.link_owner(), Some(LinkOwner::Channel("general".into())));
         press(&mut app, "3");
         app.select_feed_item(&FeedItem::Channel(CH_A.to_string()));
         assert_eq!(app.link_owner(), Some(LinkOwner::Channel(CH_A.to_string())));
@@ -5939,15 +5450,15 @@ mod tests {
         let mut app = ticket_app();
         let hits = HitRegions {
             ticket_links: vec![
-                link_hit(5, 5, "T-1", LinkOwner::Dashboard),
-                link_hit(5, 7, "T-2", LinkOwner::Channel("general".to_string())),
+                link_hit(5, 5, "T-1", LinkOwner::Channel("general".into())),
+                link_hit(5, 7, "T-2", LinkOwner::Channel("intake".to_string())),
             ],
             ..HitRegions::default()
         };
         hover(&mut app, 6, 5, &hits);
         assert_eq!(
             app.hovered_ticket_link,
-            Some((LinkOwner::Dashboard, Position::new(6, 5)))
+            Some((LinkOwner::Channel("general".into()), Position::new(6, 5)))
         );
         hover(&mut app, 30, 5, &hits);
         assert_eq!(app.hovered_ticket_link, None);
@@ -5956,11 +5467,12 @@ mod tests {
 
         hover(&mut app, 6, 5, &hits);
         assert!(app.hovered_ticket_link.is_some());
-        press(&mut app, "3");
+        press(&mut app, "2");
         assert_eq!(
             app.hovered_ticket_link, None,
             "leaving the screen clears hover"
         );
+        press(&mut app, "1");
         app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
         hover(&mut app, 6, 5, &hits);
         hover(&mut app, 6, 7, &hits);
@@ -6074,9 +5586,9 @@ mod tests {
             ..HitRegions::default()
         };
         assert_eq!(click(&mut app, 12, 3, &hits), AppAction::SelectionChanged);
-        assert_eq!(app.active_tab(), ScreenTab::Channels);
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
         assert_eq!(app.selected_channel_id(), Some(CH_A));
-        assert_eq!(app.channels_focus, ChannelsFocus::View);
+        assert_eq!(app.dashboard_focus, DashboardFocus::Channel);
 
         // Missing channel leaves the screen unchanged with a warning notice.
         press(&mut app, "Esc,2");

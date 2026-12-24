@@ -31,7 +31,7 @@ use serde::Deserialize;
 
 use super::app::{App, AppAction, HitRegions, ScriptEvent, parse_frame_size, parse_input_script};
 use super::data::TuiDataLoader;
-use super::dispatch_director_send;
+use super::dispatch_channel_send;
 use super::ui;
 use crate::board::{Board, PostOptions};
 use crate::config::board_db_path;
@@ -414,20 +414,10 @@ fn round_ms(t: f64) -> f64 {
 fn apply_record_action(app: &mut App, loader: &TuiDataLoader, action: AppAction) -> Result<bool> {
     Ok(match action {
         AppAction::SelectionChanged => true,
-        AppAction::SendDirectorMessage(draft) => dispatch_director_send(app, &draft, |d| {
-            loader.post_director_message(&d.text, &d.attachments)
-        }),
         AppAction::SendChannelMessage { channel_id, draft } => {
-            match loader.post_channel_message(&channel_id, &draft.text, &draft.attachments) {
-                Ok(_) => {
-                    app.finish_channel_send(&channel_id, Ok(draft.attachments.len()));
-                    true
-                }
-                Err(err) => {
-                    app.finish_channel_send(&channel_id, Err(format!("{err:#}")));
-                    false
-                }
-            }
+            dispatch_channel_send(app, &channel_id, &draft, |cid, d| {
+                loader.post_channel_message(cid, &d.text, &d.attachments)
+            })
         }
         AppAction::CopySelection { text } => {
             app.note_copy_simulated(&text);
@@ -598,7 +588,7 @@ mod tests {
     fn recording_is_deterministic_and_typed_messages_get_scripted_replies() {
         let script = r##"{"size":"100x30","fps":10,"duration":6,"speed":10,"sim_every":0.5,
             "steps":[
-              {"at":0.2,"keys":"Tab"},
+              {"at":0.2,"keys":"i"},
               {"at":0.3,"type":"Ship it"},
               {"at":0.1,"reply":{"channel":"general","body":"On it, routing to T-7."}},
               {"at":1.5,"keys":"Enter"},

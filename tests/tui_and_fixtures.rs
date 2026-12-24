@@ -269,25 +269,26 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     let frame_120 = String::from_utf8(out_120.stdout).unwrap();
     assert!(frame_120.contains(&format!("Autobuild {}", env!("CARGO_PKG_VERSION"))));
     assert!(frame_120.contains("[FIXTURE: showcase]"));
-    assert!(frame_120.contains(" Builds "));
+    assert!(frame_120.contains(" Agents "));
     assert!(!frame_120.contains("[Web:"));
-    assert!(!frame_120.contains("Builds ("));
+    assert!(!frame_120.contains("Agents ("));
     assert!(!frame_120.contains("window:"));
     assert!(!frame_120.contains("[*] "));
-    // BUILD column renders `<ticket_id> <title>` (truncated to the column) instead of raw slugs.
+    assert!(frame_120.contains("  CHANNEL "));
+    // Ticket rows are labelled by their channel id (ADR 029), never the ticket title.
     let builds_line = |needle: &str| {
         frame_120
             .lines()
             .find(|l| l.contains(needle))
-            .unwrap_or_else(|| panic!("missing BUILD row {needle:?}:\n{frame_120}"))
+            .unwrap_or_else(|| panic!("missing ticket row {needle:?}:\n{frame_120}"))
             .to_string()
     };
-    let parent_row = builds_line("◈ T-1 Observability v2");
+    let parent_row = builds_line("◈ #t-105-observability-v2");
     assert!(parent_row.contains("(1/3)"), "{parent_row}");
     assert!(parent_row.contains("COLLECTING"), "{parent_row}");
-    let child_row = builds_line("├─T-4 Incremental transcript");
-    assert!(child_row.contains('…'), "{child_row}");
-    assert!(!frame_120.contains("t-102-streaming-log-tailer"));
+    let child_row = builds_line("├─#t-102-streaming-log-tailer");
+    assert!(child_row.contains("● coder"), "{child_row}");
+    assert!(!frame_120.contains("Observability v2 integration"));
     assert!(frame_120.contains("Dashboard"));
     assert!(frame_120.contains("Channels"));
     assert!(frame_120.contains("NEEDS YOUR INPUT"));
@@ -299,7 +300,8 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     assert!(!frame_120.contains("● working"));
     assert!(!frame_120.contains("last seen"));
 
-    // Scripted keys at 80x24: `j,Tab` changes build selection and moves focus to `#general` (stacked vertically on narrow width).
+    // Scripted keys at 80x24: `j,Tab` zooms the Agents pane out and moves focus to the channel list; `#general` stays
+    // selected (its `Pinned` panel stacks vertically on narrow width).
     let out_80 = build_isolated_ab_command_from_env(
         non_git.path(),
         &[
@@ -341,10 +343,10 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     );
     let frame_empty = String::from_utf8(out_empty.stdout).unwrap();
     assert!(frame_empty.contains("[FIXTURE: empty]"));
-    assert!(frame_empty.contains(" Builds "));
-    assert!(!frame_empty.contains("Builds ("));
+    assert!(frame_empty.contains(" Agents "));
+    assert!(!frame_empty.contains("Agents ("));
     assert!(!frame_empty.contains("[*] "));
-    assert!(frame_empty.contains("(no active builds"));
+    assert!(frame_empty.contains("(no agents running — post in #general below)"));
     assert!(frame_empty.contains("Nothing needs your input"));
 
     // Neither cwd nor decoy repo's `.autobuild/` was created or touched.
@@ -388,9 +390,11 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
 
 /// T-47: headless `--fixture --dump-frame` uses a fixed clock shared by the fixture builder
 /// and the renderer, so dumps from separate processes are byte-identical. Covers the default
-/// frame, an opened agent feed (`RUNNING · elapsed` + HH:MM chat lines), and clock-sensitive
-/// zoom/pan key replay under two host `TZ` values (the fixture stores a fixed UTC display
-/// zone), and asserts fixed-time evidence rather than mere equality.
+/// frame (HH:MM chat lines), the `@director` DM, and clock-sensitive zoom/pan key replay
+/// under two host `TZ` values (the fixture stores a fixed UTC display zone), and asserts
+/// fixed-time evidence rather than mere equality. Agent streams are no longer reachable by
+/// keys (ADR 029); `tui::tests::showcase_agent_streams_render_parsed_at_the_fixed_clock`
+/// covers them at the same fixed clock.
 #[test]
 fn fixture_dump_frame_is_byte_identical_across_processes() {
     let workdir = TempDir::new().unwrap();
@@ -431,55 +435,6 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     assert!(home.contains("12:00 director"), "{home}");
     assert!(home.contains("-15m"), "{home}");
 
-    // Agent feed for the live coder turn (first AGENTS entry after 18 channels and the
-    // `@director` DM).
-    let agent_keys = format!("f{}", ",j".repeat(19));
-    let agent = assert_identical(Some(&agent_keys));
-    assert!(
-        agent.contains("@coder:t-102-streaming-log-tailer [RUNNING · 05:30"),
-        "agent feed must be open with fixed-clock elapsed:\n{agent}"
-    );
-    assert!(
-        agent.contains("runner: agy · model: gemini-2.5-pro"),
-        "{agent}"
-    );
-    assert!(
-        agent.contains("● @director                00:00"),
-        "{agent}"
-    );
-    // Parsed stream: coalesced `text_delta` frames, a compact edit, a failed command, and
-    // no per-step usage rows.
-    assert!(agent.contains("✓ Edit  src/tui/data.rs · 12ms"), "{agent}");
-    assert!(
-        !agent.contains("    + const MAX_LIVE_EVENTS: usize = 300;"),
-        "{agent}"
-    );
-    assert!(agent.contains("✗ Run  cargo test tailer · 4.2s"), "{agent}");
-    assert!(
-        agent.contains("Implementing incremental offset reader with partial-line"),
-        "{agent}"
-    );
-    assert!(!agent.contains("[usage]"), "{agent}");
-
-    // The next AGENTS entry is the `claude` `stream-json` coder: `tool_result`s recover their
-    // tool names from the calls.
-    let claude_keys = format!("f{}", ",j".repeat(20));
-    let claude = assert_identical(Some(&claude_keys));
-    assert!(
-        claude.contains("@coder:t-109-worktree-gc-sweep [RUNNING · 04:50"),
-        "{claude}"
-    );
-    assert!(
-        claude.contains("runner: claude · model: claude-opus-5-5"),
-        "{claude}"
-    );
-    assert!(claude.contains("✓ Read"), "{claude}");
-    assert!(claude.contains("✗ Bash"), "{claude}");
-    assert!(claude.contains("✓ Edit  src/worktree.rs"), "{claude}");
-    assert!(!claude.contains("error[E0425]"), "{claude}");
-    assert!(!claude.contains("✓ tool"), "{claude}");
-    assert!(!claude.contains("[usage]"), "{claude}");
-
     // Opening the seeded `@director` DM from the New chat picker (ADR 025).
     let dm = assert_identical(Some("ctrl+n,d,i,r,e,Enter"));
     assert!(dm.contains("┌ @director ─"), "{dm}");
@@ -496,7 +451,7 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
     let zoomed = assert_identical(Some("[,Left,Left"));
     let header = zoomed
         .lines()
-        .find(|l| l.contains("BUILD") && l.contains("STATUS"))
+        .find(|l| l.contains("CHANNEL") && l.contains("STATUS"))
         .unwrap_or_else(|| panic!("missing Gantt header:\n{zoomed}"));
     assert!(
         header.contains("-7m") && header.trim_end().ends_with("-2m│"),
@@ -568,7 +523,7 @@ fn fixture_ctrl_r_receipt_toggle_and_per_channel_draft_survive_switches() {
             "--fixture",
             "--no-sim",
             "--dump-frame",
-            "160x50",
+            "160x64",
             "--keys",
             keys,
         ];
@@ -586,7 +541,7 @@ fn fixture_ctrl_r_receipt_toggle_and_per_channel_draft_survive_switches() {
 
     // `#t-104-sqlite-wal-checkpoint` (the showcase's ready receipt) is the 9th channel
     // (after the repo channels and `#user-feedback`).
-    let to_t104 = format!("f{}", ",j".repeat(8));
+    let to_t104 = format!("Tab{}", ",j".repeat(8));
     let typed = dump(&format!("{to_t104},i,x,y"));
     assert!(
         typed.contains("┌ #t-104-sqlite-wal-checkpoint ─"),
@@ -607,14 +562,14 @@ fn fixture_ctrl_r_receipt_toggle_and_per_channel_draft_survive_switches() {
     assert!(!receipt.contains("> xy"), "{receipt}");
     assert!(!receipt.contains("xyr"), "{receipt}");
 
-    // 2. Ctrl+R back, Tab to the sidebar, leave the channel: the next one has no draft.
-    let other = dump(&format!("{to_t104},i,x,y,ctrl+r,ctrl+r,Tab,j"));
+    // 2. Ctrl+R back, Shift+Tab to the sidebar, leave the channel: the next one has no draft.
+    let other = dump(&format!("{to_t104},i,x,y,ctrl+r,ctrl+r,BackTab,j"));
     assert!(other.contains("┌ #t-105-observability-v2 ─"), "{other}");
     assert!(!other.contains("> xy"), "{other}");
     assert!(!other.contains("├─ draft ─"), "{other}");
 
     // ...and coming back restores the draft, tagged while the sidebar keeps focus.
-    let back = dump(&format!("{to_t104},i,x,y,ctrl+r,ctrl+r,Tab,j,k"));
+    let back = dump(&format!("{to_t104},i,x,y,ctrl+r,ctrl+r,BackTab,j,k"));
     assert!(back.contains("┌ #t-104-sqlite-wal-checkpoint ─"), "{back}");
     assert!(!back.contains("[Verify Receipt]"), "{back}");
     assert!(back.contains("├─ draft ─"), "{back}");
@@ -668,7 +623,8 @@ fn dump_frame_against_real_initialized_board_renders_and_stays_read_only() {
 
     let out = build_isolated_ab_command_from_env(
         &canonical,
-        &["ui", "--dump-frame", "110x32", "--keys", "Enter"],
+        // `Tab` focuses the channel list, then `j` four times selects the build's channel after the four repo channels.
+        &["ui", "--dump-frame", "110x32", "--keys", "Tab,j,j,j,j"],
         std::env::vars_os(),
         &[("AB_REPO_ROOT", canonical.as_os_str())],
     )

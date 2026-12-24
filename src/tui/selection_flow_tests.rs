@@ -52,8 +52,8 @@ fn pos(raw_start: u64, epoch: u32) -> AgentStreamPos {
 /// An App showing the raw transcript of turn `t1` in the Channels view.
 fn raw_app(lines: Vec<String>) -> App {
     let mut app = App::new(None);
-    app.channels_open = true;
     app.selected_feed = FeedLoadTarget::Agent("t1".to_string());
+    app.dashboard_focus = crate::tui::app::DashboardFocus::Channel;
     app.agent_raw_mode = true;
     app.apply_agent_stream(Some(turn("t1")), Vec::new(), lines, pos(0, 0));
     app.fixed_instant = Some(Instant::now());
@@ -739,7 +739,11 @@ fn toast_expires_and_sits_on_the_footer_clear_of_composers() {
     for w in [30u16, 40, 80, 160] {
         let mut loader = data::TuiDataLoader::new(fixture.repo_root().to_path_buf());
         let mut app = App::new(Some("showcase".to_string()));
-        app.apply_snapshot(loader.load_full(None).unwrap());
+        app.apply_snapshot(
+            loader
+                .load_full(Some(&FeedLoadTarget::Channel("general".into())))
+                .unwrap(),
+        );
         let t = Instant::now();
         app.fixed_instant = Some(t);
         for kind in [
@@ -773,10 +777,7 @@ fn toast_expires_and_sits_on_the_footer_clear_of_composers() {
                     f.row_text(footer)
                 );
             }
-            for geom in [&f.hits.composer_geometry, &f.hits.modal_composer_geometry]
-                .into_iter()
-                .flatten()
-            {
+            for geom in [&f.hits.modal_composer_geometry].into_iter().flatten() {
                 let r = geom.inner_rect;
                 assert!(footer < r.y || footer >= r.bottom(), "w={w}");
             }
@@ -816,7 +817,14 @@ fn showcase_flow() -> (FixtureWorkspace, Flow) {
         FixtureWorkspace::create_at(FixtureScenario::Showcase, false, fixture_fixed_now()).unwrap();
     let mut loader = data::TuiDataLoader::new(fixture.repo_root().to_path_buf());
     let mut app = App::new(Some("showcase".to_string()));
-    app.apply_snapshot(loader.load_full(None).unwrap());
+    app.apply_snapshot(
+        loader
+            .load_full(Some(&FeedLoadTarget::Channel("general".into())))
+            .unwrap(),
+    );
+    // The same clock as the fixture, so the Agents pane (and the layout below it) matches a
+    // fixed-clock headless replay.
+    app.set_fixed_now(Some(fixture_fixed_now()));
     app.fixed_instant = Some(Instant::now());
     let f = Flow::new(app, 160, 48);
     (fixture, f)
@@ -920,7 +928,12 @@ fn headless_drag_shows_the_simulated_toast_and_highlight() {
         .hits
         .selectables
         .iter()
-        .find(|h| h.pane == SelectPane::DashboardChat)
+        .find(|h| {
+            h.pane
+                == SelectPane::FeedView(crate::tui::selection::FeedViewKind::Channel(
+                    "general".into(),
+                ))
+        })
         .expect("chat pane")
         .clone();
     let y = (chat.text_rect.y..chat.text_rect.bottom())
@@ -1101,7 +1114,12 @@ fn no_color_keeps_reverse_across_styled_spans_in_the_written_bytes() {
         .hits
         .selectables
         .iter()
-        .find(|h| h.pane == SelectPane::DashboardChat)
+        .find(|h| {
+            h.pane
+                == SelectPane::FeedView(crate::tui::selection::FeedViewKind::Channel(
+                    "general".into(),
+                ))
+        })
         .expect("chat pane")
         .clone();
     let y = (chat.text_rect.y..chat.text_rect.bottom())

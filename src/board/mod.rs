@@ -1800,6 +1800,15 @@ pub struct TurnRun {
     pub director_launch: Option<String>,
 }
 
+/// A non-build turn with the channels of the wakes it claimed (ADR 029 Agents pane).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelTurn {
+    pub turn: TurnRun,
+    /// Channels of the wakes this turn claimed (`wakes.claimed_by_turn_id`), sorted and
+    /// deduplicated; empty when the turn claimed no channel wake.
+    pub claimed_channels: Vec<String>,
+}
+
 /// An ephemeral Board-backed runner override (ADR 009).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerOverride {

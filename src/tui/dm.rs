@@ -11,7 +11,7 @@ use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
-use super::app::{App, AppAction, ChannelsFocus, FeedItem, HitRegions, ScreenTab, ToastKind};
+use super::app::{App, AppAction, DashboardFocus, FeedItem, HitRegions, ScreenTab, ToastKind};
 use super::data::{ChannelReplyState, FeedLoadTarget, TuiChannelSummary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,7 +138,7 @@ impl App {
                     return false;
                 };
                 self.peer_is_dm_able(peer)
-                    || (self.channels_open
+                    || (!self.tickets_open
                         && matches!(&self.selected_feed, FeedLoadTarget::Channel(sel) if *sel == c.id))
             })
             .collect()
@@ -304,7 +304,7 @@ impl App {
                 .or_else(|| at.checked_sub(1).and_then(|i| visible.get(i)))
                 .cloned()
                 .unwrap_or_else(|| "general".to_string());
-            self.channels_focus = ChannelsFocus::List;
+            self.dashboard_focus = DashboardFocus::List;
             let _ = self.select_feed_item(&FeedItem::Channel(next));
         }
         AppAction::ArchiveDm { peer }
@@ -372,12 +372,12 @@ impl App {
         }
     }
 
-    /// Switches to the Channels tab and selects the DM `id` with `peer` (inserting a local row
+    /// Switches to the Dashboard and selects the DM `id` with `peer` (inserting a local row
     /// when the Board's has not loaded yet), with its composer focused. Never loads: reloading
     /// is the caller's job.
     pub fn focus_dm_channel(&mut self, id: &str, peer: &str) {
-        if !self.channels_open {
-            let _ = self.switch_tab(ScreenTab::Channels);
+        if self.tickets_open {
+            let _ = self.switch_tab(ScreenTab::Dashboard);
         }
         self.tabs_focused = false;
         if !self.channels.iter().any(|c| c.id == id) {
@@ -392,7 +392,7 @@ impl App {
         }
         let _ = self.select_feed_item(&FeedItem::Channel(id.to_string()));
         self.feed_receipt_view = false;
-        self.channels_focus = ChannelsFocus::View;
+        self.dashboard_focus = DashboardFocus::Channel;
     }
 
     /// Shows `id` as an empty loaded channel (headless open of a DM not yet on the Board).
