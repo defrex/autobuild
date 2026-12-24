@@ -300,7 +300,8 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     assert!(!frame_120.contains("● working"));
     assert!(!frame_120.contains("last seen"));
 
-    // Scripted keys at 80x24: `j,Tab` zooms out and moves focus to `#general` (stacked vertically on narrow width).
+    // Scripted keys at 80x24: `j,Tab` zooms the Agents pane out and moves focus to the channel list; `#general` stays
+    // selected (its `Pinned` panel stacks vertically on narrow width).
     let out_80 = build_isolated_ab_command_from_env(
         non_git.path(),
         &[
@@ -622,7 +623,7 @@ fn dump_frame_against_real_initialized_board_renders_and_stays_read_only() {
 
     let out = build_isolated_ab_command_from_env(
         &canonical,
-        // The Channels tab, then the build's channel after the four repo channels.
+        // `Tab` focuses the channel list, then `j` four times selects the build's channel after the four repo channels.
         &["ui", "--dump-frame", "110x32", "--keys", "Tab,j,j,j,j"],
         std::env::vars_os(),
         &[("AB_REPO_ROOT", canonical.as_os_str())],

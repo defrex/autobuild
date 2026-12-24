@@ -594,12 +594,12 @@ fn u_opens_from_non_composer_surfaces_and_types_in_composers() {
 
     // A non-`#general` channel composer types `u`.
     let mut app = available_app();
-    app.selected_feed = FeedLoadTarget::Channel("general".into());
+    app.selected_feed = FeedLoadTarget::Channel("merges".into());
     app.dashboard_focus = crate::tui::app::DashboardFocus::Channel;
     assert!(app.is_feed_channel_composer_active());
     key(&mut app, "u");
     assert!(app.update_modal.is_none());
-    assert_eq!(app.draft_for("general").text(), "u");
+    assert_eq!(app.draft_for("merges").text(), "u");
 
     // Inert when the badge is not Available.
     let mut app = App::new(None);
