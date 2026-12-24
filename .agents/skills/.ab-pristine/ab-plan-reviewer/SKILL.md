@@ -19,9 +19,9 @@ Review the proposed plan independently before any code is written.
    - Treat a documented, reversible assumption that aligns with the repository's docs and established principles as **non-blocking**, even if the ticket did not spell it out explicitly.
    - Do not block a plan merely to ask the human to confirm a detail that can be derived from existing conventions or architecture docs.
    - Block on ambiguity only when the plan makes an irreversible or high-blast-radius assumption (data loss risk, breaking public API or schema contract, novel security or auth boundary not covered by existing policy) or contradicts the ticket or repository docs.
-3. Post a crisp verdict (`APPROVED` or `CHANGES REQUESTED`) with specific, actionable findings to `#build-<slug>` via `ab msg post build-<slug> "..."`.
+3. Post a crisp verdict (`APPROVED` or `CHANGES REQUESTED`) with specific, actionable findings to your build channel via `ab msg post <build-channel> "..."` (its id is the `Channel` in your prompt's `## Build Context`).
 
-- **Ticket references:** in `#build-<slug>` reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.
+- **Ticket references:** in build-channel reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.
 
 ## Repository Customizations
 

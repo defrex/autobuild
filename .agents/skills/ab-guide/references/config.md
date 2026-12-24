@@ -210,7 +210,7 @@ enabled = true
 | Event | Fires when |
 |---|---|
 | `message.general`, `message.intake`, `message.merges`, `message.escalations` | A message is posted in that channel. |
-| `message.build` | A message is posted in a `build-<slug>` channel (`build` and `ticket` are set). |
+| `message.build` | A message is posted in a build's channel (`#<slug>`, or `#build-<slug>` for older builds; `build` and `ticket` are set). |
 | `message.other` | A message is posted in any other channel. |
 | `briefing.needs_input` | The Briefing is set and a line starts with `NEEDS YOUR INPUT` or `NEEDS INPUT` (case-insensitive). |
 | `briefing.updated` | The Briefing is set to anything else. |
@@ -253,7 +253,7 @@ A full envelope:
 
 | Event | `title` | `data` |
 |---|---|---|
-| `message.*` | ``lead:login-fix posted in #build-login-fix`` | ``{"message_id":7,"channel":"build-login-fix","thread_id":null,"author":"lead:login-fix","mentions":["director"],"created_at":"2026-12-08T10:00:00.792867787+00:00","body":"…","body_truncated":false}`` |
+| `message.*` | ``lead:login-fix posted in #login-fix`` | ``{"message_id":7,"channel":"login-fix","thread_id":null,"author":"lead:login-fix","mentions":["director"],"created_at":"2026-12-08T10:00:00.792867787+00:00","body":"…","body_truncated":false}`` |
 | `briefing.*` | `Briefing needs your input` / `Briefing updated` / `Briefing cleared` | ``{"text":"NEEDS YOUR INPUT\n1. Approve login-fix","had_text":true}`` |
 | `build.started` | ``Build `login-fix` started`` | ``{"status":"active","stage":"planning","summary":"","blocked_reason":null}`` |
 | `build.stage_changed` | ``Build `login-fix` stage planning → coding`` | ``{"from":"planning","to":"coding","status":"active","prev_status":"active","summary":"…"}`` |

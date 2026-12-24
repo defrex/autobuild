@@ -242,8 +242,8 @@ merge_policy = "director"
 | `ab ticket create --body <file>` | `--body-file <file>` (`--body` is inline text; `--body -` or `--body-file -` reads stdin) |
 | `ab --json ticket list` printed an array | It prints an object with a `tickets` array |
 | `ab --json ticket search <terms>` printed an array | `ab ticket search "<terms>"` searches every status (narrow with `--status`, `--limit`); `--json` prints an object with a `tickets` array |
-| `ab context`, `$AB_CONTEXT_DIR` | `ab build show "$AB_BUILD"` and `ab msg read build-<slug>`; scratch in `.ab/` |
-| `ab verdict`, `ab artifact put` | A report posted with `ab msg post build-<slug> "<report>"` |
+| `ab context`, `$AB_CONTEXT_DIR` | `ab build show "$AB_BUILD"` and `ab msg read <build-channel>`; scratch in `.ab/` |
+| `ab verdict`, `ab artifact put` | A report posted with `ab msg post <build-channel> "<report>"` |
 | `ab observe` | `ab ticket create "<title>" --status triage` |
 | `ab escalate` | `ab msg post escalations "<problem>"` |
 | `ab hold`, `ab wait-on`, `pause` | Director policy, ticket blockers and `ab build update --blocked` |
