@@ -25,7 +25,7 @@ edition = "2024"
 description = "Autobuild 2.0 — agent-led software development over a durable local message board"
 license = "Apache-2.0"
 repository = "https://github.com/defrex/autobuild"
-homepage = "https://github.com/defrex/autobuild"
+homepage = "https://www.autobuild.run"
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/autobuild-v{ version }-{ target }.tar.gz"
