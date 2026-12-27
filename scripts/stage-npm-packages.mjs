@@ -374,7 +374,7 @@ function main() {
         type: "git",
         url: "https://github.com/defrex/autobuild.git",
       },
-      homepage: "https://github.com/defrex/autobuild",
+      homepage: "https://www.autobuild.run",
       os: entry.os,
       cpu: entry.cpu,
       preferUnplugged: true,

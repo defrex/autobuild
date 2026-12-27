@@ -358,7 +358,7 @@ fn static_manifests_adr_and_workflow_contract() {
     );
     assert_eq!(
         cargo["package"]["homepage"].as_str(),
-        Some("https://github.com/defrex/autobuild")
+        Some("https://www.autobuild.run")
     );
 
     let release_profile = &cargo["profile"]["release"];
@@ -390,6 +390,11 @@ fn static_manifests_adr_and_workflow_contract() {
     assert_eq!(pkg["version"].as_str(), Some(version.as_str()));
     assert_eq!(pkg["type"].as_str(), Some("commonjs"));
     assert_eq!(pkg["license"].as_str(), Some("Apache-2.0"));
+    assert_eq!(pkg["homepage"].as_str(), Some("https://www.autobuild.run"));
+    assert_eq!(
+        pkg["repository"]["url"].as_str(),
+        Some("https://github.com/defrex/autobuild.git")
+    );
     assert_eq!(pkg["bin"]["ab"].as_str(), Some("./bin/ab.js"));
     assert_eq!(pkg["publishConfig"]["access"].as_str(), Some("public"));
     assert!(
@@ -680,6 +685,10 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
         wrapper_pkg["repository"]["url"].as_str(),
         Some("https://github.com/defrex/autobuild.git")
     );
+    assert_eq!(
+        wrapper_pkg["homepage"].as_str(),
+        Some("https://www.autobuild.run")
+    );
     assert!(wrapper_pkg.get("scripts").is_none());
     assert!(wrapper_pkg.get("private").is_none());
     assert!(wrapper_dir.join("LICENSE").is_file());
@@ -700,6 +709,7 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
             pkg["repository"]["url"].as_str(),
             Some("https://github.com/defrex/autobuild.git")
         );
+        assert_eq!(pkg["homepage"].as_str(), Some("https://www.autobuild.run"));
         assert_eq!(pkg["os"], serde_json::json!([os_name]));
         assert_eq!(pkg["cpu"], serde_json::json!([cpu_name]));
         assert_eq!(pkg["preferUnplugged"].as_bool(), Some(true));
