@@ -7,7 +7,7 @@
   "steps": [
     {
       "at": 0,
-      "keys": "Esc,3,Enter,j,j,j,j,j,j,Tab"
+      "keys": "Tab,j,j,j,j,j,j,j,Tab"
     },
     {
       "at": 1,
@@ -21,7 +21,7 @@
     {
       "at": 4,
       "post": {
-        "channel": "build-t-103-webhook-pricing",
+        "channel": "t-103-webhook-pricing",
         "author": "director",
         "body": "Existing teams keep webhooks. Pro for new signups only."
       }
@@ -29,7 +29,7 @@
     {
       "at": 5,
       "post": {
-        "channel": "build-t-103-webhook-pricing",
+        "channel": "t-103-webhook-pricing",
         "author": "lead:t-103-webhook-pricing",
         "body": "Use the team creation date, not the date of the first webhook. Include teams with no endpoints yet."
       }
@@ -37,7 +37,7 @@
     {
       "at": 8,
       "post": {
-        "channel": "build-t-103-webhook-pricing",
+        "channel": "t-103-webhook-pricing",
         "author": "coder:t-103-webhook-pricing",
         "body": "Updated the API and settings page. Existing teams can still add endpoints."
       }
@@ -45,7 +45,7 @@
     {
       "at": 11,
       "post": {
-        "channel": "build-t-103-webhook-pricing",
+        "channel": "t-103-webhook-pricing",
         "author": "lead:t-103-webhook-pricing",
         "body": "What if a new team downgrades from Pro?"
       }
@@ -53,7 +53,7 @@
     {
       "at": 15,
       "post": {
-        "channel": "build-t-103-webhook-pricing",
+        "channel": "t-103-webhook-pricing",
         "author": "coder:t-103-webhook-pricing",
         "body": "It loses access. Added a downgrade test and checked both sides of the launch cutoff."
       }
@@ -61,7 +61,7 @@
     {
       "at": 19,
       "post": {
-        "channel": "build-t-103-webhook-pricing",
+        "channel": "t-103-webhook-pricing",
         "author": "coder:t-103-webhook-pricing",
         "body": "Dry run complete. All **312 teams** keep their integrations. Running `ab verify` now."
       }

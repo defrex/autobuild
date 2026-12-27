@@ -7,7 +7,7 @@
   "steps": [
     {
       "at": 0,
-      "keys": "Tab"
+      "keys": "Tab,Tab"
     },
     {
       "at": 0.5,

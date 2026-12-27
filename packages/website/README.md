@@ -52,13 +52,16 @@ The repo release script stamps it with the CLI version so the site can build ind
 To regenerate the captures after the TUI or a scene changes, run
 `scripts/tui-screens.sh`. It builds a temporary copy of `ab` with the website’s
 pricing scenario, nine builds and reviewer overrides from `scripts/website-fixture.patch`.
-The product fixture is unchanged. This needs Cargo and `patch`. Each `scenes/<scene>-<size>.json` is a
+The product fixture is unchanged. The copy also drops any prerelease suffix from
+the crate version, so the header shows the release version (`2.2.0`, not
+`2.2.0-beta.3`). This needs Cargo, `patch` and `python3`. Each `scenes/<scene>-<size>.json` is a
 recording script for `ab ui --fixture --record` (see "Headless recording" in
 `docs/design/interface.md`); the capture is its final screen. That lets a scene
 type a message or have agents post before the capture.
 `scripts/tui_screen.py` rasterizes it with Pillow in JetBrains Mono, using the
-screenshot palette and 8x16 CSS px cells at 2x. It needs JetBrains Mono; set
-`JETBRAINS_MONO_DIR` if it is not installed system-wide. To add a size, add a
+screenshot palette and 8x16 CSS px cells at 2x. If Pillow is not installed, run
+`uv run --with pillow -- bash scripts/tui-screens.sh`. It needs JetBrains Mono;
+set `JETBRAINS_MONO_DIR` if it is not installed system-wide. To add a size, add a
 `SCREEN_VARIANTS` entry and its scene scripts; its pixel size is
 `((cols*8+40)*2) x ((rows*16+40)*2)`.
 

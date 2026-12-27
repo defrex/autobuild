@@ -1,6 +1,6 @@
 --- a/src/fixtures.rs
 +++ b/src/fixtures.rs
-@@ -961,28 +961,14 @@
+@@ -975,28 +975,14 @@
          Some("gemini-2.5-pro"),
          Some(&active_rel),
      )?;
@@ -37,7 +37,7 @@
 
      let code_m1 = board.post_message(
          &ch_code,
-@@ -1008,7 +994,7 @@
+@@ -1022,7 +1008,7 @@
 
      // --- 4. Blocked build: t-103-webhook-retry-backoff ---
      let t103 = svc.ticket_create_with_options(
@@ -46,7 +46,7 @@
          "Add durable jittered exponential backoff and a dead-letter queue for outbound webhook deliveries so transient 5xx/network failures never drop build lifecycle events.\n\n\
           ## Requirements\n\n\
           1. **Delivery state machine & schedule (`webhook_deliveries` table):**\n\
-@@ -1075,7 +1061,7 @@
+@@ -1089,7 +1075,7 @@
          None,
          &format!("lead:{slug_blocked}"),
          &format!(
@@ -55,7 +55,7 @@
              id = t103.id,
              title = t103.title
          ),
-@@ -1414,6 +1400,15 @@
+@@ -1428,6 +1414,15 @@
      // Created last so the ids of the tickets above stay stable.
      populate_ticket_links(board, svc, now, &t_integ, &t100, &t102, &t103, &t104, &t105)?;
 
@@ -69,9 +69,9 @@
 +    )?;
 +
      // Calibrate `user` read cursors so `#general` and `#intake` are caught up while
-     // `#escalations` (with @user mention), `#merges` (ready build), `#build-t-102` (live coding),
-     // `#build-t-101` (1 unread), and `#build-t-103` (1 unread) surface realistic unread & attention badges.
-@@ -2193,7 +2188,7 @@
+     // `#escalations` (with @user mention), `#merges` (ready build), `#t-102-…` (live coding),
+     // `#t-101-…` (1 unread), and `#t-103-…` (1 unread) surface realistic unread & attention badges.
+@@ -2240,7 +2235,7 @@
          },
      ];
 

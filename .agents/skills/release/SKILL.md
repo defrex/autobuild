@@ -121,6 +121,8 @@ You can also move tickets across repositories with `ab ticket export` / `ab tick
 [Full changelog](https://github.com/defrex/autobuild/compare/v2.0.0-beta.4...v2.0.0-beta.5)
 ```
 
+**Website screenshots:** If the log shows Mission Control UI changes (how it looks or navigates), refresh the autobuild.run TUI captures before cutting: run `packages/website/scripts/tui-screens.sh` and retake `packages/website/src/og.png` (see `packages/website/README.md`). Update the `scenes/*.json` key sequences and channel names if navigation changed, and keep the marketing fixture story from `scripts/website-fixture.patch` intact. If you can't do it now, file a `Repo:` ticket for it rather than letting the captures go stale.
+
 ### 3. Dry-run the version bump & tag
 Pick the next SemVer version (e.g. `2.0.0-beta.6` for `beta`, `2.0.0-rc.1` for `next`, or `2.0.0` for `latest`; `alpha` releases are normally cut automatically by `alpha-release.yml`) and preview:
 ```bash
