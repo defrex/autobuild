@@ -1059,7 +1059,8 @@ fn shared_and_personal_evidence_stay_separate() {
 // `ab skills upgrade --plan` (ADR 030 §2)
 // ---------------------------------------------------------------------------------------------
 
-const PLAN_KEYS: [&str; 10] = [
+const PLAN_KEYS: [&str; 11] = [
+    "fingerprint",
     "ok",
     "layout",
     "skills_dir",
@@ -1107,6 +1108,10 @@ fn plan_ro(main_root: &Path, cwd: &Path) -> (String, serde_json::Value) {
     let mut keys_sorted = keys.clone();
     keys_sorted.sort();
     assert_eq!(keys_sorted, want);
+    assert_eq!(
+        report["fingerprint"],
+        autobuild::skills::SkillDistribution::embedded().fingerprint()
+    );
     assert_eq!(report["ok"], true);
     (stdout(&human), report)
 }

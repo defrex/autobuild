@@ -304,7 +304,30 @@ fn fresh_director_prompt_carries_restart_ready() {
         "director",
     )
     .unwrap();
+    for state in ["opening", "open", "merged", "escalated", "closed"] {
+        b.conn().execute("INSERT INTO mechanical_upgrade_prs(binding,branch,target_branch,base_sha,head_sha,kind,version,fingerprint,auto_merged_skills_json,status,pr_number,pr_url,created_at,updated_at)
+        VALUES('forge',?1,'main','base','head','skills_only','1.1.0','fp','[]',?2,1,'https://forge/@director','now','now')",
+        [&format!("ab/upgrade-{state}"),state]).unwrap();
+    }
+    let check = |text: &str| {
+        assert!(
+            text.contains("1.1.0 ab/upgrade-open https://forge/＠director"),
+            "{text}"
+        );
+        assert!(!text.contains("https://forge/@director"));
+        assert_eq!(text.matches("ab/upgrade-").count(), 1);
+    };
+    use autobuild::supervisor::health_check::{
+        build_health_check_snapshot, format_health_check_section,
+    };
+    let snap = build_health_check_snapshot(&b, &Config::load(&root).unwrap(), &[]).unwrap();
+    check(&format_health_check_section(&snap, chrono::Utc::now()));
     drop(b);
+    let status = ab_json(&root, &[], &["status"]);
+    let rows = status["mechanical_upgrade_prs"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["branch"], "ab/upgrade-open");
+    check(&ab_ok(&root, &[], &["status"]));
     let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     user.msg_post("general", "status?", None, &[]).unwrap();
     let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
@@ -329,6 +352,7 @@ fn fresh_director_prompt_carries_restart_ready() {
         ),
         "{prompt}"
     );
+    check(&prompt);
     assert!(
         prompt.contains("A when_idle restart is already pending"),
         "{prompt}"

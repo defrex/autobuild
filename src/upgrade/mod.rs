@@ -11,6 +11,7 @@
 pub mod detect;
 pub mod exec;
 pub mod homebrew;
+pub(crate) mod landing;
 pub mod lock;
 pub mod npm;
 pub mod repo_pinned;
@@ -27,7 +28,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use semver::Version;
 use serde::Serialize;
 
@@ -89,7 +90,9 @@ pub enum Outcome {
     AlreadyCurrent,
     Planned,
     Upgraded,
-    RepoPinnedPlanned,
+    PrOpen,
+    BranchReady,
+    EscalateTier2,
     ManualRequired,
 }
 
@@ -99,7 +102,9 @@ impl Outcome {
             Self::AlreadyCurrent => "already_current",
             Self::Planned => "planned",
             Self::Upgraded => "upgraded",
-            Self::RepoPinnedPlanned => "repo_pinned_planned",
+            Self::PrOpen => "pr_open",
+            Self::BranchReady => "branch_ready",
+            Self::EscalateTier2 => "escalate_tier2",
             Self::ManualRequired => "manual_required",
         }
     }
@@ -139,6 +144,8 @@ pub struct RepoPinnedReport {
 /// `ab upgrade --json`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UpgradeReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mechanical: Option<crate::board::mechanical_upgrade::MechanicalUpgradePr>,
     pub ok: bool,
     pub outcome: Outcome,
     pub dry_run: bool,
@@ -165,7 +172,10 @@ impl UpgradeReport {
     fn finish(mut self, outcome: Outcome) -> Self {
         self.outcome = outcome;
         // Only a real (non-dry) run that could not upgrade is a failure.
-        self.ok = !(outcome == Outcome::ManualRequired && !self.dry_run);
+        self.ok = !(matches!(
+            outcome,
+            Outcome::ManualRequired | Outcome::BranchReady | Outcome::EscalateTier2
+        ) && !self.dry_run);
         self
     }
 
@@ -233,6 +243,7 @@ pub fn run(
         restart: None,
         user_skills: None,
         repo_pinned: None,
+        mechanical: None,
         warnings: Vec::new(),
     };
 
@@ -249,7 +260,15 @@ pub fn run(
     if let Some(c) = &choice {
         report.target_version = Some(c.target.to_string());
         report.target_source = Some(c.source);
-        if c.already_current {
+        // A previous install can have succeeded just before the process died
+        // recording its sync. Reconcile that row even when the binary is current.
+        let reconcile_pin = !opts.dry_run
+            && c.target == installed
+            && matches!(method, InstallMethod::RepoPinnedNpm(_))
+            && uctx
+                .main_root
+                .is_some_and(|r| crate::config::board_db_path(r).exists());
+        if c.already_current && !reconcile_pin {
             return Ok(report.finish(Outcome::AlreadyCurrent));
         }
     }
@@ -528,15 +547,84 @@ fn repo_pinned_flow(
     let main_root = uctx
         .main_root
         .ok_or_else(|| anyhow!("a repo-pinned upgrade needs the repository's main checkout"))?;
-    let base_branch = match base_branch {
-        Some(b) => b,
-        None => {
-            crate::config::resolve_layout(main_root)
-                .layout()?
-                .load()?
-                .base_branch
-        }
+    let lock =
+        landing::lock(main_root, lock::LOCK_WAIT)?.context("repository upgrade lock busy")?;
+    let layout = crate::config::resolve_layout(main_root).layout()?;
+    let config = layout.load()?;
+    let base_branch = config.base_branch.clone();
+    let shared = layout.kind() == crate::config::LayoutKind::Shared;
+    let db = crate::config::board_db_path(main_root);
+    let mut board = if db.try_exists()? {
+        anyhow::ensure!(
+            db.symlink_metadata()?.is_file()
+                && db.canonicalize()?.starts_with(main_root.canonicalize()?),
+            "unsafe Board path"
+        );
+        Some(crate::board::Board::open_and_init(&db)?)
+    } else {
+        anyhow::ensure!(!db.is_symlink(), "unsafe Board path");
+        report.warnings.push("No Board. Durable tracking, notifications and automatic PR landing unavailable. Review and merge any PR manually, then install dependencies and restart.".into());
+        None
     };
+    let mut ctx = landing::Landing {
+        shared,
+        root: main_root,
+        config: &config,
+        board: board.as_mut(),
+        holder: None,
+        stop: Default::default(),
+        lock: &lock,
+    };
+    if let Some(b) = ctx.board.as_deref()
+        && let Some(mut row) = b
+            .pending_upgrades()?
+            .into_iter()
+            .find(|r| r.branch == branch)
+    {
+        let mut outcome = match row.status.as_str() {
+            "opening" => ctx.resume(&mut row)?,
+            "open" => Outcome::PrOpen,
+            "merged" => Outcome::Upgraded,
+            other => anyhow::bail!("unexpected pending upgrade state {other}"),
+        };
+        if outcome == Outcome::Upgraded {
+            let sync = ctx.sync(&mut row);
+            if row.sync_status.as_deref() == Some("done") && sync.is_ok() {
+                report.restart = Some((deps.restart)(Some(main_root), opts.no_restart, &v));
+            } else {
+                let why = sync
+                    .err()
+                    .map(|e| format!("{e:#}"))
+                    .unwrap_or_else(|| "dependencies are not synced".into());
+                report.reason = Some(format!(
+                    "Merged {} but {why}. Update a clean {} checkout to {} and run {} install in {}, then restart Autobuild.",
+                    row.head_sha,
+                    row.target_branch,
+                    v,
+                    row.pm.as_deref().unwrap_or("package manager"),
+                    main_root
+                        .join(row.package_dir_rel.as_deref().unwrap_or(Path::new("")))
+                        .display()
+                ));
+                outcome = Outcome::ManualRequired;
+            }
+        }
+        report.actions.push(format!(
+            "{} {} {}",
+            row.branch,
+            row.head_sha,
+            row.pr_url.as_deref().unwrap_or("")
+        ));
+        report.mechanical = Some(row);
+        return Ok(report.finish(outcome));
+    }
+    if report.installed_version == v {
+        return Ok(report.finish(Outcome::AlreadyCurrent));
+    }
+    let base_sha = ctx.git(
+        main_root,
+        &["rev-parse", &format!("refs/heads/{base_branch}")],
+    )?;
     let state_home = crate::config::state_home_from(deps.env).ok_or_else(|| {
         anyhow!("cannot place the upgrade worktree: set XDG_STATE_HOME to an absolute directory (or HOME)")
     })?;
@@ -585,14 +673,161 @@ fn repo_pinned_flow(
             "ab skills upgrade --check".to_string(),
         ],
     };
-    match prepared.cleanup() {
+    use crate::board::mechanical_upgrade::MechanicalUpgradePr;
+    let mut p = MechanicalUpgradePr {
+        branch,
+        base_sha,
+        version: v.clone(),
+        target_branch: config.base_branch.clone(),
+        kind: "binary_and_skills".into(),
+        status: "opening".into(),
+        pm: Some(pinned.pm.program().into()),
+        package_dir_rel: Some(pinned.package_dir_rel.clone()),
+        ..Default::default()
+    };
+    if !shared {
+        rp.auto_merged_skills.clear();
+        rp.next.truncate(2);
+    }
+    let result = (|| -> Result<()> {
+        if shared {
+            p.fingerprint = prepared
+                .summary
+                .fingerprint
+                .clone()
+                .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .context("unverified skill distribution")?;
+            p.auto_merged_skills = prepared.summary.auto_merged_skills.clone();
+            anyhow::ensure!(
+                prepared.plan["ok"] == true
+                    && prepared.plan["layout"] == "shared"
+                    && prepared.summary.tier <= 1,
+                "shared skills require agent review"
+            );
+            if prepared.summary.tier == 1 {
+                let status = deps.exec.run(
+                    &CommandSpec::new(&prepared.new_ab, &["skills", "upgrade"])
+                        .cwd(&prepared.worktree),
+                )?;
+                anyhow::ensure!(status.success(), "skills upgrade failed");
+            }
+            let status = deps.exec.run(
+                &CommandSpec::new(&prepared.new_ab, &["skills", "upgrade", "--check"])
+                    .cwd(&prepared.worktree),
+            )?;
+            anyhow::ensure!(status.success(), "skill check failed");
+        }
+        anyhow::ensure!(
+            landing::target_manifest(&prepared.worktree.join(&pinned.package_dir_rel), &v)?,
+            "package manifest did not reach target"
+        );
+        ctx.commit(&mut p, &prepared.worktree, &prepared.plan)
+    })();
+    let cleanup = if p.head_sha.is_empty() {
+        prepared.cleanup()
+    } else {
+        prepared.keep_branch()
+    };
+    match cleanup {
         Ok(()) => rp.cleaned_up = true,
         Err(e) => report
             .warnings
             .push(format!("could not remove the upgrade worktree: {e:#}")),
     }
+    let mut outcome = match result.and_then(|_| ctx.land(&mut p)) {
+        Ok(o) => o,
+        Err(e) if p.id == 0 && e.is::<landing::Deferred>() => {
+            ctx.cleanup_git(&[
+                "update-ref",
+                "-d",
+                &format!("refs/heads/{}", p.branch),
+                &p.head_sha,
+            ])?;
+            report.reason = Some(format!("{e:#}. Retry ab upgrade."));
+            rp.next = vec![format!("ab upgrade --version {v}")];
+            Outcome::ManualRequired
+        }
+        Err(e) if p.id == 0 => {
+            ctx.record(&p, Some(landing::escalation(&p, &e.to_string(), shared)))?;
+            report.reason = Some(format!("{e:#}"));
+            Outcome::EscalateTier2
+        }
+        Err(e) => {
+            report.reason = Some(format!("Publication pending recovery: {e:#}"));
+            Outcome::BranchReady
+        }
+    };
+    if !p.head_sha.is_empty() {
+        report.actions.push(format!(
+            "{} {} {}",
+            p.branch,
+            p.head_sha,
+            p.pr_url.as_deref().unwrap_or("")
+        ));
+    }
+    let pm = pinned.pm.program();
+    if outcome == Outcome::Upgraded && !config.forge.is_enabled() {
+        let sync = (|| -> Result<()> {
+            let status = deps.exec.run(
+                &CommandSpec::new(pm, &["install"])
+                    .cwd(&package_dir)
+                    .timeout(exec::PM_TIMEOUT),
+            )?;
+            anyhow::ensure!(status.success(), "{pm} install failed");
+            let exe = repo_pinned::find_new_ab(&package_dir, main_root)
+                .context("missing installed ab")?;
+            anyhow::ensure!(
+                (deps.probe_version)(&ProbeCommand::Native { exe }, Duration::from_secs(30))
+                    .as_ref()
+                    == Some(target),
+                "installed version mismatch"
+            );
+            Ok(())
+        })();
+        if let Err(e) = sync {
+            report.reason = Some(format!(
+                "Landed {} but {e:#}. Retry {pm} install in {}",
+                p.head_sha,
+                package_dir.display()
+            ));
+            outcome = Outcome::ManualRequired;
+        } else {
+            report.restart = Some((deps.restart)(Some(main_root), opts.no_restart, &v));
+        }
+        if let Err(e) = ctx.git(
+            main_root,
+            &[
+                "update-ref",
+                "-d",
+                &format!("refs/heads/{}", p.branch),
+                &p.head_sha,
+            ],
+        ) {
+            report.warnings.push(e.to_string())
+        }
+    }
+    rp.next = match outcome {
+        Outcome::BranchReady if !config.forge.is_enabled() => vec![
+            format!(
+                "On clean {} run git merge --ff-only {}",
+                p.target_branch, p.head_sha
+            ),
+            format!("cd {} && {pm} install", package_dir.display()),
+        ],
+        Outcome::BranchReady => {
+            vec!["Check the remote branch and retry ab upgrade or start ab up for recovery.".into()]
+        }
+        Outcome::EscalateTier2 => rp.next,
+        Outcome::ManualRequired if p.status != "landed" => rp.next,
+        Outcome::PrOpen => vec![format!(
+            "Follow {} and sync the checkout after merge.",
+            p.pr_url.as_deref().unwrap_or("")
+        )],
+        _ => vec![],
+    };
     report.repo_pinned = Some(rp);
-    Ok(report.finish(Outcome::RepoPinnedPlanned))
+    report.mechanical = Some(p);
+    Ok(report.finish(outcome))
 }
 
 fn display_rel(rel: &Path) -> String {
@@ -634,7 +869,9 @@ pub fn render_text(r: &UpgradeReport) -> String {
         Outcome::AlreadyCurrent => "already current".to_string(),
         Outcome::Planned => "dry run: nothing was changed".to_string(),
         Outcome::Upgraded => format!("upgraded to {}", r.target_version.as_deref().unwrap_or("?")),
-        Outcome::RepoPinnedPlanned => "repo-pinned upgrade planned".to_string(),
+        Outcome::PrOpen | Outcome::BranchReady | Outcome::EscalateTier2 => {
+            r.outcome.as_str().into()
+        }
         Outcome::ManualRequired => "manual upgrade required".to_string(),
     };
     let _ = writeln!(out, "ab upgrade: {headline}");
@@ -675,7 +912,9 @@ pub fn render_text(r: &UpgradeReport) -> String {
                 rp.auto_merged_skills.join(", ")
             );
         }
-        let _ = writeln!(out, "to land it by hand:");
+        if !rp.next.is_empty() {
+            let _ = writeln!(out, "Next steps:");
+        }
         for c in &rp.next {
             let _ = writeln!(out, "  {c}");
         }

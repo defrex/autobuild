@@ -88,6 +88,7 @@ pub fn pr_get(ctx: &Ctx, p: PrGetParams) -> Result<PrGetResult, AdapterError> {
                 Some(n) => n,
                 None => {
                     return Ok(PrGetResult {
+                        merge_status: None,
                         pr: None,
                         diagnostics: vec![format!("no pull request found for branch `{branch}`")],
                     });
@@ -102,10 +103,21 @@ pub fn pr_get(ctx: &Ctx, p: PrGetParams) -> Result<PrGetResult, AdapterError> {
     };
     match get_pull(&repo, number).map_err(|e| ctx.map_err(&e))? {
         Some(pr) => Ok(PrGetResult {
+            merge_status: if p.include_merge_status
+                && !pr.wire.merged
+                && matches!(
+                    pr.wire.state,
+                    ab_forge_protocol::PrState::Open | ab_forge_protocol::PrState::Draft
+                ) {
+                Some(merge_status(ctx, &repo, &pr)?)
+            } else {
+                None
+            },
             pr: Some(pr.wire),
             diagnostics: Vec::new(),
         }),
         None => Ok(PrGetResult {
+            merge_status: None,
             pr: None,
             diagnostics: vec![format!("pull request #{number} not found in {}", repo.slug)],
         }),
@@ -548,4 +560,103 @@ mod tests {
                 <= ab_forge_protocol::PR_MERGE_TIMEOUT
         );
     }
+}
+
+fn merge_status(
+    ctx: &Ctx,
+    repo: &Repo<'_>,
+    pull: &PullInfo,
+) -> Result<ab_forge_protocol::MergeStatus, AdapterError> {
+    use crate::pages::{PageError, Shape, fetch_chain};
+    use ab_forge_protocol::{CiState, MergeCiStatus as Ci, MergeStatus};
+    let fetch = |path: String, shape| {
+        fetch_chain(
+            repo.client,
+            &ab_github::EtagCache::new(),
+            &format!("{}/{path}?per_page=100", repo.base()),
+            shape,
+            &mut || true,
+            &mut vec![],
+        )
+        .map(|chain| chain.items)
+        .map_err(|e| match e {
+            PageError::Api(a) => ctx.map_err(&a),
+            other => AdapterError::upstream(other.to_string()),
+        })
+    };
+    let sha = encode_path_segment(&pull.wire.head_sha);
+    let checks = fetch(
+        format!("commits/{sha}/check-runs"),
+        Shape::Object("check_runs"),
+    )?;
+    let statuses = fetch(format!("commits/{sha}/status"), Shape::Object("statuses"))?;
+    let reviews = fetch(format!("pulls/{}/reviews", pull.wire.number), Shape::Array)?;
+    let ci = match crate::ci::aggregate(&checks, &statuses) {
+        None => Ci::None,
+        Some(c) if !c.failed.is_empty() => Ci::Failed,
+        Some(c) => match c.state {
+            CiState::Passed => Ci::Passed,
+            CiState::Failed => Ci::Failed,
+            CiState::Pending => Ci::Pending,
+            _ => Ci::Unknown,
+        },
+    };
+    Ok(MergeStatus {
+        head_sha: pull.wire.head_sha.clone(),
+        ci,
+        human_changes_requested: objections(&reviews)?,
+        auto_merge_enabled: Some(pull.auto_merge_enabled),
+    })
+}
+
+fn objections(reviews: &[Value]) -> Result<bool, AdapterError> {
+    let mut blocking = std::collections::HashSet::new();
+    for r in reviews {
+        if crate::model::is_bot(r.get("user"))
+            || crate::model::is_agent_authored(r["body"].as_str().unwrap_or_default())
+        {
+            continue;
+        }
+        // Deleted accounts have no stable identity. Their approval cannot
+        // supersede another review, and an outstanding objection still blocks.
+        if r.get("user").is_some_and(Value::is_null) {
+            match r["state"].as_str() {
+                Some("CHANGES_REQUESTED") => return Ok(true),
+                Some("APPROVED" | "DISMISSED" | "COMMENTED" | "PENDING") => continue,
+                _ => return Err(AdapterError::upstream("unknown review state")),
+            }
+        }
+        let login = r["user"]["login"]
+            .as_str()
+            .ok_or_else(|| AdapterError::upstream("missing reviewer"))?
+            .to_ascii_lowercase();
+        match r["state"].as_str() {
+            Some("CHANGES_REQUESTED") => {
+                blocking.insert(login);
+            }
+            Some("APPROVED") => {
+                blocking.remove(&login);
+            }
+            Some("COMMENTED" | "PENDING" | "DISMISSED") => {}
+            _ => return Err(AdapterError::upstream("unknown review state")),
+        }
+    }
+    Ok(!blocking.is_empty())
+}
+
+#[test]
+fn comments_do_not_withdraw_objections() {
+    let review = |s| json!({"user":{"login":"person"},"state":s});
+    assert!(!objections(&[review("DISMISSED")]).unwrap());
+    assert!(objections(&[review("CHANGES_REQUESTED"), review("DISMISSED")]).unwrap());
+    assert!(objections(&[json!({"user":null,"state":"CHANGES_REQUESTED"})]).unwrap());
+    assert!(!objections(&[json!({"user":null,"state":"COMMENTED"})]).unwrap());
+    let mut list = vec![
+        review("CHANGES_REQUESTED"),
+        review("COMMENTED"),
+        review("PENDING"),
+    ];
+    assert!(objections(&list).unwrap());
+    list.push(review("APPROVED"));
+    assert!(!objections(&list).unwrap());
 }

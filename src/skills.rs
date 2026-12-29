@@ -1318,6 +1318,7 @@ mod tests {
                 builds: vec![],
                 only_trigger: true,
                 restart: None,
+                upgrades: None,
             },
             chrono::Utc::now(),
         );

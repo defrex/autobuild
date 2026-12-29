@@ -21,6 +21,7 @@ use crate::restart::ProbeCommand;
 /// The tier fields of `ab skills upgrade --plan --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlanSummary {
+    pub fingerprint: Option<String>,
     pub tier: u8,
     pub tier_name: String,
     pub auto_merged_skills: Vec<String>,
@@ -48,6 +49,7 @@ impl PlanSummary {
             })
             .unwrap_or_default();
         Ok(Self {
+            fingerprint: plan["fingerprint"].as_str().map(str::to_owned),
             tier,
             tier_name,
             auto_merged_skills,
@@ -76,6 +78,10 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    pub fn keep_branch(mut self) -> Result<()> {
+        self.armed = false;
+        git::remove_worktree(&self.main_root, &self.worktree)
+    }
     /// Removes the worktree and branch; `Drop` does nothing afterwards.
     pub fn cleanup(mut self) -> Result<()> {
         self.armed = false;

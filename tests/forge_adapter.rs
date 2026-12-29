@@ -446,6 +446,7 @@ fn client_pr_get_and_merge_modes() {
 
     let got = client
         .pr_get(&PrGetParams {
+            include_merge_status: false,
             branch: Some("ab/feat".into()),
             ..Default::default()
         })
@@ -485,6 +486,7 @@ fn client_pr_get_and_merge_modes() {
     // pr.get reflects the merge; re-merging is already_merged.
     let after = client
         .pr_get(&PrGetParams {
+            include_merge_status: false,
             pr_number: Some(42),
             ..Default::default()
         })
@@ -651,6 +653,7 @@ fn client_rejects_protocol_version_mismatch() {
     let err = ForgeAdapterClient::for_config(root, &cfg)
         .unwrap()
         .pr_get(&PrGetParams {
+            include_merge_status: false,
             pr_number: Some(1),
             ..Default::default()
         })
@@ -4293,6 +4296,7 @@ fn client_pr_merge_uses_its_own_timeout_not_the_default() {
         .with_timeout(Duration::from_secs(2))
         .with_merge_timeout(Duration::from_secs(20))
         .pr_get(&PrGetParams {
+            include_merge_status: false,
             pr_number: Some(42),
             ..Default::default()
         })

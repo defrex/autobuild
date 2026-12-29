@@ -331,8 +331,15 @@ fn board_triggers_probe_between_backstops() {
         )
         .unwrap();
     wait_until("ticket probe", Duration::from_secs(10), || f.probes() == 4);
-    w.stop_and_join();
     assert_eq!(f.probes(), 4);
+    b.conn().execute_batch("INSERT INTO mechanical_upgrade_prs(binding,branch,target_branch,base_sha,head_sha,kind,version,fingerprint,auto_merged_skills_json,status,pr_number,pr_url,sync_status,created_at,updated_at)
+    VALUES('forge','ab/upgrade-9.9.9','main','base','head','binary_and_skills','9.9.9','','[]','merged',1,'url','pending','now','now');
+    UPDATE mechanical_upgrade_prs SET sync_status='done';").unwrap();
+    wait_until("mechanical sync probe", Duration::from_secs(10), || {
+        f.probes() == 5
+    });
+    w.stop_and_join();
+    assert_eq!(f.probes(), 5);
 }
 
 #[test]

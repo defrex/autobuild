@@ -67,6 +67,7 @@ pub struct PlanFile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlanReport {
+    pub fingerprint: String,
     /// Always `true`: a refused plan is an error, not a report.
     pub ok: bool,
     /// The planned tree's layout (`personal` / `shared`).
@@ -179,6 +180,7 @@ pub(crate) fn plan_with(
         .collect();
     let (tier, auto_merged_skills) = classify(&files);
     Ok(PlanReport {
+        fingerprint: dist.fingerprint(),
         ok: true,
         layout: tree.kind(),
         skills_dir,

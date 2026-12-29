@@ -48,6 +48,7 @@ pub mod finalizer;
 pub mod forge_watch;
 pub mod health_check;
 pub mod lifecycle;
+mod mechanical_upgrade;
 pub mod orphan;
 pub mod reconcile;
 pub mod skill_upgrade_notice;
@@ -422,6 +423,9 @@ pub struct Supervisor {
     log_sink: SupervisorLogSink,
     ticket_watch: Option<TicketWatchWorker>,
     finalizer: Option<finalizer::FinalizerWorker>,
+    skill_home: Option<PathBuf>,
+    retry_upgrade: bool,
+    upgrades: Option<mechanical_upgrade::Worker>,
     forge_watch: Option<forge_watch::ForgeWatchWorker>,
     watch_backoff_bounds: (Duration, Duration),
     watch_backoff_reset_after: Duration,
@@ -482,6 +486,11 @@ impl Supervisor {
         Self::with_log_sink(repo_root, config, SupervisorLogSink::Stderr)
     }
 
+    #[doc(hidden)]
+    pub fn set_skill_home(&mut self, home: Option<PathBuf>) {
+        self.skill_home = home;
+    }
+
     pub fn with_log_sink(repo_root: PathBuf, config: Config, log_sink: SupervisorLogSink) -> Self {
         let fenced = Arc::new(AtomicBool::new(false));
         let hooks = {
@@ -512,6 +521,9 @@ impl Supervisor {
             log_sink,
             ticket_watch: None,
             finalizer: None,
+            skill_home: std::env::var_os("HOME").map(PathBuf::from),
+            retry_upgrade: false,
+            upgrades: None,
             forge_watch: None,
             watch_backoff_bounds: (DEFAULT_WATCH_MIN_BACKOFF, DEFAULT_WATCH_MAX_BACKOFF),
             watch_backoff_reset_after: DEFAULT_WATCH_BACKOFF_RESET_AFTER,
@@ -1085,8 +1097,7 @@ impl Supervisor {
             self.log_sink
                 .log(format!("[ab up] startup finalizer pass failed: {err:#}"));
         }
-        pass_done.store(true, Ordering::SeqCst);
-        let _ = watcher.join();
+
         // Skill-upgrade detection (ADR 017 §4.1), after the finalizer pass so an upgrade build
         // that just landed is not reported as pending. Never fatal. The pinned layout picks the
         // tree and scope: shared posts the `#intake` notice, personal a local `#general` notice
@@ -1098,11 +1109,16 @@ impl Supervisor {
                 layout,
                 &crate::skills::SkillDistribution::embedded(),
                 env!("CARGO_PKG_VERSION"),
+                self.skill_home.as_deref(),
+                stop.clone(),
             );
+            self.retry_upgrade = outcome.outcome.retry();
             if let Some(line) = outcome.log_line() {
                 self.log_sink.log(line);
             }
         }
+        pass_done.store(true, Ordering::SeqCst);
+        let _ = watcher.join();
         // Durable restart (ADR 021 §4): record our version and drop requests aimed at an
         // earlier incarnation. Never fatal.
         let rt = crate::board::restart::SupervisorRuntime::new(
@@ -1353,6 +1369,9 @@ impl Supervisor {
 
     /// Asks the ticket watch, forge watch and finalizer threads to stop, without joining.
     fn request_background_stops(&self) {
+        if let Some(w) = &self.upgrades {
+            w.stop.store(true, Ordering::SeqCst);
+        }
         if let Some(w) = &self.ticket_watch {
             w.request_stop();
         }
@@ -1371,6 +1390,9 @@ impl Supervisor {
 
     /// Stops (if not already requested) and joins every background thread.
     fn join_background_workers(&mut self) {
+        if let Some(w) = self.upgrades.take() {
+            w.join();
+        }
         self.stop_ticket_watch();
         self.stop_forge_watch();
         if let Some(f) = self.finalizer.take() {
@@ -1499,6 +1521,7 @@ impl Supervisor {
         }
         self.sync_ticket_watch();
         self.sync_forge_watch();
+        self.sync_upgrades();
         // Command hooks: in-memory transitions only (no DB I/O, no blocking joins).
         self.hooks
             .sync(&self.config, self.holder.as_deref(), self.is_fenced());
@@ -2521,6 +2544,14 @@ impl Supervisor {
             board.supervisor_runtime().ok().flatten().as_ref(),
             board.restart_request().ok().flatten().as_ref(),
         );
+        let upgrades = board
+            .list_open_mechanical_upgrade_prs()
+            .ok()
+            .and_then(|rows| crate::runner::format_mechanical_upgrades(&rows));
+        let restart_section = match (restart_section, upgrades) {
+            (Some(r), Some(u)) => Some(format!("{r}\n\n{u}")),
+            (r, u) => r.or(u),
+        };
 
         // One `## Active Runner Overrides` snapshot (ADR 009 amendment 2026-12-21) feeds both
         // prompt variants. A read error omits it rather than blocking the Director turn.
@@ -2942,6 +2973,9 @@ impl Drop for Supervisor {
     fn drop(&mut self) {
         // Signal every background thread first so their adapter teardowns run concurrently.
         self.request_background_stops();
+        if let Some(w) = self.upgrades.take() {
+            w.join();
+        }
         self.stop_ticket_watch();
         self.stop_forge_watch();
     }

@@ -1109,3 +1109,46 @@ fn validate_permissions_and_failures() {
         "{r}"
     );
 }
+
+#[test]
+fn mechanical_status_is_opt_in_paginated_and_skips_terminal_prs() {
+    let m = MockForge::new();
+    let mut live = pull(7, "ab/upgrade", "abc");
+    live["auto_merge"] = json!({"enabled_by":{}});
+    m.state().pulls.insert(7, live);
+    m.state()
+        .pulls
+        .insert(8, merged(pull(8, "done", "def"), "merged"));
+    let mut a = adapter(m);
+    let params = json!({"pr_number":7,"include_merge_status":true});
+    let r = a.result("pr.get", params.clone());
+    assert_eq!(
+        r["merge_status"],
+        json!({"head_sha":"abc","ci":"none","human_changes_requested":false,"auto_merge_enabled":true})
+    );
+    a.mock.state().checks.insert(
+        "abc".into(),
+        vec![
+            vec![json!({"id":1,"name":"build","status":"completed","conclusion":"success"})],
+            vec![json!({"id":2,"name":"lint","status":"completed","conclusion":"failure"})],
+        ],
+    );
+    a.mock.state().list_page_size = Some(1);
+    a.mock.state().reviews.insert(
+        7,
+        vec![
+            json!({"state":"CHANGES_REQUESTED","user":{"login":"reviewer"}}),
+            json!({"state":"COMMENTED","user":{"login":"reviewer"}}),
+        ],
+    );
+    let r = a.result("pr.get", params.clone());
+    assert_eq!(r["merge_status"]["ci"], "failed");
+    assert_eq!(r["merge_status"]["human_changes_requested"], true);
+    a.mock
+        .inject("/reviews", json_resp(502, json!({"message":"unavailable"})));
+    assert_eq!(code(&a.error("pr.get", params)), -32006);
+    a.mock.clear_log();
+    let r = a.result("pr.get", json!({"pr_number":8,"include_merge_status":true}));
+    assert!(r["merge_status"].is_null());
+    assert_eq!(a.mock.log().len(), 1);
+}

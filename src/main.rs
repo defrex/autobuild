@@ -1978,6 +1978,11 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     println!("{line}");
                 }
                 println!("\nBuilds ({}):", res.builds.len());
+                if let Some(text) =
+                    autobuild::runner::format_mechanical_upgrades(&res.mechanical_upgrade_prs)
+                {
+                    println!("{text}")
+                }
                 if res.builds.is_empty() {
                     println!("  (none)");
                 }

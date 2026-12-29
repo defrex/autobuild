@@ -290,7 +290,15 @@ fn worker_loop(p: ProbeWorkerParams, stop: &StopToken) {
             Flow::Stop => return,
         }
         match db(&mut board, stop, &mut errs, "read tickets", |b| {
-            b.closed_upgrade_tickets_fingerprint()
+            let count: i64 = b.conn().query_row(
+                "SELECT count(*) FROM mechanical_upgrade_prs WHERE sync_status='done'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(format!(
+                "{count}:{}",
+                b.closed_upgrade_tickets_fingerprint()?
+            ))
         }) {
             Flow::Value(fp) => {
                 if fingerprint.as_ref().is_some_and(|old| *old != fp) {

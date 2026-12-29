@@ -164,7 +164,7 @@ Every capability flag decodes as `false` when absent. `create_pr` is **optional*
 | `watch.start` | `{ tracked: TrackedBuild[] }` | `{ watching: true }` |
 | `watch.set_tracked` | `{ tracked: TrackedBuild[] }` | `{ tracked_count: u64 }` |
 | `watch.stop` | `{}` | `{ watching: false }` |
-| `pr.get` | `{ pr_number?, pr_url?, branch? }` | `{ pr: WirePullRequest \| null, diagnostics: string[] }` |
+| `pr.get` | `{ pr_number?, pr_url?, branch?, include_merge_status? }` | `{ pr: WirePullRequest \| null, merge_status?, diagnostics: string[] }` |
 | `pr.create` (optional, `capabilities.create_pr`) | `{ head, base, title, body, draft? }` | `{ number, url, head_sha, state, existing }` |
 | `pr.merge` | `{ pr_number?, pr_url?, head_sha, method?, auto_merge?, delete_branch? }` | `{ status: "merged" \| "queued" \| "already_merged", merge_commit_sha?, message?, diagnostics: string[] }` |
 | `forge.validate` | `{}` | `{ ok: bool, errors: string[], warnings: string[] }` |
@@ -645,3 +645,13 @@ The real `ab` (`Service`, `Supervisor` and the CLI) drives the real `ab-forge-gi
 - **Adapter binary:** core may not depend on `ab-forge-github` (`tests/workspace_boundaries.rs`), so the suite runs one `cargo build -p ab-forge-github` per test process into `$CARGO_TARGET_TMPDIR/forge-e2e`. It tries `--offline` first and never reuses a possibly stale sibling binary.
 - **Test hook:** `Supervisor::set_forge_poll_interval_for_tests(secs)` (doc-hidden) lowers the poll interval below the validated 5s minimum. It applies only to the forge watch worker's cloned config, and leaves the in-memory config and watch restart key untouched.
 - **Determinism:** no fixed sleeps. A second tracked `sentinel` build gives a routing barrier: after three new polls of its PR, a uniquely named failing check is flipped and its `CI failed` post awaited. Serial polling and FIFO routing then guarantee that every event from a cycle that began after the change has been routed.
+
+### Mechanical upgrade PRs
+
+The optional `pr.get` flag `include_merge_status` defaults to false and is omitted then. For live PRs GitHub returns `merge_status` with `head_sha`, `ci` (none, pending, passed, failed or unknown), `human_changes_requested` and `auto_merge_enabled`. Paginate checks and statuses at the exact SHA and reviews by reviewer. Comments and pending reviews preserve objections. A later approval from the same reviewer clears an objection. Dismissal affects only the dismissed review. An objection from a deleted account still blocks a merge. Ignore bots and agent attribution. Incomplete fetches fail the RPC. Terminal PRs need no extra requests.
+
+Reserve the checked commit before a create-only push to origin. Recover by branch including terminal PRs, validate the binding and refs, skip an identical remote SHA and use idempotent `pr.create` only when no PR exists. Bind after confirming identity. Never overwrite a conflicting ref. Ambiguous publication failures remain recoverable.
+
+The supervisor polls independently of builds at the forge interval. Merged wins over head drift. Closed unmerged, changed open refs, failed CI, human objections and conflicts escalate once to `#intake` with existing refs. Human policy announces the URL once for NEEDS YOUR INPUT, combined with any customization FYI. A legacy adapter missing status also needs manual landing. Director policy requests GitHub auto-merge once with durable intent or merges directly at the recorded SHA after passing or empty CI and a final check for ready sibling builds. After a queued request, only an explicitly disabled auto-merge flag prompts manual intervention when status is available. Unknown evidence never authorizes a direct merge.
+
+Completion posts quietly to `#general`. For merged pins, wait for a clean checkout with a matching exact, caret or tilde manifest. Never pull. Install with the recorded manager, verify the installed version and trigger the on-disk version probe. The worker never restarts the supervisor.

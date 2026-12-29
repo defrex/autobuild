@@ -1274,6 +1274,20 @@ fn git_ref_exists_with(git: LocalGit<'_>, dir: &Path, git_ref: &str) -> Result<b
 
 /// The in-progress Git operation in `dir`, if any. Fails closed: an undecided probe is an error
 /// ("could not determine ..."), never "no operation".
+pub(crate) fn guard_upgrade_checkout(
+    root: &Path,
+    lock: &crate::worktree_lock::WorktreeLock,
+) -> Result<()> {
+    let git = LocalGit::new(Some(lock));
+    if let Some(op) = in_progress_git_op_with(git, root)? {
+        bail!("Git operation in progress: {op}")
+    }
+    if !merge_blocking_changes_with(git, root)?.is_empty() {
+        bail!("checkout has local changes")
+    }
+    Ok(())
+}
+
 fn in_progress_git_op_with(git: LocalGit<'_>, dir: &Path) -> Result<Option<&'static str>> {
     for (git_ref, label) in [
         ("MERGE_HEAD", "has an in-progress git merge"),

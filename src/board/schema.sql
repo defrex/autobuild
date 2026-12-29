@@ -272,3 +272,34 @@ CREATE TABLE IF NOT EXISTS chat_agents (
  model TEXT,
  created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS mechanical_upgrade_prs (
+    id INTEGER PRIMARY KEY,
+    binding TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('binary_and_skills','skills_only')),
+    version TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    auto_merged_skills_json TEXT NOT NULL,
+    pm TEXT,
+    package_dir_rel TEXT,
+    pr_number INTEGER,
+    pr_url TEXT,
+    status TEXT NOT NULL CHECK(status IN ('opening','open','merged','escalated','closed')),
+    revision INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    auto_merge_requested_at TEXT,
+    human_notified_at TEXT,
+    fyi_notified_at TEXT,
+    escalated_at TEXT,
+    sync_status TEXT,
+    CHECK(status NOT IN ('open','merged') OR (pr_number IS NOT NULL AND pr_url IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS mechanical_active ON mechanical_upgrade_prs(branch)
+    WHERE status IN ('opening','open');
+CREATE INDEX IF NOT EXISTS mechanical_history ON mechanical_upgrade_prs(kind,branch,fingerprint);
+CREATE INDEX IF NOT EXISTS mechanical_status ON mechanical_upgrade_prs(status);
