@@ -246,6 +246,53 @@ fn legacy_layouts_keep_effective_settings_and_restrictions() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn pinned_legacy_builtins_keep_declarations_across_local_overrides() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path().canonicalize()?.join("docs");
+    git(&root);
+    let layout = Layout::new(root.clone(), LayoutKind::Shared);
+    fs::write(
+        layout.primary_path(),
+        "[director]\nrunner='agy'\n[roles.default]\nhome='ignored'\n[roles.feedback]\nkind='reactive'",
+    )?;
+    let path = write(tmp.path(), &format!("{DOCS}roles.coder='docs-coder'"));
+    let runtime = Map::default();
+    let mut snapshot = ProfileSnapshot::load(&path, &runtime, &Default::default())?;
+    let pins = snapshot.current().live_bindings();
+    fs::write(
+        layout.local_path(),
+        "[roles.coder]\nrunner='codex'\n[roles.director]\nrunner='claude'",
+    )?;
+    snapshot.reload(&runtime, &pins)?;
+    let p = snapshot.current();
+    assert_eq!(p.roster.get("docs-coder").unwrap().launch.runner, "codex");
+    let runner = &p.origins["roles.docs-coder.runner"];
+    assert_eq!(runner.file, layout.local_path());
+    assert_eq!(runner.layer, "local");
+    let coder = &p.origins["roles.docs-coder"];
+    assert_eq!(coder.file, layout.primary_path());
+    assert_eq!(coder.layer, "default");
+    let director = &p.origins["roles.editor"];
+    assert_eq!(director.file, layout.primary_path());
+    assert_eq!(director.key, "director");
+    assert_eq!(director.layer, "primary");
+    assert_eq!(p.roster.get("editor").unwrap().launch.runner, "agy");
+    assert_eq!(p.origins["roles.editor.runner"].layer, "primary");
+    assert_eq!(p.roster.get("docs-feedback").unwrap().home, Some(root));
+    let home = &p.origins["roles.docs-feedback.home"];
+    assert_eq!(home.key, "roles.feedback.home");
+    assert_eq!(home.layer, "default");
+
+    let fresh = ProfileSnapshot::load(&path, &runtime, &pins)?;
+    fs::remove_file(layout.local_path())?;
+    snapshot.reload(&runtime, &fresh.current().live_bindings())?;
+    let p = snapshot.current();
+    assert_eq!(p.roster.get("docs-coder").unwrap().launch.runner, "claude");
+    assert_eq!(p.origins["roles.docs-coder.runner"].layer, "default");
+    Ok(())
+}
+
 fn row(scope: &str, runner: &str) -> board::RunnerOverride {
     board::RunnerOverride {
         scope: scope.into(),

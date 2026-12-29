@@ -79,7 +79,13 @@ impl Source {
         ] {
             for (old, name) in names {
                 let key = format!("{group}.{name}");
-                let from = format!("{group}.{old}");
+                let legacy_role = group == "roles" && !self.primary.contains_key("role_version");
+                let director = legacy_role && old == "director";
+                let from = if director {
+                    "director".to_owned()
+                } else {
+                    format!("{group}.{old}")
+                };
                 let at = format!("{}.{} ({})", self.id, from, self.file.display());
                 if !is_valid_hook_name(name)
                     || group == "roles"
@@ -113,22 +119,26 @@ impl Source {
                 if has(&self.primary, &from) || checkout && matches!(group, "repos" | "trackers") {
                     origin.file.clone_from(&self.file);
                     origin.layer = "primary";
+                } else if legacy_role && skills::ALL_ROLES.contains(&old.as_str()) {
+                    // Implicit built-ins exist even without a table in either file.
+                    origin.file.clone_from(&self.file);
+                    origin.layer = "default";
                 }
                 out.origins.insert(key.clone(), origin);
-                let director = group == "roles"
-                    && old == "director"
-                    && !self.primary.contains_key("role_version");
                 let mut add = |prefix: &str, fields: &[&str]| {
                     for field in fields {
                         let suffix = format!("{prefix}{field}");
                         let path = match group {
                             "repos" if checkout => suffix.clone(),
                             "trackers" if checkout => format!("tickets.{suffix}"),
-                            "roles" if director => format!("director.{suffix}"),
                             _ => format!("{from}.{suffix}"),
                         };
                         let mut o = self.origin(&path);
-                        if group == "roles"
+                        if legacy_role && suffix == "home" {
+                            // Legacy bare roles always use the checkout as their home.
+                            o.file.clone_from(&self.file);
+                            o.layer = "default";
+                        } else if group == "roles"
                             && !director
                             && o.layer == "default"
                             && matches!(suffix.as_str(), "runner" | "args" | "model" | "home")
