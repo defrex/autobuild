@@ -794,6 +794,63 @@ fn http_error_extracts_message_docs_and_request_id() {
 }
 
 #[test]
+fn http_error_collects_errors_array_details() {
+    let h = Harness::new();
+    h.transport.push(
+        Method::Post,
+        "/repos/o/r/pulls",
+        json_response(
+            422,
+            json!({"message": "Validation Failed", "errors": [
+                {"resource": "PullRequest", "code": "custom", "message": "No commits between main and ab/x"},
+                {"resource": "PullRequest", "field": "head", "code": "invalid"},
+                {"resource": "PullRequest", "code": "missing_field"},
+                "a bare string entry",
+                "   ",
+                {"message": "  "},
+                42,
+                "three", "four", "five", "six"
+            ]}),
+        ),
+    );
+    let err = h
+        .client
+        .rest(RestRequest::new(Method::Post, "/repos/o/r/pulls").json(json!({})))
+        .unwrap_err();
+    assert_eq!(err.status(), Some(422));
+    assert_eq!(err.message(), Some("Validation Failed"));
+    assert_eq!(
+        err.details(),
+        [
+            "No commits between main and ab/x",
+            "head invalid",
+            "missing_field",
+            "a bare string entry",
+            "three",
+        ]
+    );
+    let GitHubApiError::Http(http) = &err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(http.details(), err.details());
+    assert_eq!(
+        err.to_string(),
+        "GitHub API returned HTTP 422: Validation Failed",
+        "details stay out of Display"
+    );
+
+    // No `errors[]` (or a non-array one) → no details.
+    h.transport.push(
+        Method::Get,
+        "/x",
+        json_response(422, json!({"message": "nope", "errors": "flat"})),
+    );
+    let err = h.client.get_json::<Value>("/x").unwrap_err();
+    assert!(err.details().is_empty());
+    assert!(GitHubApiError::Cancelled.details().is_empty());
+}
+
+#[test]
 fn non_json_body_is_truncated() {
     let h = Harness::new();
     h.transport.push(

@@ -20,6 +20,8 @@ use crate::transport::TransportError;
 pub struct HttpError {
     pub(crate) status: u16,
     pub(crate) message: String,
+    /// Sanitized `errors[]` reasons (see [`Self::details`]).
+    pub(crate) details: Vec<String>,
     pub(crate) documentation_url: Option<DocUrl>,
     pub(crate) request_id: Option<RequestId>,
     pub(crate) rate_limit: RateLimitSnapshot,
@@ -33,6 +35,14 @@ impl HttpError {
     /// GitHub's JSON `message` (or a truncated body), sanitized.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// The reasons in GitHub's JSON `errors[]` (each entry's `message`, else its `field` /
+    /// `code`, or a bare string entry), sanitized, at most five. A `422`'s `message` is often
+    /// only "Validation Failed"; the cause (e.g. "No commits between main and ab/x") is here.
+    /// Not part of `Display`.
+    pub fn details(&self) -> &[String] {
+        &self.details
     }
 
     pub fn documentation_url(&self) -> Option<&DocUrl> {
@@ -324,6 +334,14 @@ impl GitHubApiError {
             Self::Transport(e) => Some(e.message()),
             Self::Decode { message } => Some(message),
             _ => None,
+        }
+    }
+
+    /// [`HttpError::details`] for `Http`; empty otherwise.
+    pub fn details(&self) -> &[String] {
+        match self {
+            Self::Http(e) => &e.details,
+            _ => &[],
         }
     }
 

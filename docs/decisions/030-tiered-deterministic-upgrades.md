@@ -3,7 +3,7 @@
 - **Status:** Decided
 - **Date:** 2026-12-29
 - **Hat:** Product
-- **Amends:** [ADR 017](017-skill-upgrades.md), [ADR 021](021-update-alerts-and-restart.md), [ADR 023](023-personal-by-default.md)
+- **Amends:** [ADR 015](015-forge-adapters.md), [ADR 017](017-skill-upgrades.md), [ADR 021](021-update-alerts-and-restart.md), [ADR 023](023-personal-by-default.md)
 
 ## Context
 

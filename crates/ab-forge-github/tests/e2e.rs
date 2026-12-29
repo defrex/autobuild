@@ -67,7 +67,7 @@ impl Proc {
         );
         assert_eq!(
             r["result"]["capabilities"],
-            json!({"watch": true, "merge": true, "validate": true})
+            json!({"watch": true, "merge": true, "validate": true, "create_pr": true})
         );
         p
     }
@@ -130,7 +130,7 @@ fn version_and_usage() {
 }
 
 #[test]
-fn watch_merge_get_validate_and_shutdown() {
+fn watch_merge_get_create_validate_and_shutdown() {
     let m = MockForge::new();
     m.state().pulls.insert(1, pull(1, "ab/b", "h1"));
     m.state().pulls.insert(2, pull(2, "ab/merge-me", "h2"));
@@ -169,6 +169,16 @@ fn watch_merge_get_validate_and_shutdown() {
 
     let r = p.call("pr.get", json!({"branch": "ab/merge-me"}));
     assert_eq!(r["result"]["pr"]["state"], "merged");
+
+    let create = json!({"head": "ab/new", "base": "main", "title": "Upgrade", "body": "b"});
+    let r = p.call("pr.create", create.clone());
+    assert_eq!(r["result"]["existing"], false, "{r}");
+    assert_eq!(r["result"]["state"], "open");
+    let number = r["result"]["number"].as_u64().unwrap();
+    let r = p.call("pr.create", create);
+    assert_eq!(r["result"]["existing"], true, "{r}");
+    assert_eq!(r["result"]["number"], number);
+    assert_eq!(r["result"]["head_sha"], "sha-ab/new");
 
     let r = p.call("forge.validate", json!({}));
     assert_eq!(r["result"]["ok"], true, "{r}");

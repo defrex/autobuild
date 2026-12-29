@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use ab_forge_protocol::{
     EmptyParams, ForgeCapabilities, InitializeParams, InitializeResult, JsonRpcId, JsonRpcResponse,
-    MAX_NDJSON_LINE_BYTES, METHOD_FORGE_VALIDATE, METHOD_INITIALIZE, METHOD_PR_GET,
-    METHOD_PR_MERGE, METHOD_SHUTDOWN, METHOD_WATCH_SET_TRACKED, METHOD_WATCH_START,
+    MAX_NDJSON_LINE_BYTES, METHOD_FORGE_VALIDATE, METHOD_INITIALIZE, METHOD_PR_CREATE,
+    METHOD_PR_GET, METHOD_PR_MERGE, METHOD_SHUTDOWN, METHOD_WATCH_SET_TRACKED, METHOD_WATCH_START,
     METHOD_WATCH_STOP, PROTOCOL_VERSION, ShutdownResult, WatchSetTrackedParams,
     WatchSetTrackedResult, WatchStartParams, WatchStartResult, WatchStopResult, encode_ndjson_line,
 };
@@ -283,6 +283,7 @@ impl Session {
                         watch: true,
                         merge: true,
                         validate: true,
+                        create_pr: true,
                     },
                     warnings: ctx.init_warnings(),
                 };
@@ -344,6 +345,13 @@ impl Session {
             METHOD_PR_GET => {
                 let ctx = self.ctx()?;
                 Ok(Some(to_value(&crate::pr::pr_get(
+                    &ctx,
+                    parse_params(params)?,
+                )?)?))
+            }
+            METHOD_PR_CREATE => {
+                let ctx = self.ctx()?;
+                Ok(Some(to_value(&crate::pr::pr_create(
                     &ctx,
                     parse_params(params)?,
                 )?)?))

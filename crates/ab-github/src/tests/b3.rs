@@ -62,6 +62,38 @@ fn http_500_body_echo_is_scrubbed() {
 }
 
 #[test]
+fn http_error_details_are_scrubbed() {
+    let h = Harness::new();
+    h.transport.push(
+        Method::Get,
+        "/x",
+        json_response(
+            422,
+            json!({"message": "Validation Failed", "errors": [
+                {"message": format!("bad head {TOKEN}")},
+                {"field": "ghp_SECRET123", "code": "invalid"},
+                format!("see https://u:{TOKEN}@host/x"),
+            ]}),
+        ),
+    );
+    let err = h.client.get_json::<Value>("/x").unwrap_err();
+    assert_all_clean(&h, &err, SECRETS);
+    assert_eq!(
+        err.details(),
+        [
+            "bad head <redacted>",
+            "<redacted> invalid",
+            "see https://u:<redacted>@host/x"
+        ]
+    );
+    for d in err.details() {
+        for secret in SECRETS {
+            assert!(!d.contains(secret), "{d}");
+        }
+    }
+}
+
+#[test]
 fn graphql_partial_data_and_path_are_sanitized() {
     let h = Harness::new();
     h.transport.push(

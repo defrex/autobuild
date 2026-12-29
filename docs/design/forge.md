@@ -133,12 +133,15 @@ Adapter → Core:
     "capabilities": {
       "watch": true,
       "merge": true,
-      "validate": true
+      "validate": true,
+      "create_pr": true
     },
     "warnings": []
   }
 }
 ```
+
+Every capability flag decodes as `false` when absent. `create_pr` is **optional** and newer than the others: an adapter that predates it (or omits it) does not support `pr.create`, so hosts must gate `pr.create` on `capabilities.create_pr` and refuse with `-32003` before sending anything (`ForgeAdapterClient::pr_create`). A host that knows nothing of `create_pr` ignores the extra key.
 
 ### 4.2 Request / Response RPC Methods (Core → Adapter)
 
@@ -149,6 +152,7 @@ Adapter → Core:
 | `watch.set_tracked` | `{ tracked: TrackedBuild[] }` | `{ tracked_count: u64 }` |
 | `watch.stop` | `{}` | `{ watching: false }` |
 | `pr.get` | `{ pr_number?, pr_url?, branch? }` | `{ pr: WirePullRequest \| null, diagnostics: string[] }` |
+| `pr.create` (optional, `capabilities.create_pr`) | `{ head, base, title, body, draft? }` | `{ number, url, head_sha, state, existing }` |
 | `pr.merge` | `{ pr_number?, pr_url?, head_sha, method?, auto_merge?, delete_branch? }` | `{ status: "merged" \| "queued" \| "already_merged", merge_commit_sha?, message?, diagnostics: string[] }` |
 | `forge.validate` | `{}` | `{ ok: bool, errors: string[], warnings: string[] }` |
 | `shutdown` | `{}` | `{ ok: true }` |
@@ -183,9 +187,14 @@ Adapter → Core:
 ```
 (`state` is one of `"draft"`, `"open"`, `"merged"`, `"closed"`; `mergeable` is `Option<bool>` since GitHub computes mergeability asynchronously.)
 
+**`pr.create`** opens a pull request for `head -> base`, or reports the one already open:
+- `head` is a branch in the configured repository (no `owner:branch` fork heads); `base` is the target branch and is required. `draft` defaults to `false`.
+- **Idempotent.** When an open (or draft) PR for the same `head -> base` exists, the result is that PR, unchanged, with `existing: true`. Its title, body and draft state are not updated. Otherwise the result describes the new PR with `existing: false`.
+- `state` uses the `WirePullRequest` values (`"open"` or `"draft"` for a fresh PR).
+
 **Standard Error Codes:**
 - `-32001`: `not_found` (unknown PR or branch)
-- `-32002`: `invalid_input` (malformed PR ref or invalid merge method)
+- `-32002`: `invalid_input` (malformed PR ref, invalid merge method, or a `pr.create` the forge refused, e.g. an empty field, a fork head, or no commits between `base` and `head`)
 - `-32003`: `unsupported_capability` (adapter does not implement requested capability)
 - `-32004`: `auth_or_permission` (missing credential, insufficient repo/merge permission)
 - `-32005`: `rate_limited` (`data.retry_after_seconds` when known)
@@ -233,10 +242,12 @@ While watching (`watch.start` active), the adapter pushes factual JSON-RPC notif
    - When `[forge].provider != "local"`, `Supervisor` runs a dedicated background thread supervising the forge adapter: `initialize` → `watch.start` → continuously read notifications and send `watch.set_tracked` whenever the active build set or any active build's `pr_url`/`pr_number` changes.
    - Restarts with exponential backoff (`2s`, `4s`, `8s`, …, capped at `60s`) on unexpected exit; restarts cleanly on `[forge]` hot-reload in `autobuild.toml`; shuts down via bounded `watch.stop` + `shutdown` + process-group kill (never delaying `ab up` exit).
 2. **Short-lived CLI mode (`ab merge approve`, `ab merge complete`, `ab doctor`):**
-   - Spawns `initialize` → single RPC (`pr.get`, `pr.merge`, or `forge.validate`) → `shutdown` with a bounded timeout (§4.5).
+   - Spawns `initialize` → single RPC (`pr.get`, `pr.create`, `pr.merge`, or `forge.validate`) → `shutdown` with a bounded timeout (§4.5).
+   - `ForgeAdapterClient::capabilities()` runs a handshake-only session, so a caller can check `create_pr` before doing work that needs `pr.create`.
 
 ### 4.5 Timeouts
-- **Short-lived sessions** (`pr.get`, `forge.validate`, and the `initialize` handshake of every session): one shared **30s** deadline (`DEFAULT_RPC_TIMEOUT`). It starts once the adapter is spawned and its session I/O is set up, and covers `initialize` **and** the operation. Each RPC does not get a fresh 30s.
+- **Short-lived sessions** (`pr.get`, `pr.create`, `forge.validate`, and the `initialize` handshake of every session): one shared **30s** deadline (`DEFAULT_RPC_TIMEOUT`). It starts once the adapter is spawned and its session I/O is set up, and covers `initialize` **and** the operation. Each RPC does not get a fresh 30s.
+- **`pr.create`** uses that shared 30s deadline. A timeout is safe to retry: the call is idempotent for an open `head -> base` PR, so a retry after a create that landed reports it with `existing: true`.
 - **`pr.merge`** is the exception. `initialize` stays within the 30s session deadline. The `pr.merge` RPC then gets its own deadline, `PR_MERGE_TIMEOUT` = **420s** (`ab-forge-protocol`), taken when the merge call starts. That one deadline covers serializing and writing the request as well as waiting for the response.
   - **Contract:** an adapter must answer or fail `pr.merge` within 420s.
   - **Budget derivation (`ab-forge-github`):** the longest `pr.merge` path is 6 GitHub API calls (`MAX_PR_MERGE_API_CALLS`, §6.3). 6 × the 60s per-request timeout (§6.1) + 60s for spawn, auth and slack = 420s. This is a chosen budget, not a proven bound. It excludes the one 401 refresh-and-resend each call may make, and the `gh auth token` refresh subprocess, which has no timeout of its own. If the adapter answers late anyway, the host reports that the merge *may have landed* (§5.2).
@@ -555,8 +566,15 @@ Inside `ab-forge-github`, `watch.start` runs a background polling loop at `poll_
    - If the repository or client cannot be resolved, a single `config_error` (error) is emitted while builds are tracked, and no requests are made.
    - Per-build problems are log-only `warn` diagnostics, deduplicated per build, and polling continues. They are `pr_not_found` (404/410 on the PR), `pr_unavailable` (a malformed or over-long PR response), `ci_unavailable`, and `list_unavailable` (discovery or the review/comment lists).
 
-### 6.3 `pr.merge`, `pr.get` & `forge.validate` Behavior
+### 6.3 `pr.get`, `pr.create`, `pr.merge` & `forge.validate` Behavior
+- `initialize` advertises `create_pr: true` along with `watch`, `merge` and `validate`.
 - **`pr.get`:** resolves by `pr_number`, then `pr_url`, then `branch`. Branch lookup uses `GET .../pulls?state=all&head={owner}:{branch}` (most recently updated first), so `ab merge complete` finds PRs that have already merged. An unknown PR or branch returns `{ pr: null }` with a diagnostic.
+- **`pr.create`:**
+  - Refuses on configuration or credential errors like the other `pr.*` calls. Trims `head`, `base` and `title` (not `body`); an empty one, or a `head` containing `:` (fork heads are not supported), is `-32002` with no API call.
+  - `POST /repos/{owner}/{repo}/pulls` with `{ title, head, base, body, draft }`. A `2xx` returns the new PR with `existing: false` (`state: "draft"` for a draft).
+  - A `422` that is not a rate limit re-queries `GET .../pulls?state=open&head={owner}:{head}&base={base}`. A match (an existing PR, or one created concurrently) is returned unchanged with `existing: true`. No match is `-32002` with GitHub's message plus the `errors[]` reasons (`ab-github` keeps them sanitized as `HttpError::details`), since a `422`'s top-level message is only "Validation Failed".
+  - A malformed `2xx` or re-query body is `-32006`. Any other failure uses the standard mapping: 401/403 → `-32004`, rate limit → `-32005` with `retry_after_seconds`, 404 → `-32001`, other → `-32006`. The credential refresh and rate-limit cooldown come from `ab-github`.
+  - One API call on the fresh path, two on the existing path.
 - **`pr.merge`:**
   - Resolves `merge_method`. When it is `"auto"`, the adapter reads the repository's allowed methods once per process and prefers `squash` > `merge` > `rebase`. If the token cannot see those settings, it uses `merge` and adds a diagnostic. If every method is disabled, the result is `-32008`.
   - **Reconciliation.** The adapter fetches the PR, then applies one fixed-order check: **merged** → `{ status: "already_merged", merge_commit_sha }`, with a diagnostic and `message` when the PR landed at a head other than the verified `head_sha`. Then **closed** → `-32008`. Then **head mismatch** → `-32007` with `data.remote_head_sha`. The pre-check alone also refuses a **draft** or a known **merge conflict** (`-32008`).

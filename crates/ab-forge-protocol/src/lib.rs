@@ -49,6 +49,8 @@ pub const METHOD_WATCH_SET_TRACKED: &str = "watch.set_tracked";
 pub const METHOD_WATCH_STOP: &str = "watch.stop";
 pub const METHOD_PR_GET: &str = "pr.get";
 pub const METHOD_PR_MERGE: &str = "pr.merge";
+/// Optional (`capabilities.create_pr`): open a PR, or report the open one for `head -> base`.
+pub const METHOD_PR_CREATE: &str = "pr.create";
 pub const METHOD_FORGE_VALIDATE: &str = "forge.validate";
 pub const METHOD_SHUTDOWN: &str = "shutdown";
 
@@ -67,6 +69,9 @@ pub struct ForgeCapabilities {
     pub watch: bool,
     pub merge: bool,
     pub validate: bool,
+    /// Optional `pr.create` support. Additive: absent decodes as `false`, so hosts must gate
+    /// `pr.create` on it.
+    pub create_pr: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +261,30 @@ pub struct PrMergeResult {
     pub merge_commit_sha: Option<String>,
     pub message: Option<String>,
     pub diagnostics: Vec<String>,
+}
+
+/// `pr.create` parameters. `head` is a branch in the configured repository (no `owner:` fork
+/// prefix); `base` is the target branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrCreateParams {
+    pub head: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+}
+
+/// `pr.create` result. `existing` is `true` when an open PR for `head -> base` already existed
+/// and was returned unchanged (its title, body and draft state are not updated).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrCreateResult {
+    pub number: u64,
+    pub url: String,
+    pub head_sha: String,
+    pub state: PrState,
+    pub existing: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,6 +600,16 @@ mod tests {
                 delete_branch: Some(true),
             },
         );
+        round_trip_request(
+            METHOD_PR_CREATE,
+            &PrCreateParams {
+                head: "ab/x".to_string(),
+                base: "main".to_string(),
+                title: "Upgrade skills".to_string(),
+                body: "Mechanical upgrade".to_string(),
+                draft: true,
+            },
+        );
         round_trip_request(METHOD_FORGE_VALIDATE, &EmptyParams {});
         round_trip_request(METHOD_SHUTDOWN, &EmptyParams {});
 
@@ -582,6 +621,7 @@ mod tests {
                 watch: true,
                 merge: true,
                 validate: false,
+                create_pr: true,
             },
             warnings: vec!["w".to_string()],
         });
@@ -596,6 +636,13 @@ mod tests {
             merge_commit_sha: Some("def".to_string()),
             message: None,
             diagnostics: vec!["d".to_string()],
+        });
+        round_trip_result(&PrCreateResult {
+            number: 43,
+            url: "https://github.com/o/r/pull/43".to_string(),
+            head_sha: "abc".to_string(),
+            state: PrState::Draft,
+            existing: true,
         });
         round_trip_result(&ForgeValidateResult {
             ok: false,
@@ -712,6 +759,17 @@ mod tests {
         let res: PrMergeResult = serde_json::from_value(json!({"status": "weird"})).unwrap();
         assert_eq!(res.status, PrMergeStatus::Unknown);
 
+        let params: PrCreateParams = serde_json::from_value(
+            json!({"head": "ab/x", "base": "main", "title": "t", "body": "b"}),
+        )
+        .unwrap();
+        assert!(!params.draft, "absent draft decodes as false");
+        let created: PrCreateResult =
+            serde_json::from_value(json!({"number": 1, "state": "weird"})).unwrap();
+        assert_eq!(created.number, 1);
+        assert_eq!(created.state, PrState::Unknown);
+        assert!(!created.existing, "absent existing decodes as false");
+
         let unknown = ForgeEvent::from_notification(
             &JsonRpcNotification::new("event.future", &json!({})).unwrap(),
         )
@@ -719,6 +777,25 @@ mod tests {
         assert_eq!(
             unknown,
             ProtocolError::UnknownEventMethod("event.future".to_string())
+        );
+    }
+
+    #[test]
+    fn legacy_capabilities_without_create_pr_decode_as_unsupported() {
+        let init: InitializeResult = serde_json::from_value(json!({
+            "protocol_version": 1,
+            "name": "legacy",
+            "capabilities": {"watch": true, "merge": true, "validate": true}
+        }))
+        .unwrap();
+        assert_eq!(
+            init.capabilities,
+            ForgeCapabilities {
+                watch: true,
+                merge: true,
+                validate: true,
+                create_pr: false,
+            }
         );
     }
 

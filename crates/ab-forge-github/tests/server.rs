@@ -1,4 +1,4 @@
-//! Server, `pr.get`, `pr.merge` and `forge.validate`, in-process over pipes.
+//! Server, `pr.get`, `pr.create`, `pr.merge` and `forge.validate`, in-process over pipes.
 
 mod support;
 
@@ -31,7 +31,7 @@ fn initialize_capabilities_and_protocol_errors() {
     assert_eq!(r["version"], ab_forge_github::VERSION);
     assert_eq!(
         r["capabilities"],
-        json!({"watch": true, "merge": true, "validate": true})
+        json!({"watch": true, "merge": true, "validate": true, "create_pr": true})
     );
     assert_eq!(r["warnings"], json!([]));
     let e = a.error("initialize", json!({"protocol_version": 2}));
@@ -152,8 +152,19 @@ fn config_errors_are_warnings_at_init_and_refuse_pr_calls() {
         w.contains("merge_policy") && w.contains("merge_method `fast`"),
         "{w}"
     );
+    assert!(w.contains("pr.get/pr.create/pr.merge are refused"), "{w}");
     let e = a.error("pr.get", json!({"pr_number": 1}));
     assert_eq!(code(&e), -32002);
+    let e = a.error("pr.create", create_params("ab/x", "main"));
+    assert_eq!(code(&e), -32002);
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("configuration is invalid"),
+        "{e}"
+    );
+    assert_eq!(a.mock.count(|e| e.method == Method::Post), 0);
     let v = a.result("forge.validate", json!({}));
     assert_eq!(v["ok"], false);
     assert_eq!(
@@ -274,6 +285,217 @@ fn pr_get_upstream_error() {
     let mut a = adapter(m);
     let e = a.error("pr.get", json!({"pr_number": 3}));
     assert_eq!(code(&e), -32006);
+}
+
+// ---------- pr.create ----------
+
+fn create_params(head: &str, base: &str) -> Value {
+    json!({"head": head, "base": base, "title": "Upgrade skills", "body": "Mechanical."})
+}
+
+fn rate_limited_403() -> ab_github::RawResponse {
+    json_resp(403, json!({"message": "rate"}))
+        .with_header("x-ratelimit-remaining", "0")
+        .with_header("x-ratelimit-limit", "5000")
+        .with_header(
+            "x-ratelimit-reset",
+            (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 120)
+                .to_string(),
+        )
+}
+
+#[test]
+fn create_fresh_pr() {
+    let mut a = adapter(MockForge::new());
+    a.mock.clear_log();
+    let r = a.result("pr.create", create_params("ab/x", "main"));
+    assert_eq!(
+        r,
+        json!({"number": 1, "url": "https://github.com/o/r/pull/1", "head_sha": "sha-ab/x",
+               "state": "open", "existing": false})
+    );
+    assert_eq!(mutations(&a.mock), vec!["POST /repos/o/r/pulls"]);
+    assert_eq!(a.mock.log().len(), 1, "one API call on the fresh path");
+    let post = a.mock.log().remove(0);
+    assert_eq!(
+        post.body.unwrap(),
+        json!({"title": "Upgrade skills", "head": "ab/x", "base": "main",
+               "body": "Mechanical.", "draft": false})
+    );
+}
+
+#[test]
+fn create_trims_head_base_and_title_but_not_body() {
+    let mut a = adapter(MockForge::new());
+    a.mock.clear_log();
+    let r = a.result(
+        "pr.create",
+        json!({"head": " ab/x ", "base": "\tmain\n", "title": "  T  ", "body": "  keep  "}),
+    );
+    assert_eq!(r["existing"], false);
+    let post = a.mock.log().remove(0);
+    assert_eq!(
+        post.body.unwrap(),
+        json!({"title": "T", "head": "ab/x", "base": "main", "body": "  keep  ", "draft": false})
+    );
+}
+
+#[test]
+fn create_draft_pr() {
+    let mut a = adapter(MockForge::new());
+    a.mock.clear_log();
+    let mut params = create_params("ab/x", "main");
+    params["draft"] = json!(true);
+    let r = a.result("pr.create", params);
+    assert_eq!(r["state"], "draft");
+    assert_eq!(r["existing"], false);
+    let post = a.mock.log().remove(0);
+    assert_eq!(post.body.unwrap()["draft"], true);
+}
+
+#[test]
+fn create_reuses_existing_open_pr() {
+    let m = MockForge::new();
+    m.state().pulls.insert(7, pull(7, "ab/x", "seeded-sha"));
+    // A closed PR for the same head is ignored by GitHub and by the re-query.
+    let mut closed = pull(3, "ab/x", "old");
+    closed["state"] = json!("closed");
+    m.state().pulls.insert(3, closed);
+    let mut a = adapter(m);
+    a.mock.clear_log();
+    let r = a.result("pr.create", create_params("ab/x", "main"));
+    assert_eq!(
+        r,
+        json!({"number": 7, "url": "https://github.com/o/r/pull/7", "head_sha": "seeded-sha",
+               "state": "open", "existing": true})
+    );
+    let log = a.mock.log();
+    assert_eq!(log.len(), 2, "POST then one re-query: {log:?}");
+    assert_eq!(log[0].method, Method::Post);
+    assert_eq!(log[0].route(), "/repos/o/r/pulls");
+    assert_eq!(log[1].method, Method::Get);
+    assert_eq!(log[1].route(), "/repos/o/r/pulls");
+    for part in ["state=open", "head=o%3Aab%2Fx", "base=main"] {
+        assert!(log[1].path.contains(part), "{part}: {}", log[1].path);
+    }
+    // The existing PR is returned unchanged.
+    assert_eq!(a.mock.state().pulls[&7]["title"], "PR 7");
+
+    // The same head against a different base creates a new PR.
+    let r = a.result("pr.create", create_params("ab/x", "release"));
+    assert_eq!(r["existing"], false);
+    assert_eq!(r["number"], 8);
+    assert_eq!(a.mock.state().pulls[&8]["base"]["ref"], "release");
+
+    // A repeat of the first request still reports #7.
+    let r = a.result("pr.create", create_params("ab/x", "main"));
+    assert_eq!(
+        (r["number"].as_u64(), r["existing"].as_bool()),
+        (Some(7), Some(true))
+    );
+}
+
+#[test]
+fn create_422_without_existing_pr_is_invalid_input() {
+    let m = MockForge::new();
+    m.inject(
+        "/pulls",
+        json_resp(
+            422,
+            json!({"message": "Validation Failed", "errors": [{"resource": "PullRequest",
+                   "code": "custom", "message": "No commits between main and ab/x"}]}),
+        ),
+    );
+    let mut a = adapter(m);
+    a.mock.clear_log();
+    let e = a.error("pr.create", create_params("ab/x", "main"));
+    assert_eq!(code(&e), -32002);
+    let msg = e["message"].as_str().unwrap();
+    assert!(
+        msg.contains("GitHub refused to create the pull request: Validation Failed")
+            && msg.contains("No commits between main and ab/x"),
+        "{msg}"
+    );
+    assert_eq!(a.mock.log().len(), 2, "POST + re-query");
+}
+
+#[test]
+fn create_error_mapping() {
+    // Each case on a fresh adapter so a rate-limit cooldown never short-circuits another.
+    let run = |resps: Vec<ab_github::RawResponse>| -> (Value, Adapter) {
+        let m = MockForge::new();
+        for r in resps {
+            m.inject("/pulls", r);
+        }
+        let mut a = adapter(m);
+        let e = a.error("pr.create", create_params("ab/x", "main"));
+        (e, a)
+    };
+    let (e, _) = run(vec![json_resp(
+        401,
+        json!({"message": "Bad credentials test-token"}),
+    )]);
+    assert_eq!(code(&e), -32004);
+    assert_no_secret_debug(&e, &["test-token"]);
+
+    let (e, _) = run(vec![json_resp(
+        403,
+        json!({"message": "Resource not accessible"}),
+    )]);
+    assert_eq!(code(&e), -32004);
+
+    let (e, a) = run(vec![rate_limited_403()]);
+    assert_eq!(code(&e), -32005);
+    let retry = e["data"]["retry_after_seconds"].as_u64().unwrap();
+    assert!((100..=121).contains(&retry), "{retry}");
+    assert_eq!(a.mock.log().len(), 1, "a rate limit is never re-queried");
+
+    let (e, _) = run(vec![json_resp(404, json!({"message": "Not Found"}))]);
+    assert_eq!(code(&e), -32001);
+
+    let (e, _) = run(vec![json_resp(502, json!({"message": "bad gateway"}))]);
+    assert_eq!(code(&e), -32006);
+
+    // A 422 whose re-query fails maps the re-query error.
+    let (e, _) = run(vec![
+        json_resp(422, json!({"message": "Validation Failed"})),
+        json_resp(502, json!({"message": "bad gateway"})),
+    ]);
+    assert_eq!(code(&e), -32006);
+    // A 422 whose re-query is not a list is a decode failure, not invalid input.
+    let (e, _) = run(vec![
+        json_resp(422, json!({"message": "Validation Failed"})),
+        json_resp(200, json!({"not": "a list"})),
+    ]);
+    assert_eq!(code(&e), -32006, "{e}");
+    // A 2xx create response that is not a pull request is a decode failure.
+    let (e, _) = run(vec![json_resp(201, json!({"weird": true}))]);
+    assert_eq!(code(&e), -32006, "{e}");
+}
+
+#[test]
+fn create_input_validation() {
+    let mut a = adapter(MockForge::new());
+    a.mock.clear_log();
+    for (params, needle) in [
+        (create_params(" ", "main"), "head"),
+        (create_params("ab/x", ""), "base"),
+        (
+            json!({"head": "ab/x", "base": "main", "title": "  "}),
+            "title",
+        ),
+        (json!({"base": "main", "title": "t"}), "head"),
+        (create_params("o:ab/x", "main"), "fork heads"),
+    ] {
+        let e = a.error("pr.create", params.clone());
+        assert_eq!(code(&e), -32002, "{params}");
+        assert!(e["message"].as_str().unwrap().contains(needle), "{e}");
+    }
+    assert!(a.mock.log().is_empty(), "no API calls: {:?}", a.mock.log());
 }
 
 // ---------- pr.merge ----------

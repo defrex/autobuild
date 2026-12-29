@@ -380,6 +380,7 @@ fn route_request(
             let q = query(path);
             let state = q.get("state").map(String::as_str).unwrap_or("open");
             let head = q.get("head").map(|h| decode(h));
+            let base = q.get("base").map(|b| decode(b));
             let mut items: Vec<Value> = st
                 .pulls
                 .values()
@@ -389,6 +390,9 @@ fn route_request(
                         && head.as_ref().is_none_or(|h| {
                             *h == format!("{OWNER}:{}", p["head"]["ref"].as_str().unwrap_or(""))
                         })
+                        && base
+                            .as_ref()
+                            .is_none_or(|b| p["base"]["ref"].as_str() == Some(b.as_str()))
                 })
                 .cloned()
                 .collect();
@@ -397,6 +401,33 @@ fn route_request(
                 items.truncate(n);
             }
             Routed::Json(200, Value::Array(items), None)
+        }
+        (Method::Post, ["pulls"]) => {
+            let body = body.unwrap_or_default();
+            let field = |k: &str| body[k].as_str().unwrap_or("").to_owned();
+            let (head, base) = (field("head"), field("base"));
+            if st.pulls.values().any(|p| {
+                p["state"] == "open"
+                    && p["head"]["ref"].as_str() == Some(head.as_str())
+                    && p["base"]["ref"].as_str() == Some(base.as_str())
+            }) {
+                return Routed::Json(
+                    422,
+                    json!({"message": "Validation Failed", "errors": [{
+                        "resource": "PullRequest", "code": "custom",
+                        "message": format!("A pull request already exists for {OWNER}:{head}.")
+                    }]}),
+                    None,
+                );
+            }
+            let n = st.pulls.keys().next_back().copied().unwrap_or(0) + 1;
+            let mut pr = pull(n, &head, &format!("sha-{head}"));
+            pr["title"] = json!(field("title"));
+            pr["body"] = json!(field("body"));
+            pr["base"]["ref"] = json!(base);
+            pr["draft"] = json!(body["draft"].as_bool().unwrap_or(false));
+            st.pulls.insert(n, pr.clone());
+            Routed::Json(201, pr, None)
         }
         (Method::Get, ["pulls", n]) => match n.parse::<u64>().ok().and_then(|n| st.pulls.get(&n)) {
             Some(p) => Routed::Json(200, p.clone(), None),
