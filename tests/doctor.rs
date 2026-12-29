@@ -911,13 +911,10 @@ fn init_validate_is_a_deprecated_doctor_alias() {
 #[test]
 fn removed_1x_commands_print_their_replacement() {
     let env = Env::new();
-    let out = env.ab(&["upgrade"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        stderr(&out).contains("`ab skills upgrade`"),
-        "{}",
-        stderr(&out)
-    );
+    // `ab upgrade` is a 2.0 command again (ADR 030 §1).
+    let out = env.ab(&["upgrade", "--help"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("--dry-run"));
     let out = env.ab(&["--json", "dispatch"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr(&out).contains("use `ab up`"), "{}", stderr(&out));

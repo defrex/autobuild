@@ -31,6 +31,9 @@ ab restart --reason "upgraded to <version>"   # restart ab up once idle (Directo
 ab restart                          # same, with the reason `manual restart`
 ab restart --now                    # restart now through the graceful drain
 ab restart --cancel                 # drop a pending restart request
+ab upgrade --dry-run                # detect how `ab` was installed and show the planned upgrade; changes nothing
+ab upgrade                          # upgrade `ab` to the latest release on its track (never invokes an agent)
+ab upgrade --version 2.3.0 --no-restart   # a specific version, without restarting a running `ab up`
 ```
 
 - `ab doctor` never writes and never stops at the first problem: every check reports `ok`, `info`, `warn`, `error` or `skipped` (with the reason), many with a `hint` and ready-to-run `commands`.
@@ -55,7 +58,11 @@ ab restart --cancel                 # drop a pending restart request
   Its `skills.*` checks inspect only the selected tree; `skills.claude_links` applies to shared setups only.
   In a personal setup `git.state_ignored` is an `error` when any personal file is tracked or not ignored.
 - `ab init --validate` is a deprecated alias that runs `ab init` in agent mode, then exits `1` when the report has an `error`.
-- `ab upgrade` and `ab dispatch` are 1.x commands; 2.0 uses `ab skills upgrade` (plus your package manager) and `ab up`.
+- `ab upgrade` upgrades the binary for its install method: global `npm`/`bun`/`pnpm`, Homebrew (stable releases the formula already offers) or a standalone release binary (SHA-256-verified tarball, all four binaries swapped in place).
+  A repo-pinned dependency gets a worktree plan (`<pm> add` plus `ab skills upgrade --plan`) with the commands to land it; anything else (Cargo builds, system or Nix paths, package-runner caches, unrecognized `node_modules`) is `manual_required` with the exact command.
+  After an in-place upgrade it requests a `when_idle` restart of a running `ab up` when no other build has a running turn (otherwise it reports the restart as ready), and refreshes unedited `ab skills install --user` copies.
+  A real `manual_required` run exits `1`; `--dry-run` always exits `0`. `ab upgrade` does not upgrade skills: run `ab skills upgrade` afterwards.
+- `ab dispatch` is a 1.x command; 2.0 uses `ab up`.
 - `ab restart` refuses when no `ab up` supervisor is running (except `--cancel`), and `--json` prints the request it recorded.
 - The default `when_idle` mode stops new wakes, specialist jobs and health checks, then waits for every turn `ab up` runs (the caller's own included) and any unsent Mission Control draft before restarting.
   `--now` supersedes it.

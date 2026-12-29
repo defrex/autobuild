@@ -22,6 +22,17 @@ use crate::skills::{self, LIVE_SKILLS_DIR, SkillDistribution, SkillTree};
 
 const RERUN: &str = "ab skills install --user";
 
+/// Whether any non-role skill (live or baseline) is installed under `home` by
+/// `ab skills install --user`. Shared by `ab doctor` (`skills.user_skills`) and `ab upgrade`'s
+/// user-level refresh, which never installs uninvited.
+pub fn is_installed(home: &Path) -> bool {
+    let tree = SkillTree::shared(home);
+    skills::non_role_skill_names().iter().any(|n| {
+        crate::config::layout::is_present(&home.join(LIVE_SKILLS_DIR).join(n))
+            || crate::config::layout::is_present(&home.join(tree.pristine_rel()).join(n))
+    })
+}
+
 /// One skill's probed state: live and baseline bytes for every managed file.
 struct Probed {
     skill: String,

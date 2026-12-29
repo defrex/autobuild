@@ -1,0 +1,375 @@
+//! `ab upgrade` end to end (ADR 030 §1, docs/design/runtime.md "Binary upgrade").
+//!
+//! Every run is hermetic: inherited `AB_*` removed, `HOME`, `XDG_CACHE_HOME` and
+//! `XDG_STATE_HOME` inside the test's temp tree, and `--version` always passed so nothing reaches
+//! the network or the update cache.
+#![cfg(unix)]
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn ab_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ab"))
+}
+
+/// A temp tree: `home/`, `cache/`, `state/`, `path/` (git + sh), `work/` (no Git), `repo/`.
+struct Env {
+    tmp: TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let t = tmp.path();
+        for d in ["home", "cache", "state", "path", "work", "repo"] {
+            fs::create_dir_all(t.join(d)).unwrap();
+        }
+        for tool in ["git", "sh", "env", "cat", "mkdir", "chmod", "printf", "pwd"] {
+            if let Some(p) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|d| d.join(tool))
+                .find(|p| p.is_file())
+            {
+                std::os::unix::fs::symlink(p, t.join("path").join(tool)).unwrap();
+            }
+        }
+        let repo = t.join("repo");
+        support::init_quiet_git_repo(&repo);
+        support::fixture_git(&repo, &["config", "user.name", "T"]);
+        support::fixture_git(&repo, &["config", "user.email", "t@example.com"]);
+        fs::write(repo.join("README.md"), "# t\n").unwrap();
+        support::fixture_git(&repo, &["add", "."]);
+        support::fixture_git(&repo, &["commit", "-q", "-m", "init"]);
+        Self { tmp }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.tmp.path().join(rel)
+    }
+
+    /// `bin` (copied into the tree unless it is the cargo binary) run from `cwd`.
+    fn command(&self, bin: &Path, cwd: &Path) -> Command {
+        let mut cmd = support::sanitized_command(bin);
+        cmd.current_dir(cwd)
+            .env("PATH", self.path("path"))
+            .env("HOME", self.path("home"))
+            .env("XDG_CACHE_HOME", self.path("cache"))
+            .env("XDG_STATE_HOME", self.path("state"))
+            .env("AB_NO_UPDATE_CHECK", "1")
+            .env_remove("HOMEBREW_PREFIX")
+            .env_remove("HOMEBREW_CELLAR")
+            .env_remove("HOMEBREW_REPOSITORY")
+            .env_remove("CARGO_HOME");
+        cmd
+    }
+
+    fn install_copy(&self, rel: &str) -> PathBuf {
+        let dest = self.path(rel);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        support::copy_exec(&ab_bin(), &dest);
+        dest
+    }
+}
+
+fn json(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not JSON ({e}):\n{}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn standalone_dry_run_inside_and_outside_git_mutates_nothing() {
+    let env = Env::new();
+    let ab = env.install_copy("bin/ab");
+    let baseline = support::snapshot_tree(env.tmp.path());
+    for cwd in [env.path("work"), env.path("repo")] {
+        let out = env
+            .command(&ab, &cwd)
+            .args(["--json", "upgrade", "--dry-run", "--version", "99.0.0"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let r = json(&out);
+        assert_eq!(r["outcome"], "planned");
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["dry_run"], true);
+        assert_eq!(r["install"]["kind"], "standalone");
+        assert_eq!(r["running_version"], VERSION);
+        assert_eq!(r["installed_version"], VERSION);
+        assert_eq!(r["target_version"], "99.0.0");
+        assert_eq!(r["target_source"], "flag");
+        let actions: Vec<String> = r["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            actions[0].starts_with(
+                "download https://github.com/defrex/autobuild/releases/download/v99.0.0/autobuild-v99.0.0-"
+            ),
+            "{actions:?}"
+        );
+        assert!(
+            actions[1].ends_with(
+                "https://github.com/defrex/autobuild/releases/download/v99.0.0/SHA256SUMS.txt"
+            ),
+            "{actions:?}"
+        );
+        assert!(actions[2].contains("ab-forge-github"), "{actions:?}");
+
+        let out = env
+            .command(&ab, &cwd)
+            .args(["upgrade", "--dry-run", "--version", "99.0.0"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let text = stdout(&out);
+        assert!(
+            text.starts_with("ab upgrade: dry run: nothing was changed\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("install: standalone release binary"),
+            "{text}"
+        );
+        assert!(text.contains("SHA256SUMS.txt"), "{text}");
+    }
+    support::assert_tree_unchanged(env.tmp.path(), &baseline, "ab upgrade --dry-run");
+}
+
+#[test]
+fn dev_build_is_manual_and_dry_run_exits_zero() {
+    let env = Env::new();
+    let out = env
+        .command(&ab_bin(), &env.path("work"))
+        .args(["--json", "upgrade", "--dry-run", "--version", "99.0.0"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let r = json(&out);
+    assert_eq!(r["outcome"], "manual_required");
+    assert_eq!(r["install"]["kind"], "manual");
+    assert_eq!(
+        r["manual_command"],
+        "cargo build (or `cargo install --locked --path .`)"
+    );
+    assert!(
+        r["reason"]
+            .as_str()
+            .unwrap()
+            .contains("development build in a Cargo target directory")
+    );
+    // A real run that needs a manual upgrade exits 1 and changes nothing.
+    let out = env
+        .command(&ab_bin(), &env.path("work"))
+        .args(["upgrade", "--version", "99.0.0"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).contains("manual upgrade required"));
+}
+
+fn npm_env(cmd: &mut Command, anchor: &Path, node: &Path) {
+    cmd.env("AB_NPM_WRAPPER", "1")
+        .env("AB_NPM_WRAPPER_NODE", node)
+        .env("AB_NPM_WRAPPER_ANCHOR", anchor)
+        .env("AB_NPM_WRAPPER_PKG", "@defrex/autobuild-linux-x64");
+}
+
+fn pin_dev_dependency(repo: &Path) {
+    fs::write(
+        repo.join("package.json"),
+        r#"{"devDependencies":{"@defrex/autobuild":"^2.2.0"}}"#,
+    )
+    .unwrap();
+    fs::write(repo.join("bun.lock"), "{}\n").unwrap();
+    fs::write(repo.join(".gitignore"), "node_modules/\n.autobuild/\n").unwrap();
+    fs::write(repo.join("autobuild.toml"), "base_branch = \"main\"\n").unwrap();
+    support::fixture_git(repo, &["add", "."]);
+    support::fixture_git(repo, &["commit", "-q", "-m", "pin"]);
+}
+
+#[test]
+fn repo_pinned_dry_run_plans_without_a_worktree() {
+    let env = Env::new();
+    let repo = env.path("repo");
+    pin_dev_dependency(&repo);
+    let ab = env.install_copy("repo/node_modules/@defrex/autobuild-linux-x64/bin/ab");
+    let baseline = support::snapshot_tree(env.tmp.path());
+    let mut cmd = env.command(&ab, &repo);
+    npm_env(&mut cmd, &repo, &env.path("no-such-node"));
+    let out = cmd
+        .args(["--json", "upgrade", "--dry-run", "--version", "99.0.0"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r = json(&out);
+    assert_eq!(r["outcome"], "planned");
+    assert_eq!(r["install"]["kind"], "repo_pinned_npm");
+    assert_eq!(r["install"]["pm"], "bun");
+    assert_eq!(r["install"]["dep_section"], "devDependencies");
+    let actions = r["actions"].to_string();
+    assert!(actions.contains("ab/upgrade-99.0.0 off main"), "{actions}");
+    assert!(
+        actions.contains("bun add --dev @defrex/autobuild@99.0.0"),
+        "{actions}"
+    );
+    support::assert_tree_unchanged(env.tmp.path(), &baseline, "repo-pinned dry run");
+}
+
+#[test]
+fn unattributed_node_modules_is_manual() {
+    let env = Env::new();
+    let ab = env.install_copy("lib/node_modules/@defrex/autobuild-x/bin/ab");
+    let out = env
+        .command(&ab, &env.path("work"))
+        .args(["--json", "upgrade", "--dry-run", "--version", "99.0.0"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let r = json(&out);
+    assert_eq!(r["outcome"], "manual_required");
+    assert!(
+        r["reason"]
+            .as_str()
+            .unwrap()
+            .contains("JavaScript package directory")
+    );
+    assert_eq!(
+        r["manual_command"],
+        "npm install -g @defrex/autobuild@99.0.0"
+    );
+}
+
+#[test]
+fn already_current_and_bad_version() {
+    let env = Env::new();
+    let ab = env.install_copy("bin/ab");
+    let out = env
+        .command(&ab, &env.path("work"))
+        .args(["--json", "upgrade", "--version", "0.0.1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let r = json(&out);
+    assert_eq!(r["outcome"], "already_current");
+    assert_eq!(r["target_version"], "0.0.1");
+    let out = env
+        .command(&ab, &env.path("work"))
+        .args(["upgrade", "--version", "x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is not a SemVer version"));
+    // `ab --version` still prints the version.
+    let out = env
+        .command(&ab, &env.path("work"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out).trim(), format!("ab {VERSION}"));
+}
+
+/// A repo-pinned real run through a fake `bun`: the worktree plan is reported, the worktree and
+/// branch are removed, and the new `ab` never inherits the wrapper variables or `AB_REPO_ROOT`.
+#[test]
+fn repo_pinned_run_plans_in_a_worktree_and_scrubs_env() {
+    let env = Env::new();
+    let repo = env.path("repo");
+    pin_dev_dependency(&repo);
+    let ab = env.install_copy("repo/node_modules/@defrex/autobuild-linux-x64/bin/ab");
+    let rec = env.path("record");
+    fs::create_dir_all(&rec).unwrap();
+    let rec_s = rec.display();
+    let plan = r#"{"ok":true,"tier":0,"tier_name":"none","auto_merged_skills":[],"files":[]}"#;
+    support::write_exec(
+        &env.path("path/bun"),
+        format!(
+            r#"#!/bin/sh
+echo "$*" > "{rec_s}/bun-args"
+printf '%s' '{{"devDependencies":{{"@defrex/autobuild":"^99.0.0"}}}}' > package.json
+mkdir -p node_modules/.bin
+cat > node_modules/.bin/ab <<'EOS'
+#!/bin/sh
+case "$1" in
+  --version) echo "ab 99.0.0" ;;
+  skills) env > "{rec_s}/child-env"; echo '{plan}' ;;
+esac
+EOS
+chmod +x node_modules/.bin/ab
+"#
+        ),
+    );
+    let canonical = fs::canonicalize(&repo).unwrap();
+    let mut cmd = env.command(&ab, &repo);
+    npm_env(&mut cmd, &repo, &env.path("no-such-node"));
+    cmd.env("AB_REPO_ROOT", &canonical);
+    let out = cmd
+        .args(["--json", "upgrade", "--version", "99.0.0"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r = json(&out);
+    assert_eq!(r["outcome"], "repo_pinned_planned");
+    let rp = &r["repo_pinned"];
+    assert_eq!(rp["branch"], "ab/upgrade-99.0.0");
+    assert_eq!(rp["base_branch"], "main");
+    assert_eq!(rp["tier"], 0);
+    assert_eq!(rp["tier_name"], "none");
+    assert_eq!(rp["cleaned_up"], true);
+    assert_eq!(rp["command"], "bun add --dev @defrex/autobuild@99.0.0");
+    assert_eq!(rp["next"][1], "bun add --dev @defrex/autobuild@99.0.0");
+    assert_eq!(
+        fs::read_to_string(rec.join("bun-args")).unwrap().trim(),
+        "add --dev @defrex/autobuild@99.0.0"
+    );
+    let wt = PathBuf::from(rp["worktree"].as_str().unwrap());
+    assert!(wt.starts_with(env.path("state")), "{}", wt.display());
+    assert!(!wt.exists(), "worktree removed");
+    let branches = support::fixture_git(&repo, &["branch", "--list", "ab/upgrade-*"]);
+    assert!(branches.trim().is_empty(), "{branches}");
+    let child = fs::read_to_string(rec.join("child-env")).unwrap();
+    for var in ["AB_REPO_ROOT=", "AB_NPM_WRAPPER=", "AB_NPM_WRAPPER_ANCHOR="] {
+        assert!(
+            !child.lines().any(|l| l.starts_with(var)),
+            "{var} leaked:\n{child}"
+        );
+    }
+    // The main checkout's package.json is untouched.
+    assert!(
+        fs::read_to_string(repo.join("package.json"))
+            .unwrap()
+            .contains("^2.2.0")
+    );
+}

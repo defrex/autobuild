@@ -775,6 +775,23 @@ fn run_doctor(cwd: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// `ab upgrade` (ADR 030 §1, runtime.md "Binary upgrade"): handled before `Service::from_env`,
+/// because global, Homebrew and standalone installs upgrade outside any repository. Exits `1`
+/// when a real (non-dry) run needs a manual upgrade, or on any error.
+fn run_upgrade(cwd: &Path, json: bool, opts: &autobuild::upgrade::UpgradeOptions) -> Result<()> {
+    let report = autobuild::upgrade::run_from_cli(cwd, opts)?;
+    if json {
+        print_json(&report)?;
+    } else {
+        print!("{}", autobuild::upgrade::render_text(&report));
+    }
+    std::io::stdout().flush()?;
+    if !report.ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 /// `ab skills install|uninstall (--user | --local)` (ADR 026 §2, setup §5): handled before
 /// `Service::from_env`, because `--user` works outside any repository and neither needs the Board.
 /// `--user` reads the surrounding repository's config only to decide whether Claude Code links
@@ -1379,6 +1396,21 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Doctor => return run_doctor(&cwd, cli.json),
+        Commands::Upgrade {
+            version,
+            dry_run,
+            no_restart,
+        } => {
+            return run_upgrade(
+                &cwd,
+                cli.json,
+                &autobuild::upgrade::UpgradeOptions {
+                    version,
+                    dry_run,
+                    no_restart,
+                },
+            );
+        }
         Commands::Skills {
             cmd: SkillsCmd::Install { user, force, .. } | SkillsCmd::Uninstall { user, force, .. },
         } => {
@@ -1534,6 +1566,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
     match command {
         Commands::Ui { .. } => unreachable!("Commands::Ui handled before Service::from_env"),
         Commands::Doctor => unreachable!("Commands::Doctor handled before Service::from_env"),
+        Commands::Upgrade { .. } => {
+            unreachable!("Commands::Upgrade handled before Service::from_env")
+        }
 
         Commands::Init { .. } => unreachable!("Commands::Init handled before Service::from_env"),
 
