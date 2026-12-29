@@ -72,7 +72,7 @@ fn location(root: &Path, hash: &str) -> Result<(std::path::PathBuf, String)> {
         "invalid role snapshot"
     );
     let file = format!("director-{hash}.json");
-    let rel = format!(".autobuild/{file}");
+    let rel = format!(".autobuild/artifacts/{file}");
     if root.join(".git").exists() && crate::git::is_ignored(root, &rel) != Some(true) {
         return Ok((crate::git::common_dir(root)?, file));
     }
@@ -82,6 +82,20 @@ fn snapshot(src: &ConfigSources, root: &Path) -> Result<String> {
     let bytes = serde_json::to_vec(&(src.primary_label, &src.base, &src.local))?;
     let hash = digest(&bytes);
     let (dir, key) = location(root, &hash)?;
+    if dir == root {
+        // Interactive sessions can precede the first supervisor admission.
+        let artifacts = config::artifacts_dir(root);
+        if !artifacts.try_exists()? {
+            match std::fs::create_dir(&artifacts) {
+                Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(err.into());
+                }
+                _ => {}
+            }
+            #[cfg(unix)]
+            std::fs::File::open(config::state_dir(root))?.sync_all()?;
+        }
+    }
     if let Some(current) = read(&dir, &key)? {
         ensure!(current == bytes, "role snapshot changed")
     } else {
