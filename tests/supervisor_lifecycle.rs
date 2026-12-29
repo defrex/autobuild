@@ -2371,6 +2371,11 @@ fn personal_checkout(root: &Path) {
     )
     .unwrap();
     run_git(root, &["add", "-A"]);
+    fs::write(
+        root.join(".agents/skills/ab-lead/SKILL.md"),
+        "conflicting local edits\n",
+    )
+    .unwrap();
     run_git(root, &["rm", "-q", "autobuild.toml"]);
     run_git(root, &["commit", "-q", "-m", "personal"]);
     fs::create_dir_all(root.join(".autobuild")).unwrap();
@@ -2407,15 +2412,20 @@ fn startup_posts_one_local_notice_for_a_personal_layout() {
 
     // Stale personal baseline: exactly one local notice.
     fs::write(
+        root.join(".autobuild/skills/ab-lead/SKILL.md"),
+        "old lead\n",
+    )
+    .unwrap();
+    fs::write(
         root.join(".autobuild/skills/.ab-pristine/ab-lead/SKILL.md"),
         "old lead\n",
     )
     .unwrap();
     let logs = startup_cycle(&root);
     assert!(
-        logs.iter().any(|l| l.starts_with(
-            "[ab up] personal skill upgrade pending (lead); run `ab skills upgrade`, then `ab skills upgrade --check`; posted #general notice #"
-        )),
+        logs.iter()
+            .any(|l| l
+                .starts_with("[ab up] personal skill upgrade (lead); posted #general notice #")),
         "{logs:?}"
     );
     let (bodies, wakes) = local_skill_upgrade_notices(&root);
@@ -2440,20 +2450,10 @@ fn startup_posts_one_local_notice_for_a_personal_layout() {
     assert!(b.list_builds(true).unwrap().is_empty());
     drop(b);
 
-    // Restart: deduped.
-    let logs = startup_cycle(&root);
-    assert!(
-        logs.iter()
-            .any(|l| l.starts_with("[ab up] personal skill upgrade pending")
-                && l.contains("already notified")),
-        "{logs:?}"
-    );
-    assert_eq!(local_skill_upgrade_notices(&root).0.len(), 1);
-
-    // `ab skills upgrade` makes the personal skills current: the row clears.
+    assert!(bodies[0].contains("Applied and checked"));
+    // Startup has already applied Tier 1. The next pass clears its scoped row.
     let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
-    let report = svc.skills_upgrade(&root).unwrap();
-    assert!(report.ok, "{report:#?}");
+    assert!(svc.skills_check(&root).unwrap().ok);
     let logs = startup_cycle(&root);
     assert!(
         logs.iter()
@@ -2587,6 +2587,11 @@ fn startup_posts_one_skill_upgrade_notice_and_dedupes_across_restarts() {
 
     // Stale lead baseline: exactly one notice and one `skill_upgrade` director wake.
     let lead_base = root.join(".agents/skills/.ab-pristine/ab-lead/SKILL.md");
+    fs::write(
+        root.join(".agents/skills/ab-lead/SKILL.md"),
+        "conflicting local edits\n",
+    )
+    .unwrap();
     fs::write(&lead_base, "old lead\n").unwrap();
     let logs = startup_cycle(&root);
     assert!(
@@ -2649,6 +2654,11 @@ fn startup_posts_one_skill_upgrade_notice_and_dedupes_across_restarts() {
     drop(b);
 
     // Stale again: a new notice.
+    fs::write(
+        root.join(".agents/skills/ab-lead/SKILL.md"),
+        "conflicting local edits\n",
+    )
+    .unwrap();
     fs::write(&lead_base, "old lead\n").unwrap();
     startup_cycle(&root);
     assert_eq!(skill_upgrade_notices(&root).0.len(), 2);

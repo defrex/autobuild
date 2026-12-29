@@ -44,6 +44,7 @@ fn snap(queue: Vec<Ticket>, builds: Vec<BuildHealth>, only_trigger: bool) -> Hea
         builds,
         only_trigger,
         restart: None,
+        upgrades: None,
     }
 }
 

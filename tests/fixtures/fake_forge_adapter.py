@@ -184,6 +184,7 @@ def find_pr(data, params):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--state-file", required=True)
+    ap.add_argument("--remote-repo")
     ap.add_argument("--trace-file")
     ap.add_argument("--events-file")
     ap.add_argument("--events-cursor-file")
@@ -353,7 +354,10 @@ def main():
                 result(rid, {"watching": False})
             elif method == "pr.get":
                 pr = store.with_state(lambda d: find_pr(d, params))
-                result(rid, {"pr": pr, "diagnostics": []})
+                response = {"pr": pr, "diagnostics": []}
+                if params.get("include_merge_status") and pr and "merge_status" in pr:
+                    response["merge_status"] = pr["merge_status"]
+                result(rid, response)
             elif method == "pr.create":
                 def do_create(data):
                     head, base = params.get("head"), params.get("base")
@@ -376,6 +380,10 @@ def main():
                         "merged": False,
                         "merge_commit_sha": None,
                     }
+                    if args.remote_repo:
+                        pr["head_sha"] = subprocess.check_output(
+                            ["git", "-C", args.remote_repo, "rev-parse", "refs/heads/" + head],
+                            text=True).strip()
                     data["prs"][str(number)] = pr
                     return {"number": number, "url": pr["url"], "head_sha": pr["head_sha"],
                             "state": pr["state"], "existing": False}

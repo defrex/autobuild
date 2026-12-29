@@ -151,9 +151,9 @@ pub fn personal_notice_body(
     format!(
         "{LOCAL_NOTICE_HEADLINE}: `ab` {version} ships default skills (fingerprint `{fingerprint}`) that differ from the baseline of your personal skills in `{dir}`.
 Affected skills: {roles}.
-Your skills keep loading unchanged until you upgrade them.
+Startup applied clean changes and preserved unresolved files.
 
-Upgrade them locally, from the main checkout or any build worktree:
+If anything remains unresolved, run these commands locally from the main checkout or any build worktree.
 1. `ab skills upgrade` (merges the new defaults; resolve any `conflicted` file and rerun it)
 2. `ab skills upgrade --check`
 

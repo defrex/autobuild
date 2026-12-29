@@ -212,6 +212,8 @@ pub struct WirePullRequest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrGetParams {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_merge_status: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -223,6 +225,8 @@ pub struct PrGetParams {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrGetResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_status: Option<MergeStatus>,
     pub pr: Option<WirePullRequest>,
     pub diagnostics: Vec<String>,
 }
@@ -483,6 +487,25 @@ impl ForgeEvent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeStatus {
+    pub head_sha: String,
+    pub ci: MergeCiStatus,
+    pub human_changes_requested: bool,
+    pub auto_merge_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeCiStatus {
+    None,
+    Pending,
+    Passed,
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,6 +607,7 @@ mod tests {
         round_trip_request(
             METHOD_PR_GET,
             &PrGetParams {
+                include_merge_status: false,
                 pr_number: Some(42),
                 pr_url: None,
                 branch: Some("ab/x".to_string()),
@@ -628,6 +652,7 @@ mod tests {
         round_trip_result(&WatchStartResult { watching: true });
         round_trip_result(&WatchSetTrackedResult { tracked_count: 3 });
         round_trip_result(&PrGetResult {
+            merge_status: None,
             pr: Some(sample_pr()),
             diagnostics: vec![],
         });

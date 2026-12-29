@@ -300,26 +300,56 @@ fn already_current_and_bad_version() {
 /// branch are removed, and the new `ab` never inherits the wrapper variables or `AB_REPO_ROOT`.
 #[test]
 fn repo_pinned_run_plans_in_a_worktree_and_scrubs_env() {
+    for mode in ["shared", "personal", "agent", "dirty"] {
+        pinned_case(mode)
+    }
+}
+
+fn pinned_case(mode: &str) {
     let env = Env::new();
     let repo = env.path("repo");
     pin_dev_dependency(&repo);
+    if mode == "personal" {
+        fs::create_dir_all(repo.join(".autobuild")).unwrap();
+        fs::rename(
+            repo.join("autobuild.toml"),
+            repo.join(".autobuild/autobuild.toml"),
+        )
+        .unwrap();
+        support::fixture_git(&repo, &["commit", "-qam", "personal"]);
+    }
+    if mode == "dirty" {
+        fs::write(repo.join("mine"), "keep").unwrap();
+    }
+    let db = repo.join(".autobuild/board.db");
+    if mode != "shared" {
+        let board = autobuild::board::Board::open_and_init(&db).unwrap();
+        board.conn().execute_batch("INSERT INTO leases(resource,holder,expires_at,acquired_at) VALUES('supervisor','live','9999-01-01T00:00:00Z','2026-01-01T00:00:00Z')").unwrap();
+    }
     let ab = env.install_copy("repo/node_modules/@defrex/autobuild-linux-x64/bin/ab");
     let rec = env.path("record");
     fs::create_dir_all(&rec).unwrap();
     let rec_s = rec.display();
-    let plan = r#"{"ok":true,"tier":0,"tier_name":"none","auto_merged_skills":[],"files":[]}"#;
+    let plan = r#"{"ok":true,"layout":"shared","fingerprint":"12345678901234567890123456789012","tier":0,"tier_name":"none","auto_merged_skills":[],"files":[]}"#;
+    let plan = match mode {
+        "personal" => r#"{"ok":true,"layout":"personal","tier":2,"tier_name":"agent","files":[]}"#,
+        "agent" => {
+            r#"{"ok":true,"layout":"shared","fingerprint":"12345678901234567890123456789012","tier":2,"tier_name":"agent","files":[]}"#
+        }
+        _ => plan,
+    };
     support::write_exec(
         &env.path("path/bun"),
         format!(
             r#"#!/bin/sh
-echo "$*" > "{rec_s}/bun-args"
+echo "$*" >> "{rec_s}/bun-args"
 printf '%s' '{{"devDependencies":{{"@defrex/autobuild":"^99.0.0"}}}}' > package.json
 mkdir -p node_modules/.bin
 cat > node_modules/.bin/ab <<'EOS'
 #!/bin/sh
 case "$1" in
   --version) echo "ab 99.0.0" ;;
-  skills) env > "{rec_s}/child-env"; echo '{plan}' ;;
+  skills) echo "$*" >> "{rec_s}/calls"; env > "{rec_s}/child-env"; echo '{plan}' ;;
 esac
 EOS
 chmod +x node_modules/.bin/ab
@@ -331,28 +361,76 @@ chmod +x node_modules/.bin/ab
     npm_env(&mut cmd, &repo, &env.path("no-such-node"));
     cmd.env("AB_REPO_ROOT", &canonical);
     let out = cmd
-        .args(["--json", "upgrade", "--version", "99.0.0"])
+        .args(["--json", "upgrade", "--version", "99.0.0", "--no-restart"])
         .output()
         .unwrap();
     assert_eq!(
         out.status.code(),
-        Some(0),
+        Some(i32::from(matches!(mode, "agent" | "dirty"))),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     let r = json(&out);
-    assert_eq!(r["outcome"], "repo_pinned_planned");
+    if mode == "shared" {
+        assert!(!db.exists());
+        assert!(r["warnings"].to_string().contains("No Board"));
+    } else {
+        let b = autobuild::board::Board::open(&db).unwrap();
+        assert!(b.owns_supervisor_lease("live").unwrap());
+        assert_eq!(
+            b.read_messages(Some("intake"), None, None, 50)
+                .unwrap()
+                .len(),
+            usize::from(mode == "agent")
+        );
+    }
+    if matches!(mode, "agent" | "dirty") {
+        assert_eq!(
+            r["outcome"],
+            if mode == "agent" {
+                "escalate_tier2"
+            } else {
+                "branch_ready"
+            },
+            "{r}"
+        );
+        assert!(
+            fs::read_to_string(repo.join("package.json"))
+                .unwrap()
+                .contains("^2.2.0")
+        );
+        assert_eq!(r["repo_pinned"]["cleaned_up"], true);
+        return;
+    }
+    assert_eq!(r["outcome"], "upgraded", "{r}");
+    assert_eq!(
+        fs::read_to_string(rec.join("calls"))
+            .unwrap()
+            .contains("--check"),
+        mode == "shared"
+    );
+    assert_eq!(
+        support::fixture_git(&repo, &["diff", "--name-only", "HEAD^", "HEAD"]).trim(),
+        "package.json"
+    );
     let rp = &r["repo_pinned"];
     assert_eq!(rp["branch"], "ab/upgrade-99.0.0");
     assert_eq!(rp["base_branch"], "main");
-    assert_eq!(rp["tier"], 0);
-    assert_eq!(rp["tier_name"], "none");
+    assert_eq!(rp["tier"], if mode == "shared" { 0 } else { 2 });
+    assert_eq!(
+        rp["tier_name"],
+        if mode == "shared" { "none" } else { "agent" }
+    );
     assert_eq!(rp["cleaned_up"], true);
     assert_eq!(rp["command"], "bun add --dev @defrex/autobuild@99.0.0");
-    assert_eq!(rp["next"][1], "bun add --dev @defrex/autobuild@99.0.0");
+    assert_eq!(rp["next"], serde_json::json!([]));
+    assert_eq!(
+        r["mechanical"]["head_sha"],
+        support::fixture_git(&repo, &["rev-parse", "HEAD"]).trim()
+    );
     assert_eq!(
         fs::read_to_string(rec.join("bun-args")).unwrap().trim(),
-        "add --dev @defrex/autobuild@99.0.0"
+        "add --dev @defrex/autobuild@99.0.0\ninstall"
     );
     let wt = PathBuf::from(rp["worktree"].as_str().unwrap());
     assert!(wt.starts_with(env.path("state")), "{}", wt.display());
@@ -366,10 +444,10 @@ chmod +x node_modules/.bin/ab
             "{var} leaked:\n{child}"
         );
     }
-    // The main checkout's package.json is untouched.
+    // The verified commit reached the main checkout.
     assert!(
         fs::read_to_string(repo.join("package.json"))
             .unwrap()
-            .contains("^2.2.0")
+            .contains("^99.0.0")
     );
 }

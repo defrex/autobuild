@@ -95,6 +95,7 @@ pub struct HealthCheckSnapshot {
     pub only_trigger: bool,
     /// A newer `ab` on disk or a pending restart (ADR 021 §4).
     pub restart: Option<RestartLine>,
+    pub upgrades: Option<String>,
 }
 
 /// Reads the health-check snapshot for a Director turn that claimed `claimed` wakes.
@@ -127,6 +128,9 @@ pub fn build_health_check_snapshot(
         builds,
         only_trigger: claimed.iter().all(|w| w.reason == HEALTH_CHECK_REASON),
         restart: RestartLine::from_board(board),
+        upgrades: crate::runner::format_mechanical_upgrades(
+            &board.list_open_mechanical_upgrade_prs()?,
+        ),
     })
 }
 
@@ -211,6 +215,10 @@ pub fn format_health_check_section(snap: &HealthCheckSnapshot, now: DateTime<Utc
         "Capacity: {} non-terminal builds / {} (max_concurrent_turns) — room for {room}\n",
         snap.capacity_used, snap.capacity_total
     ));
+    if let Some(text) = &snap.upgrades {
+        out.push_str(text);
+        out.push('\n');
+    }
     if let Some(line) = &snap.restart {
         out.push_str(&line.render());
         out.push('\n');

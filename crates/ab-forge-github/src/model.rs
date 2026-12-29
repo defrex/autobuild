@@ -21,6 +21,7 @@ fn nested(v: &Value, a: &str, b: &str) -> Option<String> {
 /// A REST pull request plus the raw fields events and merges need.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PullInfo {
+    pub auto_merge_enabled: bool,
     pub wire: WirePullRequest,
     pub node_id: Option<String>,
     pub merged_by: Option<String>,
@@ -68,6 +69,7 @@ pub fn pull_from_json(v: &Value) -> Result<PullInfo, String> {
         updated_at: s(v, "updated_at"),
     };
     Ok(PullInfo {
+        auto_merge_enabled: !v["auto_merge"].is_null(),
         wire,
         node_id: s(v, "node_id"),
         merged_by: nested(v, "merged_by", "login"),

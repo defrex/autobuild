@@ -2582,6 +2582,24 @@ pub fn custom_specialists_section(config: &crate::config::Config) -> String {
     section
 }
 
+pub fn format_mechanical_upgrades(
+    rows: &[crate::board::mechanical_upgrade::MechanicalUpgradePr],
+) -> Option<String> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut text = String::from("## Mechanical upgrade PRs");
+    for p in rows {
+        text.push_str(&format!(
+            "\n- {} {} {}",
+            p.version,
+            p.branch,
+            crate::forge::ForgeText(p.pr_url.as_deref().unwrap_or(""))
+        ));
+    }
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

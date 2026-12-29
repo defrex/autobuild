@@ -144,6 +144,8 @@ pub struct PromotionResult {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_upgrade_prs: Vec<crate::board::mechanical_upgrade::MechanicalUpgradePr>,
     pub custom_roles: Vec<serde_json::Value>,
     pub schedules: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -1110,6 +1112,7 @@ impl Service {
         } = board.live_restart_rows()?;
 
         Ok(StatusResponse {
+            mechanical_upgrade_prs: board.list_open_mechanical_upgrade_prs()?,
             custom_roles: self.role_list()?,
             schedules: self.schedule_list()?,
             custom_channels: self.config.channels.clone(),
@@ -4464,6 +4467,7 @@ impl Service {
                 bail!("no forge configured; pass `--force` to finalize manually");
             }
             let params = ab_forge_protocol::PrGetParams {
+                include_merge_status: false,
                 pr_number: build.pr_number.and_then(|n| u64::try_from(n).ok()),
                 pr_url: build.pr_url.clone(),
                 branch: Some(build.branch.clone()),

@@ -7,6 +7,7 @@ pub mod forge;
 pub mod health;
 pub mod hooks;
 pub mod lifecycle;
+pub mod mechanical_upgrade;
 pub mod overrides;
 pub mod queries;
 pub mod restart;
@@ -1008,6 +1009,7 @@ impl Board {
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'forge_events_seen')
                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'build_finalizations')
                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_upgrade_notices')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mechanical_upgrade_prs')
                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'board_settings')",
             [],
             |r| r.get(0),

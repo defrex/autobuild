@@ -1,18 +1,17 @@
-//! Skill-upgrade detection in `ab up` (ADR 017 §4.1, `docs/design/runtime.md` §4).
-//!
-//! At startup (after the finalizer pass, so an upgrade build that just landed is not reported
-//! as still pending) the Supervisor compares the embedded default skills with the pristine
-//! baseline of the pinned layout's skill tree. If they differ it posts one notice per embedded
-//! distribution fingerprint and scope:
-//!
-//! - shared: a self-contained `#intake` notice that wakes the Director to file the upgrade ticket;
-//! - personal (ADR 023, #1667): a short `#general` notice naming `ab skills upgrade` and
-//!   `--check`, which wakes no one and leads to no ticket, build, commit or PR.
-//!
-//! There is no binary hot-reload path today; a replaced `ab` binary needs an `ab up` restart.
-//! Any future binary-reload path should call [`notify_skill_upgrade_if_pending`] too.
+//! Tiered skill upgrades after the startup finalizer pass (ADR 030 §3).
+//! Personal upgrades stay local. Only shared agent work goes to intake.
 
-use anyhow::Result;
+use crate::{
+    board::mechanical_upgrade::MechanicalUpgradePr as Pr, skill_upgrade as skills, upgrade::landing,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use crate::board::Board;
 use crate::board::forge::Guarded;
@@ -24,14 +23,20 @@ use crate::skills::{SkillDistribution, SkillTree};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoticeOutcome {
+    Busy,
+    Mechanical(String),
     /// The baseline matches the embedded defaults; `cleared` stale dedupe rows were removed.
-    Current { cleared: usize },
+    Current {
+        cleared: usize,
+    },
     Posted {
         message_id: i64,
         roles: Vec<RoleDrift>,
     },
     /// A notice for this embedded distribution was already posted.
-    AlreadyNotified { roles: Vec<RoleDrift> },
+    AlreadyNotified {
+        roles: Vec<RoleDrift>,
+    },
     /// We no longer own the supervisor lease; nothing was written or cleared.
     Fenced,
     /// Detection or the Board write failed; nothing was written or cleared.
@@ -58,6 +63,8 @@ impl NoticeOutcome {
     /// cleared).
     pub fn log_line(&self) -> Option<String> {
         match self {
+            Self::Busy => Some("[ab up] skill upgrade deferred while lock busy".into()),
+            Self::Mechanical(s) => Some(format!("[ab up] mechanical skill upgrade {s}")),
             Self::Current { cleared: 0 } => None,
             Self::Current { cleared } => Some(format!(
                 "[ab up] skills match the embedded defaults; cleared {cleared} skill upgrade notice record(s)"
@@ -82,6 +89,8 @@ impl NoticeOutcome {
     /// cleared).
     pub fn personal_log_line(&self) -> Option<String> {
         match self {
+            Self::Busy => Some("[ab up] skill upgrade deferred while lock busy".into()),
+            Self::Mechanical(s) => Some(format!("[ab up] mechanical skill upgrade {s}")),
             Self::Current { cleared: 0 } => None,
             Self::Current { cleared } => Some(format!(
                 "[ab up] personal skills match the embedded defaults; cleared {cleared} personal skill upgrade notice record(s)"
@@ -90,7 +99,7 @@ impl NoticeOutcome {
                 message_id,
                 roles: r,
             } => Some(format!(
-                "[ab up] personal skill upgrade pending ({}); run `ab skills upgrade`, then `ab skills upgrade --check`; posted #general notice #{message_id}",
+                "[ab up] personal skill upgrade ({}); posted #general notice #{message_id}",
                 join_roles(r)
             )),
             Self::AlreadyNotified { roles: r } => Some(format!(
@@ -126,13 +135,249 @@ pub(crate) fn notify_skill_upgrade_if_pending(
     layout: &Layout,
     dist: &SkillDistribution,
     version: &str,
+    stop: Arc<AtomicBool>,
 ) -> ScopedNotice {
     let tree = layout.skill_tree();
-    let detection = pending_upgrade(&tree, dist);
+    let scope = NoticeScope::of(tree.kind());
+    let root = tree.root();
+    let detect = || -> Result<NoticeOutcome> {
+        let Some(lock) = landing::lock(root, Duration::ZERO)? else {
+            return Ok(NoticeOutcome::Busy);
+        };
+        if !board.upgrade_guard(Some(holder), None)? || stop.load(Ordering::SeqCst) {
+            return Ok(NoticeOutcome::Fenced);
+        }
+        let roles = pending_upgrade(&tree, dist)?;
+        if roles.is_empty()
+            && !dist.skills().any(|s| {
+                tree.live_dir().join(s).exists() || root.join(tree.pristine_rel()).join(s).exists()
+            })
+        {
+            return Ok(NoticeOutcome::Current { cleared: 0 });
+        }
+        let plan = skills::plan(&tree, dist, root)?;
+        if plan.tier == 0 {
+            return Ok(apply_detection(
+                board,
+                holder,
+                &tree,
+                dist,
+                version,
+                Ok(vec![]),
+            ));
+        }
+        if board
+            .skill_upgrade_notice_fingerprints(scope)?
+            .contains(&scope.key(&plan.fingerprint))
+            || (scope == NoticeScope::Shared
+                && board
+                    .pending_upgrades()?
+                    .iter()
+                    .any(|p| p.fingerprint == plan.fingerprint))
+        {
+            return Ok(NoticeOutcome::AlreadyNotified { roles });
+        }
+        if scope == NoticeScope::Personal {
+            if !board.upgrade_guard(Some(holder), None)? {
+                return Ok(NoticeOutcome::Fenced);
+            }
+            let applied = skills::upgrade(&tree, dist, root)?;
+            let mut notes = applied.warnings;
+            if !plan.auto_merged_skills.is_empty() {
+                notes.push(format!(
+                    "Auto-merged skills: {}",
+                    plan.auto_merged_skills.join(", ")
+                ))
+            }
+            for f in &plan.files {
+                if matches!(
+                    f.outcome,
+                    skills::Outcome::Blocked
+                        | skills::Outcome::Released
+                        | skills::Outcome::Conflicted
+                ) || f.customization_only == Some(false)
+                {
+                    notes.push(format!("{}/{} ({})", f.skill, f.file, f.outcome.as_str()))
+                }
+            }
+            if plan.tier == 1 {
+                match skills::check(&tree, dist, Some(root)) {
+                    Ok(c) if applied.ok && c.ok && c.violations.is_empty() => {
+                        notes.push("Applied and checked personal skills.".into())
+                    }
+                    result => notes.push(format!("Personal upgrade needs attention: {result:?}")),
+                }
+            }
+            if !board.upgrade_guard(Some(holder), None)? || stop.load(Ordering::SeqCst) {
+                return Ok(NoticeOutcome::Fenced);
+            }
+            if let Some(home) = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .filter(|h| h.is_absolute())
+                && let Err(e) = refresh(&home)
+            {
+                notes.push(e.to_string());
+            }
+            let body = format!(
+                "{}\n{}",
+                personal_notice_body(version, &plan.fingerprint, &roles, &tree.live_dir()),
+                notes.join("\n")
+            );
+            return Ok(
+                match board.post_skill_upgrade_notice_once(
+                    Some(holder),
+                    scope,
+                    &plan.fingerprint,
+                    version,
+                    &body,
+                )? {
+                    Guarded::Done(Some(m)) => NoticeOutcome::Posted {
+                        message_id: m.id,
+                        roles,
+                    },
+                    Guarded::Done(None) => NoticeOutcome::AlreadyNotified { roles },
+                    Guarded::Fenced => NoticeOutcome::Fenced,
+                },
+            );
+        }
+        if plan.tier == 2 {
+            return Ok(apply_detection(
+                board,
+                holder,
+                &tree,
+                dist,
+                version,
+                Ok(roles),
+            ));
+        }
+        let config = layout.load()?;
+        let mut ctx = landing::Landing {
+            root,
+            config: &config,
+            board: Some(board),
+            holder: Some(holder),
+            stop,
+            lock: &lock,
+        };
+        let mut p = Pr {
+            branch: format!("ab/upgrade-skills-{version}"),
+            version: version.into(),
+            fingerprint: plan.fingerprint,
+            kind: "skills_only".into(),
+            status: "opening".into(),
+            target_branch: config.base_branch.clone(),
+            ..Default::default()
+        };
+        let result = shared(&mut ctx, &mut p, dist);
+        match result {
+            Ok(outcome) => Ok(NoticeOutcome::Mechanical(outcome.as_str().into())),
+            Err(e) if p.id == 0 => {
+                ctx.guard()?;
+                let body = format!(
+                    "{}\nMechanical landing failed on {}: {}",
+                    skill_upgrade_notice_body(version, &p.fingerprint, &roles),
+                    p.branch,
+                    crate::forge::ForgeText(&format!("{e:#}"))
+                );
+                match board.post_skill_upgrade_notice_once(
+                    Some(holder),
+                    scope,
+                    &p.fingerprint,
+                    version,
+                    &body,
+                )? {
+                    Guarded::Done(Some(m)) => Ok(NoticeOutcome::Posted {
+                        message_id: m.id,
+                        roles,
+                    }),
+                    Guarded::Done(None) => Ok(NoticeOutcome::AlreadyNotified { roles }),
+                    Guarded::Fenced => Ok(NoticeOutcome::Fenced),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
     ScopedNotice {
-        scope: NoticeScope::of(tree.kind()),
-        outcome: apply_detection(board, holder, &tree, dist, version, detection),
+        scope,
+        outcome: detect().unwrap_or_else(|e| NoticeOutcome::Fault(format!("{e:#}"))),
     }
+}
+
+fn refresh(home: &std::path::Path) -> Result<()> {
+    use crate::external_skills::user;
+    if !user::is_installed(home) {
+        return Ok(());
+    }
+    let all = SkillDistribution::non_role();
+    let mut files = vec![];
+    for s in all.skills() {
+        if home.join(".agents/skills").join(s).exists() {
+            for (rel, data) in all.files(s).unwrap() {
+                files.push((s, rel.as_str(), data.as_slice()));
+            }
+        }
+    }
+    if !files.is_empty() {
+        let report = user::install(
+            home,
+            &SkillDistribution::from_files(files),
+            home.join(".claude").is_dir(),
+            false,
+        )?;
+        ensure!(
+            report.ok,
+            "Some user-level edits were preserved. Review ab skills install --user."
+        );
+    }
+    Ok(())
+}
+
+fn shared(
+    ctx: &mut landing::Landing<'_>,
+    p: &mut Pr,
+    dist: &SkillDistribution,
+) -> Result<crate::upgrade::Outcome> {
+    let root = ctx.root;
+    let dir = crate::config::isolated_worktrees_root(root, &crate::config::state_home()?)
+        .join(format!("_upgrade-skills-{}", p.version));
+    std::fs::create_dir_all(dir.parent().unwrap())?;
+    ensure!(!dir.exists(), "existing upgrade worktree");
+    let path = dir.to_str().context("invalid worktree path")?;
+    p.base_sha = ctx.git(
+        root,
+        &["rev-parse", &format!("refs/heads/{}", p.target_branch)],
+    )?;
+    ctx.git(
+        root,
+        &["worktree", "add", "-b", &p.branch, path, &p.base_sha],
+    )?;
+    let result = (|| {
+        ctx.guard()?;
+        let tree = SkillTree::shared(&dir);
+        let plan = skills::plan(&tree, dist, root)?;
+        ensure!(
+            plan.tier == 1 && plan.fingerprint == p.fingerprint,
+            "base skills differ from mechanical plan"
+        );
+        ctx.guard()?;
+        let applied = skills::upgrade(&tree, dist, root)?;
+        ensure!(applied.ok, "skill apply failed");
+        ctx.guard()?;
+        if applied.wrote_live() && crate::skills::should_sync_claude_skills(&dir, Some(ctx.config))
+        {
+            crate::skills::sync_claude_skills(&dir, false)?;
+        }
+        let check = skills::check(&tree, dist, Some(root))?;
+        ensure!(
+            check.ok && check.violations.is_empty(),
+            "skill check failed"
+        );
+        p.auto_merged_skills = plan.auto_merged_skills.clone();
+        ctx.commit(p, &dir, &serde_json::to_value(plan)?)
+    })();
+    ctx.git(root, &["worktree", "remove", "--force", path])?;
+    result?;
+    ctx.land(p)
 }
 
 /// The mutation half of [`notify_skill_upgrade_if_pending`] (split for takeover tests).
@@ -240,6 +485,11 @@ mod tests {
             .join(tree.pristine_rel())
             .join("ab-lead/SKILL.md");
         fs::write(path, "old lead\n").unwrap();
+        if tree.kind() == LayoutKind::Shared {
+            fs::write(tree.live_dir().join("ab-lead/SKILL.md"), "local lead\n").unwrap();
+        } else {
+            fs::write(tree.live_dir().join("ab-lead/SKILL.md"), "old lead\n").unwrap();
+        }
     }
 
     fn notify_in(
@@ -248,7 +498,7 @@ mod tests {
         kind: LayoutKind,
         d: &SkillDistribution,
     ) -> ScopedNotice {
-        notify_skill_upgrade_if_pending(board, ME, &layout(root, kind), d, "9.9.9")
+        notify_skill_upgrade_if_pending(board, ME, &layout(root, kind), d, "9.9.9", Arc::default())
     }
 
     fn notify(board: &mut Board, root: &Path, d: &SkillDistribution) -> NoticeOutcome {
@@ -371,7 +621,7 @@ mod tests {
         assert_eq!(intake_count(&board), 0);
         let line = posted.log_line().unwrap();
         assert!(
-            line.starts_with("[ab up] personal skill upgrade pending (lead); run `ab skills upgrade`, then `ab skills upgrade --check`; posted #general notice #"),
+            line.starts_with("[ab up] personal skill upgrade (lead); posted #general notice #"),
             "{line}"
         );
         assert_eq!(
@@ -387,17 +637,10 @@ mod tests {
                 .is_empty()
         );
 
-        // Dedupe.
-        let again = notify_personal(&mut board, root, &d1);
-        assert!(
-            matches!(again.outcome, NoticeOutcome::AlreadyNotified { .. }),
-            "{again:?}"
-        );
-        assert!(again.log_line().unwrap().contains("already notified"));
+        assert!(skills::check(&tree, &d1, Some(root)).unwrap().ok);
+        assert!(msg.body.contains("Applied and checked"));
+        // Current on restart, no further post.
         assert_eq!(channel_count(&board, "general"), 1);
-
-        // Current: personal rows are cleared.
-        install_skills(&tree, &d1, true).unwrap();
         let cleared = notify_personal(&mut board, root, &d1);
         assert_eq!(cleared.outcome, NoticeOutcome::Current { cleared: 1 });
         assert!(
@@ -566,6 +809,350 @@ mod tests {
                 1
             );
             assert_eq!(channel_count(&board, channel), 1);
+        }
+    }
+
+    #[test]
+    fn personal_conflict_keeps_original_and_applies_sibling_once() {
+        let (tmp, mut board) = setup();
+        let root = tmp.path();
+        let tree = SkillTree::personal(root);
+        install_skills(&tree, &dist("base\n"), false).unwrap();
+        let lead = tree.live_dir().join("ab-lead/SKILL.md");
+        fs::write(&lead, "local\n").unwrap();
+        let next = SkillDistribution::from_files([
+            ("ab-lead", "SKILL.md", "incoming\n"),
+            ("ab-tester", "SKILL.md", "new tester\n"),
+        ]);
+        let first = notify_personal(&mut board, root, &next);
+        assert!(
+            matches!(first.outcome, NoticeOutcome::Posted { .. }),
+            "{first:?}"
+        );
+        assert_eq!(fs::read_to_string(lead).unwrap(), "local\n");
+        assert_eq!(
+            fs::read_to_string(tree.live_dir().join("ab-tester/SKILL.md")).unwrap(),
+            "new tester\n"
+        );
+        assert!(skills::unresolved_evidence(root, LayoutKind::Personal).unwrap());
+        assert!(matches!(
+            notify_personal(&mut board, root, &next).outcome,
+            NoticeOutcome::AlreadyNotified { .. }
+        ));
+        let msgs = board
+            .read_messages(Some("general"), None, None, 100)
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].body.contains("ab-lead/SKILL.md (conflicted)"));
+        assert_eq!(director_wakes(&board), 0);
+        assert_eq!(intake_count(&board), 0);
+    }
+
+    #[test]
+    fn user_refresh_respects_partial_install_and_edits() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        refresh(home).unwrap();
+        assert!(!home.join(".agents").exists());
+        let all = SkillDistribution::non_role();
+        let mut names = all.skills();
+        let first = names.next().unwrap();
+        let absent = names.next().unwrap();
+        let old = SkillDistribution::from_files([(first, "SKILL.md", "old")]);
+        crate::external_skills::user::install(home, &old, false, false).unwrap();
+        refresh(home).unwrap();
+        let live = home.join(".agents/skills");
+        let path = live.join(first).join("SKILL.md");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            all.file(first, "SKILL.md").unwrap()
+        );
+        assert!(!live.join(absent).exists());
+        fs::write(&path, "local").unwrap();
+        let _ = refresh(home);
+        assert_eq!(fs::read_to_string(path).unwrap(), "local");
+    }
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn repo(root: &Path, forge: &str) {
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        fs::write(root.join(".gitignore"), "board.db*\n.autobuild/\n").unwrap();
+        fs::write(
+            root.join("autobuild.toml"),
+            format!("base_branch='main'\n{forge}"),
+        )
+        .unwrap();
+        install_skills(&SkillTree::shared(root), &dist("old\n"), false).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+    }
+
+    #[test]
+    fn local_landing_guards_checkout_and_retries_after_busy_lock() {
+        for dirty in [
+            "clean",
+            "untracked",
+            "staged",
+            "changed",
+            "operation",
+            "other",
+        ] {
+            let (tmp, mut board) = setup();
+            let root = tmp.path();
+            repo(root, "");
+            match dirty {
+                "untracked" => fs::write(root.join("mine"), "mine").unwrap(),
+                "staged" => {
+                    fs::write(root.join("mine"), "mine").unwrap();
+                    git(root, &["add", "mine"]);
+                }
+                "changed" => fs::write(root.join(".gitignore"), "edited").unwrap(),
+                "operation" => fs::write(
+                    root.join(".git/MERGE_HEAD"),
+                    git(root, &["rev-parse", "HEAD"]),
+                )
+                .unwrap(),
+                "other" => {
+                    git(root, &["switch", "-c", "other"]);
+                }
+                _ => {}
+            }
+            let next = dist("new\n");
+            let lock = landing::lock(root, Duration::ZERO).unwrap().unwrap();
+            assert_eq!(notify(&mut board, root, &next), NoticeOutcome::Busy);
+            drop(lock);
+            let result = notify(&mut board, root, &next);
+            let clean = dirty == "clean";
+            assert_eq!(
+                result,
+                NoticeOutcome::Mechanical(
+                    if clean { "upgraded" } else { "branch_ready" }.to_owned()
+                ),
+                "{dirty}: {:?}",
+                board.read_messages(Some("intake"), None, None, 100)
+            );
+            assert_eq!(
+                git(root, &["show", "HEAD:.agents/skills/ab-lead/SKILL.md"]),
+                if clean { "new" } else { "old" }
+            );
+            assert_eq!(
+                git(
+                    root,
+                    &[
+                        "show",
+                        "ab/upgrade-skills-9.9.9:.agents/skills/ab-lead/SKILL.md"
+                    ]
+                ),
+                "new"
+            );
+            assert_eq!(channel_count(&board, "general"), usize::from(!clean));
+            assert_eq!(git(root, &["worktree", "list"]).lines().count(), 1);
+        }
+    }
+
+    #[test]
+    fn mechanical_pr_lifecycle_without_builds() {
+        for mode in [
+            "green",
+            "human",
+            "ci",
+            "review",
+            "conflict",
+            "auto",
+            "unsupported",
+            "closed",
+            "drift",
+            "legacy",
+        ] {
+            let (tmp, mut board) = setup();
+            let root = tmp.path();
+            let remote = TempDir::new().unwrap();
+            git(remote.path(), &["init", "--bare", "-q"]);
+            let state = remote.path().join("state.json");
+            let trace = remote.path().join("trace");
+            let mut cmd = vec![
+                "python3",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/fake_forge_adapter.py"
+                ),
+                "--remote-repo",
+                remote.path().to_str().unwrap(),
+                "--state-file",
+                state.to_str().unwrap(),
+                "--trace-file",
+                trace.to_str().unwrap(),
+            ];
+            match mode {
+                "conflict" => cmd.extend(["--merge-mode", "not_mergeable"]),
+                "auto" => cmd.extend(["--merge-mode", "queued"]),
+                "unsupported" => cmd.extend(["--disable-caps", "create_pr"]),
+                _ => {}
+            }
+            let policy = if mode == "human" { "human" } else { "director" };
+            let provider = if mode == "auto" { "github" } else { "command" };
+            repo(
+                root,
+                &format!(
+                    "[forge]\nprovider='{provider}'\nmerge_policy='{policy}'\ncommand={cmd:?}\n[forge.github]\nrepo='o/r'\nauto_merge=true\n"
+                ),
+            );
+            git(
+                root,
+                &["remote", "add", "origin", remote.path().to_str().unwrap()],
+            );
+            let next = dist("incoming\n");
+            if mode == "green" {
+                board.conn().execute_batch("CREATE TRIGGER fail_bind BEFORE UPDATE ON mechanical_upgrade_prs BEGIN SELECT RAISE(ABORT,'bind interrupted'); END;").unwrap();
+            }
+            let result = notify(&mut board, root, &next);
+            if mode == "unsupported" {
+                assert_eq!(intake_count(&board), 1);
+                assert_eq!(director_wakes(&board), 1);
+                continue;
+            }
+            if mode == "green" {
+                assert!(matches!(result, NoticeOutcome::Fault(_)));
+                board
+                    .conn()
+                    .execute_batch("DROP TRIGGER fail_bind")
+                    .unwrap();
+                let mut reservation = board.pending_upgrades().unwrap().pop().unwrap();
+                assert_eq!(reservation.status, "opening");
+                let config = layout(root, LayoutKind::Shared).load().unwrap();
+                let lock = landing::lock(root, Duration::ZERO).unwrap().unwrap();
+                set_supervisor(&board, "successor");
+                let recover = |b: &mut Board, holder: &str, p: &mut Pr| {
+                    landing::Landing {
+                        root,
+                        board: Some(b),
+                        config: &config,
+                        holder: Some(holder),
+                        stop: Arc::default(),
+                        lock: &lock,
+                    }
+                    .poll(p)
+                };
+                assert!(recover(&mut board, ME, &mut reservation).is_err());
+                assert!(board.list_open_mechanical_upgrade_prs().unwrap().is_empty());
+                recover(&mut board, "successor", &mut reservation).unwrap();
+                set_supervisor(&board, ME);
+            } else {
+                assert_eq!(
+                    result,
+                    NoticeOutcome::Mechanical("pr_open".into()),
+                    "{mode} {:?}",
+                    board.read_messages(Some("intake"), None, None, 100)
+                );
+            }
+            assert!(
+                board.list_builds(true).unwrap().is_empty()
+                    && board.list_tickets(None).unwrap().is_empty()
+            );
+            let mut row = board
+                .list_open_mechanical_upgrade_prs()
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(
+                row.head_sha,
+                git(remote.path(), &["rev-parse", &row.branch])
+            );
+            assert!(matches!(
+                notify(&mut board, root, &next),
+                NoticeOutcome::AlreadyNotified { .. }
+            ));
+            let lock = landing::lock(root, Duration::ZERO).unwrap().unwrap();
+            let config = layout(root, LayoutKind::Shared).load().unwrap();
+            let poll = |b: &mut Board, p: &mut Pr| {
+                landing::Landing {
+                    root,
+                    board: Some(b),
+                    config: &config,
+                    holder: Some(ME),
+                    stop: Arc::default(),
+                    lock: &lock,
+                }
+                .poll(p)
+                .unwrap()
+            };
+            let mut data: serde_json::Value =
+                serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+            let pr = &mut data["prs"]["1"];
+            if mode != "legacy" {
+                pr["merge_status"] = serde_json::json!({"head_sha":row.head_sha,"ci":match mode{"ci"=>"failed","auto"=>"pending",_=>"passed"},"human_changes_requested":mode=="review"});
+            }
+            if mode == "closed" {
+                pr["state"] = "closed".into();
+            }
+            if mode == "drift" {
+                pr["head_sha"] = "other".into();
+            }
+            fs::write(&state, data.to_string()).unwrap();
+            set_supervisor(&board, "other");
+            assert!(!board.upgrade_guard(Some(ME), None).unwrap());
+            set_supervisor(&board, ME);
+            if mode == "green" {
+                board
+                    .create_build(
+                        "sibling",
+                        None,
+                        "main",
+                        "ab/sibling",
+                        "/tmp/sibling",
+                        None,
+                        10,
+                    )
+                    .unwrap();
+                board
+                    .conn()
+                    .execute_batch("UPDATE builds SET status='ready_to_merge'")
+                    .unwrap();
+                poll(&mut board, &mut row);
+                assert_eq!(row.status, "open");
+                board
+                    .conn()
+                    .execute_batch("UPDATE builds SET status='merged'")
+                    .unwrap();
+            }
+            poll(&mut board, &mut row);
+            if matches!(mode, "human" | "legacy" | "auto") {
+                poll(&mut board, &mut row);
+                assert_eq!(row.status, "open");
+                if mode != "auto" {
+                    assert_eq!(director_wakes(&board), 1);
+                }
+                data["prs"]["1"]["merged"] = true.into();
+                data["prs"]["1"]["head_sha"] = "changed".into();
+                fs::write(&state, data.to_string()).unwrap();
+                poll(&mut board, &mut row);
+            }
+            let escalated = matches!(mode, "ci" | "review" | "conflict" | "closed" | "drift");
+            assert_eq!(
+                row.status,
+                if escalated { "escalated" } else { "merged" },
+                "{mode}"
+            );
+            assert_eq!(intake_count(&board), usize::from(escalated));
+            assert!(board.pending_upgrades().unwrap().is_empty());
+            let trace = fs::read_to_string(trace).unwrap();
+            assert_eq!(trace.matches("\"pr.create\"").count(), 1);
+            assert_eq!(
+                trace.matches("\"pr.merge\"").count(),
+                usize::from(matches!(mode, "green" | "conflict" | "auto")),
+                "{trace}"
+            );
         }
     }
 }
