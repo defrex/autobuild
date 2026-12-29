@@ -225,7 +225,7 @@ fn trim_trailing_ws(line: &[u8]) -> &[u8] {
     &line[..end]
 }
 
-fn is_heading(line: &[u8]) -> bool {
+pub(super) fn is_heading(line: &[u8]) -> bool {
     trim_trailing_ws(line) == CUSTOMIZATIONS_HEADING.as_bytes()
 }
 

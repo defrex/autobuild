@@ -590,7 +590,7 @@ The repository declares deterministic verification command(s) in `autobuild.toml
 
 ### Skill Upgrades (`ab skills upgrade`)
 
-Specified by [ADR 017](../decisions/017-skill-upgrades.md). `ab skills upgrade` merges the embedded default skills into the vendored ones. `ab skills upgrade --check` validates the result. Artifacts and retained merge evidence always go under the **main** checkout's `.autobuild/` (reserved local state, ADR 014). The command never invokes an agent and never touches the Board; only `ab up` detection (below) writes Board state for skill upgrades.
+Specified by [ADR 017](../decisions/017-skill-upgrades.md). `ab skills upgrade` merges the embedded default skills into the vendored ones. `ab skills upgrade --check` validates the result. `ab skills upgrade --plan` classifies a pending upgrade without writing anything ([ADR 030](../decisions/030-tiered-deterministic-upgrades.md) §2; see [Dry-run plan](#dry-run-plan---plan) below). Artifacts and retained merge evidence always go under the **main** checkout's `.autobuild/` (reserved local state, ADR 014). The command never invokes an agent and never touches the Board; only `ab up` detection (below) writes Board state for skill upgrades.
 
 The selected layout ([setup §1, §3](setup.md)) picks the tree:
 
@@ -603,6 +603,7 @@ The selected layout ([setup §1, §3](setup.md)) picks the tree:
 | `.claude/skills` sync | after installs or adoptions, as in `ab init` | never |
 | Prune of records for vanished roots | yes | never (a personal record for another root means the checkout moved; only the operator removes it) |
 | `--ticket-body` | prints the ticket body | prints the local procedure to stderr, exits 1 |
+| `--plan` | plans the shared tree | plans the main checkout's personal tree, from any directory |
 | `ab up` notice | `#intake`, wakes the Director | `#general`, wakes no one |
 
 The stores are separate directories, so a personal and a shared record for the same main checkout never collide (no `ambiguous` fault) and neither claims the other's. Shared paths and the record format (`version: 1`) are unchanged, so existing shared evidence loads as before, and older binaries, which scan only `pending/*.json`, never see personal records. Personal artifacts sit outside the disposable `.autobuild/artifacts/`, so all personal evidence lives in one directory users back up. Each store is fail-closed on its own: a faulty personal record refuses only personal upgrades, and vice versa. The upgrade and `--check` reports carry `layout` (`personal` / `shared`) and `skills_dir` (absolute); human output for a personal tree opens with `layout: personal (skills: <dir>)`. Run one upgrade per tree at a time; for a personal tree that includes runs started from several build worktrees, since all of them target the same files.
@@ -826,6 +827,37 @@ It is read-only and exits 1 on any violation. `--json` prints `{ ok, layout, ski
 A personal upgrade has no build: the user (or an agent the user asks) resolves in the main checkout, reruns `ab skills upgrade` and runs `--check`. Personal evidence stays until a rerun retires it.
 
 In a resolved upgrade worktree, edits to that skill outside the hunks or the customization section fail `--check`. Other skill edits belong in a separate build.
+
+#### Dry-run plan (`--plan`)
+
+`ab skills upgrade --plan` ([ADR 030](../decisions/030-tiered-deterministic-upgrades.md) §2) classifies the pending upgrade into a tier for `ab up` and `ab upgrade` to act on. It conflicts with `--check` and `--ticket-body`.
+
+**Read-only.**
+- It runs Phases A and B exactly as an apply does: the parent-dir refusals, the fail-closed evidence load, the probes, the gate, and the `git merge-file` simulation (in an OS temp dir, outside the repository).
+- It then stops. No artifact directory, evidence record, live, pristine or `.claude/skills` write, and no `report.json`.
+- The shared prune of records for vanished roots is skipped; the next apply does it.
+- A refused run fails like an apply, with the prefix `refusing to plan the skill upgrade:`.
+
+**`customization_only`** is set on `merged` files only. It is `true` iff all of these hold:
+- the file is a skill's top-level `SKILL.md` (references and other files have no customization slot);
+- both pristine and live contain a `## Repository Customizations` heading line (first occurrence, trailing whitespace/CR ignored, no leading whitespace, as in R9);
+- live before its heading line is byte-identical to pristine before its heading line.
+
+Bytes after the heading are ignored. Incoming is not consulted.
+
+**Tiers.**
+
+| `tier` | `tier_name` | When |
+|---|---|---|
+| 0 | `none` | Every file is `current` (including the empty set, and a retained record whose files are all `current`, which only an apply retires) |
+| 1 | `mechanical` | Otherwise, when every non-`current` file is `adopted`, `installed`, `removed`, or `merged` with `customization_only: true` |
+| 2 | `agent` | Any file is `conflicted`, `blocked` or `released`, or `merged` with `customization_only: false` |
+
+`auto_merged_skills` lists, sorted and deduplicated, every skill with a `merged` file whose `customization_only` is `true`. It is filled in every tier; consumers gate on `tier`.
+
+**Output.** `--json` prints `{ ok, layout, skills_dir, root, tier, tier_name, auto_merged_skills, files: [{ skill, file, outcome, customization_only?, kind?, reason?, live_path, pristine_path }], counts, warnings }`. `ok` is always `true`. `files` lists every file in upgrade-report order, `current` included. Human output lists the non-`current` files (marking merges `(customizations only)`, `(edits above ## Repository Customizations)` or `(no customization slot)`), then counts, `tier: <n> (<name>)`, any `auto-merged:` skills, and `plan only: nothing was written`.
+
+**Exit code.** 0 for every tier. Non-zero only for a refused run (a shared- or personal-parent fault, or a corrupt or unreadable evidence store).
 
 #### Detection in `ab up` (ADR 017 §4.1)
 

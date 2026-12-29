@@ -135,6 +135,63 @@ fn print_skills_upgrade(report: &autobuild::skill_upgrade::UpgradeReport) {
     }
 }
 
+fn print_skills_plan(report: &autobuild::skill_upgrade::PlanReport) {
+    use autobuild::skill_upgrade::{Outcome, UpgradeTier};
+    print_skills_layout_header(report.layout, &report.skills_dir);
+    let mut shown = 0;
+    for f in &report.files {
+        if f.outcome == Outcome::Current {
+            continue;
+        }
+        shown += 1;
+        let mut line = format!("{:<10} {}/{}", f.outcome.as_str(), f.skill, f.file);
+        if let Some(kind) = f.kind {
+            line.push_str(&format!(" [{}]", kind.as_str()));
+        }
+        match f.customization_only {
+            Some(true) => line.push_str(" (customizations only)"),
+            Some(false) if f.file == "SKILL.md" => {
+                line.push_str(" (edits above ## Repository Customizations)")
+            }
+            Some(false) => line.push_str(" (no customization slot)"),
+            None => {}
+        }
+        println!("{line}");
+        if let Some(reason) = &f.reason {
+            println!("    reason: {reason}");
+        }
+    }
+    if shown == 0 {
+        println!("All Autobuild skills are current.");
+    }
+    let counts = report
+        .counts
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("counts: {counts}");
+    let explain = match report.tier_name {
+        UpgradeTier::None => "",
+        UpgradeTier::Mechanical => " — `ab skills upgrade` applies every change without an agent",
+        UpgradeTier::Agent => {
+            " — conflicts, blocked or released files, or merges over edited upstream text need an agent-led upgrade"
+        }
+    };
+    println!(
+        "tier: {} ({}){explain}",
+        report.tier,
+        report.tier_name.as_str()
+    );
+    if !report.auto_merged_skills.is_empty() {
+        println!("auto-merged: {}", report.auto_merged_skills.join(", "));
+    }
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    println!("plan only: nothing was written; run `ab skills upgrade` to apply");
+}
+
 fn print_skills_check(report: &autobuild::skill_upgrade::CheckReport) {
     print_skills_layout_header(report.layout, &report.skills_dir);
     for v in &report.violations {
@@ -2865,10 +2922,23 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         } => unreachable!("`ab skills install|uninstall` handled before Service::from_env"),
 
         Commands::Skills {
-            cmd: SkillsCmd::Upgrade { check, ticket_body },
+            cmd:
+                SkillsCmd::Upgrade {
+                    check,
+                    ticket_body,
+                    plan,
+                },
         } => {
             let cwd = std::env::current_dir()?;
-            if ticket_body {
+            if plan {
+                // Every tier is a successful plan (exit 0); a refusal is an `Err`.
+                let report = svc.skills_plan(&cwd)?;
+                if cli_json {
+                    print_json(&report)?;
+                } else {
+                    print_skills_plan(&report);
+                }
+            } else if ticket_body {
                 let out = svc.skills_ticket_body(&cwd)?;
                 if cli_json {
                     print_json(&out)?;
