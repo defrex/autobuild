@@ -94,6 +94,8 @@ pub struct TuiDataSnapshot {
     pub build_runner_overrides: Vec<BuildRunnerOverride>,
     pub spawn_runner_overrides: Vec<SpawnOverrideItem>,
     pub director_fallback_hold: Option<DirectorFallbackHold>,
+    /// These rows are compared separately because change_snapshot omits them.
+    pub mechanical_prs: Vec<crate::board::mechanical_upgrade::MechanicalUpgradePr>,
     /// The Board's stored display timezone (`interface.md` §2): every absolute HH:MM renders here.
     pub display_tz: chrono_tz::Tz,
     /// `board_settings.supervisor_runtime` and `restart_request` (ADR 021 §4), for the top-bar
@@ -174,6 +176,7 @@ pub struct TuiDataLoader {
     live_usage: UsageAccumulator,
     /// `live_usage`'s running total, `None` until a `Usage` event has been seen.
     live_tokens: Option<i64>,
+    last_mechanical_prs: Vec<crate::board::mechanical_upgrade::MechanicalUpgradePr>,
     /// The live restart rows of the last full load. A supervisor dying changes no Board row,
     /// so `poll_updates` re-checks liveness against this (#1613).
     last_restart_rows: Option<LiveRestartRows>,
@@ -201,6 +204,7 @@ impl TuiDataLoader {
             live_usage: UsageAccumulator::new(),
             live_tokens: None,
             last_restart_rows: None,
+            last_mechanical_prs: vec![],
         }
     }
 
@@ -426,6 +430,7 @@ impl TuiDataLoader {
             })
             .collect();
         let display_tz = board.display_timezone()?.tz;
+        let mechanical_prs = board.list_open_mechanical_upgrade_prs()?;
         // Out-of-process view (#1613): a dead or replaced supervisor's rows read as absent.
         let restart_rows = board.live_restart_rows()?;
         let LiveRestartRows {
@@ -572,6 +577,7 @@ impl TuiDataLoader {
         self.last_snapshot = Some(snapshot_token);
         self.last_feed_target = feed_target.cloned();
         self.last_restart_rows = Some(restart_rows);
+        self.last_mechanical_prs.clone_from(&mechanical_prs);
 
         Ok(TuiDataSnapshot {
             builds,
@@ -588,6 +594,7 @@ impl TuiDataLoader {
             spawn_runner_overrides,
             director_fallback_hold,
             display_tz,
+            mechanical_prs,
             supervisor_runtime,
             restart_request,
             loaded_channel_id,
@@ -626,7 +633,11 @@ impl TuiDataLoader {
             && !target_changed
             && self.last_restart_rows.as_ref() != Some(&board.live_restart_rows()?);
 
-        if board_changed || target_changed || restart_rows_changed {
+        if board_changed
+            || target_changed
+            || restart_rows_changed
+            || self.last_mechanical_prs != board.list_open_mechanical_upgrade_prs()?
+        {
             drop(board);
             let full = self.load_full(feed_target)?;
             return Ok(TuiPollUpdate::Full(Box::new(full)));

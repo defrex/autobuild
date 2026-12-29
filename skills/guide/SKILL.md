@@ -88,6 +88,10 @@ ab up
 - `ab up` on a configured checkout starts the supervisor and the terminal UI; talk to the Director in `#general`.
 - Commit only shared files: `autobuild.toml`, and (recommended, so the team shares the same skills) `.agents/skills/` and `.claude/skills/`. Never commit `.autobuild/`.
 
+## Upgrading Autobuild
+
+Use `ab upgrade --dry-run` to preview a binary upgrade and `ab upgrade` to run it. Use `ab skills upgrade --plan` for a read-only classification. Tier 0 means every file is current. Tier 1 covers mechanical installs, removals, adoptions and clean merges limited to `## Repository Customizations`. Tier 2 covers other merges and any conflicted, blocked or released file. See `references/system.md` for local landing, ticketless PRs, manual installs and restart.
+
 ## Repository Customizations
 
 This section holds this repository's policy for this skill.

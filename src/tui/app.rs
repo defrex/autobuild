@@ -394,9 +394,9 @@ pub enum AppAction {
     CopySelection {
         text: String,
     },
-    /// File `Upgrade Autobuild to <ver>` off the UI thread (live mode only; headless only
+    /// Run the selected upgrade off the UI thread (live mode only; headless only
     /// shows the admitted job).
-    FileUpgradeTicket {
+    RunUpgrade {
         job_id: u64,
         current: String,
         update: std::sync::Arc<crate::updates::AvailableUpdate>,
@@ -562,8 +562,9 @@ pub struct App {
     pub available_update: Option<std::sync::Arc<crate::updates::AvailableUpdate>>,
     pub supervisor_runtime: Option<crate::board::restart::SupervisorRuntime>,
     pub restart_request: Option<crate::board::restart::RestartRequest>,
+    pub mechanical_prs: Vec<crate::board::mechanical_upgrade::MechanicalUpgradePr>,
     pub update_modal: Option<UpdateModal>,
-    /// The one update job (filing or restart) admitted and not yet finished.
+    /// The one update job (upgrade or restart) admitted and not yet finished.
     pub update_jobs: UpdateJobs,
     pub next_update_modal_id: u64,
     /// This TUI clicked `↻ Restart`; shows `↻ Restarting…` until the supervisor takes over.
@@ -683,6 +684,7 @@ impl App {
             view_epoch: 0,
             available_update: None,
             supervisor_runtime: None,
+            mechanical_prs: vec![],
             restart_request: None,
             update_modal: None,
             update_jobs: UpdateJobs::default(),
@@ -706,25 +708,33 @@ impl App {
     /// through [`App::has_unsent_draft`]. The Channels and Tickets tabs are top-level tabs, not
     /// modals, and never count. Overlays: the Update modal and the `New chat` DM picker.
     pub fn modal_open(&self) -> bool {
+        self.update_modal.is_some() || self.non_update_modal_open()
+    }
+
+    fn non_update_modal_open(&self) -> bool {
         #[cfg(test)]
         if self.test_modal_open {
             return true;
         }
-        self.update_modal.is_some() || self.dm_picker.is_some()
+        self.dm_picker.is_some()
     }
 
     /// Whether a restart now could lose user input (ADR 021 §4): a non-empty draft or pending
     /// attachment in any composer, a send in flight, a paste or drop being ingested, a mouse
-    /// drag, an open modal, or an update job (upgrade ticket filing or restart request) in
+    /// drag, an open modal, or an update job (upgrade or restart request) in
     /// flight.
     pub fn has_unsent_draft(&self) -> bool {
+        self.has_non_update_input() || self.update_modal.is_some() || self.update_jobs.busy()
+    }
+
+    /// An upgrade's own progress and modal must not suppress its idle request.
+    pub(crate) fn has_non_update_input(&self) -> bool {
         self.channel_drafts.values().any(|c| c.has_draft())
             || self.send_pending
             || !self.ingest_targets.is_empty()
             || self.mouse_press.is_some()
             || self.autoscroll.is_some()
-            || self.modal_open()
-            || self.update_jobs.busy()
+            || self.non_update_modal_open()
     }
 
     /// The wall-clock instant used for time-relative rendering and Gantt navigation:
@@ -753,6 +763,7 @@ impl App {
         self.spawn_runner_overrides = snap.spawn_runner_overrides;
         self.director_fallback_hold = snap.director_fallback_hold;
         self.display_tz = snap.display_tz;
+        self.mechanical_prs = snap.mechanical_prs;
         self.apply_restart_rows(snap.supervisor_runtime, snap.restart_request);
         self.loaded_channel_id = snap.loaded_channel_id;
         self.loaded_channel_pinned_summary = snap.loaded_channel_pinned_summary;
@@ -3477,6 +3488,7 @@ mod tests {
         let mut app = fresh();
         app.draft_for_mut("general").insert_str("hi");
         assert!(app.has_unsent_draft());
+        assert!(app.has_non_update_input());
 
         let mut app = fresh();
         app.draft_for_mut("general")
@@ -3487,6 +3499,7 @@ mod tests {
             })
             .unwrap();
         assert!(app.has_unsent_draft());
+        assert!(app.has_non_update_input());
 
         let mut app = fresh();
         let mut draft = Composer::new();
@@ -3498,14 +3511,17 @@ mod tests {
         draft.insert_str("note");
         app.channel_drafts.insert("x".into(), draft);
         assert!(app.has_unsent_draft());
+        assert!(app.has_non_update_input());
 
         let mut app = fresh();
         app.send_pending = true;
         assert!(app.has_unsent_draft());
+        assert!(app.has_non_update_input());
 
         let mut app = fresh();
         app.ingest_targets.insert(1, "general".into());
         assert!(app.has_unsent_draft());
+        assert!(app.has_non_update_input());
 
         let mut app = fresh();
         app.mouse_press = Some(Press {
@@ -3517,11 +3533,23 @@ mod tests {
             selecting: true,
         });
         assert!(app.has_unsent_draft());
+        assert!(app.has_non_update_input());
+
+        let mut app = fresh();
+        app.autoscroll = Some(Autoscroll {
+            pane: SelectPane::FeedPinned("general".into()),
+            dir: EdgeDir::Up,
+            x: 1,
+            last: Instant::now(),
+        });
+        assert!(app.has_unsent_draft());
+        assert!(app.has_non_update_input());
 
         let mut app = fresh();
         app.test_modal_open = true;
         assert!(app.modal_open());
         assert!(app.has_unsent_draft());
+        assert!(app.has_non_update_input());
         app.test_modal_open = false;
         assert!(!app.has_unsent_draft());
     }
@@ -3913,6 +3941,7 @@ mod tests {
             director_fallback_hold: None,
             display_tz: chrono_tz::Tz::UTC,
             supervisor_runtime: None,
+            mechanical_prs: vec![],
             restart_request: None,
             loaded_channel_id: None,
             loaded_channel_pinned_summary: None,

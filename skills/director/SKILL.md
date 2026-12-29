@@ -108,14 +108,17 @@ Before dispatching it:
 3. **Integration children:** a ticket whose `parent_id` is an integration node builds against the parent's branch — start the parent build first, then `ab build start <id> --target ab/<parent>` (see Integration Branches).
 4. **Dispatch or park:** promote it in priority order (see Queue Promotion), or park work the user wants deferred with `ab ticket update <id> --status icebox` (parked tickets sync silently and never wake you).
 
-The exception is a `system` notice that opens with `Autobuild skill upgrade available`: it is not a ticket, so follow Skill Upgrades instead.
-An `Upgrade Autobuild to <version>` ticket (filed by Mission Control's **Upgrade** button) is an ordinary ready ticket: start it promptly at `normal` priority, never file a duplicate, and follow Autobuild Upgrades once it lands.
+When a system escalation arrives in `#intake` with wake reason `skill_upgrade`, it is not a ticket, so follow Skill Upgrades instead. Start a ready `Upgrade Autobuild to <version>` ticket promptly at normal priority and follow Autobuild Upgrades once it lands.
 
 ## Skill Upgrades
 
-When `ab up` starts with an `ab` binary whose default skills differ from the baseline in `.agents/skills/.ab-pristine/`, it posts one `Autobuild skill upgrade available` notice to `#intake` (wake reason `skill_upgrade`).
-The notice names the version, the embedded-defaults fingerprint and the affected skills, and repeats these steps.
-You start the upgrade on your own: no user approval is needed, because merge gates and review still apply.
+Mission Control and `ab upgrade` upgrade supported binaries deterministically. Manual installs get instructions. Global upgrades pick up new defaults on restart. Repo pins can bundle shared defaults with the dependency bump.
+Use `ab skills upgrade --plan` for a read-only classification. Tier 0 means every file is current. Tier 1 covers mechanical installs, removals, adoptions and clean merges limited to `## Repository Customizations`. Tier 2 covers other merges and any conflicted, blocked or released file.
+
+- Leave clean Tier 0/1 work to Autobuild. It can fast-forward locally or track a ticketless mechanical PR through CI, merge and dependency sync. Never open a tracking build for it.
+- When `auto_merged_skills` are reported, add a brief Briefing `FYI` naming the skills. For `merge_policy = "human"`, put the mechanical PR URL in `NEEDS YOUR INPUT` for the user to merge.
+- Mission Control files its own Tier 2 fallback ticket. For a background `#intake` escalation (including failed CI, requested changes or merge conflicts), check `ab ticket list` and `ab build list` before creating anything. Reuse matching work and pass the reason, branch, SHA and PR URL to the Lead. Preserve those references when refreshing a ticket. For a combined upgrade with no existing work, file a ready `Upgrade Autobuild to <version>` with that context and point to the Lead's Autobuild Upgrade Builds.
+- For a shared skills-only escalation (`Autobuild skill upgrade available`), no user approval is needed to start the build. Review and merge gates still apply.
 
 1. Look for an open ticket titled `Upgrade Autobuild skills to …` (`ab ticket list`).
    - If it already has a build, tell `@lead:<slug>` in the build's channel that the embedded defaults moved, to rerun `ab skills upgrade` and to follow the refreshed procedure in `ab skills upgrade --ticket-body`.
@@ -128,7 +131,7 @@ You start the upgrade on your own: no user approval is needed, because merge gat
    Add a Briefing `FYI` only if the merge request says `reconciler` resolved conflicts (name the roles, link the build).
 
 **Personal setups** (`## Autobuild Setup` says `personal`): the skills in `.autobuild/skills/` are Git-ignored and belong to the user, so they upgrade locally, never through a build.
-In a personal setup, `ab up` posts `Local skill upgrade available` to `#general` without waking you.
+Startup applies clean changes locally, preserves conflicts and evidence, refreshes unmodified installed user skills and reports pending work quietly in `#general` under `Local skill upgrade available`.
 Never file `Upgrade Autobuild skills to …`, start a build, commit or open a PR for personal skills.
 If the user asks for help, run `ab skills upgrade` in the main checkout, resolve conflicts per the local procedure that `ab skills upgrade --ticket-body` prints to stderr, then run `ab skills upgrade --check`.
 
@@ -136,7 +139,7 @@ If the user asks for help, run `ab skills upgrade` in the main checkout, resolve
 
 An `Upgrade Autobuild to <version>` build upgrades the installed `ab` and its vendored skills through visible specialists (the Lead's Autobuild Upgrade Builds).
 The user's **Upgrade** press is the approval; merge gates and review still apply.
-In a personal setup, `Upgrade Autobuild to <version>` upgrades only `ab`; personal skills follow the local notice after the restart.
+In a personal setup, `Upgrade Autobuild to <version>` upgrades only `ab`; startup handles personal skills locally after restart.
 
 1. **Zero-diff close:** when the Lead reports a global upgrade with nothing to merge (or a skills-only build with every skill `current`), run the newer-messages check, then `ab ticket update <id> --status done`, then `ab build abort <slug> --reason "No changes: ab is already at <version>"`.
    Close the ticket first, because `ab build abort` resets an `in_progress` ticket to `ready`.

@@ -1114,7 +1114,7 @@ fn update_jobs_submit_once_and_serialize_through_the_loop() {
     let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
-    // `[Upgrade]` twice, then Esc → `u` → Enter: exactly one filing job.
+    // `[Upgrade]` twice, then Esc → `u` → Enter: exactly one upgrade job.
     h.dispatch(vec![
         key('u'),
         enter.clone(),
@@ -1124,11 +1124,11 @@ fn update_jobs_submit_once_and_serialize_through_the_loop() {
         enter,
     ]);
     assert_eq!(h.jobs.jobs.len(), 1, "{:?}", h.jobs.jobs);
-    let UpdateJob::FileUpgradeTicket { id: filing, .. } = h.jobs.jobs[0].clone() else {
-        panic!("expected a filing job: {:?}", h.jobs.jobs);
+    let UpdateJob::RunUpgrade { id: upgrade, .. } = h.jobs.jobs[0].clone() else {
+        panic!("expected an upgrade job: {:?}", h.jobs.jobs);
     };
 
-    // A newer binary appears: clicking `↻ Restart` while the filing is unresolved submits
+    // A newer binary appears: clicking `↻ Restart` while the upgrade is unresolved submits
     // nothing.
     h.app.update_modal = None;
     h.app.supervisor_runtime = Some(crate::board::restart::SupervisorRuntime::new(
@@ -1140,10 +1140,13 @@ fn update_jobs_submit_once_and_serialize_through_the_loop() {
     h.dispatch(vec![click]);
     assert_eq!(h.jobs.jobs.len(), 1);
 
-    // Once the filing's result is applied, the click submits the next job id.
+    // Once the upgrade's result is applied, the click submits the next job id.
     h.app.apply_update_job_result(UpdateJobDone {
-        id: filing,
-        result: UpdateJobResult::FileFailed("boom".into()),
+        id: upgrade,
+        result: UpdateJobResult::FileFailed {
+            error: "boom".into(),
+            context: "branch".into(),
+        },
     });
     let click = h.badge_click();
     h.dispatch(vec![click]);
@@ -1151,8 +1154,39 @@ fn update_jobs_submit_once_and_serialize_through_the_loop() {
     assert_eq!(
         h.jobs.jobs[1],
         UpdateJob::RequestRestartNow {
-            id: filing + 1,
+            id: upgrade + 1,
             version: Some("9.0.0".into())
         }
+    );
+}
+
+#[test]
+fn failed_escalation_retries_only_locked_filing_after_reopen() {
+    use super::update::{UpdateJobDone, UpdateJobResult};
+    use super::update_worker::UpdateJob;
+    let mut h = Harness::new();
+    h.app.available_update = fixture_update(Some("update"));
+    let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    h.dispatch(vec![key('u'), enter.clone()]);
+    let UpdateJob::RunUpgrade {
+        id, retry: None, ..
+    } = h.jobs.jobs[0]
+    else {
+        panic!()
+    };
+    h.app.apply_update_job_result(UpdateJobDone {
+        id,
+        result: UpdateJobResult::FileFailed {
+            error: "adapter".into(),
+            context: "PR #42".into(),
+        },
+    });
+    h.dispatch(vec![
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        key('u'),
+        enter,
+    ]);
+    assert!(
+        matches!(&h.jobs.jobs[1],UpdateJob::RunUpgrade{retry:Some(context),..} if context=="PR #42")
     );
 }

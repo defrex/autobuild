@@ -59,9 +59,9 @@ ab upgrade --version 2.3.0 --no-restart   # a specific version, without restarti
   In a personal setup `git.state_ignored` is an `error` when any personal file is tracked or not ignored.
 - `ab init --validate` is a deprecated alias that runs `ab init` in agent mode, then exits `1` when the report has an `error`.
 - `ab upgrade` upgrades the binary for its install method: global `npm`/`bun`/`pnpm`, Homebrew (stable releases the formula already offers) or a standalone release binary (SHA-256-verified tarball, all four binaries swapped in place).
-  A repo-pinned dependency gets a worktree plan (`<pm> add` plus `ab skills upgrade --plan`) with the commands to land it; anything else (Cargo builds, system or Nix paths, package-runner caches, unrecognized `node_modules`) is `manual_required` with the exact command.
+  For a repo pin, a temporary worktree combines the dependency bump and shared Tier 0/1 skills, then fast-forwards a clean local base or opens a ticketless mechanical PR. Follow any branch recovery instructions. Tier 2 or publication failures can escalate through `#intake`. Unsupported installs return manual instructions.
   After an in-place upgrade it requests a `when_idle` restart of a running `ab up` when no other build has a running turn (otherwise it reports the restart as ready), and refreshes unedited `ab skills install --user` copies.
-  A real `manual_required` run exits `1`; `--dry-run` always exits `0`. `ab upgrade` does not upgrade skills: run `ab skills upgrade` afterwards.
+  A real `manual_required` run exits `1`; `--dry-run` always exits `0`. Restart for startup handling of personal or remaining shared skill changes.
 - `ab dispatch` is a 1.x command; 2.0 uses `ab up`.
 - `ab restart` refuses when no `ab up` supervisor is running (except `--cancel`), and `--json` prints the request it recorded.
 - The default `when_idle` mode stops new wakes, specialist jobs and health checks, then waits for every turn `ab up` runs (the caller's own included) and any unsent Mission Control draft before restarting.
@@ -253,6 +253,8 @@ ab skills install --user --force    # also replace edited user-level files (save
 ab skills uninstall --user          # remove unedited user-level files, baselines and links
 ab skills uninstall --local         # remove exact --local links and their .git/info/exclude lines
 ```
+
+Use `ab skills upgrade --plan` for a read-only classification. Tier 0 means every file is current. Tier 1 covers mechanical installs, removals, adoptions and clean merges limited to `## Repository Customizations`. Tier 2 covers other merges and any conflicted, blocked or released file.
 
 Shared setups upgrade the `.agents/skills/` of the current checkout or build worktree.
 Personal setups always upgrade the main checkout's `.autobuild/skills/`, from any directory; there `--ticket-body` prints the local procedure to stderr and exits 1.

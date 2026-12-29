@@ -285,6 +285,8 @@ pub(crate) fn notify_skill_upgrade_if_pending(
         }
         let config = layout.load()?;
         let mut ctx = landing::Landing {
+            route: crate::upgrade::EscalationRoute::Intake,
+            escalation_reason: None,
             shared: true,
             root,
             config: &config,
@@ -1241,6 +1243,8 @@ mod tests {
                 set_supervisor(&board, "successor");
                 let recover = |b: &mut Board, holder: &str, p: &mut Pr| {
                     landing::Landing {
+                        route: crate::upgrade::EscalationRoute::Intake,
+                        escalation_reason: None,
                         shared: true,
                         root,
                         board: Some(b),
@@ -1302,6 +1306,8 @@ mod tests {
             let config = layout(root, LayoutKind::Shared).load().unwrap();
             let poll = |b: &mut Board, p: &mut Pr| {
                 landing::Landing {
+                    route: crate::upgrade::EscalationRoute::Intake,
+                    escalation_reason: None,
                     shared: true,
                     root,
                     board: Some(b),

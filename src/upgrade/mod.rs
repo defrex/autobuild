@@ -190,11 +190,27 @@ fn beats(a: &Version, b: &Version) -> bool {
     a.cmp_precedence(b) == Ordering::Greater
 }
 
+/// The UI owns locked ticket filing. CLI and supervisor escalations wake the Director.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscalationRoute {
+    Intake,
+    MissionControlTicket,
+}
+
 /// Runs `ab upgrade`.
 pub fn run(
     uctx: &UpgradeContext<'_>,
     opts: &UpgradeOptions,
     deps: &UpgradeDeps<'_>,
+) -> Result<UpgradeReport> {
+    run_routed(uctx, opts, deps, EscalationRoute::Intake)
+}
+
+pub(crate) fn run_routed(
+    uctx: &UpgradeContext<'_>,
+    opts: &UpgradeOptions,
+    deps: &UpgradeDeps<'_>,
+    route: EscalationRoute,
 ) -> Result<UpgradeReport> {
     let env_path = |k: &str| {
         (deps.env)(k)
@@ -297,7 +313,7 @@ pub fn run(
             command_hint.replace(VERSION_PLACEHOLDER, &shown_version),
         )),
         InstallMethod::RepoPinnedNpm(pinned) => {
-            repo_pinned_flow(uctx, opts, deps, &pinned, &target, report)
+            repo_pinned_flow(uctx, opts, deps, &pinned, &target, report, route)
         }
         InstallMethod::GlobalNpm {
             pm,
@@ -517,6 +533,7 @@ fn repo_pinned_flow(
     pinned: &detect::RepoPinnedNpm,
     target: &Version,
     mut report: UpgradeReport,
+    route: EscalationRoute,
 ) -> Result<UpgradeReport> {
     let v = target.to_string();
     let args = npm::repo_add_args(pinned.pm, pinned.dep_section, pinned.exact, &v);
@@ -567,6 +584,8 @@ fn repo_pinned_flow(
         None
     };
     let mut ctx = landing::Landing {
+        route,
+        escalation_reason: None,
         shared,
         root: main_root,
         config: &config,
@@ -615,6 +634,7 @@ fn repo_pinned_flow(
             row.head_sha,
             row.pr_url.as_deref().unwrap_or("")
         ));
+        report.reason = report.reason.or(ctx.escalation_reason);
         report.mechanical = Some(row);
         return Ok(report.finish(outcome));
     }
@@ -748,7 +768,9 @@ fn repo_pinned_flow(
             Outcome::ManualRequired
         }
         Err(e) if p.id == 0 => {
-            ctx.record(&p, Some(landing::escalation(&p, &e.to_string(), shared)))?;
+            if route == EscalationRoute::Intake {
+                ctx.record(&p, Some(landing::escalation(&p, &e.to_string(), shared)))?;
+            }
             report.reason = Some(format!("{e:#}"));
             Outcome::EscalateTier2
         }
@@ -825,6 +847,7 @@ fn repo_pinned_flow(
         )],
         _ => vec![],
     };
+    report.reason = report.reason.or(ctx.escalation_reason);
     report.repo_pinned = Some(rp);
     report.mechanical = Some(p);
     Ok(report.finish(outcome))
@@ -971,6 +994,23 @@ pub fn run_from_cli(cwd: &Path, opts: &UpgradeOptions) -> Result<UpgradeReport> 
     let launch = LaunchContext::capture();
     let main_root = crate::git::resolve_main_repo_root(cwd).ok();
     let worktree_root = crate::git::worktree_toplevel(cwd).ok();
+    run_real(
+        &UpgradeContext {
+            launch: &launch,
+            main_root: main_root.as_deref(),
+            worktree_root: worktree_root.as_deref(),
+        },
+        opts,
+        EscalationRoute::Intake,
+    )
+}
+
+pub(crate) fn run_real(
+    ctx: &UpgradeContext<'_>,
+    opts: &UpgradeOptions,
+    route: EscalationRoute,
+) -> Result<UpgradeReport> {
+    let quiet = route == EscalationRoute::MissionControlTicket;
     let env = |k: &str| std::env::var_os(k);
     let get = |k: &str| {
         std::env::var(k)
@@ -989,11 +1029,19 @@ pub fn run_from_cli(cwd: &Path, opts: &UpgradeOptions) -> Result<UpgradeReport> 
         restart_handoff::handoff(root, no_restart, v, &env)
     };
     let rename = |a: &Path, b: &Path| std::fs::rename(a, b);
-    let note = |n: String| eprintln!("{n}");
+    let note = |n: String| {
+        if !quiet {
+            eprintln!("{n}");
+        }
+    };
     let transport = standalone::HttpTransport::default();
     let deps = UpgradeDeps {
         probe: &detect::RealProbe,
-        exec: &exec::RealExec,
+        exec: if quiet {
+            &exec::QuietExec
+        } else {
+            &exec::RealExec
+        },
         transport: &transport,
         env: &env,
         probe_version: &probe_version,
@@ -1007,13 +1055,5 @@ pub fn run_from_cli(cwd: &Path, opts: &UpgradeOptions) -> Result<UpgradeReport> 
         arch: std::env::consts::ARCH,
         note: &note,
     };
-    run(
-        &UpgradeContext {
-            launch: &launch,
-            main_root: main_root.as_deref(),
-            worktree_root: worktree_root.as_deref(),
-        },
-        opts,
-        &deps,
-    )
+    run_routed(ctx, opts, &deps, route)
 }

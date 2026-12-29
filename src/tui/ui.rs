@@ -179,7 +179,9 @@ fn update_badge_style(badge: &UpdateBadge) -> Style {
         UpdateBadge::Available { .. } => Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
-        UpdateBadge::Upgrading { .. } => Style::default().fg(Color::Cyan),
+        UpdateBadge::Running { .. }
+        | UpdateBadge::MechanicalPr { .. }
+        | UpdateBadge::Upgrading { .. } => Style::default().fg(Color::Cyan),
         UpdateBadge::Restart { .. } => Style::default()
             .fg(Color::Green)
             .add_modifier(Modifier::BOLD),
@@ -4252,7 +4254,13 @@ fn render_update_modal(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     );
 
     let update = &modal.update;
-    let lines = if update.body.trim().is_empty() {
+    let lines = if let Some(text) = &modal.details {
+        LinkedLines::from_lines(
+            text.lines()
+                .map(|line| Line::from(sanitize_log_line(line)))
+                .collect(),
+        )
+    } else if update.body.trim().is_empty() {
         LinkedLines::from_lines(vec![Line::from(Span::styled(
             format!(
                 "Release {} ({})",
@@ -4290,15 +4298,27 @@ fn render_update_modal(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     );
 
     // Buttons, right-aligned with a 1-cell margin.
-    let filing = app.update_jobs.filing().is_some();
-    let upgrade_label = if filing { "[Filing…]" } else { "[Upgrade]" };
-    let cancel_label = "[Cancel]";
+    let upgrading = app.update_jobs.upgrading().is_some();
+    let upgrade_label = if modal.read_only {
+        ""
+    } else if upgrading {
+        "[Upgrading…]"
+    } else if modal.details.is_some() {
+        "[Retry]"
+    } else {
+        "[Upgrade]"
+    };
+    let cancel_label = if modal.read_only {
+        "[Close]"
+    } else {
+        "[Cancel]"
+    };
     let focused = Style::default()
         .fg(Color::Black)
         .bg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
     let normal = Style::default().fg(Color::White);
-    let upgrade_style = if filing {
+    let upgrade_style = if upgrading {
         Style::default().fg(Color::DarkGray)
     } else if modal.focus == UpdateButton::Upgrade {
         focused
@@ -4327,7 +4347,7 @@ fn render_update_modal(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             Paragraph::new(Line::from(Span::styled(cancel_label, cancel_style))),
             cancel,
         );
-        upgrade_rect = Some(up);
+        upgrade_rect = (!modal.read_only).then_some(up);
         cancel_rect = Some(cancel);
     }
 
@@ -4342,7 +4362,9 @@ fn render_update_modal(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let has_receipt = !app.tickets_open && app.active_channel_receipt().is_some();
-    let hints = if app.update_modal.is_some() {
+    let hints = if app.update_modal.as_ref().is_some_and(|m| m.read_only) {
+        "↑/↓ PgUp/PgDn: scroll  Enter/Esc: close"
+    } else if app.update_modal.is_some() {
         UPDATE_MODAL_HINTS
     } else if app.tabs_focused {
         "←/→: switch tab  Tab/Enter: focus pane  1-2: jump  q: quit"

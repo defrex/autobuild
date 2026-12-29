@@ -1347,10 +1347,14 @@ fn prepare_up(cwd: &Path, json: bool) -> Result<()> {
 }
 
 #[cfg(feature = "desktop-launcher")]
-fn run_attached(svc: &Service, shutdown: Option<Arc<AtomicBool>>) -> Result<()> {
+fn run_attached(
+    svc: &Service,
+    shutdown: Option<Arc<AtomicBool>>,
+    launch: autobuild::restart::LaunchContext,
+) -> Result<()> {
     svc.open_board()?;
     svc.seed_display_timezone()?;
-    let mut opts = TuiOptions::standalone(svc.repo_root.clone(), None);
+    let mut opts = TuiOptions::with_launch(svc.repo_root.clone(), None, launch);
     opts.external_shutdown = shutdown;
     opts.update_checker = UpdateChecker::start(&svc.layout, &svc.config.updates);
     run_live(opts).map(|_| ())
@@ -1384,7 +1388,11 @@ fn main() -> Result<()> {
                 .as_ref()
                 .is_some_and(supervisor_lease_live)
         {
-            return run_attached(&Service::from_env(&folder)?, None);
+            return run_attached(
+                &Service::from_env(&folder)?,
+                None,
+                autobuild::restart::LaunchContext::capture(),
+            );
         }
     }
     let cwd = std::env::current_dir()?;
@@ -1661,6 +1669,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 let sup_sink = log_sink.clone();
                 let sup_unsent_draft = Arc::clone(&unsent_draft);
                 let tui_opts = TuiOptions {
+                    launch: launch.clone(),
                     repo_root: svc.repo_root.clone(),
                     fixture_label: None,
                     supervisor_logs: Some(log_buffer),
@@ -1696,7 +1705,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 match action {
                     #[cfg(feature = "desktop-launcher")]
                     Err(err) if desktop && err.is::<SupervisorBusy>() => {
-                        return run_attached(&svc, Some(flags.user_signal));
+                        return run_attached(&svc, Some(flags.user_signal), launch.clone());
                     }
                     action => handle_exit(action?, &launch),
                 }

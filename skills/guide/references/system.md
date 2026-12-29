@@ -170,7 +170,7 @@ An aborted child is simply excluded from the total, which is what makes soft opt
   Clean outcomes are applied; conflicts are reported with their inputs for the `reconciler` to resolve.
 - `ab skills upgrade --check` validates the result (no conflict markers, intact frontmatter `name`, baseline equal to the shipped defaults).
 - `ab skills upgrade --ticket-body` prints the full upgrade procedure as a ticket body (shared setups only).
-- When a new `ab` ships different defaults, `ab up` posts an `Autobuild skill upgrade available` notice to `#intake` and the Director runs the upgrade as an ordinary build.
+- Use `ab skills upgrade --plan` for a read-only classification. Tier 0 means every file is current. Tier 1 covers mechanical installs, removals, adoptions and clean merges limited to `## Repository Customizations`. Tier 2 covers other merges and any conflicted, blocked or released file.
 - `ab-guide` is distributed, baselined, upgraded and linked like a role skill, but it is not a role; so is `ab-tickets`, the ticket-authoring skill.
 - Never edit the skills directory's `.ab-pristine/` by hand.
 
@@ -193,9 +193,9 @@ Rerun `ab skills install --user` after upgrading `ab` to refresh the user-level 
 ### Personal setup: upgrade locally
 
 Personal skills in `.autobuild/skills/` are Git-ignored, so they cannot ship through a build.
-Autobuild makes no automatic edit and files no ticket, build, commit or PR for them.
+Startup applies clean changes locally and preserves unresolved files and conflict evidence. Personal skills never require a ticket, build, commit or PR.
 
-- When a new `ab` ships different defaults, `ab up` posts `Local skill upgrade available` to `#general` (once per release's defaults) and wakes no one.
+- Check the quiet `#general` notice for auto-merged skills or files needing attention. Startup also refreshes unmodified user-level skills already installed.
 - Run `ab skills upgrade` from the main checkout or any build worktree: it always targets the main checkout's `.autobuild/skills/`.
   Resolve each `conflicted` file from its `conflict` view (text only inside the hunks, or after an intact `## Repository Customizations` heading), then rerun it.
 - Run `ab skills upgrade --check` until it passes.
@@ -278,23 +278,18 @@ Promotion never overwrites a team's shared files.
 
 - Mission Control checks GitHub Releases in the background (`[updates]` in `config.md`) and shows at most one top-bar badge beside the title:
   - `↑ <version>`: a newer release on your track; click it (or press `u`) for the release notes and **Upgrade**.
-  - `↑ Upgrading <version>`: an upgrade ticket or build is open; click it to jump there.
-  - `↻ Restart <version>`: the installed `ab` is newer than the one `ab up` runs; click it to restart now.
-- **Upgrade** files a bare `ready` ticket, `Upgrade Autobuild to <version>`, and the Director starts its build like any other.
-- The build is fast-tracked (no `planner`, `plan-reviewer` or `tester` unless the upgrade breaks something).
-  `coder` detects how `ab` is installed (pinned in `package.json`, global npm or bun, Homebrew, standalone, ...), upgrades it the same way, and runs the new binary's `ab skills upgrade`.
-- Conflicts go to a visible `reconciler`; no hidden agent runs anywhere.
-- The build verifies with the newly installed binary, because `ab verify` checks upgraded skills against the defaults embedded in the binary that runs it.
-- A global upgrade with no skill changes needs no PR: the Director closes the ticket and ends the build.
-- After landing a repo-pinned upgrade, the Director runs the package-manager install in the main checkout if its `node_modules` is stale.
+  - `↑ Upgrading <version>` reopens progress or jumps to the active upgrade ticket or build. `↑ PR #<n>` shows the ticketless PR URL.
+  - `↻ Restart <version>` takes priority. Click it to restart now.
+- **Upgrade** runs the same deterministic engine as `ab upgrade` for the selected release. Global npm, bun, pnpm, Homebrew and standalone installs upgrade in place. Mission Control requests an idle restart when supervised and quiet with no unsent input. Unsupported installs show the path, reason and manual command.
+- A repo pin bundles shared Tier 0/1 changes in a worktree. A clean local checkout fast-forwards and syncs dependencies before restart. A dirty checkout gets branch instructions. A forge gets a ticketless PR tracked by `ab up`, with human merge policies surfaced in the Briefing. A merged pin needs a synced install before restart.
+- Startup handles shared skills-only drift the same way. Only Tier 2 or mechanical escalation calls for a fast-track build. Mission Control files `Upgrade Autobuild to <version>` for that fallback. The Lead reuses any existing branch and PR, gets conflicts reconciled and requires review and verification with the new binary.
 - `ab up` probes the installed binary every 30 s and right after builds land; when it is newer, `ab status`, the health check and the Director's prompt report that a restart is ready.
 - The Director then runs `ab restart` in a quiet window.
   The default `when_idle` mode stops new launches, waits for running turns and any unsent composer draft (the badge reads `↻ Restart pending`), then restarts.
 - `ab restart --now` and the `↻ Restart` badge use the normal graceful shutdown; interrupted turns resume after the restart.
 - Restarts happen in place: a native binary re-execs itself (same PID and terminal), and under the npm launcher `ab up` exits with code 75 so the launcher re-resolves the package and respawns it.
   Three rapid restarts in a row stop with a diagnostic instead of looping.
-- Upgrading `ab` by hand still works: the next `ab up` notices the skill drift and posts `Autobuild skill upgrade available` (see Skills and Upgrades).
-- In a personal setup the upgrade build upgrades only `ab` and never merges skills; after the restart, `ab up` posts the local notice (see "Personal setup: upgrade locally").
+- After manual upgrades, restart `ab up` for skill classification. Personal skills stay local even on Tier 2.
 
 ## Runners
 
