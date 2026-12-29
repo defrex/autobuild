@@ -1617,3 +1617,128 @@ fn profile_roster_sync_only_on_startup_and_change() {
     sup.tick_once().unwrap();
     assert_eq!(count(), after);
 }
+
+#[test]
+fn planning_lead_without_repositories_survives_restart() {
+    let tmp = plain();
+    let root = tmp.path();
+    fs::create_dir(root.join("research")).unwrap();
+    let adapter =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_ticket_adapter.py");
+    fs::write(
+        root.join("shop.json"),
+        r#"{"next_id":25,"ts_seq":100,"tickets":{}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("profile.toml"),
+        format!(
+            r#"{}
+[inline.roles.owner]
+kind="project-lead"
+home="admin"
+[inline.roles.lead]
+kind="build-lead"
+assignment_only=true
+instantiable=true
+runner="claude"
+prompt="Coordinate this ticket."
+[inline.trackers.shop]
+source="command"
+namespace="shop"
+command=["python3","{}","--state-file","shop.json"]
+"#,
+            recipe("```toml-assignments\n"),
+            adapter.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("bin/claude"),
+        r#"#!/bin/sh
+set -eu
+test "$AB_ROLE" = lead
+test "$PWD" = "$AB_HOME"
+test -z "${AB_REPO_ROOT-}${AB_REPO-}${AB_BUILD_BRANCH-}${AB_TARGET_BRANCH-}"
+cat > "$AB_BOARD_STATE/$AB_BUILD.prompt"
+ab msg read "$AB_BUILD" | grep 'Build started'
+if AB_BUILD=wrong ab msg post "$AB_BUILD" forged; then exit 2; fi
+if AB_TURN_ID=bad ab msg post "$AB_BUILD" forged; then exit 3; fi
+if AB_REPO=default AB_REPO_ROOT="$PWD" ab msg post "$AB_BUILD" forged; then exit 4; fi
+ab msg post "$AB_BUILD" "Planning from $PWD"
+"#,
+    )
+    .unwrap();
+    let mut ctx = RuntimeContext::profile(&root.join("profile.toml")).unwrap();
+    drop(ctx.admit(&[]).unwrap());
+    for title in ["First", "Second"] {
+        ok(profile(root).args(["ticket", "create", title]));
+    }
+    fail(profile(root).args(["build", "start", "25", "--target", "main"]));
+    fail(profile(root).args(["build", "start", "25", "--lead-dir", "missing"]));
+    let start = ok(profile(root).args([
+        "--source",
+        "shop",
+        "build",
+        "start",
+        "25",
+        "--plan-first",
+        "--lead-dir",
+        "./research",
+        "--json",
+    ]));
+    let v: Value = serde_json::from_str(&start).unwrap();
+    assert_eq!(v["change_count"], 0);
+    assert_eq!(v["completion_mode"], "explicit");
+    assert_eq!(v["lead_home"], root.join("research").to_str().unwrap());
+    assert_eq!(v["project_lead_instance_id"], "owner");
+    assert!(v["branch"].is_null() && v["verify_status"].is_null());
+    fail(profile(root).args(["build", "start", "25"]));
+    let second: Value =
+        serde_json::from_str(&ok(profile(root).args(["build", "start", "26", "--json"]))).unwrap();
+    assert_eq!(second["lead_home"], root.join("admin").to_str().unwrap());
+    fs::rename(root.join("research"), root.join("saved")).unwrap();
+    fs::create_dir(root.join("research")).unwrap();
+    let mut up = Up::start(&mut plain_cmd(root), root);
+    let replies = || {
+        count(
+            root,
+            "SELECT count(*) FROM messages WHERE body LIKE 'Planning from %'",
+        )
+    };
+    up.wait(|_| replies() == 1);
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM instance_home_pins WHERE hold IS NOT NULL"
+        ),
+        1
+    );
+    fs::remove_dir(root.join("research")).unwrap();
+    fs::rename(root.join("saved"), root.join("research")).unwrap();
+    up.wait(|_| replies() == 2);
+    up.stop();
+    Up::start(&mut plain_cmd(root), root).stop();
+    assert_eq!(replies(), 2);
+    assert_eq!(
+        count(root, "SELECT count(*) FROM messages WHERE body='forged'"),
+        0
+    );
+    assert_eq!(
+        count(root, "SELECT count(*) FROM instances WHERE kind='lead'"),
+        2
+    );
+    assert_eq!(count(root, "SELECT count(*) FROM changes"), 0);
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM leases WHERE holder LIKE 'build:%'"
+        ),
+        2
+    );
+    let prompt =
+        fs::read_to_string(root.join(format!("state/{}.prompt", v["slug"].as_str().unwrap())))
+            .unwrap();
+    assert!(prompt.contains("Planning only") && prompt.contains("Coordinate this ticket."));
+    assert!(!root.join(".git").exists());
+}

@@ -2,6 +2,12 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Starting coordination
+
+Use `ab build start <id> [--plan-first] [--lead-dir PATH] [--project-lead NAME]`. For example, with an existing research directory and Shop tracker run `ab --profile profile.toml --source shop build start 25 --plan-first --lead-dir ./research`. A profile starts with no changes and supports status and ticket channel messages. Build updates remain checkout commands. Omit `--repo` at start and use `--target` only when preparing a checkout change.
+
+Start JSON adds `channel_id` and `lead_home` alongside the Build fields. Use the returned channel even when it differs from the slug. Build JSON includes `completion_mode`, `change_count` and `project_lead_instance_id`. Git and verification fields are null unless exactly one change exists.
+
 ### Assigned Project Leads in a checkout
 
 Use `ab build start <id> --project-lead <address>` and inspect the assignment with `ab build show <slug>`. JSON exposes `project_lead_instance_id`. Use `ab director --project-lead <address>`, `ab build reconcile --role <address>`, and `ab runner clear <address>` to operate on one Project Lead. Briefing show and set accept `--channel` and default to general. Named responder channels keep independent pins.

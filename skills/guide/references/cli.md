@@ -196,6 +196,8 @@ ab build reconcile --director --assume-dead --reason "<text>"
 ab build reconcile --role <name> --assume-dead --reason "<text>"
 ```
 
+Use `ab build start <id> --plan-first` for a plain-directory investigation. With a Shop profile and existing research directory run `ab --profile profile.toml --source shop build start 25 --plan-first --lead-dir ./research`. Profile starts always plan first. Omit `--lead-dir` to use the Project Lead’s home for planning or the prepared worktree for default checkout starts. Supply `--target` only for provisioning. Read `channel_id` and `lead_home` from start JSON. On a profile use `status` and `msg read` or `msg post` to follow the Build.
+
 `--role <name>` reconciles a reactive custom role's held orphaned turn. Only that
 role's dispatch is held meanwhile. The role must still be configured (`enabled = false`
 is enough), so restore a removed role before reconciling it. A chat agent

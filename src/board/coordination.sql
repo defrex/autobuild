@@ -24,3 +24,27 @@ INSERT INTO ticket_channels
  FROM builds b JOIN build_channels c ON c.build_id=b.id WHERE b.ticket_id IS NOT NULL
  ) WHERE rank=1
  ON CONFLICT(ticket_id) DO NOTHING;
+
+CREATE TRIGGER IF NOT EXISTS completion_immutable BEFORE UPDATE OF completion_mode ON builds
+WHEN NEW.completion_mode IS NOT OLD.completion_mode
+BEGIN SELECT RAISE(ABORT,'immutable completion mode'); END;
+
+CREATE TABLE IF NOT EXISTS start_intents (
+    ticket_id TEXT PRIMARY KEY NOT NULL REFERENCES tickets(id),
+    attempt TEXT UNIQUE NOT NULL,
+    token TEXT UNIQUE NOT NULL,
+    slug TEXT UNIQUE NOT NULL,
+    request TEXT NOT NULL,
+    prior_status TEXT NOT NULL,
+    repository_id TEXT,
+    branch TEXT,
+    worktree_path TEXT UNIQUE,
+    phase TEXT NOT NULL CHECK(phase IN (
+        'reserved','creating','created','setup_running','setup_done',
+        'tracker_writing','tracker_done','rolling_back','cleanup_failed'
+    )),
+    start_sha TEXT,
+    worktree_pin TEXT,
+    error TEXT,
+    UNIQUE(repository_id,branch)
+);

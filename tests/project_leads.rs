@@ -1129,3 +1129,70 @@ fn unrelated_parent_id_cannot_route_intake_or_supply_build_owner() {
             .is_empty()
     );
 }
+
+#[test]
+fn coordination_only_parent_does_not_select_child_targets() -> anyhow::Result<()> {
+    use autobuild::service::BuildStartOptions;
+    let (_tmp, svc) = setup();
+    let parent = svc.ticket_create_with_options(
+        "Coordinate",
+        "Spec",
+        "ready",
+        None,
+        autobuild::board::CreateTicketOptions {
+            kind: Some("node".into()),
+            ..Default::default()
+        },
+    )?;
+    let started = svc.build_start_detailed(
+        &parent.id,
+        Some("coordinate"),
+        None,
+        &BuildStartOptions {
+            plan_first: true,
+            project_lead: Some("shop-lead".into()),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(started.build.completion_mode, "explicit");
+    assert!(started.build.branch.is_none());
+    assert!(!svc.build_worktrees_root()?.exists());
+    let mut channels = std::collections::HashSet::from([started.channel_id]);
+    for (name, selection, owner) in [
+        ("api", None, "shop-lead"),
+        ("docs", Some("docs-lead"), "docs-lead"),
+    ] {
+        let ticket = svc.ticket_create_with_options(
+            name,
+            "Spec",
+            "ready",
+            None,
+            autobuild::board::CreateTicketOptions {
+                parent_id: Some(parent.id.clone()),
+                ..Default::default()
+            },
+        )?;
+        let child = svc.build_start_detailed(
+            &ticket.id,
+            Some(name),
+            None,
+            &BuildStartOptions {
+                project_lead: selection.map(String::from),
+                ..Default::default()
+            },
+        )?;
+        assert!(channels.insert(child.channel_id));
+        assert_eq!(child.build.project_lead_instance_id, owner);
+        assert_eq!(child.build.completion_mode, "automatic");
+        let change = svc.open_board()?.single_change(&child.build.id)?;
+        assert!(change.integration_change_id.is_none());
+        assert_eq!(change.target_branch, "main");
+    }
+    let board = svc.open_board()?;
+    assert_eq!(
+        board.get_build_by_slug("coordinate")?.unwrap().change_count,
+        0
+    );
+    assert!(board.list_changes(&started.build.id)?.is_empty());
+    Ok(())
+}

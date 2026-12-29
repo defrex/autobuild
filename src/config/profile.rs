@@ -123,6 +123,7 @@ impl ResolvedProfile {
             root,
             Config {
                 tickets,
+                runtime: self.runtime.clone(),
                 roster: Some(self.roster.clone()),
                 channels: self.channels.clone(),
                 ..Default::default()

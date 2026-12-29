@@ -90,7 +90,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     Ok(output)
 }
 
-fn git_stdout(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git_stdout(dir: &Path, args: &[&str]) -> Result<String> {
     let out = run_git(dir, args)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);

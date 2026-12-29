@@ -3851,6 +3851,8 @@ mod tests {
     fn visible_build_rows_excludes_aborted_children_from_total_children() {
         let make_build = |id: &str, slug: &str, target: &str, branch: &str, status: &str| Build {
             repository_id: None,
+            completion_mode: "automatic".into(),
+            change_count: 1,
             project_lead_instance_id: "director".into(),
             id: id.to_string(),
             slug: slug.to_string(),
@@ -3896,6 +3898,8 @@ mod tests {
     fn make_test_build(slug: &str, status: &str) -> Build {
         Build {
             repository_id: None,
+            completion_mode: "automatic".into(),
+            change_count: 1,
             project_lead_instance_id: "director".into(),
             id: format!("bld_{slug}"),
             slug: slug.to_string(),

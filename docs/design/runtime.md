@@ -2,6 +2,12 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Build Lead homes
+
+Both dispatchers check the recorded home before claiming a wake and again immediately before spawn. A missing or replaced home holds delivery until the original directory returns. A failed launch check interrupts the turn with `home-unavailable` and discards its preassigned session. The live turn binds the Lead, Build, role, launch directory identity and permission ceiling.
+
+A profile Lead or a checkout Lead working outside its sole registered worktree receives Board identity, `AB_BUILD` and `AB_HOME` without the repository pair. Managed calls must stay within that home and cannot cross into nested foreign Git directories. Branch variables require a sole change. A checkout Lead in its sole worktree keeps the default checkout binding.
+
 ### Assigned Project Leads in a checkout
 
 Each active Project Lead runs in its instance home. On an explicit checkout, managed Project Lead and reactive commands must supply the canonical configured role home in `AB_HOME`. A home inside the checkout shares its Git binding. For an external home, commands must stay within that directory and cannot cross into a nested foreign Git repository. Any instance’s interactive lease blocks Board handoff. Its health interval, interactive lease, launch facts, fallback revision, cooldown and wake queue are independent. Only the selected intake Project Lead polls ready tickets. A separate reactive intake receives ticket wakes. Health scans include only owned Builds and count open specialist turns as activity. Interactive sessions use a fresh token whose digest holds the lease. Managed CLI calls verify the open turn or interactive lease before privileged operations.

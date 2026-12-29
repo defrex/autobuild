@@ -661,8 +661,18 @@ pub(crate) fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<Ticket> {
     })
 }
 
+pub(crate) struct Kickoff<'a> {
+    pub author: &'a str,
+    pub turn: Option<&'a str>,
+    pub body: &'a str,
+    pub pin: &'a super::assignments::Pin,
+    pub grants: Option<&'a [String]>,
+}
+
 pub(crate) fn row_to_build(row: &Row<'_>) -> rusqlite::Result<Build> {
     Ok(Build {
+        completion_mode: row.get("completion_mode")?,
+        change_count: row.get("change_count")?,
         repository_id: row.get("repository_id")?,
         project_lead_instance_id: row.get("project_lead_instance_id")?,
         id: row.get("id")?,
@@ -2406,7 +2416,9 @@ impl Board {
             true,
             reservation,
             ignore,
+            None,
         )
+        .map(|(build, _)| build)
     }
 
     pub fn create_build_with_changes(
@@ -2414,16 +2426,18 @@ impl Board {
         coord: super::BuildCoordination<'_>,
         changes: &[super::NewChange<'_>],
     ) -> Result<Build> {
-        self.create_coordinated(coord, changes, false, None, false)
+        self.create_coordinated(coord, changes, false, None, false, None)
+            .map(|(build, _)| build)
     }
-    fn create_coordinated(
+    pub(crate) fn create_coordinated(
         &mut self,
         coord: super::BuildCoordination<'_>,
         changes: &[super::NewChange<'_>],
         legacy: bool,
         reservation: Option<&super::coordination::Reservation>,
         ignore: bool,
-    ) -> Result<Build> {
+        kickoff: Option<Kickoff<'_>>,
+    ) -> Result<(Build, String)> {
         let super::BuildCoordination {
             slug,
             ticket_id,
@@ -2432,6 +2446,12 @@ impl Board {
             owner,
             inherited,
         } = coord;
+        let pin = match &kickoff {
+            Some(k) => Some(k.pin.clone()),
+            None if !legacy => Some(super::assignments::Pin::resolve(lead_home)?),
+            None => None,
+        };
+        let mode = if legacy { "automatic" } else { "explicit" };
         anyhow::ensure!(lead_home.is_absolute(), "absolute lead home required");
         let id = format!("bld_{}", &Uuid::new_v4().simple().to_string()[..12]);
         // ADR 028: a new build's channel is named by its slug.
@@ -2444,7 +2464,8 @@ impl Board {
             let reserved = tx
                 .prepare(
                     "SELECT 1 FROM leases WHERE holder LIKE 'setup:%'
- AND resource IN ('ticket:'||?,'attempt:'||?) AND expires_at>?",
+ AND resource IN ('ticket:'||?1,'attempt:'||?2) AND expires_at>?3
+ UNION ALL SELECT 1 FROM start_intents WHERE ticket_id=?1 OR slug=?2",
                 )?
                 .exists(params![ticket_id, slug, now])?;
             anyhow::ensure!(!reserved, "attempt reserved");
@@ -2479,18 +2500,50 @@ impl Board {
         if let Some(kind) = taken {
             anyhow::bail!("channel #{ch_id} already exists (kind {kind})");
         }
+        anyhow::ensure!(
+            tx.prepare(
+                "SELECT 1 FROM instances WHERE id=? AND lifecycle='active' AND kind='director'"
+            )?
+            .exists([&owner])?,
+            "inactive Project Lead"
+        );
         for c in changes {
+            if !legacy {
+                anyhow::ensure!(c.worktree_path.try_exists()?, "missing change worktree");
+            }
+            if kickoff.is_some() {
+                anyhow::ensure!(
+                    super::changes::registered(c.worktree_path)? == *c.checkout
+                        && crate::git::current_branch(c.worktree_path)? == c.branch
+                        && Some(crate::git::head_sha(c.worktree_path)?.as_str()) == c.head_sha,
+                    "worktree changed before kickoff"
+                );
+            }
             super::changes::insert(&tx, &id, c, legacy)?;
         }
-        tx.execute("INSERT INTO builds(id,slug,ticket_id,status,stage,summary,turns_budget,created_at,updated_at,project_lead_instance_id)
-          VALUES(?1,?2,?3,'active','init','Build created',?4,?5,?5,?6)",params![id,slug,ticket_id,turns_budget,now,owner])?;
+        tx.execute("INSERT INTO builds(id,slug,ticket_id,status,stage,summary,turns_budget,created_at,updated_at,project_lead_instance_id,completion_mode)
+          VALUES(?1,?2,?3,'active','init','Build created',?4,?5,?5,?6,?7)",params![id,slug,ticket_id,turns_budget,now,owner,mode])?;
         anyhow::ensure!(
             tx.execute(
                 "UPDATE instances SET home=? WHERE build_id=? AND kind='lead' AND home=''",
-                params![lead_home.to_str(), id]
+                params![
+                    pin.as_ref().map(|p| p.home.as_str()).or(lead_home.to_str()),
+                    id
+                ]
             )? == 1,
             "missing lead instance"
         );
+        if let Some(pin) = pin {
+            pin.check()?;
+            let lead = format!("lead:{slug}");
+            pin.insert(&tx, &lead)?;
+            if let Some(grants) = kickoff.as_ref().and_then(|k| k.grants) {
+                tx.execute(
+                    "UPDATE instance_home_pins SET grants=? WHERE instance_id=?",
+                    params![serde_json::to_string(grants)?, lead],
+                )?;
+            }
+        }
         let prior: Option<String> = tx
             .query_row(
                 "SELECT channel_id FROM ticket_channels WHERE ticket_id=?",
@@ -2544,9 +2597,27 @@ impl Board {
                 let _ = Self::recompute_local_dependents_tx(&tx, tid, &now)?;
             }
         }
+        if let Some(k) = kickoff {
+            Self::post_message_with_options_tx(
+                &tx,
+                &channel,
+                None,
+                k.author,
+                k.body,
+                &[Attachment {
+                    kind: "ticket".into(),
+                    reference: ticket_id.context("missing ticket")?.into(),
+                }],
+                PostOptions {
+                    author_turn: k.turn,
+                    ..Default::default()
+                },
+                &now,
+            )?;
+        }
+        let build = tx.query_row("SELECT * FROM build_compat WHERE id=?", [&id], row_to_build)?;
         tx.commit()?;
-        self.get_build_by_slug(slug)?
-            .context("build missing immediately after insert")
+        Ok((build, channel))
     }
 
     pub fn get_build_by_slug(&self, slug: &str) -> Result<Option<Build>> {

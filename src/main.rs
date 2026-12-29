@@ -548,6 +548,19 @@ fn format_status_build_line(b: &autobuild::board::Build) -> String {
         .as_deref()
         .map(|r| format!(" BLOCKED: {r}"))
         .unwrap_or_default();
+    if let Some(summary) = b.coordination_summary() {
+        return format!(
+            "{} [{} | {} | {summary} | {} completion | owner {} | turns:{}/{}] {}{blocked}",
+            b.slug,
+            b.status,
+            b.stage,
+            b.completion_mode,
+            b.project_lead_instance_id,
+            b.turns_used,
+            b.turns_budget,
+            b.summary
+        );
+    }
     let pr = b
         .pr_inline_label()
         .map(|l| format!(" | {l}"))
@@ -1410,21 +1423,13 @@ fn ticket_input(cmd: &mut TicketCmd) -> Option<&mut String> {
 fn select_tracker(
     ctx: &RuntimeContext,
     name: Option<&str>,
-    cmd: &mut TicketCmd,
+    id: Option<&mut String>,
+    writing: bool,
     actor: String,
 ) -> Result<Service> {
     use autobuild::tickets::identity::TicketKey;
     let p = ctx.current();
     let mut choices = std::collections::BTreeMap::new();
-    let writing = matches!(
-        cmd,
-        TicketCmd::Create { .. }
-            | TicketCmd::Block { .. }
-            | TicketCmd::Unblock { .. }
-            | TicketCmd::Update { .. }
-            | TicketCmd::Import { dry_run: false, .. }
-    );
-    let id = ticket_input(cmd);
     let key = id
         .as_deref()
         .map(|s| TicketKey::parse(s))
@@ -1499,7 +1504,7 @@ fn ticket_json(svc: &Service, value: &impl Serialize) -> Result<()> {
     print_json(&v)
 }
 
-fn run_profile(cli: Cli, path: &Path) -> Result<()> {
+fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
     use Commands::*;
     let as_flag = match &cli.command {
         Msg {
@@ -1515,6 +1520,9 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
         | Status { .. }
         | Msg {
             cmd: MsgCmd::Read { .. },
+        }
+        | Build {
+            cmd: BuildCmd::Start { .. },
         }
         | Ticket { .. }
         | Restart { .. }
@@ -1602,8 +1610,33 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
     if inspect {
         return inspect_checkout(&ctx, &p.repos[ctx.selected.as_ref().unwrap()].base_branch);
     }
+    if let Build {
+        cmd: BuildCmd::Start {
+            ticket_id, target, ..
+        },
+    } = &mut cli.command
+    {
+        ctx.open_existing()?;
+        anyhow::ensure!(target.is_none(), "--target requires worktree provisioning");
+        let svc = select_tracker(&ctx, cli.source.as_deref(), Some(ticket_id), false, actor)?;
+        return run_repo_command(cli.command, cli.json, svc, None);
+    }
     if let Ticket { mut cmd } = cli.command {
-        let svc = select_tracker(&ctx, cli.source.as_deref(), &mut cmd, actor)?;
+        let writing = matches!(
+            &cmd,
+            TicketCmd::Create { .. }
+                | TicketCmd::Block { .. }
+                | TicketCmd::Unblock { .. }
+                | TicketCmd::Update { .. }
+                | TicketCmd::Import { dry_run: false, .. }
+        );
+        let svc = select_tracker(
+            &ctx,
+            cli.source.as_deref(),
+            ticket_input(&mut cmd),
+            writing,
+            actor,
+        )?;
         return run_repo_command(Ticket { cmd }, cli.json, svc, None);
     }
     let mut board = ctx.open_existing()?;
@@ -3046,18 +3079,24 @@ fn run_repo_command(
         }
         Commands::Build { cmd } => match cmd {
             BuildCmd::Start {
+                plan_first,
+                lead_dir,
                 project_lead,
                 ticket_id,
                 slug,
                 target,
                 ignore_blockers,
             } => {
-                emit_config_warnings(&svc.layout, cli_json);
+                if !svc.profile_tracker() {
+                    emit_config_warnings(&svc.layout, cli_json);
+                }
                 let started = svc.build_start_detailed(
                     &ticket_id,
                     slug.as_deref(),
                     target.as_deref(),
                     &BuildStartOptions {
+                        plan_first,
+                        lead_dir,
                         ignore_blockers,
                         project_lead,
                     },
@@ -3065,9 +3104,14 @@ fn run_repo_command(
                 for w in &started.warnings {
                     eprintln!("warning: {w}");
                 }
-                let b = started.build;
+                let b = &started.build;
                 if cli_json {
-                    print_json(&b)?;
+                    print_json(&started)?;
+                } else if b.change_count == 0 {
+                    println!(
+                        "Started build `{}` (planning, channel `#{}`, owner {}, explicit completion, home {})",
+                        b.slug, started.channel_id, b.project_lead_instance_id, started.lead_home
+                    );
                 } else {
                     println!(
                         "Started build `{}` (branch `{}`, target `{}`, channel `#{}`)",
@@ -3075,6 +3119,10 @@ fn run_repo_command(
                         b.branch.as_deref().unwrap_or("—"),
                         b.target_branch.as_deref().unwrap_or("—"),
                         started.channel_id
+                    );
+                    println!(
+                        "  Project Lead: {} | completion: {} | Lead home: {}",
+                        b.project_lead_instance_id, b.completion_mode, started.lead_home
                     );
                     println!("  worktree: {}", b.worktree_path.as_deref().unwrap_or("—"));
                 }
@@ -3087,16 +3135,11 @@ fn run_repo_command(
                     println!("(no builds)");
                 } else {
                     for b in &list {
-                        print!("[{}] ", b.project_lead_instance_id);
                         println!(
-                            "{} [{} | {} | verify:{} | turns:{}/{}] {}",
-                            b.slug,
-                            b.status,
-                            b.stage,
-                            b.verify_status.as_deref().unwrap_or("—"),
-                            b.turns_used,
-                            b.turns_budget,
-                            b.summary
+                            "[{} · {}] {}",
+                            b.project_lead_instance_id,
+                            b.completion_mode,
+                            format_status_build_line(b)
                         );
                     }
                 }
@@ -3110,22 +3153,32 @@ fn run_repo_command(
                     println!("Build `{}` ({})", b.slug, b.id);
                     println!("  Project Lead: {}", b.project_lead_instance_id);
                     println!(
-                        "  ticket: {:?} | target: {} | branch: {}",
-                        b.ticket_id,
-                        b.target_branch.as_deref().unwrap_or("—"),
-                        b.branch.as_deref().unwrap_or("—")
+                        "  Lead home: {} | completion: {}",
+                        detail.lead_home, b.completion_mode
                     );
+                    if let Some(summary) = b.coordination_summary() {
+                        println!("  ticket: {:?} | {summary}", b.ticket_id);
+                    } else {
+                        println!(
+                            "  ticket: {:?} | target: {} | branch: {}",
+                            b.ticket_id,
+                            b.target_branch.as_deref().unwrap_or("—"),
+                            b.branch.as_deref().unwrap_or("—")
+                        );
+                    }
                     println!(
                         "  status: {} | stage: {} | turns: {}/{}",
                         b.status, b.stage, b.turns_used, b.turns_budget
                     );
-                    println!(
-                        "  verify: {} (sha={:?}, receipt={:?})",
-                        b.verify_status.as_deref().unwrap_or("—"),
-                        b.verify_sha,
-                        b.verify_receipt_id
-                    );
-                    println!("  worktree: {}", b.worktree_path.as_deref().unwrap_or("—"));
+                    if b.change_count == 1 {
+                        println!(
+                            "  verify: {} (sha={:?}, receipt={:?})",
+                            b.verify_status.as_deref().unwrap_or("—"),
+                            b.verify_sha,
+                            b.verify_receipt_id
+                        );
+                        println!("  worktree: {}", b.worktree_path.as_deref().unwrap_or("—"));
+                    }
                     if let Some(ch) = &detail.channel {
                         println!("  channel: #{}", ch.id);
                     }

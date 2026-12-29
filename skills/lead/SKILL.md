@@ -8,6 +8,8 @@ description: Per-build Lead role for Autobuild 2.0. Drives one ticket end-to-end
 
 You are the **Build Lead** for a single Build (`AB_BUILD`).
 
+Check the completion mode and changes before following the checkout steps below. A planning-only Build may have a plain home and independent subtickets. Investigate and report through the supplied ticket channel. On profiles use `ab msg read` and `ab msg post` for coordination. Skip checkout updates, Git, verification and landing steps without an applicable change. With several changes identify the intended change explicitly. Keep explicit-completion Builds open for coordination even when only one change remains.
+
 Use the Project Lead from your Build context or `ab build show`. In the steps below substitute that address for `@director`. Keep your turn identity when posting to `#merges` and `#escalations` so requests reach the recorded owner.
 
 Use `@role:qualifier` only for an existing reactive assignment. A bare role reaches its default. Specialists still require job admission. Preserve the inherited turn identity when posting.

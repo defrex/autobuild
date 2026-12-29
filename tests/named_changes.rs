@@ -250,3 +250,53 @@ fn writer_and_second_change_cannot_both_win() -> anyhow::Result<()> {
     assert!(!db.conn().prepare("SELECT 1 FROM specialist_jobs j JOIN build_compat b ON j.build_id=b.id WHERE j.write_access AND b.change_count!=1")?.exists([])?);
     Ok(())
 }
+
+#[test]
+fn upgrade_split_board_backfills_mode_once_and_replaces_event_triggers() -> anyhow::Result<()> {
+    let d = tempfile::tempdir()?;
+    let home = d.path();
+    let path = home.join("board.db");
+    let binding = checkout(&home.join("api"));
+    let mut db = Board::open_and_init(&path)?;
+    let team = db.create_build_with_changes(coord("team", home), &[])?;
+    db.create_build_with_changes(coord("single", home), &[change("api", &binding)])?;
+    db.conn().execute_batch("DROP TRIGGER completion_immutable;
+        DROP TRIGGER trg_board_events_messages_v4;
+        DROP TRIGGER trg_board_events_builds_update_v4;
+        DROP TRIGGER trg_board_events_builds_insert_v4;
+        DROP TRIGGER trg_board_events_briefing_v4;
+        DROP TABLE start_intents;
+        ALTER TABLE builds DROP COLUMN completion_mode;
+        CREATE TRIGGER trg_board_events_builds_update_v3 AFTER UPDATE ON builds BEGIN SELECT raise(ABORT,'old event'); END;")?;
+    drop(db);
+    let mut db = Board::open_and_init(&path)?;
+    assert_eq!(
+        db.get_build_by_slug("single")?.unwrap().completion_mode,
+        "automatic"
+    );
+    assert_eq!(
+        db.get_build_by_slug("team")?.unwrap().completion_mode,
+        "explicit"
+    );
+    assert!(
+        !db.conn()
+            .prepare("SELECT 1 FROM sqlite_schema WHERE name GLOB 'trg_board_events_*_v3'")?
+            .exists([])?
+    );
+    assert!(
+        db.conn()
+            .execute(
+                "UPDATE builds SET completion_mode='automatic' WHERE slug='team'",
+                []
+            )
+            .is_err()
+    );
+    db.add_change(&team.id, change("api", &binding))?;
+    drop(db);
+    let mut db = Board::open_and_init(&path)?;
+    let updated = db.update_build_fields("team", None, Some("research"), None, None, None)?;
+    assert_eq!(updated.change_count, 1);
+    assert_eq!(updated.completion_mode, "explicit");
+    assert!(db.conn().prepare("SELECT 1 FROM board_events WHERE build_id=? AND json_extract(payload_json,'$.build.change_count')=1 AND json_extract(payload_json,'$.build.completion_mode')='explicit'")?.exists([team.id])?);
+    Ok(())
+}

@@ -140,6 +140,13 @@ pub(super) fn insert(
             && c.checkout.main_root.is_absolute(),
         "expected absolute paths"
     );
+    ensure!(
+        !db.prepare(
+            "SELECT 1 FROM start_intents WHERE worktree_path=? OR (repository_id=? AND branch=?)"
+        )?
+        .exists(params![path, repo, c.branch])?,
+        "change reserved by pending start"
+    );
     if let Some(identity) = super::read_identity(db)?
         && !identity.checkouts.is_empty()
     {
@@ -279,7 +286,9 @@ impl Board {
 pub(super) fn current(db: &Connection) -> Result<bool> {
     Ok(db.prepare("SELECT 1 WHERE
       (SELECT count(*) FROM sqlite_schema WHERE name IN ('build_compat','changes_branch','changes_target','changes_pr','change_identity','receipt_replacement','receipt_binding','receipt_delete','journal_binding','journal_lineage','change_check_INSERT','change_check_UPDATE'))=12
-      AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='idx_forge_events_seen_build' OR name GLOB 'trg_board_events_*_v[12]')
+      AND EXISTS(SELECT 1 FROM pragma_table_info('builds') WHERE name='completion_mode')
+      AND (SELECT count(*) FROM sqlite_schema WHERE name IN ('start_intents','completion_immutable'))=2
+      AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='idx_forge_events_seen_build' OR name GLOB 'trg_board_events_*_v[123]')
       AND NOT EXISTS(SELECT 1 FROM pragma_table_info('builds') WHERE name IN (SELECT name FROM pragma_table_info('changes') WHERE name!='id'))
       AND NOT EXISTS(SELECT 1 FROM pragma_table_info('forge_events_seen') WHERE name='build_id')
       AND (SELECT group_concat(name) FROM pragma_table_info('forge_events_seen') WHERE pk>0)='change_id,dedupe_key'
@@ -302,7 +311,7 @@ pub(super) fn drop_legacy_triggers(db: &Connection) -> Result<()> {
         .prepare(
             "SELECT name FROM sqlite_schema WHERE type='trigger' AND name!='instance_reserve' AND
           (name GLOB 'instance_*' OR name GLOB 'guard_*' OR name GLOB 'owner_*'
-           OR name GLOB 'bind_*' OR name GLOB 'trg_board_events_*_v[12]')",
+           OR name GLOB 'bind_*' OR name GLOB 'trg_board_events_*_v[123]')",
         )?
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

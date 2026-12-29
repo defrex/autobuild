@@ -6061,6 +6061,7 @@ fn build_start_warns_on_icebox_and_blocked_tickets_and_status_excludes_icebox() 
             &BuildStartOptions {
                 project_lead: None,
                 ignore_blockers: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -6587,4 +6588,261 @@ fn worktree_commands_read_main_checkout_local_toml() {
         "{stderr}"
     );
     assert_clean();
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_leads_use_pinned_homes_and_wait_for_setup() -> anyhow::Result<()> {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    let outside = TempDir::new()?;
+    let research = root.join("research");
+    fs::create_dir(&research)?;
+    run_git(&research, &["init", "-q", "nested"]);
+    let runner = root.join("runner");
+    support::write_exec(
+        &runner,
+        format!(
+            r#"#!/bin/sh
+set -eu
+cat > "$AB_BOARD_STATE/$AB_BUILD.prompt"
+test "$PWD" = "$AB_HOME"
+case "$AB_BUILD" in
+  bound) test "$AB_REPO" = default && test -f ready-marker || exit 1 ;;
+  *)
+    test -z "${{AB_REPO-}}${{AB_REPO_ROOT-}}"
+    if AB_REPO=default AB_REPO_ROOT="{}" "{}" msg post "$AB_BUILD" forged; then exit 2; fi
+    if (cd .. && "{}" msg post "$AB_BUILD" escaped); then exit 3; fi
+    if test -d nested && (cd nested && "{}" msg post "$AB_BUILD" nested); then exit 4; fi
+    ;;
+esac
+"{}" msg read "$AB_BUILD" | grep 'Build started'
+"{}" build update --stage investigating
+"{}" msg post "$AB_BUILD" "Ready in $PWD"
+"#,
+            root.display(),
+            env!("CARGO_BIN_EXE_ab"),
+            env!("CARGO_BIN_EXE_ab"),
+            env!("CARGO_BIN_EXE_ab"),
+            env!("CARGO_BIN_EXE_ab"),
+            env!("CARGO_BIN_EXE_ab"),
+            env!("CARGO_BIN_EXE_ab")
+        ),
+    );
+    write_config(
+        root,
+        &format!(
+            r#"base_branch="main"
+[director]
+mode="interactive"
+[commands]
+setup="touch ready-marker"
+[roles.default]
+runner="cmd:{}"
+"#,
+            runner.display()
+        ),
+    );
+    let svc = support::service_for_repo(root.into(), "user".into(), None)?;
+    svc.init(false)?;
+    let mut ctx = autobuild::context::RuntimeContext::legacy(root)?;
+    let admission = ctx.admit(&[])?;
+    for (slug, plan_first, lead_dir) in [
+        ("subdir", true, Some(research.clone())),
+        ("outside", true, Some(outside.path().into())),
+        ("alternate", false, Some(outside.path().into())),
+        ("bound", false, None),
+    ] {
+        let ticket = svc.ticket_create(slug, "Spec", "triage", None)?;
+        let start = svc.build_start_detailed(
+            &ticket.id,
+            Some(slug),
+            None,
+            &BuildStartOptions {
+                plan_first,
+                lead_dir,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(start.build.branch.is_none(), plan_first);
+        assert_eq!(
+            git::branch_exists(root, &format!("ab/{slug}"))?,
+            !plan_first
+        );
+    }
+    let mut supervisor =
+        Supervisor::new(root.into(), Config::load(root)?).with_admission(admission);
+    wait_until_idle(&mut supervisor, 160);
+    for build in svc.build_list(false)? {
+        let detail = svc.build_show(Some(&build.slug))?;
+        let messages = svc
+            .open_board()?
+            .read_messages(Some(&build.slug), None, None, 20)?;
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.body == format!("Ready in {}", detail.lead_home)),
+            "{}: {messages:?} {:?}",
+            build.slug,
+            detail.recent_turns
+        );
+        assert_eq!(build.stage, "investigating");
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m.body.as_str(), "nested" | "escaped" | "forged"))
+        );
+        if build.change_count == 0 {
+            let prompt =
+                fs::read_to_string(root.join(format!(".autobuild/{}.prompt", build.slug)))?;
+            assert!(prompt.contains("Planning only") && !prompt.contains("- Target branch:"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn atomic_kickoff_failure_and_cleanup_hold() -> anyhow::Result<()> {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    write_config(root, "base_branch='main'");
+    let mut svc = support::service_for_repo(root.into(), "user".into(), None)?;
+    svc.init(false)?;
+    let ticket = svc.ticket_create("Retry", "Spec", "triage", None)?;
+    let db = svc.open_board()?;
+    db.conn().execute_batch("CREATE TRIGGER reject_kickoff BEFORE INSERT ON messages WHEN NEW.body LIKE '@lead Build started%' BEGIN SELECT raise(ABORT,'no kickoff'); END;")?;
+    let start = |s: &Service| s.build_start(&ticket.id, Some("retry"), None);
+    assert!(start(&svc).unwrap_err().to_string().contains("no kickoff"));
+    assert!(!git::branch_exists(root, "ab/retry")?);
+    assert!(db.get_build_by_slug("retry")?.is_none() && db.instance("lead:retry")?.is_none());
+    assert!(
+        db.get_active_lease(&format!("ticket:{}", ticket.id))?
+            .is_none()
+    );
+    db.conn().execute_batch("DROP TRIGGER reject_kickoff")?;
+    svc.config.commands.setup = Some("exit 3".into());
+    assert!(start(&svc).is_err());
+    assert!(!git::branch_exists(root, "ab/retry")?);
+    svc.config.commands.setup = Some("echo preserve > unexpected; exit 3".into());
+    assert!(
+        start(&svc)
+            .unwrap_err()
+            .to_string()
+            .contains("reconcile manually")
+    );
+    assert!(
+        svc.build_worktrees_root()?
+            .join("retry/unexpected")
+            .exists()
+    );
+    assert!(
+        svc.build_start(&ticket.id, None, None)
+            .unwrap_err()
+            .to_string()
+            .contains("cleanup_failed")
+    );
+    assert!(db.list_pending_wakes(Some("lead:retry"))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn expired_setup_reuses_matching_work_without_replaying_commands() -> anyhow::Result<()> {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    write_config(
+        root,
+        "base_branch='main'\n[commands]\nsetup='echo setup >> marker'",
+    );
+    let svc = support::service_for_repo(root.into(), "user".into(), None)?;
+    svc.init(false)?;
+    let board = svc.open_board()?;
+    for phase in ["created", "setup_done", "tracker_done", "setup_running"] {
+        let slug = phase.replace('_', "-");
+        let ticket = svc.ticket_create(phase, "Spec", "triage", None)?;
+        // Fence the creator exactly at a durable boundary, before its next effect.
+        board.conn().execute_batch(&format!("CREATE TRIGGER lose_start AFTER UPDATE OF phase ON start_intents
+            WHEN NEW.phase='{phase}' BEGIN UPDATE leases SET expires_at='2000' WHERE holder=NEW.token; END;"))?;
+        assert!(svc.build_start(&ticket.id, Some(&slug), None).is_err());
+        board.conn().execute_batch("DROP TRIGGER lose_start")?;
+        assert!(board.get_build_by_slug(&slug)?.is_none());
+        assert!(board.instance(&format!("lead:{slug}"))?.is_none());
+        assert!(svc.build_start(&ticket.id, Some("other"), None).is_err());
+        let retry = svc.build_start(&ticket.id, Some(&slug), None);
+        let marker = svc.build_worktrees_root()?.join(&slug).join("marker");
+        if phase == "setup_running" {
+            assert!(retry.unwrap_err().to_string().contains("setup_running"));
+            assert!(svc.build_start(&ticket.id, None, None).is_err());
+        } else {
+            let b = retry?;
+            assert_eq!(b.slug, slug);
+            assert_eq!(
+                board
+                    .list_pending_wakes(Some(&format!("lead:{slug}")))?
+                    .len(),
+                1
+            );
+            assert_eq!(fs::read_to_string(marker)?, "setup\n");
+            let lease = board
+                .get_active_lease(&format!("ticket:{}", ticket.id))?
+                .unwrap();
+            assert_eq!(lease.holder, format!("build:{slug}"));
+            assert!(
+                DateTime::parse_from_rfc3339(&lease.expires_at)?
+                    > chrono::Utc::now() + chrono::Duration::hours(23)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn killed_setup_is_renewed_while_live_and_never_replayed() -> anyhow::Result<()> {
+    use std::process::Stdio;
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    write_config(
+        root,
+        r#"base_branch="main"
+[runtime]
+lease_ttl_seconds=2
+[commands]
+setup="echo once >> calls; for i in $(seq 1 200); do test -e release && break; sleep 0.05; done"
+"#,
+    );
+    let svc = support::service_for_repo(root.into(), "user".into(), None)?;
+    svc.init(false)?;
+    let ticket = svc.ticket_create("Interrupted", "Spec", "triage", None)?;
+    let db = svc.open_board()?;
+    let path = svc.build_worktrees_root()?.join("interrupted");
+    let mut child = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root)
+        .args(["build", "start", &ticket.id, "--slug", "interrupted"])
+        .stdout(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !path.join("calls").exists() {
+        assert!(child.try_wait()?.is_none() && Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(25));
+    }
+    thread::sleep(Duration::from_millis(2200));
+    let key = format!("ticket:{}", ticket.id);
+    let live = db.get_active_lease(&key)?.is_some();
+    child.kill()?;
+    child.wait()?;
+    fs::write(path.join("release"), "")?;
+    assert!(live, "setup reservation expired while creator was live");
+    db.conn().execute(
+        "UPDATE leases SET expires_at='2000' WHERE holder LIKE 'setup:%'",
+        [],
+    )?;
+    assert!(
+        svc.build_start(&ticket.id, Some("interrupted"), None)
+            .unwrap_err()
+            .to_string()
+            .contains("setup_running")
+    );
+    assert!(db.list_builds(true)?.is_empty());
+    assert!(db.list_pending_wakes(Some("lead:interrupted"))?.is_empty());
+    assert_eq!(fs::read_to_string(path.join("calls"))?, "once\n");
+    Ok(())
 }

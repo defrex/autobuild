@@ -347,3 +347,90 @@ fn termination_after_success_preserves_the_original_result() {
         1
     );
 }
+
+#[test]
+fn lead_rechecks_home_between_claim_and_spawn() -> Result<()> {
+    let (dir, ctx, mut board, _) = fixture();
+    let home = dir.path().join("planning");
+    fs::create_dir(&home)?;
+    let build = board.create_build_with_changes(
+        crate::board::BuildCoordination {
+            slug: "research",
+            ticket_id: None,
+            lead_home: &home,
+            turns_budget: 5,
+            owner: None,
+            inherited: None,
+        },
+        &[],
+    )?;
+    let actor = "lead:research";
+    board.post_message("research", None, "user", "@lead Investigate", &[])?;
+    let wakes = board
+        .claim_wakes_for_target(actor)?
+        .into_iter()
+        .map(|w| w.id)
+        .collect::<Vec<_>>();
+    assert_eq!(wakes.len(), 1);
+    let launch = LaunchSpec {
+        actor,
+        build_id: Some(&build.id),
+        ..spec("research-turn", &wakes)
+    };
+    board
+        .launch_turn_captured_with_role_limit(&launch, None)?
+        .unwrap();
+    crate::board::assignments::check_build_turn(
+        board.conn(),
+        actor,
+        "lead",
+        launch.turn_id,
+        &home,
+        Some("research"),
+    )?;
+    fs::rename(&home, dir.path().join("old"))?;
+    fs::create_dir(&home)?;
+    let request = TurnRequest {
+        actor: actor.into(),
+        role: "lead".into(),
+        turn_id: launch.turn_id.into(),
+        build_slug: Some(build.slug),
+        build_branch: None,
+        target_branch: None,
+        workdir: home.clone(),
+        repo_root: dir.path().into(),
+        prompt: "Check".into(),
+        runner: ResolvedRoleRunner {
+            runner: "sh:touch launched".into(),
+            model: None,
+            args: vec![],
+        },
+        timeout_seconds: 3,
+        override_scope: None,
+        process_registry: None,
+    };
+    let ctl = TurnControl {
+        child: Some(ctx.identity.child(home.clone(), None)),
+        pinned_db: Some(ctx.identity.db()),
+        ..Default::default()
+    };
+    let result = run_headless_turn_with(&request, &ctl);
+    let input = completion_input(launch.turn_id, result, GUARD.map(str::to_owned), None, None);
+    assert_eq!(
+        input.classified.cause,
+        Some(OutcomeCause::HomeUnavailable),
+        "{:?}",
+        input.error
+    );
+    board.complete_turn(&input)?;
+    assert!(!home.join("launched").exists());
+    assert!(
+        board
+            .get_turn_run(launch.turn_id)?
+            .unwrap()
+            .runner_session_id
+            .is_none()
+    );
+    assert_eq!(board.list_pending_wakes(Some(actor))?.len(), 1);
+    Ok(())
+}

@@ -36,6 +36,8 @@ fn ticket(id: &str, title: &str, status: &str) -> Ticket {
 fn build(slug: &str, status: &str, ticket_id: Option<&str>) -> Build {
     Build {
         repository_id: None,
+        completion_mode: "automatic".into(),
+        change_count: 1,
         project_lead_instance_id: "director".into(),
         id: format!("bld_{slug}"),
         slug: slug.to_string(),

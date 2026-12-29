@@ -115,7 +115,79 @@ pub struct Reservation {
     token: String,
     pub slug: String,
     pub ticket: String,
+    ttl: i64,
+    pub(crate) phase: String,
+    pub(crate) sha: Option<String>,
+    pub(crate) pin: Option<super::assignments::Pin>,
+    pub(crate) prior: String,
+    pub(crate) attempt: String,
 }
+pub(crate) struct StartRequest<'a> {
+    pub fingerprint: String,
+    pub prior_status: &'a str,
+    pub git: Option<(&'a std::path::Path, &'a std::path::Path)>,
+}
+
+impl Reservation {
+    pub(crate) fn advance(&mut self, next: &str, error: Option<&str>) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.db.conn(),
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        self.check(&tx)?;
+        let pin = self.pin.as_ref().map(serde_json::to_string).transpose()?;
+        ensure!(tx.execute("UPDATE start_intents SET phase=?,start_sha=?,worktree_pin=?,error=? WHERE token=? AND phase=?",
+            params![next,self.sha,pin,error,self.token,self.phase])?==1,"lost start intent for {}",self.slug);
+        tx.commit()?;
+        self.phase = next.into();
+        Ok(())
+    }
+    pub(crate) fn rolled_back(&self) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.db.conn(),
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        self.check(&tx)?;
+        ensure!(
+            tx.execute(
+                "DELETE FROM start_intents WHERE token=? AND phase='rolling_back'",
+                [&self.token]
+            )? == 1,
+            "lost rollback intent"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    // A separate connection renews both leases while a synchronous adapter or setup runs.
+    pub(crate) fn renew(&self) -> Result<std::sync::mpsc::Sender<()>> {
+        let db = Board::open(self.db.path())?;
+        let (stop, rx) = std::sync::mpsc::channel();
+        let token = self.token.clone();
+        let ttl = self.ttl;
+        std::thread::Builder::new()
+            .name("start-lease".into())
+            .spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    rx.recv_timeout(std::time::Duration::from_secs(ttl as u64) / 3)
+                {
+                    let now = chrono::Utc::now();
+                    let until = (now + chrono::Duration::seconds(ttl)).to_rfc3339();
+                    if !matches!(
+                        db.conn().execute(
+                            "UPDATE leases SET expires_at=? WHERE holder=? AND expires_at>?",
+                            params![until, token, now.to_rfc3339()]
+                        ),
+                        Ok(2)
+                    ) {
+                        break;
+                    }
+                }
+            })?;
+        Ok(stop)
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         let _ = self
@@ -154,10 +226,21 @@ impl Reservation {
                     .exists([&self.ticket])?,
             "ticket blockers changed"
         );
-        db.execute(
-            "UPDATE leases SET holder='build:'||? WHERE holder=? AND resource='ticket:'||?",
-            params![slug, self.token, self.ticket],
-        )?;
+        if !self.attempt.is_empty() {
+            ensure!(
+                db.execute(
+                    "DELETE FROM start_intents WHERE token=? AND phase='tracker_done'",
+                    [&self.token]
+                )? == 1,
+                "incomplete start"
+            );
+        }
+        let until =
+            (chrono::Utc::now() + chrono::Duration::seconds(self.ttl.max(86400))).to_rfc3339();
+        ensure!(db.execute(
+            "UPDATE leases SET holder='build:'||?,expires_at=? WHERE holder=? AND resource='ticket:'||?",
+            params![slug,until,self.token,self.ticket],
+        )?==1,"lost ticket reservation");
         db.execute("DELETE FROM leases WHERE holder=?", [&self.token])?;
         Ok(())
     }
@@ -168,6 +251,15 @@ impl Board {
         ticket: &str,
         slugs: impl Iterator<Item = String>,
         ttl: i64,
+    ) -> Result<Reservation> {
+        self.reserve_start(ticket, slugs, ttl, None)
+    }
+    pub(crate) fn reserve_start(
+        &mut self,
+        ticket: &str,
+        slugs: impl Iterator<Item = String>,
+        ttl: i64,
+        request: Option<StartRequest<'_>>,
     ) -> Result<Reservation> {
         ensure!(ttl > 0, "positive reservation TTL required");
         let db = Board::open(self.path())?;
@@ -194,11 +286,57 @@ impl Board {
             "ticket `{ticket}` is already claimed by another active build"
         );
         let mut selected = None;
-        {
+        let mut attempt = String::new();
+        let mut prior = String::new();
+        let mut phase = "reserved".to_owned();
+        let mut sha = None;
+        let mut pin = None;
+        let pending = tx
+            .query_row(
+                "SELECT slug,attempt,request,phase,prior_status,start_sha,worktree_pin,error
+             FROM start_intents WHERE ticket_id=?",
+                [ticket],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((slug, original, saved, state, old_status, head, identity, error)) = pending {
+            let resumable = matches!(
+                state.as_str(),
+                "reserved"
+                    | "creating"
+                    | "created"
+                    | "setup_done"
+                    | "tracker_writing"
+                    | "tracker_done"
+            );
+            ensure!(
+                resumable && request.as_ref().is_some_and(|r| r.fingerprint == saved),
+                "pending start {slug} ({state}): {}. Inspect start_intents and reconcile manually or retry the original request",
+                error.unwrap_or_default()
+            );
+            selected = Some(slug);
+            attempt = original;
+            prior = old_status;
+            phase = state;
+            sha = head;
+            pin = identity.as_deref().map(serde_json::from_str).transpose()?;
+        } else {
             let mut taken = tx.prepare(
                 "SELECT 1 FROM builds WHERE slug=?1 OR id=?1
  UNION ALL SELECT 1 FROM channels WHERE id=?1
- UNION ALL SELECT 1 FROM leases WHERE resource='attempt:'||?1 AND expires_at>?2",
+ UNION ALL SELECT 1 FROM start_intents WHERE slug=?1
+ UNION ALL SELECT 1 FROM leases WHERE resource='attempt:'||?1 AND (expires_at>?2 OR holder LIKE 'orphan-hold:%')",
             )?;
             for slug in slugs {
                 if !taken.exists(params![slug, now])? {
@@ -209,6 +347,28 @@ impl Board {
         }
         let slug = selected.ok_or_else(|| anyhow::anyhow!("build slug is taken"))?;
         let token = format!("setup:{}", uuid::Uuid::new_v4());
+        ensure!(!tx.prepare("SELECT 1 FROM leases WHERE resource='attempt:'||? AND (expires_at>? OR holder LIKE 'orphan-hold:%')")?.exists(params![slug,now])?,"attempt still leased");
+        if let Some(req) = request {
+            let repo = req
+                .git
+                .map(|(repo, _)| {
+                    repo.to_str()
+                        .ok_or_else(|| anyhow::anyhow!("invalid repository"))
+                })
+                .transpose()?;
+            let branch = req.git.map(|_| format!("ab/{slug}"));
+            let path = req
+                .git
+                .map(|(_, root)| root.join(&slug).display().to_string());
+            ensure!(!tx.prepare("SELECT 1 FROM changes WHERE worktree_path=? OR (repository_id=? AND branch=?) UNION ALL SELECT 1 FROM channels WHERE id=? UNION ALL SELECT 1 FROM builds WHERE slug=? OR id=?")?.exists(params![path,repo,branch,slug,slug,slug])?,"start resources already taken for {slug}");
+            if attempt.is_empty() {
+                attempt = uuid::Uuid::new_v4().to_string();
+                prior = req.prior_status.into();
+                tx.execute("INSERT INTO start_intents(ticket_id,attempt,token,slug,request,prior_status,repository_id,branch,worktree_path,phase) VALUES(?,?,?,?,?,?,?,?,?,?)", params![ticket,attempt,token,slug,req.fingerprint,prior,repo,branch,path,phase])?;
+            } else {
+                ensure!(tx.execute("UPDATE start_intents SET token=? WHERE attempt=? AND worktree_path IS ? AND repository_id IS ? AND branch IS ?",params![token,attempt,path,repo,branch])?==1,"conflicting recovery resources");
+            }
+        }
         for key in [format!("ticket:{ticket}"), format!("attempt:{slug}")] {
             tx.execute(
                 "DELETE FROM leases WHERE resource=? AND expires_at<=?",
@@ -225,6 +385,12 @@ impl Board {
             token,
             slug,
             ticket: ticket.into(),
+            ttl,
+            attempt,
+            prior,
+            phase,
+            sha,
+            pin,
         })
     }
 }
@@ -284,7 +450,10 @@ impl Board {
 
 impl ResetGuard {
     pub(crate) fn check(&self, ticket: &str, build: &str) -> Result<()> {
-        let tx = self.db.conn().unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.db.conn(),
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         ensure!(
             tx.prepare(
                 "SELECT 1 FROM leases WHERE resource='reset:'||? AND holder=? AND expires_at>?",
@@ -315,6 +484,51 @@ impl Drop for ResetGuard {
 mod tests {
     use super::*;
     use crate::board::health::TicketSourceScope;
+    #[test]
+    fn start_recovery_fences_the_old_creator_and_preserves_held_attempts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut b = Board::open_and_init(&dir.path().join("board.db"))?;
+        let ticket = b.create_ticket("test", "", "ready", "main")?;
+        let reserve = |b: &mut Board, request: &str| {
+            b.reserve_start(
+                &ticket.id,
+                ["start".into(), "start-2".into()].into_iter(),
+                3,
+                Some(StartRequest {
+                    fingerprint: request.into(),
+                    prior_status: "ready",
+                    git: None,
+                }),
+            )
+        };
+        let mut first = reserve(&mut b, "original")?;
+        assert!(reserve(&mut b, "original").is_err());
+        b.conn().execute(
+            "UPDATE leases SET expires_at='2000' WHERE holder=?",
+            [&first.token],
+        )?;
+        assert!(reserve(&mut b, "different").is_err());
+        let mut next = reserve(&mut b, "original")?;
+        assert_eq!(first.attempt, next.attempt);
+        assert_ne!(first.token, next.token);
+        assert!(first.advance("setup_done", None).is_err());
+        drop(first);
+        next.check(b.conn())?;
+        next.advance("rolling_back", None)?;
+        next.advance("cleanup_failed", Some("manual inspection"))?;
+        drop(next);
+        assert!(reserve(&mut b, "original").is_err());
+        assert!(
+            b.reserve_attempt(&ticket.id, ["new".into()].into_iter(), 30)
+                .is_err()
+        );
+        assert!(
+            b.create_build("start", None, "main", "ab/start", "/tmp/test", None, 5)
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn reset_guard_cleans_up_on_early_return() -> Result<()> {
         let dir = tempfile::tempdir()?;

@@ -1665,6 +1665,14 @@ impl Supervisor {
                     {
                         self.dispatch_reactive_custom_role(&mut board, &self.db, &i.id)
                     }
+                    "lead" => {
+                        let slug: String = board.conn().query_row(
+                            "SELECT slug FROM builds WHERE id=? AND lead_instance_id=?",
+                            [i.build_id.as_deref().unwrap_or_default(), &i.id],
+                            |r| r.get(0),
+                        )?;
+                        self.dispatch_reactive_lead(&mut board, &self.db, &slug)
+                    }
                     "chat" => self.dispatch_chat_agent(&mut board, &self.db, &i.id),
                     _ => continue,
                 };
@@ -2224,6 +2232,9 @@ impl Supervisor {
                     launched += 1;
                 }
             } else if i.kind == "lead" {
+                if crate::board::assignments::check_home(board.conn(), &i.id).is_err() {
+                    continue;
+                }
                 let slug: String = board.conn().query_row(
                     "SELECT slug FROM builds WHERE id=? AND lead_instance_id=?",
                     [i.build_id.as_deref().unwrap_or_default(), &i.id],
@@ -2438,6 +2449,50 @@ impl Supervisor {
             return Ok(false);
         }
 
+        let profile = self.profile.as_ref().map(|ctx| ctx.current());
+        let config_runner = if let Some(p) = profile {
+            let Some(role) = p
+                .roster
+                .get("lead")
+                .filter(|r| r.kind == crate::config::roster::Kind::BuildLead && r.instantiable)
+            else {
+                return Ok(false);
+            };
+            role.launch.clone()
+        } else {
+            self.config.resolve_role("lead")
+        };
+        if crate::board::assignments::check_home(board.conn(), &target).is_err() {
+            board.refresh_homes()?;
+            return Ok(false);
+        }
+        let pinned = crate::board::assignments::Pin::read(board.conn(), &target)?.is_some();
+        let workdir = PathBuf::from(
+            board
+                .instance(&target)?
+                .context("missing lead instance")?
+                .home,
+        );
+        let child = if let Some(ctx) = &self.profile {
+            Some(ctx.identity.child(workdir.clone(), None))
+        } else if pinned && build.worktree_path.as_deref() != workdir.to_str() {
+            let identity = match &self.admission {
+                Some(a) => a.identity.clone(),
+                None => crate::context::Identity::read(db_path.parent().context("missing state")?)?
+                    .context("missing managed Board identity")?,
+            };
+            Some(identity.child(workdir.clone(), None))
+        } else {
+            if pinned {
+                let registered = crate::board::changes::registered(&workdir)?;
+                anyhow::ensure!(
+                    registered.main_root == self.repo_root
+                        && build.repository_id.as_deref() == registered.common_dir.to_str(),
+                    "Lead worktree registration changed"
+                );
+            }
+            None
+        };
         if build.turns_used >= build.turns_budget {
             self.pause_build_on_budget(board, slug, build.turns_used, build.turns_budget)?;
             let claimed = board.claim_wakes_for_target(&target)?;
@@ -2487,17 +2542,11 @@ impl Supervisor {
             &target,
             &cross_excluding_dm(&[&ch], dm.as_ref()),
         )?;
-        let config_runner = self.config.resolve_role("lead");
+
         let runner_target = RunnerTarget::build("lead", &build.id, None);
         let runner_cfg = board
             .preview_effective_runner(&runner_target, &config_runner)?
             .runner;
-        let workdir = PathBuf::from(
-            board
-                .instance(&target)?
-                .context("missing lead instance")?
-                .home,
-        );
         let resume_ctx = self.resume_context(&runner_cfg, &workdir);
         let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?;
         let turn_id = new_turn_id();
@@ -2511,41 +2560,60 @@ impl Supervisor {
         let unread = fresh_read.delta.messages;
         let channel = board.get_channel(&ch)?;
         let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
-        let forge_ctx = crate::forge::prompt_context(&self.config);
+        let forge_ctx = if profile.is_none() && build.change_count == 1 {
+            crate::forge::prompt_context(&self.config)
+        } else {
+            None
+        };
         let mut fresh_delivery = PromptDelivery::new();
-        let dm_fresh_section = dm
-            .as_ref()
-            .map(|dm| dm.fresh_section(&mut fresh_delivery, &self.repo_root));
-        let fresh_composed = self
-            .prompt_layout()
-            .and_then(|layout| {
-                compose_assigned_lead_prompt(
-                    &layout,
-                    &build,
-                    &ch,
-                    channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
-                    &unread,
-                    &cross_channel_msgs,
-                    &jobs,
-                    forge_ctx.as_ref(),
-                    &pending_timers,
-                    self.config
-                        .roster
-                        .as_ref()
-                        .and_then(|_| self.config.roles.get("lead")),
+        let dm_fresh_section = dm.as_ref().map(|dm| {
+            if let Some(p) = profile {
+                fresh_delivery.set_through(dm.id(), dm.fresh.through);
+                crate::runner::direct_messages::profile_section(
+                    &dm.prompt_context(),
+                    &p.state_dir,
+                    true,
                 )
-            })
-            .map(|mut p| {
-                push_prompt_section(
-                    &mut p,
-                    &crate::runner::custom_specialists_section(&self.config),
-                );
-                p.push_str(&more_unread_notice(&ch, last_seen, fresh_more));
-                if let Some(section) = &dm_fresh_section {
-                    push_prompt_section(&mut p, section);
-                }
-                p
-            });
+            } else {
+                dm.fresh_section(&mut fresh_delivery, &self.repo_root)
+            }
+        });
+        let fresh_composed = (|| {
+            let layout;
+            let source = if let Some(p) = profile {
+                crate::runner::LeadSource::Profile(p)
+            } else {
+                layout = self.prompt_layout()?;
+                crate::runner::LeadSource::Checkout(&layout)
+            };
+            compose_assigned_lead_prompt(
+                source,
+                &build,
+                &ch,
+                channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
+                &unread,
+                &cross_channel_msgs,
+                &jobs,
+                forge_ctx.as_ref(),
+                &pending_timers,
+                self.config
+                    .roster
+                    .as_ref()
+                    .and_then(|_| self.config.roles.get("lead")),
+            )
+        })()
+        .map(|mut p| {
+            push_prompt_section(&mut p, &format!("Lead home: {}", workdir.display()));
+            push_prompt_section(
+                &mut p,
+                &crate::runner::custom_specialists_section(&self.config),
+            );
+            p.push_str(&more_unread_notice(&ch, last_seen, fresh_more));
+            if let Some(section) = &dm_fresh_section {
+                push_prompt_section(&mut p, section);
+            }
+            p
+        });
         fresh_delivery.set_through(&ch, last_seen);
         fresh_delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
 
@@ -2588,7 +2656,15 @@ impl Supervisor {
                 );
                 push_prompt_section(&mut prompt, &format_pending_timers_section(&pending_timers));
                 if let Some(dm) = &dm {
-                    push_prompt_section(&mut prompt, &dm.refresh_section());
+                    let section = match profile {
+                        Some(p) => crate::runner::direct_messages::profile_section(
+                            &dm.prompt_context(),
+                            &p.state_dir,
+                            false,
+                        ),
+                        None => dm.refresh_section(),
+                    };
+                    push_prompt_section(&mut prompt, &section);
                 }
                 Some((prompt, delivery, plan))
             }
@@ -2698,6 +2774,10 @@ impl Supervisor {
         let (worker_guard, mut ctl, fenced) =
             self.begin_worker(&turn_run.id, WorkerKind::Coordinator);
         ctl.mode = mode;
+        ctl.child = child;
+        if pinned {
+            ctl.pinned_db = Some(db_path.into());
+        }
         self.install_turn_hooks(&mut ctl, db_path, &turn_run.id);
         let db_path_clone = db_path.to_path_buf();
         let holder = self.holder.clone();
@@ -2707,7 +2787,7 @@ impl Supervisor {
             "[ab up] waking `{target}` ({} coalesced wake(s))",
             wake_ids.len()
         ));
-        let repo_root = self.repo_root.clone();
+        let artifacts = db_path.parent().unwrap().join("artifacts");
         let timeout_seconds = req.timeout_seconds;
         let transcript_rel = turn_run
             .transcript_path
@@ -2723,12 +2803,13 @@ impl Supervisor {
                 drop(worker_guard);
                 return;
             }
-            let failure = coordinator_failure(&res, timeout_seconds, &repo_root, &transcript_rel)
-                .map(|f| CoordinatorFailure {
+            let failure = failure_in(&res, timeout_seconds, &artifacts, &transcript_rel).map(|f| {
+                CoordinatorFailure {
                     status: f.status,
                     snippet: f.snippet,
                     director: None,
-                });
+                }
+            });
             let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx), failure);
             finish_turn(
                 ctl.cancel.requested().and_then(|r| r.deadline),

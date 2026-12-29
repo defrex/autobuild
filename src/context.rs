@@ -463,6 +463,49 @@ impl RuntimeContext {
                 bound == env::var_os("AB_REPO_ROOT").is_some(),
                 "incomplete AB_REPO/AB_REPO_ROOT pair"
             );
+            // Look up both sides so changing either the actor or the turn cannot
+            // downgrade a pinned Lead to the legacy checkout validation path.
+            if env::var_os("AB_TURN_ID").is_some() || env::var("AB_ROLE").as_deref() == Ok("lead") {
+                let db = board::open_read_only(&id.db())?;
+                let turn = field("AB_TURN_ID")?;
+                let actor = field("AB_ACTOR")?;
+                let pinned_lead=db.prepare(
+                    "SELECT 1 FROM instances i JOIN instance_home_pins p ON p.instance_id=i.id
+                     WHERE i.kind='lead' AND (i.id=? OR i.id=(SELECT instance_id FROM turn_runs WHERE id=?))"
+                )?.exists([&actor,&turn])?;
+                if pinned_lead {
+                    let slug = field("AB_BUILD")?;
+                    board::assignments::check_build_turn(
+                        &db,
+                        &actor,
+                        &field("AB_ROLE")?,
+                        &turn,
+                        &home,
+                        Some(&slug),
+                    )?;
+                    let default = id.checkouts.get("default");
+                    let expected = id.legacy.is_some() && db.prepare(
+                        "SELECT 1 FROM build_compat WHERE slug=? AND worktree_path=? AND repository_id=?"
+                    )?.exists(rusqlite::params![slug,home.to_str(),default.and_then(|b|b.common_dir.to_str())])?;
+                    ensure!(
+                        inside && bound == expected,
+                        "conflicting Lead home or checkout binding"
+                    );
+                    if !bound {
+                        ensure!(!checkout && repo.is_none(), "unbound Lead");
+                        ensure!(
+                            git::common_dir(&cwd).ok() == git::common_dir(&home).ok(),
+                            "nested foreign Git checkout"
+                        );
+                        return Ok(());
+                    }
+                    ensure!(
+                        field("AB_REPO")? == "default"
+                            && Some(&board::changes::registered(&home)?) == default,
+                        "invalid Lead checkout"
+                    );
+                }
+            }
             if !bound && id.legacy.is_some() {
                 let db = board::open_read_only(&id.db())?;
                 let actor = field("AB_ACTOR")?;
@@ -646,7 +689,7 @@ impl RuntimeContext {
             ensure!(
                 board
                     .conn()
-                    .prepare("SELECT 1 FROM sqlite_schema WHERE name='turn_bindings'")?
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name='turn_bindings' AND EXISTS(SELECT 1 FROM sqlite_schema WHERE name='start_intents') AND EXISTS(SELECT 1 FROM pragma_table_info('builds') WHERE name='completion_mode')")?
                     .exists([])?,
                 "run ab --profile {} up to upgrade this Board",
                 path.display()

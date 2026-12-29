@@ -807,6 +807,10 @@ impl Board {
  UPDATE tickets SET canonical_id=id,source_id=CASE WHEN source='local' THEN 'local:board' END;",
             )?;
         }
+        if !Self::table_columns(&tx, "builds")?.contains("completion_mode") {
+            tx.execute_batch("ALTER TABLE builds ADD COLUMN completion_mode TEXT NOT NULL DEFAULT 'automatic' CHECK(completion_mode IN ('automatic','explicit'));
+                UPDATE builds SET completion_mode='explicit' WHERE (SELECT count(*) FROM changes WHERE build_id=builds.id)!=1;")?;
+        }
         tx.execute_batch(include_str!("coordination.sql"))?;
         let inconsistent = tx
             .prepare(
@@ -1654,6 +1658,10 @@ pub enum MirroredRemoveOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Build {
+    #[serde(default)]
+    pub completion_mode: String,
+    #[serde(default)]
+    pub change_count: i64,
     #[serde(skip)]
     pub repository_id: Option<String>,
     pub project_lead_instance_id: String,
@@ -1693,6 +1701,16 @@ pub struct Build {
 }
 
 impl Build {
+    /// A nonempty summary when there is no implicit Git target.
+    pub fn coordination_summary(&self) -> Option<String> {
+        if self.change_count == 1 || self.branch.is_some() {
+            return None;
+        }
+        Some(match self.change_count {
+            0 => "Planning only · no changes or verification".into(),
+            n => format!("{n} changes · select a change for Git or verification"),
+        })
+    }
     /// True when a PR is linked (`pr_url` or `pr_number`).
     pub fn has_pr(&self) -> bool {
         self.pr_url.is_some() || self.pr_number.is_some()

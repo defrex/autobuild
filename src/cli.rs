@@ -631,6 +631,12 @@ pub enum TicketCmd {
 pub enum BuildCmd {
     /// Start a build for a ticket (provisions Git worktree, branch, channel, and wakes Build Lead)
     Start {
+        /// Start coordination without creating a branch or worktree (default on profiles)
+        #[arg(long)]
+        plan_first: bool,
+        /// Existing launch directory for this Build Lead
+        #[arg(long)]
+        lead_dir: Option<std::path::PathBuf>,
         #[arg(long)]
         project_lead: Option<String>,
         ticket_id: String,

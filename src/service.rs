@@ -1,3 +1,4 @@
+mod start;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -309,6 +310,8 @@ fn group_by_channel(msgs: Vec<Message>) -> Vec<InboxChannel> {
 /// Options for [`Service::build_start_with_options`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildStartOptions {
+    pub plan_first: bool,
+    pub lead_dir: Option<PathBuf>,
     pub project_lead: Option<String>,
     /// Start even when the ticket has unresolved blockers (`ab build start --ignore-blockers`).
     pub ignore_blockers: bool,
@@ -316,6 +319,7 @@ pub struct BuildStartOptions {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildDetailResponse {
+    pub lead_home: String,
     pub build: Build,
     pub channel: Option<Channel>,
     pub latest_receipt: Option<VerifyReceipt>,
@@ -565,12 +569,15 @@ pub struct TicketShowReport {
 }
 
 /// [`Service::build_start_detailed`] result.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BuildStartOutcome {
+    pub lead_home: String,
+    #[serde(flatten)]
     pub build: Build,
-    /// The build's channel id (ADR 028: its slug).
+    /// Actual ticket channel, including retries.
     pub channel_id: String,
     /// Non-fatal warnings (printed to stderr by the CLI; JSON stdout is unchanged).
+    #[serde(skip)]
     pub warnings: Vec<String>,
 }
 
@@ -2664,7 +2671,19 @@ impl Service {
         target_branch: Option<&str>,
         opts: &BuildStartOptions,
     ) -> Result<BuildStartOutcome> {
+        use crate::board::assignments::Pin;
+        let planning = opts.plan_first || self.profile_tracker();
+        anyhow::ensure!(
+            !planning || target_branch.is_none(),
+            "--target requires worktree provisioning"
+        );
         self.require_capability("builds", "start a build", false)?;
+        if let Some(turn) = &self.turn_id
+            && self.config.roster.is_some()
+        {
+            let board = self.open_board()?;
+            anyhow::ensure!(!board.conn().prepare("SELECT 1 FROM turn_bindings WHERE turn_id=? AND grants IS NOT NULL AND NOT EXISTS(SELECT 1 FROM json_each(grants) WHERE value IN ('builds','*'))")?.exists([turn])?,"permission denied: builds outside turn grants");
+        }
         let key = crate::tickets::identity::TicketKey::parse(ticket_id)?;
         if let Some(k) = &key {
             anyhow::ensure!(k.0 == self.config.tickets.source_id(), "tracker mismatch")
@@ -2728,9 +2747,14 @@ impl Service {
             }
         }
         if selected.is_none() {
+            anyhow::ensure!(
+                self.human() || choices.contains(&self.actor) || self.config.roster.is_none(),
+                "independent intake must select --project-lead from {}",
+                choices.join(", ")
+            );
             selected = self.config.tickets.project_lead.clone();
         }
-        if selected.is_none() && ticket.parent_id.is_none() && choices.contains(&self.actor) {
+        if selected.is_none() && choices.contains(&self.actor) {
             selected = Some(self.actor.clone());
         }
         if selected.is_none()
@@ -2764,7 +2788,6 @@ impl Service {
                 unresolved_blockers.join(", ")
             );
         }
-        let pre_start_status = ticket.status.clone();
 
         let base = if let Some(explicit) = slug {
             let s = sanitize_slug(explicit);
@@ -2788,7 +2811,9 @@ impl Service {
             }
             base
         };
-        let root = self.build_worktrees_root()?;
+        let root = (!planning)
+            .then(|| config::profile::snapshot::destination(&self.build_worktrees_root()?))
+            .transpose()?;
         let candidates = (1..=if slug.is_some() { 1 } else { 10000 })
             .map(|n| {
                 if slug.is_some() {
@@ -2802,78 +2827,221 @@ impl Service {
             .filter(|s| {
                 !REPO_CHANNELS.contains(&s.as_str()) && !self.config.channels.contains_key(s)
             });
-        let reservation = board.reserve_attempt(
+        let target = target_branch.unwrap_or(&ticket.target_branch);
+        let checkout = (!planning)
+            .then(|| crate::context::CheckoutBinding::new(&self.repo_root))
+            .transpose()?;
+        let home = opts
+            .lead_dir
+            .as_deref()
+            .or_else(|| planning.then(|| Path::new(&owner.home)))
+            .map(Pin::resolve)
+            .transpose()?;
+        let mode = if planning { "explicit" } else { "automatic" };
+        use sha2::Digest;
+        let setup = (!planning).then(|| {
+            format!(
+                "{:x}",
+                sha2::Sha256::digest(self.config.commands.setup.as_deref().unwrap_or_default())
+            )
+        });
+        let fingerprint = serde_json::json!({
+            "slug": slug,
+            "mode": mode,
+            "owner": owner.id,
+            "parent": inherited,
+            "home": home,
+            "target": (!planning).then_some(target),
+            "setup": setup,
+            "ignore_blockers": opts.ignore_blockers,
+            "source": self.config.tickets.source_id().0
+        })
+        .to_string();
+        let mut reservation = board.reserve_start(
             &ticket.id,
             candidates,
-            self.config.runtime.lease_ttl_seconds.max(86400),
+            self.config.runtime.lease_ttl_seconds,
+            Some(crate::board::coordination::StartRequest {
+                fingerprint,
+                prior_status: &ticket.status,
+                git: checkout
+                    .as_ref()
+                    .zip(root.as_ref())
+                    .map(|(c, p)| (c.common_dir.as_path(), p.as_path())),
+            }),
         )?;
+        let _renewal = reservation.renew()?;
         let derived_slug = reservation.slug.clone();
-        let wt_path = root.join(&derived_slug);
-        let target = target_branch.unwrap_or(&ticket.target_branch);
-        let branch = format!("ab/{derived_slug}");
-
-        // Remote target sync (forge.md §6): only with a forge, and never for an active
-        // integration-branch target (that branch lives in a local parent worktree). Runs after the
-        // ticket lease so racing starts fail fast, and before the worktree is created.
+        anyhow::ensure!(
+            !self.config.channels.contains_key(&derived_slug),
+            "pending slug now reserved"
+        );
+        let provision = if let Some((checkout, root)) = checkout.as_ref().zip(root) {
+            let lock_path = board
+                .path()
+                .with_file_name(format!("start-{}.lock", reservation.attempt));
+            Some(start::Provision {
+                checkout,
+                path: root.join(&derived_slug),
+                branch: format!("ab/{derived_slug}"),
+                target,
+                lock: crate::worktree_lock::WorktreeLock::try_acquire_path(&lock_path)?
+                    .context("start creator still running")?,
+            })
+        } else {
+            None
+        };
+        let pre_start_status = reservation.prior.clone();
         let mut sync_warnings = Vec::new();
-        let mut start_point = None;
-        if self.config.forge.is_enabled() && git::branch_exists(&self.repo_root, target)? {
-            let integration_target = board.has_active_branch(&self.repo_root, target)?;
-            if !integration_target {
-                match git::sync_target_from_origin(
-                    &self.repo_root,
-                    target,
-                    git::SyncMode::StartPoint,
-                    git::BoundedGit::new(TARGET_SYNC_TIMEOUT),
-                    &mut || Ok(true),
-                ) {
-                    Ok(sync) => {
-                        if sync.start_point != target {
-                            start_point = Some(sync.start_point);
-                        }
-                        sync_warnings = sync.warnings;
-                    }
-                    Err(err) => sync_warnings.push(format!(
-                        "could not sync `{target}` from `origin` ({err:#}); the new worktree is rooted on local `{target}`"
-                    )),
-                }
+        let mut compensate = false;
+        let mut uncertain = false;
+        let result = (|| -> Result<BuildStartOutcome> {
+            if let Some(p) = &provision {
+                p.prepare(self, &board, &mut reservation, &mut sync_warnings)?;
+            } else if reservation.phase == "reserved" {
+                reservation.advance("setup_done", None)?;
             }
-        }
-
-        let head_sha = git::create_worktree_from(
-            &self.repo_root,
-            target,
-            &branch,
-            &wt_path,
-            start_point.as_deref(),
-        )?;
-
-        if let Some(setup_cmd) = &self.config.commands.setup {
-            let trimmed = setup_cmd.trim();
-            if !trimmed.is_empty() {
-                let out = Command::new("sh")
-                    .env_remove("AB_INTERACTIVE_TOKEN")
-                    .arg("-lc")
-                    .arg(trimmed)
-                    .current_dir(&wt_path)
-                    .output()
-                    .inspect_err(|_| {
-                        let _ = git::remove_worktree(&self.repo_root, &wt_path);
-                        let _ = git::delete_branch(&self.repo_root, &branch);
-                    })
-                    .with_context(|| format!("failed to run setup command `{trimmed}`"))?;
-                if !out.status.success() {
-                    let _ = git::remove_worktree(&self.repo_root, &wt_path);
-                    let _ = git::delete_branch(&self.repo_root, &branch);
-
-                    bail!(
-                        "setup command `{trimmed}` failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
+            let pin = home
+                .as_ref()
+                .or(reservation.pin.as_ref())
+                .context("missing Lead home")?
+                .clone();
+            pin.check()?;
+            if let Some(client) = &external_client {
+                if reservation.phase == "setup_done" {
+                    reservation.advance("tracker_writing", None)?;
+                    reservation.check(board.conn())?;
+                    compensate = true;
+                    let response = client
+                        .update(&TicketUpdateParams {
+                            id: wire_id.clone(),
+                            status: Some("in_progress".into()),
+                            ..Default::default()
+                        })
+                        .inspect_err(|err| {
+                            compensate = err.downcast_ref::<AdapterRpcError>().is_none()
+                        })
+                        .with_context(|| {
+                            format!(
+                                "failed to transition external ticket `{}` to `in_progress`",
+                                ticket.id
+                            )
+                        })?;
+                    anyhow::ensure!(
+                        response.value.ticket.id == wire_id
+                            && response.value.ticket.status == "in_progress",
+                        "adapter did not confirm ticket transition"
                     );
+                    reservation.check(board.conn())?;
+                    let mirrored = wire_ticket_to_board(
+                        response.value.ticket,
+                        &self.config.tickets.source,
+                        &self.config.base_branch,
+                    )?;
+                    board.upsert_mirrored_ticket_if_fresh(&mirrored, &response.tickets)?;
+                } else {
+                    uncertain = true;
+                    let current = client
+                        .get(&wire_id)?
+                        .value
+                        .ticket
+                        .context("missing upstream ticket")?;
+                    anyhow::ensure!(
+                        current.id == wire_id && current.status == "in_progress",
+                        "uncertain upstream transition"
+                    );
+                    uncertain = false;
+                    compensate = true;
                 }
             }
-        }
-
+            if reservation.phase != "tracker_done" {
+                reservation.advance("tracker_done", None)?;
+            }
+            let mut warning_notes = Vec::new();
+            if pre_start_status == "icebox" {
+                warning_notes.push(format!(
+                    "ticket `{}` was started while parked in `icebox` status",
+                    wire_id
+                ));
+            }
+            if !ticket.blockers_resolved {
+                warning_notes.push(format!(
+                "ticket `{}` was started with `--ignore-blockers` despite unresolved blocker(s): {}",
+                wire_id,
+                unresolved_blockers.join(", ")
+            ));
+            }
+            warning_notes.extend(sync_warnings.iter().cloned());
+            let warning_block = if warning_notes.is_empty() {
+                String::new()
+            } else {
+                format!("\n\n> **Warning:** {}", warning_notes.join("; "))
+            };
+            let details = match &provision {
+                Some(p) => format!("Target branch: `{target}`\nBuild branch: `{}`", p.branch),
+                None => "Planning only. No Git change or verification yet.".into(),
+            };
+            let kickoff = format!(
+                "@lead Build started for ticket **{} — {}**.\n\n{details}\nProject Lead: `{}`\nCompletion: {mode}\nLead home: `{}`{warning_block}\n\n### Ticket\n{}",
+                crate::tickets::intake::ticket_link(&wire_id, &ticket.id),
+                ticket.title,
+                owner.id,
+                pin.home,
+                ticket.body
+            );
+            let changes = provision
+                .iter()
+                .map(|p| crate::board::NewChange {
+                    name: "default",
+                    checkout: p.checkout,
+                    worktree_path: &p.path,
+                    owns_worktree: true,
+                    branch: &p.branch,
+                    target_branch: p.target,
+                    head_sha: reservation.sha.as_deref(),
+                    integration_change_id: None,
+                })
+                .collect::<Vec<_>>();
+            let (build, channel_id) = board.create_coordinated(
+                crate::board::BuildCoordination {
+                    slug: &derived_slug,
+                    ticket_id: Some(&ticket.id),
+                    lead_home: Path::new(&pin.home),
+                    turns_budget: self.config.runtime.default_turns_budget,
+                    owner: Some(&owner.id),
+                    inherited,
+                },
+                &changes,
+                !planning,
+                Some(&reservation),
+                opts.ignore_blockers,
+                Some(crate::board::queries::Kickoff {
+                    author: &self.actor,
+                    turn: self.turn_id.as_deref(),
+                    body: &kickoff,
+                    pin: &pin,
+                    grants: self
+                        .config
+                        .roster
+                        .as_ref()
+                        .and_then(|rs| rs.get("lead"))
+                        .map(|r| r.allow.as_slice()),
+                }),
+            )?;
+            Ok(BuildStartOutcome {
+                build,
+                channel_id,
+                lead_home: pin.home,
+                warnings: sync_warnings,
+            })
+        })();
+        let Err(err) = result else { return result };
+        let phase = reservation.phase.clone();
+        reservation.advance("rolling_back", None).with_context(|| {
+            format!(
+                "{err:#}; lost reservation for {derived_slug} during {phase}, inspect start_intents"
+            )
+        })?;
         let revert = |board: &mut Board| -> Result<()> {
             reservation.check(board.conn())?;
             let rev = self
@@ -2896,155 +3064,39 @@ impl Service {
             board.upsert_mirrored_ticket_if_fresh(&t, &rev.tickets)?;
             Ok(())
         };
-        if let Some(client) = &external_client {
-            let update_params = TicketUpdateParams {
-                id: wire_id.clone(),
-                status: Some("in_progress".to_string()),
-                ..TicketUpdateParams::default()
-            };
-            match reservation
-                .check(board.conn())
-                .and_then(|_| client.update(&update_params))
-                .and_then(|r| {
-                    anyhow::ensure!(
-                        r.value.ticket.id == wire_id,
-                        "adapter returned another ticket"
-                    );
-                    Ok(r)
-                }) {
-                Ok(res) => {
-                    if let Ok(in_prog) = wire_ticket_to_board(
-                        res.value.ticket,
-                        &self.config.tickets.source,
-                        &self.config.base_branch,
-                    ) {
-                        let _ = board.upsert_mirrored_ticket_if_fresh(&in_prog, &res.tickets);
-                    }
+        let mut errors = Vec::new();
+        let mut note = String::new();
+        if uncertain {
+            errors.push("check upstream ticket status manually".to_owned());
+        }
+        if compensate {
+            match revert(&mut board) {
+                Ok(()) => {
+                    note = format!(
+                        " (reverted upstream ticket `{}` back to `{pre_start_status}`)",
+                        ticket.id
+                    )
                 }
-                Err(err) => {
-                    let is_definitive_rpc = err.downcast_ref::<AdapterRpcError>().is_some();
-                    let revert_note = if is_definitive_rpc
-                        || reservation.check(board.conn()).is_err()
-                    {
-                        None
-                    } else {
-                        // Ambiguous timeout/transport failure (NB2): attempt best-effort revert
-                        // to `pre_start_status` with a short timeout in case the write landed.
-                        match revert(&mut board) {
-                            Ok(()) => Some(format!(
-                                "reverted upstream ticket `{}` back to `{pre_start_status}`",
-                                ticket.id
-                            )),
-                            Err(rev_err) => Some(format!(
-                                "warning: best-effort revert of `{}` to `{pre_start_status}` also failed ({rev_err:#}); check upstream ticket status manually",
-                                ticket.id
-                            )),
-                        }
-                    };
-                    let _ = git::remove_worktree(&self.repo_root, &wt_path);
-                    let _ = git::delete_branch(&self.repo_root, &branch);
-
-                    if let Some(note) = revert_note {
-                        return Err(anyhow!(
-                            "failed to transition external ticket `{}` to `in_progress`: {err:#} ({note})",
-                            ticket.id
-                        ));
-                    }
-                    return Err(err).with_context(|| {
-                        format!(
-                            "failed to transition external ticket `{}` to `in_progress`",
-                            ticket.id
-                        )
-                    });
-                }
+                Err(e) => errors.push(format!("best-effort revert failed: {e:#}")),
             }
         }
-
-        let build = match crate::board::changes::registered(&wt_path).and_then(|binding| {
-            anyhow::ensure!(
-                binding.common_dir == git::common_dir(&self.repo_root)?,
-                "worktree repository mismatch"
-            );
-            board.create_reserved_build(
-                &derived_slug,
-                Some(&ticket.id),
-                target,
-                &branch,
-                &wt_path.display().to_string(),
-                Some(&head_sha),
-                self.config.runtime.default_turns_budget,
-                Some(&owner.id),
-                inherited,
-                Some(&reservation),
-                opts.ignore_blockers,
-            )
-        }) {
-            Ok(b) => b,
-            Err(err) => {
-                if external_client.is_some()
-                    && let Err(rev_err) = revert(&mut board)
-                {
-                    eprintln!(
-                        "warning: failed to revert external ticket `{wire_id}` back to `{pre_start_status}` after build creation error: {rev_err:#}"
-                    );
-                }
-                let _ = git::remove_worktree(&self.repo_root, &wt_path);
-                let _ = git::delete_branch(&self.repo_root, &branch);
-
-                return Err(err);
-            }
-        };
-
-        let ch = board.build_channel(&build)?;
-        let mut warning_notes = Vec::new();
-        if pre_start_status == "icebox" {
-            warning_notes.push(format!(
-                "ticket `{}` was started while parked in `icebox` status",
-                wire_id
-            ));
+        if let Some(p) = &provision
+            && let Err(e) = p.cleanup(&board, &reservation)
+        {
+            errors.push(format!("{} at {}: {e:#}", p.branch, p.path.display()));
         }
-        if !ticket.blockers_resolved {
-            warning_notes.push(format!(
-                "ticket `{}` was started with `--ignore-blockers` despite unresolved blocker(s): {}",
-                wire_id,
-                unresolved_blockers.join(", ")
-            ));
+        if errors.is_empty() {
+            reservation.rolled_back()?;
+            bail!("{err:#}{note}");
         }
-        warning_notes.extend(sync_warnings.iter().cloned());
-        let warning_block = if warning_notes.is_empty() {
-            String::new()
-        } else {
-            format!("\n\n> **Warning:** {}", warning_notes.join("; "))
-        };
-        let kickoff = format!(
-            "@lead Build started for ticket **{} — {}**.\n\nTarget branch: `{}`\nBuild branch: `{}`\nProject Lead: `{}`{warning_block}\n\n### Ticket\n{}",
-            crate::tickets::intake::ticket_link(&wire_id, &ticket.id),
-            ticket.title,
-            target,
-            branch,
-            build.project_lead_instance_id,
-            ticket.body
+        let evidence = format!(
+            "{err:#}{note}; {derived_slug} failed in {phase}, reconcile manually: {}",
+            errors.join("; ")
         );
-        board.post_message_with_options(
-            &ch,
-            None,
-            &self.actor,
-            &kickoff,
-            &[Attachment {
-                kind: "ticket".to_string(),
-                reference: ticket.id.clone(),
-            }],
-            PostOptions {
-                author_turn: self.turn_id.as_deref(),
-                ..Default::default()
-            },
-        )?;
-
-        Ok(BuildStartOutcome {
-            build,
-            channel_id: ch,
-            warnings: sync_warnings,
-        })
+        reservation
+            .advance("cleanup_failed", Some(&evidence))
+            .context(evidence.clone())?;
+        bail!("{evidence}")
     }
 
     pub fn build_list(&self, include_finished: bool) -> Result<Vec<Build>> {
@@ -3075,6 +3127,10 @@ impl Service {
             jobs: self.job_runner_overrides(&board, Some(&build.id))?,
         };
         Ok(BuildDetailResponse {
+            lead_home: board
+                .instance(&format!("lead:{}", build.slug))?
+                .context("missing lead")?
+                .home,
             build,
             channel,
             latest_receipt,
@@ -6468,6 +6524,8 @@ mod tests {
         fn build() -> Build {
             Build {
                 repository_id: None,
+                completion_mode: "automatic".into(),
+                change_count: 1,
                 project_lead_instance_id: "director".into(),
                 id: "b1".into(),
                 slug: "feat".into(),

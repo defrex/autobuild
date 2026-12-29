@@ -2,6 +2,12 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Choosing the intake recipe
+
+A checkout starts with one owned change and automatic completion. The Lead launches in the prepared worktree after setup succeeds. Use `ab build start <id> --plan-first` for coordination without Git provisioning. Profile starts always use this recipe, even with one repository. Planning records explicit completion and uses the assigned Project Lead’s home. Either recipe accepts `--lead-dir PATH` to choose another existing directory relative to the caller. This leaves ownership and Git selection unchanged. Only a provisioning start accepts `--target`.
+
+Start a coordination-only node first. Start each child independently, using its ticket target unless explicitly overridden. Only select a parent branch for children delivering into an actual integration change. After an interruption retry the same request. Resolve any reported uncertainty before proceeding.
+
 ### Assigned Project Leads in a checkout
 
 A root Build takes an explicit Project Lead, the calling Project Lead, or the sole candidate for a human. An independent intake agent must name the owner. Subtickets inherit the same-source parent’s active owner or unambiguous historical owner across branches. Explicit selection overrides inheritance. A disabled or ambiguous parent requires selection. Only the human or the assigned Project Lead with the relevant grant may approve or complete merges and increase budgets.

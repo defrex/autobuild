@@ -2,6 +2,14 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Start intent and completion
+
+Each Build stores immutable `completion_mode`. Upgrade assigns `automatic` to existing single-change attempts and `explicit` to other attempts. New generic starts record explicit completion even if they later have one change. Build event snapshots include mode and change count. The commit converts the ticket lease to Build ownership for at least a day, deletes the intent, binds the channel, pins the Lead and posts the ticket kickoff in one transaction.
+
+`start_intents` reserves the internal ticket, slug, repository and branch pair, and physical worktree path. The request records ownership, inheritance, home selection, completion mode, target and setup fingerprint. The configured setup leases renew together. An identical retry can rotate the token after both leases lapse. The stable attempt ID identifies the provisioning lock and Git reflog entry.
+
+Provisioning proceeds through `reserved`, `creating`, `created`, optional `setup_running`, and `setup_done`. Planning skips Git and setup. Recovery checks registration, directory identity, branch ownership and starting SHA. Before setup it requires a clean checkout. After setup it allows generated files. External updates use `tracker_writing` and `tracker_done`. Confirm interrupted writes upstream. A known failure records `rolling_back` before compensation and removes the intent only after complete cleanup. Interrupted setup or rollback, changed resources and `cleanup_failed` require manual reconciliation. A retained intent prevents a fresh attempt under another slug.
+
 ### Ticket claims and attempts
 
 The Board keeps `tickets.id` as the foreign key and enforces uniqueness of `(source_id, canonical_id)`. Reserve ticket and attempt slug together before setup. Recheck the token, blockers and inherited owner on commit. A unique index prevents simultaneous active attempts even after lease expiry. A pending terminal update prevents reclaiming the ticket.

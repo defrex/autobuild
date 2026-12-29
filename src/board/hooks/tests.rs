@@ -171,6 +171,7 @@ fn build_history_is_snapshotted_at_event_time() {
     let build_ref = json!({
         "id": build.id, "slug": "snap", "ticket_id": ticket.id,
         "branch": "ab/snap", "target_branch": "main",
+        "completion_mode":"automatic","change_count":1,
     });
     let ticket_ref = json!({ "id": ticket.id, "title": "Original title","canonical_id":ticket.id,"source_id":"local:board" });
     for (_, p) in &rows {

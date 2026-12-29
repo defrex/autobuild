@@ -852,12 +852,13 @@ fn run_turn_process<W: Write + Send + 'static>(
     proc_group::configure_group(&mut cmd, true);
     if let Some(db) = &ctl.pinned_db {
         let db = crate::board::open_read_only(db)?;
-        crate::board::assignments::check_turn(
+        crate::board::assignments::check_build_turn(
             &db,
             &req.actor,
             &req.role,
             &req.turn_id,
             &req.workdir,
+            req.build_slug.as_deref(),
         )
         .context(HomeUnavailable)?;
     }
@@ -2138,7 +2139,7 @@ pub fn compose_lead_prompt_with(
     pending_timers: &[Timer],
 ) -> Result<String> {
     compose_assigned_lead_prompt(
-        layout,
+        LeadSource::Checkout(layout),
         build,
         channel_id,
         pinned_summary,
@@ -2150,9 +2151,41 @@ pub fn compose_lead_prompt_with(
         None,
     )
 }
+fn change_prompt(build: &Build, specialist: bool) -> String {
+    let mut text = format!("- Completion: {}", build.completion_mode);
+    if let Some(summary) = build.coordination_summary() {
+        text.push_str(&format!("\n- {summary}"));
+        return text;
+    }
+    text.push_str(&format!(
+        "\n- Target branch: `{}` | Build branch: `{}`\n- Worktree: `{}`",
+        build.target_branch.as_deref().unwrap_or("—"),
+        build.branch.as_deref().unwrap_or("—"),
+        build.worktree_path.as_deref().unwrap_or("—")
+    ));
+    let status = build.verify_status.as_deref().unwrap_or("—");
+    let receipt = build.verify_receipt_id.as_deref().unwrap_or("none");
+    if specialist {
+        text.push_str(&format!(
+            "\n- Verify status: `{status}` (receipt: `{receipt}`)"
+        ));
+    } else {
+        text.push_str(&format!(
+            "\n- HEAD: `{}` | Verify: `{status}` (sha: `{}`, receipt: `{receipt}`)",
+            build.head_sha.as_deref().unwrap_or("unknown"),
+            build.verify_sha.as_deref().unwrap_or("none")
+        ));
+    }
+    text
+}
+
+pub(crate) enum LeadSource<'a> {
+    Checkout(&'a Layout),
+    Profile(&'a crate::config::profile::ResolvedProfile),
+}
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compose_assigned_lead_prompt(
-    layout: &Layout,
+    source: LeadSource<'_>,
     build: &Build,
     channel_id: &str,
     pinned_summary: Option<&str>,
@@ -2163,11 +2196,24 @@ pub(crate) fn compose_assigned_lead_prompt(
     pending_timers: &[Timer],
     role: Option<&crate::config::RoleConfig>,
 ) -> Result<String> {
-    let skill = match role {
-        Some(r) => skills::load_custom_skill(layout, "lead", r)?,
-        None => skills::load_skill(layout, "lead")?,
+    let (skill, setup_section, actions) = match source {
+        LeadSource::Profile(p) => (
+            skills::profile_skill(p, "lead")?,
+            format!("Board state: {}", p.state_dir.display()),
+            "Coordinate in the ticket channel with `ab msg read` and `ab msg post`.",
+        ),
+        LeadSource::Checkout(layout) => {
+            let skill = match role {
+                Some(r) => skills::load_custom_skill(layout, "lead", r)?,
+                None => skills::load_skill(layout, "lead")?,
+            };
+            (
+                skill,
+                format_setup_section(layout),
+                "Take the appropriate next action(s) using `ab` CLI commands (`ab build update`, `ab spawn`, `ab msg post`, `ab msg pin-summary`, `ab timer set`, `ab timer cancel`), then exit cleanly.",
+            )
+        }
     };
-    let setup_section = format_setup_section(layout);
     let forge_section = forge
         .map(|f| f.render_build_section(build))
         .unwrap_or_default();
@@ -2245,11 +2291,9 @@ pub(crate) fn compose_assigned_lead_prompt(
 - Ticket: `{ticket}`
 - Channel: `#{ch}`
 - Project Lead: `{project_lead}`
-- Target branch: `{target}` | Build branch: `{branch}`
-- Worktree: `{worktree}`
+{changes}
 - Status: `{status}` | Stage: `{stage}`
 - Summary: {summary}
-- HEAD: `{head}` | Verify: `{vstatus}` (sha: `{vsha}`, receipt: `{vrec}`)
 - Turns used: {used}/{budget}
 
 {forge_section}## Pinned Rolling Summary
@@ -2263,22 +2307,16 @@ pub(crate) fn compose_assigned_lead_prompt(
 
 ---
 
-Take the appropriate next action(s) using `ab` CLI commands (`ab build update`, `ab spawn`, `ab msg post`, `ab msg pin-summary`, `ab timer set`, `ab timer cancel`), then exit cleanly. {TICKET_LINK_REMINDER}
+{actions} {TICKET_LINK_REMINDER}
 "#,
         project_lead = build.project_lead_instance_id,
         slug = build.slug,
         id = build.id,
         ticket = build.ticket_id.as_deref().unwrap_or("none"),
-        target = build.target_branch.as_deref().unwrap_or("—"),
-        branch = build.branch.as_deref().unwrap_or("—"),
-        worktree = build.worktree_path.as_deref().unwrap_or("—"),
+        changes = change_prompt(build, false),
         status = build.status,
         stage = build.stage,
         summary = build.summary,
-        head = build.head_sha.as_deref().unwrap_or("unknown"),
-        vstatus = build.verify_status.as_deref().unwrap_or("—"),
-        vsha = build.verify_sha.as_deref().unwrap_or("none"),
-        vrec = build.verify_receipt_id.as_deref().unwrap_or("none"),
         used = build.turns_used,
         budget = build.turns_budget,
     ))
@@ -2359,9 +2397,7 @@ pub fn compose_specialist_prompt_config(
 - Build slug: `{slug}`
 - Channel: `#{ch}` (post your report with `ab msg post {ch}{thread_hint} "..."`)
 - Project Lead: `{project_lead}`
-- Target branch: `{target}` | Build branch: `{branch}`
-- Worktree: `{worktree}`
-- Verify status: `{vstatus}` (receipt: `{vrec}`)
+{changes}
 
 ## Pinned Summary
 {pinned}
@@ -2374,11 +2410,7 @@ pub fn compose_specialist_prompt_config(
 "#,
         project_lead = build.project_lead_instance_id,
         slug = build.slug,
-        target = build.target_branch.as_deref().unwrap_or("—"),
-        branch = build.branch.as_deref().unwrap_or("—"),
-        worktree = build.worktree_path.as_deref().unwrap_or("—"),
-        vstatus = build.verify_status.as_deref().unwrap_or("—"),
-        vrec = build.verify_receipt_id.as_deref().unwrap_or("none"),
+        changes = change_prompt(build, true),
         pinned = pinned_summary.unwrap_or("(none)"),
         assignment = job.prompt,
     ))
@@ -2424,6 +2456,12 @@ fn format_active_build_line(b: &Build) -> String {
         .as_deref()
         .map(|id| format!(" (ticket: `{id}`)"))
         .unwrap_or_default();
+    if let Some(summary) = b.coordination_summary() {
+        return format!(
+            "- `{}`{ticket} [{} | {} | {summary} | {} completion | owner {}] — {}",
+            b.slug, b.status, b.stage, b.completion_mode, b.project_lead_instance_id, b.summary
+        );
+    }
     let pr = match (b.pr_number, b.pr_state.as_deref()) {
         (Some(n), Some(st)) => format!(" PR #{n} [{st}]"),
         (Some(n), None) => format!(" PR #{n}"),
@@ -3522,6 +3560,8 @@ mod tests {
     fn sample_build() -> Build {
         Build {
             repository_id: None,
+            completion_mode: "automatic".into(),
+            change_count: 1,
             project_lead_instance_id: "director".into(),
             id: "bld_test123".into(),
             slug: "demo".into(),

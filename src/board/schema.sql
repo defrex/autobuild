@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS ticket_intake_announcements (
 CREATE TABLE IF NOT EXISTS builds (
     id TEXT PRIMARY KEY,
     slug TEXT NOT NULL UNIQUE,
+    completion_mode TEXT NOT NULL DEFAULT 'automatic' CHECK(completion_mode IN ('automatic','explicit')),
     ticket_id TEXT REFERENCES tickets(id),
     lead_instance_id TEXT REFERENCES instances(id),
     project_lead_instance_id TEXT REFERENCES instances(id),

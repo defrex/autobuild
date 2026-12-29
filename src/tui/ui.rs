@@ -4768,6 +4768,12 @@ fn build_header_line_1(
 
     let branch = build.branch.as_deref().unwrap_or("—");
     let target = build.target_branch.as_deref().unwrap_or("—");
+    if let Some(summary) = build.coordination_summary() {
+        let (mut spans, link) = make_ticket_prefix(true);
+        spans.push(Span::raw(summary));
+        spans.extend(make_right(true, false));
+        return (Line::from(spans), link);
+    }
     let make_left = |branch: String, target: String| -> Vec<Span<'static>> {
         vec![
             Span::styled(
@@ -4876,6 +4882,12 @@ fn build_header_line_2(
     receipt: Option<&LoadedVerifyReceipt>,
     max_width: usize,
 ) -> Line<'static> {
+    if build.coordination_summary().is_some() {
+        return Line::from(format!(
+            "Project Lead: {} · {} completion",
+            build.project_lead_instance_id, build.completion_mode
+        ));
+    }
     let verify_style = match build.verify_status.as_deref().unwrap_or("—") {
         "passed" => Style::default()
             .fg(Color::Green)
@@ -5272,6 +5284,8 @@ mod tests {
     ) -> Build {
         Build {
             repository_id: None,
+            completion_mode: "automatic".into(),
+            change_count: 1,
             project_lead_instance_id: "director".into(),
             id: format!("bld_{slug}"),
             slug: slug.to_string(),
@@ -6017,6 +6031,22 @@ mod tests {
             rendered.contains("ending_marker_xyz"),
             "follow_bottom clipped the tail of the final wrapped block:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn planning_and_multi_change_headers_have_no_implicit_target() {
+        let mut build = sample_build("plan", "active", "init", None, None, "none");
+        build.branch = None;
+        build.target_branch = None;
+        build.completion_mode = "explicit".into();
+        for (count, label) in [(0, "Planning only"), (2, "2 changes")] {
+            build.change_count = count;
+            let header = line_text(&build_header_line_1(&build, 120).0);
+            assert!(header.contains(label) && !header.contains('→'));
+            assert!(
+                line_text(&build_header_line_2(&build, None, 120)).contains("explicit completion")
+            );
+        }
     }
 
     #[test]

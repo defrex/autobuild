@@ -5,15 +5,15 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
-#[derive(PartialEq)]
-struct Pin {
+#[derive(PartialEq, serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub(crate) struct Pin {
     requested: String,
-    home: String,
+    pub(crate) home: String,
     dev: Option<i64>,
     ino: Option<i64>,
 }
 impl Pin {
-    fn resolve(path: &Path) -> Result<Self> {
+    pub(crate) fn resolve(path: &Path) -> Result<Self> {
         ensure!(!path.as_os_str().is_empty(), "blank launch directory");
         let requested = std::path::absolute(path)?;
         let home = requested
@@ -35,7 +35,7 @@ impl Pin {
             ino,
         })
     }
-    fn read(db: &Connection, id: &str) -> Result<Option<Self>> {
+    pub(crate) fn read(db: &Connection, id: &str) -> Result<Option<Self>> {
         Ok(db
             .query_row(
                 "SELECT requested,home,dev,ino FROM instance_home_pins WHERE instance_id=?",
@@ -51,14 +51,14 @@ impl Pin {
             )
             .optional()?)
     }
-    fn insert(&self, db: &Connection, id: &str) -> Result<()> {
+    pub(crate) fn insert(&self, db: &Connection, id: &str) -> Result<()> {
         db.execute(
             "INSERT INTO instance_home_pins(instance_id,requested,home,dev,ino) VALUES(?,?,?,?,?)",
             params![id, self.requested, self.home, self.dev, self.ino],
         )?;
         Ok(())
     }
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             Self::resolve(Path::new(&self.requested))? == *self,
             "home replaced or redirected: {}",
@@ -95,6 +95,17 @@ pub(crate) fn check_home(db: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 pub fn check_turn(db: &Connection, id: &str, role: &str, turn: &str, home: &Path) -> Result<()> {
+    check_build_turn(db, id, role, turn, home, None)
+}
+
+pub(crate) fn check_build_turn(
+    db: &Connection,
+    id: &str,
+    role: &str,
+    turn: &str,
+    home: &Path,
+    slug: Option<&str>,
+) -> Result<()> {
     let live = db
         .prepare(
             "SELECT 1 FROM turn_bindings b
@@ -103,9 +114,12 @@ pub fn check_turn(db: &Connection, id: &str, role: &str, turn: &str, home: &Path
          JOIN instance_home_pins p ON p.instance_id=i.id
          WHERE i.id=?1 AND t.actor=?1 AND i.role=?2 AND t.id=?3 AND t.ended_at IS NULL
            AND i.lifecycle='active' AND b.home=?4 AND p.home=b.home AND p.requested=b.requested
-           AND b.dev IS p.dev AND b.ino IS p.ino AND t.build_id IS NULL",
+           AND b.dev IS p.dev AND b.ino IS p.ino AND i.home=b.home AND t.build_id IS i.build_id
+           AND ((?5 IS NULL AND t.build_id IS NULL) OR
+             (i.kind='lead' AND EXISTS(SELECT 1 FROM builds WHERE id=t.build_id AND slug=?5
+               AND lead_instance_id=i.id AND status NOT IN ('merged','aborted'))))",
         )?
-        .exists(params![id, role, turn, home.to_str()])?;
+        .exists(params![id, role, turn, home.to_str(), slug])?;
     ensure!(live, "stale or mismatched managed turn");
     check_home(db, id)
 }
@@ -149,6 +163,10 @@ impl Board {
         let i = self.instance(&id)?.context("unknown managed target")?;
         ensure!(
             i.kind == "chat"
+                || (i.kind == "lead"
+                    && p.roster
+                        .get("lead")
+                        .is_some_and(|r| r.kind == Kind::BuildLead))
                 || (i.kind == "reactive"
                     && p.roster
                         .get(&i.role)
