@@ -6670,8 +6670,9 @@ runner="cmd:{}"
             !plan_first
         );
     }
-    let mut supervisor =
-        Supervisor::new(root.into(), Config::load(root)?).with_admission(admission);
+    let alias = outside.path().join("checkout");
+    std::os::unix::fs::symlink(root, &alias)?;
+    let mut supervisor = Supervisor::new(alias, Config::load(root)?).with_admission(admission);
     wait_until_idle(&mut supervisor, 160);
     for build in svc.build_list(false)? {
         let detail = svc.build_show(Some(&build.slug))?;

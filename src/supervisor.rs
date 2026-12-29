@@ -2493,7 +2493,7 @@ impl Supervisor {
             if pinned {
                 let registered = crate::board::changes::registered(&workdir)?;
                 anyhow::ensure!(
-                    registered.main_root == self.repo_root
+                    registered == crate::context::CheckoutBinding::new(&self.repo_root)?
                         && build.repository_id.as_deref() == registered.common_dir.to_str(),
                     "Lead worktree registration changed"
                 );

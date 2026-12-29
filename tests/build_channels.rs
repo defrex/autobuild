@@ -376,7 +376,14 @@ fn retry_reuses_history_and_pin_but_gets_a_new_lead() {
     svc.build_abort(&first.slug, None).unwrap();
     svc.ticket_update(&t.id, Some("New title"), None, None, None)
         .unwrap();
-    let second = svc.build_start(&t.id, None, None).unwrap();
+    let (ok, out, err) = ab(&root, &["build", "start", &t.id, "--json"]);
+    assert!(ok, "{err}");
+    let retry: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(retry["channel_id"], first.slug);
+    let second = board(&root)
+        .get_build_by_slug(retry["slug"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
     assert_ne!(first.slug, second.slug);
     let b = board(&root);
     assert_eq!(

@@ -1576,7 +1576,7 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
         bail!("managed turn required")
     }
     let mut ctx = RuntimeContext::profile(path)?;
-    let inspect = matches!(cli.command, Status { checkout: true, .. }) || cli.repo.is_some();
+    let inspect = matches!(cli.command, Status { checkout, .. } if checkout || cli.repo.is_some());
     ctx.validate(&std::env::current_dir()?, cli.repo.as_deref(), inspect)?;
     if let Up { handoff_from, .. } = &cli.command {
         let mut launch = autobuild::restart::LaunchContext::capture();

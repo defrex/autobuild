@@ -505,6 +505,26 @@ events=["message.general"]
         serde_json::from_str(&ok(profile(r).args(["status", "--checkout"]))).unwrap();
     assert_eq!(status["base_branch"], "trunk");
     assert_eq!(status["name"], "one");
+    let selected: Value =
+        serde_json::from_str(&ok(profile(r).args(["--repo", "one", "status"]))).unwrap();
+    assert_eq!(selected, status);
+    let rejected = profile(r)
+        .args(["--repo", "one", "build", "start", "25"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--repo requires status"));
+    let board = ctx.open_existing().unwrap();
+    for table in ["builds", "start_intents", "tickets"] {
+        let count: i64 = board
+            .conn()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
     assert!(status["head"].is_null());
     ok(profile(r).args(["msg", "post", "general", "test"]));
     up.wait(|_| r.join("api/delivered").exists());
@@ -1618,8 +1638,7 @@ fn profile_roster_sync_only_on_startup_and_change() {
     assert_eq!(count(), after);
 }
 
-#[test]
-fn planning_lead_without_repositories_survives_restart() {
+fn planning_profile() -> tempfile::TempDir {
     let tmp = plain();
     let root = tmp.path();
     fs::create_dir(root.join("research")).unwrap();
@@ -1653,6 +1672,56 @@ command=["python3","{}","--state-file","shop.json"]
         ),
     )
     .unwrap();
+    tmp
+}
+
+#[test]
+fn independent_intake_selects_root_owner_and_inherits_on_children() {
+    let tmp = planning_profile();
+    let root = tmp.path();
+    let config = root.join("profile.toml");
+    let roles = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        roles.replace(r#"allow = ["spawn"]"#, r#"allow = ["spawn", "builds"]"#),
+    )
+    .unwrap();
+    fs::write(
+        root.join("bin/claude"),
+        r#"#!/bin/sh
+set -eu
+cat >/dev/null
+test "$AB_ROLE" = sysadmin || exit 0
+if ab build start 25 2>"$AB_BOARD_STATE/rejected"; then exit 1; fi
+ab build start 25 --project-lead owner --json > "$AB_BOARD_STATE/parent.json"
+ab build start 26 --json > "$AB_BOARD_STATE/child.json"
+touch "$AB_BOARD_STATE/finished"
+"#,
+    )
+    .unwrap();
+    let mut ctx = RuntimeContext::profile(&config).unwrap();
+    drop(ctx.admit(&[]).unwrap());
+    ok(profile(root).args(["ticket", "create", "Parent", "--kind", "node"]));
+    ok(profile(root).args(["ticket", "create", "Child", "--parent", "25"]));
+    ok(profile(root).args(["msg", "post", "general", "@sysadmin start"]));
+    let mut up = Up::start(&mut plain_cmd(root), root);
+    up.wait(|_| root.join("state/finished").exists());
+    assert!(
+        fs::read_to_string(root.join("state/rejected"))
+            .unwrap()
+            .contains("independent intake must select --project-lead")
+    );
+    for path in ["state/parent.json", "state/child.json"] {
+        let build: Value = serde_json::from_slice(&fs::read(root.join(path)).unwrap()).unwrap();
+        assert_eq!(build["project_lead_instance_id"], "owner");
+    }
+    up.stop();
+}
+
+#[test]
+fn planning_lead_without_repositories_survives_restart() {
+    let tmp = planning_profile();
+    let root = tmp.path();
     fs::write(
         root.join("bin/claude"),
         r#"#!/bin/sh
