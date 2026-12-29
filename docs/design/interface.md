@@ -1,5 +1,15 @@
 # Design: Interface & Telemetry
 
+Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+
+## Multi-directory presentation
+
+Keep one ticket row and one channel across all its changes. Show source when ambiguous, responsible Project Lead, Build Lead and aggregate progress. Drill into named changes for repository, branch, target, worktree, head, verification and PR/landing state. Distinguish planning with no changes from failed verification. Show partial success explicitly, for example “API landed, web verification failed”. Never display a single successful change as overall completion.
+
+CLI text, JSON, TUI and headless fixtures must agree. Identify agents by address and show role, effective directory, assignment and holds. Include standalone agents and plain-directory chats. Select an explicit recipient for ambiguous actions, preserving single-repo shortcuts. Show the selected repo, target and change before approval. Keep historical channels and migrated DMs navigable.
+
+---
+
 Autobuild 2.0 combines two complementary views over the same underlying Board data in a **native Terminal UI (TUI)**, the sole interface for the initial 2.0 release (see [`decisions/006-tui-default.md`](../decisions/006-tui-default.md); a Web UI is deferred, §5):
 
 1. **Ticket-centric view** — high-level operational clarity: what builds are running, what stage each is in, whether verification passed, what is waiting in `#merges`, and what needs human attention.

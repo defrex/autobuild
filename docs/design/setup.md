@@ -1,5 +1,27 @@
 # Personal and shared setup
 
+Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+
+## Explicit roles and configuration sources
+
+A user profile can run a Board entirely outside a repository. With no profile selected, keep the existing single-checkout discovery, personal default and shared promotion below. Never silently combine existing Boards. An explicit import references configuration, leaving the source Board and team files untouched. Require a deliberate handoff before managing an already supervised checkout from another Board. Keep one active supervisor per Board and exclusive management of a checkout across Boards.
+
+- The profile selects Board state, participating configuration files, local checkout paths and the active roster, channels and schedules. It may supply everything inline. A shared setup can live in a team home and describe several checkouts by portable names. Bind those names to machine paths in the profile. A home may be a plain folder.
+- Resolve existing primary, restricted local overrides and runtime overrides within their original scopes. Keep checkout-relative paths for existing setups, including personal primaries under `.autobuild/`. Resolve new profile paths relative to the profile file. Imported defaults and relative paths retain their source context. Select verify, target, merge policy and forge per repository, ticket adapter per source. Multiple changes can share a ticket source.
+- Importing repo settings alone activates no roles, hooks, channels or schedules. Explicitly select active definitions. Allow local renaming with consistent structured references. Reject collisions, unresolved references, ambiguous free-text routing and missing paths with source diagnostics. Never rewrite team prose implicitly. Validate before activation, retain the last good snapshot on bad reload and show effective origins in doctor. Moving homes or rebinding a live resource requires explicit reconciliation.
+- Generate the full default roster including Project Lead, Build Lead and every specialist. Role declarations opt in to participation. Missing roles stay absent. Validate required references for enabled workflows. `[roles.default]` supplies field-by-field runner, model, argument and home defaults, including for Project Leads. Keep authority, write access and `instantiable` explicit per role. A configured role can be assignment-only, suppressing an inherited home for bare calls. Reference skills such as ab-guide stay outside the roster.
+- The role key is an address, separate from skill and authority. Suggest a stable shared name such as `shop-lead` at init. Keep `lead` for Build Leads. Generated roles enable instantiation for Build Leads and specialists. Ordinary named agents default to singleton. Use one common role configuration path for Project Lead mode, fallback, health checks and runner options.
+
+## Versioned transition
+
+Read unversioned setups with their original implicit defaults until migrated. Plan against the effective old configuration, including the separate Director runner and any overlapping role overrides. Materialize the roster, preserving custom skills, permissions, fallback, restrictions and local-only values at their original privacy level. Compare before and after, show differences, back up and support restart-safe application or rollback. Route shared edits through the normal reviewed upgrade path. Do not change a running agent's identity mid-turn.
+
+Migrate Director duties to Project Lead. Prefer a single persisted, collision-free address chosen in the setup. Keep the existing address if ambiguous, and preserve `director` as a compatibility alias when renamed. Alias resolution must be unique within a Board. When combining multiple legacy setups, require explicit mappings for conflicting addresses and report old references requiring attention. Preserve DMs, history, timers, holds, overrides and existing build ownership. Preserve legacy CLI/config entry points through translation to the selected instance, rejecting ambiguous calls.
+
+The canonical `skills/guide` is the setup agent's entry point. Ship a decision guide, worked configs, migration checks and troubleshooting for each ADR 031 scenario. Distinguish config from local instructions, show effective paths, test a launch, confirm escalation and merge routing, and explain how to add a repo without activating its automation. Update the system, config, CLI and cookbook references alongside each feature.
+
+---
+
 Product: Start Autobuild with `ab up` in a Git checkout. Share the setup later with `ab init --shared` ([ADR 023](../decisions/023-personal-by-default.md)).
 
 ## 1. Resolve the setup once

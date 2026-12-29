@@ -1,5 +1,18 @@
 # Design: Out-of-Process Forge Adapters & GitHub Forge (`ab-forge-github`)
 
+Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+
+## Change-scoped landing
+
+Apply the pipeline below separately to each change. Resolve a unique change from assignment context or explicit selection. Allow legacy Build-only commands for an unambiguous single change. Fail before side effects on ambiguity.
+
+- Bind verify receipts and approvals to the change and repository as well as exact revision and existing policy checks. A matching SHA in another change confers no approval. Use the target repository's verify, forge and merge settings. Route PR events by repository and PR identity.
+- Fence writers by physical worktree, including linked checkouts and path aliases. Serialize target updates by repository and target ref across Builds. Retain both locks for landing into a checked-out integration branch. Invalidate only the affected parent change's evidence and wake its lead. Guard active dependencies on that destination independently of ticket ancestry.
+- The recorded Project Lead sequences and authorizes each landing across repos, subject to target policy and existing user overrides. A name, role suffix or top-level delegation cannot authorize another lead's merge.
+- Persist PR observations, finalization journals and cleanup ownership per change. Replay only unfinished effects. A landed API change survives a failed web check and a restart. Never re-merge API, delete an external worktree or close the ticket on an intermediate landing. Separate change cleanup from the [Build completion rule](workflow.md). Preserve existing one-change behavior and ticketless maintenance flows.
+
+---
+
 Autobuild 2.0 keeps Pull Request authoring, CI log investigation, review collaboration, and outage workarounds in agent skills + native CLI tools (`git`, `gh`), while providing a thin deterministic layer for PR linkage on Build records, a consistent `ab merge approve` landing surface, deterministic post-merge cleanup, and an out-of-process stdio NDJSON forge event bridge (see [ADR 015](../decisions/015-forge-adapters.md) and [ADR 004](../decisions/004-implementation-stack.md)).
 
 ---

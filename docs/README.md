@@ -1,5 +1,7 @@
 # Autobuild 2.0 Documentation
 
+Product: [ADR 031](decisions/031-multiple-directories.md) defines the multi-directory target. The opening sections of the subsystem specs amend the single-checkout contracts below them. Use those contracts for unchanged mechanics and existing installations. Earlier ADRs retain their historical terminology.
+
 This directory is the architectural source of truth for Autobuild 2.0, kept separate from implementation code so design decisions can be settled, reviewed, and committed before tickets are filed to build them.
 
 ## Layout
@@ -23,7 +25,7 @@ This directory is the architectural source of truth for Autobuild 2.0, kept sepa
 
 - **Status markers:** Sections are decided design unless explicitly marked `[OPEN]`. Implementation tickets should not guess past an `[OPEN]` item — settle it in the docs first.
 - **Docs-before-tickets workflow:**
-  1. Work through the next milestone or subsystem design with the Director.
+  1. Work through the next milestone or subsystem design with the Project Lead.
   2. Resolve the relevant `[OPEN]` sections in `docs/design/` and record non-obvious trade-offs in `docs/decisions/`.
   3. Commit the updated docs to `main`.
   4. File implementation tickets referencing the settled sections.

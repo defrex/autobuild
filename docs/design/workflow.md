@@ -1,5 +1,21 @@
 # Design: Workflow, Skills & Merge Coordination
 
+Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+
+## Intake and delivery across directories
+
+The SOP below remains the one-repo recipe. Read Director as the assigned Project Lead, and Git operations as applying to the selected change. The channel is the collaboration space for the whole ticket.
+
+1. Intake claims the ticket and records its Project Lead, provisions one channel and creates one Build Lead. Default the lead's home to the Project Lead's home unless intake selects another directory. An intake initiated by a top-level agent must identify the responsible Project Lead. Subtickets inherit that owner unless explicitly assigned elsewhere.
+2. Default single-repo intake prepares one change before waking the lead. Preserve failure cleanup and retry. A planning-first skill can instead wake the lead with zero changes. The lead may investigate several repos, add changes as needed and assign independent specialists or helpers. A direct delegation to a plain directory needs no Build.
+3. Provide list, create and register operations for named worktrees. Record intent before Git effects. Retry the same request after interruption by validating and adopting its matching result. Reject conflicting names, paths or branch bindings. Never discard unrelated data. Registered worktrees remain externally managed unless cleanup ownership is explicitly transferred.
+4. Review, verify and request approval for each change. The skill selects dependencies, landing order and joint acceptance checks. Independent subtickets can have separate channels. A node may coordinate only, provide an integration branch in one repo or provide several in different repos. Apply §5 only to children actually targeting that integration branch.
+5. Keep a multi-change Build open through partial success. Require explicit completion after all intended changes are settled and the lead reports the outcome. A coordination-only Build can finish without a synthetic merge. Preserve automatic finalization for the default one-change recipe. Never infer that recipe from a temporary count of one. On abort report already-landed changes and retain their evidence. Retire assignments, release the claim and update the ticket once per terminal attempt.
+
+The canonical Project Lead, Build Lead and specialist skills must teach selection, routing and recovery. For example, a Shop lead can request API and web changes, defer mobile and call a singleton sysadmin from the ticket channel. The sysadmin replies from its own home and gains no merge rights.
+
+---
+
 In Autobuild 2.0, the software development lifecycle is expressed as **written skills (SOPs)** executed by distinct roles communicating over the Board — not a hardcoded state machine.
 
 ---

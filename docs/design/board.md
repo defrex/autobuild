@@ -1,5 +1,25 @@
 # Design: Durable Local Board
 
+Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+
+## Multi-directory record boundaries
+
+These are logical invariants. The SQL and actor examples below describe the original layout. Replace singleton keys and required Git columns as follows.
+
+| Record | Durable identity and state |
+|---|---|
+| Instance | Board-unique ID, role, unique address, launch home, lifecycle, optional Build and assignment. Bind aliases to the same ID. |
+| Ticket coordination | Source plus canonical ticket ID, one channel and at most one active Build. Retain that channel across retries, linking attempts without discarding old messages. |
+| Build | Independent ID and slug, ticket link when applicable, channel, Build Lead and responsible Project Lead IDs, status, stage, summary, budget and optional parent. No required branch. |
+| Change | ID and unique name within a Build, repository identity, main checkout, worktree, cleanup ownership, branch, target, optional integration destination, head, verification evidence, PR and landing state. |
+| Assignment | Instance, requesting actor, optional Build and change, job lineage, permissions and completion destination. Store the effective launch context on turns. |
+
+Use instance IDs for wake coalescing, inbox cursors, DMs, timers, leases, holds and session lineage. Retain role-wide limits where configured. A role label, channel name or parsed suffix cannot establish authority. Resolve mentions before enqueue. Preserve the channel ID and old slug aliases on upgrade. A retried attempt gets a fresh lead identity. Never redirect messages for retired instances to a replacement.
+
+Backfill each old Git Build with one change. Preserve receipt validity against original evidence, pending finalizations, held writer locks, child targets and session history. Keep historical channels readable if multiple old attempts exist. Select the active attempt's channel or the latest historical channel for future work. Stop on ambiguous active claims. Make migrations transactional or resumable and fence old writers before changing keys. Read single-change compatibility fields from the same source of truth.
+
+---
+
 The **Board** is the durable storage and coordination bus for a repository. Every message, build record, ticket, lock, verification receipt, reactive wake, timer, and transcript link flows through it.
 
 ---

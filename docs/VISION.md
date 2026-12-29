@@ -16,9 +16,9 @@ Meanwhile, unstructured multi-agent swarms sit at the opposite extreme: they are
 1. **Deterministic boundaries, agent-led coordination.**
    Tested code enforces non-negotiable invariants and provides shared infrastructure: the durable message board, leases/locks, hard turn/time/cost budgets, tamper-evident verification receipts, and merge permissions. Within those boundaries, agents own tactics, sequencing, retries, and adaptation.
 2. **Structured roles over free-form swarms.**
-   Every agent starts with a narrow role and a written skill (SOP). Agents do not waste turns deciding who plans, who reviews, who tests, or who is allowed to merge.
+   The standard software workflow gives each agent a narrow role and a written skill (SOP). Agents do not waste turns deciding who plans, who reviews, who tests, or who is allowed to merge.
 3. **The board is the durable state.**
-   Processes communicate through the durable message board, build records, and Git — never through hidden in-memory state. Any agent can crash, hit a context limit, or restart, and resume cleanly from the channel history, build state, and worktree.
+   Processes communicate through the durable message board, build records, and Git when applicable — never through hidden in-memory state. Any agent can crash, hit a context limit, or restart, and resume cleanly from the channel history, build state, and any worktrees.
 4. **Reactive execution, zero idle burn.**
    Agents wake when addressed by a message, a completed task, a ticket event, or a self-scheduled timer — and exit when their turn finishes. No LLM session sits idle waiting for slow tests or sibling builds.
 5. **Independent verification and acceptance.**
@@ -33,9 +33,9 @@ Meanwhile, unstructured multi-agent swarms sit at the opposite extreme: they are
 ## Initial Scope (2.0)
 
 ### In Scope
-- **Local-first execution** using Git worktrees and local CLI agent subprocesses.
+- **Local-first execution** across repositories and ordinary folders on one Board, using local CLI subprocesses and Git worktrees where appropriate.
 - **Durable local message board** (channels, threads, build records, leases, reactive wakes, and timers) inspired by headless agent message boards like Vercel Board.
-- **Opinionated role hierarchy and skills**, including promotion of **Acceptance Testing** to a first-class primary role and **Director-owned merge authority** to eliminate merge thrash.
+- **Opinionated role hierarchy and skills**, including promotion of **Acceptance Testing** to a first-class primary role and **merge authority for the responsible Project Lead** to eliminate merge thrash.
 - **Tamper-evident local verification** (`ab verify`) producing commit-bound receipts.
 - **Clean observability and telemetry** supporting both a ticket-centric status view and a Slack-like channel view of agent conversations.
 

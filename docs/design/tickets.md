@@ -1,5 +1,15 @@
 # Design: Ticket Primitives, Stdio Adapter Protocol, GitHub Issues & Linear Adapters
 
+Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+
+## Source-qualified coordination
+
+Bind the adapter and its tracker namespace to a stable source identity. Qualify claims, ticket links, event cursors, caches and terminal writes by that identity plus canonical ticket ID. Two checkouts reading the same tracker must agree on the claim. Distinct trackers can both have ticket 25. Keep short IDs in unambiguous contexts and require a source when ambiguous. Route intake through the configured Project Lead. Preserve adapter-local IDs on the wire.
+
+A node groups subtickets. Parentage alone never creates a branch or selects a target. Each ticket has one channel, including when its work spans repos. Keep blockers, readiness and parent validation independent of Git. The single-repo skill can still select a parent integration branch. Only terminal Build handling updates the overall ticket. Intermediate PRs must not auto-close it.
+
+---
+
 Autobuild 2.0 treats **Ticket** concepts (lifecycle states, labels, priority, assignees, blockers, and integration trees) as first-class, storage-agnostic primitives in core, while delegating external tracker persistence and ingestion to out-of-process adapters over a line-delimited JSON-RPC 2.0 (`stdin`/`stdout`) bridge (see [ADR 008](../decisions/008-ticket-adapters.md) and [ADR 004](../decisions/004-implementation-stack.md)).
 
 ---
@@ -21,8 +31,8 @@ Every ticket in Autobuild — whether stored locally in `.autobuild/board.db` (`
 | `blocked_by` | `string[]` | Canonical IDs of prerequisite tickets blocking this ticket. |
 | `blockers_resolved` | `bool` | `true` when every entry in `blocked_by` is resolved (`done`), `false` otherwise. |
 | `unresolved_blockers` | `string[]` | Subset of `blocked_by` not yet resolved (may include foreign/cross-repo IDs on adapters that support them). |
-| `kind` | `enum` | `work` (default — individual deliverable ticket) or `node` (composite parent ticket decomposing into children; in software builds, realized as an integration-branch parent). |
-| `parent_id` | `string \| null` | Optional canonical ID of the `node` ticket this ticket targets for integration. |
+| `kind` | `enum` | `work` (default — individual deliverable ticket) or `node` (composite parent ticket decomposing into children, optionally backed by integration branches). |
+| `parent_id` | `string \| null` | Optional canonical ID of the `node` ticket that groups this ticket. |
 | `external_url` | `string \| null` | Optional canonical web URL for external tracker tickets (e.g. GitHub issue HTML URL, Linear issue URL). |
 | `created_at` | `string` (RFC 3339) | Creation timestamp. |
 | `updated_at` | `string` (RFC 3339) | Last modification timestamp. |

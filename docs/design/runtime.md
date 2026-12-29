@@ -1,5 +1,19 @@
 # Design: Local Runtime & Guardrails
 
+Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+
+## Instance dispatch and directory selection
+
+1. Resolve the Board independently of cwd. Propagate its stable identity and state location to child commands. An inherited managed context cannot silently switch Boards on entering a checkout. Resolve repository-specific commands from an explicit or uniquely bound change. Keep legacy single-checkout discovery for standalone invocations. Expose Board, actor, role, home, assignment, setup paths and applicable repo/Build/change separately in launch context. Do not invent Git bindings for plain directories.
+2. Addressing a bare role selects its configured default instance. A qualified address selects an existing instance. Preserve channel-local `@lead` shorthand for the linked Build Lead. Neither a mention nor a reply creates an assignment. Existing job admission and reactive wake rules still apply. Per-instance DMs and wakes follow the same identity across channels.
+3. At creation check the caller's operation permissions and the role's `instantiable` flag (default false). Build creation provisions its lead. Authorized spawns can name an instance or request a generated address and select a directory. Reject duplicates, missing assignments and attempts to override privileges. Keep retries distinct from intentional concurrent jobs. Helpers outside builds can report back to the requester without a ticket, budget charged to a fictitious Build or Git setup. Enforce applicable runner, role and concurrency limits.
+4. Resolve and persist one absolute directory at creation. Launch the native runner there for local instruction discovery. Resolve managed skills through the selected setup, respecting personal skill locations and embedded fallbacks. Never copy private configuration into a worktree. Treat a missing or rebound home as a visible hold. Resume sessions only for the same instance and binding. Quiesce jobs before retiring a worktree, cancel stale wakes and retain history.
+5. Run Project Lead health checks, fallback, holds and interactive leases per configured instance. Route ticket events to the selected intake agent, and budget alerts, escalations and merge events to the recorded owner. Scope replies and briefings to their assigned channels. Require separate authorization for Board-wide operations such as restart. Preserve user overrides. Resolve hooks, runner overrides and scheduled destinations with explicit source context.
+
+Verification and writer admission follow the change even if a specialist launches elsewhere. Apply existing process fencing, orphan holds, locks and retry guarantees per resource. Charge all specialists in a Build to its shared budget. A completion must identify its job and wake its own lead even when another job remains active.
+
+---
+
 The **Runtime** is the deterministic local Rust binary (`ab`) that bridges the durable SQLite Board, local Git worktrees, native coding-agent CLIs, verification scripts, and hard safety guardrails.
 
 ---
