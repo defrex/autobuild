@@ -9,6 +9,8 @@ Everything else is judgment written down in skills.
 
 ## Roles and Authority
 
+These handles apply to live setups. See the [explicit roster preview](config.md#explicit-roster-preview) for the offline example with a named Project Lead.
+
 | Role | Handle | Scope and duty |
 |---|---|---|
 | User | `user` | Owns product direction, grooming and escalation answers; can post in any channel. |

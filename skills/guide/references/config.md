@@ -9,7 +9,7 @@ Every key is optional and has a default.
 In the primary, an unknown key is a warning, never an error, and many 1.x keys get a targeted migration hint.
 `ab up` reloads the primary and `.autobuild/local.toml` while running; a few settings (such as adapters) apply on the next start.
 
-Every example below is a valid 2.0 file on its own.
+The standard TOML examples are standalone 2.0 files. The final roster preview is offline only.
 
 ## Top Level
 
@@ -523,3 +523,33 @@ first valid instant once; autumn folds fire at the earlier instant once.
 without posting; `"each"` replays the newest 100 occurrences chronologically and
 escalates the exact earlier count dropped. Posts use author `schedule:<name>` and
 wake responders and mentions with reason `schedule`.
+
+## Explicit roster preview
+
+**Offline only.** Do not paste this example into either live config. Init still writes unversioned files and live loaders reject `role_version`.
+
+This subset gives `shop-lead` the Director skill and the checkout as its home. It inherits the runner and clears the default arguments. The Build Lead inherits the arguments and has no bare instance. Omitted specialists stay absent.
+
+```toml-roster
+role_version = 1
+
+[roles.default]
+runner = "codex"
+args = ["--verbose"]
+home = "."
+
+[roles.shop-lead]
+kind = "project-lead"
+skill = "director"
+allow = ["briefing", "builds", "merge", "spawn", "runners", "timezone"]
+args = []
+
+[roles.lead]
+kind = "build-lead"
+skill = "lead"
+allow = ["spawn"]
+assignment_only = true
+instantiable = true
+```
+
+Runner, model, arguments and home inherit independently. A skill grants no permissions. Roles default to singletons. Keep role definitions in the primary and reserve local role overrides for runner, model, arguments and Project Lead mode, fallback and timers.

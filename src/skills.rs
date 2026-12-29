@@ -3106,6 +3106,7 @@ mod tests {
     /// it byte for byte against the tested `examples/runners/pi-runner`.
     const GUIDE_FENCES: &[&str] = &[
         "toml",
+        "toml-roster",
         "toml-local",
         "toml-1x",
         "sh",
@@ -3159,6 +3160,29 @@ mod tests {
             );
         }
         assert!(!legacy.is_empty());
+    }
+
+    #[test]
+    fn guide_roster_examples_resolve_offline() {
+        use crate::config::roster::RosterDocument;
+        let blocks = guide_blocks("toml-roster");
+        assert!(!blocks.is_empty());
+        for (rel, body) in blocks {
+            let doc: RosterDocument = toml::from_str(&body).unwrap();
+            let checkout = Path::new("/shop");
+            let roster = doc
+                .resolve(checkout)
+                .unwrap_or_else(|e| panic!("{rel}: {e:#}"));
+            roster.validate_for_build("shop-lead").unwrap();
+            let owner = roster.get("shop-lead").unwrap();
+            assert_eq!(owner.launch.runner, "codex");
+            assert!(owner.launch.args.is_empty());
+            assert_eq!(owner.home.as_deref(), Some(checkout));
+            let lead = roster.get("lead").unwrap();
+            assert_eq!(lead.launch.args, ["--verbose"]);
+            assert!(lead.assignment_only && lead.home.is_none());
+            assert_eq!(roster.iter().count(), 2);
+        }
     }
 
     /// Every ```toml-local example is a valid, warning-free `.autobuild/local.toml` on its own.

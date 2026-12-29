@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 pub mod layout;
+pub mod roster;
 
 pub use layout::{
     EITHER_PRIMARY_LABEL, Layout, LayoutKind, LayoutResolution, PERSONAL_CONFIG_LABEL,
@@ -2036,6 +2037,139 @@ fn reject_unsupported_hook_keys(root: &toml::Table, file: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_role_name(name: &str, file: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 48
+        || !name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        || [
+            "user", "system", "external", "schedule", "all", "here", "channel",
+        ]
+        .contains(&name)
+        || crate::skills::NON_ROLE_SKILLS.contains(&name)
+        || is_reserved_chat_agent_name(name)
+    {
+        bail!("{file}: invalid or reserved role name {name}");
+    }
+    Ok(())
+}
+
+fn validate_role_limits(
+    max_turns: Option<u16>,
+    allow: Option<&[String]>,
+    file: &str,
+) -> Result<()> {
+    if max_turns.is_some_and(|n| n > 1000) {
+        bail!("{file}: max_turns_per_hour must be in 0..=1000");
+    }
+    for token in allow.into_iter().flatten() {
+        if ![
+            "briefing", "builds", "merge", "spawn", "runners", "restart", "timezone", "*",
+        ]
+        .contains(&token.as_str())
+        {
+            bail!("{file}: unknown capability {token}");
+        }
+    }
+    Ok(())
+}
+
+fn validate_director_options(director: &DirectorConfig, path: &str) -> Result<()> {
+    if director.fallback_after_seconds == 0
+        || director.fallback_after_seconds > MAX_TURN_TIMEOUT_SECONDS
+    {
+        bail!("{path}.fallback_after_seconds must be in 1..={MAX_TURN_TIMEOUT_SECONDS}");
+    }
+    if director.fallback_cooldown_seconds == 0
+        || director.fallback_cooldown_seconds > MAX_LEASE_TTL_SECONDS as u64
+    {
+        bail!("{path}.fallback_cooldown_seconds must be in 1..={MAX_LEASE_TTL_SECONDS}");
+    }
+    if director.health_check_interval_seconds > MAX_LEASE_TTL_SECONDS as u64 {
+        bail!(
+            "{path}.health_check_interval_seconds must be in 0..={MAX_LEASE_TTL_SECONDS} (0 disables)"
+        );
+    }
+    if let Some(fb) = &director.fallback {
+        validate_runner_spec(&fb.runner)
+            .with_context(|| format!("{path}.fallback.runner is invalid"))?;
+    }
+    Ok(())
+}
+
+fn validate_routes(
+    schedules: &BTreeMap<String, ScheduleConfig>,
+    channels: &BTreeMap<String, ChannelConfig>,
+    file: &str,
+    validate_responder: impl Fn(&str, &ChannelConfig) -> Result<()>,
+) -> Result<()> {
+    if schedules.len() > 64 {
+        bail!("{file}: at most 64 schedules are allowed");
+    }
+    for (name, schedule) in schedules {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        {
+            bail!("{file}: invalid schedule name {name}");
+        }
+        if schedule.enabled
+            && (schedule.cron.is_none() || schedule.channel.is_none() || schedule.message.is_none())
+        {
+            bail!("{file}: schedules.{name} requires cron, channel and message");
+        }
+        if let Some(cron) = &schedule.cron {
+            crate::schedule::CronSchedule::parse(cron)
+                .map_err(|e| anyhow!("{file}: schedules.{name}.cron: {e}"))?;
+        }
+        if let Some(zone) = &schedule.timezone {
+            crate::timezone::parse_zone(zone)
+                .map_err(|e| anyhow!("{file}: schedules.{name}.timezone: {e}"))?;
+        }
+        if let Some(message) = &schedule.message
+            && message.trim().is_empty()
+        {
+            bail!("{file}: schedules.{name}.message must not be blank");
+        }
+        if let Some(channel) = &schedule.channel
+            && (channel.starts_with("build-")
+                || (!crate::board::REPO_CHANNELS.contains(&channel.as_str())
+                    && !channels.contains_key(channel)))
+        {
+            bail!("{file}: schedules.{name} has unknown target channel {channel}");
+        }
+    }
+    if channels.len() > 64 {
+        bail!("{file}: at most 64 channels are allowed");
+    }
+    for (name, channel) in channels {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            || ["general", "intake", "merges", "escalations"].contains(&name.as_str())
+            || name.starts_with("build-")
+            || name.starts_with("dm-")
+        {
+            bail!("{file}: invalid or reserved channel name `{name}`");
+        }
+        validate_responder(name, channel)?;
+    }
+    Ok(())
+}
+
 impl Config {
     /// Parses and validates one primary's bytes; validation errors name [`CONFIG_FILE`].
     #[cfg(test)]
@@ -2048,12 +2182,19 @@ impl Config {
     pub(crate) fn from_toml_bytes_as(bytes: &[u8], path: &Path, label: &str) -> Result<Self> {
         let raw = std::str::from_utf8(bytes)
             .with_context(|| format!("failed to read {} as UTF-8", path.display()))?;
+        let table = raw.parse::<toml::Table>().ok();
+        if table
+            .as_ref()
+            .is_some_and(|t| t.contains_key("role_version"))
+        {
+            bail!("{label}: role_version is a preview and cannot be used in live configuration");
+        }
         let mut cfg: Self = match toml::from_str(raw) {
             Ok(cfg) => cfg,
             Err(err) => {
                 // 1.x had a scalar `forge = "github" | "local-git"`; 2.0's `[forge]` is a table, so
                 // serde's "invalid type" error would otherwise be opaque.
-                if let Ok(toml::Value::Table(t)) = raw.parse::<toml::Value>()
+                if let Some(t) = &table
                     && let Some(toml::Value::String(v)) = t.get("forge")
                 {
                     bail!("{}: {}", path.display(), scalar_forge_hint(v));
@@ -2061,7 +2202,7 @@ impl Config {
                 return Err(err).with_context(|| format!("failed to parse {}", path.display()));
             }
         };
-        if let Ok(toml::Value::Table(t)) = raw.parse::<toml::Value>() {
+        if let Some(t) = table {
             reject_unsupported_hook_keys(&t, &path.display().to_string())?;
         }
         cfg.resolve_source_defaults();
@@ -2218,105 +2359,20 @@ impl Config {
                 bail!("{file}: custom role fields are forbidden on built-in role {name}");
             }
             if let Some(kind) = role.kind {
-                if name.is_empty()
-                    || name.len() > 48
-                    || !name
-                        .bytes()
-                        .next()
-                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                    || !name.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
-                    })
-                    || [
-                        "user", "system", "external", "schedule", "all", "here", "channel",
-                    ]
-                    .contains(&name.as_str())
-                    || crate::skills::NON_ROLE_SKILLS.contains(&name.as_str())
-                    || is_reserved_chat_agent_name(name)
-                {
-                    bail!("{file}: invalid or reserved role name {name}");
-                }
+                validate_role_name(name, file)?;
                 if kind == RoleKind::Reactive && role.write_access.is_some()
                     || kind == RoleKind::Specialist && role.max_turns_per_hour.is_some()
                 {
                     bail!("{file}: invalid kind-specific fields for role {name}");
                 }
-                if role.max_turns_per_hour.is_some_and(|n| n > 1000) {
-                    bail!("{file}: max_turns_per_hour must be in 0..=1000");
-                }
-                for token in role.allow.iter().flatten() {
-                    if ![
-                        "briefing", "builds", "merge", "spawn", "runners", "restart", "timezone",
-                        "*",
-                    ]
-                    .contains(&token.as_str())
-                    {
-                        bail!("{file}: unknown capability {token}");
-                    }
-                }
+                validate_role_limits(role.max_turns_per_hour, role.allow.as_deref(), file)?;
                 if let Some(skill) = &role.skill {
                     crate::skills::validate_custom_skill(skill)?;
                 }
             }
         }
 
-        if self.schedules.len() > 64 {
-            bail!("{file}: at most 64 schedules are allowed");
-        }
-        for (name, schedule) in &self.schedules {
-            if name.is_empty()
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-            {
-                bail!("{file}: invalid schedule name {name}");
-            }
-            if schedule.enabled
-                && (schedule.cron.is_none()
-                    || schedule.channel.is_none()
-                    || schedule.message.is_none())
-            {
-                bail!("{file}: schedules.{name} requires cron, channel and message");
-            }
-            if let Some(cron) = &schedule.cron {
-                crate::schedule::CronSchedule::parse(cron)?;
-            }
-            if let Some(zone) = &schedule.timezone {
-                crate::timezone::parse_zone(zone)?;
-            }
-            if let Some(message) = &schedule.message
-                && message.trim().is_empty()
-            {
-                bail!("{file}: schedules.{name}.message must not be blank");
-            }
-            if let Some(channel) = &schedule.channel
-                && (channel.starts_with("build-")
-                    || (!crate::board::REPO_CHANNELS.contains(&channel.as_str())
-                        && !self.channels.contains_key(channel)))
-            {
-                bail!("{file}: schedules.{name} has unknown target channel {channel}");
-            }
-        }
-        if self.channels.len() > 64 {
-            bail!("{file}: at most 64 channels are allowed");
-        }
-        for (name, channel) in &self.channels {
-            if name.is_empty()
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .next()
-                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-                || ["general", "intake", "merges", "escalations"].contains(&name.as_str())
-                || name.starts_with("build-")
-                || name.starts_with("dm-")
-            {
-                bail!("{file}: invalid or reserved channel name `{name}`");
-            }
+        validate_routes(&self.schedules, &self.channels, file, |name, channel| {
             if channel.responder.as_deref().is_some_and(|r| {
                 r != "director"
                     && !self
@@ -2327,7 +2383,8 @@ impl Config {
                     "{file}: channels.{name}.responder must name director or a configured reactive role"
                 );
             }
-        }
+            Ok(())
+        })?;
         if self.base_branch.trim().is_empty() {
             bail!("{file}: base_branch must not be empty");
         }
@@ -2411,29 +2468,7 @@ impl Config {
             }
         }
         self.validate_linear_tickets(file)?;
-        if self.director.fallback_after_seconds == 0
-            || self.director.fallback_after_seconds > MAX_TURN_TIMEOUT_SECONDS
-        {
-            bail!(
-                "{file}: director.fallback_after_seconds must be in 1..={MAX_TURN_TIMEOUT_SECONDS}"
-            );
-        }
-        if self.director.fallback_cooldown_seconds == 0
-            || self.director.fallback_cooldown_seconds > MAX_LEASE_TTL_SECONDS as u64
-        {
-            bail!(
-                "{file}: director.fallback_cooldown_seconds must be in 1..={MAX_LEASE_TTL_SECONDS}"
-            );
-        }
-        if self.director.health_check_interval_seconds > MAX_LEASE_TTL_SECONDS as u64 {
-            bail!(
-                "{file}: director.health_check_interval_seconds must be in 0..={MAX_LEASE_TTL_SECONDS} (0 disables)"
-            );
-        }
-        if let Some(fb) = &self.director.fallback {
-            validate_runner_spec(&fb.runner)
-                .with_context(|| format!("{file}: director.fallback.runner is invalid"))?;
-        }
+        validate_director_options(&self.director, &format!("{file}: director"))?;
         if self.tickets.poll_interval_seconds < 5 {
             bail!(
                 "{file}: tickets.poll_interval_seconds must be >= 5 (got {})",

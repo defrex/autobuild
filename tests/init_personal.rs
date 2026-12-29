@@ -147,6 +147,27 @@ const PERSONAL_PRIMARY: &str = ".autobuild/autobuild.toml";
 // --- A. Exclusion before personal writes ---
 
 #[test]
+fn both_init_layouts_keep_the_live_unversioned_roster() {
+    for primary in [PERSONAL_PRIMARY, "autobuild.toml"] {
+        let env = Env::new();
+        let mut args = vec!["--json", "init", "--no-agent"];
+        if primary != PERSONAL_PRIMARY {
+            args.push("--shared");
+        }
+        env.ok_json(&args);
+        let raw = fs::read_to_string(env.root().join(primary)).unwrap();
+        let config: toml::Table = toml::from_str(&raw).unwrap();
+        assert!(!config.contains_key("role_version"));
+        assert!(config.contains_key("director"));
+        let sources = autobuild::config::ConfigSources::read(env.root()).unwrap();
+        let roster =
+            autobuild::config::roster::ResolvedRoster::from_sources(&sources, env.root()).unwrap();
+        roster.validate_for_build("director").unwrap();
+        assert_eq!(roster.iter().count(), 8);
+    }
+}
+
+#[test]
 fn fresh_personal_init_excludes_then_writes_and_leaves_git_status_alone() {
     let env = Env::new();
     let root = env.root();
