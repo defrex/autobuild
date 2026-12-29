@@ -177,6 +177,7 @@ fn reserved_or_invalid_as_values_and_turn_spoofing_are_refused() {
     assert!(repo.author_of("general", "turn-as").is_none());
 
     // A managed turn posts as its AB_ACTOR even with a harness variable present.
+    support::managed_turn(&repo.root, "coder", "demo", "trn_x");
     let out = post(
         &repo,
         &[

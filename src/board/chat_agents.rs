@@ -317,6 +317,7 @@ mod tests {
             "claude-11"
         );
         // A legacy role DM that predates the reservation occupies `dm-codex-1`.
+        board.seed_reactive("codex-1");
         board.ensure_dm_channel("codex-1").unwrap();
         assert_eq!(
             board.create_chat_agent("codex", None).unwrap().0.peer,

@@ -93,6 +93,11 @@ pub(crate) fn admit_role_tx(
     cap: u16,
     now: DateTime<Utc>,
 ) -> Result<bool> {
+    let binding = super::instances::lookup(tx, role)?;
+    let role = binding
+        .as_ref()
+        .filter(|i| i.kind == "reactive")
+        .map_or(role, |i| i.role.as_str());
     let state: Option<(bool, Option<String>)> = tx
         .query_row(
             "SELECT paused, window_floor_at FROM role_circuit_breakers WHERE role = ?1",
@@ -113,7 +118,8 @@ pub(crate) fn admit_role_tx(
     // Parse RFC3339 rather than SQLite julianday (which rounds submillisecond values).
     // The strict resume boundary excludes pre-resume launches at identical timestamps.
     let mut statement = tx.prepare(
-        "SELECT started_at FROM turn_runs WHERE actor = ?1
+        "SELECT started_at FROM turn_runs t LEFT JOIN instances i ON i.id=t.instance_id WHERE
+ (CASE WHEN i.kind='reactive' THEN i.role ELSE coalesce(t.instance_id,t.actor) END) = ?1
         AND (outcome_cause IS NULL OR outcome_cause NOT IN ('shutdown', 'orphaned'))",
     )?;
     let mut count = 0i64;
@@ -220,6 +226,7 @@ mod tests {
     #[test]
     fn pause_is_durable_emits_one_director_wake_and_retains_pending_work() {
         let (dir, mut board) = board();
+        board.seed_reactive("feedback");
         board
             .enqueue_wake("feedback", "mention", None, None)
             .unwrap();

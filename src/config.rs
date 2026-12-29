@@ -2376,7 +2376,7 @@ impl Config {
             if channel.responder.as_deref().is_some_and(|r| {
                 r != "director"
                     && !self
-                        .custom_role(r)
+                        .custom_role(r.split(':').next().unwrap_or(r))
                         .is_some_and(|role| role.kind == Some(RoleKind::Reactive))
             }) {
                 bail!(
@@ -2631,7 +2631,12 @@ impl Config {
             .get(channel.trim().trim_start_matches('#'))
             .filter(|c| c.enabled)
             .and_then(|c| c.responder.as_deref())
-            .filter(|r| *r == "director" || self.custom_reactive(r).is_some())
+            .filter(|r| {
+                *r == "director"
+                    || self
+                        .custom_reactive(r.split(':').next().unwrap_or(r))
+                        .is_some()
+            })
     }
 
     pub fn enabled_reactive_names(&self) -> Vec<String> {

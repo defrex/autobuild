@@ -341,12 +341,13 @@ mod delivery {
             .iter()
             .partition(|id| prev.is_some_and(|p| p.delivery.cross.contains(id)));
         delivery.add_cross(new.iter().copied());
+        let binding = b.instance(actor).unwrap();
         let spec = LaunchSpec {
             capture: None,
             review_turns_interval: 0,
             turn_id: &id,
             actor,
-            build_id: None,
+            build_id: binding.as_ref().and_then(|i| i.build_id.as_deref()),
             runner: "sh+resume:true",
             model: None,
             transcript_path: "runs/t.log",

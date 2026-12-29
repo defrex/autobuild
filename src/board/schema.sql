@@ -303,3 +303,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS mechanical_active ON mechanical_upgrade_prs(br
     WHERE status IN ('opening','open');
 CREATE INDEX IF NOT EXISTS mechanical_history ON mechanical_upgrade_prs(kind,branch,fingerprint);
 CREATE INDEX IF NOT EXISTS mechanical_status ON mechanical_upgrade_prs(status);
+
+-- IDs start with the original address so pre-upgrade turn:<id> leases
+-- remain valid. Names are permanently reserved, including after retirement.
+CREATE TABLE IF NOT EXISTS instances (
+ id TEXT PRIMARY KEY NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('director','lead','reactive','specialist','chat','legacy')),
+ role TEXT NOT NULL,
+ address TEXT NOT NULL UNIQUE,
+ home TEXT NOT NULL,
+ lifecycle TEXT NOT NULL CHECK(lifecycle IN ('active','disabled','retired')),
+ build_id TEXT REFERENCES builds(id) ON DELETE SET NULL,
+ assignment_id TEXT UNIQUE,
+ is_default INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS instance_default ON instances(role) WHERE is_default;
+CREATE UNIQUE INDEX IF NOT EXISTS instance_lead ON instances(build_id) WHERE kind='lead';
+CREATE TABLE IF NOT EXISTS instance_names (
+ name TEXT PRIMARY KEY NOT NULL, instance_id TEXT NOT NULL REFERENCES instances(id)
+);
+CREATE TRIGGER IF NOT EXISTS instance_reserve AFTER INSERT ON instances BEGIN
+ INSERT INTO instance_names VALUES(NEW.address, NEW.id);
+END;

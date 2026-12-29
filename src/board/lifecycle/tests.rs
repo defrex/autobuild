@@ -560,6 +560,7 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let (dir, mut board) = temp_board();
+    board.seed_reactive("feedback");
     let b = board
         .create_build("alpha", None, "main", "ab/alpha", "/tmp/alpha", None, 10)
         .unwrap();
@@ -753,6 +754,7 @@ fn specialist_outcome_table() {
             .unwrap();
         if *resumed {
             insert_turn(&f.board, "t_prev", None);
+            f.board.conn().execute("UPDATE turn_runs SET actor='coder:alpha',build_id=?1,instance_id=(SELECT instance_id FROM specialist_jobs WHERE id=?2) WHERE id='t_prev'",params![f.build_id,job.id]).unwrap();
         }
         launch_job(&mut f, &job, "t_now", resumed.then_some("t_prev"));
         assert!(
@@ -923,6 +925,7 @@ fn coordinator_outcome_table_and_owned_wakes() {
             let through = f.board.latest_message_id("alpha").unwrap();
             if resumed {
                 insert_turn(&f.board, "t_prev", None);
+                f.board.conn().execute("UPDATE turn_runs SET actor='lead:alpha',build_id=?1,instance_id='lead:alpha' WHERE id='t_prev'",[&f.build_id]).unwrap();
             }
             f.board
                 .acquire_lease("turn:lead:alpha", "supervisor:abc", 120)
@@ -938,12 +941,15 @@ fn coordinator_outcome_table_and_owned_wakes() {
             if actor == "feedback" {
                 // No role config exists: recovery must use persisted turn/job shape.
                 f.board.conn().execute(
-                "UPDATE turn_runs SET actor = 'feedback', build_id = NULL WHERE id = 't_lead'",
+                "UPDATE turn_runs SET actor = 'feedback', instance_id='feedback', build_id = NULL WHERE id = 't_lead'",
                 [],
             ).unwrap();
                 f.board
                     .conn()
-                    .execute("UPDATE wakes SET target = 'feedback'", [])
+                    .execute(
+                        "UPDATE wakes SET target = 'feedback',target_instance_id='feedback'",
+                        [],
+                    )
                     .unwrap();
                 f.board.conn().execute("UPDATE leases SET resource = 'turn:feedback' WHERE resource = 'turn:lead:alpha'", []).unwrap();
             }
@@ -1527,8 +1533,8 @@ fn insert_lead_turn(board: &Board, id: &str, started: &str, ended: Option<&str>)
     board
         .conn()
         .execute(
-            "INSERT INTO turn_runs (id, actor, runner, started_at, ended_at, outcome, runner_session_id)
-             VALUES (?1, 'lead:alpha', 'claude', ?2, ?3, CASE WHEN ?3 IS NULL THEN NULL ELSE 'interrupted' END, 'old-sess')",
+            "INSERT INTO turn_runs (id,build_id, actor, runner, started_at, ended_at, outcome, runner_session_id)
+             VALUES (?1,(SELECT id FROM builds WHERE slug='alpha'), 'lead:alpha', 'claude', ?2, ?3, CASE WHEN ?3 IS NULL THEN NULL ELSE 'interrupted' END, 'old-sess')",
             params![id, started, ended],
         )
         .unwrap();
@@ -1632,6 +1638,7 @@ fn d1_coordinator_resume_failure_requeues_without_escalation() {
         let claimed = claim(&mut f.board, actor);
         if resumed {
             insert_turn(&f.board, "t_prev", None);
+            f.board.conn().execute("UPDATE turn_runs SET actor=?1,build_id=(SELECT build_id FROM instances WHERE id=?1),instance_id=?1 WHERE id='t_prev'",[actor]).unwrap();
         }
         let mut delivery = PromptDelivery::new();
         delivery.set_through("general", 0);
@@ -1814,6 +1821,38 @@ fn job_txn_force_parallel_successors_resume_their_own_sessions() {
         };
         f.board.launch_turn(&spec).unwrap().unwrap();
     }
+    let report = |board: &mut Board, turn: &str| {
+        board.post_message_with_options(
+            "alpha",
+            None,
+            "coder:alpha",
+            "report",
+            &[],
+            PostOptions {
+                author_turn: Some(turn),
+                ..Default::default()
+            },
+        )
+    };
+    assert!(report(&mut f.board, "bogus").is_err());
+    let msg = report(&mut f.board, "ta").unwrap();
+    assert_eq!(
+        f.board
+            .conn()
+            .query_row(
+                "SELECT author_instance_id FROM messages WHERE id=? AND author_turn_id='ta'",
+                [msg.id],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        format!("coder:{}", a.id)
+    );
+    assert!(
+        f.board
+            .list_pending_wakes(Some("lead:alpha"))
+            .unwrap()
+            .is_empty()
+    );
     let mut succ = Vec::new();
     for turn in ["ta", "tb"] {
         let CompletionResult::Completed(s) = complete(
@@ -1829,6 +1868,20 @@ fn job_txn_force_parallel_successors_resume_their_own_sessions() {
                 .get_specialist_job(&s.successor_job_id.unwrap())
                 .unwrap()
                 .unwrap(),
+        );
+    }
+    assert!(report(&mut f.board, "ta").is_err());
+    for (root, child) in [(&a, &succ[0]), (&b, &succ[1])] {
+        assert_eq!(
+            f.board
+                .conn()
+                .query_row(
+                    "SELECT instance_id FROM specialist_jobs WHERE id=?",
+                    [&child.id],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            format!("coder:{}", root.id)
         );
     }
     assert_eq!(succ[0].resume_of_job_id.as_deref(), Some(a.id.as_str()));
@@ -2612,9 +2665,13 @@ fn launch_of_an_archived_chat_agent_is_refused_and_retires_its_unowned_wakes() {
         .unwrap();
     // The user archives after the claim but before the launch tx (it drops pending wakes only).
     f.board.archive_dm("claude-1").unwrap();
-    f.board
-        .enqueue_wake("claude-1", "timer", Some("general"), None)
-        .unwrap();
+    assert!(
+        f.board
+            .enqueue_wake("claude-1", "timer", Some("general"), None)
+            .is_err()
+    );
+    // Simulate a stray unclaimed row left by a pre-upgrade client.
+    f.board.conn().execute("INSERT INTO wakes(target,reason,channel_id,status,created_at) VALUES('claude-1','timer','general','pending','a')",[]).unwrap();
     assert_eq!(
         launch_chat(&mut f, "t_chat", &ids).unwrap_err(),
         LaunchRefusal::ChatArchived
@@ -2637,6 +2694,13 @@ fn launch_of_an_archived_chat_agent_is_refused_and_retires_its_unowned_wakes() {
     assert_eq!(active, 0);
     // An open chat launches normally (Board-level unarchive only to exercise the check).
     f.board.unarchive_dm("claude-1").unwrap();
+    f.board
+        .conn()
+        .execute(
+            "UPDATE instances SET lifecycle='active' WHERE id='claude-1'",
+            [],
+        )
+        .unwrap();
     assert_eq!(
         launch_chat(&mut f, "t_chat", &[]).unwrap().actor,
         "claude-1"
@@ -2646,6 +2710,7 @@ fn launch_of_an_archived_chat_agent_is_refused_and_retires_its_unowned_wakes() {
 #[test]
 fn startup_repair_completes_wakes_of_a_chat_archived_turn_and_requeues_a_shutdown_one() {
     let mut f = fixture();
+    f.board.create_chat_agent("claude", None).unwrap();
     for (turn, cause) in [("t_arch", "chat-archived"), ("t_shut", "shutdown")] {
         f.board
             .conn()

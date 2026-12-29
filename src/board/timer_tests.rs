@@ -166,6 +166,9 @@ fn classification_marks_active_hold_and_cooldown_note_as_fallback_hold() {
     let ordinary = board
         .set_timer("director", "escalations", "proceed unless vetoed", 600)
         .unwrap();
+    board
+        .create_build("x", None, "main", "ab/x", "/tmp/x", None, 10)
+        .unwrap();
     // A lead timer reusing the cooldown note is not the Director's hold.
     let lead = board
         .set_timer("lead:x", "general", DIRECTOR_COOLDOWN_TIMER_NOTE, 600)

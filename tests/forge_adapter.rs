@@ -183,6 +183,9 @@ fn pr_only_updates_are_allowed_for_own_write_specialists() {
         number: None,
     };
 
+    let mut board = svc(&root, "user", None).open_board().unwrap();
+    support::running_writer(&mut board, "feat", "coder");
+    support::running_writer(&mut board, "feat", "reconciler");
     // Coder on its own build: PR-only succeeds and parses the number.
     let coder = svc(&root, "coder:feat", Some("feat"));
     let b = coder

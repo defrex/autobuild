@@ -4,6 +4,12 @@ Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-c
 
 ## Multi-directory record boundaries
 
+### Instance storage in the single-checkout upgrade
+
+The initial address doubles as an immutable Board-local ID. This preserves existing `turn:<id>` leases, including orphan holds. The name registry binds aliases to that ID and retains retired names. A Build records its lead. A specialist has a distinct `<role>:<root-job-id>` identity for each independent job, inherited by every retry. The familiar `<role>:<slug>` author label can describe multiple specialists. Only an attributable turn counts as a specialist report.
+
+Upgrade under one immediate transaction with event recording suspended. Stop the old supervisor first. The migration refuses live ownership and inconsistent claims or lineage. On failure the original Board remains intact. Reopen with the new binary to retry. After conversion older SQLite clients can read history but cannot mutate Board tables. Existing channel IDs, DM history, session evidence and cursor progress stay in place. Configuration sync activates enabled defaults and retains disabled actors’ pending work.
+
 These are logical invariants. The SQL and actor examples below describe the original layout. Replace singleton keys and required Git columns as follows.
 
 | Record | Durable identity and state |

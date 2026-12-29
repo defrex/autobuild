@@ -16,16 +16,6 @@ use crate::runner::{
 pub const DEFAULT_MAX_TURNS_PER_HOUR: u16 = 20;
 
 impl Supervisor {
-    /// Enabled configured channels this role is the active responder for, sorted by name.
-    fn responder_channels_for(&self, name: &str) -> Vec<String> {
-        self.config
-            .channels
-            .keys()
-            .filter(|ch| self.config.active_channel_responder(ch) == Some(name))
-            .cloned()
-            .collect()
-    }
-
     /// Dispatches pending wakes for the enabled reactive custom role `name`. Returns whether a
     /// turn launched. Disabled or removed roles are skipped by the caller and keep their wakes.
     pub(super) fn dispatch_reactive_custom_role(
@@ -34,16 +24,21 @@ impl Supervisor {
         db_path: &Path,
         name: &str,
     ) -> Result<bool> {
+        let target = name.to_owned();
+        let Some(binding) = board.instance(name)? else {
+            return Ok(false);
+        };
+        let name = binding.role.as_str();
         let Some(role) = self.config.custom_reactive(name).cloned() else {
             return Ok(false);
         };
         // Cheap pre-checks; the fenced launch transaction re-validates both.
         if board.role_circuit_breaker(name)?.is_some_and(|b| b.paused)
-            || hold_blocks_launch_tx(board.conn(), name, None)?.is_some()
+            || hold_blocks_launch_tx(board.conn(), &target, None)?.is_some()
         {
             return Ok(false);
         }
-        let target = name.to_string();
+
         let lease_key = format!("turn:{target}");
         let lease_holder = format!("supervisor:{}", &Uuid::new_v4().simple().to_string()[..12]);
         let lease_ttl = self.turn_lease_ttl_seconds()?;
@@ -77,7 +72,11 @@ impl Supervisor {
             chrono::Utc::now(),
         );
 
-        let channel_names = self.responder_channels_for(name);
+        let channel_names: Vec<String> = board
+            .responder_channels(&self.config, &target)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         let mut summaries = Vec::with_capacity(channel_names.len());
         for ch in &channel_names {
             match board.get_channel(ch) {
@@ -152,6 +151,7 @@ impl Supervisor {
 
             let mut fresh_prompt = compose_custom_role_prompt(&CustomRolePromptInput {
                 layout: &self.prompt_layout()?,
+                actor: &target,
                 name,
                 role: &role,
                 channels: &channels,
@@ -218,7 +218,7 @@ impl Supervisor {
                         cross_already_delivered: &already_ids,
                     });
                 for section in custom_role_refresh_sections(
-                    name,
+                    &target,
                     &role,
                     &channels,
                     &pending_timers,
@@ -273,7 +273,7 @@ impl Supervisor {
                 match refusal {
                     LaunchRefusal::StampMismatch { .. } => {}
                     LaunchRefusal::RolePaused => self.log_sink.log(format!(
-                        "[ab up] reactive role `{target}` paused by its circuit breaker ({cap} turns/hour); run `ab role resume {target}`"
+                        "[ab up] reactive role `{target}` paused by its circuit breaker ({cap} turns/hour); run `ab role resume {name}`"
                     )),
                     other => self
                         .log_sink
@@ -309,7 +309,7 @@ impl Supervisor {
         let req = TurnRequest {
             turn_id: turn_run.id.clone(),
             actor: target.clone(),
-            role: target.clone(),
+            role: name.to_string(),
             build_slug: None,
             build_branch: None,
             target_branch: None,

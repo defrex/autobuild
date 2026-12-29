@@ -6,6 +6,7 @@ pub mod finalize;
 pub mod forge;
 pub mod health;
 pub mod hooks;
+pub mod instances;
 pub mod lifecycle;
 pub mod mechanical_upgrade;
 pub mod overrides;
@@ -515,6 +516,7 @@ impl Board {
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open board db at {}", db_path.display()))?;
         opts.observe(OpenStep::Opened);
+        instances::register(&conn)?;
         if opts.no_checkpoint_on_close {
             // Set before anything can fail, so dropping the connection on a failed
             // initialization never runs a checkpoint either.
@@ -575,6 +577,12 @@ impl Board {
     fn migrate_inner(&mut self) -> Result<()> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        if Self::schema_is_current(&tx)? {
+            return Ok(());
+        }
+        if !Self::table_columns(&tx, "instances")?.contains("id") {
+            instances::check_owner(&tx)?;
+        }
         // Event triggers reference `builds`, `tickets` and `channels`: drop them first and
         // recreate them last, so every rebuild below runs with no trigger referencing the rebuilt
         // table. One immediate transaction, so no other connection's write lands in between.
@@ -685,6 +693,7 @@ impl Board {
         }
         // Last: the event journal (tables, index, triggers).
         hooks::create_event_log_tx(&tx)?;
+        instances::migrate(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -913,6 +922,9 @@ impl Board {
     }
 
     fn schema_is_current(conn: &Connection) -> Result<bool> {
+        if !Self::table_columns(conn, "actor_cursors")?.contains("actor_instance_id") {
+            return Ok(false);
+        }
         let breaker_cols = Self::table_columns(conn, "role_circuit_breakers")?;
         if [
             "role",
@@ -1249,6 +1261,7 @@ pub struct Channel {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PostOptions<'a> {
+    pub author_turn: Option<&'a str>,
     pub custom_responder: Option<&'a str>,
     pub enabled_custom_reactive_roles: &'a [String],
     /// Suppress enqueuing any wake targeting `lead:<slug>` for this message.
