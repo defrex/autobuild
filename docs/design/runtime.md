@@ -869,7 +869,7 @@ Bytes after the heading are ignored. Incoming is not consulted.
 
 `auto_merged_skills` lists, sorted and deduplicated, every skill with a `merged` file whose `customization_only` is `true`. It is filled in every tier; consumers gate on `tier`.
 
-**Output.** `--json` prints `{ ok, layout, skills_dir, root, tier, tier_name, auto_merged_skills, files: [{ skill, file, outcome, customization_only?, kind?, reason?, live_path, pristine_path }], counts, warnings }`. `ok` is always `true`. `files` lists every file in upgrade-report order, `current` included. Human output lists the non-`current` files (marking merges `(customizations only)`, `(edits above ## Repository Customizations)` or `(no customization slot)`), then counts, `tier: <n> (<name>)`, any `auto-merged:` skills, and `plan only: nothing was written`.
+**Output.** `--json` prints `{ ok, fingerprint, layout, skills_dir, root, tier, tier_name, auto_merged_skills, files: [{ skill, file, outcome, customization_only?, kind?, reason?, live_path, pristine_path }], counts, warnings }`. `ok` is always `true`. `files` lists every file in upgrade-report order, `current` included. Human output lists the non-`current` files (marking merges `(customizations only)`, `(edits above ## Repository Customizations)` or `(no customization slot)`), then counts, `tier: <n> (<name>)`, any `auto-merged:` skills, and `plan only: nothing was written`.
 
 **Exit code.** 0 for every tier. Non-zero only for a refused run (a shared- or personal-parent fault, or a corrupt or unreadable evidence store).
 

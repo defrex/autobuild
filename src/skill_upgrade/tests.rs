@@ -3164,6 +3164,7 @@ fn plan_json_shape() {
     let keys: BTreeSet<_> = v.as_object().unwrap().keys().cloned().collect();
     let want: BTreeSet<String> = [
         "ok",
+        "fingerprint",
         "layout",
         "skills_dir",
         "root",
@@ -3178,6 +3179,7 @@ fn plan_json_shape() {
     .map(String::from)
     .collect();
     assert_eq!(keys, want);
+    assert_eq!(v["fingerprint"], dist_of(&new()).fingerprint());
     assert_eq!(v["tier"], 1);
     assert_eq!(v["tier_name"], "mechanical");
     assert_eq!(v["layout"], "shared");

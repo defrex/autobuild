@@ -43,7 +43,13 @@ impl Board {
         self.mechanical_rows("status IN ('opening','open') OR sync_status='pending'")
     }
     fn mechanical_rows(&self, condition: &str) -> Result<Vec<MechanicalUpgradePr>> {
-        let mut stmt=self.conn().prepare(&format!("SELECT id,binding,branch,target_branch,base_sha,head_sha,kind,version,fingerprint,auto_merged_skills_json,pm,package_dir_rel,pr_number,pr_url,status,revision,auto_merge_requested_at IS NOT NULL,human_notified_at IS NOT NULL,fyi_notified_at IS NOT NULL,sync_status FROM mechanical_upgrade_prs WHERE {condition} ORDER BY id"))?;
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT id, binding, branch, target_branch, base_sha, head_sha, kind, version,
+                    fingerprint, auto_merged_skills_json, pm, package_dir_rel, pr_number, pr_url,
+                    status, revision, auto_merge_requested_at IS NOT NULL,
+                    human_notified_at IS NOT NULL, fyi_notified_at IS NOT NULL, sync_status
+             FROM mechanical_upgrade_prs WHERE {condition} ORDER BY id"
+        ))?;
         let mut rows = stmt.query([])?;
         let mut result = vec![];
         while let Some(r) = rows.next()? {
@@ -83,7 +89,13 @@ impl Board {
             return Ok(false);
         }
         if let Some(p) = direct {
-            return Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM mechanical_upgrade_prs WHERE id=? AND revision=? AND head_sha=? AND status='open') AND NOT EXISTS(SELECT 1 FROM builds WHERE status='ready_to_merge')",params![p.id,p.revision,p.head_sha],|r|r.get(0))?);
+            return Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mechanical_upgrade_prs
+                               WHERE id=? AND revision=? AND head_sha=? AND status='open')
+                 AND NOT EXISTS(SELECT 1 FROM builds WHERE status='ready_to_merge')",
+                params![p.id, p.revision, p.head_sha],
+                |r| r.get(0),
+            )?);
         }
         Ok(true)
     }
@@ -98,7 +110,27 @@ impl Board {
             return Ok(Guarded::Fenced);
         }
         let now = now_rfc3339();
-        tx.execute("INSERT INTO mechanical_upgrade_prs(binding,branch,target_branch,base_sha,head_sha,kind,version,fingerprint,auto_merged_skills_json,pm,package_dir_rel,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'opening',?,?)",params![p.binding,p.branch,p.target_branch,p.base_sha,p.head_sha,p.kind,p.version,p.fingerprint,serde_json::to_string(&p.auto_merged_skills)?,p.pm,p.package_dir_rel.as_ref().map(|d|d.to_string_lossy()),now,now])?;
+        tx.execute(
+            "INSERT INTO mechanical_upgrade_prs(
+                binding, branch, target_branch, base_sha, head_sha, kind, version, fingerprint,
+                auto_merged_skills_json, pm, package_dir_rel, status, created_at, updated_at
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'opening',?,?)",
+            params![
+                p.binding,
+                p.branch,
+                p.target_branch,
+                p.base_sha,
+                p.head_sha,
+                p.kind,
+                p.version,
+                p.fingerprint,
+                serde_json::to_string(&p.auto_merged_skills)?,
+                p.pm,
+                p.package_dir_rel.as_ref().map(|d| d.to_string_lossy()),
+                now,
+                now
+            ],
+        )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(Guarded::Done(id))

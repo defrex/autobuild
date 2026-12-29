@@ -92,10 +92,29 @@ impl Landing<'_> {
     }
     pub fn git(&mut self, dir: &Path, args: &[&str]) -> Result<String> {
         self.guard()?;
-        let out = git::run_git_bounded(dir, args, self.opts())?;
+        let cmd = git::git_command_with_stop(dir, args, Some(&self.stop));
         self.guard()?;
-        ensure!(out.success(), "git {}: {}", args[0], out.failure_summary());
-        Ok(out.stdout.trim_end_matches('\n').to_owned())
+        let out = git::run_bounded_sharing_lock(cmd, self.opts(), self.lock, "repo-upgrade")?;
+        self.guard()?;
+        if !out.success() {
+            let failure = git::BoundedOutput {
+                code: out.code,
+                stdout: String::new(),
+                stderr: out.stderr,
+                timed_out: out.timed_out,
+                stopped: out.stopped,
+                pid: out.pid,
+            };
+            bail!("git {}: {}", args[0], failure.failure_summary())
+        }
+        ensure!(
+            !out.stdout_overflow && !out.stdout_incomplete,
+            "incomplete git {} output",
+            args[0]
+        );
+        Ok(String::from_utf8(out.stdout)?
+            .trim_end_matches('\n')
+            .to_owned())
     }
     fn binding(&mut self) -> Result<String> {
         let f = &self.config.forge;
@@ -345,6 +364,10 @@ impl Landing<'_> {
                 && self.git(self.root, &["rev-parse", &format!("{}^", p.head_sha)])? == p.base_sha,
             "reserved commit changed"
         );
+        ensure!(
+            git::find_worktree_for_branch_bounded(self.root, &p.branch, self.opts())?.is_none(),
+            "reserved branch is checked out"
+        );
         let pr = if let Some(pr) = self.lookup(p)? {
             pr
         } else {
@@ -367,6 +390,10 @@ impl Landing<'_> {
             } else if remote != p.head_sha {
                 return self.escalate(p, "remote branch changed");
             }
+            ensure!(
+                self.remote(p)? == p.head_sha,
+                "remote commit differs after push"
+            );
             self.guard()?;
             let created = self.client()?.pr_create(&PrCreateParams {
                 head: p.branch.clone(),
@@ -662,9 +689,9 @@ impl Landing<'_> {
             }
             self.guard()?;
             let out =
-                git::run_bounded(cmd, self.opts().with_timeout(super::exec::PM_TIMEOUT), None)?;
+                git::run_bounded(cmd, self.opts().with_timeout(super::exec::PM_TIMEOUT), None);
             self.guard()?;
-            if !out.success() || !installed(self)? {
+            if !out.is_ok_and(|o| o.success()) || !installed(self)? {
                 p.sync_status = Some("failed".into());
                 return self.advance(
                     p,
