@@ -442,8 +442,20 @@ impl RuntimeContext {
         if let Some(root) = &id.legacy {
             let mut board = Board::open_bound(id)?;
             if board.transition_pending(root)? {
-                drop(_gates);
-                let attempt = gates(&own, false).and_then(|_exclusive| {
+                // Fresh admission and handoff already hold exclusive gates.
+                // Only an existing standalone owner needs to change lock mode.
+                // Explicit unlock releases our shared flock even across the
+                // brief fork/exec window of concurrent child launches.
+                let exclusive = if resume_legacy {
+                    for gate in &_gates.0 {
+                        gate.unlock()?;
+                    }
+                    drop(_gates);
+                    gates(&own, false)
+                } else {
+                    Ok(_gates)
+                };
+                let attempt = exclusive.and_then(|_exclusive| {
                     validate(id, &claims(id)?, &BTreeSet::new(), false)?;
                     board.transition(root, || stopped(id))
                 });

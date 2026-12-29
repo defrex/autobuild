@@ -344,3 +344,83 @@ fn unchanged_generation_errors_are_visible() {
     restart(root);
     assert_eq!(service(root).config.migrated_name(), Some("project-lead"));
 }
+
+#[cfg(unix)]
+#[test]
+fn interrupted_session_resumes_with_original_identity_and_skill() {
+    use autobuild::{runner::CancelReason, supervisor::Supervisor};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let tmp = fixture(true);
+    let root = tmp.path();
+    let runner = root.join("runner");
+    support::write_exec(
+        &runner,
+        r#"#!/bin/sh
+cat > "prompt-${AB_RESUME_SESSION_ID:-fresh}"
+echo "$AB_ACTOR $AB_ROLE $PWD ${AB_RESUME_SESSION_ID:-fresh}" >> launches
+if [ -z "$AB_RESUME_SESSION_ID" ]; then
+  trap 'exit 143' TERM
+  echo 'ab-session-id: existing'
+  sleep 1000 &
+  wait
+fi
+"#,
+    );
+    fs::write(root.join(FILE), "[director]\nrunner='cmd+resume:./runner'\nhealth_check_interval_seconds=0\n[runtime]\npoll_interval_ms=50").unwrap();
+    fs::remove_file(root.join(".autobuild/local.toml")).unwrap();
+    let skill = root.join(".autobuild/skills/ab-director/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(&skill, "Customized Director instructions").unwrap();
+    let mut board = service(root).open_board().unwrap();
+    board
+        .post_message("general", None, "user", "hello", &[])
+        .unwrap();
+    for fresh in [true, false] {
+        let mut supervisor = Supervisor::new(root.to_owned(), Config::load(root).unwrap());
+        let shutdown = supervisor.shutdown_signal();
+        let worker = thread::spawn(move || supervisor.run());
+        let start = Instant::now();
+        let ready = loop {
+            if (fresh && board.conn().prepare("SELECT 1 FROM turn_runs WHERE actor='director' AND runner_session_id='existing' AND ended_at IS NULL").unwrap().exists([]).unwrap())
+                || (!fresh && fs::read_to_string(root.join("launches")).is_ok_and(|s|s.lines().count()>=2)) {break true}
+            if worker.is_finished() || start.elapsed() > Duration::from_secs(20) {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        if fresh && ready {
+            run(root, root, APPLY, true);
+            assert_eq!(
+                board.instance("director").unwrap().unwrap().address,
+                "director"
+            );
+        }
+        shutdown.trigger(CancelReason::Shutdown);
+        worker.join().unwrap().unwrap();
+        assert!(ready);
+    }
+    assert_eq!(
+        board.instance("project-lead").unwrap().unwrap().id,
+        "director"
+    );
+    let home = root.canonicalize().unwrap();
+    let home = home.display();
+    assert_eq!(
+        fs::read_to_string(root.join("launches")).unwrap(),
+        format!("director director {home} fresh\ndirector director {home} existing\n")
+    );
+    assert!(
+        fs::read_to_string(root.join("prompt-fresh"))
+            .unwrap()
+            .contains("Customized Director instructions")
+    );
+    assert!(
+        fs::read_to_string(root.join("prompt-existing"))
+            .unwrap()
+            .contains("session resumed")
+    );
+}

@@ -205,6 +205,11 @@ impl Board {
         Ok(())
     }
     pub(crate) fn transition_pending(&self, root: &Path) -> Result<bool> {
+        // A conflicting layout has no candidate. Leave diagnosis and the
+        // supplied last-good config to the normal startup and reload paths.
+        if config::resolve_layout(root).kind.is_none() {
+            return Ok(false);
+        }
         pending(&ConfigSources::read(root)?, root, &state(self.conn())?)
     }
 
