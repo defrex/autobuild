@@ -76,6 +76,7 @@ impl std::error::Error for TempMergeWorktreeError {}
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     let output = Command::new("git")
+        .env_remove("AB_INTERACTIVE_TOKEN")
         .current_dir(dir)
         .args(args)
         .output()
@@ -630,6 +631,7 @@ pub fn info_exclude_decides(dir: &Path, rel: &str, patterns: &[String]) -> bool 
 
     let run = || -> Option<Vec<u8>> {
         let mut child = Command::new("git")
+            .env_remove("AB_INTERACTIVE_TOKEN")
             .current_dir(dir)
             .args(["check-ignore", "-v", "-z", "--stdin", "--no-index"])
             .stdin(Stdio::piped())
@@ -1046,6 +1048,7 @@ impl<'a> LocalGit<'a> {
         let context = || format!("failed to run `git {what}` in {}", dir.display());
         let Some(lock) = self.lock else {
             let out = Command::new(self.program())
+                .env_remove("AB_INTERACTIVE_TOKEN")
                 .current_dir(dir)
                 .args(args)
                 .output()
@@ -1066,6 +1069,7 @@ impl<'a> LocalGit<'a> {
             });
         };
         let mut cmd = Command::new(self.program());
+        cmd.env_remove("AB_INTERACTIVE_TOKEN");
         cmd.current_dir(dir).args(LOCAL_MERGE_NO_AUTO).args(args);
         let mut opts = BoundedGit::new(timeout);
         opts.capture_limit = self.stdout_limit;

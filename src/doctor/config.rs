@@ -100,7 +100,7 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
                     local: None,
                     primary_label,
                 },
-                &root.join(primary_label),
+                Path::new(primary_label),
             ) {
                 Ok(_) => {
                     checks.push(Check::new(

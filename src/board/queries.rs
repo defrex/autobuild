@@ -2125,7 +2125,16 @@ impl Board {
         let exp_str = expires_at.to_rfc3339();
         let tx = self.write_tx()?;
         if let Some(id) = resource.strip_suffix(":interactive") {
-            if tx.prepare("SELECT 1 FROM leases WHERE resource IN ('turn:'||?1,?1||':fallback-hold') AND (expires_at>?2 OR holder LIKE 'orphan-hold:%') UNION ALL SELECT 1 FROM turn_runs WHERE instance_id=?1 AND ended_at IS NULL")?.exists(params![id,now_str])?{return Ok(false)}
+            let busy = tx
+                .prepare(
+                    "SELECT 1 FROM leases WHERE resource IN ('turn:'||?1,?1||':fallback-hold')
+                   AND (expires_at>?2 OR holder LIKE 'orphan-hold:%')
+                 UNION ALL SELECT 1 FROM turn_runs WHERE instance_id=?1 AND ended_at IS NULL",
+                )?
+                .exists(params![id, now_str])?;
+            if busy {
+                return Ok(false);
+            }
         } else if let Some(id) = resource.strip_prefix("turn:")
             && tx
                 .prepare(
@@ -2271,14 +2280,29 @@ impl Board {
         let ch_id = slug.to_string();
         let now = now_rfc3339();
         let tx = self.write_tx()?;
-        let owner=match owner {
-        Some(id)=>id.to_owned(),
-        None=>tx.query_row("SELECT min(id) FROM instances WHERE kind='director' AND is_default AND lifecycle='active' HAVING count(*)=1",[],|r|r.get::<_,String>(0)).context("select a unique Project Lead")?
+        let owner = match owner {
+            Some(id) => id.to_owned(),
+            None => tx
+                .query_row(
+                    "SELECT min(id) FROM instances
+                 WHERE kind='director' AND is_default AND lifecycle='active'
+                 HAVING count(*)=1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .context("select a unique Project Lead")?,
         };
-        if let Some(parent) = inherited
-            && Self::parent_owner(&tx, parent)?.as_ref() != Some(&owner)
-        {
-            anyhow::bail!("parent Project Lead changed");
+        if let Some(parent) = inherited {
+            let linked = tx
+                .prepare(
+                    "SELECT 1 FROM tickets child JOIN tickets parent ON parent.id=child.parent_id
+                 WHERE child.id=? AND parent.id=? AND child.source=parent.source",
+                )?
+                .exists(params![ticket_id, parent])?;
+            anyhow::ensure!(
+                linked && Self::parent_owner(&tx, parent)?.as_ref() == Some(&owner),
+                "parent Project Lead changed"
+            );
         }
         let taken: Option<String> = tx
             .query_row(
@@ -3417,9 +3441,8 @@ impl Board {
             .map_err(Into::into)
     }
 
-    /// Reads forward from `since_id` (exclusive; `None` = from the start): the *oldest* `limit`
-    /// matching messages, ascending. This is cursor pagination; for a bounded display window
-    /// (the newest `limit` messages) use [`Self::read_recent_messages`].
+    /// Read one responder page and count only overflow visible to that instance.
+    /// Legacy checkouts retain the historical raw-page cursor contract.
     pub fn delivery_page(
         &self,
         actor: &str,
@@ -3456,6 +3479,9 @@ impl Board {
         Ok((page, more))
     }
 
+    /// Reads forward from `since_id` (exclusive; `None` = from the start): the *oldest* `limit`
+    /// matching messages, ascending. This is cursor pagination; for a bounded display window
+    /// (the newest `limit` messages) use [`Self::read_recent_messages`].
     pub fn read_messages(
         &self,
         channel_id: Option<&str>,
@@ -4078,12 +4104,12 @@ impl Board {
         let mut out = Vec::new();
         for r in rows {
             let timer = r?;
-            let kind = timer_kind(
-                &timer,
-                holds
-                    .exists(params![now, timer.id])?
-                    .then_some(timer.id.as_str()),
-            );
+            let cooldown = timer.note == super::failover::DIRECTOR_COOLDOWN_TIMER_NOTE
+                && self
+                    .instance(&timer.target)?
+                    .is_some_and(|i| i.kind == "director");
+            let active = holds.exists(params![now, timer.id])?;
+            let kind = timer_kind(&timer, (active || cooldown).then_some(timer.id.as_str()));
             out.push(TimerEntry { timer, kind });
         }
         Ok(out)

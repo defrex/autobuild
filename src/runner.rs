@@ -1618,7 +1618,7 @@ pub fn launch_project_lead(
         .map(|n| board.instance(n))
         .transpose()?
         .flatten()
-        .filter(|i| choices.contains(&i.id))
+        .filter(|i| choices.contains(&i.address))
         .with_context(|| format!("select --project-lead from {}", choices.join(", ")))?;
     let name = instance.id.as_str();
     let config_runner = config.resolve_role(&instance.role);

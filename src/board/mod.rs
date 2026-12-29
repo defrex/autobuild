@@ -958,11 +958,17 @@ impl Board {
     }
 
     fn schema_is_current(conn: &Connection) -> Result<bool> {
-        if !Self::table_columns(conn,"builds")?.contains("project_lead_instance_id")
-          || !Self::table_columns(conn,"messages")?.contains("destination_instance_id")
-          || !conn.prepare("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (name IN ('owner_insert','owner_update') OR (name='guard_builds_INSERT' AND sql LIKE '%ab_project_lead_writer_v2%')) HAVING count(*)=3")?.exists([])?
-          || !Self::table_columns(conn, "actor_cursors")?.contains("actor_instance_id")
-            || !conn.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='bind_reconcile_turn'")?.exists([])? {
+        let ownership_triggers = "
+            SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (
+                name IN ('owner_insert','owner_update','bind_reconcile_turn','instance_chat')
+                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_project_lead_writer_v2%')
+            ) HAVING count(*)=5";
+        if !Self::table_columns(conn, "builds")?.contains("project_lead_instance_id")
+            || !Self::table_columns(conn, "messages")?.contains("destination_instance_id")
+            || !Self::table_columns(conn, "board_routing")?.contains("explicit")
+            || !Self::table_columns(conn, "actor_cursors")?.contains("actor_instance_id")
+            || !conn.prepare(ownership_triggers)?.exists([])?
+        {
             return Ok(false);
         }
         let breaker_cols = Self::table_columns(conn, "role_circuit_breakers")?;
@@ -1735,7 +1741,10 @@ pub fn format_timer_list_line(entry: &TimerEntry) -> String {
         collapse_whitespace(&t.note)
     );
     if entry.kind == TimerKind::FallbackHold {
-        line.push_str("  [fallback-hold cooldown — lift with `ab runner clear director`]");
+        line.push_str(&format!(
+            "  [fallback-hold cooldown — lift with `ab runner clear {}`]",
+            t.target
+        ));
     }
     line
 }
@@ -1744,7 +1753,8 @@ pub fn format_timer_list_line(entry: &TimerEntry) -> String {
 /// `timer:<id>` holder, if any. The cooldown note also marks expired or historical hold timers.
 pub fn timer_kind(timer: &Timer, hold_timer_id: Option<&str>) -> TimerKind {
     if hold_timer_id == Some(timer.id.as_str())
-        || (timer.note == failover::DIRECTOR_COOLDOWN_TIMER_NOTE)
+        || (timer.target == crate::runner_overrides::DIRECTOR_SCOPE
+            && timer.note == failover::DIRECTOR_COOLDOWN_TIMER_NOTE)
     {
         TimerKind::FallbackHold
     } else {

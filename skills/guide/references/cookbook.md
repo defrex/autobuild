@@ -459,7 +459,7 @@ Expect one Board ID, the API checkout and a message containing `hello`. Use `ab 
 
 In a disposable checkout with a committed `main` branch, put this in `autobuild.toml` before running `ab init`. This fixture uses a no-op runner for routing checks. Choose a working runner and add the specialists you need before dispatching real work.
 
-```toml-roster
+```toml-checkout
 role_version = 1
 intake_responder = "intake"
 [roles.default]

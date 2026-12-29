@@ -2,36 +2,19 @@ use autobuild::board::{Board, PostOptions, health::TicketSourceScope};
 use autobuild::service::Service;
 use std::{fs, path::Path, process::Command};
 mod support;
-const CONFIG: &str = r#"role_version = 1
-intake_responder = "intake"
-[roles.default]
-home = "."
-runner = "sh:true"
-[roles.intake]
-kind = "reactive"
-prompt = "Delegate work"
-allow = ["builds"]
-[roles.shop-lead]
-kind = "project-lead"
-skill = "director"
-allow = ["builds", "merge", "briefing", "spawn", "runners"]
-[roles.docs-lead]
-kind = "project-lead"
-skill = "director"
-allow = ["*"]
-[roles.lead]
-kind = "build-lead"
-skill = "lead"
-allow = ["spawn"]
-assignment_only = true
-instantiable = true
-[channels.shop]
-responder = "shop-lead"
-"#;
+fn checkout_config() -> &'static str {
+    include_str!("../skills/guide/references/cookbook.md")
+        .split_once("```toml-checkout\n")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0
+}
 fn setup() -> (tempfile::TempDir, Service) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    fs::write(root.join("autobuild.toml"), CONFIG).unwrap();
+    fs::write(root.join("autobuild.toml"), checkout_config()).unwrap();
     for args in [
         &["init", "-b", "main"][..],
         &["add", "."],
@@ -405,7 +388,7 @@ fn intake_is_primary_only_and_owner_is_retained_when_disabled() {
     for enabled in [false, true] {
         fs::write(
             &path,
-            CONFIG.replace(
+            checkout_config().replace(
                 "[roles.docs-lead]",
                 &format!("[roles.docs-lead]\nenabled={enabled}"),
             ),
@@ -425,7 +408,7 @@ fn intake_is_primary_only_and_owner_is_retained_when_disabled() {
 fn fallback_is_scoped_across_restart() {
     let (tmp, s) = setup();
     let mut b = s.open_board().unwrap();
-    let cfg = CONFIG.replace(
+    let cfg = checkout_config().replace(
         "[roles.shop-lead]",
         "[roles.shop-lead]\nrunner='sh:exit 1'\nfallback.runner='sh:exit 2'",
     );
@@ -462,4 +445,70 @@ fn fallback_is_scoped_across_restart() {
     s.runner_clear(Some("shop-lead"), false, None).unwrap();
     assert!(b.get_active_lease(lease).unwrap().is_none());
     assert_eq!(b.list_pending_wakes(Some("shop-lead")).unwrap().len(), 1);
+}
+
+#[test]
+#[cfg(unix)]
+fn native_session_authenticates_only_the_selected_project_lead() {
+    let (tmp, s) = setup();
+    let home = tmp.path().join("shop");
+    fs::create_dir(&home).unwrap();
+    let cfg = checkout_config().replace(
+        "[roles.shop-lead]",
+        "[roles.shop-lead]\nhome='shop'\nrunner='codex'",
+    );
+    fs::write(tmp.path().join("autobuild.toml"), cfg).unwrap();
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let run = || {
+        support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), tmp.path())
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .args(["director", "--project-lead", "shop-lead"])
+            .output()
+            .unwrap()
+    };
+    support::write_exec(
+        &bin.join("codex"),
+        r#"#!/bin/sh
+set -eu
+test "$PWD" = "$AB_REPO_ROOT/shop"
+test "$AB_ACTOR" = shop-lead
+test "$AB_ROLE" = shop-lead
+test -n "$AB_INTERACTIVE_TOKEN"
+test -z "${AB_TURN_ID:-}"
+ab briefing set --channel shop "verified session"
+if AB_INTERACTIVE_TOKEN=bad ab briefing set --channel shop forged; then exit 1; fi
+if AB_ACTOR=docs-lead AB_ROLE=docs-lead ab briefing set --channel shop forged; then exit 1; fi
+"#,
+    );
+    let out = run();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let b = Board::open_and_init(&autobuild::config::board_db_path(&s.repo_root)).unwrap();
+    assert_eq!(
+        b.get_channel("shop")
+            .unwrap()
+            .unwrap()
+            .pinned_summary
+            .as_deref(),
+        Some("verified session")
+    );
+    assert!(
+        b.get_active_lease("shop-lead:interactive")
+            .unwrap()
+            .is_none()
+    );
+    support::write_exec(&bin.join("codex"), "#!/nonexistent/ab-test\n");
+    assert!(!run().status.success());
+    assert!(
+        b.get_active_lease("shop-lead:interactive")
+            .unwrap()
+            .is_none()
+    );
 }

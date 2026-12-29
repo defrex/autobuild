@@ -1154,7 +1154,11 @@ impl Service {
     }
 
     fn require_director_or_user(&self, action: &str) -> Result<()> {
-        if self.actor == "director" || self.actor == "user" {
+        if (self.actor == "user" && !self.managed())
+            || (self.actor == "director"
+                && self.config.roster.is_none()
+                && self.verified_role().is_ok_and(|r| r == "director"))
+        {
             Ok(())
         } else {
             bail!(
@@ -2632,6 +2636,7 @@ impl Service {
             let trimmed = setup_cmd.trim();
             if !trimmed.is_empty() {
                 let out = Command::new("sh")
+                    .env_remove("AB_INTERACTIVE_TOKEN")
                     .arg("-lc")
                     .arg(trimmed)
                     .current_dir(&wt_path)
@@ -3376,7 +3381,7 @@ impl Service {
     }
 
     fn require_user(&self, action: &str) -> Result<()> {
-        if self.actor == "user" {
+        if self.actor == "user" && !self.managed() {
             Ok(())
         } else {
             bail!(

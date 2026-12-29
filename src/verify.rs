@@ -25,6 +25,7 @@ fn build_verify_command(
     let mut command = Command::new("sh");
     crate::context::legacy_child(&mut command, repo_root, worktree_dir)?;
     command
+        .env_remove("AB_INTERACTIVE_TOKEN")
         .arg("-lc")
         .arg(cmd)
         .current_dir(worktree_dir)

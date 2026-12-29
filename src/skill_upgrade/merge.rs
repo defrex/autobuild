@@ -68,6 +68,7 @@ pub(crate) fn git_merge_file(
     write("incoming", incoming)?;
     let base_label = if base.is_some() { "pristine" } else { "empty" };
     let mut cmd = Command::new("git");
+    cmd.env_remove("AB_INTERACTIVE_TOKEN");
     cmd.current_dir(dir.path())
         // Pin the conflict style: `merge-file` otherwise honours `merge.conflictStyle`.
         .args(["-c", "merge.conflictStyle=merge", "merge-file", "-p"])

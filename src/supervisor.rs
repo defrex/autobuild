@@ -2962,7 +2962,7 @@ impl Supervisor {
                 let _ = board.release_lease(&lease_key, Some(&lease_holder));
                 if !matches!(refusal, LaunchRefusal::StampMismatch { .. }) {
                     self.log_sink.log(format!(
-                        "[ab up] reactive `director` not launched: {refusal}"
+                        "[ab up] reactive `{target}` not launched: {refusal}"
                     ));
                 }
                 return Ok(false);
@@ -3017,7 +3017,7 @@ impl Supervisor {
         let log_sink = self.log_sink.clone();
 
         log_sink.log(format!(
-            "[ab up] waking reactive `director` ({} coalesced wake(s)) on `{}`{}",
+            "[ab up] waking reactive `{target}` ({} coalesced wake(s)) on `{}`{}",
             wake_ids.len(),
             req.runner.runner,
             if effective.is_director_fallback() {

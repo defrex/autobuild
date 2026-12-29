@@ -186,6 +186,7 @@ pub fn git_command(dir: &Path, args: &[&str]) -> Command {
 /// [`git_command`] whose `core.sshCommand` probe is itself bounded and stop-aware.
 pub fn git_command_with_stop(dir: &Path, args: &[&str], stop: Option<&AtomicBool>) -> Command {
     let mut cmd = Command::new("git");
+    cmd.env_remove("AB_INTERACTIVE_TOKEN");
     cmd.current_dir(dir);
     cmd.args(["-c", "credential.interactive=never"]);
     cmd.args(args);
@@ -210,6 +211,7 @@ const SSH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// stop or failure counts as "not configured".
 fn has_core_ssh_command(dir: &Path, stop: Option<&AtomicBool>) -> bool {
     let mut cmd = Command::new("git");
+    cmd.env_remove("AB_INTERACTIVE_TOKEN");
     cmd.current_dir(dir)
         .args(["config", "--get", "core.sshCommand"]);
     run_bounded(
