@@ -70,11 +70,19 @@ pub struct LaunchContext {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct RestartBinding {
+pub(crate) struct RestartBinding {
     identity: crate::context::Identity,
     primary: Option<PathBuf>,
 }
 impl RestartBinding {
+    pub(crate) fn check(&self, identity: &crate::context::Identity) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            *self == Self::capture(identity)? && !identity.id.is_empty(),
+            "Board identity or bindings changed during restart"
+        );
+        Ok(())
+    }
+
     fn capture(identity: &crate::context::Identity) -> anyhow::Result<Self> {
         let primary = identity
             .legacy
@@ -383,15 +391,21 @@ fn private_record(path: &Path) -> anyhow::Result<()> {
     }
     Ok(())
 }
-pub fn validate_record(identity: &crate::context::Identity, grant: bool) -> anyhow::Result<()> {
-    use anyhow::ensure;
-    let count = std::env::var(ENV_RESTART_COUNT)
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
+pub fn validate_record(
+    ctx: &mut crate::context::RuntimeContext,
+    grant: bool,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    let identity = &ctx.identity;
+    let count = std::env::var_os(ENV_RESTART_COUNT)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string_lossy().parse::<u32>())
+        .transpose()
+        .context("invalid AB_RESTART_COUNT")?
         .unwrap_or_default();
     let path = std::env::var_os(RECORD).map(PathBuf::from);
     let present = match &path {
-        Some(p) => p.try_exists()?,
+        Some(p) => p.try_exists()? || p.is_symlink(),
         None => false,
     };
     ensure!(
@@ -422,10 +436,8 @@ pub fn validate_record(identity: &crate::context::Identity, grant: bool) -> anyh
         let _ = std::fs::remove_dir(dir);
     }
     let expected: RestartBinding = serde_json::from_slice(&bytes)?;
-    ensure!(
-        expected == RestartBinding::capture(identity)? && !identity.id.is_empty(),
-        "Board identity or bindings changed during restart"
-    );
+    expected.check(identity)?;
+    ctx.restart_binding = Some(expected);
     Ok(())
 }
 fn write_record(ctx: &LaunchContext, path: &Path) -> anyhow::Result<()> {

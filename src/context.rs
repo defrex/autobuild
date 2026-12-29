@@ -161,6 +161,7 @@ pub struct RuntimeContext {
     pub identity: Identity,
     pub snapshot: Option<ProfileSnapshot>,
     pub selected: Option<String>,
+    pub(crate) restart_binding: Option<crate::restart::RestartBinding>,
     watched: Vec<PathBuf>,
     pub(crate) fingerprint: Vec<u8>,
 }
@@ -302,6 +303,7 @@ impl RuntimeContext {
             identity,
             snapshot,
             selected: None,
+            restart_binding: None,
             watched,
             fingerprint,
         })

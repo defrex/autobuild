@@ -516,7 +516,7 @@ impl Board {
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open board db at {}", db_path.display()))?;
-        Self::configure_connection(db_path, conn, opts)
+        Self::configure_connection(db_path, conn, opts, None)
     }
 
     /// A live Board must already exist and match the selected setup before
@@ -527,17 +527,14 @@ impl Board {
             &db,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        anyhow::ensure!(
-            read_identity(&conn)?.as_ref() == Some(identity),
-            "Board identity changed at open"
-        );
-        Self::configure_connection(&db, conn, &OpenOptions::default())
+        Self::configure_connection(&db, conn, &OpenOptions::default(), Some(identity))
     }
 
     fn configure_connection(
         db_path: &Path,
         conn: Connection,
         opts: &OpenOptions<'_>,
+        identity: Option<&crate::context::Identity>,
     ) -> Result<Self> {
         opts.observe(OpenStep::Opened);
         instances::register(&conn)?;
@@ -551,6 +548,12 @@ impl Board {
             BusyPolicy::Handler(f) => conn.busy_handler(Some(f))?,
         }
         opts.observe(OpenStep::BusyPolicyInstalled);
+        if let Some(identity) = identity {
+            anyhow::ensure!(
+                read_identity(&conn)?.as_ref() == Some(identity),
+                "Board identity changed at open"
+            );
+        }
         opts.observe(OpenStep::Pragma("journal_mode"));
         enable_wal_with_retry(&conn, &opts.wal_retry)?;
         opts.observe(OpenStep::Pragma("foreign_keys"));

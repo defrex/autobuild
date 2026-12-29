@@ -577,15 +577,22 @@ fn active_build_and_orphan_hold_prevent_transfer() {
     let mut board = ctx.open_existing().unwrap();
     let mut receiver = RuntimeContext::legacy(&root.join("api")).unwrap();
     let grants = [root.join("state")];
-    board
-        .conn()
-        .execute(
-            "INSERT INTO leases VALUES('orphan-hold:trn','unknown','2000-01-01','2000-01-01')",
-            [],
-        )
-        .unwrap();
-    assert!(receiver.admit(&grants).is_err());
-    board.conn().execute("DELETE FROM leases", []).unwrap();
+    for (resource, holder) in [
+        ("turn:director", "orphan-hold:trn"),
+        ("turn:director", "trn"),
+        // Exercise the holder independently of the known resource prefixes.
+        ("other", "orphan-hold:trn"),
+    ] {
+        board
+            .conn()
+            .execute(
+                "INSERT INTO leases VALUES(?1,?2,'2099-01-01','2000-01-01')",
+                [resource, holder],
+            )
+            .unwrap();
+        assert!(receiver.admit(&grants).is_err());
+        board.conn().execute("DELETE FROM leases", []).unwrap();
+    }
     board
         .create_build(
             "active",
@@ -606,6 +613,25 @@ fn active_build_and_orphan_hold_prevent_transfer() {
     ok(&mut select("api"));
     fail(&mut select("web"));
     assert!(!root.join("api/.autobuild").exists());
+    board
+        .conn()
+        .execute_batch(
+            "UPDATE builds SET status='merged';
+             INSERT INTO build_finalizations(build_id,source,actor,sha_kind,target_branch,created_at)
+             SELECT id,'local','user','merge',target_branch,'2026-01-01' FROM builds;",
+        )
+        .unwrap();
+    assert!(receiver.admit(&grants).is_err());
+    board
+        .conn()
+        .execute_batch("UPDATE build_finalizations SET completed_at='2026-01-02'")
+        .unwrap();
+    receiver.preflight(&grants).unwrap();
+    board
+        .conn()
+        .execute_batch("DROP TABLE build_finalizations")
+        .unwrap();
+    receiver.admit(&grants).unwrap();
 }
 
 #[test]
@@ -637,4 +663,63 @@ fn legacy_launch_retries_transient_wal_and_refuses_persistent_damage() {
     fs::write(&wal, []).unwrap();
     assert!(autobuild::context::legacy_child(&mut ab(&api), &api, &api).is_err());
     assert!(!ctx.identity.state.join("board.db-shm").exists());
+}
+
+#[test]
+fn refused_first_run_leaves_ownership_untouched() {
+    let tmp = setup();
+    let r = tmp.path();
+    let api = r.join("api");
+    let owner = api.join(".git/autobuild-owner.json");
+    fs::write(api.join(".gitignore"), "!/.autobuild\n").unwrap();
+    let refused = |args: &[&str]| {
+        let out = ab(&api)
+            .args(["up", "--no-tui"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(!api.join(".autobuild").exists());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    assert!(refused(&[]).contains(".gitignore"));
+    assert!(!owner.exists());
+    assert!(!api.join(".git/autobuild-supervisor.lock").exists());
+    let mut ctx = RuntimeContext::profile(&r.join("profile.toml")).unwrap();
+    drop(ctx.admit(&[]).unwrap());
+    let before = fs::read(&owner).unwrap();
+    assert!(refused(&[]).contains("--handoff-from"));
+    assert!(refused(&["--handoff-from", "../state"]).contains(".gitignore"));
+    assert_eq!(fs::read(owner).unwrap(), before);
+}
+
+#[test]
+fn invalid_restart_inputs_and_dangling_legacy_db_refuse_before_claim() {
+    use std::os::unix::fs::symlink;
+    let tmp = setup();
+    let r = tmp.path();
+    let record = r.join("record");
+    symlink("missing", &record).unwrap();
+    for (key, value) in [
+        ("AB_RESTART_COUNT", "bad"),
+        ("AB_RESTART_RECORD", record.to_str().unwrap()),
+    ] {
+        let out = profile(r)
+            .args(["up", "--no-tui", "--handoff-from", "unused"])
+            .env(key, value)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .to_lowercase()
+                .contains("restart")
+        );
+    }
+    fs::create_dir(r.join("api/.autobuild")).unwrap();
+    symlink("missing", r.join("api/.autobuild/board.db")).unwrap();
+    let mut ctx = RuntimeContext::profile(&r.join("profile.toml")).unwrap();
+    assert!(ctx.admit(&[]).is_err());
+    assert!(!r.join("state").exists());
+    assert!(!r.join("api/.git/autobuild-owner.json").exists());
 }

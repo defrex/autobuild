@@ -116,7 +116,8 @@ fn claims(id: &Identity) -> Result<Claims> {
             Some(owner)
         } else {
             let state = destination(&state_dir(&checkout.main_root))?;
-            if state != id.state && state.join("board.db").try_exists()? {
+            let db = state.join("board.db");
+            if state != id.state && (db.try_exists()? || db.is_symlink()) {
                 let prior = Identity::read(&state)?;
                 ensure!(
                     prior
@@ -181,16 +182,31 @@ fn validate(
             "prior Board missing or not cleanly stopped; recover and stop it before handoff"
         );
         let conn = board::open_read_only(&db)?;
-        let busy:bool=conn.query_row(
+        // Older Boards predate the durable merge cleanup journal.
+        let has_journal: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='build_finalizations')",
+            [], |r| r.get(0),
+        )?;
+        let pending_cleanup = has_journal
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM build_finalizations WHERE completed_at IS NULL)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?;
+        let busy: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM builds WHERE status NOT IN ('merged','aborted'))
               OR EXISTS(SELECT 1 FROM turn_runs WHERE ended_at IS NULL OR reconcile_hold IS NOT NULL)
               OR EXISTS(SELECT 1 FROM specialist_jobs WHERE status IN ('queued','running'))
               OR EXISTS(SELECT 1 FROM leases WHERE resource LIKE 'worktree-write:%'
-                 OR resource LIKE 'merge:%' OR resource LIKE 'orphan-hold:%'
+                 OR resource LIKE 'merge:%' OR resource LIKE 'turn:%'
+                 OR holder LIKE 'orphan-hold:%'
                  OR resource='director:interactive')",
-            [],|r|r.get(0),
+            [], |r| r.get(0),
         )?;
-        ensure!(!busy, "prior Board has active work or unresolved holds");
+        ensure!(
+            !busy && !pending_cleanup,
+            "prior Board has active work or unresolved holds"
+        );
     }
     ensure!(
         &needed == grants,
@@ -236,7 +252,7 @@ fn bootstrap(id: &mut Identity) -> Result<()> {
     }
     if id.profile.is_some() && old.is_none() {
         let tmp = tempfile::NamedTempFile::new_in(&id.state)?;
-        let board = Board::open_and_init(tmp.path())?;
+        let mut board = Board::open_and_init(tmp.path())?;
         board.bind(None, id)?;
         board
             .conn()
@@ -288,15 +304,12 @@ impl RuntimeContext {
         check()?;
         Ok(guard)
     }
-    pub fn admit(&mut self, paths: &[PathBuf]) -> Result<Admission> {
-        self.admit_with(paths, publish)
+    /// Check ownership before first-run setup, without creating state or locks.
+    pub fn preflight(&self, paths: &[PathBuf]) -> Result<()> {
+        self.checked_claims(paths).map(|_| ())
     }
 
-    fn admit_with(
-        &mut self,
-        paths: &[PathBuf],
-        mut replace: impl FnMut(&Path, Option<&[u8]>) -> Result<()>,
-    ) -> Result<Admission> {
+    fn checked_claims(&self, paths: &[PathBuf]) -> Result<(Claims, BTreeSet<PathBuf>)> {
         let id = &self.identity;
         let grants = paths
             .iter()
@@ -318,6 +331,20 @@ impl RuntimeContext {
         let before = claims(id)?;
         stopped(id)?;
         validate(id, &before, &grants, true)?;
+        Ok((before, grants))
+    }
+
+    pub fn admit(&mut self, paths: &[PathBuf]) -> Result<Admission> {
+        self.admit_with(paths, publish)
+    }
+
+    fn admit_with(
+        &mut self,
+        paths: &[PathBuf],
+        mut replace: impl FnMut(&Path, Option<&[u8]>) -> Result<()>,
+    ) -> Result<Admission> {
+        let id = &self.identity;
+        let (before, grants) = self.checked_claims(paths)?;
         let own = resources(id);
         let dirs = own
             .iter()
@@ -354,6 +381,9 @@ impl RuntimeContext {
         );
         stopped(id)?;
         validate(id, &before, &grants, true)?;
+        if let Some(binding) = &self.restart_binding {
+            binding.check(&resolved.identity)?;
+        }
         let id = &mut self.identity;
         bootstrap(id)?;
         let mut saved = Vec::<(PathBuf, Option<Vec<u8>>)>::new();

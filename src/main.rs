@@ -1370,7 +1370,7 @@ fn run_attached(
     run_live(opts).map(|_| ())
 }
 
-fn admit_up(ctx: &mut RuntimeContext, grants: &[std::path::PathBuf]) -> Result<Admission> {
+fn check_up(ctx: &mut RuntimeContext, grants: &[std::path::PathBuf]) -> Result<()> {
     if !grants.is_empty()
         && (autobuild::service::caller()? != "user"
             || context::managed()
@@ -1378,8 +1378,7 @@ fn admit_up(ctx: &mut RuntimeContext, grants: &[std::path::PathBuf]) -> Result<A
     {
         bail!("--handoff-from requires a standalone user")
     }
-    autobuild::restart::validate_record(&ctx.identity, !grants.is_empty())?;
-    ctx.admit(grants)
+    autobuild::restart::validate_record(ctx, !grants.is_empty())
 }
 fn inspect_checkout(ctx: &RuntimeContext, base: &str) -> Result<()> {
     let name = ctx.selected.as_ref().context("missing checkout")?;
@@ -1448,7 +1447,8 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
     ctx.validate(&std::env::current_dir()?, cli.repo.as_deref(), inspect)?;
     if let Up { handoff_from, .. } = &cli.command {
         let mut launch = autobuild::restart::LaunchContext::capture();
-        let admission = admit_up(&mut ctx, handoff_from)?;
+        check_up(&mut ctx, handoff_from)?;
+        let admission = ctx.admit(handoff_from)?;
         launch.bind(&ctx.identity)?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&shutdown);
@@ -1692,14 +1692,20 @@ fn main() -> Result<()> {
         }
         let mut ctx = RuntimeContext::legacy(&root)?;
         use autobuild::first_run::{UpGate, classify, is_pending};
-        match classify(&autobuild::config::resolve_layout(&root), is_pending(&root)) {
+        let gate = classify(&autobuild::config::resolve_layout(&root), is_pending(&root));
+        match gate {
             UpGate::Conflict | UpGate::SharedRepair { .. } => return prepare_up(&cwd, cli.json),
             UpGate::Proceed => {
                 autobuild::service::caller()?;
             }
             UpGate::FirstRun { .. } => {}
         }
-        let result = admit_up(&mut ctx, handoff_from);
+        check_up(&mut ctx, handoff_from)?;
+        if matches!(gate, UpGate::FirstRun { .. }) {
+            ctx.preflight(handoff_from)?;
+            prepare_up(&cwd, cli.json)?;
+        }
+        let result = ctx.admit(handoff_from);
         #[cfg(feature = "desktop-launcher")]
         if matches!(
             cli.command,
@@ -1712,7 +1718,6 @@ fn main() -> Result<()> {
             return run_attached(&Service::from_env(&cwd)?, None);
         }
         admission = Some(result?);
-        prepare_up(&cwd, cli.json)?;
     } else if matches!(
         cli.command,
         Commands::Init { .. }

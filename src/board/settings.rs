@@ -141,11 +141,11 @@ pub(crate) fn read_identity(conn: &Connection) -> Result<Option<crate::context::
 }
 impl Board {
     pub(crate) fn bind(
-        &self,
+        &mut self,
         old: Option<&crate::context::Identity>,
         next: &crate::context::Identity,
     ) -> Result<()> {
-        let tx = self.conn().unchecked_transaction()?;
+        let tx = self.write_tx()?;
         anyhow::ensure!(
             read_identity(&tx)?.as_ref() == old,
             "Board identity changed during startup"
@@ -173,6 +173,40 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
         (dir, board)
+    }
+
+    #[test]
+    fn bind_waits_for_writer_and_bound_open_waits_for_exclusive_lock() {
+        use std::{thread, time::Duration};
+        let tmp = TempDir::new().unwrap();
+        let mut id = crate::context::RuntimeContext::legacy(tmp.path())
+            .unwrap()
+            .identity;
+        id.id = uuid::Uuid::new_v4().to_string();
+        let mut board = Board::open_and_init(&id.db()).unwrap();
+        let writer = Connection::open(id.db()).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = |conn: Connection| {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(75));
+                conn.execute_batch("COMMIT").unwrap();
+            })
+        };
+        let handle = release(writer);
+        board.bind(None, &id).unwrap();
+        handle.join().unwrap();
+        drop(board);
+
+        // Rollback journal mode lets an exclusive transaction block the
+        // very first schema read, before WAL configuration.
+        let writer = Connection::open(id.db()).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+            .unwrap();
+        let handle = release(writer);
+        let bound = Board::open_bound(&id).unwrap();
+        handle.join().unwrap();
+        assert_eq!(read_identity(bound.conn()).unwrap(), Some(id));
     }
 
     #[test]

@@ -1611,13 +1611,16 @@ impl Supervisor {
         self.sync_forge_watch();
         self.sync_upgrades();
         if let Some(admission) = &self.admission
-            && admission.identity.checkouts.contains_key("default")
+            && let Some(checkout) = admission.identity.checkouts.get("default")
         {
+            self.hooks
+                .children
+                .retain(|name, _| self.config.hooks.contains_key(name));
             for name in self.config.hooks.keys() {
                 self.hooks.children.entry(name.clone()).or_insert_with(|| {
                     admission
                         .identity
-                        .child(self.repo_root.clone(), Some("default".into()))
+                        .child(checkout.main_root.clone(), Some("default".into()))
                 });
             }
         }
@@ -4213,6 +4216,38 @@ mod tests {
             sup.reload_config_if_changed_at(t),
             ConfigReloadOutcome::Reloaded
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_hook_home_is_physical_and_removed_hooks_are_pruned() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        write_toml(
+            &alias,
+            "[hooks.sink]\ncommand='cat'\nevents=['message.general']\n",
+        );
+        let (mut sup, _) = buffered_supervisor(&alias, Config::load(&alias).unwrap());
+        sup.startup().unwrap();
+        sup.tick_once().unwrap();
+        assert_eq!(
+            sup.hooks.children["sink"].home,
+            root.canonicalize().unwrap()
+        );
+        write_toml(&alias, "base_branch='main'\n");
+        sup.tick_once().unwrap();
+        assert!(sup.config.hooks.is_empty());
+        assert!(sup.hooks.children.is_empty());
     }
 
     #[test]

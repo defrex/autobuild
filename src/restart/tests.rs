@@ -243,3 +243,17 @@ fn restart_removes_every_grant_only() {
         ["up", "--profile", "a", "--no-tui"]
     );
 }
+
+#[test]
+fn admission_rechecks_legacy_restart_primary_under_lock() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let primary = root.join("autobuild.toml");
+    fs::write(&primary, "").unwrap();
+    let mut ctx = crate::context::RuntimeContext::legacy(root).unwrap();
+    drop(ctx.admit(&[]).unwrap());
+    ctx.restart_binding = Some(RestartBinding::capture(&ctx.identity).unwrap());
+    fs::rename(primary, ctx.identity.state.join("autobuild.toml")).unwrap();
+    let err = ctx.admit(&[]).err().expect("changed primary must refuse");
+    assert!(err.to_string().contains("changed during restart"));
+}

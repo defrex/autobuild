@@ -254,6 +254,23 @@ esac
 
     /// Nothing was dispatched: no supervisor lease, turns, builds or wakes.
     fn assert_nothing_dispatched(&self, context: &str) {
+        // Mechanical setup creates the database for doctor. Admission must
+        // wait until setup is complete, even when a handoff was requested.
+        assert_eq!(
+            self.board_count("SELECT COUNT(*) FROM board_settings WHERE key='board_identity'"),
+            0,
+            "{context}: premature Board identity"
+        );
+        for path in [
+            ".autobuild/artifacts/autobuild-supervisor.lock",
+            ".git/autobuild-owner.json",
+            ".git/autobuild-supervisor.lock",
+        ] {
+            assert!(
+                !self.root().join(path).exists(),
+                "{context}: premature {path}"
+            );
+        }
         assert_eq!(self.supervisor_leases(), 0, "{context}: supervisor lease");
         for table in ["turn_runs", "builds", "wakes", "specialist_jobs"] {
             assert_eq!(
