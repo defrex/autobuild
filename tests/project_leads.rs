@@ -789,17 +789,8 @@ fn override_notices_reach_the_affected_responder() {
 #[test]
 fn literal_director_runner_recovery_survives_disabling() {
     let (tmp, _) = setup();
-    let cfg = checkout_config().replace("docs-lead", "director");
     for enabled in [true, false] {
-        fs::write(
-            tmp.path().join("autobuild.toml"),
-            cfg.replace(
-                "[roles.director]",
-                &format!("[roles.director]\nenabled={enabled}"),
-            ),
-        )
-        .unwrap();
-        let s = support::service_for_repo(tmp.path().into(), "user".into(), None).unwrap();
+        let s = literal_director_service(tmp.path(), enabled);
         let mut board = s.open_board().unwrap();
         assert_eq!(
             board.instance("director").unwrap().unwrap().lifecycle,
@@ -857,4 +848,157 @@ fn unbound_director_runner_scope_requires_a_single_project_lead() {
         .unwrap();
     let cleared = s.runner_clear(Some("director"), false, None).unwrap();
     assert_eq!(cleared.cleared[0].scope, "shop-lead");
+}
+
+fn hold_turn(board: &mut Board, actor: &str) -> String {
+    let turn = board
+        .start_turn_run(None, actor, None, "sh:true", None, None)
+        .unwrap();
+    assert!(board.place_hold(&turn.id, "test orphan", None).unwrap());
+    turn.id
+}
+
+fn assert_reconcile_target(s: &Service, board: &Board, actor: &str, id: &str) {
+    let response = s
+        .build_reconcile_assume_dead(None, true, "test", std::time::Duration::ZERO)
+        .unwrap();
+    assert_eq!(response.target, actor);
+    assert_eq!(response.status, autobuild::service::ReconcileStatus::Queued);
+    let requests = board.list_reconcile_requests(None).unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].turn_id, id);
+}
+
+fn literal_director_service(root: &Path, enabled: bool) -> Service {
+    let cfg = checkout_config().replace("docs-lead", "director");
+    fs::write(
+        root.join("autobuild.toml"),
+        cfg.replace(
+            "[roles.director]",
+            &format!("[roles.director]\nenabled={enabled}"),
+        ),
+    )
+    .unwrap();
+    support::service_for_repo(root.into(), "user".into(), None).unwrap()
+}
+
+#[test]
+fn director_reconcile_targets_only_the_bound_turn_even_when_disabled() {
+    for enabled in [true, false] {
+        let (tmp, _) = setup();
+        let s = literal_director_service(tmp.path(), true);
+        let mut board = s.open_board().unwrap();
+        let director = hold_turn(&mut board, "director");
+        hold_turn(&mut board, "shop-lead");
+        let s = literal_director_service(tmp.path(), enabled);
+        assert_reconcile_target(&s, &board, "director", &director);
+    }
+}
+
+#[test]
+fn unbound_director_reconcile_requires_one_active_project_lead() {
+    let (tmp, s) = setup();
+    let mut board = s.open_board().unwrap();
+    hold_turn(&mut board, "docs-lead");
+    let shop = hold_turn(&mut board, "shop-lead");
+    assert!(
+        s.build_reconcile_assume_dead(None, true, "test", std::time::Duration::ZERO)
+            .unwrap_err()
+            .to_string()
+            .contains("docs-lead, shop-lead")
+    );
+    assert!(board.list_reconcile_requests(None).unwrap().is_empty());
+    fs::write(
+        tmp.path().join("autobuild.toml"),
+        checkout_config().replace("[roles.docs-lead]", "[roles.docs-lead]\nenabled=false"),
+    )
+    .unwrap();
+    let s = support::service_for_repo(tmp.path().into(), "user".into(), None).unwrap();
+    assert_reconcile_target(&s, &board, "shop-lead", &shop);
+}
+
+#[test]
+fn managed_director_recovery_is_instance_scoped() {
+    let (tmp, _) = setup();
+    for (enabled, actor) in [
+        (true, "director"),
+        (true, "shop-lead"),
+        (false, "shop-lead"),
+    ] {
+        let s = literal_director_service(tmp.path(), enabled);
+        let mut board = s.open_board().unwrap();
+        let turn = board
+            .start_turn_run(None, actor, None, "sh:true", None, None)
+            .unwrap();
+        let check = |args: &[&str], allowed: bool| {
+            let out = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), tmp.path())
+                .env("AB_ACTOR", actor)
+                .env("AB_ROLE", actor)
+                .env("AB_TURN_ID", &turn.id)
+                .args(args)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.success(), allowed, "{actor} {args:?} {err}");
+            assert!(
+                allowed || err.contains("permission denied"),
+                "{args:?} {err}"
+            );
+        };
+        let own = actor == "director";
+        check(
+            &[
+                "runner", "override", "director", "--runner", "codex", "--ttl", "30m",
+            ],
+            own,
+        );
+        check(&["runner", "clear", "--all"], false);
+        assert_eq!(
+            board.active_runner_override("director").unwrap().is_some(),
+            own
+        );
+        check(&["runner", "clear", "director"], own);
+        assert!(board.active_runner_override("director").unwrap().is_none());
+        check(
+            &[
+                "build",
+                "reconcile",
+                "--director",
+                "--assume-dead",
+                "--reason",
+                "test",
+            ],
+            own,
+        );
+        board
+            .finish_turn_run(&turn.id, Some(0), 1, None, None)
+            .unwrap();
+    }
+}
+
+#[test]
+fn per_build_clear_validates_director_without_project_lead_selection() {
+    let (_tmp, s) = setup();
+    s.open_board()
+        .unwrap()
+        .create_build_with_owner(
+            "active",
+            None,
+            "main",
+            "ab/active",
+            "/tmp/active",
+            None,
+            10,
+            Some("shop-lead"),
+            None,
+        )
+        .unwrap();
+    let err = s
+        .runner_clear(Some("director"), false, Some("active"))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("per-build scope `director` is not supported"),
+        "{err}"
+    );
 }

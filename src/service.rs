@@ -1098,21 +1098,16 @@ impl Service {
         );
         Ok(())
     }
-    fn runner_scope(&self, board: &Board, scope: &str) -> Result<String> {
+    fn recovery_scope(&self, board: &Board, scope: &str) -> Result<String> {
         // A named recovery command must still reach its owner after disablement.
         // Only an unbound "director" is a legacy Project Lead selector.
-        if scope == "director"
-            && let Some(instance) = board.instance(scope)?
-        {
+        if scope != "director" {
+            return Ok(scope.into());
+        }
+        if let Some(instance) = board.instance(scope)? {
             return Ok(instance.id);
         }
-        self.project_scope(scope)
-    }
-
-    fn project_scope(&self, scope: &str) -> Result<String> {
-        if scope == "director"
-            && let Some(rs) = &self.config.roster
-        {
+        if let Some(rs) = &self.config.roster {
             let choices = rs
                 .iter()
                 .filter(|(_, r)| r.has_bare_instance() && r.project_lead.is_some())
@@ -3113,7 +3108,7 @@ impl Service {
                 (build.slug, held)
             }
             (None, true) => {
-                let name = self.project_scope("director")?;
+                let name = self.recovery_scope(&board, "director")?;
                 self.check_peer(&name)?;
                 let held = board.held_turns(HoldScope::Actor(&name))?;
                 (name, held)
@@ -4225,7 +4220,7 @@ impl Service {
     ) -> Result<SetOverrideOutcome> {
         self.require_capability("runners", "set runner overrides", false)?;
         let mut board = self.open_board()?;
-        let name = self.runner_scope(&board, scope)?;
+        let name = self.recovery_scope(&board, scope)?;
         let scope = name.as_str();
         self.check_peer(scope)?;
         if self.config.custom_role(scope).is_none() {
@@ -4308,8 +4303,11 @@ impl Service {
     ) -> Result<ClearOverrideOutcome> {
         self.require_capability("runners", "clear runner overrides", false)?;
         let mut board = self.open_board()?;
-        let translated = scope.map(|sc| self.runner_scope(&board, sc)).transpose()?;
-        let scope = translated.as_deref();
+        let translated = match (build, scope) {
+            (None, Some(sc)) => Some(self.recovery_scope(&board, sc)?),
+            _ => None,
+        };
+        let scope = translated.as_deref().or(scope);
         if let Some(slug) = build {
             self.require_owner(slug, false)?
         } else if all {
