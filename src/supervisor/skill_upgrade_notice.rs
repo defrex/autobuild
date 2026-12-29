@@ -1072,7 +1072,22 @@ mod tests {
         let root = tmp.path();
         repo(root, "");
         let hook = root.join(".git/hooks/post-checkout");
-        fs::write(&hook,format!("#!/bin/sh\npython3 - <<'PY'\nimport sqlite3\nwith sqlite3.connect('{}') as db:\n db.execute(\"UPDATE leases SET holder='other' WHERE resource='supervisor'\")\nPY\n",root.join("board.db").display())).unwrap();
+        // Simulate a current Board writer taking the lease during checkout.
+        fs::write(
+            &hook,
+            format!(
+                r#"#!/bin/sh
+python3 - <<'PY'
+import sqlite3
+with sqlite3.connect('{}') as db:
+    db.create_function("ab_change_writer_v3", 0, lambda: 1)
+    db.execute("UPDATE leases SET holder='other' WHERE resource='supervisor'")
+PY
+"#,
+                root.join("board.db").display()
+            ),
+        )
+        .unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         let next = dist("new\n");
         assert_eq!(notify(&mut board, root, &next), NoticeOutcome::Fenced);
