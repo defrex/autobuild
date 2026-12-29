@@ -484,9 +484,16 @@ impl RuntimeContext {
                         Some(&slug),
                     )?;
                     let default = id.checkouts.get("default");
-                    let expected = id.legacy.is_some() && db.prepare(
-                        "SELECT 1 FROM build_compat WHERE slug=? AND worktree_path=? AND repository_id=?"
-                    )?.exists(rusqlite::params![slug,home.to_str(),default.and_then(|b|b.common_dir.to_str())])?;
+                    let registered_path:Option<String> = db.query_row(
+                        "SELECT worktree_path FROM build_compat WHERE slug=? AND repository_id=?",
+                        rusqlite::params![slug,default.and_then(|b|b.common_dir.to_str())],
+                        |row|row.get(0),
+                    ).optional()?;
+                    let expected = id.legacy.is_some()
+                        && registered_path
+                            .and_then(|path| fs::canonicalize(path).ok())
+                            .as_ref()
+                            == Some(&home);
                     ensure!(
                         inside && bound == expected,
                         "conflicting Lead home or checkout binding"

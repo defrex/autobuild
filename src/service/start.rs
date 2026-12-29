@@ -8,6 +8,7 @@ use anyhow::ensure;
 pub(super) struct Provision<'a> {
     pub checkout: &'a crate::context::CheckoutBinding,
     pub path: PathBuf,
+    pub physical_root: PathBuf,
     pub branch: String,
     pub target: &'a str,
     pub lock: WorktreeLock,
@@ -144,7 +145,10 @@ impl Provision<'_> {
                 r.check(board.conn())?;
                 let root = self.path.parent().context("missing worktree root")?;
                 fs::create_dir_all(root)?;
-                ensure!(root.canonicalize()? == root, "worktree root redirected");
+                ensure!(
+                    root.canonicalize()? == self.physical_root,
+                    "worktree root redirected"
+                );
                 fs::create_dir(&self.path)?;
                 r.pin = Some(Pin::resolve(&self.path)?);
                 r.advance("creating", None)?;

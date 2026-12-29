@@ -2475,7 +2475,14 @@ impl Supervisor {
         );
         let child = if let Some(ctx) = &self.profile {
             Some(ctx.identity.child(workdir.clone(), None))
-        } else if pinned && build.worktree_path.as_deref() != workdir.to_str() {
+        } else if pinned
+            && build
+                .worktree_path
+                .as_ref()
+                .and_then(|path| fs::canonicalize(path).ok())
+                .as_ref()
+                != Some(&workdir)
+        {
             let identity = match &self.admission {
                 Some(a) => a.identity.clone(),
                 None => crate::context::Identity::read(db_path.parent().context("missing state")?)?

@@ -144,7 +144,16 @@ pub(super) fn insert(
         !db.prepare(
             "SELECT 1 FROM start_intents WHERE worktree_path=? OR (repository_id=? AND branch=?)"
         )?
-        .exists(params![path, repo, c.branch])?,
+        .exists(params![
+            c.worktree_path
+                .canonicalize()
+                .ok()
+                .as_deref()
+                .and_then(Path::to_str)
+                .unwrap_or(path),
+            repo,
+            c.branch
+        ])?,
         "change reserved by pending start"
     );
     if let Some(identity) = super::read_identity(db)?

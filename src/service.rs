@@ -2812,7 +2812,11 @@ impl Service {
             base
         };
         let root = (!planning)
-            .then(|| config::profile::snapshot::destination(&self.build_worktrees_root()?))
+            .then(|| self.build_worktrees_root())
+            .transpose()?;
+        let physical_root = root
+            .as_deref()
+            .map(config::profile::snapshot::destination)
             .transpose()?;
         let candidates = (1..=if slug.is_some() { 1 } else { 10000 })
             .map(|n| {
@@ -2851,6 +2855,7 @@ impl Service {
             "owner": owner.id,
             "parent": inherited,
             "home": home,
+            "worktrees_root":root,
             "target": (!planning).then_some(target),
             "setup": setup,
             "ignore_blockers": opts.ignore_blockers,
@@ -2866,7 +2871,7 @@ impl Service {
                 prior_status: &ticket.status,
                 git: checkout
                     .as_ref()
-                    .zip(root.as_ref())
+                    .zip(physical_root.as_ref())
                     .map(|(c, p)| (c.common_dir.as_path(), p.as_path())),
             }),
         )?;
@@ -2883,6 +2888,7 @@ impl Service {
             Some(start::Provision {
                 checkout,
                 path: root.join(&derived_slug),
+                physical_root: physical_root.context("missing worktree root")?,
                 branch: format!("ab/{derived_slug}"),
                 target,
                 lock: crate::worktree_lock::WorktreeLock::try_acquire_path(&lock_path)?
@@ -3002,6 +3008,9 @@ impl Service {
                     integration_change_id: None,
                 })
                 .collect::<Vec<_>>();
+            if let Some(wt) = &reservation.pin {
+                wt.check()?;
+            }
             let (build, channel_id) = board.create_coordinated(
                 crate::board::BuildCoordination {
                     slug: &derived_slug,
