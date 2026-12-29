@@ -1252,9 +1252,19 @@ impl Service {
     }
 
     fn legacy_director(&self) -> bool {
-        self.actor == "director"
-            && self.config.roster.is_none()
-            && self.verified_role().is_ok_and(|r| r == "director")
+        if self.actor != "director" {
+            return false;
+        }
+        self.verified_role()
+            .is_ok_and(|role| match &self.config.roster {
+                None => role == "director",
+                Some(roster) => {
+                    self.config.migrated_name() == Some(role.as_str())
+                        && roster
+                            .get(&role)
+                            .is_some_and(|r| r.allow.iter().any(|grant| grant == "*"))
+                }
+            })
     }
 
     fn require_director_or_user(&self, action: &str) -> Result<()> {
@@ -4126,7 +4136,8 @@ impl Service {
         );
         if self.actor != "user" || self.managed() {
             anyhow::ensure!(
-                responder == Some(&self.actor) && self.has_capability("briefing"),
+                responder.map(|name| self.config.stored_role(name)) == Some(self.actor.as_str())
+                    && self.has_capability("briefing"),
                 "permission denied: not the briefing responder"
             )
         }

@@ -78,13 +78,16 @@ fn restart(root: &Path) {
     let mut ctx = RuntimeContext::legacy(root).unwrap();
     let _admission = ctx.admit(&[]).unwrap();
 }
-fn managed(root: &Path, id: &str, actor: &str, ok: bool) {
+fn managed_command(root: &Path, id: &str, actor: &str) -> Command {
     let mut cmd = ab(root);
     autobuild::context::legacy_child(&mut cmd, root, root).unwrap();
-    let out = cmd
-        .env("AB_ACTOR", actor)
+    cmd.env("AB_ACTOR", actor)
         .env("AB_ROLE", "director")
-        .env("AB_TURN_ID", id)
+        .env("AB_TURN_ID", id);
+    cmd
+}
+fn managed(root: &Path, id: &str, actor: &str, ok: bool) {
+    let out = managed_command(root, id, actor)
         .args(["msg", "post", "general", "still here"])
         .output()
         .unwrap();
@@ -423,4 +426,240 @@ fi
             .unwrap()
             .contains("session resumed")
     );
+}
+
+fn director_command(root: &Path, id: &str, args: &str, ok: bool) -> String {
+    let out = managed_command(root, id, "director")
+        .args(args.split_whitespace())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.success(), ok, "{args}: {out:?}");
+    if !ok {
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("permission denied"),
+            "{out:?}"
+        );
+    }
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn migrated_briefings_and_wildcard_authority() {
+    let tmp = fixture(true);
+    let root = tmp.path();
+    fs::write(
+        root.join(FILE),
+        format!("{LEGACY}\n[roles.feedback]\nkind='reactive'\nprompt='Review'"),
+    )
+    .unwrap();
+    run(root, root, APPLY, true);
+    restart(root);
+    let mut board = service(root).open_board().unwrap();
+    let turn = board
+        .start_turn_run(None, "director", None, "sh:true", None, None)
+        .unwrap();
+    for channel in ["general", "ops"] {
+        let briefing = format!("briefing --channel {channel}");
+        director_command(root, &turn.id, &format!("{briefing} set initial"), true);
+        let show = format!("{briefing} show");
+        assert!(director_command(root, &turn.id, &show, true).contains("initial"));
+        director_command(
+            root,
+            &turn.id,
+            &format!("msg pin-summary {channel} updated"),
+            true,
+        );
+        assert!(director_command(root, &turn.id, &show, true).contains("updated"));
+    }
+    let actions = [
+        "role resume feedback",
+        "schedule run check",
+        "runner clear --all",
+    ];
+    for args in actions {
+        director_command(root, &turn.id, args, true);
+    }
+    let mut doc = fs::read_to_string(root.join(FILE))
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    doc["roles"]["project-lead"]["allow"] = toml::Value::try_from(["briefing"]).unwrap();
+    fs::write(root.join(FILE), toml::to_string(&doc).unwrap()).unwrap();
+    director_command(root, &turn.id, "briefing show", true);
+    for args in actions {
+        director_command(root, &turn.id, args, false);
+    }
+}
+
+#[test]
+fn migrated_reply_state_tracks_stored_actor() {
+    use autobuild::tui::data::{ChannelReplyState, FeedLoadTarget};
+    let tmp = fixture(true);
+    let root = tmp.path();
+    run(root, root, APPLY, true);
+    restart(root);
+    let s = service(root);
+    let dm = s.dm_open("project-lead").unwrap();
+    let mut board = s.open_board().unwrap();
+    let mut ui = TuiDataLoader::new(root.into());
+    let channels = [dm.id.as_str(), "ops"];
+    let mut check = |expected| {
+        for channel in channels {
+            let snap = ui
+                .load_full(Some(&FeedLoadTarget::Channel(channel.into())))
+                .unwrap();
+            assert_eq!(snap.loaded_channel_reply_state, expected, "{channel}");
+            assert_eq!(
+                snap.channels
+                    .iter()
+                    .find(|c| c.id == dm.id)
+                    .unwrap()
+                    .peer
+                    .as_deref(),
+                Some("project-lead")
+            );
+        }
+    };
+    for channel in channels {
+        s.msg_post(channel, "@project-lead hello", None, &[])
+            .unwrap();
+    }
+    check(ChannelReplyState::Queued);
+    board.claim_wakes_for_target("director").unwrap();
+    board
+        .start_turn_run(None, "director", None, "sh:true", None, None)
+        .unwrap();
+    check(ChannelReplyState::Replying);
+    for channel in channels {
+        board
+            .post_message(channel, None, "director", "reply", &[])
+            .unwrap();
+    }
+    check(ChannelReplyState::Idle);
+}
+
+#[test]
+fn pending_snapshot_survives_ignore_changes_and_checks_integrity() {
+    for ignored in [true, false] {
+        let tmp = fixture(false);
+        let root = tmp.path();
+        let set_ignore = |on| {
+            fs::write(
+                root.join(".gitignore"),
+                if on { ".autobuild/\n" } else { "" },
+            )
+            .unwrap()
+        };
+        set_ignore(ignored);
+        restart(root);
+        let s = service(root);
+        s.open_board()
+            .unwrap()
+            .pin_checkout(root, &s.config)
+            .unwrap();
+        drop(s);
+        let dir = root.join(if ignored {
+            ".autobuild/artifacts"
+        } else {
+            ".git"
+        });
+        let pin = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .find(|f| f.file_name().to_string_lossy().starts_with("director-"))
+            .unwrap()
+            .path();
+        set_ignore(!ignored);
+        fs::write(
+            root.join("autobuild.toml"),
+            "[director_migration]\nversion = ",
+        )
+        .unwrap();
+        run(root, root, "status --checkout", true);
+        assert_eq!(service(root).config.migrated_name(), None);
+        fs::write(pin, "corrupted").unwrap();
+        let err = run(root, root, "status --checkout", false);
+        assert!(
+            String::from_utf8_lossy(&err.stderr).contains("role snapshot changed"),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn migrated_director_lands_pending_verified_build() {
+    let tmp = fixture(true);
+    let root = tmp.path();
+    fs::write(
+        root.join(FILE),
+        format!("base_branch='main'\n[verify]\ncommands=['git diff --exit-code']\n{LEGACY}"),
+    )
+    .unwrap();
+    git(root, &["config", "user.name", "test"]);
+    git(root, &["config", "user.email", "test@example.org"]);
+    restart(root);
+    let s = service(root);
+    let ticket = s.ticket_create("Pending", "test", "ready", None).unwrap();
+    let build = s.build_start(&ticket.id, Some("pending"), None).unwrap();
+    let wt = Path::new(build.worktree_path.as_deref().unwrap());
+    fs::write(wt.join("feature"), "ready").unwrap();
+    git(wt, &["add", "feature"]);
+    git(wt, &["commit", "-qm", "feature"]);
+    let receipt = s.verify_build(Some("pending")).unwrap();
+    assert!(receipt.clean && receipt.passed);
+    s.build_update(
+        Some("pending"),
+        Some("ready_to_merge"),
+        Some("merging"),
+        None,
+        None,
+    )
+    .unwrap();
+    s.msg_post("merges", "@director merge pending", None, &[])
+        .unwrap();
+    drop(s);
+    run(root, root, APPLY, true);
+    restart(root);
+    let mut board = service(root).open_board().unwrap();
+    let pending = board.get_build_by_slug("pending").unwrap().unwrap();
+    assert_eq!(pending.status, "ready_to_merge");
+    assert_eq!(pending.verify_receipt_id.as_ref(), Some(&receipt.id));
+    assert!(
+        board
+            .list_pending_wakes(Some("director"))
+            .unwrap()
+            .iter()
+            .any(|w| w.channel_id.as_deref() == Some("merges"))
+    );
+    let turn = board
+        .start_turn_run(None, "director", None, "sh:true", None, None)
+        .unwrap();
+    director_command(root, &turn.id, "merge approve pending", true);
+    assert_eq!(
+        board.get_build_by_slug("pending").unwrap().unwrap().status,
+        "merged"
+    );
+    assert_eq!(
+        board
+            .get_verify_receipt(&receipt.id)
+            .unwrap()
+            .unwrap()
+            .commit_sha,
+        receipt.commit_sha
+    );
+    assert_eq!(fs::read_to_string(root.join("feature")).unwrap(), "ready");
+}
+
+#[test]
+fn ordinary_explicit_director_does_not_gain_legacy_authority() {
+    let tmp = fixture(true);
+    let root = tmp.path();
+    fs::remove_file(root.join(".autobuild/local.toml")).unwrap();
+    fs::write(root.join(FILE), "role_version=1\n[roles.default]\nrunner='codex'\n[roles.director]\nkind='project-lead'\nskill='director'\nallow=['*']").unwrap();
+    restart(root);
+    let mut board = service(root).open_board().unwrap();
+    let turn = board
+        .start_turn_run(None, "director", None, "sh:true", None, None)
+        .unwrap();
+    director_command(root, &turn.id, "runner clear --all", false);
 }

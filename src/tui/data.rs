@@ -543,18 +543,19 @@ impl TuiDataLoader {
                             resolved_build.as_ref().map(|b| b.slug.as_str()),
                             &self.channel_config,
                         ) {
+                            let actor = config.stored_role(&r.actor);
                             let owned_wakes;
-                            let wakes = if r.actor == "director" {
+                            let wakes = if actor == "director" {
                                 &director_wakes
                             } else {
-                                owned_wakes = board.list_active_wakes(&r.actor)?;
+                                owned_wakes = board.list_active_wakes(actor)?;
                                 &owned_wakes
                             };
                             let latest =
-                                board.latest_message_id_by_author_since(&ch.id, &r.actor, 0)?;
+                                board.latest_message_id_by_author_since(&ch.id, actor, 0)?;
                             compute_channel_reply_state(
                                 &ch.id,
-                                &r.actor,
+                                actor,
                                 wakes,
                                 &active_turn_runs,
                                 latest,

@@ -108,8 +108,19 @@ fn restore(root: &Path, s: &State) -> Result<Config> {
         .pin
         .as_deref()
         .context("role transition pending without a snapshot, drain live work and run ab up")?;
+    // Landing or reverting a migration may also change Git ignore rules.
+    // Only absence permits fallback. Unsafe paths and corrupt pins still fail closed.
     let (dir, key) = location(root, hash)?;
-    let bytes = read(&dir, &key)?.context("missing role snapshot")?;
+    let bytes = match read(&dir, &key)? {
+        Some(bytes) => Some(bytes),
+        None if dir != root => read(root, &format!(".autobuild/artifacts/{key}"))?,
+        None if root.join(".git").exists() => read(
+            &crate::git::common_dir(root)?,
+            &format!("director-{hash}.json"),
+        )?,
+        None => None,
+    }
+    .context("missing role snapshot")?;
     ensure!(digest(&bytes) == hash, "role snapshot changed");
     let (label, base, local): (String, Option<Vec<u8>>, Option<Vec<u8>>) =
         serde_json::from_slice(&bytes)?;
@@ -133,7 +144,8 @@ fn restore(root: &Path, s: &State) -> Result<Config> {
     Ok(cfg)
 }
 
-pub(crate) fn load(root: &Path) -> Result<Config> {
+/// Read the active standalone configuration while holding the checkout writer gate.
+pub fn load(root: &Path) -> Result<Config> {
     let db = config::board_db_path(root);
     let s = if db.is_file() {
         state(&super::open_read_only(&db)?)?

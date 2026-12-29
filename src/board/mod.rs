@@ -8,6 +8,7 @@ pub mod coordination;
 use crate::context::CheckoutBinding;
 pub use changes::{BuildCoordination, Change, NewChange, require_single_change_tx};
 pub(crate) mod director_migration;
+pub use director_migration::load as load_active_config;
 pub mod failover;
 pub mod finalize;
 pub mod forge;

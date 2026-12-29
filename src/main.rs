@@ -2138,7 +2138,10 @@ fn main() -> Result<()> {
             _writer = Some(ctx.writer()?);
             if inspect {
                 autobuild::service::caller()?;
-                return inspect_checkout(&ctx, &Config::load(&root)?.base_branch);
+                return inspect_checkout(
+                    &ctx,
+                    &autobuild::board::load_active_config(&root)?.base_branch,
+                );
             }
         }
     }
