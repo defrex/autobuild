@@ -474,11 +474,11 @@ fn build_transcript_header(req: &TurnRequest, mode: &LaunchMode) -> String {
 
 #[cfg(test)]
 fn apply_turn_env(cmd: &mut Command, req: &TurnRequest) {
-    apply_turn_env_for(cmd, req, &LaunchMode::fresh());
+    apply_turn_env_for(cmd, req, &LaunchMode::fresh()).unwrap();
 }
 
-fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) {
-    crate::context::legacy_child(cmd, &req.repo_root, &req.workdir);
+fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) -> Result<()> {
+    crate::context::legacy_child(cmd, &req.repo_root, &req.workdir)?;
     cmd.env("AB_ACTOR", &req.actor)
         .env("AB_ROLE", &req.role)
         .env("AB_TURN_ID", &req.turn_id)
@@ -527,10 +527,11 @@ fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) {
     } else {
         cmd.env_remove("AB_RUNNER").env_remove("AB_MODEL");
     }
+    Ok(())
 }
 
-fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) {
-    crate::context::legacy_child(cmd, repo_root, repo_root);
+fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) -> Result<()> {
+    crate::context::legacy_child(cmd, repo_root, repo_root)?;
     cmd.env("AB_ACTOR", "director")
         .env("AB_ROLE", "director")
         .env("PATH", prepend_self_to_path())
@@ -545,6 +546,7 @@ fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) {
     for var in crate::restart::LAUNCH_ENV_VARS {
         cmd.env_remove(var);
     }
+    Ok(())
 }
 
 /// Runs a single non-interactive agent turn using the configured local CLI adapter.
@@ -576,7 +578,7 @@ pub fn run_headless_turn_with(req: &TurnRequest, ctl: &TurnControl) -> Result<Tu
         .stdin(headless_stdin(&req.runner.runner))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    apply_turn_env_for(&mut cmd, req, &ctl.mode);
+    apply_turn_env_for(&mut cmd, req, &ctl.mode)?;
 
     let rel_log = turn_transcript_rel_path(&req.turn_id);
     let full_log = artifacts_dir(&req.repo_root).join(&rel_log);
@@ -1624,7 +1626,7 @@ pub fn launch_interactive_director_with(
     let launch = |eff: &EffectiveRunner| -> Result<SpawnedChild> {
         let mut cmd = interactive_director_command(&eff.runner, &initial_prompt)?;
         cmd.current_dir(repo_root);
-        apply_interactive_director_env(&mut cmd, repo_root);
+        apply_interactive_director_env(&mut cmd, repo_root)?;
         if let Some(path) = &hooks.path_override {
             cmd.env("PATH", path);
         }
@@ -4623,7 +4625,7 @@ echo "OK:${{#p_arg}}"
             .env("AB_BUILD", "child-1")
             .env("AB_BUILD_BRANCH", "ab/child-1")
             .env("AB_TARGET_BRANCH", "ab/parent");
-        apply_interactive_director_env(&mut interactive_cmd, &repo_root);
+        apply_interactive_director_env(&mut interactive_cmd, &repo_root).unwrap();
 
         let int_envs: BTreeMap<&OsStr, Option<&OsStr>> = interactive_cmd.get_envs().collect();
         assert_eq!(

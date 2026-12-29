@@ -607,3 +607,34 @@ fn active_build_and_orphan_hold_prevent_transfer() {
     fail(&mut select("web"));
     assert!(!root.join("api/.autobuild").exists());
 }
+
+#[test]
+fn legacy_launch_retries_transient_wal_and_refuses_persistent_damage() {
+    let tmp = setup();
+    let api = tmp.path().join("api");
+    let mut ctx = RuntimeContext::legacy(&api).unwrap();
+    drop(ctx.admit(&[]).unwrap());
+    let wal = ctx.identity.state.join("board.db-wal");
+    // Simulate the short interval after SQLite removes shared memory and
+    // before it unlinks the WAL at the last connection's close.
+    fs::write(&wal, []).unwrap();
+    let mut cmd = ab(&api);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(20));
+            fs::remove_file(&wal).unwrap();
+        });
+        autobuild::context::legacy_child(&mut cmd, &api, &api).unwrap();
+    });
+    assert_eq!(
+        cmd.get_envs()
+            .find(|(name, _)| *name == "AB_BOARD_ID")
+            .unwrap()
+            .1
+            .unwrap(),
+        ctx.identity.id.as_str()
+    );
+    fs::write(&wal, []).unwrap();
+    assert!(autobuild::context::legacy_child(&mut ab(&api), &api, &api).is_err());
+    assert!(!ctx.identity.state.join("board.db-shm").exists());
+}

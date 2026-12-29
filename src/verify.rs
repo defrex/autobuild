@@ -21,9 +21,9 @@ fn build_verify_command(
     repo_root: &Path,
     build: &Build,
     worktree_dir: &Path,
-) -> Command {
+) -> Result<Command> {
     let mut command = Command::new("sh");
-    crate::context::legacy_child(&mut command, repo_root, worktree_dir);
+    crate::context::legacy_child(&mut command, repo_root, worktree_dir)?;
     command
         .arg("-lc")
         .arg(cmd)
@@ -31,7 +31,7 @@ fn build_verify_command(
         .env("AB_BUILD", &build.slug)
         .env("AB_BUILD_BRANCH", &build.branch)
         .env("AB_TARGET_BRANCH", &build.target_branch);
-    command
+    Ok(command)
 }
 
 /// Executes the repository's configured verification commands inside `worktree_dir`
@@ -135,7 +135,7 @@ pub fn run_verify(
     for cmd in configured {
         writeln!(log_file, "==> $ {cmd}")?;
         let started = Instant::now();
-        let output = build_verify_command(cmd, repo_root, build, worktree_dir)
+        let output = build_verify_command(cmd, repo_root, build, worktree_dir)?
             .output()
             .with_context(|| format!("failed to invoke verification command `{cmd}`"))?;
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -253,7 +253,7 @@ mod tests {
             )
             .unwrap();
 
-        let cmd = build_verify_command("cargo test", &repo_root, &build, &worktree);
+        let cmd = build_verify_command("cargo test", &repo_root, &build, &worktree).unwrap();
         assert_eq!(cmd.get_program(), "sh");
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),

@@ -53,6 +53,19 @@ impl Identity {
         self.state.join("board.db")
     }
     pub fn read(state: &Path) -> Result<Option<Self>> {
+        // A concurrent SQLite open/last close creates or removes WAL and
+        // shared memory in separate steps. Retry the whole read-only probe
+        // briefly, never create a missing sidecar or fall back to discovery.
+        let start = std::time::Instant::now();
+        loop {
+            let result = Self::read_once(state);
+            if result.is_ok() || start.elapsed() >= std::time::Duration::from_millis(100) {
+                return result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    fn read_once(state: &Path) -> Result<Option<Self>> {
         let db = state.join("board.db");
         if !db.try_exists()? && !db.is_symlink() {
             return Ok(None);
@@ -125,31 +138,23 @@ pub fn scrub(cmd: &mut Command) {
     }
     cmd.env_remove("AB_HOOK").env_remove("AB_EVENT");
 }
-pub fn legacy_child(cmd: &mut Command, root: &Path, home: &Path) {
+pub fn legacy_child(cmd: &mut Command, root: &Path, home: &Path) -> Result<()> {
     scrub(cmd);
     cmd.env("AB_REPO_ROOT", root);
-    let Ok(root) = root.canonicalize() else {
-        return;
+    let state = destination(&std::path::absolute(config::state_dir(root))?)?;
+    let Some(identity) = Identity::read(&state)? else {
+        return Ok(());
     };
-    match destination(&config::state_dir(&root)).and_then(|state| Identity::read(&state)) {
-        Ok(Some(identity))
-            if identity.legacy.as_ref() == Some(&root)
-                && identity.checkouts.contains_key("default") =>
-        {
-            identity
-                .child(
-                    home.canonicalize().unwrap_or_else(|_| home.to_owned()),
-                    Some("default".into()),
-                )
-                .apply(cmd)
-        }
-        Ok(None) => {} // Before the first supervisor admission.
-        Ok(Some(id)) if id.checkouts.is_empty() && id.legacy.as_ref() == Some(&root) => {}
-        _ => {
-            // Refuse discovery in descendants when the launch binding cannot be verified.
-            cmd.env("AB_BOARD_ID", "");
-        }
+    ensure!(
+        identity.legacy.as_deref() == Some(root.canonicalize()?.as_path()),
+        "unexpected legacy Board binding"
+    );
+    if identity.checkouts.contains_key("default") {
+        identity
+            .child(home.canonicalize()?, Some("default".into()))
+            .apply(cmd);
     }
+    Ok(())
 }
 
 pub struct RuntimeContext {
