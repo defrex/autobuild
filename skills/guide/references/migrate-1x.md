@@ -75,7 +75,7 @@ Never copy them into a 2.0 repository.
 | `[[merge]]`, `[[landing]]` | `ab-director` customizations, `[forge].merge_policy` | See "Conditional Merge Consent" in `cookbook.md`. |
 | `[orchestrator]` | `[director]` | The Director role replaces it. |
 | `plugins` | `[hooks.<name>]` commands, `cmd:` runners, `[tickets]` / `[forge]` `command` adapters | |
-| `[upgrade]`, `[operator]` | Dropped | Run `ab skills upgrade`; upgrade the `ab` package with your package manager. |
+| `[upgrade]`, `[operator]` | Dropped | Run `ab upgrade` for the binary and `ab skills upgrade` for skills; neither takes configuration. |
 | `ticketScanIntervalSeconds` | `[tickets].poll_interval_seconds` | |
 | `[[generated]]` | `ab-reconciler` and `ab-coder` customizations | See "Generated File Regeneration" in `cookbook.md`. |
 | `[finalize]`, `[pr]` | Dropped | PR conventions go in `ab-coder` or `ab-lead` customizations. |
@@ -247,7 +247,7 @@ merge_policy = "director"
 | `ab observe` | `ab ticket create "<title>" --status triage` |
 | `ab escalate` | `ab msg post escalations "<problem>"` |
 | `ab hold`, `ab wait-on`, `pause` | Director policy, ticket blockers and `ab build update --blocked` |
-| `ab upgrade` | `ab skills upgrade` (upgrade the package with your package manager) |
+| `ab upgrade` (agent-driven) | `ab upgrade` is the 2.0 deterministic binary upgrade (no agent); `ab skills upgrade` merges new skill defaults |
 | `ab dispatch` | `ab up` |
 | `ab init --validate` | `ab doctor` (`--validate` still works, deprecated) |
 | Copying tickets with `ab ticket show` loops | The 1.x `ab ticket export <dir>` before upgrading (checklist step 2), then `ab ticket import <dir>` |
@@ -260,7 +260,7 @@ ab escalate "flaky test in auth"
 ab context
 ab observe "flaky test in auth"
 ab hold my-build
-ab upgrade
+ab dispatch
 ```
 
 Their 2.0 replacements:
@@ -271,5 +271,5 @@ ab msg post escalations "<problem>"
 ab build show <slug>
 ab ticket create "<title>" --body "<observation>" --status triage
 ab build update --build <slug> --blocked "<reason>"
-ab skills upgrade
+ab up
 ```

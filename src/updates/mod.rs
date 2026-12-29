@@ -166,7 +166,7 @@ pub fn select_update(running: &str, releases: &[CachedRelease]) -> Option<Availa
 // `cc`, so static musl and macOS release builds stay simple. rustls 0.23.48 deprecates the ring
 // provider only to nudge toward post-quantum key exchange, which ring does not implement.
 #[allow(deprecated)]
-fn build_agent(timeout: Duration, use_env_proxy: bool) -> ureq::Agent {
+pub(crate) fn build_agent(timeout: Duration, use_env_proxy: bool) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
@@ -250,6 +250,55 @@ fn normalize_releases(raw: Vec<GhRelease>) -> Vec<CachedRelease> {
     parsed.sort_by(|(a, _), (b, _)| b.cmp_precedence(a));
     parsed.truncate(MAX_RELEASES);
     parsed.into_iter().map(|(_, r)| r).collect()
+}
+
+/// A capped HTTPS client for `ab upgrade`'s release downloads ([ADR 030] §1). It lives here so
+/// core's one HTTP client stays in this module (ADR 021).
+///
+/// [ADR 030]: ../../docs/decisions/030-tiered-deterministic-upgrades.md
+pub(crate) struct Downloader {
+    agent: ureq::Agent,
+}
+
+/// Why a [`Downloader::get`] failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DownloadError {
+    Status(u16),
+    TooLarge(u64),
+    Other(String),
+}
+
+impl Downloader {
+    /// Whole-request `timeout`; honors proxy environment variables.
+    pub(crate) fn new(timeout: Duration) -> Self {
+        Self {
+            agent: build_agent(timeout, true),
+        }
+    }
+
+    /// GET `url`: any status other than 200 is an error, and so is a body over `limit` bytes.
+    pub(crate) fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>, DownloadError> {
+        let response = self
+            .agent
+            .get(url)
+            .header("User-Agent", format!("autobuild/{RUNNING_VERSION}"))
+            .call()
+            .map_err(|e| DownloadError::Other(e.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(DownloadError::Status(status));
+        }
+        let bytes = response
+            .into_body()
+            .into_with_config()
+            .limit(limit.saturating_add(1))
+            .read_to_vec()
+            .map_err(|e| DownloadError::Other(e.to_string()))?;
+        if bytes.len() as u64 > limit {
+            return Err(DownloadError::TooLarge(limit));
+        }
+        Ok(bytes)
+    }
 }
 
 /// One conditional GET of the release list.

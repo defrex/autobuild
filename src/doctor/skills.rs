@@ -507,11 +507,7 @@ fn user_skills(ctx: &Ctx<'_>, personal: bool, local_links: bool) -> Option<Check
     let dist = SkillDistribution::non_role();
     let names = non_role_skill_names();
     let tree = SkillTree::shared(&home);
-    let installed = names.iter().any(|n| {
-        crate::config::layout::is_present(&home.join(LIVE_SKILLS_DIR).join(n))
-            || crate::config::layout::is_present(&home.join(tree.pristine_rel()).join(n))
-    });
-    if !installed {
+    if !external_skills::user::is_installed(&home) {
         if !personal || local_links {
             return None;
         }

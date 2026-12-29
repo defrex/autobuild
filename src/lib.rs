@@ -32,6 +32,7 @@ pub mod tickets;
 pub mod timezone;
 pub mod tui;
 pub mod updates;
+pub mod upgrade;
 pub mod verify;
 pub mod worktree_lock;
 

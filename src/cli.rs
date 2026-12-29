@@ -46,13 +46,7 @@ pub fn resolve_up_ui(cfg: &UiConfig, flags: &UpUiFlags, is_tty: bool) -> Result<
 }
 
 /// Autobuild 1.x top-level commands removed in 2.0, with what to use instead.
-const REMOVED_1X_COMMANDS: &[(&str, &str)] = &[
-    (
-        "upgrade",
-        "use `ab skills upgrade` to merge new skill defaults; upgrade the `ab` package itself with your package manager",
-    ),
-    ("dispatch", "use `ab up`"),
-];
+const REMOVED_1X_COMMANDS: &[(&str, &str)] = &[("dispatch", "use `ab up`")];
 
 /// For an unknown subcommand: the error line naming a removed 1.x command and its 2.0
 /// replacement, or `None`. `args` excludes the program name; global `--json` is skipped.
@@ -354,6 +348,23 @@ pub enum Commands {
         /// Optional explicit build slug (defaults to AB_BUILD, then the build worktree containing the current directory)
         #[arg(long)]
         build: Option<String>,
+    },
+
+    /// Upgrade the `ab` binary deterministically for its install method (global npm/bun/pnpm,
+    /// Homebrew, standalone release binary; repo-pinned installs get a worktree plan), or print the
+    /// exact manual command. Never invokes an agent (ADR 030 §1)
+    Upgrade {
+        /// Target version (SemVer, optional leading `v`); default: the latest release on your track
+        #[arg(long, value_name = "VER", value_parser = crate::upgrade::target::parse_version_arg)]
+        version: Option<semver::Version>,
+
+        /// Report the detected install method and planned actions without changing anything
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Do not request a restart of a running `ab up` supervisor after upgrading
+        #[arg(long)]
+        no_restart: bool,
     },
 
     /// Upgrade or check the vendored Autobuild skills (never invokes an agent)
@@ -2066,21 +2077,60 @@ mod tests {
         ));
         assert!(parse_cli(&["ab", "--json", "doctor"]).unwrap().json);
 
-        let upgrade = removed_1x_command_hint(&["upgrade"]).unwrap();
-        assert!(upgrade.contains("`ab upgrade` is an Autobuild 1.x command removed in 2.0"));
-        assert!(upgrade.contains("`ab skills upgrade`"));
+        // `ab upgrade` is a 2.0 command again (ADR 030 §1).
+        assert_eq!(removed_1x_command_hint(&["upgrade"]), None);
+        match parse_cli(&["ab", "upgrade", "--version", "2.3.0", "--dry-run"])
+            .unwrap()
+            .command
+        {
+            Commands::Upgrade {
+                version,
+                dry_run,
+                no_restart,
+            } => {
+                assert_eq!(version, Some(semver::Version::new(2, 3, 0)));
+                assert!(dry_run);
+                assert!(!no_restart);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_cli(&[
+            "ab",
+            "--json",
+            "upgrade",
+            "--version",
+            "v2.3.0-beta.1",
+            "--no-restart",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Upgrade {
+                version,
+                no_restart,
+                ..
+            } => {
+                assert_eq!(version.unwrap().to_string(), "2.3.0-beta.1");
+                assert!(no_restart);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(parse_cli(&["ab", "upgrade", "--version", "x"]).is_err());
+        // The root `--version` still prints the version.
+        assert_eq!(
+            parse_cli(&["ab", "--version"]).unwrap_err().kind(),
+            clap::error::ErrorKind::DisplayVersion
+        );
         let dispatch = removed_1x_command_hint(&["--json", "dispatch", "--x"]).unwrap();
         assert!(dispatch.contains("use `ab up`"), "{dispatch}");
         assert_eq!(removed_1x_command_hint(&["skills", "upgrade"]), None);
         assert_eq!(removed_1x_command_hint(&["frobnicate"]), None);
         assert_eq!(removed_1x_command_hint::<&str>(&[]), None);
-        // Neither is a (hidden) subcommand: both still fail to parse.
-        for cmd in ["upgrade", "dispatch"] {
-            assert_eq!(
-                parse_cli(&["ab", cmd]).unwrap_err().kind(),
-                clap::error::ErrorKind::InvalidSubcommand
-            );
-        }
+        // `dispatch` is not a (hidden) subcommand: it still fails to parse.
+        assert_eq!(
+            parse_cli(&["ab", "dispatch"]).unwrap_err().kind(),
+            clap::error::ErrorKind::InvalidSubcommand
+        );
     }
 }
 

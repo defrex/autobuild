@@ -176,7 +176,8 @@ fn core_does_not_depend_on_github_crates() {
 }
 
 /// ADR 021 adds `ureq` to core for the update checker only: no other core source file may use
-/// it, so forge and ticket HTTP stays in the companion adapters (ADR 015).
+/// it, so forge and ticket HTTP stays in the companion adapters (ADR 015). `ab upgrade`'s release
+/// downloads (ADR 030 §1) go through `updates::Downloader`.
 #[test]
 fn core_http_client_is_confined_to_the_update_checker() {
     fn visit(dir: &std::path::Path, root: &std::path::Path, offenders: &mut Vec<String>) {
