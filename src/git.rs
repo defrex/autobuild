@@ -1543,6 +1543,13 @@ fn merge_branch_locally_with(
     merge_res
 }
 
+/// Linked worktrees share the same ownership resource.
+pub fn common_dir(root: &Path) -> Result<PathBuf> {
+    Ok(root
+        .join(git_stdout(root, &["rev-parse", "--git-common-dir"])?)
+        .canonicalize()?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;

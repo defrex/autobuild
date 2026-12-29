@@ -19,6 +19,7 @@ use autobuild::cli::{
     TimerCmd, TimezoneCmd, UpUiFlags, resolve_up_ui,
 };
 use autobuild::config::{Config, Layout, supervisor_log_path};
+use autobuild::context::{self, RuntimeContext};
 use autobuild::fixtures::{FixtureWorkspace, fixture_fixed_now};
 use autobuild::runner::launch_interactive_director;
 use autobuild::runner_overrides::{
@@ -31,6 +32,7 @@ use autobuild::service::{
 };
 #[cfg(feature = "desktop-launcher")]
 use autobuild::supervisor::lifecycle::{SupervisorBusy, supervisor_lease_live};
+use autobuild::supervisor::ownership::Admission;
 use autobuild::supervisor::{
     DEFAULT_LOG_BUFFER_CAPACITY, ExitAction, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
 };
@@ -313,18 +315,22 @@ fn write_messageless_wakes(out: &mut String, wakes: &[autobuild::board::Wake]) {
 }
 
 /// Unread messages grouped under `#channel` headers, as in `ab inbox` / `ab wait` text output.
-fn write_unread(out: &mut String, unread: &[InboxChannel], repo_root: &Path) {
+fn write_unread(out: &mut String, unread: &[InboxChannel], state_dir: &Path) {
     for ch in unread {
         let _ = writeln!(out, "\n#{}", ch.channel_id);
         for m in &ch.messages {
-            let atts = format_attachments_inline(&m.attachments, repo_root);
+            let atts = m
+                .attachments
+                .iter()
+                .map(|a| format!(" [{}]", a.label_in_state(state_dir)))
+                .collect::<String>();
             let _ = writeln!(out, "{}", inbox_line(m, &atts));
         }
     }
 }
 
 /// `ab inbox` text output.
-fn render_inbox_text(res: &InboxResponse, repo_root: &Path) -> String {
+fn render_inbox_text(res: &InboxResponse, state_dir: &Path) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -336,7 +342,7 @@ fn render_inbox_text(res: &InboxResponse, repo_root: &Path) -> String {
     if res.unread.is_empty() {
         let _ = writeln!(out, "  (no unread messages)");
     }
-    write_unread(&mut out, &res.unread, repo_root);
+    write_unread(&mut out, &res.unread, state_dir);
     out
 }
 
@@ -359,7 +365,11 @@ fn render_wait_text(res: &WaitResponse, timeout: u64, repo_root: &Path) -> Strin
         res.unread.len()
     );
     write_messageless_wakes(&mut out, &res.wakes);
-    write_unread(&mut out, &res.unread, repo_root);
+    write_unread(
+        &mut out,
+        &res.unread,
+        &autobuild::config::state_dir(repo_root),
+    );
     if !res.acked_wake_ids.is_empty() {
         let _ = writeln!(out, "\n{}", acked_wakes_line(&res.acked_wake_ids));
     }
@@ -1360,8 +1370,283 @@ fn run_attached(
     run_live(opts).map(|_| ())
 }
 
+fn admit_up(ctx: &mut RuntimeContext, grants: &[std::path::PathBuf]) -> Result<Admission> {
+    if !grants.is_empty()
+        && (autobuild::service::caller()? != "user"
+            || context::managed()
+            || std::env::var_os("AB_BUILD").is_some())
+    {
+        bail!("--handoff-from requires a standalone user")
+    }
+    autobuild::restart::validate_record(&ctx.identity, !grants.is_empty())?;
+    ctx.admit(grants)
+}
+fn inspect_checkout(ctx: &RuntimeContext, base: &str) -> Result<()> {
+    let name = ctx.selected.as_ref().context("missing checkout")?;
+    let root = &ctx.identity.checkouts[name].main_root;
+    let head = if autobuild::git::ref_exists(root, "HEAD")? {
+        Some(autobuild::git::head_sha(root)?)
+    } else {
+        None
+    };
+    print_json(
+        &serde_json::json!({"board_id":ctx.identity.id,"name":name,"main_root":root,"head":head,"base_branch":base}),
+    )
+}
+fn run_profile(cli: Cli, path: &Path) -> Result<()> {
+    use Commands::*;
+    let as_flag = match &cli.command {
+        Msg {
+            cmd: MsgCmd::Post { as_actor, .. },
+        }
+        | Inbox { as_actor, .. } => Some(as_actor.as_deref()),
+        Up { tui: true, .. } => bail!("profile supervision is headless, omit --tui"),
+        #[cfg(feature = "desktop-launcher")]
+        Up {
+            choose: Some(_), ..
+        } => bail!("--choose conflicts with --profile"),
+        Up { .. }
+        | Status { .. }
+        | Msg {
+            cmd: MsgCmd::Read { .. },
+        }
+        | Restart { .. } => None,
+        Director
+        | Init { .. }
+        | Doctor
+        | Ui { .. }
+        | Role { .. }
+        | Schedule { .. }
+        | Channel { .. }
+        | Dm { .. }
+        | Wait { .. }
+        | Ticket { .. }
+        | Build { .. }
+        | Msg {
+            cmd: MsgCmd::PinSummary { .. },
+        }
+        | Briefing { .. }
+        | Spawn { .. }
+        | Timer { .. }
+        | Timezone { .. }
+        | Runner { .. }
+        | Verify { .. }
+        | Upgrade { .. }
+        | Skills { .. }
+        | Merge { .. }
+        | Tail { .. } => bail!("command unavailable for a profile Board"),
+    };
+    let actor = match as_flag {
+        Some(flag) => autobuild::service::message_caller(flag)?,
+        None => autobuild::service::caller()?,
+    };
+    if matches!(cli.command, Restart { .. }) && actor != "user" {
+        bail!("permission denied: profile restart requires user")
+    }
+    let mut ctx = RuntimeContext::profile(path)?;
+    let inspect = matches!(cli.command, Status { checkout: true, .. }) || cli.repo.is_some();
+    ctx.validate(&std::env::current_dir()?, cli.repo.as_deref(), inspect)?;
+    if let Up { handoff_from, .. } = &cli.command {
+        let mut launch = autobuild::restart::LaunchContext::capture();
+        let admission = admit_up(&mut ctx, handoff_from)?;
+        launch.bind(&ctx.identity)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&shutdown);
+        ctrlc::set_handler(move || {
+            if signal.swap(true, Ordering::SeqCst) {
+                std::process::exit(130)
+            }
+        })?;
+        eprintln!(
+            "[ab up] supervising Board {} at {}",
+            ctx.identity.id,
+            ctx.identity.state.display()
+        );
+        let mut sup = Supervisor::for_profile(ctx, admission).with_restart(
+            Arc::new(AtomicBool::new(false)),
+            autobuild::restart::probe_command(&launch),
+        );
+        sup.run_until_shutdown(shutdown)?;
+        let action = sup.exit_action();
+        drop(sup);
+        handle_exit(action, &launch);
+        return Ok(());
+    }
+    let _guard = ctx.writer()?;
+    let p = ctx.current();
+    if inspect {
+        return inspect_checkout(&ctx, &p.repos[ctx.selected.as_ref().unwrap()].base_branch);
+    }
+    let mut board = ctx.open_existing()?;
+    match cli.command {
+        Status { all, .. } => {
+            let restart = board.live_restart_rows()?;
+            let hooks = autobuild::hooks::status::statuses_in_state(
+                &p.hooks,
+                &board.list_hook_cursors()?,
+                board.latest_event_id()?,
+                &p.state_dir,
+            );
+            print_json(&serde_json::json!({
+                "board_id":ctx.identity.id,
+                "state_dir":p.state_dir,
+                "repos":p.repos.keys().collect::<Vec<_>>(),
+                "activity":{
+                    "builds":board.list_builds(all)?,
+                    "running_turns":board.list_active_turn_runs()?,
+                    "latest_event":board.latest_event_id()?
+                },
+                "hooks":hooks,
+                "supervisor_runtime":restart.supervisor_runtime,
+                "restart_request":restart.restart_request
+            }))
+        }
+        Msg {
+            cmd:
+                MsgCmd::Post {
+                    channel,
+                    body,
+                    thread,
+                    attachments,
+                    ..
+                },
+        } => {
+            if board.get_channel(&channel)?.is_some_and(|ch| {
+                ch.kind == "dm"
+                    || (ch.kind == "custom" && !p.channels.get(&ch.id).is_some_and(|c| c.enabled))
+            }) {
+                bail!("channel unavailable for posting")
+            }
+            let m = board.post_message(
+                &channel,
+                thread,
+                &actor,
+                &body,
+                &parse_attachments(&attachments)?,
+            )?;
+            if cli.json {
+                print_json(&m)
+            } else {
+                println!("Posted [#{}] to #{} as {}", m.id, m.channel_id, m.author);
+                Ok(())
+            }
+        }
+        Msg {
+            cmd:
+                MsgCmd::Read {
+                    channel,
+                    thread,
+                    since,
+                    limit,
+                },
+        } => {
+            let messages = if since.is_some() {
+                board.read_messages(Some(&channel), thread, since, limit)?
+            } else {
+                board.read_recent_messages(Some(&channel), thread, limit)?
+            };
+            if cli.json {
+                return print_json(&messages);
+            }
+            if messages.is_empty() {
+                println!("(no messages)")
+            }
+            for m in &messages {
+                let atts = m
+                    .attachments
+                    .iter()
+                    .map(|a| format!(" [{}]", a.label_in_state(&p.state_dir)))
+                    .collect::<String>();
+                println!(
+                    "{}",
+                    read_entry(
+                        m,
+                        &m.thread_id
+                            .map(|id| format!(" (thread #{id})"))
+                            .unwrap_or_default(),
+                        &atts
+                    )
+                );
+            }
+            Ok(())
+        }
+        Inbox {
+            actor: target, ack, ..
+        } => {
+            let channels = autobuild::board::REPO_CHANNELS
+                .iter()
+                .copied()
+                .chain(
+                    p.channels
+                        .iter()
+                        .filter(|(_, c)| c.enabled)
+                        .map(|(n, _)| n.as_str()),
+                )
+                .collect::<Vec<_>>();
+            Service::profile_inbox(
+                &mut board,
+                &actor,
+                target.as_deref(),
+                ack,
+                &channels,
+                &mut |res| {
+                    let text = if cli.json {
+                        json_text(res)?
+                    } else {
+                        render_inbox_text(res, &p.state_dir)
+                    };
+                    write_stdout(&text).map_err(|e| output_error("ab inbox", ack, e))
+                },
+            )?;
+            Ok(())
+        }
+        Restart {
+            now,
+            cancel,
+            reason,
+        } => {
+            let res = Service::restart_board(&mut board, &actor, now, cancel, reason.as_deref())?;
+            if cli.json {
+                print_json(&res)
+            } else {
+                print!("{}", format_restart_text(&res));
+                Ok(())
+            }
+        }
+        _ => unreachable!("profile command checked before admission"),
+    }
+}
+
 fn main() -> Result<()> {
     let cli = parse_cli();
+    if cli.repo.is_some() && !matches!(cli.command, Commands::Status { .. }) {
+        bail!("--repo requires status")
+    }
+    if let (Commands::Doctor, Some(path)) = (&cli.command, &cli.profile) {
+        if !autobuild::doctor::profile::run(path, cli.json) {
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
+    if let Some(path) = context::profile_selector(cli.profile.as_deref())? {
+        return run_profile(cli, &path);
+    }
+    if context::managed() {
+        let cwd = std::env::current_dir()?;
+        let root = autobuild::git::resolve_main_repo_root(&cwd)?;
+        RuntimeContext::legacy(&root)?.validate(&cwd, cli.repo.as_deref(), false)?;
+        autobuild::service::caller()?;
+        #[cfg(feature = "desktop-launcher")]
+        if matches!(
+            cli.command,
+            Commands::Up {
+                choose: Some(_),
+                ..
+            }
+        ) {
+            bail!("--choose cannot change a managed Board")
+        }
+    }
     #[cfg(feature = "desktop-launcher")]
     let mut cli = cli;
     #[cfg(feature = "desktop-launcher")]
@@ -1397,21 +1682,89 @@ fn main() -> Result<()> {
     }
     let cwd = std::env::current_dir()?;
 
-    if matches!(cli.command, Commands::Up { .. }) {
-        // First-run setup before `Service::from_env`, the Board, the lease and the TUI.
-        prepare_up(&cwd, cli.json)?;
-    }
-
-    match cli.command {
-        Commands::Doctor {
-            profile: Some(path),
-        } => {
-            if !autobuild::doctor::profile::run(&path, cli.json) {
-                std::process::exit(1)
-            }
-            return Ok(());
+    let mut admission = None;
+    let mut _writer = None;
+    if let Commands::Up { handoff_from, .. } = &cli.command {
+        let root = autobuild::git::resolve_main_repo_root(&cwd)?;
+        if let Err(refusal) = autobuild::init::check_destinations(&root) {
+            print_init_refusal(cli.json, &root, &refusal)?;
+            exit_flushed(1);
         }
-        Commands::Doctor { profile: None } => return run_doctor(&cwd, cli.json),
+        let mut ctx = RuntimeContext::legacy(&root)?;
+        use autobuild::first_run::{UpGate, classify, is_pending};
+        match classify(&autobuild::config::resolve_layout(&root), is_pending(&root)) {
+            UpGate::Conflict | UpGate::SharedRepair { .. } => return prepare_up(&cwd, cli.json),
+            UpGate::Proceed => {
+                autobuild::service::caller()?;
+            }
+            UpGate::FirstRun { .. } => {}
+        }
+        let result = admit_up(&mut ctx, handoff_from);
+        #[cfg(feature = "desktop-launcher")]
+        if matches!(
+            cli.command,
+            Commands::Up {
+                choose: Some(_),
+                ..
+            }
+        ) && result.as_ref().is_err_and(|e| e.is::<SupervisorBusy>())
+        {
+            return run_attached(&Service::from_env(&cwd)?, None);
+        }
+        admission = Some(result?);
+        prepare_up(&cwd, cli.json)?;
+    } else if matches!(
+        cli.command,
+        Commands::Init { .. }
+            | Commands::Upgrade { .. }
+            | Commands::Ui { fixture: None, .. }
+            | Commands::Skills {
+                cmd: SkillsCmd::Install { .. } | SkillsCmd::Uninstall { .. }
+            }
+            | Commands::Status { checkout: true, .. }
+    ) || cli.repo.is_some()
+    {
+        // These paths act before Service construction. A user-level install
+        // or standalone upgrade can also run outside a Git checkout.
+        let root = autobuild::git::resolve_main_repo_root(&cwd);
+        if std::env::var_os("AB_REPO_ROOT").is_some()
+            && let Err(err) = root.as_ref()
+        {
+            bail!("{err:#}")
+        }
+        if let Ok(root) = root {
+            if let Commands::Init { shared, .. } = &cli.command {
+                use autobuild::config::layout::LayoutBasis;
+                let preflight = autobuild::init::check_destinations(&root).and_then(|()| {
+                    if !shared
+                        && root.join(".git").exists()
+                        && matches!(
+                            autobuild::config::resolve_layout(&root).basis,
+                            LayoutBasis::PersonalPrimary | LayoutBasis::Fresh
+                        )
+                    {
+                        autobuild::init::check_untracked(&root)?;
+                    }
+                    Ok(())
+                });
+                if let Err(refusal) = preflight {
+                    print_init_refusal(cli.json, &root, &refusal)?;
+                    exit_flushed(1);
+                }
+            }
+            let mut ctx = RuntimeContext::legacy(&root)?;
+            let inspect = matches!(cli.command, Commands::Status { checkout: true, .. })
+                || cli.repo.is_some();
+            ctx.validate(&cwd, cli.repo.as_deref(), inspect)?;
+            _writer = Some(ctx.writer()?);
+            if inspect {
+                autobuild::service::caller()?;
+                return inspect_checkout(&ctx, &Config::load(&root)?.base_branch);
+            }
+        }
+    }
+    match cli.command {
+        Commands::Doctor => return run_doctor(&cwd, cli.json),
         Commands::Upgrade {
             version,
             dry_run,
@@ -1570,18 +1923,23 @@ fn main() -> Result<()> {
                 }
                 _ => Service::from_env(&cwd)?,
             };
-            run_repo_command(other, cli.json, svc)?;
+            run_repo_command(other, cli.json, svc, admission)?;
         }
     }
 
     Ok(())
 }
 
-fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
+fn run_repo_command(
+    command: Commands,
+    json: bool,
+    svc: Service,
+    admission: Option<Admission>,
+) -> Result<()> {
     let cli_json = json;
     match command {
         Commands::Ui { .. } => unreachable!("Commands::Ui handled before Service::from_env"),
-        Commands::Doctor { .. } => {
+        Commands::Doctor => {
             unreachable!("Commands::Doctor handled before Service::from_env")
         }
         Commands::Upgrade { .. } => {
@@ -1591,6 +1949,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         Commands::Init { .. } => unreachable!("Commands::Init handled before Service::from_env"),
 
         Commands::Up {
+            handoff_from: _,
             tui,
             no_tui,
             no_ui,
@@ -1600,7 +1959,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             #[cfg(feature = "desktop-launcher")]
             let desktop = choose.is_some();
             // Before anything can replace the binary on disk (ADR 021 §4).
-            let launch = autobuild::restart::LaunchContext::capture();
+            let admission = admission.context("missing admission")?;
+            let mut launch = autobuild::restart::LaunchContext::capture();
+            launch.bind(&admission.identity)?;
             #[cfg(feature = "desktop-launcher")]
             let launch = {
                 let mut launch = launch;
@@ -1642,6 +2003,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     svc.config.runtime.max_concurrent_turns
                 );
                 let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone())
+                    .with_admission(admission)
                     .with_layout(svc.layout.clone())
                     .with_restart(unsent_draft, probe_cmd);
                 sup.run_until_shutdown(shutdown)?;
@@ -1696,6 +2058,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     move |shutdown| {
                         let mut sup =
                             Supervisor::with_log_sink(sup_repo_root, sup_config, sup_sink)
+                                .with_admission(admission)
                                 .with_layout(sup_layout)
                                 .with_restart(sup_unsent_draft, probe_cmd);
                         let result = sup.run_until_shutdown(Arc::clone(&shutdown));
@@ -1928,7 +2291,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 }
             }
         }
-        Commands::Status { all } => {
+        Commands::Status { all, .. } => {
             emit_config_warnings(&svc.layout, cli_json);
             let res = svc.status(all)?;
             if !cli_json {
@@ -2073,7 +2436,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 let text = if cli_json {
                     json_text(res)?
                 } else {
-                    render_inbox_text(res, &svc.repo_root)
+                    render_inbox_text(res, &autobuild::config::state_dir(&svc.repo_root))
                 };
                 write_stdout(&text).map_err(|e| output_error("ab inbox", ack, e))
             })?;

@@ -5,7 +5,7 @@ use roster::{Kind, ResolvedRoster};
 use toml::{Table, Value};
 
 mod origins;
-mod snapshot;
+pub(crate) mod snapshot;
 mod source;
 #[cfg(test)]
 mod tests;

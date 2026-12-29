@@ -1,0 +1,465 @@
+//! Physical Board selection. Never infer a profile checkout from the caller's cwd.
+use crate::{
+    board,
+    config::{
+        self,
+        profile::{ProfileSnapshot, ResolvedProfile, snapshot::destination},
+    },
+    git,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+pub const MANAGED: &[&str] = &[
+    "AB_BOARD_ID",
+    "AB_BOARD_STATE",
+    "AB_PROFILE",
+    "AB_HOME",
+    "AB_REPO",
+];
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutBinding {
+    pub main_root: PathBuf,
+    pub common_dir: PathBuf,
+}
+impl CheckoutBinding {
+    fn new(root: &Path) -> Result<Self> {
+        Ok(Self {
+            main_root: root.canonicalize()?,
+            common_dir: git::common_dir(root)?,
+        })
+    }
+}
+
+/// Stored as a single value so an ID never exists without its setup binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub id: String,
+    pub state: PathBuf,
+    pub profile: Option<PathBuf>,
+    pub legacy: Option<PathBuf>,
+    pub checkouts: BTreeMap<String, CheckoutBinding>,
+    pub pins: String,
+}
+impl Identity {
+    pub fn db(&self) -> PathBuf {
+        self.state.join("board.db")
+    }
+    pub fn read(state: &Path) -> Result<Option<Self>> {
+        let db = state.join("board.db");
+        if !db.try_exists()? && !db.is_symlink() {
+            return Ok(None);
+        }
+        ensure!(
+            db.symlink_metadata()?.is_file(),
+            "unsafe Board database {}",
+            db.display()
+        );
+        for suffix in ["board.db-wal", "board.db-shm", "board.db-journal"] {
+            let side = state.join(suffix);
+            match side.symlink_metadata() {
+                Ok(m) => ensure!(m.is_file(), "unsafe Board sidecar"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        ensure!(
+            !state.join("board.db-wal").try_exists()? || state.join("board.db-shm").is_file(),
+            "missing Board shared memory sidecar"
+        );
+        let conn = board::open_read_only(&db)?;
+        let Some(identity) = board::read_identity(&conn)? else {
+            return Ok(None);
+        };
+        ensure!(
+            identity.state == state && uuid::Uuid::parse_str(&identity.id).is_ok(),
+            "copied or invalid Board identity"
+        );
+        Ok(Some(identity))
+    }
+
+    pub fn child(&self, home: PathBuf, repo: Option<String>) -> Child {
+        Child {
+            id: self.id.clone(),
+            state: self.state.clone(),
+            profile: self.profile.clone(),
+            home,
+            checkout: repo.map(|name| (name.clone(), self.checkouts[&name].main_root.clone())),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Child {
+    pub id: String,
+    pub state: PathBuf,
+    pub profile: Option<PathBuf>,
+    pub home: PathBuf,
+    pub checkout: Option<(String, PathBuf)>,
+}
+impl Child {
+    pub fn apply(&self, cmd: &mut Command) {
+        scrub(cmd);
+        cmd.env_remove("AB_REPO_ROOT")
+            .env("AB_BOARD_ID", &self.id)
+            .env("AB_BOARD_STATE", &self.state)
+            .env("AB_HOME", &self.home);
+        if let Some(path) = &self.profile {
+            cmd.env("AB_PROFILE", path);
+        }
+        if let Some((name, root)) = &self.checkout {
+            cmd.env("AB_REPO", name).env("AB_REPO_ROOT", root);
+        }
+    }
+}
+pub fn scrub(cmd: &mut Command) {
+    for key in MANAGED.iter().chain(crate::restart::LAUNCH_ENV_VARS) {
+        cmd.env_remove(key);
+    }
+    cmd.env_remove("AB_HOOK").env_remove("AB_EVENT");
+}
+pub fn legacy_child(cmd: &mut Command, root: &Path, home: &Path) {
+    scrub(cmd);
+    cmd.env("AB_REPO_ROOT", root);
+    let Ok(root) = root.canonicalize() else {
+        return;
+    };
+    match destination(&config::state_dir(&root)).and_then(|state| Identity::read(&state)) {
+        Ok(Some(identity))
+            if identity.legacy.as_ref() == Some(&root)
+                && identity.checkouts.contains_key("default") =>
+        {
+            identity
+                .child(
+                    home.canonicalize().unwrap_or_else(|_| home.to_owned()),
+                    Some("default".into()),
+                )
+                .apply(cmd)
+        }
+        Ok(None) => {} // Before the first supervisor admission.
+        Ok(Some(id)) if id.checkouts.is_empty() && id.legacy.as_ref() == Some(&root) => {}
+        _ => {
+            // Refuse discovery in descendants when the launch binding cannot be verified.
+            cmd.env("AB_BOARD_ID", "");
+        }
+    }
+}
+
+pub struct RuntimeContext {
+    pub identity: Identity,
+    pub snapshot: Option<ProfileSnapshot>,
+    pub selected: Option<String>,
+    watched: Vec<PathBuf>,
+    pub(crate) fingerprint: Vec<u8>,
+}
+fn fingerprint(paths: &[PathBuf]) -> Vec<u8> {
+    let mut hash = Sha256::new();
+    for path in paths {
+        hash.update(format!("{:?}", path.canonicalize()));
+        if let Ok(bytes) = fs::read(path) {
+            hash.update(Sha256::digest(bytes));
+        }
+    }
+    hash.finalize().to_vec()
+}
+pub fn managed() -> bool {
+    MANAGED.iter().any(|key| env::var_os(key).is_some())
+}
+fn field(key: &str) -> Result<String> {
+    let value = env::var(key).with_context(|| format!("missing {key} in managed Board context"))?;
+    ensure!(!value.trim().is_empty(), "blank {key}");
+    Ok(value)
+}
+fn absolute(key: &str) -> Result<PathBuf> {
+    let p = PathBuf::from(field(key)?);
+    ensure!(
+        p.is_absolute() && p.canonicalize()? == p,
+        "invalid managed {key}"
+    );
+    Ok(p)
+}
+pub fn profile_selector(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+    let chosen = explicit.map(Path::canonicalize).transpose()?;
+    if managed() {
+        let inherited = env::var_os("AB_PROFILE")
+            .map(|_| absolute("AB_PROFILE"))
+            .transpose()?;
+        ensure!(
+            chosen.is_none() || chosen == inherited,
+            "conflicting --profile and managed Board"
+        );
+        return Ok(inherited);
+    }
+    ensure!(
+        chosen.is_none() || env::var_os("AB_REPO_ROOT").is_none(),
+        "--profile conflicts with AB_REPO_ROOT"
+    );
+    Ok(chosen)
+}
+
+impl RuntimeContext {
+    pub fn legacy(root: &Path) -> Result<Self> {
+        let root = root.canonicalize()?;
+        let state = destination(&config::state_dir(&root))?;
+        ensure!(
+            state == config::state_dir(&root),
+            "legacy state must be a real directory"
+        );
+        let mut checkouts = BTreeMap::new();
+        if root.join(".git").try_exists()? || root.join(".git").is_symlink() {
+            checkouts.insert("default".into(), CheckoutBinding::new(&root)?);
+        }
+        Self::new(
+            Identity {
+                id: String::new(),
+                state,
+                legacy: Some(root),
+                profile: None,
+                checkouts,
+                pins: String::new(),
+            },
+            None,
+        )
+    }
+    pub fn profile(file: &Path) -> Result<Self> {
+        let file = file.canonicalize()?;
+        let snapshot = ProfileSnapshot::load(&file, &Default::default(), &Default::default())?;
+        Self::from_snapshot(file, snapshot)
+    }
+    fn from_snapshot(file: PathBuf, snapshot: ProfileSnapshot) -> Result<Self> {
+        let p = snapshot.current();
+        let mut checkouts = BTreeMap::new();
+        for name in p.repos.keys() {
+            let binding =
+                CheckoutBinding::new(p.checkouts.get(name).context("missing selected checkout")?)?;
+            ensure!(
+                destination(&config::state_dir(&binding.main_root))? != p.state_dir,
+                "profile state cannot replace legacy state"
+            );
+            ensure!(
+                !checkouts
+                    .values()
+                    .any(|other: &CheckoutBinding| other.common_dir == binding.common_dir),
+                "multiple names for one physical checkout"
+            );
+            checkouts.insert(name.clone(), binding);
+        }
+        let pins = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&p.live_bindings())?)
+        );
+        Self::new(
+            Identity {
+                id: String::new(),
+                state: p.state_dir.clone(),
+                profile: Some(file),
+                legacy: None,
+                checkouts,
+                pins,
+            },
+            Some(snapshot),
+        )
+    }
+    fn new(mut identity: Identity, snapshot: Option<ProfileSnapshot>) -> Result<Self> {
+        if let Some(old) = Identity::read(&identity.state)? {
+            ensure!(
+                old.profile == identity.profile && old.legacy == identity.legacy,
+                "Board belongs to another setup"
+            );
+            identity.id = old.id;
+        } else if identity.profile.is_some() && identity.db().try_exists()? {
+            bail!("existing Board has no profile identity")
+        }
+        let watched = snapshot
+            .as_ref()
+            .map(|s| {
+                let mut paths = s.current().live_bindings().watch_paths();
+                paths.extend(
+                    s.current()
+                        .origins
+                        .values()
+                        .map(|origin| origin.file.clone()),
+                );
+                paths.sort();
+                paths.dedup();
+                paths
+            })
+            .unwrap_or_default();
+        let fingerprint = fingerprint(&watched);
+        Ok(Self {
+            identity,
+            snapshot,
+            selected: None,
+            watched,
+            fingerprint,
+        })
+    }
+    pub fn resolve_again(&self) -> Result<Self> {
+        match &self.identity.profile {
+            Some(path) => Self::profile(path),
+            None => Self::legacy(self.identity.legacy.as_ref().unwrap()),
+        }
+    }
+    pub fn current(&self) -> &ResolvedProfile {
+        self.snapshot.as_ref().unwrap().current()
+    }
+    pub fn reload(&mut self) -> Result<bool> {
+        let next = fingerprint(&self.watched);
+        if next == self.fingerprint {
+            return Ok(false);
+        }
+        self.fingerprint = next;
+        let path = self.identity.profile.clone().unwrap();
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .context("reload needs a profile")?
+            .stage_reload(&Default::default(), &self.current().live_bindings())?;
+        let candidate = Self::from_snapshot(path, snapshot)?;
+        ensure!(
+            candidate.identity == self.identity,
+            "changed Board bindings require a stopped restart"
+        );
+        *self = candidate;
+        Ok(true)
+    }
+
+    pub fn validate(&mut self, cwd: &Path, repo: Option<&str>, checkout: bool) -> Result<()> {
+        let id = &self.identity;
+        let mut selected = repo.map(String::from);
+        if managed() {
+            ensure!(
+                field("AB_BOARD_ID")? == id.id && absolute("AB_BOARD_STATE")? == id.state,
+                "managed Board identity mismatch"
+            );
+            ensure!(
+                Identity::read(&id.state)?.as_ref() == Some(id),
+                "stale managed Board bindings"
+            );
+            let home = absolute("AB_HOME")?;
+            let cwd = cwd.canonicalize()?;
+            let mut inside = cwd.starts_with(&home);
+            let bound = env::var_os("AB_REPO").is_some();
+            ensure!(
+                bound == env::var_os("AB_REPO_ROOT").is_some(),
+                "incomplete AB_REPO/AB_REPO_ROOT pair"
+            );
+            if bound {
+                let name = field("AB_REPO")?;
+                let binding = id.checkouts.get(&name).context("unknown AB_REPO")?;
+                ensure!(
+                    absolute("AB_REPO_ROOT")? == binding.main_root
+                        && selected.as_ref().is_none_or(|n| n == &name),
+                    "conflicting checkout selectors"
+                );
+                ensure!(
+                    git::common_dir(&home)? == binding.common_dir,
+                    "foreign AB_HOME"
+                );
+                inside = git::common_dir(&cwd)? == binding.common_dir;
+                selected = Some(name);
+            } else {
+                ensure!(
+                    id.profile.is_some(),
+                    "legacy managed context requires AB_REPO_ROOT"
+                );
+                ensure!(
+                    git::common_dir(&cwd).ok() == git::common_dir(&home).ok(),
+                    "nested foreign Git checkout"
+                );
+            }
+            ensure!(inside, "cwd outside managed AB_HOME");
+            if id.profile.is_some() {
+                let p = self.current();
+                if env::var_os("AB_HOOK").is_some() {
+                    let hook = field("AB_HOOK")?;
+                    ensure!(
+                        p.hooks.contains_key(&hook)
+                            && self.hook_child(&hook)?.home == home
+                            && self.hook_child(&hook)?.checkout.is_some() == bound,
+                        "stale hook home"
+                    );
+                } else {
+                    let valid = if let Some(role) = env::var_os("AB_ROLE") {
+                        p.roster
+                            .get(&role.to_string_lossy())
+                            .and_then(|r| r.home.as_ref())
+                            == Some(&home)
+                    } else {
+                        p.roster.iter().any(|(_, r)| r.home.as_ref() == Some(&home))
+                            || (bound && git::worktree_toplevel(&home)?.canonicalize()? == home)
+                    };
+                    ensure!(valid, "unassigned AB_HOME");
+                }
+            } else {
+                ensure!(
+                    git::worktree_toplevel(&home)?.canonicalize()? == home,
+                    "invalid legacy AB_HOME"
+                );
+            }
+        }
+        if id.profile.is_some() && env::var_os("AB_BUILD").is_some() {
+            ensure!(!id.id.is_empty(), "missing Board for AB_BUILD");
+            let db = board::open_read_only(&id.db())?;
+            let path: String = db
+                .query_row(
+                    "SELECT worktree_path FROM builds WHERE slug=?1",
+                    [field("AB_BUILD")?],
+                    |r| r.get(0),
+                )
+                .context("unknown profile AB_BUILD")?;
+            let worktree = Path::new(&path);
+            ensure!(
+                worktree.is_absolute()
+                    && git::worktree_toplevel(worktree)?.canonicalize()?
+                        == worktree.canonicalize()?,
+                "invalid Build worktree"
+            );
+            let common = git::common_dir(worktree)?;
+            let (name, _) = id
+                .checkouts
+                .iter()
+                .find(|(_, c)| c.common_dir == common)
+                .context("unselected Build checkout")?;
+            ensure!(
+                selected.as_ref().is_none_or(|n| n == name),
+                "conflicting Build checkout"
+            );
+            selected = Some(name.clone());
+        }
+        if checkout && selected.is_none() {
+            ensure!(
+                id.checkouts.len() == 1,
+                "checkout is ambiguous or missing, select --repo NAME"
+            );
+            selected = id.checkouts.keys().next().cloned();
+        }
+        if let Some(name) = &selected {
+            ensure!(id.checkouts.contains_key(name), "unknown repository {name}")
+        }
+        self.selected = selected;
+        Ok(())
+    }
+    pub fn hook_child(&self, name: &str) -> Result<Child> {
+        let home = self.current().origins[&format!("hooks.{name}")]
+            .base
+            .canonicalize()?;
+        let repo = self
+            .identity
+            .checkouts
+            .iter()
+            .find(|(_, c)| c.main_root == home)
+            .map(|(n, _)| n.clone());
+        Ok(self.identity.child(home, repo))
+    }
+    pub fn open_existing(&self) -> Result<board::Board> {
+        board::Board::open_bound(&self.identity)
+    }
+}

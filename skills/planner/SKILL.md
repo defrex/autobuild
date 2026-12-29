@@ -32,6 +32,8 @@ When you do flag a blocking question, always include your recommended option, th
 
 ## Scratch Experiments with `ab`
 
+In an isolated scratch subshell first run `unset AB_BOARD_ID AB_BOARD_STATE AB_PROFILE AB_HOME AB_REPO AB_REPO_ROOT AB_HOOK AB_EVENT AB_RESTART_RECORD AB_RESTART_COUNT`. Keep the parent turn environment intact.
+
 For scratch experiments with `ab`, use an independent temp dir with `AB_REPO_ROOT` set to it (e.g. `cd "$(mktemp -d)" && git init -q && AB_REPO_ROOT="$PWD" ab init`).
 `ab` refuses when an inherited `AB_REPO_ROOT` doesn't match the current directory's repository, and `AB_REPO_ROOT="$PWD"` inside another repository's tree still refuses because Git discovers the outer repository.
 Use a directory outside it, or `git init` the scratch directory first.

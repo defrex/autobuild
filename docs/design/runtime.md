@@ -4,6 +4,16 @@ Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-c
 
 ## Instance dispatch and directory selection
 
+### Live Board admission
+
+Resolve profile selection before Git discovery. Managed children carry `AB_BOARD_ID`, absolute `AB_BOARD_STATE` and `AB_HOME`, plus `AB_PROFILE` for a profile. A checkout adds both `AB_REPO` and `AB_REPO_ROOT`. Validate the entire binding against the Board, physical paths and cwd before mutations. Preserve actor, role, turn and Build checks independently. Selected hooks start at the source base with actor credentials removed. Profile envelopes include `board_id`, `board_state`, nullable `repo` and nullable `repo_root`. Logs and cursors belong to the Board.
+
+Acquire exclusive nonblocking supervisor locks in physical path order on Board state and Git common directories, including prior state during handoff. Hold destination locks through drain. A separate ordered set of transfer locks excludes writers during changes of ownership. Ordinary writers hold shared transfer locks through their operations. On Unix these lock directory descriptors so a read-only plan leaves no lock files behind. A supervisor resuming an existing standalone Board without a transfer takes shared gates too. This preserves same-owner startup while a Git writer is suspended. The supervisor lifetime locks and SQLite lease still exclude competing supervisors. Recheck claims and leases under lock, commit Board identity, then atomically publish each checkout owner. A crash can leave a subset published. Retry the same setup and grant only the remaining foreign owners. Standalone writers before first supervision need no owner record. Never unlink stable locks. The SQLite lease, keeper and worker fencing still apply.
+
+Watch profile and source contents including local overrides. Retain the last good snapshot on errors. Reconcile binding changes with a stopped supervisor. Profile supervision activates only selected hooks and channels. It skips first-run setup, Director dispatch, schedules and adapters. Native and npm restart compare a private single-use record of the original Board and bindings before admission. Handoff flags are never replayed. Older wrappers require manual restart for profiles and transfers.
+
+### Instance model
+
 In the single-checkout runtime, pending messages across channels coalesce by instance. Each instance owns its own cursor, timers, holds, lease and native session. Reactive instances share their configured role’s hourly limit. Each chat has its own limit and receives notices in its DM. Runner selection uses the role, while `AB_ACTOR` identifies the addressee. For specialists, keep the Build-scoped display label and use `AB_TURN_ID` to identify the exact running job. A stale turn cannot report for a sibling or link its PR.
 
 1. Resolve the Board independently of cwd. Propagate its stable identity and state location to child commands. An inherited managed context cannot silently switch Boards on entering a checkout. Resolve repository-specific commands from an explicit or uniquely bound change. Keep legacy single-checkout discovery for standalone invocations. Expose Board, actor, role, home, assignment, setup paths and applicable repo/Build/change separately in launch context. Do not invent Git bindings for plain directories.

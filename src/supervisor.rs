@@ -50,6 +50,7 @@ pub mod health_check;
 pub mod lifecycle;
 mod mechanical_upgrade;
 pub mod orphan;
+pub mod ownership;
 pub mod reconcile;
 pub mod skill_upgrade_notice;
 
@@ -402,6 +403,9 @@ impl BoundedDedupSet {
 }
 
 pub struct Supervisor {
+    admission: Option<ownership::Admission>,
+    profile: Option<crate::context::RuntimeContext>,
+    db: PathBuf,
     pub repo_root: PathBuf,
     pub config: Config,
     /// The layout pinned for this session (docs/design/setup.md §1); `None` while the checkout
@@ -492,18 +496,49 @@ impl Supervisor {
     }
 
     pub fn with_log_sink(repo_root: PathBuf, config: Config, log_sink: SupervisorLogSink) -> Self {
+        let db = board_db_path(&repo_root);
+        let layout = resolve_layout(&repo_root).layout().ok();
+        Self::construct(repo_root, config, log_sink, db, layout)
+    }
+    pub fn for_profile(
+        ctx: crate::context::RuntimeContext,
+        admission: ownership::Admission,
+    ) -> Self {
+        let mut sup = Self::construct(
+            PathBuf::new(),
+            Config::default(),
+            SupervisorLogSink::Stderr,
+            ctx.identity.db(),
+            None,
+        );
+        sup.profile = Some(ctx);
+        sup.with_admission(admission)
+    }
+    pub fn with_admission(mut self, admission: ownership::Admission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+    fn construct(
+        repo_root: PathBuf,
+        config: Config,
+        log_sink: SupervisorLogSink,
+        db: PathBuf,
+        layout: Option<Layout>,
+    ) -> Self {
         let fenced = Arc::new(AtomicBool::new(false));
         let hooks = {
             let sink = log_sink.clone();
             crate::hooks::manager::HookManager::new(
                 repo_root.clone(),
-                board_db_path(&repo_root),
+                db.clone(),
                 Arc::clone(&fenced),
                 Arc::new(move |line| sink.log(line)),
             )
         };
-        let layout = resolve_layout(&repo_root).layout().ok();
         Self {
+            admission: None,
+            profile: None,
+            db,
             repo_root,
             config,
             layout,
@@ -1024,9 +1059,25 @@ impl Supervisor {
         if self.holder.is_some() {
             return Ok(());
         }
-        let db_path = board_db_path(&self.repo_root);
-        let mut board = Board::open_and_init(&db_path)?;
-        board.sync_instances(&self.config, &self.repo_root)?;
+        if self.admission.is_none() {
+            self.admission =
+                Some(crate::context::RuntimeContext::legacy(&self.repo_root)?.admit(&[])?);
+        }
+        let db_path = self.db.clone();
+        let identity = &self.admission.as_ref().unwrap().identity;
+        let mut board = Board::open_bound(identity)?;
+        if let Some(ctx) = &self.profile {
+            self.config.channels = ctx.current().channels.clone();
+            self.config.hooks = ctx.current().hooks.clone();
+            self.hooks.children = self
+                .config
+                .hooks
+                .keys()
+                .map(|n| Ok((n.clone(), ctx.hook_child(n)?)))
+                .collect::<Result<_>>()?;
+        } else {
+            board.sync_instances(&self.config, &self.repo_root)?;
+        }
         board.ensure_custom_channels(&self.config.channels)?;
         let ours = SupervisorHolder::current();
         match acquire_supervisor_lease(&mut board, &ours)? {
@@ -1061,7 +1112,9 @@ impl Supervisor {
         }
         let encoded = ours.encode();
         // Reconcile what a crashed predecessor left behind, before the first dispatch.
-        self.reconcile(&mut board, Some(&encoded), true)?;
+        if self.profile.is_none() {
+            self.reconcile(&mut board, Some(&encoded), true)?;
+        }
         let log_sink = self.log_sink.clone();
         self.keeper = Some(LeaseKeeper::spawn(
             db_path,
@@ -1071,60 +1124,61 @@ impl Supervisor {
             LEASE_RENEW_INTERVAL,
             move |line| log_sink.log(line),
         ));
-        // One synchronous finalizer pass after reconciliation, before the first dispatch. Its
-        // stop flag follows the shutdown signal (scoped watcher), so a hung adapter or Git
-        // child cannot hold up exit.
-        let stop = Arc::new(AtomicBool::new(false));
-        let pass_done = Arc::new(AtomicBool::new(false));
-        let watcher = {
-            let (stop, done, signal) = (
-                Arc::clone(&stop),
-                Arc::clone(&pass_done),
-                self.shutdown.clone(),
-            );
-            thread::spawn(move || {
-                while !done.load(Ordering::SeqCst) {
-                    if signal.wait_timeout(Duration::from_millis(50)) {
-                        stop.store(true, Ordering::SeqCst);
-                        return;
+        if self.profile.is_none() {
+            // One synchronous finalizer pass after reconciliation, before the first dispatch. Its
+            // stop flag follows the shutdown signal (scoped watcher), so a hung adapter or Git
+            // child cannot hold up exit.
+            let stop = Arc::new(AtomicBool::new(false));
+            let pass_done = Arc::new(AtomicBool::new(false));
+            let watcher = {
+                let (stop, done, signal) = (
+                    Arc::clone(&stop),
+                    Arc::clone(&pass_done),
+                    self.shutdown.clone(),
+                );
+                thread::spawn(move || {
+                    while !done.load(Ordering::SeqCst) {
+                        if signal.wait_timeout(Duration::from_millis(50)) {
+                            stop.store(true, Ordering::SeqCst);
+                            return;
+                        }
                     }
-                }
-            })
-        };
-        let log_sink = self.log_sink.clone();
-        if let Err(err) = finalizer::finalizer_pass(
-            &self.repo_root,
-            &self.config,
-            &encoded,
-            &self.workers,
-            &stop,
-            &move |line| log_sink.log(line),
-        ) {
-            self.log_sink
-                .log(format!("[ab up] startup finalizer pass failed: {err:#}"));
-        }
-
-        // Skill-upgrade detection (ADR 017 §4.1), after the finalizer pass so an upgrade build
-        // that just landed is not reported as pending. Never fatal. The pinned layout picks the
-        // tree and scope: shared posts the `#intake` notice, personal a local `#general` notice
-        // (#1667). An unresolved dual-primary conflict (no pinned layout) skips detection.
-        if let Some(layout) = self.layout.as_ref() {
-            let outcome = skill_upgrade_notice::notify_skill_upgrade_if_pending(
-                &mut board,
+                })
+            };
+            let log_sink = self.log_sink.clone();
+            if let Err(err) = finalizer::finalizer_pass(
+                &self.repo_root,
+                &self.config,
                 &encoded,
-                layout,
-                &crate::skills::SkillDistribution::embedded(),
-                env!("CARGO_PKG_VERSION"),
-                self.skill_home.as_deref(),
-                stop.clone(),
-            );
-            self.retry_upgrade = outcome.outcome.retry();
-            if let Some(line) = outcome.log_line() {
-                self.log_sink.log(line);
+                &self.workers,
+                &stop,
+                &move |line| log_sink.log(line),
+            ) {
+                self.log_sink
+                    .log(format!("[ab up] startup finalizer pass failed: {err:#}"));
             }
+            // Skill-upgrade detection (ADR 017 §4.1), after the finalizer pass so an upgrade build
+            // that just landed is not reported as pending. Never fatal. The pinned layout picks the
+            // tree and scope: shared posts the `#intake` notice, personal a local `#general` notice
+            // (#1667). An unresolved dual-primary conflict (no pinned layout) skips detection.
+            if let Some(layout) = self.layout.as_ref() {
+                let outcome = skill_upgrade_notice::notify_skill_upgrade_if_pending(
+                    &mut board,
+                    &encoded,
+                    layout,
+                    &crate::skills::SkillDistribution::embedded(),
+                    env!("CARGO_PKG_VERSION"),
+                    self.skill_home.as_deref(),
+                    stop.clone(),
+                );
+                self.retry_upgrade = outcome.outcome.retry();
+                if let Some(line) = outcome.log_line() {
+                    self.log_sink.log(line);
+                }
+            }
+            pass_done.store(true, Ordering::SeqCst);
+            let _ = watcher.join();
         }
-        pass_done.store(true, Ordering::SeqCst);
-        let _ = watcher.join();
         // Durable restart (ADR 021 §4): record our version and drop requests aimed at an
         // earlier incarnation. Never fatal.
         let rt = crate::board::restart::SupervisorRuntime::new(
@@ -1165,7 +1219,7 @@ impl Supervisor {
         self.probe = Some(crate::restart::probe::VersionProbeWorker::spawn(
             crate::restart::probe::ProbeWorkerParams {
                 cmd,
-                db_path: board_db_path(&self.repo_root),
+                db_path: self.db.clone(),
                 holder,
                 running,
                 recorded: self.runtime_recorded.then_some(None),
@@ -1299,7 +1353,9 @@ impl Supervisor {
         mut wait: F,
     ) -> Result<()> {
         self.startup()?;
-        self.start_finalizer();
+        if self.profile.is_none() {
+            self.start_finalizer();
+        }
         self.start_probe();
         if !self.ready {
             self.ready = true;
@@ -1418,7 +1474,7 @@ impl Supervisor {
                 .log("[ab up] drain deadline passed before releasing the supervisor lease");
             return false;
         };
-        let res = Board::open(&board_db_path(&self.repo_root)).and_then(|mut b| {
+        let res = Board::open(&self.db).and_then(|mut b| {
             b.conn().busy_timeout(left)?;
             b.release_supervisor_and_restart_rows(holder)
         });
@@ -1506,6 +1562,32 @@ impl Supervisor {
     ///
     /// Returns the number of worker threads launched during this tick.
     pub fn tick_once(&mut self) -> Result<usize> {
+        if let Some(ctx) = &mut self.profile {
+            let mut board = ctx.open_existing()?;
+            match ctx.reload() {
+                Err(e) => self
+                    .log_sink
+                    .log(format!("[ab up] keeping previous profile: {e:#}")),
+                Ok(true) => {
+                    let p = ctx.current();
+                    board.ensure_custom_channels(&p.channels)?;
+                    self.hooks.children = p
+                        .hooks
+                        .keys()
+                        .map(|n| Ok((n.clone(), ctx.hook_child(n)?)))
+                        .collect::<Result<_>>()?;
+                    self.config.hooks = p.hooks.clone();
+                    self.config.channels = p.channels.clone();
+                }
+                Ok(false) => {}
+            }
+            self.hooks
+                .sync(&self.config, self.holder.as_deref(), self.is_fenced());
+            if let Some(holder) = self.holder.clone() {
+                self.restart_step(&mut board, &holder);
+            }
+            return Ok(0);
+        }
         if matches!(
             self.reload_config_if_changed(),
             ConfigReloadOutcome::Reloaded
@@ -1528,6 +1610,17 @@ impl Supervisor {
         self.sync_ticket_watch();
         self.sync_forge_watch();
         self.sync_upgrades();
+        if let Some(admission) = &self.admission
+            && admission.identity.checkouts.contains_key("default")
+        {
+            for name in self.config.hooks.keys() {
+                self.hooks.children.entry(name.clone()).or_insert_with(|| {
+                    admission
+                        .identity
+                        .child(self.repo_root.clone(), Some("default".into()))
+                });
+            }
+        }
         // Command hooks: in-memory transitions only (no DB I/O, no blocking joins).
         self.hooks
             .sync(&self.config, self.holder.as_deref(), self.is_fenced());

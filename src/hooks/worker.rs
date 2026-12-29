@@ -45,6 +45,7 @@ pub struct WorkerExit {
 /// Everything a worker thread needs.
 #[derive(Clone)]
 pub struct WorkerParams {
+    pub child: Option<crate::context::Child>,
     pub name: String,
     pub cfg: HookConfig,
     pub repo_root: PathBuf,
@@ -350,9 +351,15 @@ impl Worker {
                     continue;
                 }
                 let env = envelope(ev, event, &self.repo_root_text);
-                let line = envelope_line(&env);
+                let line = match &self.p.child {
+                    Some(child) if child.profile.is_some() => {
+                        super::events::profile_line(&env, child)
+                    }
+                    _ => envelope_line(&env),
+                };
                 let command = self.p.cfg.command.clone().unwrap_or_default();
                 let spec = HookCommandSpec {
+                    child: self.p.child.as_ref(),
                     hook: &name,
                     command: &command,
                     repo_root: &self.p.repo_root,
@@ -457,7 +464,10 @@ impl Worker {
 /// The worker thread body.
 pub fn run_worker(p: WorkerParams) -> WorkerExit {
     let filter = EventFilter::new(p.cfg.events.as_deref());
-    let log_path = hook_log_path(&p.repo_root, &p.name);
+    let log_path = p.child.as_ref().map_or_else(
+        || hook_log_path(&p.repo_root, &p.name),
+        |c| c.state.join("hooks").join(format!("{}.log", p.name)),
+    );
     let repo_root_text = p.repo_root.display().to_string();
     let db_backoff = Backoff::new(p.timing.db_backoff_min, p.timing.db_backoff_max);
     Worker {

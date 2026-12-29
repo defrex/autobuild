@@ -42,6 +42,9 @@ const BUILD_SHOW_RECENT_TURNS: i64 = 20;
 /// Both the `ab` CLI and any future MCP server facade delegate to `Service`.
 pub struct Service {
     turn_id: Option<String>,
+    // Environment-derived entry points hold shared transfer gates through effects.
+    _ownership: Option<crate::supervisor::ownership::Gates>,
+    identity: Option<crate::context::Identity>,
     pub repo_root: PathBuf,
     pub config: Config,
     /// The personal or shared layout `config` was loaded from (docs/design/setup.md §1).
@@ -738,30 +741,44 @@ pub enum PrLinkArg {
     Clear,
 }
 
+pub fn message_caller(as_flag: Option<&str>) -> Result<String> {
+    resolve_msg_post_actor(as_flag, &env_nonempty)
+}
+pub fn caller() -> Result<String> {
+    resolve_actor(
+        env_nonempty("AB_ACTOR").as_deref(),
+        env_nonempty("AB_TURN_ID").as_deref(),
+        env_nonempty("AB_ROLE").as_deref(),
+    )
+}
 impl Service {
     pub fn from_env(cwd: &Path) -> Result<Self> {
-        Self::from_env_with_actor(cwd, || {
-            resolve_actor(
-                env_nonempty("AB_ACTOR").as_deref(),
-                env_nonempty("AB_TURN_ID").as_deref(),
-                env_nonempty("AB_ROLE").as_deref(),
-            )
-        })
+        Self::from_env_with_actor(cwd, caller)
     }
 
     /// Like [`Self::from_env`], but resolves the author with `ab msg post`'s `--as` flag and
     /// external agent harness auto-detection ([`resolve_msg_post_actor`], ADR 018 §2).
     pub fn from_env_for_msg_post(cwd: &Path, as_flag: Option<&str>) -> Result<Self> {
-        Self::from_env_with_actor(cwd, || resolve_msg_post_actor(as_flag, &env_nonempty))
+        Self::from_env_with_actor(cwd, || message_caller(as_flag))
     }
 
     fn from_env_with_actor(cwd: &Path, resolve: impl FnOnce() -> Result<String>) -> Result<Self> {
         let repo_root = git::resolve_main_repo_root(cwd)?;
         let actor = resolve()?;
+        let mut context = crate::context::RuntimeContext::legacy(&repo_root)?;
+        if crate::context::managed() {
+            anyhow::ensure!(
+                crate::context::profile_selector(None)?.is_none(),
+                "profile context requires profile commands"
+            );
+            context.validate(cwd, None, false)?;
+        }
         let build_context = env_nonempty("AB_BUILD");
         let layout = resolve_layout(&repo_root).layout()?;
         let config = layout.load()?;
         Ok(Self {
+            _ownership: Some(context.writer()?),
+            identity: (!context.identity.id.is_empty()).then_some(context.identity),
             repo_root,
             config,
             layout,
@@ -781,6 +798,8 @@ impl Service {
         let layout = resolve_layout(&repo_root).layout()?;
         let config = layout.load()?;
         Ok(Self {
+            _ownership: None,
+            identity: None,
             repo_root,
             config,
             layout,
@@ -879,7 +898,15 @@ impl Service {
     }
 
     pub fn open_board(&self) -> Result<Board> {
-        let mut board = Board::open_and_init(&board_db_path(&self.repo_root))?;
+        let mut board = match &self.identity {
+            Some(identity) => {
+                let mut board = Board::open_bound(identity)?;
+                board.migrate()?;
+                board.seed_default_channels()?;
+                board
+            }
+            None => Board::open_and_init(&board_db_path(&self.repo_root))?,
+        };
         board.sync_instances(&self.config, &self.repo_root)?;
         board.ensure_custom_channels(&self.config.channels)?;
         Ok(board)
@@ -1174,9 +1201,17 @@ impl Service {
         cancel: bool,
         reason: Option<&str>,
     ) -> Result<RestartResponse> {
-        use crate::board::restart::RestartMode;
         self.require_capability("restart", "restart the supervisor", false)?;
-        let mut board = self.open_board()?;
+        Self::restart_board(&mut self.open_board()?, &self.actor, now, cancel, reason)
+    }
+    pub fn restart_board(
+        board: &mut Board,
+        actor: &str,
+        now: bool,
+        cancel: bool,
+        reason: Option<&str>,
+    ) -> Result<RestartResponse> {
+        use crate::board::restart::RestartMode;
         let supervisor_runtime = board.live_restart_rows()?.supervisor_runtime;
         if cancel {
             let removed = board.cancel_restart_request()?;
@@ -1201,7 +1236,7 @@ impl Service {
             .map(str::trim)
             .filter(|r| !r.is_empty())
             .unwrap_or(DEFAULT_RESTART_REASON);
-        let Some((request, previous)) = board.request_restart(mode, &self.actor, reason)? else {
+        let Some((request, previous)) = board.request_restart(mode, actor, reason)? else {
             bail!("no `ab up` supervisor is running (nothing to restart)");
         };
         Ok(RestartResponse {
@@ -1225,10 +1260,33 @@ impl Service {
         for_wait: bool,
         ack: bool,
     ) -> Result<String> {
+        let target = Self::board_target(&self.actor, explicit, for_wait, ack)?;
+        if target != "user" && !crate::board::is_external_agent_actor(&target) {
+            let board = self.open_board()?;
+            if let Some(i) = board.instance(&target)? {
+                anyhow::ensure!(
+                    !for_wait && !ack || i.lifecycle != "retired",
+                    "retired instance {target}"
+                );
+                return Ok(i.id);
+            }
+            anyhow::ensure!(
+                !target.contains(':') && self.config.custom_role(&target).is_some(),
+                "unknown instance {target}"
+            );
+        }
+        Ok(target)
+    }
+    fn board_target(
+        actor: &str,
+        explicit: Option<&str>,
+        for_wait: bool,
+        ack: bool,
+    ) -> Result<String> {
         let normalize = |raw: &str| -> Result<String> {
             Ok(crate::board::normalize_external_actor(raw)?.unwrap_or_else(|| raw.to_string()))
         };
-        let caller = normalize(&self.actor)?;
+        let caller = normalize(actor)?;
         let target = match explicit {
             Some(raw) => normalize(raw)?,
             None => caller.clone(),
@@ -1253,20 +1311,6 @@ impl Service {
             bail!(
                 "permission denied: only `{target}` or `user` may acknowledge `{target}`'s wakes \
                  (you are `{caller}`)"
-            );
-        }
-        if target != "user" && !crate::board::is_external_agent_actor(&target) {
-            let board = self.open_board()?;
-            if let Some(i) = board.instance(&target)? {
-                anyhow::ensure!(
-                    !for_wait && !ack || i.lifecycle != "retired",
-                    "retired instance {target}"
-                );
-                return Ok(i.id);
-            }
-            anyhow::ensure!(
-                !target.contains(':') && self.config.custom_role(&target).is_some(),
-                "unknown instance {target}"
             );
         }
         Ok(target)
@@ -1321,7 +1365,33 @@ impl Service {
         } else {
             REPO_CHANNELS.to_vec()
         };
-        let covered = responder_channels.as_slice();
+        Self::channel_inbox(board, target, &responder_channels)
+    }
+    pub fn profile_inbox(
+        board: &mut Board,
+        caller: &str,
+        actor: Option<&str>,
+        ack: bool,
+        channels: &[&str],
+        emit: &mut dyn FnMut(&InboxResponse) -> Result<()>,
+    ) -> Result<()> {
+        let target = Self::board_target(caller, actor, false, ack)?;
+        let (inbox, plan) = if crate::board::is_external_agent_actor(&target) {
+            Self::external_inbox(board, &target)?
+        } else {
+            Self::channel_inbox(board, &target, channels)?
+        };
+        emit(&inbox)?;
+        if ack {
+            Self::commit_ack(board, &target, &plan)?
+        }
+        Ok(())
+    }
+    fn channel_inbox(
+        board: &Board,
+        target: &str,
+        covered: &[&str],
+    ) -> Result<(InboxResponse, AckPlan)> {
         let mut unread = Vec::new();
         let mut cursors = Vec::new();
         for &ch in covered {

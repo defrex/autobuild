@@ -23,14 +23,14 @@ fn build_verify_command(
     worktree_dir: &Path,
 ) -> Command {
     let mut command = Command::new("sh");
+    crate::context::legacy_child(&mut command, repo_root, worktree_dir);
     command
         .arg("-lc")
         .arg(cmd)
         .current_dir(worktree_dir)
         .env("AB_BUILD", &build.slug)
         .env("AB_BUILD_BRANCH", &build.branch)
-        .env("AB_TARGET_BRANCH", &build.target_branch)
-        .env("AB_REPO_ROOT", repo_root);
+        .env("AB_TARGET_BRANCH", &build.target_branch);
     command
 }
 

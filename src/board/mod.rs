@@ -15,6 +15,7 @@ pub mod restart;
 pub mod role_circuit_breakers;
 pub mod schedules;
 pub mod settings;
+pub(crate) use settings::read_identity;
 pub mod skill_upgrade;
 
 use std::collections::HashSet;
@@ -515,6 +516,29 @@ impl Board {
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open board db at {}", db_path.display()))?;
+        Self::configure_connection(db_path, conn, opts)
+    }
+
+    /// A live Board must already exist and match the selected setup before
+    /// changing journal mode, migrating or seeding any channel.
+    pub(crate) fn open_bound(identity: &crate::context::Identity) -> Result<Self> {
+        let db = identity.db();
+        let conn = Connection::open_with_flags(
+            &db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        anyhow::ensure!(
+            read_identity(&conn)?.as_ref() == Some(identity),
+            "Board identity changed at open"
+        );
+        Self::configure_connection(&db, conn, &OpenOptions::default())
+    }
+
+    fn configure_connection(
+        db_path: &Path,
+        conn: Connection,
+        opts: &OpenOptions<'_>,
+    ) -> Result<Self> {
         opts.observe(OpenStep::Opened);
         instances::register(&conn)?;
         if opts.no_checkpoint_on_close {
@@ -1295,8 +1319,11 @@ impl Attachment {
     /// file; an unresolvable or escaping reference is shown raw as `image:<ref> (unresolved)`.
     /// Other kinds render as `<kind>:<reference>`.
     pub fn prompt_label(&self, repo_root: &Path) -> String {
+        self.label_in_state(&crate::config::state_dir(repo_root))
+    }
+    pub fn label_in_state(&self, state: &Path) -> String {
         if self.kind == "image" {
-            match resolve_artifact_ref(repo_root, &self.reference) {
+            match resolve_state_artifact(state, &self.reference) {
                 Ok(p) => format!("image: {}", p.display()),
                 Err(_) => format!("image:{} (unresolved)", self.reference),
             }
@@ -1319,6 +1346,14 @@ pub fn format_attachments_inline(attachments: &[Attachment], repo_root: &Path) -
 /// canonical `artifacts` dir must sit inside the canonical repo, and the existing canonical
 /// target must sit inside canonical `artifacts`.
 pub fn resolve_artifact_ref(repo_root: &Path, rel: &str) -> Result<PathBuf> {
+    let state = crate::config::state_dir(repo_root).canonicalize()?;
+    anyhow::ensure!(
+        state.starts_with(repo_root.canonicalize()?),
+        ".autobuild escapes repository root"
+    );
+    resolve_state_artifact(&state, rel)
+}
+fn resolve_state_artifact(repo_root: &Path, rel: &str) -> Result<PathBuf> {
     if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.starts_with('/') {
         bail!("artifact reference must be a safe relative path");
     }
@@ -1330,7 +1365,7 @@ pub fn resolve_artifact_ref(repo_root: &Path, rel: &str) -> Result<PathBuf> {
         bail!("artifact reference contains forbidden components");
     }
     let canon_repo = fs::canonicalize(repo_root).context("failed to canonicalize repo root")?;
-    let canon_artifacts = fs::canonicalize(canon_repo.join(".autobuild").join("artifacts"))
+    let canon_artifacts = fs::canonicalize(canon_repo.join("artifacts"))
         .context("failed to resolve .autobuild/artifacts")?;
     if !canon_artifacts.starts_with(&canon_repo) {
         bail!(".autobuild/artifacts escapes repository root");

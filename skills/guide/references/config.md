@@ -561,3 +561,7 @@ Runner, model, arguments and home inherit independently. A skill grants no permi
 Use `profile_version = 1`, `state_dir` and optional `[checkouts]`, `[inline]` and `[imports.<id>]`. Paths start beside the profile. Inline and standalone team files require `role_version = 1`. Standalone files resolve homes and skills beside themselves. Each import selects one team `file` or existing `checkout`. Map original names to local names in `repos`, `trackers`, `roles`, `channels`, `schedules` and `hooks`. Include dependencies explicitly. Checkout repo and tracker keys are both `default`. Keep that repo on its own checkout.
 
 Team repos can specify `base_branch`, `commands`, `verify`, `forge` and optional `tracker`. Trackers use the tickets schema. Inline enabled entries participate automatically. Inspect `origins` in [the profile recipe](cookbook.md#preview-shop-and-private-docs-together) for primary, default, local or runtime provenance. Existing primary and local files stay in place.
+
+## Activating a profile
+
+Use `ab up --profile PATH` to create `board.db` directly under `state_dir`. Selected channels and hooks participate. Leave agent dispatch, schedules and adapter operations to standalone installations during rollout. Stop before changing checkout, home or source bindings.

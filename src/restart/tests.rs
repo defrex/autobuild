@@ -225,3 +225,21 @@ fn npm_wrapper_embeds_the_resolver_verbatim() {
         assert!(wrapper.contains(var), "ab.js never sets {var}");
     }
 }
+
+#[test]
+fn restart_removes_every_grant_only() {
+    let args = [
+        "up",
+        "--handoff-from",
+        "/one",
+        "--profile",
+        "a",
+        "--handoff-from=/two",
+        "--no-tui",
+    ]
+    .map(std::ffi::OsString::from);
+    assert_eq!(
+        super::restart_args(&args),
+        ["up", "--profile", "a", "--no-tui"]
+    );
+}

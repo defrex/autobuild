@@ -82,6 +82,7 @@ impl Harness {
         let stop = StopToken::new();
         let logs = Arc::clone(&self.logs);
         let p = WorkerParams {
+            child: None,
             name: name.to_string(),
             cfg,
             repo_root: self.root().to_path_buf(),
@@ -734,6 +735,7 @@ fn shutdown_during_open_finishes_promptly_without_delivering() {
         .unwrap();
     let stop = StopToken::new();
     let p = WorkerParams {
+        child: None,
         name: "h".into(),
         cfg: hook("echo x >> spawns", Some(&["*"])),
         repo_root: hx.root().to_path_buf(),

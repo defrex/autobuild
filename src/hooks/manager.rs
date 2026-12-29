@@ -28,6 +28,7 @@ use super::{Backoff, Clock, HookLog, HookTiming, StopToken, SystemClock};
 /// What a spawner needs to start one worker.
 #[derive(Clone)]
 pub struct SpawnRequest {
+    pub child: Option<crate::context::Child>,
     pub name: String,
     pub cfg: HookConfig,
     pub holder: String,
@@ -54,6 +55,7 @@ impl WorkerSpawner for ThreadSpawner {
         let params = WorkerParams {
             name: req.name.clone(),
             cfg: req.cfg,
+            child: req.child,
             repo_root: self.repo_root.clone(),
             db_path: self.db_path.clone(),
             holder: req.holder,
@@ -76,6 +78,7 @@ struct WorkerHandle {
 
 enum Slot {
     Running {
+        child: Option<Box<crate::context::Child>>,
         cfg: HookConfig,
         worker: WorkerHandle,
         /// The restart delay that preceded this worker (doubles on the next failure).
@@ -124,6 +127,7 @@ struct HousekeeperHandle {
 
 /// The supervisor's hook lifecycle owner.
 pub struct HookManager {
+    pub(crate) children: BTreeMap<String, crate::context::Child>,
     db_path: PathBuf,
     log: HookLog,
     timing: HookTiming,
@@ -190,6 +194,7 @@ impl HookManager {
             log,
             clock,
             spawner,
+            children: BTreeMap::new(),
             slots: BTreeMap::new(),
             desired: BTreeMap::new(),
             housekeeper: None,
@@ -478,7 +483,9 @@ impl HookManager {
             return;
         };
         let stop = StopToken::new();
+        let child = self.children.get(name).cloned();
         let req = SpawnRequest {
+            child: child.clone(),
             name: name.to_string(),
             cfg: cfg.clone(),
             holder,
@@ -489,6 +496,7 @@ impl HookManager {
                 self.slots.insert(
                     name.to_string(),
                     Slot::Running {
+                        child: child.map(Box::new),
                         cfg,
                         worker: WorkerHandle { handle, stop },
                         backoff,
@@ -539,11 +547,12 @@ impl HookManager {
         };
         match slot {
             Slot::Running {
+                child,
                 cfg,
                 worker,
                 backoff,
             } => {
-                if desired.as_ref() != Some(&cfg) {
+                if desired.as_ref() != Some(&cfg) || child.as_deref() != self.children.get(name) {
                     // 1b / 2. Changed or no longer desired: stop, and decide at quiescence.
                     worker.stop.request_stop(None);
                     self.slots
@@ -571,6 +580,7 @@ impl HookManager {
                     self.slots.insert(
                         name.to_string(),
                         Slot::Running {
+                            child,
                             cfg,
                             worker,
                             backoff,

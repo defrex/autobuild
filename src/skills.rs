@@ -3108,6 +3108,7 @@ mod tests {
         "toml",
         "toml-roster",
         "toml-profile",
+        "toml-live",
         "toml-local",
         "toml-1x",
         "sh",
@@ -3166,6 +3167,10 @@ mod tests {
     /// tests/doctor_profile.rs exercises all four blocks together through the binary.
     #[test]
     fn guide_profile_examples_are_covered_by_the_cookbook_fixture() {
+        let live = guide_blocks("toml-live");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].0, "ab-guide/references/cookbook.md");
+        toml::from_str::<toml::Table>(&live[0].1).unwrap();
         let blocks = guide_blocks("toml-profile");
         assert_eq!(blocks.len(), 4);
         for (rel, body) in blocks {

@@ -1,7 +1,6 @@
 //! `board_settings`: install-level key/value preferences (docs/design/board.md §2).
 //!
-//! The only key today is [`DISPLAY_TIMEZONE_KEY`]. A `detected` value is seeded on boot and never
-//! overwrites; a `set` value records the actor who chose it.
+//! The display timezone records its source. Board identity is bound during admission.
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -124,6 +123,42 @@ impl Board {
             set_by: row.set_by,
             updated_at: Some(row.updated_at),
         })
+    }
+}
+
+pub(crate) fn read_identity(conn: &Connection) -> Result<Option<crate::context::Identity>> {
+    if !settings_table_exists(conn)? {
+        return Ok(None);
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM board_settings WHERE key='board_identity'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.map(|s| serde_json::from_str(&s)).transpose()?)
+}
+impl Board {
+    pub(crate) fn bind(
+        &self,
+        old: Option<&crate::context::Identity>,
+        next: &crate::context::Identity,
+    ) -> Result<()> {
+        let tx = self.conn().unchecked_transaction()?;
+        anyhow::ensure!(
+            read_identity(&tx)?.as_ref() == old,
+            "Board identity changed during startup"
+        );
+        if old != Some(next) {
+            tx.execute(
+                "INSERT OR REPLACE INTO board_settings (key,value,source,updated_at)
+                 VALUES ('board_identity',?1,'detected',?2)",
+                params![serde_json::to_string(next)?, now_rfc3339()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 

@@ -421,3 +421,36 @@ kind = "reactive"
 home = "admin"
 prompt = "Help maintain this machine."
 ```
+
+## Run a Board outside Git
+
+In a private directory containing two main Git checkouts `api/` and `web/` and a plain directory `admin/`, save this file as `profile.toml`. Use fresh checkouts for this example.
+
+```toml-live
+profile_version = 1
+state_dir = "state"
+[checkouts]
+api = "api"
+web = "web"
+[inline]
+role_version = 1
+[inline.repos.api]
+base_branch = "main"
+[inline.repos.web]
+base_branch = "main"
+[inline.roles.helper]
+kind = "reactive"
+home = "admin"
+prompt = "Help maintain this machine."
+```
+
+Run `ab up --profile profile.toml --no-tui`. In a second terminal in the same directory, run these commands.
+
+```sh
+ab --profile profile.toml status --json
+ab --profile profile.toml status --repo api
+ab --profile profile.toml msg post general hello
+ab --profile profile.toml msg read general
+```
+
+Expect one Board ID, the API checkout and a message containing `hello`. Use `ab --profile profile.toml restart` to restart the supervisor. Stop it with Ctrl-C. For an existing Board, first finish its work and stop it cleanly. Review the reported owner, then add `--handoff-from /absolute/prior/state` to the new supervisor command for each prior Board you intend to replace. To return API to standalone use, stop this Board and run `ab up --handoff-from /absolute/path/to/state` from API. Each Board keeps its own history.

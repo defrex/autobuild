@@ -4,6 +4,8 @@ Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-c
 
 ## Multi-directory presentation
 
+The initial live profile interface is headless. Use global `--profile PATH` with `up`, `status [--all]`, `msg post`, `msg read`, `inbox` or `restart`. Explicit `doctor --profile PATH` always previews offline. Profile status reports Board ID, state, selected repo names, activity, hooks and restart state even with zero repos. `status --checkout` inspects a bound or sole checkout. `status --repo NAME` selects one explicitly. Report its name, main root, HEAD (null on an unborn branch) and configured base. Refuse ambiguous or contradictory selection. Profile UI, Build, ticket, spawn, verify and merge operations remain unavailable until their targets and authority are supported.
+
 Use an existing qualified address for `ab inbox --actor`, `ab wait --for`, `ab timer set --target`, `ab dm open` and `ab build reconcile --role`. A bare reactive role selects its default. Only the assigned responder receives a channel backlog. Acknowledging a wait advances the same captured cursors as acknowledging an inbox. Unknown or retired managed assignments reject delivery atomically. A reference to a known finished Build Lead remains inert in post-mortem prose. DM bodies never route mentions.
 
 Keep one ticket row and one channel across all its changes. Show source when ambiguous, responsible Project Lead, Build Lead and aggregate progress. Drill into named changes for repository, branch, target, worktree, head, verification and PR/landing state. Distinguish planning with no changes from failed verification. Show partial success explicitly, for example “API landed, web verification failed”. Never display a single successful change as overall completion.

@@ -358,3 +358,7 @@ configured responder channels; `enabled` determines whether it is active.
 ## Offline profile check
 
 Run `ab doctor --profile PATH [--json]` anywhere. Success exits 0 and shows candidate paths, policy summaries, active names and field origins. Failure exits 1 with a diagnostic. Check the reported source and key, repair paths or select unique aliases and retry. This command neither launches agents nor checks adapter health. See the [tested example](cookbook.md#preview-shop-and-private-docs-together).
+
+## Live profile commands
+
+Use global `--profile PATH` with `up [--no-tui]`, `status [--all]`, `msg post`, `msg read`, `inbox` and `restart`. Inspection with `status --checkout` requires a unique binding. Use `status --repo NAME` to select explicitly. A user can repeat `up --handoff-from STATE_DIR` for stopped owners. See the [live recipe](cookbook.md#run-a-board-outside-git).

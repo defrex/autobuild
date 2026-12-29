@@ -389,17 +389,8 @@ pub fn personal_exclusion_status(root: &Path) -> Result<PersonalExclusion> {
     })
 }
 
-/// Establishes and verifies Git exclusion before any personal write (setup §2). Every step but
-/// the exclude append is read-only; a refusal leaves the checkout untouched (the exclude line, which
-/// never shows in `git status`, may remain). Returns the exclude patterns added.
-fn personal_preflight(root: &Path) -> Result<Vec<String>, InitRefusal> {
-    // a. Git work tree.
-    if !git::is_inside_work_tree(root) {
-        return Err(InitRefusal::NotAWorkTree {
-            root: root.to_path_buf(),
-        });
-    }
-    // b. Destinations are absent or the right kind of entry, never links.
+/// Validate path types before Board admission can access the state directory.
+pub fn check_destinations(root: &Path) -> Result<(), InitRefusal> {
     for (rel, is_dir) in PERSONAL_WRITE_PATHS {
         let probed = if *is_dir {
             crate::skill_fs::probe_dir(root, rel).map(|_| ())
@@ -414,7 +405,11 @@ fn personal_preflight(root: &Path) -> Result<Vec<String>, InitRefusal> {
             });
         }
     }
-    // c. Nothing a personal init writes is tracked.
+    Ok(())
+}
+
+/// Check Git tracking before opening a file that may be a tracked fixture.
+pub fn check_untracked(root: &Path) -> Result<(), InitRefusal> {
     let tracked = git::tracked_paths(root, PERSONAL_TRACKED_DESTINATIONS).map_err(|err| {
         InitRefusal::GitCheckFailed {
             err: format!("{err:#}"),
@@ -423,6 +418,23 @@ fn personal_preflight(root: &Path) -> Result<Vec<String>, InitRefusal> {
     if !tracked.is_empty() {
         return Err(InitRefusal::TrackedDestination { paths: tracked });
     }
+    Ok(())
+}
+
+/// Establishes and verifies Git exclusion before any personal write (setup §2). Every step but
+/// the exclude append is read-only; a refusal leaves the checkout untouched (the exclude line, which
+/// never shows in `git status`, may remain). Returns the exclude patterns added.
+fn personal_preflight(root: &Path) -> Result<Vec<String>, InitRefusal> {
+    // a. Git work tree.
+    if !git::is_inside_work_tree(root) {
+        return Err(InitRefusal::NotAWorkTree {
+            root: root.to_path_buf(),
+        });
+    }
+    // b. Destinations are absent or the right kind of entry, never links.
+    check_destinations(root)?;
+    // c. Nothing a personal init writes is tracked.
+    check_untracked(root)?;
     // d. The only write: the local exclude, unless Git already ignores `.autobuild/`.
     let mut added = Vec::new();
     if git::is_ignored(root, ".autobuild/") != Some(true) {
@@ -922,6 +934,7 @@ pub fn launch_setup_agent(
     for var in SETUP_REMOVED_ENV
         .iter()
         .chain(crate::restart::LAUNCH_ENV_VARS)
+        .chain(crate::context::MANAGED)
     {
         cmd.env_remove(var);
     }

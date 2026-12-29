@@ -24,6 +24,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Variables removed from every child's environment.
 pub fn scrubbed_env() -> Vec<&'static str> {
     let mut v = LAUNCH_ENV_VARS.to_vec();
+    v.extend_from_slice(crate::context::MANAGED);
     v.push("AB_REPO_ROOT");
     v
 }

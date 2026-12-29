@@ -12,7 +12,7 @@ mod tests;
 #[serde(transparent)]
 pub struct RosterDocument(pub Table);
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
     ProjectLead,

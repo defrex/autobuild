@@ -2,7 +2,7 @@ use super::*;
 
 // Resolve existing components physically, including symlinks before "..".
 // Missing suffixes are allowed. A dangling link is not a missing component.
-pub(super) fn destination(path: &Path) -> Result<PathBuf> {
+pub fn destination(path: &Path) -> Result<PathBuf> {
     use std::path::Component;
     let mut result = PathBuf::new();
     for component in path.components() {
@@ -29,7 +29,7 @@ pub(super) fn destination(path: &Path) -> Result<PathBuf> {
     Ok(result)
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 enum Target {
     State(PathBuf),
     Source(PathBuf, Option<LayoutKind>),
@@ -41,7 +41,7 @@ enum Target {
     Hook,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 struct Pin {
     owner: String,
     file: PathBuf,
@@ -51,7 +51,7 @@ struct Pin {
 
 /// Capture when work becomes live. Keep the same pins until handoff, even
 /// on subsequent loads. A captured set protects all selected bindings.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize)]
 pub struct LiveBindings(Map<Pin>);
 
 impl LiveBindings {
@@ -191,9 +191,33 @@ impl ProfileSnapshot {
         &self.current
     }
     pub fn reload(&mut self, runtime: &ScopedOverrides, live: &LiveBindings) -> Result<()> {
+        *self = self.stage_reload(runtime, live)?;
+        Ok(())
+    }
+    pub(crate) fn stage_reload(
+        &self,
+        runtime: &ScopedOverrides,
+        live: &LiveBindings,
+    ) -> Result<Self> {
         let candidate = Self::load(&self.path, runtime, live)?;
         self.current.pins.check(&candidate.current.pins, false)?;
-        *self = candidate;
-        Ok(())
+        Ok(candidate)
+    }
+}
+
+impl LiveBindings {
+    pub(crate) fn watch_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for pin in self.0.values() {
+            paths.push(pin.file.clone());
+            if let Target::Source(root, _) = &pin.target {
+                paths.push(root.join(".autobuild/local.toml"));
+                paths.push(root.join("autobuild.toml"));
+                paths.push(root.join(".autobuild/autobuild.toml"));
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        paths
     }
 }

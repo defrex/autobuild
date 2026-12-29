@@ -70,6 +70,12 @@ pub fn removed_1x_command_hint<S: AsRef<str>>(args: &[S]) -> Option<String> {
     about = "Autobuild 2.0 — agent-led software development over a durable local message board"
 )]
 pub struct Cli {
+    /// Select a personal Board. With doctor, preview the profile offline.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub profile: Option<PathBuf>,
+    /// Inspect this selected checkout with status.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub repo: Option<String>,
     /// Emit machine-readable JSON output
     #[arg(long, global = true)]
     pub json: bool,
@@ -104,14 +110,13 @@ pub enum Commands {
     },
 
     /// Read-only health report: config, skills, runners, ticket/forge adapters, Git (ADR 022)
-    Doctor {
-        /// Preview a personal profile offline, without selecting a live Board.
-        #[arg(long, value_name = "PATH")]
-        profile: Option<PathBuf>,
-    },
+    Doctor,
 
     /// Start the local reactive supervisor daemon (with foreground TUI by default)
     Up {
+        /// Take ownership from this stopped Board state directory (repeat per Board).
+        #[arg(long, value_name = "STATE_DIR")]
+        handoff_from: Vec<PathBuf>,
         #[cfg(feature = "desktop-launcher")]
         /// Desktop TUI: choose a folder, attach to its supervisor or start one
         #[arg(long, num_args = 0..=1, require_equals = true, value_name = "FOLDER",
@@ -206,6 +211,9 @@ pub enum Commands {
 
     /// Overview of active builds, running turns, pending wakes, and tickets
     Status {
+        /// Inspect one selected checkout.
+        #[arg(long)]
+        checkout: bool,
         /// Include merged and aborted builds
         #[arg(long)]
         all: bool,
@@ -1027,6 +1035,7 @@ mod tests {
                 no_ui,
                 #[cfg(feature = "desktop-launcher")]
                 choose,
+                ..
             } => {
                 #[cfg(feature = "desktop-launcher")]
                 assert!(choose.is_none());
@@ -2077,7 +2086,7 @@ mod tests {
     fn doctor_parses_and_removed_1x_commands_hint() {
         assert!(matches!(
             parse_cli(&["ab", "doctor"]).unwrap().command,
-            Commands::Doctor { profile: None }
+            Commands::Doctor
         ));
         assert!(parse_cli(&["ab", "--json", "doctor"]).unwrap().json);
 

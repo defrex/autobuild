@@ -15,6 +15,8 @@ Its `## Repository Customizations` hold that repository's policy and take preced
 
 For a private roster, multiple directories or a plain folder, start with the [offline profile recipe](references/cookbook.md#preview-shop-and-private-docs-together). Check paths and origins before planning any handoff. Keep local instructions and private settings in their own directories.
 
+Follow the [live Board recipe](references/cookbook.md#run-a-board-outside-git) to start a headless Board and inspect selected checkouts. Finish active work and stop prior supervisors before transferring ownership.
+
 ## When to Use
 
 - Answering how Autobuild works, or why a build did what it did.

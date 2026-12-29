@@ -9,8 +9,6 @@ use crate::board::hooks::HookCursor;
 use crate::config::Config;
 use crate::duration_fmt::{format_duration_short, format_elapsed_ms, secs_until_ceil};
 
-use super::hook_log_path;
-
 /// One configured hook's delivery health.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HookStatus {
@@ -37,8 +35,20 @@ pub fn hook_statuses(
     max_event_id: i64,
     repo_root: &Path,
 ) -> Vec<HookStatus> {
-    config
-        .hooks
+    statuses_in_state(
+        &config.hooks,
+        cursors,
+        max_event_id,
+        &crate::config::state_dir(repo_root),
+    )
+}
+pub fn statuses_in_state(
+    hooks: &std::collections::BTreeMap<String, crate::config::HookConfig>,
+    cursors: &[HookCursor],
+    max_event_id: i64,
+    state_dir: &Path,
+) -> Vec<HookStatus> {
+    hooks
         .iter()
         .map(|(name, hook)| {
             let cursor = cursors.iter().find(|c| &c.hook == name);
@@ -62,7 +72,11 @@ pub fn hook_statuses(
                 next_attempt_at: cursor.and_then(|c| c.next_attempt_at.clone()),
                 last_error: cursor.and_then(|c| c.last_error.clone()),
                 backlog_estimate: cursor.map(|c| (max_event_id - c.last_event_id).max(0)),
-                log_path: hook_log_path(repo_root, name).display().to_string(),
+                log_path: state_dir
+                    .join("hooks")
+                    .join(format!("{name}.log"))
+                    .display()
+                    .to_string(),
             }
         })
         .collect()

@@ -335,3 +335,7 @@ Inside an agent turn, every inherited `AB_*` variable describes the real reposit
 ## Profiles and existing Boards
 
 Use the [offline profile preview](cookbook.md#preview-shop-and-private-docs-together) to combine settings before planning a handoff. A checkout import preserves local restrictions and active runner overrides within that setup. A repo selection alone enables no automation. The preview keeps Boards separate and leaves live supervision, dispatch and ownership unchanged.
+
+## Board ownership
+
+One supervisor owns each Board and selected Git common directory. A linked worktree shares its checkout claim. Recover a crashed owner using the same setup. For deliberate transfer, resolve active work and holds, stop the owner and follow the [handoff recipe](cookbook.md#run-a-board-outside-git). Each Board retains its messages. Never remove locks or owner records to force takeover.

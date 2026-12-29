@@ -1,0 +1,609 @@
+#![cfg(unix)]
+mod support;
+use autobuild::context::RuntimeContext;
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use support::{fixture_git, sanitized_command};
+const COOKBOOK: &str = include_str!("../skills/guide/references/cookbook.md");
+fn recipe(tag: &str) -> &str {
+    COOKBOOK
+        .split_once("## Run a Board outside Git")
+        .unwrap()
+        .1
+        .split_once(tag)
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0
+}
+fn setup() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in ["api", "web", "admin", "team"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    for name in ["api", "web"] {
+        fixture_git(&root.join(name), &["init", "-q", "-b", "main"]);
+    }
+    fs::write(root.join("profile.toml"), recipe("```toml-live\n")).unwrap();
+    tmp
+}
+fn ab(dir: &Path) -> Command {
+    let mut c = sanitized_command(env!("CARGO_BIN_EXE_ab"));
+    c.current_dir(dir).env("AB_NO_UPDATE_CHECK", "1");
+    c
+}
+fn profile(root: &Path) -> Command {
+    let mut c = ab(root);
+    c.args(["--profile", "profile.toml"]);
+    c
+}
+fn ok(c: &mut Command) -> String {
+    let o = c.output().unwrap();
+    assert!(
+        o.status.success(),
+        "{c:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8(o.stdout).unwrap()
+}
+fn fail(c: &mut Command) {
+    let o = c.output().unwrap();
+    assert!(
+        !o.status.success(),
+        "{c:?}: {}",
+        String::from_utf8_lossy(&o.stdout)
+    )
+}
+struct Up(Child, PathBuf);
+impl Drop for Up {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+impl Up {
+    fn start(c: &mut Command, root: &Path) -> Self {
+        let log = root.join("stderr");
+        let mut up = Self(
+            c.args(["up", "--no-tui"])
+                .stderr(Stdio::from(fs::File::create(&log).unwrap()))
+                .spawn()
+                .unwrap(),
+            log,
+        );
+        up.wait(|s| s.contains("supervisor ready"));
+        up
+    }
+    fn wait(&mut self, f: impl Fn(&str) -> bool) {
+        let start = Instant::now();
+        loop {
+            let log = fs::read_to_string(&self.1).unwrap();
+            if f(&log) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(12) && self.0.try_wait().unwrap().is_none(),
+                "{log}"
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+    fn stop(mut self) {
+        unsafe {
+            libc::kill(self.0.id() as _, libc::SIGTERM);
+        }
+        let start = Instant::now();
+        loop {
+            if let Some(s) = self.0.try_wait().unwrap() {
+                assert!(s.success());
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(12));
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+}
+#[test]
+fn cookbook_managed_homes_and_restart() {
+    let t = setup();
+    let r = t.path();
+    fixture_git(
+        &r.join("api"),
+        &[
+            "-c",
+            "user.email=a@b",
+            "-c",
+            "user.name=A",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "first",
+        ],
+    );
+    fixture_git(
+        &r.join("api"),
+        &["worktree", "add", "--detach", "../linked"],
+    );
+    let mut up = Up::start(&mut profile(r), r);
+    let mut results = recipe("```sh\n")
+        .lines()
+        .map(|line| ok(ab(r).args(line.split_whitespace().skip(1))));
+    let status: Value = serde_json::from_str(&results.next().unwrap()).unwrap();
+    let api: Value = serde_json::from_str(&results.next().unwrap()).unwrap();
+    assert_eq!(api["name"], "api");
+    assert!(api["head"].is_string());
+    assert!(results.nth(1).unwrap().contains("hello"));
+    let ctx = RuntimeContext::profile(&r.join("profile.toml")).unwrap();
+    assert_eq!(status["board_id"], ctx.identity.id);
+    for (dir, name) in [
+        ("api", Some("api")),
+        ("linked", Some("api")),
+        ("web", Some("web")),
+        ("admin", None),
+    ] {
+        let mut c = ab(&r.join(dir));
+        ctx.identity
+            .child(r.join(dir), name.map(String::from))
+            .apply(&mut c);
+        ok(c.args(["msg", "post", "general", dir]));
+        assert!(!r.join(dir).join(".autobuild").exists());
+    }
+    fail(profile(r).args(["status", "--checkout"]));
+    fail(profile(r).args(["verify"]));
+    fail(profile(r).args(["up", "--no-tui"]));
+    let mut child = ab(&r.join("api"));
+    ctx.identity
+        .child(r.join("api"), Some("api".into()))
+        .apply(&mut child);
+    fail(child.args(["status", "--repo", "web"]));
+    ok(profile(r).args(["restart", "--now"]));
+    up.wait(|s| s.matches("supervisor ready").count() >= 2);
+    let msgs: Value =
+        serde_json::from_str(&ok(profile(r).args(["msg", "read", "general", "--json"]))).unwrap();
+    assert_eq!(
+        msgs.as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["body"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["hello", "api", "linked", "web", "admin"]
+    );
+    assert!(ok(profile(r).arg("status")).contains(&ctx.identity.id));
+    up.stop();
+    for key in [
+        "AB_HOME",
+        "AB_BOARD_STATE",
+        "AB_PROFILE",
+        "AB_BOARD_ID",
+        "AB_REPO",
+        "AB_REPO_ROOT",
+    ] {
+        let mut child = ab(&r.join("api"));
+        ctx.identity
+            .child(r.join("api"), Some("api".into()))
+            .apply(&mut child);
+        fail(child.env_remove(key).args(["init", "--no-agent"]));
+        assert!(!r.join("api/.autobuild").exists());
+    }
+}
+#[test]
+fn stopped_transfer_and_stale_children() {
+    let t = setup();
+    let r = t.path();
+    let api = r.join("api");
+    fs::write(api.join("autobuild.toml"), "base_branch='main'\n").unwrap();
+    ok(ab(&api).args(["msg", "post", "general", "legacy"]));
+    fail(profile(r).args(["up", "--no-tui"]));
+    assert!(!r.join("state").exists());
+    let mut cmd = profile(r);
+    cmd.args(["up", "--handoff-from", "api/.autobuild", "--no-tui"]);
+    let log = r.join("stderr");
+    let mut up = Up(
+        cmd.stderr(Stdio::from(fs::File::create(&log).unwrap()))
+            .spawn()
+            .unwrap(),
+        log,
+    );
+    up.wait(|s| s.contains("supervisor ready"));
+    let ctx = RuntimeContext::profile(&r.join("profile.toml")).unwrap();
+    fail(ab(&api).args(["up", "--handoff-from", "../state", "--no-tui"]));
+    fail(ab(&api).args(["msg", "post", "general", "foreign"]));
+    ok(profile(r).args(["restart", "--now"]));
+    up.wait(|s| s.matches("supervisor ready").count() >= 2);
+    assert!(!ok(profile(r).args(["msg", "read", "general"])).contains("legacy"));
+    up.stop();
+    let claim = autobuild::context::RuntimeContext::legacy(&api)
+        .unwrap()
+        .admit(&[r.join("state")])
+        .unwrap();
+    let mut child = ab(&api);
+    ctx.identity
+        .child(api.clone(), Some("api".into()))
+        .apply(&mut child);
+    fail(child.args(["msg", "post", "general", "stale"]));
+    assert!(ok(ab(&api).args(["msg", "read", "general"])).contains("legacy"));
+    drop(claim)
+}
+#[test]
+fn team_hook_in_plain_directory() {
+    let t = setup();
+    let r = t.path();
+    fs::write(r.join("profile.toml"),"profile_version=1\nstate_dir='state'\n[imports.t]\nfile='team/team.toml'\nhooks={relay='relay'}").unwrap();
+    fs::write(r.join("team/team.toml"),format!(r#"role_version=1
+[hooks.relay]
+events=['message.general']
+command="""cat > event && test -z "$AB_ACTOR$AB_ROLE$AB_REPO_ROOT$AB_TURN_ID" && '{}' msg post intake delivered && touch done"""
+[hooks.omitted]
+command="touch BAD"
+"#,env!("CARGO_BIN_EXE_ab"))).unwrap();
+    let mut up = Up::start(&mut profile(r), r);
+    up.wait(|_| {
+        autobuild::board::Board::open(&r.join("state/board.db"))
+            .unwrap()
+            .get_hook_cursor("relay")
+            .unwrap()
+            .is_some()
+    });
+    fail(profile(r).args(["status", "--checkout"]));
+    ok(profile(r).args(["msg", "post", "general", "trigger"]));
+    up.wait(|_| r.join("team/done").exists());
+    let event: Value = serde_json::from_slice(&fs::read(r.join("team/event")).unwrap()).unwrap();
+    assert!(event["board_id"].is_string() && event["repo_root"].is_null());
+    assert!(r.join("state/hooks/relay.log").exists());
+    assert!(!r.join("team/BAD").exists());
+    assert!(ok(profile(r).args(["msg", "read", "intake"])).contains("delivered"));
+    up.stop()
+}
+
+#[test]
+fn node_wrapper_consumes_record_and_drops_mixed_grants() {
+    if sanitized_command("node").arg("--version").output().is_err() {
+        return;
+    }
+    let tmp = setup();
+    let root = tmp.path();
+    for repo in ["api", "web"] {
+        fs::write(root.join(repo).join("autobuild.toml"), "base_branch='main'").unwrap();
+        ok(ab(&root.join(repo)).args(["msg", "post", "general", "prior"]));
+    }
+    let modules = root.join("node_modules/@defrex");
+    let wrapper = modules.join("autobuild/bin");
+    let platform = modules.join(format!(
+        "autobuild-{}-{}/bin",
+        if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        },
+        if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        }
+    ));
+    fs::create_dir_all(&wrapper).unwrap();
+    fs::create_dir_all(&platform).unwrap();
+    fs::write(
+        wrapper.join("ab.js"),
+        include_bytes!("../npm/autobuild/bin/ab.js"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ab"), platform.join("ab")).unwrap();
+    let log = root.join("stderr");
+    let mut up = Up(
+        sanitized_command("node")
+            .current_dir(root)
+            .env("TMPDIR", root)
+            .arg(wrapper.join("ab.js"))
+            .args([
+                "up",
+                "--profile",
+                "profile.toml",
+                "--handoff-from=api/.autobuild",
+                "--handoff-from",
+                "web/.autobuild",
+            ])
+            .stderr(Stdio::from(fs::File::create(&log).unwrap()))
+            .spawn()
+            .unwrap(),
+        log,
+    );
+    up.wait(|s| s.contains("supervisor ready"));
+    let id = RuntimeContext::profile(&root.join("profile.toml"))
+        .unwrap()
+        .identity
+        .id;
+    ok(profile(root).args(["restart", "--now"]));
+    up.wait(|s| s.matches("supervisor ready").count() == 2);
+    assert!(ok(profile(root).arg("status")).contains(&id));
+    up.stop();
+    assert!(!fs::read_dir(root).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("ab-restart-")
+    }));
+}
+
+#[test]
+fn competing_aliases_transfer_gate_and_crash_recovery() {
+    let tmp = setup();
+    let r = tmp.path();
+    std::os::unix::fs::symlink(r.join("api"), r.join("alias")).unwrap();
+    let body = recipe("```toml-live\n")
+        .replace("\"api\"", "\"alias\"")
+        .replace("\"state\"", "\"other\"");
+    fs::write(r.join("other.toml"), &body).unwrap();
+    let mut first = RuntimeContext::profile(&r.join("profile.toml")).unwrap();
+    let mut second = RuntimeContext::profile(&r.join("other.toml")).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let (a, b) = thread::scope(|s| {
+        let a = s.spawn(|| {
+            barrier.wait();
+            first.admit(&[])
+        });
+        barrier.wait();
+        let b = second.admit(&[]);
+        (a.join().unwrap(), b)
+    });
+    assert_ne!(a.is_ok(), b.is_ok());
+    let (owner, other) = if a.is_ok() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let guard = owner.writer().unwrap();
+    drop((a, b));
+    let mut other = other.resolve_again().unwrap();
+    let grants = vec![owner.identity.state.clone()];
+    assert!(other.admit(&grants).is_err());
+    drop(guard);
+    assert!(other.admit(&[r.join("missing")]).is_err());
+    assert!(!r.join("missing").exists());
+    let claim = other.admit(&grants).unwrap();
+    assert!(owner.writer().is_err());
+    drop(claim);
+    let mut launch = ab(r);
+    launch
+        .arg("--profile")
+        .arg(other.identity.profile.as_ref().unwrap());
+    let mut up = Up::start(&mut launch, r);
+    up.0.kill().unwrap();
+    up.0.wait().unwrap();
+    let mut launch = ab(r);
+    launch
+        .arg("--profile")
+        .arg(other.identity.profile.as_ref().unwrap());
+    let next = Up::start(&mut launch, r);
+    assert_eq!(other.resolve_again().unwrap().identity, other.identity);
+    next.stop();
+}
+
+#[test]
+fn offline_and_managed_refusals_are_read_only() {
+    use clap::CommandFactory;
+    autobuild::cli::Cli::command().debug_assert();
+    let tmp = setup();
+    let r = tmp.path();
+    ok(profile(r)
+        .arg("doctor")
+        .env("AB_REPO_ROOT", r.join("bogus")));
+    fail(profile(r).args(["doctor", "--repo", "api"]));
+    fail(profile(r).args(["up", "--tui"]));
+    fail(
+        profile(r)
+            .args(["up", "--no-tui"])
+            .env("AB_RESTART_COUNT", "1"),
+    );
+    assert!(!r.join("state").exists());
+    let mut ctx = RuntimeContext::profile(&r.join("profile.toml")).unwrap();
+    drop(ctx.admit(&[]).unwrap());
+    let home = r.join("admin");
+    let child = ctx.identity.child(home.clone(), None);
+    fixture_git(&home, &["init", "-q", "nested"]);
+    let before = support::snapshot_tree(r);
+    for dir in [r.join("web"), home.join("nested")] {
+        let mut c = ab(&dir);
+        child.apply(&mut c);
+        fail(c.args(["msg", "post", "general", "wrong"]));
+    }
+    for (key, val) in [
+        ("AB_HOME", " "),
+        ("AB_BOARD_ID", "forged"),
+        ("AB_REPO", "api"),
+        ("AB_TURN_ID", "turn"),
+    ] {
+        let mut c = ab(&home);
+        child.apply(&mut c);
+        fail(c.env(key, val).args(["msg", "post", "general", "wrong"]));
+    }
+    assert!(support::snapshot_tree(r) == before);
+    fs::create_dir(r.join("copy")).unwrap();
+    fs::copy(ctx.identity.db(), r.join("copy/board.db")).unwrap();
+    fs::write(
+        r.join("profile.toml"),
+        recipe("```toml-live\n").replace("\"state\"", "\"copy\""),
+    )
+    .unwrap();
+    fail(profile(r).arg("status"));
+    assert!(!r.join("copy/board.db-shm").exists());
+}
+
+#[test]
+fn last_good_snapshot_survives_content_and_binding_changes() {
+    let tmp = setup();
+    let r = tmp.path();
+    let profile = r.join("profile.toml");
+    let original = recipe("```toml-live\n");
+    let mut ctx = RuntimeContext::profile(&profile).unwrap();
+    drop(ctx.admit(&[]).unwrap());
+    assert!(!ctx.reload().unwrap());
+    fs::write(&profile, original.replace("main", "next")).unwrap();
+    assert!(ctx.reload().is_err());
+    assert_eq!(ctx.current().repos["api"].base_branch, "main");
+    fs::write(&profile, "invalid").unwrap();
+    assert!(ctx.reload().is_err());
+    fs::write(&profile, original.replace("machine", "desktop")).unwrap();
+    assert!(ctx.reload().unwrap());
+    fs::write(
+        &profile,
+        original.replace("[inline.repos.web]\nbase_branch = \"main\"", ""),
+    )
+    .unwrap();
+    assert!(ctx.reload().is_err());
+    assert_eq!(ctx.current().repos.len(), 2);
+}
+
+#[test]
+fn checkout_hook_and_singleton_status_use_the_selected_repo() {
+    let tmp = setup();
+    let r = tmp.path();
+    fs::write(
+        r.join("profile.toml"),
+        r#"profile_version=1
+state_dir="state"
+[checkouts]
+one="api"
+[imports.api]
+checkout="one"
+repos={default="one"}
+trackers={default="tickets"}
+hooks={watch="sink"}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        r.join("api/autobuild.toml"),
+        format!(
+            r#"base_branch="trunk"
+[hooks.watch]
+command="""cat > event && '{}' status --checkout > status.json && touch delivered"""
+events=["message.general"]
+"#,
+            env!("CARGO_BIN_EXE_ab")
+        ),
+    )
+    .unwrap();
+    let mut up = Up::start(&mut profile(r), r);
+    let ctx = RuntimeContext::profile(&r.join("profile.toml")).unwrap();
+    up.wait(|_| {
+        ctx.open_existing()
+            .unwrap()
+            .get_hook_cursor("sink")
+            .unwrap()
+            .is_some()
+    });
+    let status: Value =
+        serde_json::from_str(&ok(profile(r).args(["status", "--checkout"]))).unwrap();
+    assert_eq!(status["base_branch"], "trunk");
+    assert_eq!(status["name"], "one");
+    assert!(status["head"].is_null());
+    ok(profile(r).args(["msg", "post", "general", "test"]));
+    up.wait(|_| r.join("api/delivered").exists());
+    let hook: Value = serde_json::from_slice(&fs::read(r.join("api/event")).unwrap()).unwrap();
+    assert_eq!(hook["repo"], "one");
+    assert_eq!(hook["repo_root"], status["main_root"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(r.join("api/status.json")).unwrap()).unwrap(),
+        status
+    );
+    assert!(!r.join("api/.autobuild").exists());
+    up.stop();
+    let mut stopped = RuntimeContext::profile(&r.join("profile.toml")).unwrap();
+    fs::create_dir(r.join("api/.autobuild")).unwrap();
+    fs::write(r.join("api/.autobuild/local.toml"), "# local override").unwrap();
+    assert!(stopped.reload().unwrap());
+    assert!(!stopped.reload().unwrap());
+}
+
+#[test]
+fn native_restart_refuses_profile_drift_and_old_wrapper() {
+    use autobuild::board::restart::RestartMode;
+    for old_wrapper in [false, true] {
+        let tmp = setup();
+        let r = tmp.path();
+        let mut cmd = profile(r);
+        if old_wrapper {
+            cmd.env("AB_NPM_WRAPPER", "1");
+        }
+        let mut up = Up::start(&mut cmd, r);
+        let ctx = RuntimeContext::profile(&r.join("profile.toml")).unwrap();
+        if !old_wrapper {
+            fs::write(
+                r.join("profile.toml"),
+                recipe("```toml-live\n").replace("\"state\"", "\"changed\""),
+            )
+            .unwrap();
+        }
+        assert!(
+            ctx.open_existing()
+                .unwrap()
+                .request_restart(RestartMode::Now, "user", "restart test")
+                .unwrap()
+                .is_some()
+        );
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = up.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(start.elapsed() < Duration::from_secs(12));
+            thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "{}",
+            fs::read_to_string(&up.1).unwrap()
+        );
+        assert!(!r.join("changed").exists());
+    }
+}
+
+#[test]
+fn active_build_and_orphan_hold_prevent_transfer() {
+    let tmp = setup();
+    let root = tmp.path();
+    let mut ctx = RuntimeContext::profile(&root.join("profile.toml")).unwrap();
+    drop(ctx.admit(&[]).unwrap());
+    let mut board = ctx.open_existing().unwrap();
+    let mut receiver = RuntimeContext::legacy(&root.join("api")).unwrap();
+    let grants = [root.join("state")];
+    board
+        .conn()
+        .execute(
+            "INSERT INTO leases VALUES('orphan-hold:trn','unknown','2000-01-01','2000-01-01')",
+            [],
+        )
+        .unwrap();
+    assert!(receiver.admit(&grants).is_err());
+    board.conn().execute("DELETE FROM leases", []).unwrap();
+    board
+        .create_build(
+            "active",
+            None,
+            "main",
+            "ab/active",
+            root.join("api").to_str().unwrap(),
+            None,
+            5,
+        )
+        .unwrap();
+    assert!(receiver.admit(&grants).is_err());
+    let select = |repo: &str| {
+        let mut c = profile(root);
+        c.env("AB_BUILD", "active").args(["status", "--repo", repo]);
+        c
+    };
+    ok(&mut select("api"));
+    fail(&mut select("web"));
+    assert!(!root.join("api/.autobuild").exists());
+}

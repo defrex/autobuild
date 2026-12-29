@@ -577,7 +577,7 @@ pub fn supervisor_lease_live_with(
 
 /// A supervisor owns the lease. Desktop launches may attach instead of failing.
 #[derive(Debug)]
-pub struct SupervisorBusy(String);
+pub struct SupervisorBusy(pub(crate) String);
 
 impl fmt::Display for SupervisorBusy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

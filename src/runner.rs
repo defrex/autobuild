@@ -478,9 +478,9 @@ fn apply_turn_env(cmd: &mut Command, req: &TurnRequest) {
 }
 
 fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) {
+    crate::context::legacy_child(cmd, &req.repo_root, &req.workdir);
     cmd.env("AB_ACTOR", &req.actor)
         .env("AB_ROLE", &req.role)
-        .env("AB_REPO_ROOT", &req.repo_root)
         .env("AB_TURN_ID", &req.turn_id)
         .env("PATH", prepend_self_to_path());
     // `ab up` launch details (npm wrapper, restart count) are never a turn's business.
@@ -530,9 +530,9 @@ fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) {
 }
 
 fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) {
+    crate::context::legacy_child(cmd, repo_root, repo_root);
     cmd.env("AB_ACTOR", "director")
         .env("AB_ROLE", "director")
-        .env("AB_REPO_ROOT", repo_root)
         .env("PATH", prepend_self_to_path())
         .env_remove("AB_BUILD")
         .env_remove("AB_BUILD_BRANCH")
