@@ -1403,7 +1403,15 @@ fn main() -> Result<()> {
     }
 
     match cli.command {
-        Commands::Doctor => return run_doctor(&cwd, cli.json),
+        Commands::Doctor {
+            profile: Some(path),
+        } => {
+            if !autobuild::doctor::profile::run(&path, cli.json) {
+                std::process::exit(1)
+            }
+            return Ok(());
+        }
+        Commands::Doctor { profile: None } => return run_doctor(&cwd, cli.json),
         Commands::Upgrade {
             version,
             dry_run,
@@ -1573,7 +1581,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
     let cli_json = json;
     match command {
         Commands::Ui { .. } => unreachable!("Commands::Ui handled before Service::from_env"),
-        Commands::Doctor => unreachable!("Commands::Doctor handled before Service::from_env"),
+        Commands::Doctor { .. } => {
+            unreachable!("Commands::Doctor handled before Service::from_env")
+        }
         Commands::Upgrade { .. } => {
             unreachable!("Commands::Upgrade handled before Service::from_env")
         }

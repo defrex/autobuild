@@ -9,6 +9,7 @@
 mod adapters;
 mod config;
 mod git;
+pub mod profile;
 pub mod render;
 pub(crate) mod runners;
 mod skills;

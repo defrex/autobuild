@@ -104,7 +104,11 @@ pub enum Commands {
     },
 
     /// Read-only health report: config, skills, runners, ticket/forge adapters, Git (ADR 022)
-    Doctor,
+    Doctor {
+        /// Preview a personal profile offline, without selecting a live Board.
+        #[arg(long, value_name = "PATH")]
+        profile: Option<PathBuf>,
+    },
 
     /// Start the local reactive supervisor daemon (with foreground TUI by default)
     Up {
@@ -2073,7 +2077,7 @@ mod tests {
     fn doctor_parses_and_removed_1x_commands_hint() {
         assert!(matches!(
             parse_cli(&["ab", "doctor"]).unwrap().command,
-            Commands::Doctor
+            Commands::Doctor { profile: None }
         ));
         assert!(parse_cli(&["ab", "--json", "doctor"]).unwrap().json);
 

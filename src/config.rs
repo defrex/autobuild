@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 pub mod layout;
+pub mod profile;
 pub mod roster;
 
 pub use layout::{
@@ -2385,6 +2386,10 @@ impl Config {
             }
             Ok(())
         })?;
+        self.validate_policy(file)
+    }
+
+    fn validate_policy(&self, file: &str) -> Result<()> {
         if self.base_branch.trim().is_empty() {
             bail!("{file}: base_branch must not be empty");
         }

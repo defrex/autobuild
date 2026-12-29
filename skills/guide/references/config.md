@@ -553,3 +553,9 @@ instantiable = true
 ```
 
 Runner, model, arguments and home inherit independently. A skill grants no permissions. Roles default to singletons. Keep role definitions in the primary and reserve local role overrides for runner, model, arguments and Project Lead mode, fallback and timers.
+
+## Machine-local profile preview
+
+Use `profile_version = 1`, `state_dir` and optional `[checkouts]`, `[inline]` and `[imports.<id>]`. Paths start beside the profile. Inline and standalone team files require `role_version = 1`. Standalone files resolve homes and skills beside themselves. Each import selects one team `file` or existing `checkout`. Map original names to local names in `repos`, `trackers`, `roles`, `channels`, `schedules` and `hooks`. Include dependencies explicitly. Checkout repo and tracker keys are both `default`. Keep that repo on its own checkout.
+
+Team repos can specify `base_branch`, `commands`, `verify`, `forge` and optional `tracker`. Trackers use the tickets schema. Inline enabled entries participate automatically. Inspect `origins` in [the profile recipe](cookbook.md#preview-shop-and-private-docs-together) for primary, default, local or runtime provenance. Existing primary and local files stay in place.

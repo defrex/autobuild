@@ -13,6 +13,8 @@ It drives no build stage and changes no files on its own.
 If you read this file from a user-level install (`~/.agents/skills/ab-guide/`), also read `.autobuild/skills/ab-guide/SKILL.md` in the current repository when it exists.
 Its `## Repository Customizations` hold that repository's policy and take precedence.
 
+For a private roster, multiple directories or a plain folder, start with the [offline profile recipe](references/cookbook.md#preview-shop-and-private-docs-together). Check paths and origins before planning any handoff. Keep local instructions and private settings in their own directories.
+
 ## When to Use
 
 - Answering how Autobuild works, or why a build did what it did.

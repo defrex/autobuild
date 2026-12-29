@@ -341,3 +341,7 @@ pause notice is posted in its own chat. Unknown and specialist names are rejecte
 `ab role list` and `ab status --json` include `responder_for`, `paused` and
 `circuit_breaker` details for custom roles. A disabled role may still list its
 configured responder channels; `enabled` determines whether it is active.
+
+## Offline profile check
+
+Run `ab doctor --profile PATH [--json]` anywhere. Success exits 0 and shows candidate paths, policy summaries, active names and field origins. Failure exits 1 with a diagnostic. Check the reported source and key, repair paths or select unique aliases and retry. This command neither launches agents nor checks adapter health. See the [tested example](cookbook.md#preview-shop-and-private-docs-together).

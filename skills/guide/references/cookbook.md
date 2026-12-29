@@ -332,3 +332,92 @@ Time-boxed check-in timers use `#escalations` so fired notices do not clutter `#
 ab timer set --in 30m --channel escalations --note "Auto-proceed <slug>: <choice> if user has not replied"
 ab timer cancel <id>
 ```
+
+## Preview Shop and private Docs together
+
+Use a private directory with three main Git checkouts named `api`, `web` and `docs`, plus plain folders `shop` and `admin`. Keep credentials in the existing Docs local overlay. For this example Docs already has a personal `docs/.autobuild/autobuild.toml` with an unversioned Director. A shared primary works too.
+
+Save this portable team document as `shop/team.toml`.
+
+```toml
+role_version = 1
+[roles.boss]
+kind = "project-lead"
+home = "."
+skill = "director"
+[channels.alerts]
+responder = "boss"
+[schedules.review]
+cron = "0 9 * * *"
+channel = "alerts"
+message = "Review the open changes"
+[hooks.audit]
+command = "echo observed"
+[trackers.issues]
+source = "github"
+github.repo = "shop/issues"
+[repos.api]
+tracker = "issues"
+base_branch = "stable"
+verify.commands = ["cargo test"]
+forge.provider = "github"
+forge.github.repo = "shop/api"
+forge.merge_policy = "human"
+[repos.web]
+tracker = "issues"
+verify.commands = ["bun test"]
+```
+
+Save this machine-local file as `profile.toml` beside the directories.
+
+```toml
+profile_version = 1
+state_dir = "personal-state"
+[checkouts]
+shop-api = "api"
+shop-web = "web"
+docs = "docs"
+[imports.shop]
+file = "shop/team.toml"
+repos = { api = "shop-api", web = "shop-web" }
+trackers = { issues = "shop" }
+[imports.docs]
+checkout = "docs"
+repos = { default = "docs" }
+trackers = { default = "docs" }
+```
+
+From any directory run `ab doctor --profile /absolute/path/to/profile.toml --json`. Expect `ok = true`, three repos, two trackers, empty roles, channels, schedules and hooks. Both Shop repos use tracker `shop`. Inspect `origins["repos.shop-api.verify.commands"]` for the team file and API execution base.
+
+To preview automation, append these lines to the profile.
+
+```toml
+roles = { director = "docs-lead" }
+[imports.shop.roles]
+boss = "shop-lead"
+[imports.shop.channels]
+alerts = "shop-alerts"
+[imports.shop.schedules]
+review = "shop-review"
+[inline]
+role_version = 1
+[inline.roles.sysadmin]
+kind = "reactive"
+home = "admin"
+prompt = "Help maintain this machine."
+```
+
+Run the same check again. Expect three roles, `shop-alerts` and `shop-review`. The audit hook stays off. Try giving both leads the same address or removing the web checkout binding. Doctor exits 1. Restore unique names and all selected paths before retrying. Nothing starts, posts, installs or changes on disk.
+
+For a plain folder alone, use this complete profile alongside `admin/` and run the same command.
+
+```toml
+profile_version = 1
+state_dir = "personal-state"
+[inline]
+role_version = 1
+[inline.roles.sysadmin]
+kind = "reactive"
+home = "admin"
+prompt = "Help maintain this machine."
+```

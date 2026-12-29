@@ -317,7 +317,7 @@ fn flush_paragraph(para: &mut String, out: &mut String) {
     }
 }
 
-fn strip_markdown_code(body: &str) -> String {
+pub(crate) fn strip_markdown_code(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut para = String::new();
     let mut containers: Vec<Container> = Vec::new();

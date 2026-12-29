@@ -45,7 +45,7 @@ impl ResolvedRole {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct ResolvedRoster(BTreeMap<String, ResolvedRole>);
+pub struct ResolvedRoster(pub(super) BTreeMap<String, ResolvedRole>);
 
 impl ResolvedRoster {
     pub fn get(&self, address: &str) -> Option<&ResolvedRole> {
@@ -75,19 +75,7 @@ impl ResolvedRoster {
     }
 
     pub fn from_sources(src: &ConfigSources, checkout: &Path) -> Result<Self> {
-        let file = src.primary_label;
-        let mut base = parse(src.base.as_deref().unwrap_or_default(), file)?;
-        if !base.contains_key("role_version") {
-            let config = Config::from_sources_at(src, &checkout.join(file))?;
-            return Ok(Self::legacy(&config, checkout));
-        }
-        let primary = resolve(&base, checkout, file)?;
-        let Some(local) = &src.local else {
-            return Ok(primary);
-        };
-        let overlay = local_roles(parse(local, LOCAL_CONFIG_LABEL)?, &base, file)?;
-        merge_tables(&mut base, overlay);
-        resolve(&base, checkout, LOCAL_CONFIG_LABEL)
+        Ok(resolve_sources(src, checkout)?.roster)
     }
 
     fn legacy(config: &Config, checkout: &Path) -> Self {
@@ -310,7 +298,17 @@ fn resolve(root: &Table, checkout: &Path, file: &str) -> Result<ResolvedRoster> 
     }
     let channels = section(root, "channels", file)?;
     let schedules = section(root, "schedules", file)?;
-    validate_routes(&schedules, &channels, file, |name, channel| {
+    check_routes(&roster, &channels, &schedules, file)?;
+    Ok(roster)
+}
+
+pub(super) fn check_routes(
+    roster: &ResolvedRoster,
+    channels: &BTreeMap<String, ChannelConfig>,
+    schedules: &BTreeMap<String, ScheduleConfig>,
+    file: &str,
+) -> Result<()> {
+    validate_routes(schedules, channels, file, |name, channel| {
         let Some(target) = &channel.responder else {
             return Ok(());
         };
@@ -336,7 +334,7 @@ fn resolve(root: &Table, checkout: &Path, file: &str) -> Result<ResolvedRoster> 
             bail!("{file}: schedules.{name}.channel is disabled");
         }
     }
-    Ok(roster)
+    Ok(())
 }
 
 fn section<T: serde::de::DeserializeOwned + Default>(
@@ -441,4 +439,58 @@ fn resolve_role(
         launch,
         project_lead,
     }))
+}
+
+pub(super) struct Effective {
+    pub roster: ResolvedRoster,
+    pub policy: Config,
+    pub primary: Table,
+    pub local: Table,
+}
+
+pub(super) fn resolve_sources(src: &ConfigSources, checkout: &Path) -> Result<Effective> {
+    let file = src.primary_label;
+    let primary = parse(src.base.as_deref().unwrap_or_default(), file)?;
+    if !primary.contains_key("role_version") {
+        let policy = Config::from_sources_at(src, &checkout.join(file))?;
+        let roster = ResolvedRoster::legacy(&policy, checkout);
+        let local = src
+            .local
+            .as_deref()
+            .map(|raw| local_overlay(raw, file))
+            .transpose()?
+            .unwrap_or_default();
+        return Ok(Effective {
+            roster,
+            policy,
+            primary,
+            local,
+        });
+    }
+    let (mut roster, mut policy) = versioned(&primary, checkout, file)?;
+    let mut local = Table::new();
+    if let Some(raw) = &src.local {
+        local = local_roles(parse(raw, LOCAL_CONFIG_LABEL)?, &primary, file)?;
+        let mut merged = primary.clone();
+        merge_tables(&mut merged, local.clone());
+        (roster, policy) = versioned(&merged, checkout, LOCAL_CONFIG_LABEL)?;
+    }
+    Ok(Effective {
+        roster,
+        policy,
+        primary,
+        local,
+    })
+}
+
+pub(super) fn versioned(root: &Table, base: &Path, file: &str) -> Result<(ResolvedRoster, Config)> {
+    let roster = resolve(root, base, file)?;
+    reject_unsupported_hook_keys(root, file)?;
+    let mut policy = root.clone();
+    policy.remove("roles");
+    policy.remove("role_version");
+    let mut policy: Config = decode(policy.into(), file)?;
+    policy.resolve_source_defaults();
+    policy.validate_policy(file)?;
+    Ok((roster, policy))
 }

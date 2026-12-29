@@ -329,3 +329,7 @@ Inside an agent turn, every inherited `AB_*` variable describes the real reposit
 - The scratch directory must be outside any other repository (or `git init`ed, as above), or Git discovers the outer repository and `ab` refuses.
 - A personal `ab init` needs Git; in a non-Git scratch directory use `ab init --shared`.
 - Stop any `ab up` you start there by the PID you recorded, never by a name pattern.
+
+## Profiles and existing Boards
+
+Use the [offline profile preview](cookbook.md#preview-shop-and-private-docs-together) to combine settings before planning a handoff. A checkout import preserves local restrictions and active runner overrides within that setup. A repo selection alone enables no automation. The preview keeps Boards separate and leaves live supervision, dispatch and ownership unchanged.
