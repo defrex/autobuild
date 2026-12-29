@@ -32,7 +32,9 @@ impl Env {
         for d in ["home", "cache", "state", "path", "work", "repo"] {
             fs::create_dir_all(t.join(d)).unwrap();
         }
-        for tool in ["git", "sh", "env", "cat", "mkdir", "chmod", "printf", "pwd"] {
+        for tool in [
+            "git", "sh", "env", "cat", "mkdir", "chmod", "ln", "printf", "pwd",
+        ] {
             if let Some(p) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
                 .map(|d| d.join(tool))
                 .find(|p| p.is_file())
@@ -300,7 +302,7 @@ fn already_current_and_bad_version() {
 /// branch are removed, and the new `ab` never inherits the wrapper variables or `AB_REPO_ROOT`.
 #[test]
 fn repo_pinned_run_plans_in_a_worktree_and_scrubs_env() {
-    for mode in ["shared", "personal", "agent", "dirty"] {
+    for mode in ["shared", "personal", "agent", "unverified", "dirty"] {
         pinned_case(mode)
     }
 }
@@ -333,6 +335,7 @@ fn pinned_case(mode: &str) {
     let plan = r#"{"ok":true,"layout":"shared","fingerprint":"12345678901234567890123456789012","tier":0,"tier_name":"none","auto_merged_skills":[],"files":[]}"#;
     let plan = match mode {
         "personal" => r#"{"ok":true,"layout":"personal","tier":2,"tier_name":"agent","files":[]}"#,
+        "unverified" => r#"{"ok":true,"layout":"shared","tier":0,"tier_name":"none","files":[]}"#,
         "agent" => {
             r#"{"ok":true,"layout":"shared","fingerprint":"12345678901234567890123456789012","tier":2,"tier_name":"agent","files":[]}"#
         }
@@ -366,7 +369,7 @@ chmod +x node_modules/.bin/ab
         .unwrap();
     assert_eq!(
         out.status.code(),
-        Some(i32::from(matches!(mode, "agent" | "dirty"))),
+        Some(i32::from(matches!(mode, "agent" | "unverified" | "dirty"))),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -377,17 +380,21 @@ chmod +x node_modules/.bin/ab
     } else {
         let b = autobuild::board::Board::open(&db).unwrap();
         assert!(b.owns_supervisor_lease("live").unwrap());
+        if mode == "unverified" {
+            let msg = &b.read_messages(Some("intake"), None, None, 50).unwrap()[0].body;
+            assert!(msg.contains("ab skills upgrade --check") && !msg.contains("personal skills"));
+        }
         assert_eq!(
             b.read_messages(Some("intake"), None, None, 50)
                 .unwrap()
                 .len(),
-            usize::from(mode == "agent")
+            usize::from(matches!(mode, "agent" | "unverified"))
         );
     }
-    if matches!(mode, "agent" | "dirty") {
+    if matches!(mode, "agent" | "unverified" | "dirty") {
         assert_eq!(
             r["outcome"],
-            if mode == "agent" {
+            if matches!(mode, "agent" | "unverified") {
                 "escalate_tier2"
             } else {
                 "branch_ready"
@@ -449,5 +456,136 @@ chmod +x node_modules/.bin/ab
         fs::read_to_string(repo.join("package.json"))
             .unwrap()
             .contains("^99.0.0")
+    );
+}
+
+#[test]
+fn merged_pin_retries_sync_only_on_a_clean_matching_checkout() {
+    for spec in ["99.0.0", "^99.0.0", "~99.0.0", "failure"] {
+        let env = Env::new();
+        let repo = env.path("repo");
+        pin_dev_dependency(&repo);
+        let ab = env.install_copy("repo/node_modules/@defrex/autobuild-linux-x64/bin/ab");
+        let board =
+            autobuild::board::Board::open_and_init(&repo.join(".autobuild/board.db")).unwrap();
+        board.conn().execute_batch("INSERT INTO mechanical_upgrade_prs(binding,branch,target_branch,base_sha,head_sha,kind,version,fingerprint,auto_merged_skills_json,status,pr_number,pr_url,sync_status,created_at,updated_at,pm,package_dir_rel)
+        VALUES('forge','ab/upgrade-99.0.0','main','base','head','binary_and_skills','99.0.0','','[]','merged',1,'url','pending','now','now','bun','');").unwrap();
+        let log = env.path("installs");
+        support::write_exec(
+            &env.path("path/bun"),
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> "{}"
+{}
+mkdir -p node_modules/.bin
+printf '#!/bin/sh\necho ab 99.0.0\n' > node_modules/.bin/ab
+chmod +x node_modules/.bin/ab
+"#,
+                log.display(),
+                if spec == "failure" { "exit 1" } else { "" }
+            ),
+        );
+        let run = || {
+            let mut cmd = env.command(&ab, &repo);
+            npm_env(&mut cmd, &repo, &env.path("no-node"));
+            let out = cmd
+                .args(["--json", "upgrade", "--version", "99.0.0", "--no-restart"])
+                .output()
+                .unwrap();
+            let r = json(&out);
+            assert_eq!(out.status.success(), r["ok"] == true, "{r}");
+            assert_eq!(r["mechanical"]["status"], "merged", "{r}");
+            r
+        };
+        let pending = |r: Value| {
+            assert_eq!(r["outcome"], "manual_required", "{r}");
+            assert!(r["reason"].as_str().unwrap().contains("bun install"));
+            assert_eq!(r["mechanical"]["sync_status"], "pending");
+            assert!(!log.exists());
+        };
+        pending(run());
+        let version = if spec == "failure" { "99.0.0" } else { spec };
+        fs::write(
+            repo.join("package.json"),
+            serde_json::json!({"devDependencies":{"@defrex/autobuild":version}}).to_string(),
+        )
+        .unwrap();
+        pending(run());
+        support::fixture_git(&repo, &["commit", "-qam", "merged"]);
+        let r = run();
+        let failed = spec == "failure";
+        assert_eq!(
+            r["outcome"],
+            if failed {
+                "manual_required"
+            } else {
+                "upgraded"
+            },
+            "{r}"
+        );
+        assert_eq!(
+            r["mechanical"]["sync_status"],
+            if failed { "failed" } else { "done" }
+        );
+        assert_eq!(fs::read_to_string(log).unwrap(), "install\n");
+        assert_eq!(
+            board
+                .read_messages(Some("general"), None, None, 10)
+                .unwrap()
+                .len(),
+            usize::from(failed)
+        );
+        assert!(board.list_open_mechanical_upgrade_prs().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn shared_pin_commits_skills_links_and_ancestor_lockfile() {
+    let env = Env::new();
+    let repo = env.path("repo");
+    pin_dev_dependency(&repo);
+    let pkg = repo.join("app");
+    fs::create_dir(&pkg).unwrap();
+    fs::rename(repo.join("package.json"), pkg.join("package.json")).unwrap();
+    support::fixture_git(&repo, &["add", "."]);
+    support::fixture_git(&repo, &["commit", "-qm", "nested package"]);
+    let ab = env.install_copy("repo/app/node_modules/@defrex/autobuild-linux-x64/bin/ab");
+    support::write_exec(
+        &env.path("path/bun"),
+        r#"#!/bin/sh
+set -e
+if [ "$1" = add ]; then
+  echo '{"devDependencies":{"@defrex/autobuild":"99.0.0"}}' > package.json
+  echo updated > ../bun.lock
+fi
+mkdir -p node_modules/.bin
+cat > node_modules/.bin/ab <<'EOS'
+#!/bin/sh
+set -e
+case "$*" in
+  --version) echo "ab 99.0.0" ;;
+  *--plan*) echo '{"ok":true,"layout":"shared","fingerprint":"12345678901234567890123456789012","tier":1,"tier_name":"mechanical","files":[{"skill":"ab-lead","file":"SKILL.md"}]}' ;;
+  "skills upgrade")
+    mkdir -p .agents/skills/ab-lead .agents/skills/.ab-pristine/ab-lead .claude/skills
+    echo new > .agents/skills/ab-lead/SKILL.md
+    echo new > .agents/skills/.ab-pristine/ab-lead/SKILL.md
+    ln -s ../../.agents/skills/ab-lead .claude/skills/ab-lead ;;
+  *--check*) test -L .claude/skills/ab-lead ;;
+esac
+EOS
+chmod +x node_modules/.bin/ab
+"#,
+    );
+    let mut cmd = env.command(&ab, &repo);
+    npm_env(&mut cmd, &pkg, &env.path("no-node"));
+    let out = cmd
+        .args(["--json", "upgrade", "--version", "99.0.0", "--no-restart"])
+        .output()
+        .unwrap();
+    let r = json(&out);
+    assert_eq!(r["outcome"], "upgraded", "{r}");
+    assert_eq!(
+        support::fixture_git(&repo, &["diff", "--name-only", "HEAD^", "HEAD"]).trim(),
+        ".agents/skills/.ab-pristine/ab-lead/SKILL.md\n.agents/skills/ab-lead/SKILL.md\n.claude/skills/ab-lead\napp/package.json\nbun.lock"
     );
 }

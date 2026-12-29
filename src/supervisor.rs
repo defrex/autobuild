@@ -423,6 +423,7 @@ pub struct Supervisor {
     log_sink: SupervisorLogSink,
     ticket_watch: Option<TicketWatchWorker>,
     finalizer: Option<finalizer::FinalizerWorker>,
+    skill_home: Option<PathBuf>,
     retry_upgrade: bool,
     upgrades: Option<mechanical_upgrade::Worker>,
     forge_watch: Option<forge_watch::ForgeWatchWorker>,
@@ -485,6 +486,11 @@ impl Supervisor {
         Self::with_log_sink(repo_root, config, SupervisorLogSink::Stderr)
     }
 
+    #[doc(hidden)]
+    pub fn set_skill_home(&mut self, home: Option<PathBuf>) {
+        self.skill_home = home;
+    }
+
     pub fn with_log_sink(repo_root: PathBuf, config: Config, log_sink: SupervisorLogSink) -> Self {
         let fenced = Arc::new(AtomicBool::new(false));
         let hooks = {
@@ -515,6 +521,7 @@ impl Supervisor {
             log_sink,
             ticket_watch: None,
             finalizer: None,
+            skill_home: std::env::var_os("HOME").map(PathBuf::from),
             retry_upgrade: false,
             upgrades: None,
             forge_watch: None,
@@ -1102,10 +1109,10 @@ impl Supervisor {
                 layout,
                 &crate::skills::SkillDistribution::embedded(),
                 env!("CARGO_PKG_VERSION"),
+                self.skill_home.as_deref(),
                 stop.clone(),
             );
-            self.retry_upgrade =
-                matches!(outcome.outcome, skill_upgrade_notice::NoticeOutcome::Busy);
+            self.retry_upgrade = outcome.outcome.retry();
             if let Some(line) = outcome.log_line() {
                 self.log_sink.log(line);
             }

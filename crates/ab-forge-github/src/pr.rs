@@ -617,6 +617,15 @@ fn objections(reviews: &[Value]) -> Result<bool, AdapterError> {
         {
             continue;
         }
+        // Deleted accounts have no stable identity. Their approval cannot
+        // supersede another review, and an outstanding objection still blocks.
+        if r.get("user").is_some_and(Value::is_null) {
+            match r["state"].as_str() {
+                Some("CHANGES_REQUESTED") => return Ok(true),
+                Some("APPROVED" | "DISMISSED" | "COMMENTED" | "PENDING") => continue,
+                _ => return Err(AdapterError::upstream("unknown review state")),
+            }
+        }
         let login = r["user"]["login"]
             .as_str()
             .ok_or_else(|| AdapterError::upstream("missing reviewer"))?
@@ -625,10 +634,10 @@ fn objections(reviews: &[Value]) -> Result<bool, AdapterError> {
             Some("CHANGES_REQUESTED") => {
                 blocking.insert(login);
             }
-            Some("APPROVED" | "DISMISSED") => {
+            Some("APPROVED") => {
                 blocking.remove(&login);
             }
-            Some("COMMENTED" | "PENDING") => {}
+            Some("COMMENTED" | "PENDING" | "DISMISSED") => {}
             _ => return Err(AdapterError::upstream("unknown review state")),
         }
     }
@@ -638,6 +647,10 @@ fn objections(reviews: &[Value]) -> Result<bool, AdapterError> {
 #[test]
 fn comments_do_not_withdraw_objections() {
     let review = |s| json!({"user":{"login":"person"},"state":s});
+    assert!(!objections(&[review("DISMISSED")]).unwrap());
+    assert!(objections(&[review("CHANGES_REQUESTED"), review("DISMISSED")]).unwrap());
+    assert!(objections(&[json!({"user":null,"state":"CHANGES_REQUESTED"})]).unwrap());
+    assert!(!objections(&[json!({"user":null,"state":"COMMENTED"})]).unwrap());
     let mut list = vec![
         review("CHANGES_REQUESTED"),
         review("COMMENTED"),

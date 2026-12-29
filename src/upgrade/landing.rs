@@ -32,6 +32,7 @@ pub(crate) fn lock(root: &Path, wait: Duration) -> Result<Option<WorktreeLock>> 
     WorktreeLock::try_acquire_path_within(&path, wait.max(crate::worktree_lock::FORK_WINDOW_GRACE))
 }
 pub(crate) struct Landing<'a> {
+    pub shared: bool,
     pub root: &'a Path,
     pub config: &'a Config,
     pub board: Option<&'a mut Board>,
@@ -55,7 +56,29 @@ fn label(p: &Pr) -> String {
         p.head_sha
     )
 }
-pub(crate) fn escalation(p: &Pr, reason: &str) -> Notice {
+#[derive(Debug)]
+pub(crate) enum Deferred {
+    Busy,
+    Transport,
+}
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "merge target busy",
+            Self::Transport => "forge temporarily unavailable",
+        })
+    }
+}
+fn transport(e: anyhow::Error) -> anyhow::Error {
+    if e.downcast_ref::<ForgeRpcError>()
+        .is_some_and(|r| !matches!(r.code, ERR_RATE_LIMITED | ERR_UPSTREAM_ERROR))
+    {
+        e
+    } else {
+        e.context(Deferred::Transport)
+    }
+}
+pub(crate) fn escalation(p: &Pr, reason: &str, shared: bool) -> Notice {
     let procedure = if p.pm.is_some() {
         format!(
             "Update @defrex/autobuild to {} with {} in {} and include the lockfile. {}",
@@ -65,7 +88,7 @@ pub(crate) fn escalation(p: &Pr, reason: &str) -> Notice {
                 .as_deref()
                 .unwrap_or(Path::new("."))
                 .display(),
-            if p.fingerprint.is_empty() {
+            if !shared {
                 "Leave personal skills to startup."
             } else {
                 "Run the new ab skills upgrade and ab skills upgrade --check."
@@ -95,10 +118,40 @@ impl Landing<'_> {
     }
     pub fn git(&mut self, dir: &Path, args: &[&str]) -> Result<String> {
         self.guard()?;
-        let cmd = git::git_command_with_stop(dir, args, Some(&self.stop));
+        let result = self.run_git(dir, args, Some(&self.stop.clone()));
         self.guard()?;
-        let out = git::run_bounded_sharing_lock(cmd, self.opts(), self.lock, "repo-upgrade")?;
+        result
+    }
+    // Let the caller register cleanup before checking for takeover after creation.
+    pub fn create_branch(&mut self, p: &Pr) -> Result<()> {
         self.guard()?;
+        self.run_git(
+            self.root,
+            &[
+                "update-ref",
+                &format!("refs/heads/{}", p.branch),
+                &p.head_sha,
+                "",
+            ],
+            Some(&self.stop.clone()),
+        )?;
+        Ok(())
+    }
+    // Only for owned resources under the repository lock. Cleanup must survive cancellation.
+    pub fn cleanup_git(&mut self, args: &[&str]) -> Result<String> {
+        self.run_git(self.root, args, None)
+    }
+    fn run_git(&mut self, dir: &Path, args: &[&str], stop: Option<&AtomicBool>) -> Result<String> {
+        let cmd = git::git_command_with_stop(dir, args, stop);
+        if stop.is_some() {
+            self.guard()?;
+        }
+        let out = git::run_bounded_sharing_lock(
+            cmd,
+            BoundedGit::new(Duration::from_secs(90)).with_stop(stop),
+            self.lock,
+            "repo-upgrade",
+        )?;
         if !out.success() {
             let failure = git::BoundedOutput {
                 code: out.code,
@@ -156,10 +209,17 @@ impl Landing<'_> {
         Ok(())
     }
     pub fn commit(&mut self, p: &mut Pr, dir: &Path, plan: &serde_json::Value) -> Result<()> {
-        ensure!(
-            self.git(dir, &["symbolic-ref", "--short", "HEAD"])? == p.branch,
-            "unexpected worktree branch"
-        );
+        if p.pm.is_some() {
+            ensure!(
+                self.git(dir, &["symbolic-ref", "--short", "HEAD"])? == p.branch,
+                "unexpected worktree branch"
+            );
+        } else {
+            ensure!(
+                self.git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])? == "HEAD",
+                "expected detached upgrade worktree"
+            );
+        }
         ensure!(
             self.git(dir, &["rev-parse", "HEAD"])? == p.base_sha,
             "worktree moved"
@@ -258,13 +318,13 @@ impl Landing<'_> {
         if !self.config.forge.is_enabled() {
             let resource = format!("merge:{}", p.target_branch);
             let owner = format!("upgrade:{}", uuid::Uuid::new_v4());
-            let mut acquired = false;
+            self.guard()?;
+            if let Some(b) = self.board.as_deref_mut()
+                && !done(b.upgrade_target(self.holder, &resource, &owner, true)?)?
+            {
+                return Err(anyhow::Error::msg(Deferred::Busy));
+            }
             let ff = (|| -> Result<()> {
-                self.guard()?;
-                if let Some(b) = self.board.as_deref_mut() {
-                    acquired = done(b.upgrade_target(self.holder, &resource, &owner, true)?)?;
-                    ensure!(acquired, "merge target busy");
-                }
                 git::guard_upgrade_checkout(self.root, self.lock)?;
                 ensure!(
                     self.git(self.root, &["symbolic-ref", "--short", "HEAD"])? == p.target_branch
@@ -282,7 +342,7 @@ impl Landing<'_> {
                 );
                 Ok(())
             })();
-            if acquired && let Some(b) = self.board.as_deref_mut() {
+            if let Some(b) = self.board.as_deref_mut() {
                 done(b.upgrade_target(self.holder, &resource, &owner, false)?)?;
             }
             let mut notes = vec![];
@@ -308,13 +368,16 @@ impl Landing<'_> {
         }
         self.guard()?;
         ensure!(
-            self.client()?.capabilities()?.create_pr,
+            self.client()?.capabilities().map_err(transport)?.create_pr,
             "forge lacks create_pr"
         );
         p.binding = self.binding()?;
-        ensure!(self.remote(p)?.is_empty(), "remote branch already exists");
         ensure!(
-            self.lookup(p)?.is_none(),
+            self.remote(p).map_err(transport)?.is_empty(),
+            "remote branch already exists"
+        );
+        ensure!(
+            self.lookup(p).map_err(transport)?.is_none(),
             "PR already exists for this branch"
         );
         self.guard()?;
@@ -435,14 +498,16 @@ impl Landing<'_> {
             || pr.url.is_empty()
             || pr.head_branch != p.branch
             || pr.base_branch != p.target_branch
-            || pr.head_sha != p.head_sha
         {
             return self.escalate(p, "PR identity mismatch");
         }
         p.pr_number = Some(pr.number);
         p.pr_url = Some(pr.url);
         if pr.merged || pr.state == PrState::Merged {
-            return self.complete(p, false);
+            return self.complete(p, pr.head_sha != p.head_sha);
+        }
+        if pr.head_sha != p.head_sha {
+            return self.escalate(p, "PR head changed");
         }
         if pr.state == PrState::Closed {
             return self.escalate(p, "closed without merge");
@@ -475,7 +540,7 @@ impl Landing<'_> {
         Ok(())
     }
     fn escalate(&mut self, p: &mut Pr, why: &str) -> Result<Outcome> {
-        let n = escalation(p, why);
+        let n = escalation(p, why, self.shared);
         self.advance(p, "escalated", Some(n))?;
         Ok(Outcome::EscalateTier2)
     }
@@ -582,7 +647,7 @@ impl Landing<'_> {
         self.notify(
             p,
             got.merge_status.is_none()
-                || (p.requested && status.is_some_and(|s| s.auto_merge_enabled != Some(true))),
+                || (p.requested && status.is_some_and(|s| s.auto_merge_enabled == Some(false))),
         )?;
         if f.merge_policy != "director" || pr.state != PrState::Open || p.requested {
             return Ok(());
@@ -639,7 +704,7 @@ impl Landing<'_> {
         }
         Ok(())
     }
-    fn sync(&mut self, p: &mut Pr) -> Result<()> {
+    pub(super) fn sync(&mut self, p: &mut Pr) -> Result<()> {
         let rel = p
             .package_dir_rel
             .as_ref()

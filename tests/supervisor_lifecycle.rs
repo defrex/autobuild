@@ -2307,6 +2307,7 @@ fn startup_cycle_with(root: &Path, config: Config) -> Vec<String> {
     let buffer = Arc::new(SupervisorLogBuffer::new(500));
     let sink = SupervisorLogSink::buffered(Arc::clone(&buffer), root.join("supervisor-test.log"));
     let mut sup = Supervisor::with_log_sink(root.to_path_buf(), config, sink);
+    sup.set_skill_home(None);
     sup.startup().unwrap();
     sup.shutdown_signal().trigger(CancelReason::Shutdown);
     sup.run().unwrap();

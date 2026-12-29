@@ -260,7 +260,15 @@ pub fn run(
     if let Some(c) = &choice {
         report.target_version = Some(c.target.to_string());
         report.target_source = Some(c.source);
-        if c.already_current {
+        // A previous install can have succeeded just before the process died
+        // recording its sync. Reconcile that row even when the binary is current.
+        let reconcile_pin = !opts.dry_run
+            && c.target == installed
+            && matches!(method, InstallMethod::RepoPinnedNpm(_))
+            && uctx
+                .main_root
+                .is_some_and(|r| crate::config::board_db_path(r).exists());
+        if c.already_current && !reconcile_pin {
             return Ok(report.finish(Outcome::AlreadyCurrent));
         }
     }
@@ -559,6 +567,7 @@ fn repo_pinned_flow(
         None
     };
     let mut ctx = landing::Landing {
+        shared,
         root: main_root,
         config: &config,
         board: board.as_mut(),
@@ -572,11 +581,34 @@ fn repo_pinned_flow(
             .into_iter()
             .find(|r| r.branch == branch)
     {
-        let outcome = match row.status.as_str() {
+        let mut outcome = match row.status.as_str() {
             "opening" => ctx.resume(&mut row)?,
             "open" => Outcome::PrOpen,
-            _ => Outcome::BranchReady,
+            "merged" => Outcome::Upgraded,
+            other => anyhow::bail!("unexpected pending upgrade state {other}"),
         };
+        if outcome == Outcome::Upgraded {
+            let sync = ctx.sync(&mut row);
+            if row.sync_status.as_deref() == Some("done") && sync.is_ok() {
+                report.restart = Some((deps.restart)(Some(main_root), opts.no_restart, &v));
+            } else {
+                let why = sync
+                    .err()
+                    .map(|e| format!("{e:#}"))
+                    .unwrap_or_else(|| "dependencies are not synced".into());
+                report.reason = Some(format!(
+                    "Merged {} but {why}. Update a clean {} checkout to {} and run {} install in {}, then restart Autobuild.",
+                    row.head_sha,
+                    row.target_branch,
+                    v,
+                    row.pm.as_deref().unwrap_or("package manager"),
+                    main_root
+                        .join(row.package_dir_rel.as_deref().unwrap_or(Path::new("")))
+                        .display()
+                ));
+                outcome = Outcome::ManualRequired;
+            }
+        }
         report.actions.push(format!(
             "{} {} {}",
             row.branch,
@@ -585,6 +617,9 @@ fn repo_pinned_flow(
         ));
         report.mechanical = Some(row);
         return Ok(report.finish(outcome));
+    }
+    if report.installed_version == v {
+        return Ok(report.finish(Outcome::AlreadyCurrent));
     }
     let base_sha = ctx.git(
         main_root,
@@ -701,8 +736,19 @@ fn repo_pinned_flow(
     }
     let mut outcome = match result.and_then(|_| ctx.land(&mut p)) {
         Ok(o) => o,
+        Err(e) if p.id == 0 && e.is::<landing::Deferred>() => {
+            ctx.cleanup_git(&[
+                "update-ref",
+                "-d",
+                &format!("refs/heads/{}", p.branch),
+                &p.head_sha,
+            ])?;
+            report.reason = Some(format!("{e:#}. Retry ab upgrade."));
+            rp.next = vec![format!("ab upgrade --version {v}")];
+            Outcome::ManualRequired
+        }
         Err(e) if p.id == 0 => {
-            ctx.record(&p, Some(landing::escalation(&p, &e.to_string())))?;
+            ctx.record(&p, Some(landing::escalation(&p, &e.to_string(), shared)))?;
             report.reason = Some(format!("{e:#}"));
             Outcome::EscalateTier2
         }
@@ -772,6 +818,7 @@ fn repo_pinned_flow(
             vec!["Check the remote branch and retry ab upgrade or start ab up for recovery.".into()]
         }
         Outcome::EscalateTier2 => rp.next,
+        Outcome::ManualRequired if p.status != "landed" => rp.next,
         Outcome::PrOpen => vec![format!(
             "Follow {} and sync the checkout after merge.",
             p.pr_url.as_deref().unwrap_or("")

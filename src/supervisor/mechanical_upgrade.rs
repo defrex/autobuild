@@ -38,6 +38,7 @@ impl Supervisor {
         let root = self.repo_root.clone();
         let config = self.config.clone();
         let layout = self.layout.clone();
+        let home = self.skill_home.clone();
         let interval = Duration::from_secs(
             self.forge_poll_interval_override
                 .unwrap_or(config.forge.poll_interval_seconds),
@@ -49,6 +50,7 @@ impl Supervisor {
             .name("mechanical-upgrade".into())
             .spawn(move || {
                 while !signal.load(Ordering::SeqCst) {
+                    let mut busy = false;
                     let mut pass = || -> Result<()> {
                         let mut board = Board::open(&board_db_path(&root))?;
                         if retry && let Some(layout) = &layout {
@@ -58,10 +60,12 @@ impl Supervisor {
                                 layout,
                                 &crate::skills::SkillDistribution::embedded(),
                                 env!("CARGO_PKG_VERSION"),
+                                home.as_deref(),
                                 signal.clone(),
                             );
-                            retry =
+                            busy =
                                 matches!(notice.outcome, skill_upgrade_notice::NoticeOutcome::Busy);
+                            retry = notice.outcome.retry();
                             if let Some(line) = notice.log_line() {
                                 log.log(line)
                             }
@@ -74,6 +78,9 @@ impl Supervisor {
                         };
                         for mut p in board.pending_upgrades()? {
                             let mut ctx = Landing {
+                                shared: layout
+                                    .as_ref()
+                                    .is_some_and(|l| l.kind() == crate::config::LayoutKind::Shared),
                                 root: &root,
                                 config: &config,
                                 board: Some(&mut board),
@@ -94,7 +101,7 @@ impl Supervisor {
                     if !retry && !config.forge.is_enabled() {
                         break;
                     }
-                    thread::park_timeout(if retry {
+                    thread::park_timeout(if busy {
                         Duration::from_secs(1)
                     } else {
                         interval
