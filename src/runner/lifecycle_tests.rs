@@ -324,7 +324,7 @@ fn resume_env_is_set_on_resume_and_removed_on_fresh_turns() {
     );
 
     let mut director = Command::new("true");
-    apply_interactive_director_env(&mut director, tmp.path()).unwrap();
+    apply_interactive_director_env(&mut director, tmp.path(), tmp.path()).unwrap();
     let envs: BTreeMap<&OsStr, Option<&OsStr>> = director.get_envs().collect();
     assert_eq!(envs.get(OsStr::new("AB_RESUME_SESSION_ID")), Some(&None));
 
@@ -382,7 +382,7 @@ fn custom_runner_env_sets_model_and_runner_and_clears_elsewhere() {
 
     let mut director = Command::new("true");
     director.env("AB_MODEL", "stale").env("AB_RUNNER", "stale");
-    apply_interactive_director_env(&mut director, tmp.path()).unwrap();
+    apply_interactive_director_env(&mut director, tmp.path(), tmp.path()).unwrap();
     let envs: BTreeMap<&OsStr, Option<&OsStr>> = director.get_envs().collect();
     assert_eq!(envs.get(OsStr::new("AB_MODEL")), Some(&None));
     assert_eq!(envs.get(OsStr::new("AB_RUNNER")), Some(&None));
@@ -891,7 +891,7 @@ fn managed_board_binding_replaces_inherited_launch_context() {
             .env("AB_PROFILE", "stale")
             .env("AB_RESTART_RECORD", "stale");
         if interactive {
-            apply_interactive_director_env(&mut command, &root).unwrap();
+            apply_interactive_director_env(&mut command, &root, &root).unwrap();
         } else {
             apply_turn_env_for(&mut command, &req, &LaunchMode::fresh()).unwrap();
         }
