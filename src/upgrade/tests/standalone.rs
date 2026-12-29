@@ -272,6 +272,23 @@ fn corrupted_gzip() {
 }
 
 #[test]
+fn missing_gzip_trailer() {
+    let mut tgz = gz(&tar_bytes(&release_entries("2.3.0")));
+    tgz.truncate(tgz.len() - 8);
+    let t = release("2.3.0", tgz);
+    assert_fails_closed(&t, "2.3.0", Limits::default(), "gzip stream");
+}
+
+#[test]
+fn invalid_gzip_trailer() {
+    let mut tgz = gz(&tar_bytes(&release_entries("2.3.0")));
+    let crc = tgz.len() - 8;
+    tgz[crc] ^= 1;
+    let t = release("2.3.0", tgz);
+    assert_fails_closed(&t, "2.3.0", Limits::default(), "gzip stream");
+}
+
+#[test]
 fn oversized_download() {
     let t = release("2.3.0", gz(&tar_bytes(&release_entries("2.3.0"))));
     let limits = Limits {
@@ -450,8 +467,14 @@ fn total_cap_exactly_equal_passes() {
         ..Limits::default()
     };
     run(&t, dir.path(), "2.3.0", limits).unwrap();
-    // tar stops reading at the first end-of-archive block, so the cap that matters is the
-    // bytes before it; one below the last entry's data fails.
+    // Even padding after tar EOF counts toward the decompression limit.
+    let limits = Limits {
+        total_decompressed: raw.len() as u64 - 1,
+        ..Limits::default()
+    };
+    assert_fails_closed(&t, "2.3.0", limits, "decompressed archive exceeds");
+
+    // A cap below the last entry's data also fails.
     let dir = install_dir();
     let limits = Limits {
         total_decompressed: raw.len() as u64 - 1024 - 512,

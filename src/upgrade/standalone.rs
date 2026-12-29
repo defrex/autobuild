@@ -262,6 +262,11 @@ fn stage(bytes: &[u8], staging: &Path, limits: &Limits) -> Result<Vec<String>> {
         file.sync_all()?;
         set_exec_mode(&dest)?;
     }
+    // Tar stops at the first zero block. Drain through the same bounded reader so
+    // padding counts toward the limit and gzip validates its CRC and size trailer.
+    io::copy(&mut archive.into_inner(), &mut io::sink())
+        .context("failed to finish reading the release gzip stream")?;
+
     let missing: Vec<&str> = INSTALL_ORDER
         .iter()
         .copied()
