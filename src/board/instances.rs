@@ -69,6 +69,12 @@ pub fn delivery(db: &Connection, name: &str) -> Result<String> {
     Ok(i.id)
 }
 
+fn valid_qualifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 impl Board {
     pub fn instance(&self, name: &str) -> Result<Option<Instance>> {
         lookup(self.conn(), name)
@@ -103,6 +109,27 @@ impl Board {
             .unwrap();
     }
 
+    /// Reserve an additional qualified spelling for the same instance.
+    /// The original name and all existing turn/lease keys stay valid.
+    pub fn add_instance_alias(&mut self, id: &str, alias: &str) -> Result<()> {
+        let tx = self.write_tx()?;
+        let owner = lookup(&tx, id)?.ok_or_else(|| anyhow::anyhow!("unknown instance {id}"))?;
+        ensure!(
+            owner.kind == "reactive"
+                && owner.lifecycle == "active"
+                && alias
+                    .split_once(':')
+                    .is_some_and(|(role, q)| role == owner.role && valid_qualifier(q)),
+            "invalid instance alias"
+        );
+        tx.execute(
+            "INSERT INTO instance_names(name,instance_id) VALUES(?1,?2)",
+            params![alias, owner.id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Trusted provisioning for an existing reactive role. No message path calls this.
     pub fn create_reactive_instance(
         &mut self,
@@ -111,11 +138,7 @@ impl Board {
         home: &Path,
     ) -> Result<InstanceId> {
         ensure!(
-            home.is_absolute()
-                && !qualifier.is_empty()
-                && qualifier
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            home.is_absolute() && valid_qualifier(qualifier),
             "invalid instance binding"
         );
         let id = format!("{role}:{qualifier}");
@@ -139,7 +162,12 @@ impl Board {
                 tx.execute("INSERT INTO instances(id,kind,role,address,home,lifecycle,is_default) VALUES(?1,'reactive',?1,?1,?2,'active',1)",params![role,root.to_string_lossy()])?;
             }
         }
-        tx.execute("UPDATE instances SET lifecycle=CASE WHEN role IN(SELECT value FROM json_each(?1)) THEN 'active' ELSE 'disabled' END WHERE kind='reactive' AND lifecycle!='retired' AND (lifecycle='active') != (role IN(SELECT value FROM json_each(?1)))",[serde_json::to_string(&roles)?])?;
+        tx.execute(
+            "WITH enabled AS (SELECT value FROM json_each(?1))
+             UPDATE instances SET lifecycle=CASE WHEN role IN enabled THEN 'active' ELSE 'disabled' END
+             WHERE kind='reactive' AND lifecycle!='retired'
+               AND (lifecycle='active') != (role IN enabled)",
+             [serde_json::to_string(&roles)?])?;
         tx.execute(
             "UPDATE instances SET home=? WHERE home='' AND kind IN ('director','reactive','chat')",
             [root.to_string_lossy()],

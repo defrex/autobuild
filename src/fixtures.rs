@@ -3487,7 +3487,6 @@ mod tests {
             assert!(reply[0].body.contains("our DM"), "{reply:?}");
 
             // A reactive role answers its DM through a short-lived turn of its own.
-            h.board.seed_reactive("feedback");
             let id = h.board.ensure_dm_channel("feedback").unwrap();
             let msg = h.board.post_message(&id, None, "user", "hi", &[]).unwrap();
             let wid = h.wake_for_message("feedback", msg.id);

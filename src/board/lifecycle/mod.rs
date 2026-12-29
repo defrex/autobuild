@@ -1533,7 +1533,17 @@ impl Board {
                 return Ok(Err(LaunchRefusal::WriteLeaseBusy));
             }
         }
-        if let Some(prev)=resumed_from && !tx.query_row("SELECT EXISTS(SELECT 1 FROM turn_runs t JOIN turn_runs p ON p.id=?2 WHERE t.id=?1 AND coalesce(t.instance_id,t.actor)=coalesce(p.instance_id,p.actor) AND t.build_id IS p.build_id AND t.runner=p.runner)",params![spec.turn_id,prev],|r|r.get::<_,bool>(0))? {return Ok(Err(LaunchRefusal::RunnerChanged))}
+        if let Some(prev) = resumed_from
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turn_runs t JOIN turn_runs p ON p.id=?2
+             WHERE t.id=?1 AND coalesce(t.instance_id,t.actor)=coalesce(p.instance_id,p.actor)
+             AND t.build_id IS p.build_id AND t.runner=p.runner)",
+                params![spec.turn_id, prev],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(Err(LaunchRefusal::RunnerChanged));
+        }
         if let Some(bid) = spec.build_id
             && spec.review_turns_interval > 0
         {

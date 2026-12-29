@@ -593,7 +593,7 @@ fn launch_job(f: &mut Fixture, job: &SpecialistJob, turn_id: &str, resumed_from:
         supervisor_holder: GUARD,
         lease_holder: None,
         resumed_from_turn_id: resumed_from,
-        runner_session_id: Some("sess-1"),
+        runner_session_id: Some(&format!("sess-{turn_id}")),
         session_source: Some(SessionSource::Preassigned),
         prompt_delivery: Some(&delivery),
         claimed_wake_ids: &[],

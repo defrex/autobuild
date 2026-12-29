@@ -3067,7 +3067,14 @@ impl Board {
             .map(|j| j.instance.as_str())
             .or_else(|| owner.as_ref().map(|i| i.id.as_str()));
         if let Some(turn) = options.author_turn {
-            anyhow::ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM turn_runs t JOIN instances i ON i.id=t.instance_id WHERE t.id=?1 AND t.actor=?2 AND t.ended_at IS NULL AND t.instance_id=?3 AND i.lifecycle='active')",params![turn,author,bound],|r|r.get::<_,bool>(0))?,"stale or mismatched managed turn");
+            let live: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turn_runs t JOIN instances i ON i.id=t.instance_id
+                 WHERE t.id=?1 AND t.actor=?2 AND t.ended_at IS NULL
+                 AND t.instance_id=?3 AND i.lifecycle='active')",
+                params![turn, author, bound],
+                |r| r.get(0),
+            )?;
+            anyhow::ensure!(live, "stale or mismatched managed turn");
         }
         let author_key = bound.unwrap_or(author);
         // ADR 025 §4: a DM is one-to-one. Only `user` and the peer may post; refuse anyone
@@ -3106,9 +3113,25 @@ impl Board {
         let mentions_json = serde_json::to_string(&mentions)?;
         let attachments_json = serde_json::to_string(attachments)?;
 
-        tx.prepare_cached("INSERT INTO messages (channel_id, thread_id, author, body, mentions_json, attachments_json, created_at,author_instance_id,author_turn_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,?8,?9)")?.execute(params![cid, thread_id, author, body, mentions_json, attachments_json, now,bound,options.author_turn.or_else(||job.as_ref()?.turn.as_deref())],
-        )?;
+        let author_turn = options
+            .author_turn
+            .or_else(|| job.as_ref()?.turn.as_deref());
+        tx.prepare_cached(
+            "INSERT INTO messages (channel_id, thread_id, author, body, mentions_json,
+             attachments_json, created_at, author_instance_id, author_turn_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?
+        .execute(params![
+            cid,
+            thread_id,
+            author,
+            body,
+            mentions_json,
+            attachments_json,
+            now,
+            bound,
+            author_turn
+        ])?;
         let msg_id = tx.last_insert_rowid();
 
         // Schedule authors never consume an inbox or hold an actor cursor.
@@ -3231,8 +3254,7 @@ impl Board {
     /// Suppresses wakes for finished (`merged` or `aborted`) builds so audit posts or later
     /// comments do not enqueue zombie lead wakes. Note: this covers `post_message` routing only;
     /// an already-running specialist finishing after abort may still call `enqueue_wake`
-    /// (`specialist_done`), which `Supervisor::dispatch_reactive_lead` drains without launching
-    /// a turn.
+    /// (`specialist_done`), recorded as already done for the exact finished Build.
     fn insert_message_wakes_tx(
         tx: &Transaction<'_>,
         wake_targets: Vec<(String, String)>,
@@ -3495,17 +3517,25 @@ impl Board {
         }
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        let owner = super::instances::canonical(&tx, actor)?;
         for id in wake_ids {
             anyhow::ensure!(
                 tx.query_row(
                     "SELECT coalesce(target_instance_id,target)=?1 FROM wakes WHERE id=?2",
-                    params![super::instances::canonical(&tx, actor)?, id],
+                    params![owner, id],
                     |r| r.get::<_, bool>(0)
                 )?,
                 "wake belongs to another actor"
             );
         }
-        Self::complete_wakes_tx(&tx, wake_ids, &now)?;
+        // A supervisor may have claimed a wake while the CLI was printing.
+        // Only pending rows are still ours to acknowledge.
+        for id in wake_ids {
+            tx.execute(
+                "UPDATE wakes SET status='done',processed_at=?2 WHERE id=?1 AND status='pending'",
+                params![id, now],
+            )?;
+        }
         for (channel_id, last_id) in cursors {
             Self::set_cursor_tx(&tx, actor, channel_id, *last_id)?;
         }
@@ -3688,7 +3718,13 @@ impl Board {
         let cid = channel_id.map(normalize_channel_id);
         let now = now_rfc3339();
         let tx = self.write_tx()?;
-        let late=reason=="specialist_done" && tx.query_row("SELECT EXISTS(SELECT 1 FROM builds b JOIN channels c ON b.id=c.build_id WHERE b.lead_instance_id=?1 AND c.id=?2 AND b.status IN ('merged','aborted'))",params![target,cid],|r|r.get::<_,bool>(0))?;
+        let late = reason == "specialist_done"
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM builds b JOIN channels c ON b.id=c.build_id
+             WHERE b.lead_instance_id=?1 AND c.id=?2 AND b.status IN ('merged','aborted'))",
+                params![target, cid],
+                |r| r.get::<_, bool>(0),
+            )?;
         let target = if late {
             target.into()
         } else {
@@ -4550,7 +4586,7 @@ impl Board {
             let mut stmt = self.conn().prepare(
                 "SELECT channel_id, last_read_message_id
                  FROM actor_cursors
-                 WHERE actor = ?1
+                 WHERE coalesce(actor_instance_id,actor)=coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)
                  ORDER BY channel_id ASC",
             )?;
             let mut rows = stmt.query(params![actor])?;

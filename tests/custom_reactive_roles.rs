@@ -660,12 +660,8 @@ fn same_role_instances_coalesce_by_identity_and_share_breaker() {
     let mut b = user.open_board().unwrap();
     b.create_reactive_instance("feedback", "west", &root)
         .unwrap();
-    b.conn()
-        .execute(
-            "INSERT INTO instance_names VALUES('feedback:w','feedback:west')",
-            [],
-        )
-        .unwrap();
+    b.add_instance_alias("feedback:west", "feedback:w").unwrap();
+    assert!(b.add_instance_alias("feedback", "feedback:w").is_err());
     let a = user.dm_open("feedback").unwrap();
     let w = user.dm_open("feedback:w").unwrap();
     assert_ne!(a.id, w.id);
@@ -769,4 +765,29 @@ fn qualified_contact_cli_and_atomic_refusal() {
     }
     assert!(b.instance("ops:missing").unwrap().is_none());
     assert_eq!(before, b.latest_event_id().unwrap());
+}
+
+#[test]
+fn held_assignment_keeps_its_wakes_while_the_default_progresses() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    init_repo(&root, &base_config("sh:cat >/dev/null", ""));
+    let user = svc(&root, "user");
+    user.init(false).unwrap();
+    let mut b = user.open_board().unwrap();
+    b.create_reactive_instance("feedback", "west", &root)
+        .unwrap();
+    seed_held(&root, "feedback:west");
+    user.msg_post("general", "@feedback:west @feedback ping", None, &[])
+        .unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    assert_eq!(sup.tick_once().unwrap(), 1);
+    wait_idle(&mut sup);
+    assert_eq!(
+        b.list_pending_wakes(Some("feedback:west")).unwrap().len(),
+        1
+    );
+    assert!(b.list_pending_wakes(Some("feedback")).unwrap().is_empty());
+    assert!(b.launch_hold("feedback:west", None).unwrap().is_some());
+    assert!(b.launch_hold("feedback", None).unwrap().is_none());
 }
