@@ -1197,6 +1197,35 @@ pub fn load_custom_skill(
     Ok(parts.join("\n\n---\n\n"))
 }
 
+/// Read from the selected source, never from the assignment's working directory.
+pub fn profile_skill(
+    profile: &crate::config::profile::ResolvedProfile,
+    name: &str,
+) -> Result<String> {
+    let mut parts = Vec::new();
+    if let Some(path) = profile.skills.get(name) {
+        let source = &profile.origins[&format!("roles.{name}.skill")].base;
+        if let Ok(file) = path.canonicalize() {
+            if !file.starts_with(source.canonicalize()?) {
+                bail!("skill escapes source: {}", path.display());
+            }
+            if let Ok(body) = fs::read_to_string(file) {
+                parts.push(format!("Skill source: {}\n{body}", path.display()));
+            }
+        } else if let Some(body) = default_skill_content(&profile.skill_keys[name]) {
+            parts.push(body.to_owned());
+        }
+    }
+    let role = profile.roster.get(name).context("missing reactive role")?;
+    if let Some(prompt) = role.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
+        parts.push(prompt.clone());
+    }
+    if parts.is_empty() {
+        bail!("role {name} needs a readable skill or nonblank prompt")
+    }
+    Ok(parts.join("\n\n---\n\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3112,6 +3141,8 @@ mod tests {
         "toml-checkout",
         "toml-profile",
         "toml-live",
+        "toml-assignments",
+        "sh-assignments",
         "toml-local",
         "toml-1x",
         "sh",
@@ -3170,6 +3201,10 @@ mod tests {
     /// tests/doctor_profile.rs exercises all four blocks together through the binary.
     #[test]
     fn guide_profile_examples_are_covered_by_the_cookbook_fixture() {
+        let assignments = guide_blocks("toml-assignments");
+        assert_eq!(assignments.len(), 1);
+        assert_eq!(assignments[0].0, "ab-guide/references/cookbook.md");
+        toml::from_str::<toml::Table>(&assignments[0].1).unwrap();
         let live = guide_blocks("toml-live");
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].0, "ab-guide/references/cookbook.md");
@@ -3350,7 +3385,9 @@ mod tests {
         use clap::error::ErrorKind as ClapErrorKind;
 
         let valid = guide_ab_invocations("sh");
-        for (rel, line, words) in &valid {
+        let assignment_commands = guide_ab_invocations("sh-assignments");
+        assert_eq!(assignment_commands.len(), 8);
+        for (rel, line, words) in valid.iter().chain(&assignment_commands) {
             if let Err(err) = crate::cli::Cli::try_parse_from(words) {
                 panic!("{rel}: `{line}` does not parse ({words:?}):\n{err}");
             }

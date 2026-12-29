@@ -3175,6 +3175,7 @@ impl Board {
                 |r| r.get(0),
             )?;
             anyhow::ensure!(live, "stale or mismatched managed turn");
+            super::assignments::check_home(tx, author)?;
         }
         let author_key = bound.unwrap_or(author);
         // ADR 025 §4: a DM is one-to-one. Only `user` and the peer may post; refuse anyone
@@ -3182,6 +3183,7 @@ impl Board {
         // `system` may also post (ADR 027 §3: chat-agent failure and breaker notices); it wakes
         // nobody, because DM routing wakes only on `user`.
         let dm_peer = if channel.kind == "dm" {
+            anyhow::ensure!(channel.archived_at.is_none(), "archived DM is read-only");
             let peer = channel
                 .peer
                 .clone()
@@ -3189,6 +3191,9 @@ impl Board {
             let peer = super::instances::canonical(tx, &peer)?;
             if author != "user" && author != "system" && author_key != peer {
                 anyhow::bail!("permission denied: only `user` and `{peer}` may post in #{cid}");
+            }
+            if author == "user" {
+                anyhow::ensure!(!super::assignments::closing(tx, &peer)?, "inactive peer");
             }
             Some(peer)
         } else {
@@ -3292,7 +3297,10 @@ impl Board {
                 m.clone()
             };
             if let Some(i) = super::instances::lookup(tx, &name)? {
-                if i.kind == "chat" || i.kind == "specialist" {
+                if i.kind == "chat"
+                    || i.kind == "specialist"
+                    || (i.kind == "director" && i.lifecycle != "active")
+                {
                     continue;
                 }
                 if i.lifecycle == "retired" {
@@ -3301,12 +3309,17 @@ impl Board {
                     }
                     anyhow::bail!("retired instance {name}");
                 }
+                if i.kind == "reactive" && options.enabled_custom_reactive_roles.contains(&i.role) {
+                    super::instances::delivery(tx, &name)?;
+                }
                 if i.kind != "reactive"
                     || (i.lifecycle == "active"
                         && options.enabled_custom_reactive_roles.contains(&i.role))
                 {
                     wake_targets.push((i.id, "mention".into()));
                 }
+            } else if options.enabled_custom_reactive_roles.contains(m) {
+                anyhow::bail!("no default instance for {m}");
             } else if let Some((role, _)) = m.split_once(':')
                 && (matches!(role, "lead" | "director")
                     || options
@@ -3356,6 +3369,7 @@ impl Board {
         if channel.kind == "custom"
             && let Some(responder) = options.custom_responder
             && author != responder
+            && !super::assignments::closing(tx, responder)?
             && !wake_targets.iter().any(|(t, _)| t == responder)
         {
             wake_targets.push((responder.to_string(), default_reason.to_string()));
@@ -3716,7 +3730,8 @@ impl Board {
         // Only pending rows are still ours to acknowledge.
         for id in wake_ids {
             tx.execute(
-                "UPDATE wakes SET status='done',processed_at=?2 WHERE id=?1 AND status='pending'",
+                "UPDATE wakes SET status='done',processed_at=?2 WHERE id=?1 AND status='pending'
+                 AND NOT EXISTS (SELECT 1 FROM assignments WHERE initial_wake=?1 AND completed_at IS NULL)",
                 params![id, now],
             )?;
         }

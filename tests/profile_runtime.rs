@@ -751,3 +751,537 @@ fn named_interactive_session_blocks_checkout_handoff() {
     drop(board);
     drop(profile.admit(&grants).unwrap());
 }
+
+fn plain() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for dir in ["notes", "admin", "bin"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("notes/AGENTS.md"), "native notes").unwrap();
+    fs::write(root.join("admin/CLAUDE.md"), "native admin").unwrap();
+    fs::write(root.join("profile.toml"), recipe("```toml-assignments\n")).unwrap();
+    let exe = root.join("bin/claude");
+    fs::write(
+        &exe,
+        r#"#!/bin/sh
+set -eu
+log="$AB_BOARD_STATE/$AB_ACTOR"
+test "$PWD" = "$AB_HOME"
+test -z "${AB_REPO_ROOT-}${AB_REPO-}${AB_BUILD-}"
+echo "$AB_TURN_ID $AB_ROLE $PWD $* ${AB_ASSIGNMENT_ID-}" >> "$log.calls"
+cat AGENTS.md CLAUDE.md >> "$log.local" 2>/dev/null || true
+cat > "$log.$AB_TURN_ID"
+case "$AB_ACTOR" in
+ helper:restart) if test -f "$AB_BOARD_STATE/pause"; then touch "$log.blocked"; sleep 60; fi ;;
+ helper:block*) sleep 60 ;;
+ helper:report) ab msg post general report ;;
+ helper:fail) exit 1 ;;
+ sysadmin)
+ if test -f "$AB_BOARD_STATE/delegate"; then
+    rm "$AB_BOARD_STATE/delegate"
+    ab spawn helper --dir ../notes --name child --prompt Check --reply-to general
+ fi
+ if ab spawn sysadmin --dir . --prompt clone --reply-to general; then touch "$log.bad"; fi
+ ab msg post general checked
+ ;;
+ claude-*) ab msg post "dm-$AB_ACTOR" answered ;;
+esac
+touch "$log.done"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+    tmp
+}
+fn plain_cmd(root: &Path) -> Command {
+    let mut c = profile(root);
+    c.env(
+        "PATH",
+        format!(
+            "{}:{}",
+            root.join("bin").display(),
+            std::env::var("PATH").unwrap()
+        ),
+    );
+    c
+}
+fn count(root: &Path, query: &str) -> i64 {
+    autobuild::board::open_read_only(&root.join("state/board.db"))
+        .unwrap()
+        .query_row(query, [], |r| r.get(0))
+        .unwrap()
+}
+fn spawn_helper(root: &Path, name: &str) -> Command {
+    let mut c = profile(root);
+    c.args([
+        "spawn",
+        "helper",
+        "--dir",
+        "notes",
+        "--name",
+        name,
+        "--prompt",
+        "Inspect",
+        "--reply-to",
+        "general",
+    ]);
+    c
+}
+#[test]
+fn zero_checkout_cookbook() {
+    let t = plain();
+    let r = t.path();
+    let mut up = Up::start(&mut plain_cmd(r), r);
+    let mut lines = recipe("```sh-assignments\n").lines();
+    let mut next = || ok(ab(r).args(lines.next().unwrap().split_whitespace().skip(1)));
+    assert!(next().contains("helper:audit"));
+    let generated = next();
+    assert!(generated.starts_with("helper:") && !generated.contains("helper:audit"));
+    up.wait(|_| {
+        count(
+            r,
+            "SELECT count(*) FROM assignments WHERE result='succeeded'",
+        ) == 2
+    });
+    assert!(next().contains("dm-helper-audit"));
+    next();
+    next();
+    up.wait(|_| {
+        count(
+            r,
+            "SELECT count(*) FROM turn_runs WHERE actor='helper:audit' AND ended_at IS NOT NULL",
+        ) >= 3
+    });
+    assert!(next().contains("helper:audit"));
+    next();
+    up.wait(|s| s.matches("supervisor ready").count() >= 2);
+    next();
+    fail(&mut spawn_helper(r, "audit"));
+    fail(profile(r).args(["msg", "post", "general", "@helper:audit"]));
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM messages WHERE author='system' AND body LIKE 'Assignment helper:audit:%'"
+        ),
+        1
+    );
+    for table in ["builds", "specialist_jobs", "tickets"] {
+        assert_eq!(count(r, &format!("SELECT count(*) FROM {table}")), 0);
+    }
+    assert_eq!(
+        count(r, "SELECT count(*) FROM instances WHERE kind='director'"),
+        0
+    );
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM wakes WHERE target_instance_id IS NULL"
+        ),
+        0
+    );
+    assert!(
+        fs::read_to_string(r.join("state/helper:audit.local"))
+            .unwrap()
+            .contains("native notes")
+    );
+    assert!(!r.join("notes/.git").exists() && !r.join("notes/.autobuild").exists());
+    up.stop()
+}
+#[test]
+fn profile_contacts_and_home_drift() {
+    let t = plain();
+    let r = t.path();
+    let mut up = Up::start(&mut plain_cmd(r), r);
+    for args in [
+        &["msg", "post", "general", "@sysadmin @helper"][..],
+        &["dm", "open", "helper"],
+        &["inbox", "--actor", "helper"],
+        &[
+            "timer", "set", "--in", "5s", "--target", "helper", "--note", "x",
+        ],
+        &[
+            "spawn",
+            "sysadmin",
+            "--dir",
+            ".",
+            "--prompt",
+            "clone",
+            "--reply-to",
+            "general",
+        ],
+        &["dm", "new", "claude", "--dir", "profile.toml"],
+    ] {
+        fail(plain_cmd(r).args(args));
+    }
+    assert_eq!(count(r, "SELECT count(*) FROM messages"), 0);
+    fs::rename(r.join("admin"), r.join("original")).unwrap();
+    fs::create_dir(r.join("admin")).unwrap();
+    ok(profile(r).args(["msg", "post", "general", "@sysadmin inspect"]));
+    ok(profile(r).args(["msg", "post", "intake", "@sysadmin inspect"]));
+    assert!(ok(profile(r).arg("status")).contains("replaced"));
+    up.stop();
+    up = Up::start(&mut plain_cmd(r), r);
+    ok(&mut spawn_helper(r, "report"));
+    up.wait(|_| {
+        count(
+            r,
+            "SELECT count(*) FROM assignments WHERE result='succeeded'",
+        ) == 1
+    });
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM messages WHERE author='helper:report' AND author_turn_id IS NOT NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM messages WHERE body LIKE 'Assignment helper:report:%'"
+        ),
+        0
+    );
+    assert!(!r.join("state/sysadmin.calls").exists());
+    fs::remove_dir(r.join("admin")).unwrap();
+    fs::rename(r.join("original"), r.join("admin")).unwrap();
+    up.wait(|_| r.join("state/sysadmin.done").exists());
+    assert!(!r.join("state/sysadmin.bad").exists());
+    assert_eq!(
+        count(r, "SELECT count(*) FROM turn_runs WHERE actor='sysadmin'"),
+        1
+    );
+    assert_eq!(
+        count(r, "SELECT count(*) FROM messages WHERE body='checked'"),
+        1
+    );
+    ok(plain_cmd(r).args(["dm", "new", "claude", "--dir", "notes"]));
+    ok(profile(r).args(["msg", "post", "dm-claude-1", "@helper"]));
+    up.wait(|_| r.join("state/claude-1.done").exists());
+    assert!(ok(profile(r).args(["msg", "read", "dm-claude-1"])).contains("answered"));
+    up.stop()
+}
+#[test]
+fn profile_capacity_termination_and_failure() {
+    let t = plain();
+    let r = t.path();
+    let mut up = Up::start(&mut plain_cmd(r), r);
+    ok(&mut spawn_helper(r, "block"));
+    up.wait(|_| r.join("state/helper:block.calls").exists());
+    ok(&mut spawn_helper(r, "fail"));
+    ok(&mut spawn_helper(r, "queued"));
+    ok(profile(r).args(["terminate", "helper:queued"]));
+    ok(profile(r).args(["msg", "post", "general", "@sysadmin test"]));
+    up.wait(|_| r.join("state/sysadmin.done").exists());
+    assert!(!r.join("state/helper:fail.calls").exists());
+    ok(profile(r).args(["terminate", "helper:block"]));
+    up.wait(|_| count(r, "SELECT count(*) FROM assignments WHERE result='failed'") == 1);
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM assignments WHERE result='cancelled' AND state='terminated'"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM turn_runs WHERE outcome_cause='terminated'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(r, "SELECT count(*) FROM wakes WHERE target='director'"),
+        0
+    );
+    up.stop()
+}
+
+#[test]
+fn managed_requester_and_atomic_admission() {
+    let t = plain();
+    let r = t.path();
+    let mut up = Up::start(&mut plain_cmd(r), r);
+    fs::write(r.join("state/delegate"), "").unwrap();
+    ok(profile(r).args(["msg", "post", "general", "@sysadmin delegate"]));
+    up.wait(|_| count(r,"SELECT count(*) FROM wakes WHERE reason='assignment_done' AND target_instance_id='sysadmin' AND status='done'")==1);
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM assignments WHERE requester_instance_id='sysadmin'"
+        ),
+        1
+    );
+    ok(profile(r).args(["dm", "open", "helper:child"]));
+    for channel in ["dm-helper-child", "absent"] {
+        fail(profile(r).args([
+            "spawn",
+            "helper",
+            "--dir",
+            "notes",
+            "--prompt",
+            "x",
+            "--reply-to",
+            channel,
+        ]));
+    }
+    fail(spawn_helper(r, "bad").args(["--thread", "99999"]));
+    fail(spawn_helper(r, "bad").arg("--force"));
+    fail(spawn_helper(r, "bad").env("AB_ACTOR", "sysadmin"));
+    let mut board = autobuild::board::Board::open(&r.join("state/board.db")).unwrap();
+    board
+        .add_instance_alias("helper:child", "helper:alias")
+        .unwrap();
+    fail(&mut spawn_helper(r, "alias"));
+    assert_eq!(count(r, "SELECT count(*) FROM assignments"), 1);
+    ok(profile(r).args(["msg", "post", "dm-helper-child", "follow-up"]));
+    up.wait(|_| {
+        count(
+            r,
+            "SELECT count(*) FROM turn_runs WHERE actor='helper:child' AND ended_at IS NOT NULL",
+        ) == 2
+    });
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM wakes WHERE reason='assignment_done'"
+        ),
+        1
+    );
+    up.stop();
+}
+
+#[test]
+fn symlinked_assignments_and_chats_never_follow_replacement() {
+    use std::os::unix::fs::symlink;
+    let t = plain();
+    let r = t.path();
+    let link = r.join("link");
+    symlink("notes", &link).unwrap();
+    let up = Up::start(&mut plain_cmd(r), r);
+    up.stop();
+    ok(profile(r).args([
+        "spawn",
+        "helper",
+        "--dir",
+        "link",
+        "--name",
+        "linked",
+        "--prompt",
+        "Inspect",
+        "--reply-to",
+        "general",
+    ]));
+    ok(plain_cmd(r).args(["dm", "new", "claude", "--dir", "link"]));
+    fs::remove_file(&link).unwrap();
+    symlink("missing", &link).unwrap();
+    fail(plain_cmd(r).args(["dm", "new", "claude", "--dir", "link"]));
+    fail(profile(r).args([
+        "spawn",
+        "helper",
+        "--dir",
+        "link",
+        "--prompt",
+        "Inspect",
+        "--reply-to",
+        "general",
+    ]));
+    ok(profile(r).args(["msg", "post", "dm-claude-1", "hello"]));
+    fs::remove_file(&link).unwrap();
+    symlink("admin", &link).unwrap();
+    let mut up = Up::start(&mut plain_cmd(r), r);
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM instance_home_pins WHERE hold IS NOT NULL"
+        ),
+        2
+    );
+    assert_eq!(count(r, "SELECT count(*) FROM turn_runs"), 0);
+    fs::remove_file(&link).unwrap();
+    symlink("notes", &link).unwrap();
+    up.wait(|_| {
+        count(
+            r,
+            "SELECT count(*) FROM turn_runs WHERE outcome='succeeded'",
+        ) == 2
+    });
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM instance_home_pins WHERE hold IS NOT NULL"
+        ),
+        0
+    );
+    up.stop();
+}
+
+#[test]
+fn source_skill_thread_timeout_and_role_breaker() {
+    let t = plain();
+    let r = t.path();
+    let config = r.join("profile.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("1800", "1")
+        .replace(
+            "instantiable = true",
+            "instantiable = true\nskill = 'private/instructions.md'\nmax_turns_per_hour = 1",
+        );
+    fs::write(&config, text).unwrap();
+    for path in ["private", "notes/private"] {
+        fs::create_dir(r.join(path)).unwrap();
+    }
+    fs::write(r.join("private/instructions.md"), "selected-source").unwrap();
+    fs::write(r.join("notes/private/instructions.md"), "decoy").unwrap();
+    let mut up = Up::start(&mut plain_cmd(r), r);
+    ok(profile(r).args(["msg", "post", "general", "parent"]));
+    ok(spawn_helper(r, "report").args(["--thread", "1"]));
+    up.wait(|_| {
+        count(
+            r,
+            "SELECT count(*) FROM assignments WHERE result='succeeded'",
+        ) == 1
+    });
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM messages WHERE author='system' AND thread_id=1"
+        ),
+        1
+    );
+    let call = fs::read_to_string(r.join("state/helper:report.calls")).unwrap();
+    let turn = call.split_whitespace().next().unwrap();
+    let prompt = fs::read_to_string(r.join(format!("state/helper:report.{turn}"))).unwrap();
+    assert!(
+        prompt.contains("selected-source")
+            && prompt.contains("Inspect")
+            && prompt.contains("--thread 1")
+            && !prompt.contains("decoy")
+    );
+    assert_eq!(
+        fs::read_to_string(r.join("notes/private/instructions.md")).unwrap(),
+        "decoy"
+    );
+    ok(&mut spawn_helper(r, "block"));
+    up.wait(|_| {
+        count(
+            r,
+            "SELECT count(*) FROM role_circuit_breakers WHERE role='helper' AND paused",
+        ) == 1
+    });
+    ok(profile(r).args(["role", "resume", "helper"]));
+    up.wait(|_| {
+        count(
+            r,
+            "SELECT count(*) FROM assignments WHERE result='timed_out'",
+        ) == 1
+    });
+    assert_eq!(
+        count(r, "SELECT count(*) FROM wakes WHERE target='director'"),
+        0
+    );
+    up.stop();
+}
+
+#[test]
+fn profile_cap_reload_and_invalid_snapshot() {
+    let t = plain();
+    let r = t.path();
+    let path = r.join("profile.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    let mut up = Up::start(&mut plain_cmd(r), r);
+    ok(&mut spawn_helper(r, "block"));
+    up.wait(|_| r.join("state/helper:block.calls").exists());
+    ok(&mut spawn_helper(r, "second"));
+    fs::write(&path, original.replace("turns = 1", "turns = 0")).unwrap();
+    up.wait(|s| s.contains("keeping previous profile"));
+    assert!(!r.join("state/helper:second.calls").exists());
+    fs::write(&path, original.replace("turns = 1", "turns = 2")).unwrap();
+    up.wait(|_| r.join("state/helper:second.done").exists());
+    ok(profile(r).args(["terminate", "helper:block"]));
+    up.wait(|_| {
+        count(
+            r,
+            "SELECT count(*) FROM assignments WHERE state='terminated'",
+        ) == 1
+    });
+    up.stop();
+}
+
+#[test]
+fn interrupted_assignment_resumes_once_in_its_original_home() {
+    let t = plain();
+    let r = t.path();
+    let mut up = Up::start(&mut plain_cmd(r), r);
+    fs::write(r.join("state/pause"), "").unwrap();
+    ok(&mut spawn_helper(r, "restart"));
+    up.wait(|_| r.join("state/helper:restart.blocked").exists());
+    up.stop();
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM assignments WHERE completed_at IS NOT NULL"
+        ),
+        0
+    );
+    fs::remove_file(r.join("state/pause")).unwrap();
+    fs::rename(r.join("notes"), r.join("saved")).unwrap();
+    let mut up = Up::start(&mut plain_cmd(r), r);
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM instance_home_pins WHERE hold IS NOT NULL"
+        ),
+        1
+    );
+    fs::rename(r.join("saved"), r.join("notes")).unwrap();
+    up.wait(|_| {
+        count(
+            r,
+            "SELECT count(*) FROM assignments WHERE result='succeeded'",
+        ) == 1
+    });
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM turn_runs a JOIN turn_runs b ON a.resumed_from_turn_id=b.id WHERE a.instance_id=b.instance_id AND a.runner_session_id=b.runner_session_id"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM messages WHERE body LIKE 'Assignment helper:restart:%'"
+        ),
+        1
+    );
+    up.stop();
+}
+
+#[test]
+fn missing_before_admission_and_changed_declaration_are_refused() {
+    let t = plain();
+    let r = t.path();
+    fs::rename(r.join("admin"), r.join("saved")).unwrap();
+    fail(profile(r).args(["up", "--no-tui"]));
+    assert!(!r.join("state/board.db").exists());
+    std::os::unix::fs::symlink("saved", r.join("admin")).unwrap();
+    let up = Up::start(&mut plain_cmd(r), r);
+    up.stop();
+    fs::remove_file(r.join("admin")).unwrap();
+    assert!(ok(profile(r).arg("status")).contains("missing home"));
+    fail(profile(r).arg("doctor"));
+    let path = r.join("profile.toml");
+    fs::write(
+        &path,
+        fs::read_to_string(&path)
+            .unwrap()
+            .replace("home = \"admin\"", "home = \"saved\""),
+    )
+    .unwrap();
+    fail(profile(r).arg("status"));
+    fail(profile(r).args(["up", "--no-tui"]));
+}

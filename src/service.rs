@@ -1643,14 +1643,45 @@ impl Service {
         caller: &str,
         actor: Option<&str>,
         ack: bool,
-        channels: &[&str],
+        profile: &crate::config::profile::ResolvedProfile,
         emit: &mut dyn FnMut(&InboxResponse) -> Result<()>,
     ) -> Result<()> {
-        let target = Self::board_target(caller, actor, false, ack)?;
+        let mut target = Self::board_target(caller, actor, false, ack)?;
+        if caller != "user" && target != caller {
+            bail!("only own inbox available")
+        }
+        let mut channels = vec![];
+        let dm;
+        if target == "user" {
+            channels.extend(crate::board::REPO_CHANNELS.iter().copied());
+            channels.extend(
+                profile
+                    .channels
+                    .iter()
+                    .filter(|(_, c)| c.enabled)
+                    .map(|(name, _)| name.as_str()),
+            );
+        } else if !crate::board::is_external_agent_actor(&target) {
+            target = board.profile_target(profile, &target)?;
+            for (name, c) in &profile.channels {
+                if c.enabled
+                    && let Some(r) = &c.responder
+                    && crate::board::instances::canonical(board.conn(), r)? == target
+                {
+                    channels.push(name.as_str());
+                }
+            }
+            dm = board.dm_channel_for_peer(&target)?;
+            if let Some(ch) = &dm
+                && ch.archived_at.is_none()
+            {
+                channels.push(&ch.id);
+            }
+        }
         let (inbox, plan) = if crate::board::is_external_agent_actor(&target) {
             Self::external_inbox(board, &target)?
         } else {
-            Self::channel_inbox(board, &target, channels, false)?
+            Self::channel_inbox(board, &target, &channels, false)?
         };
         emit(&inbox)?;
         if ack {
@@ -3533,8 +3564,38 @@ impl Service {
         model: Option<&str>,
         path: Option<&std::ffi::OsStr>,
     ) -> Result<(crate::board::chat_agents::ChatAgent, Channel)> {
-        use crate::board::chat_agents::{CHAT_HARNESSES, chat_harness_label};
         self.require_user("start a chat agent")?;
+        Self::chat_at(
+            &mut self.open_board()?,
+            runner,
+            model,
+            path,
+            &self.repo_root,
+        )
+    }
+    pub fn dm_new_at(
+        &self,
+        runner: &str,
+        model: Option<&str>,
+        dir: &Path,
+    ) -> Result<(crate::board::chat_agents::ChatAgent, Channel)> {
+        self.require_user("start a chat agent")?;
+        Self::chat_at(
+            &mut self.open_board()?,
+            runner,
+            model,
+            std::env::var_os("PATH").as_deref(),
+            dir,
+        )
+    }
+    pub fn chat_at(
+        board: &mut Board,
+        runner: &str,
+        model: Option<&str>,
+        path: Option<&std::ffi::OsStr>,
+        dir: &Path,
+    ) -> Result<(crate::board::chat_agents::ChatAgent, Channel)> {
+        use crate::board::chat_agents::{CHAT_HARNESSES, chat_harness_label};
         let runner = runner.trim();
         if chat_harness_label(runner).is_none() {
             let known: Vec<&str> = CHAT_HARNESSES.iter().map(|(r, _)| *r).collect();
@@ -3547,7 +3608,7 @@ impl Service {
             bail!("`{runner}` is not on PATH");
         }
         let model = model.map(str::trim).filter(|m| !m.is_empty());
-        self.open_board()?.create_chat_agent(runner, model)
+        board.create_chat_at(runner, model, Some(dir))
     }
 
     /// Archives the user's chat with `peer` (`ab dm archive`, ADR 027 §4). Idempotent. A running

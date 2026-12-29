@@ -20,7 +20,14 @@ pub type ScopedOverrides = Map<Vec<board::RunnerOverride>>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Limits {
+    max_concurrent_turns: Option<usize>,
+    turn_timeout_seconds: Option<u64>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Profile {
+    runtime: Option<Limits>,
     profile_version: u32,
     state_dir: PathBuf,
     #[serde(default)]
@@ -74,6 +81,8 @@ impl Repo {
 /// metadata are safe to render. Bases for hooks and trackers are in origins.
 #[derive(Default)]
 pub struct ResolvedProfile {
+    pub runtime: RuntimeConfig,
+    pub skill_keys: Map<String>,
     pub state_dir: PathBuf,
     pub checkouts: Map<PathBuf>,
     pub repos: Map<Repo>,
@@ -121,6 +130,9 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 pub fn resolve_profile(path: &Path, runtime: &ScopedOverrides) -> Result<ResolvedProfile> {
+    resolve_inner(path, runtime, false)
+}
+fn resolve_inner(path: &Path, runtime: &ScopedOverrides, live: bool) -> Result<ResolvedProfile> {
     let path = std::path::absolute(path)?;
     let base = path.parent().context("expected profile file")?;
     let profile: Profile = read(&path).with_context(|| {
@@ -140,6 +152,34 @@ pub fn resolve_profile(path: &Path, runtime: &ScopedOverrides) -> Result<Resolve
         .context("state_dir: check directory and ancestors")?,
         ..Default::default()
     };
+    let cap = profile
+        .runtime
+        .as_ref()
+        .and_then(|r| r.max_concurrent_turns);
+    let timeout = profile.runtime.and_then(|r| r.turn_timeout_seconds);
+    for (field, set) in [
+        ("max_concurrent_turns", cap.is_some()),
+        ("turn_timeout_seconds", timeout.is_some()),
+    ] {
+        let k = format!("runtime.{field}");
+        let mut origin = Origin::profile(&path, &k);
+        if !set {
+            origin.layer = "default";
+        }
+        out.origins.insert(k, origin);
+    }
+    if let Some(n) = cap {
+        if n == 0 {
+            bail!("runtime.max_concurrent_turns must be positive")
+        }
+        out.runtime.max_concurrent_turns = n;
+    }
+    if let Some(n) = timeout {
+        if !(1..=MAX_TURN_TIMEOUT_SECONDS).contains(&n) {
+            bail!("invalid runtime.turn_timeout_seconds")
+        }
+        out.runtime.turn_timeout_seconds = n;
+    }
     out.pins.state(&path, &out.state_dir)?;
     out.origins
         .insert("state_dir".into(), Origin::profile(&path, "state_dir"));
@@ -203,7 +243,7 @@ pub fn resolve_profile(path: &Path, runtime: &ScopedOverrides) -> Result<Resolve
         src.reserve(&mut out)?;
     }
     for src in &sources {
-        src.compose(&mut out, runtime)?;
+        src.compose(&mut out, runtime, live)?;
     }
     if out.roster.iter().count() > 64 {
         bail!("roles: select at most 64 active roles")
@@ -227,7 +267,12 @@ fn mapped(map: &Names, key: &str, at: &str) -> Result<String> {
 }
 
 impl Source {
-    fn compose(&self, out: &mut ResolvedProfile, runtime: &ScopedOverrides) -> Result<()> {
+    fn compose(
+        &self,
+        out: &mut ResolvedProfile,
+        runtime: &ScopedOverrides,
+        live: bool,
+    ) -> Result<()> {
         let sel = &self.sel;
         for (old, name) in &sel.trackers {
             out.trackers
@@ -254,12 +299,10 @@ impl Source {
             let mut role = self.roster.get(old).unwrap().clone();
             let at = format!("{}.roles.{old}", self.id);
             if let Some(home) = &mut role.home {
-                if !home.is_dir() {
+                if !live && !home.is_dir() {
                     bail!("{at}.home: provide an existing directory")
                 }
-                *home = home
-                    .canonicalize()
-                    .with_context(|| format!("{at}.home: check directory"))?;
+                *home = home.components().collect();
             }
             if let Some(prompt) = &role.prompt {
                 let routes = self.check_text(prompt, &format!("{at}.prompt"), out)?;
@@ -269,6 +312,10 @@ impl Source {
                 .skill(old, &role)
                 .with_context(|| format!("{at}.skill: check source path"))?
             {
+                out.skill_keys.insert(
+                    name.clone(),
+                    role.skill.clone().unwrap_or_else(|| old.clone()),
+                );
                 out.skills.insert(name.clone(), skill);
             }
             let scopes = if role.kind == Kind::ProjectLead {

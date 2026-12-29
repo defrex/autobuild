@@ -82,6 +82,18 @@ pub fn direct_messages_refresh_section(dm: &DmPromptContext<'_>) -> String {
     header(dm)
 }
 
+pub(crate) fn profile_section(dm: &DmPromptContext<'_>, state: &Path, fresh: bool) -> String {
+    let id = dm.channel_id;
+    let mut section = format!(
+        "## Direct Messages\nReply privately with ab msg post {id}. Mentions in this DM wake nobody."
+    );
+    if fresh {
+        section.push_str(&super::profile_messages(id, dm.unread, state));
+        section.push_str(&dm_more_unread_notice(id, dm.through, dm.more_unread));
+    }
+    section
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

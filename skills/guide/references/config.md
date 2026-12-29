@@ -564,4 +564,6 @@ Team repos can specify `base_branch`, `commands`, `verify`, `forge` and optional
 
 ## Activating a profile
 
-Use `ab up --profile PATH` to create `board.db` directly under `state_dir`. Selected channels and hooks participate. Leave agent dispatch, schedules and adapter operations to standalone installations during rollout. Stop before changing checkout, home or source bindings.
+Use `ab up --profile PATH` to create `board.db` directly under `state_dir`. Selected reactive agents, chats, timers, channels and hooks participate. Project Lead dispatch, schedules and adapters remain unavailable. Set a default role's `home` relative to its source. Set `assignment_only = true` to omit the default and `instantiable = true` to permit creation. A managed creator also needs `allow = ["spawn"]`. Restore a missing or replaced directory at its original path to release the hold.
+
+The optional top-level `[runtime]` table accepts `max_concurrent_turns` (positive, default 4) and `turn_timeout_seconds` (1–2592000, default 1800). These limits reload for future launches. The concurrency limit counts standalone helpers including follow-ups. Defaults and chats have independent admission. See [plain folders](cookbook.md#delegate-work-in-plain-folders).

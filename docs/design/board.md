@@ -8,6 +8,14 @@ Each Build stores an immutable `project_lead_instance_id` in addition to its Bui
 
 ## Multi-directory record boundaries
 
+### Standalone assignments
+
+Reserve the permanent address, record the requester, permission ceiling, instruction, shared destination and optional thread, pin the home and enqueue the initial wake in one transaction. A profile needs no synthetic Director. Upgrade with the supervisor stopped, replacing earlier writer guards and provisioning chat instances before their DM channels. Preserve prior names, cursors and history. Verify an older canonical home digest before converting it to declaration-based identity.
+
+`instance_home_pins` keeps the requested and physical paths, device and inode where supported, and a separate home hold. `turn_bindings` snapshots this identity and links attempts to initial work. During terminal settlement mark completion once. If no attributable reply in the requested thread exists, post a system notice there. Report failure even after progress. Enqueue one `assignment_done` wake to a still-active managed requester. Later turns and resumable interruptions cannot repeat completion.
+
+`terminate` sets the assignment to `terminating`, closes delivery and cancels pending work. The supervisor cancels the process group and reconciles uncertain orphans. Termination wins over a later runner result. Mark unfinished work cancelled and retire only after no open turn remains. Never reuse the address.
+
 ### Instance storage in the single-checkout upgrade
 
 The initial address doubles as an immutable Board-local ID. This preserves existing `turn:<id>` leases, including orphan holds. The name registry binds aliases to that ID and retains retired names. A Build records its lead. A specialist has a distinct `<role>:<root-job-id>` identity for each independent job, inherited by every retry. The familiar `<role>:<slug>` author label can describe multiple specialists. Only an attributable turn counts as a specialist report.

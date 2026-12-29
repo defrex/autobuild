@@ -87,6 +87,14 @@ impl Board {
         runner: &str,
         model: Option<&str>,
     ) -> Result<(ChatAgent, Channel)> {
+        self.create_chat_at(runner, model, None)
+    }
+    pub fn create_chat_at(
+        &mut self,
+        runner: &str,
+        model: Option<&str>,
+        path: Option<&std::path::Path>,
+    ) -> Result<(ChatAgent, Channel)> {
         if chat_harness_label(runner).is_none() {
             anyhow::bail!("unknown chat harness `{runner}`");
         }
@@ -108,13 +116,14 @@ impl Board {
                 params![id, format!("{runner}-{n}")],
                 |r| r.get(0),
             )?;
-            if !taken {
+            if !taken && super::instances::lookup(&tx, &format!("{runner}-{n}"))?.is_none() {
                 break;
             }
             n += 1;
         }
         let peer = format!("{runner}-{n}");
         let id = dm_channel_id(&peer);
+        super::assignments::chat(&tx, &peer, path)?;
         tx.execute(
             "INSERT INTO chat_agents (peer, runner, model, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![peer, runner, model, now],

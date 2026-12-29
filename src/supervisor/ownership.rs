@@ -245,14 +245,18 @@ fn publish(dir: &Path, bytes: Option<&[u8]>) -> Result<()> {
     }
     sync_dir(dir)
 }
-fn bootstrap(id: &mut Identity) -> Result<()> {
+fn bootstrap(
+    id: &mut Identity,
+    profile: Option<&crate::config::profile::ResolvedProfile>,
+) -> Result<()> {
     let old = Identity::read(&id.state)?;
     if id.id.is_empty() {
         id.id = uuid::Uuid::new_v4().to_string();
     }
     if id.profile.is_some() && old.is_none() {
         let tmp = tempfile::NamedTempFile::new_in(&id.state)?;
-        let mut board = Board::open_and_init(tmp.path())?;
+        let mut board = Board::init_mode(tmp.path(), true)?;
+        board.sync_profile(profile.context("missing profile")?)?;
         board.bind(None, id)?;
         board
             .conn()
@@ -268,7 +272,15 @@ fn bootstrap(id: &mut Identity) -> Result<()> {
             && id.legacy.as_deref().is_some_and(|root| {
                 crate::config::Config::load(root).is_ok_and(|cfg| cfg.roster.is_some())
             });
-        Board::open_and_init_with_roster(&id.db(), explicit)?.bind(old.as_ref(), id)?;
+        let mut board = if id.profile.is_some() {
+            Board::init_mode(&id.db(), true)?
+        } else {
+            Board::open_and_init_with_roster(&id.db(), explicit)?
+        };
+        if let Some(p) = profile {
+            board.sync_profile(p)?;
+        }
+        board.bind(old.as_ref(), id)?;
     }
     Ok(())
 }
@@ -283,7 +295,11 @@ impl RuntimeContext {
             if !id.id.is_empty() {
                 ensure!(
                     Identity::read(&id.state)?.as_ref() == Some(id),
-                    "Board bindings changed, restart required"
+                    "Board bindings changed, restart required{}",
+                    id.profile
+                        .as_ref()
+                        .map(|p| format!(" (run ab --profile {} up for upgrade)", p.display()))
+                        .unwrap_or_default()
                 );
             }
             let records = claims(id)?;
@@ -390,8 +406,9 @@ impl RuntimeContext {
         if let Some(binding) = &self.restart_binding {
             binding.check(&resolved.identity)?;
         }
+        resolved.check_profile_upgrade()?;
         let id = &mut self.identity;
-        bootstrap(id)?;
+        bootstrap(id, resolved.snapshot.as_ref().map(|s| s.current()))?;
         let mut saved = Vec::<(PathBuf, Option<Vec<u8>>)>::new();
         let mut commit = || -> Result<()> {
             for common in before.keys() {

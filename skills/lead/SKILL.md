@@ -246,6 +246,10 @@ When their request needs a Director or user decision, escalate it as usual.
   Whenever you escalate a decision to `@director`, always state your recommended option and why, the realistic alternatives, and whether the choice is reversible — never pass a bare question up the chain.
 - **Do not self-certify or merge unilaterally:** Never implement the code yourself when `coder` should do it, and never merge directly into the target branch.
 
+## Contacting existing agents
+
+Use `@role` for a default instance or `@role:qualifier` for an existing helper. Contact keeps the recipient's own working directory. Keep Build specialist work on the Build spawn path. Standalone profile assignments cannot bypass job admission, writer gates or verification. See the guide's plain-folder recipe for user-managed assignments.
+
 ## Repository Customizations
 
 This section holds this repository's policy for this role.

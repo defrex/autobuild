@@ -1409,15 +1409,23 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
         | Msg {
             cmd: MsgCmd::Read { .. },
         }
-        | Restart { .. } => None,
+        | Restart { .. }
+        | Spawn { .. }
+        | Terminate { .. }
+        | Dm { .. }
+        | Timer { .. }
+        | Role {
+            cmd: autobuild::cli::RoleCommands::Resume { .. },
+        } => None,
         Director { .. }
         | Init { .. }
         | Doctor
         | Ui { .. }
-        | Role { .. }
+        | Role {
+            cmd: autobuild::cli::RoleCommands::List { .. },
+        }
         | Schedule { .. }
         | Channel { .. }
-        | Dm { .. }
         | Wait { .. }
         | Ticket { .. }
         | Build { .. }
@@ -1425,8 +1433,6 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
             cmd: MsgCmd::PinSummary { .. },
         }
         | Briefing { .. }
-        | Spawn { .. }
-        | Timer { .. }
         | Timezone { .. }
         | Runner { .. }
         | Verify { .. }
@@ -1441,6 +1447,18 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
     };
     if matches!(cli.command, Restart { .. }) && actor != "user" {
         bail!("permission denied: profile restart requires user")
+    }
+    let require_user = || -> Result<()> {
+        if actor != "user" {
+            bail!("user required")
+        }
+        Ok(())
+    };
+    if actor != "user"
+        && !autobuild::board::is_external_agent_actor(&actor)
+        && (!context::managed() || std::env::var_os("AB_TURN_ID").is_none())
+    {
+        bail!("managed turn required")
     }
     let mut ctx = RuntimeContext::profile(path)?;
     let inspect = matches!(cli.command, Status { checkout: true, .. }) || cli.repo.is_some();
@@ -1479,7 +1497,166 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
     }
     let mut board = ctx.open_existing()?;
     match cli.command {
+        Spawn {
+            role,
+            dir,
+            name,
+            prompt,
+            reply_to,
+            thread,
+            build,
+            force,
+            fresh,
+            runner,
+            model,
+            args,
+        } => {
+            if build.is_some()
+                || force
+                || fresh
+                || runner.is_some()
+                || model.is_some()
+                || !args.is_empty()
+            {
+                bail!("Build and runner flags are unavailable for standalone assignments")
+            }
+            let output = board.assign(
+                p,
+                &actor,
+                autobuild::board::assignments::Request {
+                    role: &role,
+                    dir: dir.as_deref().context("--dir required")?,
+                    name: name.as_deref(),
+                    prompt: prompt.as_deref().context("--prompt required")?,
+                    channel: &autobuild::board::normalize_channel_id(
+                        &reply_to.context("--reply-to required")?,
+                    ),
+                    thread,
+                },
+            )?;
+            if cli.json {
+                print_json(&output)
+            } else {
+                println!(
+                    "{} {} {} {}",
+                    output.address, output.role, output.home, output.assignment_id
+                );
+                Ok(())
+            }
+        }
+        Terminate { address } => {
+            board.terminate_assignment(p, &actor, &address)?;
+            print_json(&serde_json::json!({"termination_requested":address}))
+        }
+        Role {
+            cmd: autobuild::cli::RoleCommands::Resume { name, .. },
+        } => {
+            require_user()?;
+            if !p
+                .roster
+                .get(&name)
+                .is_some_and(|r| r.kind == autobuild::config::roster::Kind::Reactive)
+                && board.chat_agent(&name)?.is_none()
+            {
+                bail!("unknown reactive role")
+            }
+            print_json(&board.resume_role(&name, &actor)?)
+        }
+        Dm { cmd } => {
+            use autobuild::cli::DmCommands::*;
+            require_user()?;
+            match cmd {
+                New { runner, model, dir } => {
+                    let (agent, ch) = Service::chat_at(
+                        &mut board,
+                        &runner,
+                        model.as_deref(),
+                        std::env::var_os("PATH").as_deref(),
+                        dir.as_deref().context("--dir required")?,
+                    )?;
+                    if cli.json {
+                        print_json(
+                            &serde_json::json!({"id":ch.id,"peer":agent.peer,"runner":agent.runner,"model":agent.model}),
+                        )
+                    } else {
+                        println!("{} {}", agent.peer, ch.id);
+                        Ok(())
+                    }
+                }
+                Open { peer } => {
+                    let peer = board.profile_target(p, peer.trim_start_matches('@'))?;
+                    let id = board.ensure_dm_channel(&peer)?;
+                    board.unarchive_dm(&peer)?;
+                    if cli.json {
+                        print_json(&board.get_channel(&id)?)
+                    } else {
+                        println!("{id}");
+                        Ok(())
+                    }
+                }
+                Archive { peer } => {
+                    print_json(&board.archive_dm(peer.trim_start_matches('@'))?.channel)
+                }
+                List { archived } => print_json(
+                    &board
+                        .list_dm_channels()?
+                        .into_iter()
+                        .map(|(ch, _)| ch)
+                        .filter(|ch| ch.archived_at.is_some() == archived)
+                        .collect::<Vec<_>>(),
+                ),
+            }
+        }
+        Timer { cmd } => match cmd {
+            TimerCmd::Set {
+                delay,
+                note,
+                channel,
+                target,
+            } => {
+                let target = board.profile_target(
+                    p,
+                    target.as_deref().unwrap_or(&actor).trim_start_matches('@'),
+                )?;
+                if actor != "user" && target != actor {
+                    bail!("only self timers allowed")
+                }
+                let channel =
+                    autobuild::board::normalize_channel_id(channel.as_deref().unwrap_or("general"));
+                let ch = board.get_channel(&channel)?.context("unknown channel")?;
+                if ch.archived_at.is_some()
+                    || (ch.kind == "dm" && ch.peer.as_deref() != Some(&target))
+                    || (ch.kind == "custom" && !p.channels.get(&channel).is_some_and(|c| c.enabled))
+                {
+                    bail!("timer channel unavailable")
+                }
+                let secs = parse_duration_seconds(&delay)?;
+                if secs <= 0 {
+                    bail!("timer duration must be positive")
+                }
+                print_json(&board.set_timer(&target, &channel, &note, secs)?)
+            }
+            TimerCmd::List { status, target } => {
+                let filter = autobuild::service::timer_list_target(&actor, target.as_deref());
+                if actor != "user" && filter.as_deref() != Some(&actor) {
+                    bail!("only own timers visible")
+                }
+                print_json(&board.list_timer_entries(status.as_filter(), filter.as_deref())?)
+            }
+            TimerCmd::Cancel { id } => {
+                if actor != "user"
+                    && !board
+                        .list_timers(Some("pending"))?
+                        .iter()
+                        .any(|t| t.id == id && t.target == actor)
+                {
+                    bail!("not your timer")
+                }
+                print_json(&board.cancel_timer(&id)?)
+            }
+        },
         Status { all, .. } => {
+            board.refresh_homes()?;
             let restart = board.live_restart_rows()?;
             let hooks = autobuild::hooks::status::statuses_in_state(
                 &p.hooks,
@@ -1490,7 +1667,7 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
             print_json(&serde_json::json!({
                 "board_id":ctx.identity.id,
                 "state_dir":p.state_dir,
-                "repos":p.repos.keys().collect::<Vec<_>>(),
+                "instances":board.profile_instances()?, "repos":p.repos.keys().collect::<Vec<_>>(),
                 "activity":{
                     "builds":board.list_builds(all)?,
                     "running_turns":board.list_active_turn_runs()?,
@@ -1511,18 +1688,43 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
                     ..
                 },
         } => {
+            let channel = autobuild::board::normalize_channel_id(&channel);
+            if let Some(ch) = board.get_channel(&channel)?
+                && ch.kind == "dm"
+            {
+                board.profile_target(p, ch.peer.as_deref().context("missing peer")?)?;
+            }
             if board.get_channel(&channel)?.is_some_and(|ch| {
-                ch.kind == "dm"
+                ch.archived_at.is_some()
                     || (ch.kind == "custom" && !p.channels.get(&ch.id).is_some_and(|c| c.enabled))
             }) {
                 bail!("channel unavailable for posting")
             }
-            let m = board.post_message(
+            let roles = p
+                .roster
+                .iter()
+                .filter(|(_, r)| r.kind == autobuild::config::roster::Kind::Reactive)
+                .map(|(n, _)| n.to_string())
+                .collect::<Vec<_>>();
+            let turn = std::env::var("AB_TURN_ID").ok();
+            let responder = p
+                .channels
+                .get(&channel)
+                .and_then(|c| c.responder.as_deref())
+                .map(|r| board.profile_target(p, r))
+                .transpose()?;
+            let m = board.post_message_with_options(
                 &channel,
                 thread,
                 &actor,
                 &body,
                 &parse_attachments(&attachments)?,
+                autobuild::board::PostOptions {
+                    author_turn: turn.as_deref(),
+                    enabled_custom_reactive_roles: &roles,
+                    custom_responder: responder.as_deref(),
+                    ..Default::default()
+                },
             )?;
             if cli.json {
                 print_json(&m)
@@ -1540,6 +1742,14 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
                     limit,
                 },
         } => {
+            let channel = autobuild::board::normalize_channel_id(&channel);
+            if let Some(ch) = board.get_channel(&channel)?
+                && ch.kind == "dm"
+                && actor != "user"
+                && ch.peer.as_deref() != Some(&actor)
+            {
+                bail!("private DM")
+            }
             let messages = if since.is_some() {
                 board.read_messages(Some(&channel), thread, since, limit)?
             } else {
@@ -1573,31 +1783,14 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
         Inbox {
             actor: target, ack, ..
         } => {
-            let channels = autobuild::board::REPO_CHANNELS
-                .iter()
-                .copied()
-                .chain(
-                    p.channels
-                        .iter()
-                        .filter(|(_, c)| c.enabled)
-                        .map(|(n, _)| n.as_str()),
-                )
-                .collect::<Vec<_>>();
-            Service::profile_inbox(
-                &mut board,
-                &actor,
-                target.as_deref(),
-                ack,
-                &channels,
-                &mut |res| {
-                    let text = if cli.json {
-                        json_text(res)?
-                    } else {
-                        render_inbox_text(res, &p.state_dir)
-                    };
-                    write_stdout(&text).map_err(|e| output_error("ab inbox", ack, e))
-                },
-            )?;
+            Service::profile_inbox(&mut board, &actor, target.as_deref(), ack, p, &mut |res| {
+                let text = if cli.json {
+                    json_text(res)?
+                } else {
+                    render_inbox_text(res, &p.state_dir)
+                };
+                write_stdout(&text).map_err(|e| output_error("ab inbox", ack, e))
+            })?;
             Ok(())
         }
         Restart {
@@ -1630,6 +1823,9 @@ fn main() -> Result<()> {
     }
     if let Some(path) = context::profile_selector(cli.profile.as_deref())? {
         return run_profile(cli, &path);
+    }
+    if matches!(cli.command, Commands::Terminate { .. }) {
+        bail!("terminate requires --profile")
     }
     if context::managed() {
         let cwd = std::env::current_dir()?;
@@ -2237,9 +2433,13 @@ fn run_repo_command(
             }
         }
         Commands::Dm {
-            cmd: autobuild::cli::DmCommands::New { runner, model },
+            cmd: autobuild::cli::DmCommands::New { runner, model, dir },
         } => {
-            let (agent, channel) = svc.dm_new(&runner, model.as_deref())?;
+            let (agent, channel) = svc.dm_new_at(
+                &runner,
+                model.as_deref(),
+                dir.as_deref().unwrap_or(&svc.repo_root),
+            )?;
             if cli_json {
                 print_json(&serde_json::json!({
                     "peer": agent.peer,
@@ -3066,7 +3266,11 @@ fn run_repo_command(
             }
         }
 
+        Commands::Terminate { .. } => bail!("terminate requires --profile"),
         Commands::Spawn {
+            dir,
+            name,
+            reply_to,
             role,
             prompt,
             thread,
@@ -3077,6 +3281,9 @@ fn run_repo_command(
             model,
             args,
         } => {
+            if dir.is_some() || name.is_some() || reply_to.is_some() {
+                bail!("standalone flags require --profile")
+            }
             let job = svc.spawn_specialist_opts(
                 &role,
                 &autobuild::service::SpawnOptions {

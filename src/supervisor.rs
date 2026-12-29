@@ -504,8 +504,11 @@ impl Supervisor {
         admission: ownership::Admission,
     ) -> Self {
         let mut sup = Self::construct(
-            PathBuf::new(),
-            Config::default(),
+            ctx.identity.state.clone(),
+            Config {
+                runtime: ctx.current().runtime.clone(),
+                ..Default::default()
+            },
             SupervisorLogSink::Stderr,
             ctx.identity.db(),
             None,
@@ -1070,6 +1073,7 @@ impl Supervisor {
         let identity = &self.admission.as_ref().unwrap().identity;
         let mut board = Board::open_bound(identity)?;
         if let Some(ctx) = &self.profile {
+            board.sync_profile(ctx.current())?;
             self.config.channels = ctx.current().channels.clone();
             self.config.hooks = ctx.current().hooks.clone();
             self.hooks.children = self
@@ -1115,9 +1119,7 @@ impl Supervisor {
         }
         let encoded = ours.encode();
         // Reconcile what a crashed predecessor left behind, before the first dispatch.
-        if self.profile.is_none() {
-            self.reconcile(&mut board, Some(&encoded), true)?;
-        }
+        self.reconcile(&mut board, Some(&encoded), true)?;
         let log_sink = self.log_sink.clone();
         self.keeper = Some(LeaseKeeper::spawn(
             db_path,
@@ -1272,6 +1274,7 @@ impl Supervisor {
         let log_sink = self.log_sink.clone();
         let log = move |line: String| log_sink.log(line);
         let rec = reconcile::Reconciler {
+            profile: self.profile.as_ref().map(|ctx| ctx.current()),
             repo_root: &self.repo_root,
             config: &self.config,
             guard,
@@ -1573,6 +1576,8 @@ impl Supervisor {
                     .log(format!("[ab up] keeping previous profile: {e:#}")),
                 Ok(true) => {
                     let p = ctx.current();
+                    board.sync_profile(p)?;
+                    self.config.runtime = p.runtime.clone();
                     board.ensure_custom_channels(&p.channels)?;
                     self.hooks.children = p
                         .hooks
@@ -1586,10 +1591,56 @@ impl Supervisor {
             }
             self.hooks
                 .sync(&self.config, self.holder.as_deref(), self.is_fenced());
-            if let Some(holder) = self.holder.clone() {
-                self.restart_step(&mut board, &holder);
+            if self.is_fenced() {
+                return Ok(0);
             }
-            return Ok(0);
+            self.reconcile(&mut board, self.holder.as_deref(), false)?;
+            for turn in board.terminating()? {
+                self.workers.cancel(&turn, CancelReason::Terminated, None);
+            }
+            self.cancel_archived_chat_turns(&board);
+            board.refresh_homes()?;
+            board.fire_due_timers()?;
+            if let Some(holder) = self.holder.clone()
+                && let RestartStep::Hold = self.restart_step(&mut board, &holder)
+            {
+                return Ok(0);
+            }
+            let mut seen = HashSet::new();
+            let mut launched = 0;
+            for wake in board.list_pending_wakes(None)? {
+                if self.is_fenced() {
+                    break;
+                }
+                let Some(i) = board.instance(&wake.target)? else {
+                    continue;
+                };
+                if !seen.insert(i.id.clone())
+                    || i.lifecycle != "active"
+                    || crate::board::assignments::check_home(board.conn(), &i.id).is_err()
+                {
+                    continue;
+                }
+                let result = match i.kind.as_str() {
+                    "reactive"
+                        if i.assignment_id.is_none()
+                            || self.active_specialist_count()
+                                < self.config.runtime.max_concurrent_turns =>
+                    {
+                        self.dispatch_reactive_custom_role(&mut board, &self.db, &i.id)
+                    }
+                    "chat" => self.dispatch_chat_agent(&mut board, &self.db, &i.id),
+                    _ => continue,
+                };
+                match result {
+                    Ok(true) => launched += 1,
+                    Ok(false) => {}
+                    Err(e) => self
+                        .log_sink
+                        .log(format!("[ab up] dispatch {}: {e:#}", i.id)),
+                }
+            }
+            return Ok(launched);
         }
         if matches!(
             self.reload_config_if_changed(),
@@ -1637,6 +1688,7 @@ impl Supervisor {
             board.sync_instances(&self.config, &self.repo_root)?;
         }
 
+        board.refresh_homes()?;
         // 0b. R1 (pending reconcile requests) then R2 (re-scan held turns).
         if !self.is_fenced()
             && let Err(err) = self.reconcile(&mut board, self.holder.as_deref(), false)
@@ -3119,7 +3171,9 @@ fn completion_input(
         },
         Err(err) => CompletionInput {
             turn_id: turn_id.to_string(),
-            classified: if is_shutdown_interruption(&err) {
+            classified: if err.is::<crate::runner::HomeUnavailable>() {
+                Classified::new(TurnOutcome::Interrupted, None, None)
+            } else if is_shutdown_interruption(&err) {
                 Classified::new(
                     TurnOutcome::Interrupted,
                     Some(OutcomeCause::Shutdown),
@@ -3613,9 +3667,20 @@ fn coordinator_failure(
     repo_root: &Path,
     transcript_rel: &str,
 ) -> Option<TurnFailureInfo> {
-    let tail_of = |rel: &str| {
-        transcript_failure_tail(&artifacts_dir(repo_root).join(rel), FAILURE_TAIL_MAX_BYTES)
-    };
+    failure_in(
+        res,
+        timeout_seconds,
+        &artifacts_dir(repo_root),
+        transcript_rel,
+    )
+}
+fn failure_in(
+    res: &Result<TurnOutput>,
+    timeout_seconds: u64,
+    artifacts: &Path,
+    transcript_rel: &str,
+) -> Option<TurnFailureInfo> {
+    let tail_of = |rel: &str| transcript_failure_tail(&artifacts.join(rel), FAILURE_TAIL_MAX_BYTES);
     match res {
         Ok(out) if out.exit_code == 0 && !out.timed_out => None,
         Ok(out) => {

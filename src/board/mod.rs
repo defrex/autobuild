@@ -1,4 +1,5 @@
 pub mod actor;
+pub mod assignments;
 pub mod briefing;
 pub mod chat_agents;
 pub mod failover;
@@ -571,8 +572,14 @@ impl Board {
     }
 
     pub fn open_and_init_with_roster(db_path: &Path, explicit: bool) -> Result<Self> {
+        Self::initialize(db_path, explicit, false)
+    }
+    pub(crate) fn init_mode(db_path: &Path, profile: bool) -> Result<Self> {
+        Self::initialize(db_path, false, profile)
+    }
+    fn initialize(db_path: &Path, explicit: bool, profile: bool) -> Result<Self> {
         let mut board = Self::open(db_path)?;
-        board.migrate_as(explicit)?;
+        board.migrate_as(explicit, profile)?;
         board.seed_default_channels()?;
         Ok(board)
     }
@@ -592,23 +599,23 @@ impl Board {
     }
 
     pub fn migrate(&mut self) -> Result<()> {
-        self.migrate_as(false)
+        self.migrate_as(false, false)
     }
-    fn migrate_as(&mut self, explicit: bool) -> Result<()> {
+    fn migrate_as(&mut self, explicit: bool, profile: bool) -> Result<()> {
         if Self::schema_is_current(&self.conn)? {
             return Ok(());
         }
         // `PRAGMA foreign_keys` is a no-op inside an active transaction, so toggle it outside
         // `BEGIN IMMEDIATE` and unconditionally restore `ON` before returning.
         self.conn.pragma_update(None, "foreign_keys", "OFF")?;
-        let res = self.migrate_inner(explicit);
+        let res = self.migrate_inner(explicit, profile);
         let fk_res = self.conn.pragma_update(None, "foreign_keys", "ON");
         res?;
         fk_res?;
         Ok(())
     }
 
-    fn migrate_inner(&mut self, explicit: bool) -> Result<()> {
+    fn migrate_inner(&mut self, explicit: bool, profile: bool) -> Result<()> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         if Self::schema_is_current(&tx)? {
@@ -616,9 +623,7 @@ impl Board {
         }
         let fresh = Self::table_columns(&tx, "builds")?.is_empty();
         let converted = Self::table_columns(&tx, "instances")?.contains("id");
-        if !Self::table_columns(&tx, "builds")?.contains("project_lead_instance_id") {
-            instances::check_owner(&tx)?;
-        }
+        instances::check_owner(&tx)?;
         // Event triggers reference `builds`, `tickets` and `channels`: drop them first and
         // recreate them last, so every rebuild below runs with no trigger referencing the rebuilt
         // table. One immediate transaction, so no other connection's write lands in between.
@@ -729,7 +734,11 @@ impl Board {
         }
         // Last: the event journal (tables, index, triggers).
         hooks::create_event_log_tx(&tx)?;
-        instances::migrate(&tx, !converted && (!fresh || !explicit))?;
+        instances::migrate(
+            &tx,
+            !profile && !converted && (!fresh || !explicit),
+            profile,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -960,10 +969,11 @@ impl Board {
     fn schema_is_current(conn: &Connection) -> Result<bool> {
         let ownership_triggers = "
             SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (
-                name IN ('owner_insert','owner_update','bind_reconcile_turn','instance_chat')
-                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_project_lead_writer_v2%')
-            ) HAVING count(*)=5";
-        if !Self::table_columns(conn, "builds")?.contains("project_lead_instance_id")
+                name IN ('owner_insert','owner_update','bind_reconcile_turn')
+                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_assignment_writer%')
+            ) HAVING count(*)=4";
+        if !instances::schema_current(conn)?
+            || !Self::table_columns(conn, "builds")?.contains("project_lead_instance_id")
             || !Self::table_columns(conn, "messages")?.contains("destination_instance_id")
             || !Self::table_columns(conn, "board_routing")?.contains("explicit")
             || !Self::table_columns(conn, "actor_cursors")?.contains("actor_instance_id")

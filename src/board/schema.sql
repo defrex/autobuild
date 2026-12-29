@@ -325,3 +325,22 @@ CREATE TABLE IF NOT EXISTS instance_names (
 CREATE TRIGGER IF NOT EXISTS instance_reserve AFTER INSERT ON instances BEGIN
  INSERT INTO instance_names VALUES(NEW.address, NEW.id);
 END;
+
+CREATE TABLE IF NOT EXISTS instance_home_pins (
+ instance_id TEXT PRIMARY KEY REFERENCES instances(id),
+ requested TEXT NOT NULL, home TEXT NOT NULL, dev INTEGER, ino INTEGER, hold TEXT, grants TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS assignments (
+ id TEXT PRIMARY KEY, instance_id TEXT NOT NULL UNIQUE REFERENCES instances(id),
+ requester TEXT NOT NULL, requester_instance_id TEXT REFERENCES instances(id),
+ build_id TEXT REFERENCES builds(id), grants TEXT NOT NULL,
+ prompt TEXT NOT NULL, channel TEXT NOT NULL REFERENCES channels(id), thread INTEGER REFERENCES messages(id),
+ initial_wake INTEGER NOT NULL UNIQUE REFERENCES wakes(id),
+ state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','terminating','terminated')),
+ completed_at TEXT, result TEXT, completion_turn TEXT REFERENCES turn_runs(id)
+);
+CREATE TABLE IF NOT EXISTS turn_bindings (
+ turn_id TEXT PRIMARY KEY REFERENCES turn_runs(id), home TEXT NOT NULL,
+ requested TEXT NOT NULL, dev INTEGER, ino INTEGER, initial INTEGER NOT NULL,
+ grants TEXT NOT NULL DEFAULT '[]'
+);

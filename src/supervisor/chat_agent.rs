@@ -36,6 +36,19 @@ impl Supervisor {
         {
             return Ok(false);
         }
+        if crate::board::assignments::check_home(board.conn(), peer).is_err() {
+            return Ok(false);
+        }
+        let binding = board.instance(peer)?.context("missing chat")?;
+        let workdir = if binding.home.is_empty() {
+            self.repo_root.clone()
+        } else {
+            PathBuf::from(binding.home)
+        };
+        let pinned = board
+            .conn()
+            .prepare("SELECT 1 FROM instance_home_pins WHERE instance_id=?")?
+            .exists([peer])?;
         let target = peer.to_string();
         let lease_key = format!("turn:{target}");
         let lease_holder = format!("supervisor:{}", &Uuid::new_v4().simple().to_string()[..12]);
@@ -79,14 +92,30 @@ impl Supervisor {
                 .collect();
             history.sort_by_key(|m| m.id);
             let mut fresh_delivery = PromptDelivery::new();
-            dm.fresh_section(&mut fresh_delivery, &self.repo_root);
-            let fresh_prompt = compose_chat_agent_prompt(&ChatPromptInput {
-                layout: &self.prompt_layout()?,
-                peer: &target,
-                display_timezone: &display_tz,
-                history: &history,
-                dm: dm.prompt_context(),
-            });
+            fresh_delivery.set_through(dm.id(), dm.fresh.through);
+            let fresh_prompt = if let Some(ctx) = &self.profile {
+                let state = &ctx.identity.state;
+                let mut prompt = format!(
+                    "You are @{target}, a chat agent in {}. Reply only via ab msg post {}.\n{display_tz}",
+                    workdir.display(),
+                    dm.id()
+                );
+                prompt.push_str(&crate::runner::profile_messages(dm.id(), &history, state));
+                prompt.push_str(&crate::runner::profile_messages(
+                    dm.id(),
+                    dm.prompt_context().unread,
+                    state,
+                ));
+                prompt
+            } else {
+                compose_chat_agent_prompt(&ChatPromptInput {
+                    layout: &self.prompt_layout()?,
+                    peer: &target,
+                    display_timezone: &display_tz,
+                    history: &history,
+                    dm: dm.prompt_context(),
+                })
+            };
 
             let latest = board.latest_finished_turn_for_actor(&target)?;
             let resume = match chat_resume_candidate(latest.as_ref()) {
@@ -98,14 +127,27 @@ impl Supervisor {
                         .unwrap_or_default();
                     let mut delivery = prev_delivery.clone();
                     let delta = dm.resume_delta(board, &target, &prev_delivery, &mut delivery)?;
-                    let prompt = compose_chat_agent_resume_prompt(
-                        &turn_id,
-                        prev,
-                        &delta,
-                        dm.id(),
-                        &display_tz,
-                        &self.repo_root,
-                    );
+                    let prompt = if let Some(ctx) = &self.profile {
+                        format!(
+                            "Continue chat {target} from {}. Reply privately with ab msg post {}.\n{display_tz}\n{}",
+                            prev.id,
+                            dm.id(),
+                            crate::runner::profile_messages(
+                                dm.id(),
+                                &delta.messages,
+                                &ctx.identity.state
+                            )
+                        )
+                    } else {
+                        compose_chat_agent_resume_prompt(
+                            &turn_id,
+                            prev,
+                            &delta,
+                            dm.id(),
+                            &display_tz,
+                            &self.repo_root,
+                        )
+                    };
                     let mode = LaunchMode::Resume {
                         session_id: session.to_string(),
                         from_turn_id: prev.id.clone(),
@@ -200,7 +242,7 @@ impl Supervisor {
             build_slug: None,
             build_branch: None,
             target_branch: None,
-            workdir: self.repo_root.clone(),
+            workdir: workdir.clone(),
             repo_root: self.repo_root.clone(),
             prompt,
             runner: runner_cfg,
@@ -212,6 +254,15 @@ impl Supervisor {
         let (worker_guard, mut ctl, fenced) =
             self.begin_worker(&turn_run.id, WorkerKind::Coordinator);
         ctl.mode = mode;
+        if self.profile.is_some() || (pinned && workdir != self.repo_root) {
+            ctl.child = self
+                .admission
+                .as_ref()
+                .map(|a| a.identity.child(workdir, None));
+        }
+        if pinned {
+            ctl.pinned_db = Some(db_path.into());
+        }
         self.install_turn_hooks(&mut ctl, db_path, &turn_run.id);
         let db_path_clone = db_path.to_path_buf();
         let holder = self.holder.clone();
@@ -220,7 +271,7 @@ impl Supervisor {
             "[ab up] waking chat agent `{target}` ({} coalesced wake(s))",
             wake_ids.len()
         ));
-        let repo_root = self.repo_root.clone();
+        let artifacts = db_path.parent().unwrap().join("artifacts");
         let timeout_seconds = req.timeout_seconds;
         let transcript_rel = turn_run
             .transcript_path
@@ -236,12 +287,13 @@ impl Supervisor {
                 drop(worker_guard);
                 return;
             }
-            let failure = coordinator_failure(&res, timeout_seconds, &repo_root, &transcript_rel)
-                .map(|f| CoordinatorFailure {
+            let failure = failure_in(&res, timeout_seconds, &artifacts, &transcript_rel).map(|f| {
+                CoordinatorFailure {
                     status: f.status,
                     snippet: f.snippet,
                     director: None,
-                });
+                }
+            });
             let input = completion_input(&req.turn_id, res, holder, None, failure);
             finish_turn(
                 ctl.cancel.requested().and_then(|r| r.deadline),

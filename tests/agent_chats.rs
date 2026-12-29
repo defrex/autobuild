@@ -650,3 +650,29 @@ fn archiving_a_chat_cancels_its_running_turn_and_the_next_chat_is_numbered_after
     assert!(user.msg_post("dm-claude-1", "x", None, &[]).is_err());
     assert_eq!(new_chat(&root, &bin, "claude", None), "claude-2");
 }
+
+#[test]
+fn explicit_chat_directory_outside_checkout_keeps_its_board() {
+    let (_repo, root, log, bin) = setup_up();
+    let home = TempDir::new().unwrap();
+    let (chat, _) = Service::chat_at(
+        &mut board(&root),
+        "claude",
+        None,
+        Some(bin.path().as_os_str()),
+        home.path(),
+    )
+    .unwrap();
+    let _up = start_up(&root, &bin);
+    post_and_wait(&root, &chat.peer, "inspect", 1);
+    let turn = &ended_turns(&root, &chat.peer)[0];
+    assert_eq!(
+        read(log.path(), &turn.id, "cwd").trim(),
+        home.path().canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        replies(&root, "dm-claude-1", "claude-1"),
+        [format!("reply from {}", turn.id)]
+    );
+    assert!(!home.path().join(".autobuild").exists());
+}

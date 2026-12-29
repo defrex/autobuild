@@ -1,0 +1,564 @@
+//! Standalone reactive work. Addresses are permanent, physical homes are never rebound.
+use super::{Board, instances, now_rfc3339};
+use crate::config::{profile::ResolvedProfile, roster::Kind};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
+
+#[derive(PartialEq)]
+struct Pin {
+    requested: String,
+    home: String,
+    dev: Option<i64>,
+    ino: Option<i64>,
+}
+impl Pin {
+    fn resolve(path: &Path) -> Result<Self> {
+        ensure!(!path.as_os_str().is_empty(), "blank launch directory");
+        let requested = std::path::absolute(path)?;
+        let home = requested
+            .canonicalize()
+            .with_context(|| format!("missing home {}", requested.display()))?;
+        let meta = home.metadata()?;
+        ensure!(meta.is_dir(), "expected directory {}", home.display());
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (Some(meta.dev() as i64), Some(meta.ino() as i64))
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (None, None);
+        Ok(Self {
+            requested: requested.to_str().context("invalid home")?.into(),
+            home: home.to_str().context("invalid home")?.into(),
+            dev,
+            ino,
+        })
+    }
+    fn read(db: &Connection, id: &str) -> Result<Option<Self>> {
+        Ok(db
+            .query_row(
+                "SELECT requested,home,dev,ino FROM instance_home_pins WHERE instance_id=?",
+                [id],
+                |r| {
+                    Ok(Self {
+                        requested: r.get(0)?,
+                        home: r.get(1)?,
+                        dev: r.get(2)?,
+                        ino: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+    fn insert(&self, db: &Connection, id: &str) -> Result<()> {
+        db.execute(
+            "INSERT INTO instance_home_pins(instance_id,requested,home,dev,ino) VALUES(?,?,?,?,?)",
+            params![id, self.requested, self.home, self.dev, self.ino],
+        )?;
+        Ok(())
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(
+            Self::resolve(Path::new(&self.requested))? == *self,
+            "home replaced or redirected: {}",
+            self.requested
+        );
+        Ok(())
+    }
+}
+pub(super) fn chat(db: &Connection, id: &str, path: Option<&Path>) -> Result<()> {
+    let pin = path.map(Pin::resolve).transpose()?;
+    db.execute(
+        "INSERT INTO instances(id,kind,role,address,home,lifecycle) VALUES(?1,'chat',?1,?1,coalesce(?2,(SELECT home
+         FROM instances
+         WHERE kind='director'),''),'active')",
+        params![id,pin.as_ref().map(|p|&p.home)],
+    )?;
+    if let Some(p) = pin {
+        p.insert(db, id)?;
+    }
+    Ok(())
+}
+pub(crate) fn closing(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT 1 FROM assignments WHERE instance_id=? AND state!='active'")?
+        .exists([id])?)
+}
+pub(crate) fn director(db: &Connection) -> Result<bool> {
+    Ok(instances::lookup(db, "director")?
+        .is_some_and(|i| i.lifecycle == "active" && i.kind == "director"))
+}
+pub(crate) fn check_home(db: &Connection, id: &str) -> Result<()> {
+    if let Some(pin) = Pin::read(db, id)? {
+        pin.check()?;
+    }
+    ensure!(!closing(db, id)?, "terminating assignment");
+    Ok(())
+}
+pub fn check_turn(db: &Connection, id: &str, role: &str, turn: &str, home: &Path) -> Result<()> {
+    let live = db
+        .prepare(
+            "SELECT 1 FROM turn_bindings b
+         JOIN turn_runs t ON t.id=b.turn_id
+         JOIN instances i ON i.id=t.instance_id
+         JOIN instance_home_pins p ON p.instance_id=i.id
+         WHERE i.id=?1 AND t.actor=?1 AND i.role=?2 AND t.id=?3 AND t.ended_at IS NULL
+           AND i.lifecycle='active' AND b.home=?4 AND p.home=b.home AND p.requested=b.requested
+           AND b.dev IS p.dev AND b.ino IS p.ino AND t.build_id IS NULL",
+        )?
+        .exists(params![id, role, turn, home.to_str()])?;
+    ensure!(live, "stale or mismatched managed turn");
+    check_home(db, id)
+}
+
+#[derive(serde::Serialize)]
+pub struct Assigned {
+    pub address: String,
+    pub role: String,
+    pub home: String,
+    pub assignment_id: String,
+}
+
+pub struct Request<'a> {
+    pub role: &'a str,
+    pub dir: &'a Path,
+    pub name: Option<&'a str>,
+    pub prompt: &'a str,
+    pub channel: &'a str,
+    pub thread: Option<i64>,
+}
+fn creator(db: &Connection, p: &ResolvedProfile, actor: &str) -> Result<Option<String>> {
+    if actor == "user" {
+        return Ok(None);
+    }
+    let i = instances::lookup(db, actor)?.context("managed caller required")?;
+    let turn = std::env::var("AB_TURN_ID")?;
+    check_turn(db, actor, &i.role, &turn, Path::new(&i.home))?;
+    let current = p
+        .roster
+        .get(&i.role)
+        .is_some_and(|r| r.allow.iter().any(|a| a == "spawn"));
+    let authorized = db
+        .prepare("SELECT 1 FROM turn_bindings,json_each(grants) WHERE turn_id=? AND value='spawn'")?
+        .exists([turn])?;
+    ensure!(current && authorized, "spawn permission required");
+    Ok(Some(i.id))
+}
+impl Board {
+    pub fn profile_target(&self, p: &ResolvedProfile, name: &str) -> Result<String> {
+        let id = instances::delivery(self.conn(), name)?;
+        let i = self.instance(&id)?.context("unknown managed target")?;
+        ensure!(
+            i.kind == "chat"
+                || (i.kind == "reactive"
+                    && p.roster
+                        .get(&i.role)
+                        .is_some_and(|r| r.kind == Kind::Reactive
+                            && (i.assignment_id.is_some() || r.has_bare_instance()))),
+            "inactive profile target"
+        );
+        Ok(id)
+    }
+    pub(crate) fn effective_grants(&self, id: &str, allowed: &[String]) -> Result<Vec<String>> {
+        let stored = self
+            .conn()
+            .query_row(
+                "SELECT grants FROM assignments WHERE instance_id=?",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(grants) = stored else {
+            return Ok(allowed.to_vec());
+        };
+        let mut grants: Vec<String> = serde_json::from_str(&grants)?;
+        grants.retain(|g| allowed.contains(g));
+        Ok(grants)
+    }
+
+    pub fn sync_profile(&mut self, p: &ResolvedProfile) -> Result<()> {
+        let tx = self.write_tx()?;
+        let mut roles = vec![];
+        let mut defaults = vec![];
+        for (name, r) in p.roster.iter().filter(|(_, r)| r.kind == Kind::Reactive) {
+            roles.push(name);
+            if !r.has_bare_instance() {
+                continue;
+            }
+            defaults.push(name);
+            let home = r.home.as_ref().unwrap();
+            if let Some(pin) = Pin::read(&tx, name)? {
+                ensure!(
+                    Path::new(&pin.requested) == home,
+                    "changed home declaration for {name}"
+                );
+                continue;
+            }
+            let pin = Pin::resolve(home)?;
+            if let Some(i) = instances::lookup(&tx, name)? {
+                ensure!(
+                    i.id == name
+                        && i.kind == "reactive"
+                        && i.lifecycle != "retired"
+                        && (i.home.is_empty() || i.home == pin.home),
+                    "reserved instance {name}"
+                );
+                tx.execute(
+                    "UPDATE instances SET home=? WHERE id=?",
+                    params![pin.home, name],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO instances(id,kind,role,address,home,lifecycle,is_default) VALUES(?1,'reactive',?1,?1,?2,'active',1)",
+                    params![name,pin.home],
+                )?;
+            }
+            pin.insert(&tx, name)?;
+        }
+        for name in &defaults {
+            tx.execute(
+                "UPDATE instance_home_pins SET grants=? WHERE instance_id=?",
+                params![
+                    serde_json::to_string(&p.roster.get(name).unwrap().allow)?,
+                    name
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE instances SET lifecycle=CASE
+               WHEN is_default AND role IN (SELECT value FROM json_each(?1)) THEN 'active'
+               WHEN assignment_id IS NOT NULL AND role IN (SELECT value FROM json_each(?2)) THEN 'active'
+               ELSE 'disabled' END
+             WHERE kind='reactive' AND lifecycle!='retired'",
+            params![
+                serde_json::to_string(&defaults)?,
+                serde_json::to_string(&roles)?
+            ],
+        )?;
+        tx.commit()?;
+        self.refresh_homes()
+    }
+    pub fn refresh_homes(&mut self) -> Result<()> {
+        let pins = self
+            .conn()
+            .prepare(
+                "SELECT instance_id,hold,requested,p.home,dev,ino
+             FROM instance_home_pins p JOIN instances ON id=instance_id WHERE lifecycle='active'",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    Pin {
+                        requested: r.get(2)?,
+                        home: r.get(3)?,
+                        dev: r.get(4)?,
+                        ino: r.get(5)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, old, pin) in pins {
+            let reason = pin.check().err().map(|e| format!("{e:#}"));
+            if old != reason {
+                let tx = self.write_tx()?;
+                if tx.execute(
+                    "UPDATE instance_home_pins SET hold=? WHERE instance_id=? AND hold IS ?",
+                    params![reason, id, old],
+                )? == 1
+                    && let Some(msg) = reason
+                {
+                    tx.execute(
+                        "INSERT INTO messages(channel_id,author,body,created_at) VALUES('escalations','system',?,?)",
+                        params![format!("Holding {id}: {msg}. Restore the original directory."),now_rfc3339()],
+                    )?;
+                }
+                tx.commit()?;
+            }
+        }
+        Ok(())
+    }
+    pub fn profile_instances(&self) -> Result<Vec<serde_json::Value>> {
+        let mut query = self.conn().prepare(
+            "SELECT i.id AS address,role,i.home,lifecycle,assignment_id,hold,state,result,requested
+             FROM instances i JOIN instance_home_pins p ON i.id=p.instance_id
+             LEFT JOIN assignments a ON i.id=a.instance_id ORDER BY i.id",
+        )?;
+        let rows = query.query_map([], |r| {
+            let mut obj = serde_json::Map::new();
+            for (idx, k) in r.as_ref().column_names().into_iter().enumerate() {
+                obj.insert(k.to_string(), r.get::<_, Option<String>>(idx)?.into());
+            }
+            Ok(obj.into())
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+    pub fn assign(
+        &mut self,
+        p: &ResolvedProfile,
+        actor: &str,
+        req: Request<'_>,
+    ) -> Result<Assigned> {
+        let role = p.roster.get(req.role).context("unknown role")?;
+        ensure!(
+            role.kind == Kind::Reactive && role.instantiable,
+            "role is not instantiable as a standalone helper"
+        );
+        ensure!(!req.prompt.trim().is_empty(), "empty prompt");
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let suffix = req.name.unwrap_or(&id);
+        ensure!(instances::valid_qualifier(suffix), "invalid qualifier");
+        let address = format!("{}:{suffix}", req.role);
+        let tx = self.write_tx()?;
+        let requester = creator(&tx, p, actor)?;
+        let ch = Self::get_channel_tx(&tx, req.channel)?.context("unknown reply channel")?;
+        ensure!(
+            ch.kind != "dm"
+                && (ch.kind != "custom" || p.channels.get(&ch.id).is_some_and(|c| c.enabled))
+                && ch.archived_at.is_none(),
+            "shared writable reply channel required"
+        );
+        if let Some(t) = req.thread {
+            ensure!(
+                tx.prepare("SELECT 1 FROM messages WHERE id=? AND channel_id=?")?
+                    .exists(params![t, ch.id])?,
+                "wrong reply thread"
+            );
+        }
+        let pin = Pin::resolve(req.dir)?;
+        tx.execute(
+            "INSERT INTO instances(id,address,role,kind,home,lifecycle,assignment_id) VALUES(?1,?1,?2,'reactive',?3,'active',?4)",
+            params![address,req.role,pin.home,id],
+        )?;
+        pin.insert(&tx, &address)?;
+        tx.execute(
+            "INSERT INTO wakes(target,reason,channel_id,status,created_at) VALUES(?,'assignment',?,'pending',?)",
+            params![address,ch.id,now_rfc3339()],
+        )?;
+        let wake = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO assignments(id,instance_id,requester,requester_instance_id,grants,prompt,channel,thread,initial_wake) VALUES(?,?,?,?,?,?,?,?,?)",
+            params![id,address,actor,requester,serde_json::to_string(&role.allow)?,req.prompt,ch.id,req.thread,wake],
+        )?;
+        tx.commit()?;
+        Ok(Assigned {
+            assignment_id: id,
+            address,
+            role: req.role.to_owned(),
+            home: pin.home,
+        })
+    }
+    pub fn terminate_assignment(
+        &mut self,
+        p: &ResolvedProfile,
+        actor: &str,
+        name: &str,
+    ) -> Result<()> {
+        let tx = self.write_tx()?;
+        let creator = creator(&tx, p, actor)?;
+        let id = instances::canonical(&tx, name)?;
+        let owned = tx.prepare(
+            "SELECT 1 FROM assignments WHERE instance_id=?1 AND (?2 IS NULL OR requester_instance_id=?2)"
+        )?.exists(params![id,creator])?;
+        ensure!(owned, "not an owned assignment");
+        tx.execute(
+            "UPDATE assignments SET state='terminating' WHERE instance_id=? AND state='active'",
+            [&id],
+        )?;
+        tx.execute(
+            "UPDATE timers SET status='cancelled' WHERE target_instance_id=? AND status='pending'",
+            [&id],
+        )?;
+        tx.execute(
+            "UPDATE wakes
+             SET status='done',processed_at=?
+             WHERE target_instance_id=?
+             AND claimed_by_turn_id IS NULL
+             AND status!='done'",
+            params![now_rfc3339(), id],
+        )?;
+        retire(&tx, &id)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(crate) fn terminating(&mut self) -> Result<Vec<String>> {
+        let tx = self.write_tx()?;
+        let ids = tx
+            .prepare("SELECT instance_id FROM assignments WHERE state='terminating'")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            retire(&tx, &id)?;
+        }
+        let turns = tx
+            .prepare(
+                "SELECT t.id FROM assignments a JOIN turn_runs t USING(instance_id)
+             WHERE state='terminating' AND ended_at IS NULL",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(turns)
+    }
+}
+fn retire(db: &Connection, id: &str) -> Result<()> {
+    let changed = db.execute(
+        "UPDATE assignments SET state='terminated'
+         WHERE instance_id=?1 AND state='terminating'
+           AND NOT EXISTS(SELECT 1 FROM turn_runs WHERE instance_id=?1 AND ended_at IS NULL)",
+        [id],
+    )?;
+    if changed > 0 {
+        finish(db, id, None, "cancelled")?;
+        db.execute("UPDATE instances SET lifecycle='retired' WHERE id=?", [id])?;
+    }
+    Ok(())
+}
+
+/// The conditional update is the single completion gate for result delivery,
+/// including prelaunch cancellation. Caller owns the settlement transaction.
+pub(crate) fn finish(db: &Connection, id: &str, turn: Option<&str>, result: &str) -> Result<()> {
+    let now = now_rfc3339();
+    let destination = db
+        .query_row(
+            "UPDATE assignments SET completed_at=?,completion_turn=?,result=?
+         WHERE instance_id=? AND completed_at IS NULL
+         RETURNING channel,thread,requester_instance_id",
+            params![now, turn, result, id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((channel, thread, requester)) = destination else {
+        return Ok(());
+    };
+    let mut message = db
+        .query_row(
+            "SELECT m.id FROM messages m JOIN turn_bindings b ON b.turn_id=m.author_turn_id
+         WHERE m.author_instance_id=? AND b.initial AND m.channel_id=? AND m.thread_id IS ?
+         ORDER BY m.id DESC LIMIT 1",
+            params![id, channel, thread],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?;
+    if message.is_none() || result != "succeeded" {
+        db.execute(
+            "INSERT INTO messages(channel_id,thread_id,author,body,created_at) VALUES(?,?,'system',?,?)",
+            params![channel,thread,format!("Assignment {id}: {result}"),now],
+        )?;
+        message = Some(db.last_insert_rowid());
+    }
+    if let Some(peer) = requester
+        && !closing(db, &peer)?
+    {
+        db.execute(
+            "INSERT INTO wakes(target,reason,channel_id,message_id,status,created_at)
+             SELECT id,'assignment_done',?,?,'pending',?
+             FROM instances
+             WHERE id=?
+             AND lifecycle='active'",
+            params![channel, message, now, peer],
+        )?;
+    }
+    Ok(())
+}
+
+impl Board {
+    pub(crate) fn destinations(&self, wakes: &[super::Wake]) -> Result<String> {
+        let mut out = String::from(
+            "\n## Reply destinations\nUse ab msg post CHANNEL [--thread ID] for each request.\n",
+        );
+        for w in wakes {
+            if w.reason == "assignment" {
+                let (task, ch, t) = self.conn().query_row(
+                    "SELECT prompt,channel,thread FROM assignments WHERE initial_wake=?",
+                    [w.id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                        ))
+                    },
+                )?;
+                out.push_str(&format!(
+                    "Assignment: {task}\nReply with ab msg post {ch} {}\n",
+                    t.map(|id| format!("--thread {id}")).unwrap_or_default()
+                ));
+            } else if let Some(ch) = &w.channel_id {
+                let message = w
+                    .message_id
+                    .map(|id| self.get_message(id))
+                    .transpose()?
+                    .flatten();
+                let thread = message
+                    .as_ref()
+                    .and_then(|m| m.thread_id)
+                    .map(|id| format!(" --thread {id}"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "{} wake {}: ab msg post {ch}{thread} (message {:?})\n",
+                    w.reason, w.id, w.message_id
+                ));
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::functions::FunctionFlags;
+    #[test]
+    fn upgrade_replaces_previous_writer_even_on_already_migrated_boards() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("board.db");
+        let mut board = Board::open_and_init(&path)?;
+        board.seed_reactive("ops");
+        board.add_instance_alias("ops", "ops:alias")?;
+        board.post_message("general", None, "user", "preserve", &[])?;
+        let events = board.latest_event_id()?;
+        board.conn().execute_batch("DROP TABLE assignments; DROP TABLE instance_home_pins; DROP TABLE turn_bindings;
+ CREATE TRIGGER instance_chat AFTER INSERT ON chat_agents BEGIN SELECT 1; END;
+ DROP TRIGGER guard_messages_DELETE;
+ CREATE TRIGGER guard_messages_DELETE BEFORE DELETE ON messages BEGIN SELECT ab_instance_writer(); END;
+ INSERT INTO leases VALUES('supervisor','legacy','2099-01-01T00:00:00Z','a');")?;
+        assert!(Board::init_mode(&path, true).is_err());
+        board.conn().execute("DELETE FROM leases", [])?;
+        drop(board);
+        let prior = Connection::open(&path)?;
+        prior.create_scalar_function(
+            "ab_instance_writer",
+            0,
+            FunctionFlags::SQLITE_INNOCUOUS,
+            |_| Ok(1),
+        )?;
+        let mut upgraded = Board::init_mode(&path, true)?;
+        assert_eq!(upgraded.latest_event_id()?, events);
+        assert!(prior.execute("DELETE FROM messages", []).is_err());
+        assert_eq!(upgraded.instance("ops:alias")?.unwrap().id, "ops");
+        assert_eq!(
+            upgraded.instance("director")?.unwrap().lifecycle,
+            "disabled"
+        );
+        let (agent, ch) = upgraded.create_chat_at("claude", None, Some(tmp.path()))?;
+        assert!(
+            upgraded
+                .conn()
+                .prepare("SELECT 1 FROM channels WHERE id=? AND peer_instance_id=?")?
+                .exists(params![ch.id, agent.peer])?
+        );
+        drop(upgraded);
+        let reopened = Board::init_mode(&path, true)?;
+        assert!(instances::schema_current(reopened.conn())?);
+        assert_eq!(reopened.get_message(1)?.unwrap().body, "preserve");
+        Ok(())
+    }
+}

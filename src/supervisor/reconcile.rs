@@ -77,6 +77,7 @@ pub fn resume_context_for(
 /// The reconciler. `procfs` and `signaller` are injectable (fixtures in tests); R1 only ever
 /// receives a [`ProcClassifier`] built from `procfs`.
 pub struct Reconciler<'a> {
+    pub profile: Option<&'a crate::config::profile::ResolvedProfile>,
     pub repo_root: &'a Path,
     pub config: &'a Config,
     pub guard: Option<&'a str>,
@@ -106,15 +107,33 @@ impl Reconciler<'_> {
     }
 
     fn transcript_path(&self, turn: &TurnRun) -> Option<PathBuf> {
-        turn.transcript_path
-            .as_deref()
-            .map(|rel| artifacts_dir(self.repo_root).join(rel))
+        turn.transcript_path.as_deref().map(|rel| {
+            self.profile
+                .map_or_else(
+                    || artifacts_dir(self.repo_root),
+                    |p| p.state_dir.join("artifacts"),
+                )
+                .join(rel)
+        })
     }
 
     /// Resume inputs for the turn's role (used for a specialist successor's pre-check). Compares
     /// against the *effective* runner/model (ADR 009 Board overrides included), exactly as the
     /// dispatch-time recheck does; config alone would misjudge a turn launched on an override.
     fn resume_ctx(&self, board: &Board, turn: &TurnRun) -> Result<Option<ResumeContext>> {
+        if let Some(profile) = self.profile {
+            let Some(i) = board.instance(&turn.actor)? else {
+                return Ok(None);
+            };
+            let Some(r) = profile.roster.get(&i.role) else {
+                return Ok(None);
+            };
+            return Ok(Some(resume_context_for(
+                self.config,
+                &r.launch,
+                Path::new(&i.home),
+            )));
+        }
         let role = turn.actor.split(':').next().unwrap_or(&turn.actor);
         // The successor inherits its predecessor's per-spawn request, and resolves the same
         // per-build layers, so the pre-check folds exactly what its dispatch will.

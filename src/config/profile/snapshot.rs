@@ -187,6 +187,14 @@ impl ProfileSnapshot {
         live.check(&current.pins, true)?;
         Ok(Self { path, current })
     }
+    pub(crate) fn live(path: &Path, bindings: &LiveBindings) -> Result<Self> {
+        let current = resolve_inner(path, &Default::default(), true)?;
+        bindings.check(&current.pins, true)?;
+        Ok(Self {
+            path: path.into(),
+            current,
+        })
+    }
     pub fn current(&self) -> &ResolvedProfile {
         &self.current
     }
@@ -206,6 +214,16 @@ impl ProfileSnapshot {
 }
 
 impl LiveBindings {
+    /// Prior profile Boards hashed canonical homes. Conversion is only safe
+    /// under the admission locks while every old home still resolves.
+    pub(crate) fn canonical_homes(mut self) -> Result<Self> {
+        for pin in self.0.values_mut() {
+            if let Target::Role(_, Some(home), _) = &mut pin.target {
+                *home = home.canonicalize()?;
+            }
+        }
+        Ok(self)
+    }
     pub(crate) fn watch_paths(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         for pin in self.0.values() {

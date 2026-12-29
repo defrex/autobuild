@@ -497,3 +497,48 @@ ab briefing show --channel shop
 ```
 
 Use `docs-lead` for a separate root. A child of a node ticket inherits its parent’s Project Lead across target branches. Supplying the flag on the child overrides that choice. Intake receives general chat and ready ticket wakes. Use a native interactive runner before launching `ab director --project-lead shop-lead`.
+
+## Delegate work in plain folders
+
+Create two directories named `notes` and `admin` next to this `profile.toml`. Install and sign in to Claude Code. These roles need no checkout or ticket.
+
+```toml-assignments
+profile_version = 1
+state_dir = "state"
+
+[runtime]
+max_concurrent_turns = 1
+turn_timeout_seconds = 1800
+
+[inline]
+role_version = 1
+
+[inline.roles.sysadmin]
+kind = "reactive"
+runner = "claude"
+home = "admin"
+prompt = "Review requests about this machine."
+allow = ["spawn"]
+
+[inline.roles.helper]
+kind = "reactive"
+runner = "claude"
+assignment_only = true
+instantiable = true
+prompt = "Inspect the requested folder and report what you find."
+```
+
+Start `ab --profile profile.toml up --no-tui`. In a second terminal run these commands from the directory containing the profile. Wait for the initial report before sending follow-ups. The second spawn prints a generated address. The DM and timer target the named helper.
+
+```sh-assignments
+ab --profile profile.toml spawn helper --dir ./notes --name audit --prompt Inspect --reply-to general
+ab --profile profile.toml spawn helper --dir ./notes --prompt Inspect --reply-to general
+ab --profile profile.toml dm open helper:audit
+ab --profile profile.toml msg post dm-helper-audit Review
+ab --profile profile.toml timer set --target helper:audit --in 1s --note Check
+ab --profile profile.toml status
+ab --profile profile.toml restart --now
+ab --profile profile.toml terminate helper:audit
+```
+
+Wait for the supervisor to return after restart. Termination cancels outstanding work and permanently reserves the name. Use the generated address to terminate the other helper when done. Contact the existing administrator with `ab --profile profile.toml msg post general '@sysadmin check disk usage'`. Its home stays fixed. To start a separate private conversation in the notes folder, use `ab --profile profile.toml dm new claude --dir ./notes`.

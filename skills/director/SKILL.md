@@ -360,6 +360,10 @@ Optionally keep notes for later turns with `ab msg pin-summary dm-director "..."
 - `ab restart --reason "<text>"` / `ab restart --cancel` — Restart `ab up` in place once idle (default `when_idle`) / drop a pending request (`--now` restarts immediately; leave it to the user)
 - `ab timezone` / `ab timezone set <IANA zone>` — Show or change the user's display timezone (Mission Control renders times in it; agent-facing output stays UTC)
 
+## Contacting existing agents
+
+Use `@role` for a default instance or `@role:qualifier` for an existing helper. Contact keeps the recipient's own working directory. Keep Build specialist work on the Build spawn path. Standalone profile assignments cannot bypass job admission, writer gates or verification. See the guide's plain-folder recipe for user-managed assignments.
+
 ## Repository Customizations
 
 This section holds this repository's policy for this role.

@@ -474,3 +474,36 @@ fn physical_bindings_follow_symlinks_only_at_initial_selection() -> Result<()> {
     assert!(s.reload(&runtime, &Default::default()).is_err());
     Ok(())
 }
+
+#[test]
+fn profile_limits_are_local_strict_and_reloadable() -> Result<()> {
+    let t = tempdir()?;
+    let path = write(t.path(), "");
+    let mut snapshot = ProfileSnapshot::load(&path, &Default::default(), &Default::default())?;
+    let pins = snapshot.current().live_bindings();
+    assert_eq!(snapshot.current().runtime, RuntimeConfig::default());
+    for bad in [
+        "turn_timeout_seconds=0",
+        "turn_timeout_seconds=2592001",
+        "max_concurrent_turns=0",
+        "default_turns_budget=42",
+        "poll_interval_ms=100",
+    ] {
+        write(t.path(), &format!("[runtime]\n{bad}"));
+        assert!(snapshot.reload(&Default::default(), &pins).is_err());
+        assert_eq!(snapshot.current().runtime, RuntimeConfig::default());
+    }
+    write(
+        t.path(),
+        "[inline]\nrole_version=1\n[inline.runtime]\nmax_concurrent_turns=1",
+    );
+    assert!(load(&path).is_err());
+    write(t.path(), "[runtime]\nmax_concurrent_turns=1");
+    snapshot.reload(&Default::default(), &pins)?;
+    let p = snapshot.current();
+    assert_eq!(p.runtime.max_concurrent_turns, 1);
+    assert_eq!(p.runtime.turn_timeout_seconds, 1800);
+    assert_eq!(p.origins["runtime.max_concurrent_turns"].layer, "primary");
+    assert_eq!(p.origins["runtime.turn_timeout_seconds"].layer, "default");
+    Ok(())
+}

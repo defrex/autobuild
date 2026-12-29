@@ -62,7 +62,7 @@ pub fn run(path: &Path, json: bool) -> bool {
         "channels": p.channels.keys().collect::<Vec<_>>(),
         "hooks": p.hooks.keys().collect::<Vec<_>>(),
         "schedules": p.schedules.keys().collect::<Vec<_>>(),
-        "origins": p.origins
+        "runtime":{"max_concurrent_turns":p.runtime.max_concurrent_turns,"turn_timeout_seconds":p.runtime.turn_timeout_seconds},"origins": p.origins
     });
     if json {
         println!("{report}")
@@ -70,6 +70,7 @@ pub fn run(path: &Path, json: bool) -> bool {
         println!("Offline profile candidate (no activation)");
         for key in [
             "state_dir",
+            "runtime",
             "checkouts",
             "repos",
             "trackers",

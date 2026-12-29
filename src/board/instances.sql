@@ -33,11 +33,6 @@ WHEN NEW.turn_id IS NOT NULL BEGIN
  UPDATE turn_runs SET instance_id=NEW.instance_id WHERE id=NEW.turn_id;
 END;
 DROP TRIGGER IF EXISTS instance_chat;
-CREATE TRIGGER instance_chat AFTER INSERT ON chat_agents BEGIN
- INSERT INTO instances(id,kind,role,address,home,lifecycle)
- SELECT NEW.peer,'chat',NEW.peer,NEW.peer,checkout,'active' FROM board_routing;
-END;
-
 -- Home and ownership are part of session identity. Legacy checkout homes
 -- are filled once at trusted config sync. Later rebinding requires a new ID.
 DROP TRIGGER IF EXISTS instance_binding;

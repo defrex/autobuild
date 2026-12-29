@@ -216,6 +216,7 @@ pub enum CancelReason {
     /// The build was merged; the finalizer's cleanup gate cancels its turns
     /// (`interrupted: build-merged`).
     BuildFinalized,
+    Terminated,
     /// The user archived the chat agent's DM (`interrupted: chat-archived`, ADR 027 §4).
     ChatArchived,
 }
@@ -306,6 +307,9 @@ pub type SessionSinkHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// Per-turn launch mode, cancellation handle and supervisor hooks.
 #[derive(Clone, Default)]
 pub struct TurnControl {
+    pub child: Option<crate::context::Child>,
+    pub assignment: Option<String>,
+    pub pinned_db: Option<PathBuf>,
     pub mode: LaunchMode,
     pub cancel: TurnCancel,
     pub on_spawn: Option<OnSpawnHook>,
@@ -477,10 +481,25 @@ fn apply_turn_env(cmd: &mut Command, req: &TurnRequest) {
     apply_turn_env_for(cmd, req, &LaunchMode::fresh()).unwrap();
 }
 
+#[cfg(test)]
 fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) -> Result<()> {
-    crate::context::legacy_child(cmd, &req.repo_root, &req.workdir)?;
+    apply_env(cmd, req, mode, None)
+}
+fn apply_env(
+    cmd: &mut Command,
+    req: &TurnRequest,
+    mode: &LaunchMode,
+    child: Option<&crate::context::Child>,
+) -> Result<()> {
+    if let Some(c) = child {
+        c.apply(cmd);
+    } else {
+        crate::context::legacy_child(cmd, &req.repo_root, &req.workdir)?;
+    }
     cmd.env_remove("AB_INTERACTIVE_TOKEN")
-        .env("AB_ACTOR", &req.actor)
+        .env_remove("AB_ASSIGNMENT")
+        .env_remove("AB_ASSIGNMENT_ID");
+    cmd.env("AB_ACTOR", &req.actor)
         .env("AB_ROLE", &req.role)
         .env("AB_TURN_ID", &req.turn_id)
         .env("PATH", prepend_self_to_path());
@@ -578,16 +597,23 @@ pub fn run_headless_turn_with(req: &TurnRequest, ctl: &TurnControl) -> Result<Tu
                 req.timeout_seconds
             )
         })?;
-    let mut cmd = prepare_headless_command_for(req, &ctl.mode)?;
+    let artifacts = ctl.child.as_ref().map_or_else(
+        || artifacts_dir(&req.repo_root),
+        |c| c.state.join("artifacts"),
+    );
+    let mut cmd = prepare_headless_command_for(req, &ctl.mode, &artifacts)?;
 
     cmd.current_dir(&req.workdir)
         .stdin(headless_stdin(&req.runner.runner))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    apply_turn_env_for(&mut cmd, req, &ctl.mode)?;
+    apply_env(&mut cmd, req, &ctl.mode, ctl.child.as_ref())?;
+    if let Some(id) = &ctl.assignment {
+        cmd.env("AB_ASSIGNMENT", id).env("AB_ASSIGNMENT_ID", id);
+    }
 
     let rel_log = turn_transcript_rel_path(&req.turn_id);
-    let full_log = artifacts_dir(&req.repo_root).join(&rel_log);
+    let full_log = artifacts.join(&rel_log);
     if let Some(parent) = full_log.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -824,6 +850,17 @@ fn run_turn_process<W: Write + Send + 'static>(
     };
 
     proc_group::configure_group(&mut cmd, true);
+    if let Some(db) = &ctl.pinned_db {
+        let db = crate::board::open_read_only(db)?;
+        crate::board::assignments::check_turn(
+            &db,
+            &req.actor,
+            &req.role,
+            &req.turn_id,
+            &req.workdir,
+        )
+        .context(HomeUnavailable)?;
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => GroupChild::new(c),
         Err(spawn_err) => {
@@ -1249,6 +1286,7 @@ fn run_turn_process<W: Write + Send + 'static>(
         Some(CancelReason::Timeout) => (true, None, (!wall_clock_expired).then_some("timeout")),
         Some(CancelReason::Liveness) => (true, None, Some("liveness")),
         Some(CancelReason::BuildFinalized) => (false, Some("build-merged"), None),
+        Some(CancelReason::Terminated) => (false, Some("terminated"), None),
         Some(CancelReason::ChatArchived) => (false, Some("chat-archived"), None),
     };
     let exit_code = if timed_out {
@@ -1318,22 +1356,18 @@ fn headless_stdin(adapter: &str) -> Stdio {
     }
 }
 
+#[cfg(test)]
 fn turn_prompt_path(repo_root: &Path, turn_id: &str) -> PathBuf {
     artifacts_dir(repo_root)
         .join("prompts")
         .join(format!("{turn_id}.md"))
 }
 
-fn prepare_agy_prompt_arg(
-    repo_root: &Path,
-    turn_id: &str,
-    prompt: &str,
-    max_inline_bytes: usize,
-) -> Result<String> {
+fn agy_prompt(prompt_path: PathBuf, prompt: &str, max_inline_bytes: usize) -> Result<String> {
     if prompt.len() <= max_inline_bytes {
         return Ok(prompt.to_string());
     }
-    let prompt_path = turn_prompt_path(repo_root, turn_id);
+
     let abs_path = std::path::absolute(&prompt_path).with_context(|| {
         format!(
             "failed to resolve absolute prompt file path {}",
@@ -1358,14 +1392,19 @@ fn prepare_agy_prompt_arg(
 
 #[cfg(test)]
 fn prepare_headless_command(req: &TurnRequest) -> Result<Command> {
-    prepare_headless_command_for(req, &LaunchMode::fresh())
+    prepare_headless_command_for(req, &LaunchMode::fresh(), &artifacts_dir(&req.repo_root))
 }
 
-fn prepare_headless_command_for(req: &TurnRequest, mode: &LaunchMode) -> Result<Command> {
+fn prepare_headless_command_for(
+    req: &TurnRequest,
+    mode: &LaunchMode,
+    artifacts: &Path,
+) -> Result<Command> {
     if req.runner.runner == "agy" {
-        let effective_prompt = prepare_agy_prompt_arg(
-            &req.repo_root,
-            &req.turn_id,
+        let effective_prompt = agy_prompt(
+            artifacts
+                .join("prompts")
+                .join(format!("{}.md", req.turn_id)),
             &req.prompt,
             AGY_PROMPT_INLINE_MAX_BYTES,
         )?;
@@ -2742,6 +2781,44 @@ pub fn format_mechanical_upgrades(
         ));
     }
     Some(text)
+}
+
+#[derive(Debug)]
+pub(crate) struct HomeUnavailable;
+impl std::fmt::Display for HomeUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pinned home or turn unavailable before launch")
+    }
+}
+impl std::error::Error for HomeUnavailable {}
+
+pub(crate) fn profile_messages(channel: &str, messages: &[Message], state: &Path) -> String {
+    let mut body = format!("\n## #{channel}\n");
+    for m in messages {
+        let attachments = m
+            .attachments
+            .iter()
+            .map(|a| a.label_in_state(state))
+            .collect::<Vec<_>>();
+        body.push_str(&format!(
+            "[#{}] {} {}: {}\n",
+            m.id,
+            m.author,
+            attachments.join(" "),
+            m.body
+        ));
+    }
+    truncate_utf8_with_notice(
+        &body,
+        PROMPT_MESSAGES_MAX_BYTES,
+        &format!("\nRead more with ab msg read {channel}"),
+    )
+}
+pub(crate) fn profile_guidance(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.contains("ab msg pin-summary"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]

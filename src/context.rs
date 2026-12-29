@@ -218,6 +218,18 @@ fn absolute(key: &str) -> Result<PathBuf> {
     );
     Ok(p)
 }
+/// A single-checkout chat may work outside Git. Its Board supplies the
+/// setup root only after checking the managed chat and exact turn.
+pub fn managed_root(cwd: &Path) -> Result<PathBuf> {
+    if managed() && env::var_os("AB_REPO_ROOT").is_none() {
+        let state = absolute("AB_BOARD_STATE")?;
+        let id = Identity::read(&state)?.context("missing managed Board")?;
+        let root = id.legacy.context("missing AB_PROFILE")?;
+        RuntimeContext::legacy(&root)?.validate(cwd, None, false)?;
+        return Ok(root);
+    }
+    git::resolve_main_repo_root(cwd)
+}
 pub fn profile_selector(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
     let chosen = explicit.map(Path::canonicalize).transpose()?;
     if managed() {
@@ -280,7 +292,7 @@ impl RuntimeContext {
     }
     pub fn profile(file: &Path) -> Result<Self> {
         let file = file.canonicalize()?;
-        let snapshot = ProfileSnapshot::load(&file, &Default::default(), &Default::default())?;
+        let snapshot = ProfileSnapshot::live(&file, &Default::default())?;
         Self::from_snapshot(file, snapshot)
     }
     fn from_snapshot(file: PathBuf, snapshot: ProfileSnapshot) -> Result<Self> {
@@ -352,6 +364,55 @@ impl RuntimeContext {
             fingerprint,
         })
     }
+    pub(crate) fn check_profile_upgrade(&self) -> Result<()> {
+        let id = &self.identity;
+        if id.profile.is_none() {
+            return Ok(());
+        }
+        let old = Identity::read(&id.state)?;
+        let db = old
+            .as_ref()
+            .map(|_| board::open_read_only(&id.db()))
+            .transpose()?;
+        let upgraded = if let Some(conn) = &db {
+            conn.prepare(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='instance_home_pins'",
+            )?
+            .exists([])?
+        } else {
+            false
+        };
+        if let Some(old) = old
+            && old.pins != id.pins
+        {
+            ensure!(!upgraded, "changed profile bindings");
+            let prior = self.current().live_bindings().canonical_homes()?;
+            ensure!(
+                old.pins == format!("{:x}", Sha256::digest(serde_json::to_vec(&prior)?)),
+                "changed profile bindings"
+            );
+        }
+        for (name, role) in self.current().roster.iter() {
+            if let Some(path) = &role.home
+                && !path.is_dir()
+            {
+                let pinned = match &db {
+                    Some(conn) if upgraded => conn
+                        .prepare(
+                            "SELECT 1 FROM instance_home_pins WHERE instance_id=? AND requested=?",
+                        )?
+                        .exists(rusqlite::params![name, path.to_str()])?,
+                    _ => false,
+                };
+                ensure!(
+                    pinned,
+                    "missing unpinned home for {name}: {}",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
     pub fn resolve_again(&self) -> Result<Self> {
         match &self.identity.profile {
             Some(path) => Self::profile(path),
@@ -368,11 +429,7 @@ impl RuntimeContext {
         }
         self.fingerprint = next;
         let path = self.identity.profile.clone().unwrap();
-        let snapshot = self
-            .snapshot
-            .as_ref()
-            .context("reload needs a profile")?
-            .stage_reload(&Default::default(), &self.current().live_bindings())?;
+        let snapshot = ProfileSnapshot::live(&path, &self.current().live_bindings())?;
         let candidate = Self::from_snapshot(path, snapshot)?;
         ensure!(
             candidate.identity == self.identity,
@@ -402,6 +459,25 @@ impl RuntimeContext {
                 bound == env::var_os("AB_REPO_ROOT").is_some(),
                 "incomplete AB_REPO/AB_REPO_ROOT pair"
             );
+            if !bound && id.legacy.is_some() {
+                let db = board::open_read_only(&id.db())?;
+                let actor = field("AB_ACTOR")?;
+                ensure!(
+                    inside
+                        && repo.is_none()
+                        && !checkout
+                        && env::var_os("AB_BUILD").is_none()
+                        && board::instances::lookup(&db, &actor)?.is_some_and(|i| i.kind == "chat"),
+                    "invalid managed chat"
+                );
+                return board::assignments::check_turn(
+                    &db,
+                    &actor,
+                    &field("AB_ROLE")?,
+                    &field("AB_TURN_ID")?,
+                    &home,
+                );
+            }
             if bound {
                 let name = field("AB_REPO")?;
                 let binding = id.checkouts.get(&name).context("unknown AB_REPO")?;
@@ -458,6 +534,18 @@ impl RuntimeContext {
                             && self.hook_child(&hook)?.checkout.is_some() == bound,
                         "stale hook home"
                     );
+                } else if env::var_os("AB_TURN_ID").is_some() || env::var_os("AB_ACTOR").is_some() {
+                    ensure!(
+                        !bound && env::var_os("AB_BUILD").is_none(),
+                        "unexpected managed checkout or Build"
+                    );
+                    board::assignments::check_turn(
+                        &board::open_read_only(&id.db())?,
+                        &field("AB_ACTOR")?,
+                        &field("AB_ROLE")?,
+                        &field("AB_TURN_ID")?,
+                        &home,
+                    )?;
                 } else {
                     let valid = if let Some(role) = env::var_os("AB_ROLE") {
                         p.roster
@@ -527,6 +615,17 @@ impl RuntimeContext {
         Ok(self.identity.child(home, repo))
     }
     pub fn open_existing(&self) -> Result<board::Board> {
-        board::Board::open_bound(&self.identity)
+        let board = board::Board::open_bound(&self.identity)?;
+        if let Some(path) = &self.identity.profile {
+            ensure!(
+                board
+                    .conn()
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name='turn_bindings'")?
+                    .exists([])?,
+                "run ab --profile {} up to upgrade this Board",
+                path.display()
+            );
+        }
+        Ok(board)
     }
 }

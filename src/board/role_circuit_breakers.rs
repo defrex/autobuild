@@ -170,13 +170,15 @@ pub(crate) fn admit_role_tx(
         }
         return Ok(false);
     }
+    let director = super::assignments::director(tx)?;
+    let prefix = if director { "@director " } else { "" };
     let message_id = Board::post_message_with_options_tx(
         tx,
         "escalations",
         None,
         "system",
         &format!(
-            "@director Reactive role `{role}` paused: {reason}. Run `ab role resume {role}` to resume."
+            "{prefix}Reactive role `{role}` paused: {reason}. Run `ab role resume {role}` to resume."
         ),
         &[],
         PostOptions {
@@ -186,6 +188,9 @@ pub(crate) fn admit_role_tx(
         },
         &timestamp,
     )?;
+    if !director {
+        return Ok(false);
+    }
     tx.execute(
         "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
         SELECT intake,'channel_activity','escalations',?1,'pending',?2 FROM board_routing WHERE intake IS NOT NULL AND intake!=?3",

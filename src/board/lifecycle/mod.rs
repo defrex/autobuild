@@ -83,6 +83,7 @@ impl fmt::Display for TurnOutcome {
 /// Why a turn was interrupted or timed out (`turn_runs.outcome_cause`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OutcomeCause {
+    Terminated,
     Shutdown,
     LeaseLost,
     Orphaned,
@@ -98,6 +99,7 @@ pub enum OutcomeCause {
 impl OutcomeCause {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Terminated => "terminated",
             Self::Shutdown => "shutdown",
             Self::LeaseLost => "lease-lost",
             Self::Orphaned => "orphaned",
@@ -111,6 +113,7 @@ impl OutcomeCause {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "terminated" => Some(Self::Terminated),
             "shutdown" => Some(Self::Shutdown),
             "lease-lost" => Some(Self::LeaseLost),
             "orphaned" => Some(Self::Orphaned),
@@ -932,7 +935,12 @@ impl Board {
                     &now,
                 )?;
             } else {
-                let body = if super::instances::canonical(&tx, &turn.actor)?
+                let body = if !super::assignments::director(&tx)? {
+                    format!(
+                        "Turn {turn_id} for {} held after restart: {hold_reason}. Verify the process identity before stopping leftover processes. Check ab status after the next scan.",
+                        turn.actor
+                    )
+                } else if super::instances::canonical(&tx, &turn.actor)?
                     != super::instances::canonical(&tx, "director")?
                 {
                     format!(
@@ -1388,6 +1396,9 @@ impl Board {
             tx.commit()?;
             return Ok(Err(LaunchRefusal::ChatArchived));
         }
+        if role_limit.is_some() {
+            super::assignments::check_home(&tx, spec.actor)?;
+        }
         if let Some(cap) = role_limit
             && !super::role_circuit_breakers::admit_role_tx(&tx, spec.actor, cap, launch)?
         {
@@ -1577,6 +1588,15 @@ impl Board {
             "SELECT * FROM turn_runs WHERE id = ?1",
             params![spec.turn_id],
             row_to_turn_run,
+        )?;
+        tx.execute(
+            "INSERT INTO turn_bindings(turn_id,home,requested,dev,ino,initial,grants)
+             SELECT ?1,p.home,p.requested,p.dev,p.ino,
+                    EXISTS(SELECT 1 FROM wakes w WHERE w.id=a.initial_wake AND w.claimed_by_turn_id=?1),
+                    coalesce(a.grants,p.grants)
+             FROM instance_home_pins p LEFT JOIN assignments a USING(instance_id)
+             WHERE p.instance_id=?2",
+            params![spec.turn_id,spec.actor],
         )?;
         tx.commit()?;
         Ok(Ok(Launched { turn, effective }))
@@ -1787,6 +1807,24 @@ impl Board {
         if !supervisor_guard_tx(&tx, input.supervisor_holder.as_deref())? {
             return Ok(CompletionResult::Fenced);
         }
+        let terminating = tx
+            .prepare(
+                "SELECT 1 FROM turn_runs JOIN assignments USING(instance_id)
+             WHERE turn_runs.id=? AND state='terminating'",
+            )?
+            .exists([&input.turn_id])?;
+        let mut cancelled;
+        let input = if terminating {
+            cancelled = input.clone();
+            cancelled.classified = Classified::new(
+                TurnOutcome::Interrupted,
+                Some(OutcomeCause::Terminated),
+                None,
+            );
+            &cancelled
+        } else {
+            input
+        };
         let (i, o, c, t) = input
             .usage
             .as_ref()
@@ -1883,7 +1921,10 @@ fn apply_coordinator_outcome_tx(
     let outcome = input.classified.outcome;
     // A chat-archived interruption completes its wakes: the chat is closed for good (ADR 027).
     let requeue = (outcome == TurnOutcome::Interrupted
-        && input.classified.cause != Some(OutcomeCause::ChatArchived))
+        && !matches!(
+            input.classified.cause,
+            Some(OutcomeCause::ChatArchived | OutcomeCause::Terminated)
+        ))
         || summary.resume_failure;
     // ADR 009 applies to a failed or timed-out turn that is not a resume failure (a resume
     // failure first gets one fresh retry; an interrupted turn requeues silently).
@@ -1988,7 +2029,21 @@ fn apply_coordinator_outcome_tx(
         }
         let chat_agent = plan.turn.build_id.is_none()
             && super::chat_agents::chat_agent_on(tx, &plan.turn.actor)?.is_some();
-        if adr009_failure && chat_agent {
+        let initial = tx
+            .prepare("SELECT 1 FROM turn_bindings WHERE turn_id=? AND initial")?
+            .exists([&plan.turn.id])?;
+        if initial || input.classified.cause == Some(OutcomeCause::Terminated) {
+            super::assignments::finish(
+                tx,
+                &plan.turn.actor,
+                Some(&plan.turn.id),
+                if input.classified.cause == Some(OutcomeCause::Terminated) {
+                    "cancelled"
+                } else {
+                    outcome.as_str()
+                },
+            )?;
+        } else if adr009_failure && chat_agent {
             // ADR 027 §3: a chat agent's failure is reported in its own chat (nobody else owns
             // it), skipped once the chat is archived.
             let (status, snippet) = match &input.coordinator_failure {
@@ -2028,8 +2083,14 @@ fn apply_coordinator_outcome_tx(
                 None,
                 "system",
                 &format!(
-                    "@director Reactive role `{}` turn `{}` failed ({status}).\n{snippet}",
-                    plan.turn.actor, plan.turn.id
+                    "{}Reactive role `{}` turn `{}` failed ({status}).\n{snippet}",
+                    if super::assignments::director(tx)? {
+                        "@director "
+                    } else {
+                        ""
+                    },
+                    plan.turn.actor,
+                    plan.turn.id
                 ),
                 &[],
                 PostOptions {

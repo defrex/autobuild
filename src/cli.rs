@@ -289,6 +289,12 @@ pub enum Commands {
 
     /// Queue a specialist agent inside the current build worktree
     Spawn {
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        reply_to: Option<String>,
         /// Specialist role: planner, plan-reviewer, coder, code-reviewer, tester, reconciler
         role: String,
 
@@ -327,6 +333,8 @@ pub enum Commands {
         args: Vec<String>,
     },
 
+    /// Permanently retire a standalone assignment on a profile Board
+    Terminate { address: String },
     /// Schedule, list, or cancel self-wake timers
     Timer {
         #[command(subcommand)]
@@ -2180,6 +2188,8 @@ pub enum DmCommands {
     /// Start a chat with a raw agent harness (`claude`, `codex`, `agy`) on its CLI's default
     /// model or `--model`, and print the new peer and channel id
     New {
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
         /// The harness: `claude`, `codex` or `agy` (its CLI must be on PATH)
         runner: String,
         /// The model to pass to the harness (unvalidated; omit for the harness default)

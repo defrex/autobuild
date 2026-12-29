@@ -63,13 +63,15 @@ pub fn delivery(db: &Connection, name: &str) -> Result<String> {
         bail!("unknown instance `{name}`")
     };
     ensure!(
-        i.lifecycle == "active" && !matches!(i.kind.as_str(), "specialist" | "legacy"),
+        i.lifecycle == "active"
+            && !super::assignments::closing(db, &i.id)?
+            && !matches!(i.kind.as_str(), "specialist" | "legacy"),
         "inactive or job-only instance `{name}`"
     );
     Ok(i.id)
 }
 
-fn valid_qualifier(s: &str) -> bool {
+pub(super) fn valid_qualifier(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -248,6 +250,12 @@ impl Board {
 
 pub(super) fn register(db: &Connection) -> Result<()> {
     db.create_scalar_function(
+        "ab_assignment_writer",
+        0,
+        FunctionFlags::SQLITE_INNOCUOUS,
+        |_| Ok(1),
+    )?;
+    db.create_scalar_function(
         "ab_instance_writer",
         0,
         FunctionFlags::SQLITE_INNOCUOUS,
@@ -296,7 +304,49 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("turn_runs", "actor", "instance_id"),
 ];
 
-pub(super) fn migrate(db: &Connection, seed: bool) -> Result<()> {
+pub(super) fn schema_current(db: &Connection) -> Result<bool> {
+    for (table, columns) in [
+        (
+            "assignments",
+            "id instance_id requester requester_instance_id build_id grants prompt channel thread initial_wake state completed_at result completion_turn",
+        ),
+        (
+            "instance_home_pins",
+            "instance_id requested home dev ino hold grants",
+        ),
+        (
+            "turn_bindings",
+            "turn_id home requested dev ino initial grants",
+        ),
+        ("actor_cursors", "actor_instance_id"),
+    ] {
+        let existing = Board::table_columns(db, table)?;
+        if columns.split_whitespace().any(|c| !existing.contains(c)) {
+            return Ok(false);
+        }
+    }
+    let missing = db
+        .prepare(
+            "SELECT 1 FROM sqlite_schema t
+         WHERE t.name='instance_chat'
+            OR (t.type='table' AND t.name NOT LIKE 'sqlite_%' AND
+               (SELECT count(*) FROM sqlite_schema g WHERE g.type='trigger'
+                AND g.tbl_name=t.name AND g.sql LIKE '%ab_assignment_writer()%')!=3)",
+        )?
+        .exists([])?;
+    if missing {
+        return Ok(false);
+    }
+    let mut trigger = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?")?;
+    for &(table, _, _) in BINDINGS {
+        if !trigger.exists([format!("bind_{table}")])? {
+            return Ok(false);
+        }
+    }
+    Ok(trigger.exists(["bind_reconcile_turn"])?)
+}
+
+pub(super) fn migrate(db: &Connection, seed: bool, profile: bool) -> Result<()> {
     for (table, col) in BINDINGS.iter().map(|&(t, _, c)| (t, c)).chain([
         ("reconcile_requests", "instance_id"),
         ("builds", "lead_instance_id"),
@@ -345,6 +395,9 @@ pub(super) fn migrate(db: &Connection, seed: bool) -> Result<()> {
         db.execute("UPDATE builds SET project_lead_instance_id=?", [&original])?;
         db.execute("UPDATE messages SET destination_instance_id=? WHERE channel_id IN ('general','intake','merges','escalations')",[original])?;
     }
+    if profile {
+        db.execute("UPDATE instances SET lifecycle='disabled' WHERE kind='director' AND lifecycle='active'",[])?;
+    }
     db.execute_batch(include_str!("backfill.sql"))?;
     for &(table, label, col) in BINDINGS {
         db.execute_batch(&format!("UPDATE {table} SET {col}=(SELECT instance_id FROM instance_names WHERE name={table}.{label}) WHERE {col} IS NULL;
@@ -363,6 +416,9 @@ pub(super) fn migrate(db: &Connection, seed: bool) -> Result<()> {
     db.execute_batch("DROP TABLE legacy_labels;")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS board_routing(singleton INTEGER PRIMARY KEY CHECK(singleton=1), intake TEXT REFERENCES instances(id),checkout TEXT NOT NULL, explicit INTEGER NOT NULL);
     INSERT OR IGNORE INTO board_routing VALUES(1,(SELECT id FROM instances WHERE role='director' AND kind='director' AND is_default),'',NOT EXISTS(SELECT 1 FROM instances WHERE kind='director'));")?;
+    if profile {
+        db.execute("UPDATE board_routing SET intake=NULL, explicit=0", [])?;
+    }
     db.execute_batch(include_str!("instances.sql"))?;
     let conflict = db
         .prepare(
@@ -400,7 +456,7 @@ pub(super) fn migrate(db: &Connection, seed: bool) -> Result<()> {
             "invalid table name"
         );
         for op in ["INSERT", "UPDATE", "DELETE"] {
-            db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_project_lead_writer_v2(); END;"))?;
+            db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_assignment_writer(); END;"))?;
         }
     }
     Ok(())
