@@ -94,13 +94,16 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
             false
         }
         (Ok(_), Ok(Some(bytes))) => {
+            // Resolve homes against the checkout while keeping diagnostics
+            // relative to it, including for a personal primary.
+            let primary_path = root.join(primary_label);
             match Config::from_sources_at(
                 &crate::config::ConfigSources {
                     base: Some(bytes.clone()),
                     local: None,
                     primary_label,
                 },
-                &root.join(primary_label),
+                &primary_path,
             ) {
                 Ok(_) => {
                     checks.push(Check::new(
@@ -119,7 +122,7 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
                             Status::Error,
                             format!("{primary_label} does not load"),
                         )
-                        .detail(error_text(&err))
+                        .detail(error_text(&err).replacen(primary_path.to_string_lossy().as_ref(), primary_label, 1))
                         .hint(format!(
                             "fix {primary_label} (every finding below is listed separately); {MIGRATE_1X_HINT} for 1.x settings"
                         )),
