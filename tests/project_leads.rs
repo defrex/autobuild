@@ -785,3 +785,76 @@ fn override_notices_reach_the_affected_responder() {
         );
     }
 }
+
+#[test]
+fn literal_director_runner_recovery_survives_disabling() {
+    let (tmp, _) = setup();
+    let cfg = checkout_config().replace("docs-lead", "director");
+    for enabled in [true, false] {
+        fs::write(
+            tmp.path().join("autobuild.toml"),
+            cfg.replace(
+                "[roles.director]",
+                &format!("[roles.director]\nenabled={enabled}"),
+            ),
+        )
+        .unwrap();
+        let s = support::service_for_repo(tmp.path().into(), "user".into(), None).unwrap();
+        let mut board = s.open_board().unwrap();
+        assert_eq!(
+            board.instance("director").unwrap().unwrap().lifecycle,
+            if enabled { "active" } else { "disabled" }
+        );
+        let peer = "shop-lead:fallback-hold";
+        let own = "director:fallback-hold";
+        s.runner_override("shop-lead", "sh:true", None, &[], "30m", None)
+            .unwrap();
+        assert!(board.acquire_lease(peer, "test", 600).unwrap());
+        s.runner_override("director", "sh:false", None, &[], "30m", None)
+            .unwrap();
+        assert_eq!(
+            board
+                .active_runner_override("director")
+                .unwrap()
+                .unwrap()
+                .runner,
+            "sh:false"
+        );
+        assert!(board.acquire_lease(own, "test", 600).unwrap());
+        let cleared = s.runner_clear(Some("director"), false, None).unwrap();
+        assert!(cleared.hold_lifted);
+        assert!(board.get_active_lease(own).unwrap().is_none());
+        assert!(board.active_runner_override("director").unwrap().is_none());
+        assert_eq!(
+            board
+                .active_runner_override("shop-lead")
+                .unwrap()
+                .unwrap()
+                .runner,
+            "sh:true"
+        );
+        assert!(board.get_active_lease(peer).unwrap().is_some());
+        board.release_lease(peer, Some("test")).unwrap();
+    }
+}
+
+#[test]
+fn unbound_director_runner_scope_requires_a_single_project_lead() {
+    let (tmp, s) = setup();
+    assert!(
+        s.runner_clear(Some("director"), false, None)
+            .unwrap_err()
+            .to_string()
+            .contains("docs-lead, shop-lead")
+    );
+    fs::write(
+        tmp.path().join("autobuild.toml"),
+        checkout_config().replace("[roles.docs-lead]", "[roles.docs-lead]\nenabled=false"),
+    )
+    .unwrap();
+    let s = support::service_for_repo(tmp.path().into(), "user".into(), None).unwrap();
+    s.runner_override("director", "sh:true", None, &[], "30m", None)
+        .unwrap();
+    let cleared = s.runner_clear(Some("director"), false, None).unwrap();
+    assert_eq!(cleared.cleared[0].scope, "shop-lead");
+}

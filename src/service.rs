@@ -1098,6 +1098,17 @@ impl Service {
         );
         Ok(())
     }
+    fn runner_scope(&self, board: &Board, scope: &str) -> Result<String> {
+        // A named recovery command must still reach its owner after disablement.
+        // Only an unbound "director" is a legacy Project Lead selector.
+        if scope == "director"
+            && let Some(instance) = board.instance(scope)?
+        {
+            return Ok(instance.id);
+        }
+        self.project_scope(scope)
+    }
+
     fn project_scope(&self, scope: &str) -> Result<String> {
         if scope == "director"
             && let Some(rs) = &self.config.roster
@@ -4213,7 +4224,8 @@ impl Service {
         reason: Option<&str>,
     ) -> Result<SetOverrideOutcome> {
         self.require_capability("runners", "set runner overrides", false)?;
-        let name = self.project_scope(scope)?;
+        let mut board = self.open_board()?;
+        let name = self.runner_scope(&board, scope)?;
         let scope = name.as_str();
         self.check_peer(scope)?;
         if self.config.custom_role(scope).is_none() {
@@ -4226,7 +4238,6 @@ impl Service {
             bail!("--model must not be empty");
         }
         let ttl_seconds = parse_required_override_ttl(ttl)?;
-        let mut board = self.open_board()?;
         board.set_runner_override(
             &NewRunnerOverride {
                 scope: scope.to_string(),
@@ -4296,7 +4307,8 @@ impl Service {
         build: Option<&str>,
     ) -> Result<ClearOverrideOutcome> {
         self.require_capability("runners", "clear runner overrides", false)?;
-        let translated = scope.map(|sc| self.project_scope(sc)).transpose()?;
+        let mut board = self.open_board()?;
+        let translated = scope.map(|sc| self.runner_scope(&board, sc)).transpose()?;
         let scope = translated.as_deref();
         if let Some(slug) = build {
             self.require_owner(slug, false)?
@@ -4310,14 +4322,13 @@ impl Service {
         }
         let build_id = match build {
             Some(slug) => Some(
-                self.open_board()?
+                board
                     .get_build_by_slug(slug)?
                     .with_context(|| format!("build not found: {slug}"))?
                     .id,
             ),
             None => None,
         };
-        let mut board = self.open_board()?;
         if let Some(sc) = scope {
             if let Some(id) = build_id.as_deref() {
                 if self.config.custom_specialist(sc).is_none()
