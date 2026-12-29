@@ -969,6 +969,19 @@ fn make_legacy(repo: &Repo, slug: &str) -> PathBuf {
         1
     );
     board.conn().execute_batch(&ddl).unwrap();
+    // Move the fixture's launch pin with its two path records. The move
+    // preserves the inode, which dispatch must still check before launching.
+    assert_eq!(
+        board
+            .conn()
+            .execute(
+                "UPDATE instance_home_pins SET requested=?1,home=?1
+             WHERE instance_id=?2 AND requested=?3 AND home=?3",
+                rusqlite::params![legacy.to_str(), format!("lead:{slug}"), ext.to_str()],
+            )
+            .unwrap(),
+        1
+    );
     assert_eq!(repo.worktree_path(slug), legacy);
     legacy
 }
