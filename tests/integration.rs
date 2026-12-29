@@ -110,8 +110,8 @@ commands = ["test -f hello.txt"]
         .build_start(&ticket.id, Some("add-hello"), None)
         .unwrap();
     assert_eq!(build.slug, "add-hello");
-    assert_eq!(build.target_branch, "main-v2");
-    assert!(Path::new(&build.worktree_path).exists());
+    assert_eq!(build.target_branch.as_deref().unwrap(), "main-v2");
+    assert!(Path::new(build.worktree_path.as_deref().unwrap()).exists());
 
     // Duplicate claim on the same ticket must fail due to lease.
     assert!(
@@ -133,7 +133,7 @@ commands = ["test -f hello.txt"]
     assert!(director.merge_approve("add-hello", None, false).is_err());
 
     // Write hello.txt WITHOUT committing -> verify passes command, but receipt is marked dirty.
-    let wt = Path::new(&build.worktree_path);
+    let wt = Path::new(build.worktree_path.as_deref().unwrap());
     fs::write(wt.join("hello.txt"), "hello world\n").unwrap();
     let dirty_receipt = lead.verify_build(None).unwrap();
     assert!(dirty_receipt.passed);
@@ -244,7 +244,7 @@ runner = "cmd:{}"
     // Build Lead should have spawned coder, coder committed + verified, lead posted in #merges.
     let detail = director.build_show(Some(&build.slug)).unwrap();
     assert_eq!(detail.build.status, "ready_to_merge");
-    assert_eq!(detail.build.verify_status, "passed");
+    assert_eq!(detail.build.verify_status.as_deref().unwrap(), "passed");
     assert_eq!(detail.specialist_jobs.len(), 1);
     assert_eq!(detail.specialist_jobs[0].status, "completed");
 
@@ -356,7 +356,7 @@ commands = ["true"]
         .ticket_create("Add hello", "Create hello.txt", "ready", None)
         .unwrap();
     let b1 = director.build_start(&t1.id, Some("hello"), None).unwrap();
-    let wt1 = Path::new(&b1.worktree_path);
+    let wt1 = Path::new(b1.worktree_path.as_deref().unwrap());
     fs::write(wt1.join("hello.txt"), "hello\n").unwrap();
     run_git(wt1, &["add", "hello.txt"]);
     run_git(wt1, &["commit", "-m", "hello"]);
@@ -375,7 +375,7 @@ commands = ["true"]
         .ticket_create("Add second", "Create second.txt", "ready", None)
         .unwrap();
     let b2 = director.build_start(&t2.id, Some("second"), None).unwrap();
-    let wt2 = Path::new(&b2.worktree_path);
+    let wt2 = Path::new(b2.worktree_path.as_deref().unwrap());
     fs::write(wt2.join("second.txt"), "second\n").unwrap();
     run_git(wt2, &["add", "second.txt"]);
     run_git(wt2, &["commit", "-m", "second"]);
@@ -709,21 +709,33 @@ commands = ["true"]
 
     // Both builds modify line 1 of README.md differently.
     fs::write(
-        Path::new(&b1.worktree_path).join("README.md"),
+        Path::new(b1.worktree_path.as_deref().unwrap()).join("README.md"),
         "# Version A\n",
     )
     .unwrap();
-    run_git(Path::new(&b1.worktree_path), &["add", "README.md"]);
-    run_git(Path::new(&b1.worktree_path), &["commit", "-m", "version A"]);
+    run_git(
+        Path::new(b1.worktree_path.as_deref().unwrap()),
+        &["add", "README.md"],
+    );
+    run_git(
+        Path::new(b1.worktree_path.as_deref().unwrap()),
+        &["commit", "-m", "version A"],
+    );
     director.verify_build(Some("edit-a")).unwrap();
 
     fs::write(
-        Path::new(&b2.worktree_path).join("README.md"),
+        Path::new(b2.worktree_path.as_deref().unwrap()).join("README.md"),
         "# Version B\n",
     )
     .unwrap();
-    run_git(Path::new(&b2.worktree_path), &["add", "README.md"]);
-    run_git(Path::new(&b2.worktree_path), &["commit", "-m", "version B"]);
+    run_git(
+        Path::new(b2.worktree_path.as_deref().unwrap()),
+        &["add", "README.md"],
+    );
+    run_git(
+        Path::new(b2.worktree_path.as_deref().unwrap()),
+        &["commit", "-m", "version B"],
+    );
     director.verify_build(Some("edit-b")).unwrap();
 
     // Build A lands cleanly.
@@ -790,7 +802,7 @@ runner = "sh:cat >/dev/null"
         .unwrap();
 
     // Dirty the worktree AND create an unmerged commit on ab/abort-me.
-    let wt1 = Path::new(&b1.worktree_path);
+    let wt1 = Path::new(b1.worktree_path.as_deref().unwrap());
     fs::write(wt1.join("committed.txt"), "unmerged commit\n").unwrap();
     run_git(wt1, &["add", "committed.txt"]);
     run_git(wt1, &["commit", "-m", "wip commit"]);
@@ -908,9 +920,9 @@ runner = "sh:cat >/dev/null"
 
     // Git worktree and branch removed; unrelated build remains intact.
     assert!(!wt1.exists());
-    assert!(!git::branch_exists(&root, &b1.branch).unwrap());
-    assert!(Path::new(&b2.worktree_path).exists());
-    assert!(git::branch_exists(&root, &b2.branch).unwrap());
+    assert!(!git::branch_exists(&root, b1.branch.as_deref().unwrap()).unwrap());
+    assert!(Path::new(b2.worktree_path.as_deref().unwrap()).exists());
+    assert!(git::branch_exists(&root, b2.branch.as_deref().unwrap()).unwrap());
 
     // Audit posts exist in both #abort-me and #general with ticket attachment.
     let build_msgs = director.msg_read("abort-me", None, None, 50).unwrap();
@@ -1016,7 +1028,7 @@ commands = ["true"]
     );
 
     // Manually remove the worktree beforehand, then abort as `user` with `--json`.
-    fs::remove_dir_all(&b1.worktree_path).unwrap();
+    fs::remove_dir_all(b1.worktree_path.as_deref().unwrap()).unwrap();
     let ok = support::ab_command(Path::new(ab_bin), &root)
         .env("AB_ACTOR", "user")
         .args([
@@ -1114,7 +1126,10 @@ commands = ["true"]
     let b_lock = director
         .build_start(&t_lock.id, Some("locked-wt"), None)
         .unwrap();
-    run_git(&root, &["worktree", "lock", &b_lock.worktree_path]);
+    run_git(
+        &root,
+        &["worktree", "lock", b_lock.worktree_path.as_deref().unwrap()],
+    );
 
     let lock_res = director
         .build_abort("locked-wt", Some("locked test"))
@@ -1150,7 +1165,14 @@ commands = ["true"]
             .any(|m| m.body.contains("locked-wt"))
     );
     // Unlock so TempDir cleanup succeeds cleanly.
-    run_git(&root, &["worktree", "unlock", &b_lock.worktree_path]);
+    run_git(
+        &root,
+        &[
+            "worktree",
+            "unlock",
+            b_lock.worktree_path.as_deref().unwrap(),
+        ],
+    );
 
     // 2. Lease held by a different build remains intact on abort.
     let t_foreign = director
@@ -1882,7 +1904,7 @@ runner = "cmd:{}"
     // Verify exact turn counts, single coalesced specialist_done wake, and single merge request.
     let detail = director.build_show(Some(&build.slug)).unwrap();
     assert_eq!(detail.build.status, "ready_to_merge");
-    assert_eq!(detail.build.verify_status, "passed");
+    assert_eq!(detail.build.verify_status.as_deref().unwrap(), "passed");
     assert_eq!(
         detail.build.turns_used, 3,
         "expected exactly 3 turns: lead -> coder -> lead"
@@ -3509,7 +3531,7 @@ commands = ["true"]
     let parent = director
         .build_start(&t_parent.id, Some("parent"), None)
         .unwrap();
-    let parent_wt = PathBuf::from(&parent.worktree_path);
+    let parent_wt = PathBuf::from(parent.worktree_path.as_deref().unwrap());
     fs::write(parent_wt.join("epic.txt"), "parent scaffold\n").unwrap();
     run_git(&parent_wt, &["add", "epic.txt"]);
     run_git(&parent_wt, &["commit", "-m", "parent scaffold"]);
@@ -3527,16 +3549,16 @@ commands = ["true"]
 
     // 2. Start 2 child builds targeting `ab/parent`.
     let t_c1 = director
-        .ticket_create("Child 1", "Add part 1", "ready", Some(&parent.branch))
+        .ticket_create("Child 1", "Add part 1", "ready", parent.branch.as_deref())
         .unwrap();
     let t_c2 = director
-        .ticket_create("Child 2", "Add part 2", "ready", Some(&parent.branch))
+        .ticket_create("Child 2", "Add part 2", "ready", parent.branch.as_deref())
         .unwrap();
     let child1 = director
-        .build_start(&t_c1.id, Some("child-1"), Some(&parent.branch))
+        .build_start(&t_c1.id, Some("child-1"), parent.branch.as_deref())
         .unwrap();
     let child2 = director
-        .build_start(&t_c2.id, Some("child-2"), Some(&parent.branch))
+        .build_start(&t_c2.id, Some("child-2"), parent.branch.as_deref())
         .unwrap();
 
     // Drain prior pending wakes for lead:parent so we assert specifically on the child-1 landing wake.
@@ -3550,7 +3572,7 @@ commands = ["true"]
     board.complete_wakes(&prior_wakes).unwrap();
 
     // 3. Commit + verify + merge child-1 into ab/parent while parent worktree exists.
-    let c1_wt = Path::new(&child1.worktree_path);
+    let c1_wt = Path::new(child1.worktree_path.as_deref().unwrap());
     fs::write(c1_wt.join("part1.txt"), "child 1 feature\n").unwrap();
     run_git(c1_wt, &["add", "part1.txt"]);
     run_git(c1_wt, &["commit", "-m", "add part1"]);
@@ -3583,7 +3605,7 @@ commands = ["true"]
         parent_after_c1.head_sha.as_deref(),
         c1_merge.merged_sha.as_deref()
     );
-    assert_eq!(parent_after_c1.verify_status, "none");
+    assert_eq!(parent_after_c1.verify_status.as_deref().unwrap(), "none");
     assert_eq!(parent_after_c1.verify_sha, None);
     assert_eq!(parent_after_c1.verify_receipt_id, None);
     assert_eq!(parent_after_c1.status, "active");
@@ -3632,7 +3654,7 @@ commands = ["true"]
     );
 
     // 5. Commit + verify + merge child-2 into ab/parent.
-    let c2_wt = Path::new(&child2.worktree_path);
+    let c2_wt = Path::new(child2.worktree_path.as_deref().unwrap());
     fs::write(c2_wt.join("part2.txt"), "child 2 feature\n").unwrap();
     run_git(c2_wt, &["add", "part2.txt"]);
     run_git(c2_wt, &["commit", "-m", "add part2"]);
@@ -3714,19 +3736,19 @@ commands = ["true"]
         .build_start(&t_p.id, Some("parent-a"), None)
         .unwrap();
     let t_c1 = director
-        .ticket_create("Child A1", "Part 1", "ready", Some(&parent_a.branch))
+        .ticket_create("Child A1", "Part 1", "ready", parent_a.branch.as_deref())
         .unwrap();
     let t_c2 = director
-        .ticket_create("Child A2", "Part 2", "ready", Some(&parent_a.branch))
+        .ticket_create("Child A2", "Part 2", "ready", parent_a.branch.as_deref())
         .unwrap();
     let c1 = director
-        .build_start(&t_c1.id, Some("child-a1"), Some(&parent_a.branch))
+        .build_start(&t_c1.id, Some("child-a1"), parent_a.branch.as_deref())
         .unwrap();
     let _c2 = director
-        .build_start(&t_c2.id, Some("child-a2"), Some(&parent_a.branch))
+        .build_start(&t_c2.id, Some("child-a2"), parent_a.branch.as_deref())
         .unwrap();
 
-    let c1_wt = Path::new(&c1.worktree_path);
+    let c1_wt = Path::new(c1.worktree_path.as_deref().unwrap());
     fs::write(c1_wt.join("a1.txt"), "part a1\n").unwrap();
     run_git(c1_wt, &["add", "a1.txt"]);
     run_git(c1_wt, &["commit", "-m", "add a1"]);
@@ -3760,13 +3782,18 @@ commands = ["true"]
         .build_start(&t_pb.id, Some("parent-b"), None)
         .unwrap();
     let t_cb = director
-        .ticket_create("Child B1", "Still open", "ready", Some(&parent_b.branch))
+        .ticket_create(
+            "Child B1",
+            "Still open",
+            "ready",
+            parent_b.branch.as_deref(),
+        )
         .unwrap();
     let _cb = director
-        .build_start(&t_cb.id, Some("child-b1"), Some(&parent_b.branch))
+        .build_start(&t_cb.id, Some("child-b1"), parent_b.branch.as_deref())
         .unwrap();
 
-    let pb_wt = Path::new(&parent_b.worktree_path);
+    let pb_wt = Path::new(parent_b.worktree_path.as_deref().unwrap());
     fs::write(pb_wt.join("b.txt"), "parent b work\n").unwrap();
     run_git(pb_wt, &["add", "b.txt"]);
     run_git(pb_wt, &["commit", "-m", "parent b"]);
@@ -3812,29 +3839,39 @@ commands = ["true"]
     let parent = director
         .build_start(&t_parent.id, Some("parent"), None)
         .unwrap();
-    let parent_wt = PathBuf::from(&parent.worktree_path);
+    let parent_wt = PathBuf::from(parent.worktree_path.as_deref().unwrap());
 
     let t_c1 = director
-        .ticket_create("Child 1", "Edit README A", "ready", Some(&parent.branch))
+        .ticket_create(
+            "Child 1",
+            "Edit README A",
+            "ready",
+            parent.branch.as_deref(),
+        )
         .unwrap();
     let t_c2 = director
-        .ticket_create("Child 2", "Edit README B", "ready", Some(&parent.branch))
+        .ticket_create(
+            "Child 2",
+            "Edit README B",
+            "ready",
+            parent.branch.as_deref(),
+        )
         .unwrap();
     let c1 = director
-        .build_start(&t_c1.id, Some("child-1"), Some(&parent.branch))
+        .build_start(&t_c1.id, Some("child-1"), parent.branch.as_deref())
         .unwrap();
     let c2 = director
-        .build_start(&t_c2.id, Some("child-2"), Some(&parent.branch))
+        .build_start(&t_c2.id, Some("child-2"), parent.branch.as_deref())
         .unwrap();
 
     // Commit + verify child-1 and child-2 editing the same file differently.
-    let c1_wt = Path::new(&c1.worktree_path);
+    let c1_wt = Path::new(c1.worktree_path.as_deref().unwrap());
     fs::write(c1_wt.join("README.md"), "# Test Repo\nChild 1 line\n").unwrap();
     run_git(c1_wt, &["add", "README.md"]);
     run_git(c1_wt, &["commit", "-m", "child 1 edit"]);
     director.verify_build(Some("child-1")).unwrap();
 
-    let c2_wt = Path::new(&c2.worktree_path);
+    let c2_wt = Path::new(c2.worktree_path.as_deref().unwrap());
     fs::write(
         c2_wt.join("README.md"),
         "# Test Repo\nChild 2 conflicting line\n",
@@ -3982,15 +4019,15 @@ commands = ["true"]
     let parent = director
         .build_start(&t_parent.id, Some("parent"), None)
         .unwrap();
-    let parent_wt = PathBuf::from(&parent.worktree_path);
+    let parent_wt = PathBuf::from(parent.worktree_path.as_deref().unwrap());
 
     let t_child = director
-        .ticket_create("Child", "Add feature", "ready", Some(&parent.branch))
+        .ticket_create("Child", "Add feature", "ready", parent.branch.as_deref())
         .unwrap();
     let child = director
-        .build_start(&t_child.id, Some("child-1"), Some(&parent.branch))
+        .build_start(&t_child.id, Some("child-1"), parent.branch.as_deref())
         .unwrap();
-    let c_wt = Path::new(&child.worktree_path);
+    let c_wt = Path::new(child.worktree_path.as_deref().unwrap());
     fs::write(c_wt.join("child.txt"), "committed child change\n").unwrap();
     run_git(c_wt, &["add", "child.txt"]);
     run_git(c_wt, &["commit", "-m", "add child.txt"]);
@@ -4475,10 +4512,10 @@ commands = [
     let parent = director
         .build_start(&t_parent.id, Some("parent"), None)
         .unwrap();
-    assert_eq!(parent.branch, "ab/parent");
-    assert_eq!(parent.target_branch, "main-v2");
+    assert_eq!(parent.branch.as_deref().unwrap(), "ab/parent");
+    assert_eq!(parent.target_branch.as_deref().unwrap(), "main-v2");
 
-    let parent_wt = PathBuf::from(&parent.worktree_path);
+    let parent_wt = PathBuf::from(parent.worktree_path.as_deref().unwrap());
     fs::write(parent_wt.join("parent-only.txt"), "parent change\n").unwrap();
     run_git(&parent_wt, &["add", "parent-only.txt"]);
     run_git(&parent_wt, &["commit", "-m", "add parent-only.txt"]);
@@ -4490,10 +4527,10 @@ commands = [
     let child = director
         .build_start(&t_child.id, Some("child-1"), Some("ab/parent"))
         .unwrap();
-    assert_eq!(child.branch, "ab/child-1");
-    assert_eq!(child.target_branch, "ab/parent");
+    assert_eq!(child.branch.as_deref().unwrap(), "ab/child-1");
+    assert_eq!(child.target_branch.as_deref().unwrap(), "ab/parent");
 
-    let child_wt = PathBuf::from(&child.worktree_path);
+    let child_wt = PathBuf::from(child.worktree_path.as_deref().unwrap());
     fs::write(child_wt.join("child-only.txt"), "child change\n").unwrap();
     run_git(&child_wt, &["add", "child-only.txt"]);
     run_git(&child_wt, &["commit", "-m", "add child-only.txt"]);
@@ -4644,7 +4681,7 @@ runner = "cmd:{script}"
     let parent = director
         .build_start(&t_parent.id, Some("parent"), None)
         .unwrap();
-    let parent_wt = PathBuf::from(&parent.worktree_path);
+    let parent_wt = PathBuf::from(parent.worktree_path.as_deref().unwrap());
     fs::write(parent_wt.join("parent.txt"), "parent\n").unwrap();
     run_git(&parent_wt, &["add", "parent.txt"]);
     run_git(&parent_wt, &["commit", "-m", "parent commit"]);
@@ -5903,7 +5940,7 @@ commands = ["true"]
     let b_up = dir_svc
         .build_start(&t_up.id, Some("upstream-task"), None)
         .unwrap();
-    let wt = PathBuf::from(&b_up.worktree_path);
+    let wt = PathBuf::from(b_up.worktree_path.as_deref().unwrap());
     fs::write(wt.join("upstream.txt"), "done\n").unwrap();
     run_git(&wt, &["add", "upstream.txt"]);
     run_git(&wt, &["commit", "-m", "Add upstream"]);
@@ -5935,7 +5972,7 @@ commands = ["true"]
     let b_down = dir_svc
         .build_start(&t_down.id, Some("downstream-task"), None)
         .unwrap();
-    let wt2 = PathBuf::from(&b_down.worktree_path);
+    let wt2 = PathBuf::from(b_down.worktree_path.as_deref().unwrap());
     fs::write(wt2.join("downstream.txt"), "done\n").unwrap();
     run_git(&wt2, &["add", "downstream.txt"]);
     run_git(&wt2, &["commit", "-m", "Add downstream"]);

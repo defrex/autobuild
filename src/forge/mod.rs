@@ -336,7 +336,7 @@ impl PromptForgeContext {
         if !has_link {
             return format!(
                 "- Linked PR: none yet — push `{}`, open one with `gh pr create`, record it with `ab build update --pr <url>` (Autobuild also auto-attaches PRs found by branch).",
-                build.branch
+                build.branch.as_deref().unwrap_or("—")
             );
         }
         let mut line = String::from("- Linked PR:");

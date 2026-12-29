@@ -1,0 +1,252 @@
+//! Product regression tests for the one-change compatibility boundary (ADR 031).
+use autobuild::board::{Board, BuildCoordination, NewChange, forge::PrLinkUpdate};
+use autobuild::context::CheckoutBinding;
+use std::{path::Path, process::Command};
+
+fn checkout(path: &Path) -> CheckoutBinding {
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    CheckoutBinding::new(path).unwrap()
+}
+fn coord<'a>(slug: &'a str, home: &'a Path) -> BuildCoordination<'a> {
+    BuildCoordination {
+        slug,
+        lead_home: home,
+        ticket_id: None,
+        owner: None,
+        inherited: None,
+        turns_budget: 10,
+    }
+}
+fn change<'a>(name: &'a str, binding: &'a CheckoutBinding) -> NewChange<'a> {
+    NewChange {
+        name,
+        checkout: binding,
+        worktree_path: &binding.main_root,
+        owns_worktree: false,
+        branch: "feature",
+        target_branch: "main",
+        head_sha: Some("same"),
+        integration_change_id: None,
+    }
+}
+
+#[test]
+fn independent_homes_and_no_implicit_selection() -> anyhow::Result<()> {
+    let d = tempfile::tempdir()?;
+    let home = d.path();
+    let a = checkout(&home.join("a"));
+    let b = checkout(&home.join("b"));
+    let mut db = Board::open_and_init(&home.join("board.db"))?;
+    let build = db.create_build_with_changes(coord("team", home), &[])?;
+    assert!(build.worktree_path.is_none());
+    assert!(db.single_change(&build.id).is_err());
+    let job = db.enqueue_specialist_job(&build.id, "tester", None, "read", false, false)?;
+    let instance = db.instance(&format!("tester:{}", job.id))?.unwrap();
+    assert_eq!(Path::new(&instance.home), home);
+    assert!(
+        db.enqueue_specialist_job(&build.id, "coder", None, "write", true, false)
+            .is_err()
+    );
+    let first = db.add_change(&build.id, change("web", &b))?;
+    assert_eq!(db.single_change(&build.id)?.id, first.id);
+    let read = db.enqueue_specialist_job(&build.id, "reviewer", None, "read", false, false)?;
+    assert_eq!(
+        Path::new(&db.instance(&format!("reviewer:{}", read.id))?.unwrap().home),
+        b.main_root
+    );
+    let receipt =
+        db.record_verify_receipt(&build.id, "r1", "same", "tree", true, true, &[], "log")?;
+    assert_eq!(receipt.change_id, first.id);
+    let second = db.add_change(&build.id, change("api", &a))?;
+    assert_eq!(db.list_changes(&build.id)?[0].id, second.id);
+    assert_eq!(Path::new(&db.instance("lead:team")?.unwrap().home), home);
+    assert!(
+        db.conn()
+            .execute("UPDATE instances SET home='x' WHERE id='lead:team'", [])
+            .is_err()
+    );
+    assert!(
+        db.enqueue_specialist_job(&build.id, "coder", None, "write", true, false)
+            .is_err()
+    );
+    assert!(
+        !db.conn()
+            .prepare("SELECT 1 FROM specialist_jobs WHERE write_access")?
+            .exists([])?
+    );
+    assert!(
+        db.record_verify_receipt(&build.id, "r2", "same", "tree", true, true, &[], "log")
+            .is_err()
+    );
+    assert!(db.get_receipt("r2")?.is_none());
+    assert!(
+        db.latest_clean_passing_receipt(&build.id, "same", "tree")
+            .is_err()
+    );
+    assert!(db.set_build_pr("team", PrLinkUpdate::Clear).is_err());
+    assert!(db.abort_build("team", "user", None).is_err());
+    let updated = db.update_build_fields("team", None, Some("planning"), None, None, None)?;
+    assert!(updated.branch.is_none() && updated.verify_status.is_none());
+    db.post_message("team", None, "user", "hello", &[])?;
+    assert!(db.conn().prepare("SELECT 1 FROM board_events WHERE source='message' AND build_id=? AND json_type(payload_json,'$.build.branch')='null'")?.exists([&build.id])?);
+    db.update_change_head(&second, "different")?;
+    assert_eq!(
+        db.get_change(&build.id, "web")?
+            .unwrap()
+            .head_sha
+            .as_deref(),
+        Some("same")
+    );
+    assert!(
+        db.conn()
+            .execute(
+                "UPDATE changes SET verify_receipt_id='r1' WHERE id=?",
+                [&second.id]
+            )
+            .is_err()
+    );
+    assert!(
+        db.conn()
+            .execute("DELETE FROM verify_receipts WHERE id='r1'", [])
+            .is_err()
+    );
+    assert!(
+        db.conn()
+            .execute(
+                "UPDATE changes SET integration_change_id=? WHERE id=?",
+                [&first.id, &second.id]
+            )
+            .is_err()
+    );
+    assert!(
+        db.create_build_with_changes(coord("bad", home), &[change("web", &b), change("web", &a)])
+            .is_err()
+    );
+    assert!(db.get_build_by_slug("bad")?.is_none());
+    let other = db.create_build_with_changes(coord("other", home), &[change("web", &a)])?;
+    assert!(
+        db.latest_clean_passing_receipt(&other.id, "same", "tree")?
+            .is_none()
+    );
+    db.enqueue_specialist_job(&other.id, "coder", None, "write", true, false)?;
+    assert!(db.add_change(&other.id, change("api", &b)).is_err());
+    Ok(())
+}
+
+#[test]
+fn event_and_receipt_keys_are_change_scoped() -> anyhow::Result<()> {
+    let d = tempfile::tempdir()?;
+    let home = d.path();
+    let a = checkout(&home.join("a"));
+    let b = checkout(&home.join("b"));
+    let mut db = Board::open_and_init(&home.join("board.db"))?;
+    for (slug, repo) in [("first", &a), ("second", &b)] {
+        let build = db.create_build_with_changes(coord(slug, home), &[change("web", repo)])?;
+        let c = db.single_change(&build.id)?;
+        db.set_build_pr(
+            slug,
+            PrLinkUpdate::Set {
+                number: Some(1),
+                url: None,
+            },
+        )?;
+        assert!(!db.forge_event_seen(&c.id, "review:1")?);
+        db.record_forge_event_and_post(None, "review:1", &build.id, &[])?;
+        assert!(db.forge_event_seen(&c.id, "review:1")?);
+        db.record_verify_receipt(&build.id, slug, "same", "tree", true, true, &[], "log")?;
+        assert_eq!(
+            db.latest_clean_passing_receipt(&build.id, "same", "tree")?
+                .unwrap()
+                .id,
+            slug
+        );
+    }
+    assert!(autobuild::forge::router::match_build(&db, None, Some(1), "feature", false)?.is_none());
+    db.conn()
+        .execute("DELETE FROM builds WHERE slug='first'", [])?;
+    assert!(db.get_receipt("first")?.is_none());
+    assert!(db.get_receipt("second")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn service_keeps_external_worktrees_and_rolls_back_mixed_updates() -> anyhow::Result<()> {
+    use autobuild::service::{PrLinkArg, Service};
+    let d = tempfile::tempdir()?;
+    let home = d.path();
+    let binding = checkout(home);
+    std::fs::write(
+        home.join("autobuild.toml"),
+        "base_branch='main'\n[verify]\ncommands=['true']\n",
+    )?;
+    let svc = Service::for_repo(home.to_owned(), "director".into(), None)?;
+    let mut db = svc.open_board()?;
+    db.create_build_with_changes(coord("empty", home), &[])?;
+    assert!(svc.verify_build(Some("empty")).is_err());
+    assert!(!home.join(".autobuild/artifacts/verify").exists());
+    assert!(svc.build_abort("empty", None)?.warnings.is_empty());
+    let external =
+        db.create_build_with_changes(coord("outside", home), &[change("a", &binding)])?;
+    db.conn().execute_batch("CREATE TRIGGER fail_stage BEFORE UPDATE OF stage ON builds WHEN NEW.stage='bad' BEGIN SELECT RAISE(ABORT,'stage fault'); END;")?;
+    let err = svc
+        .build_update_detailed(
+            Some("outside"),
+            None,
+            Some("bad"),
+            None,
+            None,
+            Some(PrLinkArg::Set {
+                number: Some(7),
+                url: None,
+            }),
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("stage fault"));
+    assert_eq!(db.single_change(&external.id)?.pr_number, None);
+    let out = svc.build_abort("outside", None)?;
+    assert!(!out.branch_deleted && !out.worktree_removed && out.warnings.is_empty());
+    let landed = db.create_build_with_changes(coord("land", home), &[change("a", &binding)])?;
+    svc.merge_complete("land", true)?;
+    assert_eq!(
+        db.get_build_finalization(&landed.id)?
+            .unwrap()
+            .cleanup_result
+            .as_deref(),
+        Some("external")
+    );
+    assert!(home.join(".git").is_dir());
+    Ok(())
+}
+
+#[test]
+fn writer_and_second_change_cannot_both_win() -> anyhow::Result<()> {
+    let d = tempfile::tempdir()?;
+    let home = d.path();
+    let a = checkout(&home.join("a"));
+    let b = checkout(&home.join("b"));
+    let path = home.join("board.db");
+    let mut db = Board::open_and_init(&path)?;
+    let id = db
+        .create_build_with_changes(coord("race", home), &[change("a", &a)])?
+        .id;
+    let mut other = Board::open_and_init(&path)?;
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            gate.wait();
+            other.enqueue_specialist_job(&id, "coder", None, "write", true, false)
+        });
+        gate.wait();
+        let addition = db.add_change(&id, change("b", &b));
+        assert_ne!(writer.join().unwrap().is_ok(), addition.is_ok());
+    });
+    assert!(!db.conn().prepare("SELECT 1 FROM specialist_jobs j JOIN build_compat b ON j.build_id=b.id WHERE j.write_access AND b.change_count!=1")?.exists([])?);
+    Ok(())
+}

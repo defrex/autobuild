@@ -98,22 +98,31 @@ pub(super) struct ForgeWatchParams {
 pub fn tracked_from_builds(builds: &[Build]) -> Vec<TrackedBuild> {
     let mut v: Vec<TrackedBuild> = builds
         .iter()
-        .map(|b| TrackedBuild {
-            build_id: b.id.clone(),
-            slug: b.slug.clone(),
-            branch: b.branch.clone(),
-            target_branch: b.target_branch.clone(),
-            pr_number: b.pr_number.and_then(|n| u64::try_from(n).ok()),
-            pr_url: b.pr_url.clone(),
+        .filter_map(|b| {
+            Some(TrackedBuild {
+                build_id: b.id.clone(),
+                slug: b.slug.clone(),
+                branch: b.branch.clone()?,
+                target_branch: b.target_branch.clone()?,
+                pr_number: b.pr_number.and_then(|n| u64::try_from(n).ok()),
+                pr_url: b.pr_url.clone(),
+            })
         })
         .collect();
     v.sort_by(|a, b| a.build_id.cmp(&b.build_id));
     v
 }
 
-fn desired_tracked(db_path: &Path) -> anyhow::Result<Vec<TrackedBuild>> {
-    let board = Board::open_and_init(db_path)?;
-    Ok(tracked_from_builds(&board.list_forge_tracked_builds()?))
+fn desired_tracked(db_path: &Path, root: &Path) -> anyhow::Result<Vec<TrackedBuild>> {
+    let board = Board::open_for_root(db_path, false, root)?;
+    let repo = crate::git::common_dir(root)?;
+    let mut builds = board.list_forge_tracked_builds()?;
+    builds.retain(|b| {
+        b.repository_id
+            .as_deref()
+            .is_some_and(|r| Path::new(r) == repo)
+    });
+    Ok(tracked_from_builds(&builds))
 }
 
 enum Session {
@@ -137,7 +146,7 @@ pub(super) fn run_forge_watch_loop(p: ForgeWatchParams) {
         if p.fenced.load(Ordering::SeqCst) {
             break;
         }
-        let tracked = match desired_tracked(&db_path) {
+        let tracked = match desired_tracked(&db_path, &p.repo_root) {
             Ok(t) => t,
             Err(err) => {
                 log(format!(
@@ -246,7 +255,7 @@ fn run_session(
     let log = |line: String| p.log_sink.log(line);
     let mut diag = DiagState::default();
     let mut seen_proto = std::collections::HashSet::new();
-    let mut board: Option<Board> = Board::open_and_init(db_path).ok();
+    let mut board: Option<Board> = Board::open_for_root(db_path, false, &p.repo_root).ok();
     let mut last_sync = Instant::now();
     let mut force_sync = false;
     loop {
@@ -261,7 +270,7 @@ fn run_session(
         if force_sync || last_sync.elapsed() >= TRACKED_SYNC_INTERVAL {
             force_sync = false;
             last_sync = Instant::now();
-            match desired_tracked(db_path) {
+            match desired_tracked(db_path, &p.repo_root) {
                 Ok(desired) if desired != applied => {
                     match handle.set_tracked(desired.clone(), ack_timeout(), &p.stop_flag) {
                         Ok(_) => {
@@ -288,7 +297,9 @@ fn run_session(
                                     ForgeText(name),
                                     ForgeText(&format!("{err:?}"))
                                 );
-                                if let Ok(mut b) = Board::open_and_init(db_path) {
+                                if let Ok(mut b) =
+                                    Board::open_for_root(db_path, false, &p.repo_root)
+                                {
                                     let _ = b.post_guarded(
                                         Some(&p.holder),
                                         "escalations",
@@ -348,7 +359,7 @@ fn run_session(
             }
             Ok(ForgeWatchItem::Event(event)) => {
                 if board.is_none() {
-                    board = Board::open_and_init(db_path).ok();
+                    board = Board::open_for_root(db_path, false, &p.repo_root).ok();
                 }
                 let Some(b) = board.as_mut() else {
                     continue;

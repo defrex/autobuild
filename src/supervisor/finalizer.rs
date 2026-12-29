@@ -89,7 +89,11 @@ pub fn finalizer_pass(
     stop: &Arc<AtomicBool>,
     log: &dyn Fn(String),
 ) -> Result<usize> {
-    let mut board = Board::open_and_init(&board_db_path(repo_root))?;
+    let mut board = Board::open_for_root(
+        &board_db_path(repo_root),
+        config.roster.is_some(),
+        repo_root,
+    )?;
     prune_tombstones(&board, workers);
     let rows = board.list_incomplete_finalizations(true)?;
     let gate = SupervisorGate {
@@ -105,6 +109,12 @@ pub fn finalizer_pass(
         let Some(build) = board.get_build_by_slug(&row.build_id)? else {
             continue;
         };
+        if !board
+            .single_change(&row.build_id)
+            .is_ok_and(|c| c.id == row.change_id && c.check_root(repo_root).is_ok())
+        {
+            continue;
+        }
         let ctx = FinalizeCtx {
             guard: Some(holder.to_string()),
             claimant: Claimant::Supervisor {

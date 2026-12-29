@@ -1013,9 +1013,10 @@ impl Supervisor {
                 {
                     Ok(())
                 } else {
-                    Board::open_and_init_with_roster(
+                    Board::open_for_root(
                         &board_db_path(&self.repo_root),
                         new_cfg.roster.is_some(),
+                        &self.repo_root,
                     )
                     .and_then(|mut b| {
                         anyhow::ensure!(!self.is_fenced(), LeaseLost);
@@ -1090,6 +1091,10 @@ impl Supervisor {
         let db_path = self.db.clone();
         let identity = &self.admission.as_ref().unwrap().identity;
         let mut board = Board::open_bound(identity)?;
+        board.migrate_as(
+            self.config.roster.is_some(),
+            &identity.checkouts.values().cloned().collect::<Vec<_>>(),
+        )?;
         if let Some(ctx) = &self.profile {
             board.sync_profile(ctx.current())?;
             self.config.channels = ctx.current().channels.clone();
@@ -1718,7 +1723,8 @@ impl Supervisor {
             return Ok(0);
         }
         let db_path = board_db_path(&self.repo_root);
-        let mut board = Board::open_and_init_with_roster(&db_path, self.config.roster.is_some())?;
+        let mut board =
+            Board::open_for_root(&db_path, self.config.roster.is_some(), &self.repo_root)?;
         board.bind_tracker(&self.config.tickets, false)?;
         if self.config.roster.is_some() {
             board.sync_instances(&self.config, &self.repo_root)?;
@@ -1881,7 +1887,16 @@ impl Supervisor {
                 .runner;
             let turn_id = new_turn_id();
             let transcript_rel = turn_transcript_rel_path(&turn_id);
-            let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
+            let workdir = board.job_home(&job.id)?;
+            if job.write_access
+                && !build
+                    .worktree_path
+                    .as_deref()
+                    .is_some_and(|path| Path::new(path) == workdir)
+            {
+                continue;
+            }
+            let resume_ctx = self.resume_context(&runner_cfg, &workdir);
 
             // A `resume` successor resumes the turn linked to its predecessor job; eligibility is
             // re-checked here and a failing pre-check falls back to a fresh turn.
@@ -2128,9 +2143,9 @@ impl Supervisor {
                 actor: actor.clone(),
                 role: job.role.clone(),
                 build_slug: Some(build.slug.clone()),
-                build_branch: Some(build.branch.clone()),
-                target_branch: Some(build.target_branch.clone()),
-                workdir: PathBuf::from(&build.worktree_path),
+                build_branch: build.branch.clone(),
+                target_branch: build.target_branch.clone(),
+                workdir,
                 repo_root: self.repo_root.clone(),
                 prompt,
                 runner: runner_cfg,
@@ -2477,7 +2492,13 @@ impl Supervisor {
         let runner_cfg = board
             .preview_effective_runner(&runner_target, &config_runner)?
             .runner;
-        let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
+        let workdir = PathBuf::from(
+            board
+                .instance(&target)?
+                .context("missing lead instance")?
+                .home,
+        );
+        let resume_ctx = self.resume_context(&runner_cfg, &workdir);
         let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?;
         let turn_id = new_turn_id();
         let transcript_rel = turn_transcript_rel_path(&turn_id);
@@ -2663,9 +2684,9 @@ impl Supervisor {
             actor: target.clone(),
             role: "lead".to_string(),
             build_slug: Some(build.slug.clone()),
-            build_branch: Some(build.branch.clone()),
-            target_branch: Some(build.target_branch.clone()),
-            workdir: PathBuf::from(&build.worktree_path),
+            build_branch: build.branch.clone(),
+            target_branch: build.target_branch.clone(),
+            workdir,
             repo_root: self.repo_root.clone(),
             prompt,
             runner: runner_cfg,

@@ -342,14 +342,18 @@ mod tests {
  INSERT INTO channels VALUES('later','build','bld_later','saved','2026-12-03');
  INSERT INTO leases VALUES('ticket:T-1','build:seed','2099','2026');
  INSERT OR IGNORE INTO ticket_intake_announcements VALUES('T-1','2026');")?;
-            assert!(Board::open_and_init(&path).is_err());
+            assert!(
+                Board::open_with_checkouts(&path, false, &[crate::board::changes::fixture()])
+                    .is_err()
+            );
             assert!(Board::table_columns(&old, "ticket_channels")?.is_empty());
             old.execute(
                 "UPDATE builds SET status='aborted' WHERE slug='later' OR ?1",
                 [!active],
             )?;
             for _ in 0..2 {
-                let b = Board::open_and_init(&path)?;
+                let b =
+                    Board::open_with_checkouts(&path, false, &[crate::board::changes::fixture()])?;
                 let chosen: String = b.conn().query_row(
                     "SELECT channel_id FROM ticket_channels WHERE ticket_id='T-1'",
                     [],

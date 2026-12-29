@@ -4,6 +4,10 @@ Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-c
 
 ## Change-scoped landing
 
+The storage upgrade keys `verify_receipts` by receipt ID with a foreign key to the change, Build and repository. The change owns its current receipt pointer. `forge_events_seen` deduplicates by change ID and event key. A queued PR marker sets the change’s landing state to `queued`. Clearing or replacing that identity restores `active`. Terminal states are `merged` and `aborted`.
+
+Each `build_finalizations` row records its change ID and any parent change ID at commit. Retries reuse that binding, including an absent parent, and skip finished effects. External worktrees and their branches are retained. Build-only execution still requires a single change. Multi-change landing and completion remain separate work.
+
 Apply the pipeline below separately to each change. Resolve a unique change from assignment context or explicit selection. Allow legacy Build-only commands for an unambiguous single change. Fail before side effects on ambiguity.
 
 - Bind verify receipts and approvals to the change and repository as well as exact revision and existing policy checks. A matching SHA in another change confers no approval. Use the target repository's verify, forge and merge settings. Route PR events by repository and PR identity.

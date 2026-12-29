@@ -122,7 +122,7 @@ pub fn setup() -> Fixture {
         side,
         root,
         events,
-        branch: b.branch,
+        branch: b.branch.unwrap(),
     }
 }
 

@@ -1,4 +1,4 @@
-//! Board-side forge state (T-63, `docs/design/forge.md` §3): PR linkage on builds, forge event
+//! Board-side forge state (T-63, `docs/design/forge.md` §3): PR linkage on changes, forge event
 //! deduplication, and ownership-guarded writes for Supervisor-originated forge routing.
 
 use anyhow::{Context, Result, bail};
@@ -117,7 +117,7 @@ impl PrIdentity {
     }
 }
 
-/// `builds.merge_approval_json` as written by [`Board::record_merge_queued`]: the plain
+/// `changes.merge_approval_json` as written by [`Board::record_merge_queued`]: the plain
 /// [`ApprovalContext`] plus the identity of the PR the queued notice was posted for.
 /// `ApprovalContext` ignores unknown keys, so every other reader (and the finalization journal
 /// transfer) drops `queued_pr`.
@@ -129,6 +129,11 @@ struct QueuedApprovalRecord {
     queued_pr: Option<PrIdentity>,
 }
 
+pub(super) fn queued_for(raw: Option<&str>, pr: &PrIdentity) -> bool {
+    QueuedApprovalRecord::parse(raw)
+        .and_then(|r| r.queued_pr)
+        .is_some_and(|q| q.still_names(pr))
+}
 impl QueuedApprovalRecord {
     /// Parses a stored approval; legacy or unparsable JSON yields `None` (fail open).
     fn parse(raw: Option<&str>) -> Option<Self> {
@@ -162,11 +167,11 @@ pub enum QueuedMergeOutcome {
     Stale { current: PrIdentity },
 }
 
-/// `builds.merge_approval_json` for `build_id` (`None` when unset or the row is missing).
+/// `changes.merge_approval_json` for `build_id` (`None` when unset or the row is missing).
 fn approval_json_tx(tx: &Transaction<'_>, build_id: &str) -> Result<Option<String>> {
     Ok(tx
         .query_row(
-            "SELECT merge_approval_json FROM builds WHERE id = ?1",
+            "SELECT merge_approval_json FROM build_compat WHERE id = ?1",
             params![build_id],
             |r| r.get::<_, Option<String>>(0),
         )
@@ -185,7 +190,7 @@ fn invalidate_queued_marker_tx(tx: &Transaction<'_>, build: &Build) -> Result<()
         return Ok(());
     }
     tx.execute(
-        "UPDATE builds SET merge_approval_json = ?2 WHERE id = ?1",
+        "UPDATE changes SET merge_approval_json = ?2,landing_state=CASE WHEN landing_state='queued' THEN 'active' ELSE landing_state END WHERE build_id = ?1",
         params![build.id, serde_json::to_string(&rec)?],
     )?;
     Ok(())
@@ -205,11 +210,21 @@ impl Board {
         update: PrLinkUpdate,
         writer: Option<(&str, Option<&str>, &str)>,
     ) -> Result<Build> {
-        let now = now_rfc3339();
         let tx = self.write_tx()?;
+        let result = Self::pr_tx(&tx, slug, update, writer)?;
+        tx.commit()?;
+        Ok(result)
+    }
+    pub(crate) fn pr_tx(
+        tx: &Transaction<'_>,
+        slug: &str,
+        update: PrLinkUpdate,
+        writer: Option<(&str, Option<&str>, &str)>,
+    ) -> Result<Build> {
+        let now = now_rfc3339();
         let existing = tx
             .query_row(
-                "SELECT * FROM builds WHERE slug = ?1 OR id = ?1",
+                "SELECT * FROM build_compat WHERE slug = ?1 OR id = ?1",
                 params![slug],
                 row_to_build,
             )
@@ -217,21 +232,24 @@ impl Board {
             .with_context(|| format!("build not found: {slug}"))?;
         if let Some((actor, turn, instance)) = writer {
             anyhow::ensure!(
-                super::instances::running_job(&tx, actor, turn)?
+                super::instances::running_job(tx, actor, turn)?
                     .is_some_and(|j| j.instance == instance && j.write && j.slug == existing.slug),
                 "permission denied: stale specialist writer"
             );
         }
+        super::require_single_change_tx(tx, &existing.id)?;
+        tx.execute(
+            "UPDATE builds SET updated_at=? WHERE id=?",
+            params![now, existing.id],
+        )?;
         match update {
             PrLinkUpdate::Clear => {
                 tx.execute(
-                    "UPDATE builds
-                     SET pr_url = NULL, pr_number = NULL, pr_state = NULL, pr_head_sha = NULL,
-                         updated_at = ?2
-                     WHERE id = ?1",
-                    params![existing.id, now],
+                    "UPDATE changes
+                     SET pr_url = NULL, pr_number = NULL, pr_state = NULL, pr_head_sha = NULL WHERE build_id = ?1",
+                    params![existing.id],
                 )?;
-                invalidate_queued_marker_tx(&tx, &existing)?;
+                invalidate_queued_marker_tx(tx, &existing)?;
             }
             PrLinkUpdate::Set { url, number } => {
                 if url.is_none() && number.is_none() {
@@ -262,29 +280,26 @@ impl Board {
                 let changed = new_url != existing.pr_url || new_number != existing.pr_number;
                 if changed {
                     tx.execute(
-                        "UPDATE builds
-                         SET pr_url = ?2, pr_number = ?3, pr_state = 'open', pr_head_sha = NULL,
-                             updated_at = ?4
-                         WHERE id = ?1",
-                        params![existing.id, new_url, new_number, now],
+                        "UPDATE changes
+                         SET pr_url = ?2, pr_number = ?3, pr_state = 'open', pr_head_sha = NULL WHERE build_id = ?1",
+                        params![existing.id, new_url, new_number],
                     )?;
-                    invalidate_queued_marker_tx(&tx, &existing)?;
+                    invalidate_queued_marker_tx(tx, &existing)?;
                 } else {
                     tx.execute(
-                        "UPDATE builds
-                         SET pr_state = COALESCE(pr_state, 'open'), updated_at = ?2
-                         WHERE id = ?1",
-                        params![existing.id, now],
+                        "UPDATE changes
+                         SET pr_state = COALESCE(pr_state, 'open') WHERE build_id = ?1",
+                        params![existing.id],
                     )?;
                 }
             }
         }
         let build = tx.query_row(
-            "SELECT * FROM builds WHERE id = ?1",
+            "SELECT * FROM build_compat WHERE id = ?1",
             params![existing.id],
             row_to_build,
         )?;
-        tx.commit()?;
+
         Ok(build)
     }
 
@@ -303,7 +318,7 @@ impl Board {
         }
         let Some(build) = tx
             .query_row(
-                "SELECT * FROM builds WHERE id = ?1",
+                "SELECT * FROM build_compat WHERE id = ?1",
                 params![build_id],
                 row_to_build,
             )
@@ -317,6 +332,7 @@ impl Board {
                 ..PrObservationOutcome::default()
             }));
         }
+        super::require_single_change_tx(&tx, build_id)?;
         let had_pr = build.has_pr();
         let new_url = obs.url.map(str::to_string).or(build.pr_url.clone());
         let new_number = obs.number.or(build.pr_number);
@@ -331,6 +347,10 @@ impl Board {
             .head_sha
             .is_some_and(|h| !h.is_empty() && build.pr_head_sha.as_deref() != Some(h));
         if link_changed || state_changed.is_some() || head_changed {
+            tx.execute(
+                "UPDATE builds SET updated_at=? WHERE id=?",
+                params![now, build.id],
+            )?;
             let next_state = match &state_changed {
                 Some((_, new)) => Some(new.clone()),
                 None if link_changed && build.pr_state.is_none() => Some("open".to_string()),
@@ -342,11 +362,18 @@ impl Board {
                 build.pr_head_sha.clone()
             };
             tx.execute(
-                "UPDATE builds
-                 SET pr_url = ?2, pr_number = ?3, pr_state = ?4, pr_head_sha = ?5, updated_at = ?6
-                 WHERE id = ?1 AND status NOT IN ('merged', 'aborted')",
-                params![build.id, new_url, new_number, next_state, next_head, now],
+                "UPDATE changes
+                 SET pr_url = ?2, pr_number = ?3, pr_state = ?4, pr_head_sha = ?5 WHERE build_id = ?1 AND landing_state NOT IN ('merged','aborted')",
+                params![build.id, new_url, new_number, next_state, next_head],
             )?;
+        }
+        if link_changed
+            && !PrIdentity::of(&build).still_names(&PrIdentity {
+                url: new_url.clone(),
+                number: new_number,
+            })
+        {
+            invalidate_queued_marker_tx(&tx, &build)?;
         }
         tx.commit()?;
         Ok(Guarded::Done(PrObservationOutcome {
@@ -371,10 +398,11 @@ impl Board {
         if !supervisor_guard_tx(&tx, guard)? {
             return Ok(Guarded::Fenced);
         }
+        let c = super::require_single_change_tx(&tx, build_id)?;
         let inserted = tx.execute(
-            "INSERT OR IGNORE INTO forge_events_seen (dedupe_key, build_id, seen_at)
+            "INSERT OR IGNORE INTO forge_events_seen (dedupe_key, change_id, seen_at)
              VALUES (?1, ?2, ?3)",
-            params![dedupe_key, build_id, now],
+            params![dedupe_key, c.id, now],
         )?;
         if inserted == 0 {
             return Ok(Guarded::Done(false));
@@ -476,21 +504,27 @@ impl Board {
         if !supervisor_guard_tx(&tx, guard)? {
             return Ok(Guarded::Fenced);
         }
+        super::require_single_change_tx(&tx, build_id)?;
         let n = tx.execute(
-            "UPDATE builds SET pr_state = 'closed', updated_at = ?2
-             WHERE id = ?1 AND status NOT IN ('merged', 'aborted')
+            "UPDATE changes SET pr_state = 'closed' WHERE build_id = ?1 AND landing_state NOT IN ('merged','aborted')
                AND (pr_state IS NULL OR pr_state != 'closed')",
-            params![build_id, now],
+            params![build_id],
         )?;
+        if n > 0 {
+            tx.execute(
+                "UPDATE builds SET updated_at=? WHERE id=?",
+                params![now, build_id],
+            )?;
+        }
         tx.commit()?;
         Ok(Guarded::Done(n > 0))
     }
 
     /// Whether a forge dedupe key has been recorded.
-    pub fn forge_event_seen(&self, dedupe_key: &str) -> Result<bool> {
+    pub fn forge_event_seen(&self, change_id: &str, dedupe_key: &str) -> Result<bool> {
         Ok(self.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM forge_events_seen WHERE dedupe_key = ?1)",
-            params![dedupe_key],
+            "SELECT EXISTS(SELECT 1 FROM forge_events_seen WHERE dedupe_key = ?1 AND change_id=?2)",
+            params![dedupe_key, change_id],
             |r| r.get(0),
         )?)
     }
@@ -498,7 +532,7 @@ impl Board {
     /// Active (non-finished) builds, ordered by build id: the forge watch's tracked set.
     pub fn list_forge_tracked_builds(&self) -> Result<Vec<Build>> {
         let mut stmt = self.conn().prepare(
-            "SELECT * FROM builds WHERE status NOT IN ('merged', 'aborted') ORDER BY id ASC",
+            "SELECT * FROM build_compat WHERE change_count=1 AND status NOT IN ('merged', 'aborted') ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], row_to_build)?;
         let mut out = Vec::new();
@@ -528,7 +562,7 @@ impl Board {
         let now = now_rfc3339();
         let row = tx
             .query_row(
-                "SELECT * FROM builds WHERE id = ?1",
+                "SELECT * FROM build_compat WHERE id = ?1",
                 params![req.build_id],
                 row_to_build,
             )
@@ -540,11 +574,13 @@ impl Board {
                 req.build_id
             );
         };
+        let change = super::require_single_change_tx(&tx, &row.id)?;
         let current = PrIdentity::of(&row);
         if !req.requested.still_names(&current) {
             // Dropping `tx` rolls back; nothing was written.
             return Ok(QueuedMergeOutcome::Stale { current });
         }
+        change.check_approval(&tx, req.approval.receipt_id.as_deref(), Some(req.head_sha))?;
         let stored = approval_json_tx(&tx, &row.id)?;
         let already_queued = QueuedApprovalRecord::parse(stored.as_deref())
             .is_some_and(|rec| rec.queued_pr.as_ref() == Some(&current))
@@ -556,11 +592,15 @@ impl Board {
             queued_pr: Some(current),
         })?;
         tx.execute(
-            "UPDATE builds
+            "UPDATE changes
              SET merge_approved_by = ?2, merge_approved_sha = ?3, merge_approved_at = ?4,
-                 merge_approval_json = ?5, stage = 'merging', updated_at = ?4
-             WHERE id = ?1",
+                 merge_approval_json = ?5, landing_state='queued'
+             WHERE build_id = ?1",
             params![row.id, req.actor, req.head_sha, now, approval_json],
+        )?;
+        tx.execute(
+            "UPDATE builds SET stage='merging',updated_at=? WHERE id=?",
+            params![now, row.id],
         )?;
         if !already_queued {
             for post in req.notices {
@@ -583,7 +623,7 @@ impl Board {
             }
         }
         let build = tx.query_row(
-            "SELECT * FROM builds WHERE id = ?1",
+            "SELECT * FROM build_compat WHERE id = ?1",
             params![row.id],
             row_to_build,
         )?;
@@ -601,7 +641,7 @@ impl Board {
     }
 }
 
-/// Reads `builds.merge_approval_json` (tolerating a missing row or unparsable JSON as `None`
+/// Reads `changes.merge_approval_json` (tolerating a missing row or unparsable JSON as `None`
 /// so a corrupt audit field never blocks finalization).
 pub(crate) fn queued_merge_approval_conn(
     conn: &rusqlite::Connection,
@@ -609,7 +649,7 @@ pub(crate) fn queued_merge_approval_conn(
 ) -> Result<Option<ApprovalContext>> {
     let raw: Option<Option<String>> = conn
         .query_row(
-            "SELECT merge_approval_json FROM builds WHERE id = ?1",
+            "SELECT merge_approval_json FROM build_compat WHERE id = ?1",
             params![build_id],
             |r| r.get(0),
         )
@@ -725,7 +765,7 @@ mod tests {
         let err = board
             .conn()
             .execute(
-                "UPDATE builds SET pr_state = 'bogus' WHERE id = ?1",
+                "UPDATE changes SET pr_state = 'bogus' WHERE build_id = ?1",
                 params![b.id],
             )
             .unwrap_err();
@@ -817,7 +857,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(posts, 1);
-        assert!(board.forge_event_seen("ci:1:abc:failed:test").unwrap());
+        let change_id = board.single_change(&b.id).unwrap().id;
+        assert!(
+            board
+                .forge_event_seen(&change_id, "ci:1:abc:failed:test")
+                .unwrap()
+        );
 
         // ON DELETE CASCADE removes the dedupe rows with the build.
         board
@@ -828,7 +873,11 @@ mod tests {
             .conn()
             .execute("DELETE FROM builds WHERE id = ?1", params![b.id])
             .unwrap();
-        assert!(!board.forge_event_seen("ci:1:abc:failed:test").unwrap());
+        assert!(
+            !board
+                .forge_event_seen(&change_id, "ci:1:abc:failed:test")
+                .unwrap()
+        );
     }
 
     #[test]
@@ -858,7 +907,11 @@ mod tests {
             .record_forge_event_and_post(Some("sup|me"), "k", &b.id, &[])
             .unwrap();
         assert!(fenced.is_fenced());
-        assert!(!board.forge_event_seen("k").unwrap());
+        assert!(
+            !board
+                .forge_event_seen(&board.single_change(&b.id).unwrap().id, "k")
+                .unwrap()
+        );
         assert!(
             board
                 .mark_forge_pr_closed(Some("sup|me"), &b.id)
@@ -905,6 +958,9 @@ mod tests {
             Some("https://github.com/o/r/pull/1"),
             Some(1),
         );
+        board
+            .record_verify_receipt(&a.id, "vfy_1", "sha1", "tree", true, true, &[], "log")
+            .unwrap();
         let q = record(&mut board, &a, &PrIdentity::of(&a), "sha1", &approval, &[]);
         let QueuedMergeOutcome::Recorded(q) = q else {
             panic!("{q:?}")
@@ -1007,7 +1063,7 @@ mod tests {
             .conn()
             .query_row(
                 "SELECT merge_approved_by, merge_approved_sha, merge_approval_json, stage
-                 FROM builds WHERE id = ?1",
+                 FROM build_compat WHERE id = ?1",
                 params![id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -1065,7 +1121,7 @@ mod tests {
         );
         let req_a = PrIdentity::of(&a);
         let na = notices_for("a", "PR #5");
-        let check_plain = |board: &Board| {
+        let check_plain = |board: &Board, approval: &ApprovalContext| {
             assert_eq!(
                 board.queued_merge_approval(&a.id).unwrap(),
                 Some(approval.clone()),
@@ -1073,11 +1129,14 @@ mod tests {
             );
         };
 
+        board
+            .record_verify_receipt(&a.id, "vfy_1", "s1", "tree", true, true, &[], "log")
+            .unwrap();
         // (a) first record posts both notices.
         let out = record(&mut board, &a, &req_a, "s1", &approval, &na);
         assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
         assert_eq!(queued_notice_count(&board, "PR #5"), 2);
-        check_plain(&board);
+        check_plain(&board, &approval);
         // (b) same PR, same SHA: no new notice.
         let out = record(&mut board, &a, &req_a, "s1", &approval, &na);
         assert!(
@@ -1085,8 +1144,15 @@ mod tests {
             "{out:?}"
         );
         assert_eq!(queued_notice_count(&board, "PR #5"), 2);
-        check_plain(&board);
-        // (c) a new SHA re-arms.
+        check_plain(&board, &approval);
+        // (c) a new SHA re-arms with evidence for that SHA.
+        board
+            .record_verify_receipt(&a.id, "vfy_2", "s2", "tree", true, true, &[], "log")
+            .unwrap();
+        let approval = ApprovalContext {
+            receipt_id: Some("vfy_2".into()),
+            ..approval
+        };
         let out = record(&mut board, &a, &req_a, "s2", &approval, &na);
         assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
         assert_eq!(queued_notice_count(&board, "PR #5"), 4);
@@ -1104,7 +1170,7 @@ mod tests {
         let out = record(&mut board, &a, &req_a, "s2", &approval, &na);
         assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
         assert_eq!(queued_notice_count(&board, "PR #5"), 6);
-        check_plain(&board);
+        check_plain(&board, &approval);
 
         // (e) a sequential relink to B re-arms at the same SHA; a repeat dedupes.
         let b = link(
@@ -1124,11 +1190,11 @@ mod tests {
             "{out:?}"
         );
         assert_eq!(queued_notice_count(&board, "PR #6"), 2);
-        check_plain(&board);
+        check_plain(&board, &approval);
 
         // (f) clear then relink to the same PR re-arms.
         board.set_build_pr("a", PrLinkUpdate::Clear).unwrap();
-        check_plain(&board);
+        check_plain(&board, &approval);
         let b = link(
             &mut board,
             "a",
@@ -1143,14 +1209,14 @@ mod tests {
         board
             .conn()
             .execute(
-                "UPDATE builds SET merge_approval_json = ?2 WHERE id = ?1",
+                "UPDATE changes SET merge_approval_json = ?2,landing_state=CASE WHEN landing_state='queued' THEN 'active' ELSE landing_state END WHERE build_id = ?1",
                 params![a.id, serde_json::to_string(&approval).unwrap()],
             )
             .unwrap();
         let out = record(&mut board, &b, &req_b, "s2", &approval, &nb);
         assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
         assert_eq!(queued_notice_count(&board, "PR #6"), 6);
-        check_plain(&board);
+        check_plain(&board, &approval);
     }
 
     #[test]
@@ -1169,6 +1235,12 @@ mod tests {
             Some(5),
         );
         let req_a = PrIdentity::of(&a);
+        board
+            .record_verify_receipt(&a.id, "vfy_1", "s0", "tree", true, true, &[], "log")
+            .unwrap();
+        board
+            .record_verify_receipt(&a.id, "vfy_2", "s1", "tree", true, true, &[], "log")
+            .unwrap();
         let out = record(
             &mut board,
             &a,
@@ -1251,6 +1323,13 @@ mod tests {
                 },
             )
             .unwrap();
+        board
+            .record_verify_receipt(&a.id, "vfy_3", "s3", "tree", true, true, &[], "log")
+            .unwrap();
+        let newer = ApprovalContext {
+            receipt_id: Some("vfy_3".into()),
+            ..newer
+        };
         let out = record(&mut board, &url_only, &req_url, "s3", &newer, &[]);
         let QueuedMergeOutcome::Recorded(row) = out else {
             panic!("{out:?}")
@@ -1457,7 +1536,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("board.db");
         seed_legacy_builds_db(&db);
-        let mut board = Board::open_and_init(&db).unwrap();
+        let mut board =
+            Board::open_with_checkouts(&db, false, &[crate::board::changes::fixture()]).unwrap();
         assert!(Board::schema_is_current(board.conn()).unwrap());
         let legacy = board.get_build_by_slug("legacy").unwrap().unwrap();
         assert_eq!(legacy.summary, "In flight");
@@ -1483,7 +1563,8 @@ mod tests {
             )
             .unwrap();
         drop(board);
-        let board = Board::open_and_init(&db).unwrap();
+        let board =
+            Board::open_with_checkouts(&db, false, &[crate::board::changes::fixture()]).unwrap();
         assert_eq!(
             board
                 .get_build_by_slug("legacy")
@@ -1506,7 +1587,9 @@ mod tests {
                 let barrier = std::sync::Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    let board = Board::open_and_init(&db).expect("concurrent open");
+                    let board =
+                        Board::open_with_checkouts(&db, false, &[crate::board::changes::fixture()])
+                            .expect("concurrent open");
                     assert!(board.get_build_by_slug("legacy").unwrap().is_some());
                 })
             })
@@ -1514,7 +1597,8 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        let board = Board::open_and_init(&db).unwrap();
+        let board =
+            Board::open_with_checkouts(&db, false, &[crate::board::changes::fixture()]).unwrap();
         assert!(Board::schema_is_current(board.conn()).unwrap());
     }
 
@@ -1529,7 +1613,15 @@ mod tests {
         assert!(!Board::schema_is_current(board.conn()).unwrap());
         let db = board.path().to_path_buf();
         drop(board);
-        let board = Board::open_and_init(&db).unwrap();
+        let board = Board::open_with_checkouts(
+            &db,
+            false,
+            &[crate::context::CheckoutBinding {
+                main_root: "/fixture".into(),
+                common_dir: "/fixture/.git".into(),
+            }],
+        )
+        .unwrap();
         assert!(Board::schema_is_current(board.conn()).unwrap());
     }
 }

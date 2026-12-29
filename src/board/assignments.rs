@@ -532,7 +532,7 @@ mod tests {
  DROP TRIGGER guard_messages_DELETE;
  CREATE TRIGGER guard_messages_DELETE BEFORE DELETE ON messages BEGIN SELECT ab_instance_writer(); END;
  INSERT INTO leases VALUES('supervisor','legacy','2099-01-01T00:00:00Z','a');")?;
-        assert!(Board::init_profile(&path).is_err());
+        assert!(Board::init_profile(&path, &[]).is_err());
         board.conn().execute("DELETE FROM leases", [])?;
         drop(board);
         let prior = Connection::open(&path)?;
@@ -541,10 +541,11 @@ mod tests {
             "ab_project_lead_writer_v2",
             "ab_assignment_writer",
             "ab_assignment_writer_v2",
+            "ab_ticket_writer_v3",
         ] {
             prior.create_scalar_function(writer, 0, FunctionFlags::SQLITE_INNOCUOUS, |_| Ok(1))?;
         }
-        let mut upgraded = Board::init_profile(&path)?;
+        let mut upgraded = Board::init_profile(&path, &[])?;
         assert_eq!(upgraded.latest_event_id()?, events);
         assert!(prior.execute("DELETE FROM messages", []).is_err());
         assert_eq!(upgraded.instance("ops:alias")?.unwrap().id, "ops");
@@ -567,7 +568,7 @@ mod tests {
                 .exists(params![ch.id, agent.peer])?
         );
         drop(upgraded);
-        let reopened = Board::init_profile(&path)?;
+        let reopened = Board::init_profile(&path, &[])?;
         assert!(instances::schema_current(reopened.conn())?);
         assert_eq!(reopened.get_message(1)?.unwrap().body, "preserve");
         Ok(())

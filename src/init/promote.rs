@@ -1455,7 +1455,7 @@ pub(crate) fn execute_with(
     // 0. Guard: take the supervisor lease, then re-plan under it.
     let board_existed = skill_fs::probe_file(root, BOARD_DB)
         .map_err(|f| PromoteError::Refused(unsafe_file(BOARD_DB)(f)))?;
-    let mut board = Board::open_and_init(&board_db_path(root)).map_err(|err| {
+    let mut board = Board::open_for_root(&board_db_path(root), false, root).map_err(|err| {
         PromoteError::Refused(InitRefusal::BoardUnreadable {
             err: format!("{err:#}"),
         })

@@ -2269,14 +2269,14 @@ Take the appropriate next action(s) using `ab` CLI commands (`ab build update`, 
         slug = build.slug,
         id = build.id,
         ticket = build.ticket_id.as_deref().unwrap_or("none"),
-        target = build.target_branch,
-        branch = build.branch,
-        worktree = build.worktree_path,
+        target = build.target_branch.as_deref().unwrap_or("—"),
+        branch = build.branch.as_deref().unwrap_or("—"),
+        worktree = build.worktree_path.as_deref().unwrap_or("—"),
         status = build.status,
         stage = build.stage,
         summary = build.summary,
         head = build.head_sha.as_deref().unwrap_or("unknown"),
-        vstatus = build.verify_status,
+        vstatus = build.verify_status.as_deref().unwrap_or("—"),
         vsha = build.verify_sha.as_deref().unwrap_or("none"),
         vrec = build.verify_receipt_id.as_deref().unwrap_or("none"),
         used = build.turns_used,
@@ -2374,10 +2374,10 @@ pub fn compose_specialist_prompt_config(
 "#,
         project_lead = build.project_lead_instance_id,
         slug = build.slug,
-        target = build.target_branch,
-        branch = build.branch,
-        worktree = build.worktree_path,
-        vstatus = build.verify_status,
+        target = build.target_branch.as_deref().unwrap_or("—"),
+        branch = build.branch.as_deref().unwrap_or("—"),
+        worktree = build.worktree_path.as_deref().unwrap_or("—"),
+        vstatus = build.verify_status.as_deref().unwrap_or("—"),
         vrec = build.verify_receipt_id.as_deref().unwrap_or("none"),
         pinned = pinned_summary.unwrap_or("(none)"),
         assignment = job.prompt,
@@ -2436,7 +2436,13 @@ fn format_active_build_line(b: &Build) -> String {
     };
     format!(
         "- `{}`{ticket}{pr} [status={}, stage={}, verify={}, turns={}/{}] — {}",
-        b.slug, b.status, b.stage, b.verify_status, b.turns_used, b.turns_budget, b.summary
+        b.slug,
+        b.status,
+        b.stage,
+        b.verify_status.as_deref().unwrap_or("—"),
+        b.turns_used,
+        b.turns_budget,
+        b.summary
     )
 }
 
@@ -3515,20 +3521,21 @@ mod tests {
 
     fn sample_build() -> Build {
         Build {
+            repository_id: None,
             project_lead_instance_id: "director".into(),
             id: "bld_test123".into(),
             slug: "demo".into(),
             ticket_id: Some("T-5".into()),
-            target_branch: "main-v2".into(),
-            branch: "ab/demo".into(),
-            worktree_path: "/tmp/demo".into(),
+            target_branch: Some("main-v2".into()),
+            branch: Some("ab/demo".into()),
+            worktree_path: Some("/tmp/demo".into()),
             status: "active".into(),
             stage: "coding".into(),
             summary: "Working".into(),
             head_sha: Some("deadbeef".into()),
             verify_receipt_id: None,
             verify_sha: None,
-            verify_status: "none".into(),
+            verify_status: Some("none".into()),
             blocked_reason: None,
             turns_used: 1,
             turns_budget: 10,
@@ -5118,7 +5125,7 @@ echo "OK:${{#p_arg}}"
             assert!(
                 lead.contains("merge_policy: `director`") && lead.contains(&format!(
                     "\n- Linked PR: none yet — push `{}`, open one with `gh pr create`, record it with `ab build update --pr <url>`",
-                    build.branch
+                    build.branch.as_deref().unwrap_or("—")
                 )),
                 "{lead}"
             );

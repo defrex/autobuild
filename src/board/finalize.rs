@@ -141,7 +141,7 @@ impl ShaKind {
         })
     }
 
-    /// Whether the SHA is the landing commit itself (and may overwrite `builds.head_sha`).
+    /// Whether the SHA is the landing commit itself (and may overwrite `changes.head_sha`).
     pub fn is_landing_commit(self) -> bool {
         matches!(self, Self::LocalMergeCommit | Self::ForgeMergeCommit)
     }
@@ -252,6 +252,10 @@ impl FinalizeCommit {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BuildFinalization {
+    #[serde(skip)]
+    pub change_id: String,
+    #[serde(skip)]
+    pub parent_change_id: Option<String>,
     pub build_id: String,
     pub source: String,
     pub actor: String,
@@ -323,6 +327,8 @@ fn row_to_finalization(row: &Row<'_>) -> rusqlite::Result<BuildFinalization> {
     let approval_json: String = row.get("approval_context_json")?;
     let owed_json: String = row.get("owed_intake_json")?;
     Ok(BuildFinalization {
+        change_id: row.get("change_id")?,
+        parent_change_id: row.get("parent_change_id")?,
         build_id: row.get("build_id")?,
         source: row.get("source")?,
         actor: row.get("actor")?,
@@ -490,12 +496,13 @@ impl Board {
         }
         let build = tx
             .query_row(
-                "SELECT * FROM builds WHERE id = ?1 OR slug = ?1",
+                "SELECT * FROM build_compat WHERE id = ?1 OR slug = ?1",
                 params![commit.build_id],
                 row_to_build,
             )
             .optional()?
             .with_context(|| format!("build not found: {}", commit.build_id))?;
+        let change = super::require_single_change_tx(&tx, &build.id)?;
         match build.status.as_str() {
             "aborted" => bail!("cannot merge `{}`: build is aborted", build.slug),
             "merged" => {
@@ -508,6 +515,11 @@ impl Board {
             _ => {}
         }
 
+        change.check_approval(
+            &tx,
+            commit.approval.receipt_id.as_deref(),
+            commit.approved_sha.as_deref(),
+        )?;
         Self::drain_build_work_tx(&tx, &build.id, &build.slug, "cancelled: build merged", &now)?;
 
         let known_merged_sha = commit
@@ -515,26 +527,12 @@ impl Board {
             .is_landing_commit()
             .then_some(commit.merged_sha.as_deref())
             .flatten();
-        let changed = tx.execute(
-            "UPDATE builds
-             SET status = 'merged', stage = 'merged', summary = ?2,
-                 head_sha = COALESCE(?3, head_sha),
-                 merge_approved_by = COALESCE(merge_approved_by, ?4),
-                 merge_approved_sha = COALESCE(merge_approved_sha, ?5),
-                 merge_approved_at = COALESCE(merge_approved_at, ?6),
-                 pr_state = CASE WHEN ?7 THEN 'merged' ELSE pr_state END,
-                 blocked_reason = NULL, updated_at = ?6
-             WHERE id = ?1 AND status NOT IN ('merged', 'aborted')",
-            params![
-                build.id,
-                commit.summary,
-                known_merged_sha,
-                commit.actor,
-                commit.approved_sha,
-                now,
-                commit.pr_backed
-            ],
-        )?;
+        tx.execute("UPDATE changes SET landing_state='merged',head_sha=coalesce(?,head_sha),
+          merge_approved_by=coalesce(merge_approved_by,?),merge_approved_sha=coalesce(merge_approved_sha,?),
+          merge_approved_at=coalesce(merge_approved_at,?),pr_state=CASE WHEN ? THEN 'merged' ELSE pr_state END
+          WHERE id=?",params![known_merged_sha,commit.actor,commit.approved_sha,now,commit.pr_backed,change.id])?;
+        let changed=tx.execute("UPDATE builds SET status='merged',stage='merged',summary=?,blocked_reason=NULL,updated_at=?
+        WHERE id=? AND status NOT IN ('merged','aborted')",params![commit.summary,now,build.id])?;
         if changed != 1 {
             bail!("build `{}` changed during finalization commit", build.slug);
         }
@@ -562,20 +560,25 @@ impl Board {
         tx.execute(
             "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
             params![
-                format!("merge:{}", build.target_branch),
+                format!("merge:{}", change.target_branch),
                 format!("merge:{}", build.slug)
             ],
         )?;
 
         let parent_build_id: Option<String> = tx
             .query_row(
-                "SELECT id FROM builds
-                 WHERE branch = ?1 AND status NOT IN ('merged', 'aborted') AND id != ?2
-                 ORDER BY created_at DESC LIMIT 1",
-                params![build.target_branch, build.id],
+                "SELECT build_id FROM changes WHERE id=? AND repository_id=? AND branch=?",
+                params![
+                    change.integration_change_id,
+                    change.repository_id,
+                    change.target_branch
+                ],
                 |r| r.get(0),
             )
             .optional()?;
+        if let Some(parent) = &parent_build_id {
+            super::require_single_change_tx(&tx, parent)?;
+        }
         let ticket_state = if tx
             .prepare("SELECT 1 FROM tickets WHERE id=? AND source!='local'")?
             .exists([&build.ticket_id])?
@@ -614,9 +617,9 @@ impl Board {
                 build_id, source, actor, merged_sha, sha_kind, pr_number, merged_by,
                 target_branch, parent_build_id, created_at, approval_context_json,
                 owed_intake_json, cleanup_state, ticket_state, refresh_state, parent_state,
-                intake_state, notices_state)
+                intake_state, notices_state,change_id,parent_change_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', ?13, ?14, ?15,
-                     ?16, 'pending')",
+                     ?16, 'pending',?17,?18)",
             params![
                 build.id,
                 commit.source.as_str(),
@@ -633,13 +636,15 @@ impl Board {
                 ticket_state,
                 refresh_state,
                 parent_state,
-                intake_state
+                intake_state,
+                change.id,
+                change.integration_change_id
             ],
         )?;
         let journal = Self::get_build_finalization_conn(&tx, &build.id)?
             .context("finalization journal missing after insert")?;
         let build = tx.query_row(
-            "SELECT * FROM builds WHERE id = ?1",
+            "SELECT * FROM build_compat WHERE id = ?1",
             params![build.id],
             row_to_build,
         )?;
@@ -656,7 +661,7 @@ impl Board {
         build_id: &str,
     ) -> Result<Option<BuildFinalization>> {
         conn.query_row(
-            "SELECT * FROM build_finalizations WHERE build_id = ?1",
+            "SELECT * FROM build_finalizations WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1)",
             params![build_id],
             row_to_finalization,
         )
@@ -831,7 +836,7 @@ pub(crate) fn cas_step_tx(
     to: &str,
 ) -> Result<bool> {
     let sql = format!(
-        "UPDATE build_finalizations SET {col} = ?3 WHERE build_id = ?1 AND {col} = ?2",
+        "UPDATE build_finalizations SET {col} = ?3 WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND {col} = ?2",
         col = step.column()
     );
     Ok(tx.execute(&sql, params![build_id, from, to])? == 1)
@@ -854,7 +859,7 @@ pub(crate) fn complete_if_settled_tx(
     if all {
         tx.execute(
             "UPDATE build_finalizations SET completed_at = ?2, next_attempt_at = NULL
-             WHERE build_id = ?1 AND completed_at IS NULL",
+             WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND completed_at IS NULL",
             params![build_id, now],
         )?;
     }
@@ -878,7 +883,7 @@ pub(crate) fn append_last_error_tx(
         "UPDATE build_finalizations
          SET last_error = CASE WHEN last_error IS NULL OR last_error = '' THEN ?2
                                ELSE last_error || char(10) || ?2 END
-         WHERE build_id = ?1",
+         WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1)",
         params![build_id, warning],
     )?;
     Ok(())
@@ -890,7 +895,7 @@ pub(crate) fn schedule_retry_tx(tx: &Transaction<'_>, build_id: &str, at: &str) 
         "UPDATE build_finalizations
          SET next_attempt_at = CASE WHEN next_attempt_at IS NULL OR next_attempt_at > ?2 THEN ?2
                                     ELSE next_attempt_at END
-         WHERE build_id = ?1",
+         WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1)",
         params![build_id, at],
     )?;
     Ok(())
@@ -903,7 +908,7 @@ pub(crate) fn record_cleanup_done_tx(
 ) -> Result<bool> {
     let n = tx.execute(
         "UPDATE build_finalizations SET cleanup_state = 'done', cleanup_result = ?2
-         WHERE build_id = ?1 AND cleanup_state = 'pending'",
+         WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND cleanup_state = 'pending'",
         params![build_id, result],
     )?;
     Ok(n == 1)
@@ -918,7 +923,7 @@ pub(crate) fn record_ticket_failure_tx(
     now: &str,
 ) -> Result<TicketFailureOutcome> {
     let attempts: i64 = tx.query_row(
-        "SELECT ticket_attempts FROM build_finalizations WHERE build_id = ?1 AND ticket_state = 'pending'",
+        "SELECT ticket_attempts FROM build_finalizations WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND ticket_state = 'pending'",
         params![build_id],
         |r| r.get(0),
     )?;
@@ -927,7 +932,7 @@ pub(crate) fn record_ticket_failure_tx(
         tx.execute(
             "UPDATE build_finalizations
              SET ticket_attempts = ?2, ticket_state = 'failed', last_error = ?3
-             WHERE build_id = ?1 AND ticket_state = 'pending'",
+             WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND ticket_state = 'pending'",
             params![build_id, attempts, failure.error],
         )?;
         Board::post_message_with_options_tx(
@@ -948,7 +953,7 @@ pub(crate) fn record_ticket_failure_tx(
     let backoff = failure.backoff_base_secs.max(0) * (1i64 << (attempts - 1).clamp(0, 16));
     tx.execute(
         "UPDATE build_finalizations SET ticket_attempts = ?2, last_error = ?3
-         WHERE build_id = ?1 AND ticket_state = 'pending'",
+         WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND ticket_state = 'pending'",
         params![build_id, attempts, failure.error],
     )?;
     schedule_retry_tx(tx, build_id, &expiry_after(backoff))?;

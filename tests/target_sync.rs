@@ -151,7 +151,7 @@ fn build_start_roots_on_origin_and_fast_forwards_clean_checkout() {
     let tip = push_ahead(&fx);
     let out = start(&fx, "feat", None);
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-    let wt = PathBuf::from(&out.build.worktree_path);
+    let wt = PathBuf::from(out.build.worktree_path.as_deref().unwrap());
     assert_eq!(git(&wt, &["rev-parse", "HEAD"]), tip);
     assert_eq!(out.build.head_sha.as_deref(), Some(tip.as_str()));
     assert_eq!(
@@ -170,7 +170,10 @@ fn build_start_fast_forwards_target_not_checked_out() {
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     assert_eq!(git(&fx.root, &["rev-parse", "main"]), tip);
     assert_eq!(
-        git(Path::new(&out.build.worktree_path), &["rev-parse", "HEAD"]),
+        git(
+            Path::new(out.build.worktree_path.as_deref().unwrap()),
+            &["rev-parse", "HEAD"]
+        ),
         tip
     );
 }
@@ -184,7 +187,10 @@ fn build_start_dirty_checkout_roots_on_origin_with_warning() {
     let out = start(&fx, "feat", None);
     assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
     assert_eq!(
-        git(Path::new(&out.build.worktree_path), &["rev-parse", "HEAD"]),
+        git(
+            Path::new(out.build.worktree_path.as_deref().unwrap()),
+            &["rev-parse", "HEAD"]
+        ),
         tip
     );
     assert_eq!(
@@ -223,7 +229,10 @@ fn build_start_unreachable_or_missing_origin_warns_and_uses_local() {
         out.warnings
     );
     assert_eq!(
-        git(Path::new(&out.build.worktree_path), &["rev-parse", "HEAD"]),
+        git(
+            Path::new(out.build.worktree_path.as_deref().unwrap()),
+            &["rev-parse", "HEAD"]
+        ),
         local
     );
     assert!(kickoff(&fx, "feat").contains("could not sync `main`"));
@@ -250,7 +259,10 @@ fn build_start_with_local_provider_never_fetches() {
         "no fetch"
     );
     assert_eq!(
-        git(Path::new(&out.build.worktree_path), &["rev-parse", "HEAD"]),
+        git(
+            Path::new(out.build.worktree_path.as_deref().unwrap()),
+            &["rev-parse", "HEAD"]
+        ),
         local
     );
 }
@@ -266,7 +278,7 @@ fn build_start_on_active_integration_branch_never_fetches() {
         &fx.root,
         &["update-ref", "-d", "refs/remotes/origin/ab/parent"],
     );
-    let out = start(&fx, "child", Some(&parent.branch));
+    let out = start(&fx, "child", parent.branch.as_deref());
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     assert!(
         !ref_exists(&fx.root, "refs/remotes/origin/ab/parent"),

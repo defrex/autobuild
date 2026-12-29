@@ -21,7 +21,7 @@ pub(super) fn refresh_target(run: &mut Run<'_, '_>) -> Result<RefreshStep> {
         return Ok(RefreshStep::Interrupted(RunStatus::Interrupted));
     }
     let repo_root = run.env.repo_root.to_path_buf();
-    let target = run.build.target_branch.clone();
+    let target = run.board.single_change(&run.build.id)?.target_branch;
     let stop = run.ctx.stop.clone();
     let opts = BoundedGit::new(TARGET_SYNC_TIMEOUT).with_stop(stop.as_deref());
     match git::branch_exists_bounded(

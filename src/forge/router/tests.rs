@@ -11,6 +11,14 @@ use crate::board::queries::parse_mentions;
 
 fn setup() -> (TempDir, Board, Build) {
     let dir = TempDir::new().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
     let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
     let build = board
         .create_build("feat", None, "main", "ab/feat", "/tmp/nowhere", None, 50)
@@ -40,8 +48,9 @@ fn route(
     ev: ForgeEvent,
 ) -> RouteOutcome {
     let log = |l: String| h.logs.borrow_mut().push(l);
+    let root = board.path().parent().unwrap().to_path_buf();
     let ctx = RouteCtx {
-        repo_root: Path::new("/tmp"),
+        repo_root: &root,
         config: &h.config,
         guard,
         adapter_name: "fake",
@@ -112,7 +121,11 @@ fn review_neutralizes_mentions_dedupes_and_suppresses_bots() {
     assert_eq!(wake_count(&board, "lead:other"), 0);
     assert_eq!(wake_count(&board, "lead:feat"), 1);
     // Bot event recorded without a post: toggling the setting later never replays it.
-    assert!(board.forge_event_seen("review:42:bot1").unwrap());
+    assert!(
+        board
+            .forge_event_seen(&board.single_change(&_b.id).unwrap().id, "review:42:bot1")
+            .unwrap()
+    );
 }
 
 /// forge.md §7.1: agent-tagged posts share the human's login and are always
@@ -149,7 +162,11 @@ fn review_agent_authored_is_recorded_silently_even_without_bot_filter() {
     assert!(bodies(&board, "director").is_empty());
     assert_eq!(wake_count(&board, "lead:feat"), 0);
     assert_eq!(wake_count(&board, "director"), 0);
-    assert!(board.forge_event_seen("review:42:a1").unwrap());
+    assert!(
+        board
+            .forge_event_seen(&board.single_change(&_b.id).unwrap().id, "review:42:a1")
+            .unwrap()
+    );
 
     // A human comment from the same login still wakes the Lead.
     route(
@@ -376,7 +393,11 @@ fn guarded_routing_with_foreign_lease_is_fenced_and_writes_nothing() {
         ),
         RouteOutcome::Fenced
     );
-    assert!(!board.forge_event_seen("review:42:e9").unwrap());
+    assert!(
+        !board
+            .forge_event_seen(&board.single_change(&_b.id).unwrap().id, "review:42:e9")
+            .unwrap()
+    );
     assert!(bodies(&board, "feat").is_empty());
 }
 

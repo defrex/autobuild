@@ -4782,7 +4782,10 @@ fn build_header_line_1(
     // Tier 0: everything plus the PR badge (the first thing dropped under width pressure).
     if pr.is_some() {
         let (mut tier0, link) = make_ticket_prefix(true);
-        tier0.extend(make_left(build.branch.clone(), build.target_branch.clone()));
+        tier0.extend(make_left(
+            build.branch.clone().unwrap_or_default(),
+            build.target_branch.clone().unwrap_or_default(),
+        ));
         tier0.extend(with_pr(make_right(true, false)));
         let line0 = Line::from(tier0);
         if line0.width() <= max_width {
@@ -4792,7 +4795,10 @@ fn build_header_line_1(
 
     // Tier 1: Full issue + branch -> target + labeled stage & turns
     let (mut tier1, link1) = make_ticket_prefix(true);
-    tier1.extend(make_left(build.branch.clone(), build.target_branch.clone()));
+    tier1.extend(make_left(
+        build.branch.clone().unwrap_or_default(),
+        build.target_branch.clone().unwrap_or_default(),
+    ));
     tier1.extend(make_right(true, false));
     let line1 = Line::from(tier1);
     if line1.width() <= max_width {
@@ -4801,7 +4807,10 @@ fn build_header_line_1(
 
     // Tier 2: Drop word labels ("ticket: " / "stage: " / "turns: ") first
     let (mut tier2, link2) = make_ticket_prefix(false);
-    tier2.extend(make_left(build.branch.clone(), build.target_branch.clone()));
+    tier2.extend(make_left(
+        build.branch.clone().unwrap_or_default(),
+        build.target_branch.clone().unwrap_or_default(),
+    ));
     tier2.extend(make_right(false, false));
     let line2 = Line::from(tier2);
     if line2.width() <= max_width {
@@ -4830,24 +4839,24 @@ fn build_header_line_1(
     };
 
     let mut branch_spans = Vec::new();
-    let target_w = display_width(&build.target_branch);
+    let target_w = display_width(build.target_branch.as_deref().unwrap_or("—"));
     let arrow_w = display_width(" → ");
     if left_budget >= target_w + arrow_w + 4 {
         let branch_budget = left_budget - target_w - arrow_w;
         branch_spans.extend(make_left(
-            truncate_display_width(&build.branch, branch_budget),
-            build.target_branch.clone(),
+            truncate_display_width(build.branch.as_deref().unwrap_or("—"), branch_budget),
+            build.target_branch.clone().unwrap_or_default(),
         ));
     } else if left_budget >= arrow_w + 6 {
         let target_budget = ((left_budget - arrow_w) / 3).max(4);
         let branch_budget = left_budget.saturating_sub(arrow_w + target_budget).max(2);
         branch_spans.extend(make_left(
-            truncate_display_width(&build.branch, branch_budget),
-            truncate_display_width(&build.target_branch, target_budget),
+            truncate_display_width(build.branch.as_deref().unwrap_or("—"), branch_budget),
+            truncate_display_width(build.target_branch.as_deref().unwrap_or("—"), target_budget),
         ));
     } else if left_budget >= 4 {
         branch_spans.push(Span::styled(
-            truncate_display_width(&build.branch, left_budget),
+            truncate_display_width(build.branch.as_deref().unwrap_or("—"), left_budget),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -4874,7 +4883,7 @@ fn build_header_line_2(
     receipt: Option<&LoadedVerifyReceipt>,
     max_width: usize,
 ) -> Line<'static> {
-    let verify_style = match build.verify_status.as_str() {
+    let verify_style = match build.verify_status.as_deref().unwrap_or("—") {
         "passed" => Style::default()
             .fg(Color::Green)
             .add_modifier(Modifier::BOLD),
@@ -4906,7 +4915,10 @@ fn build_header_line_2(
                 Style::default().fg(Color::DarkGray),
             ));
         }
-        spans.push(Span::styled(build.verify_status.clone(), verify_style));
+        spans.push(Span::styled(
+            build.verify_status.clone().unwrap_or_default(),
+            verify_style,
+        ));
         if let Some(sha) = &short_sha {
             spans.push(Span::raw(" "));
             spans.push(Span::styled(sha.clone(), Style::default().fg(Color::Gray)));
@@ -5266,20 +5278,21 @@ mod tests {
         verify_status: &str,
     ) -> Build {
         Build {
+            repository_id: None,
             project_lead_instance_id: "director".into(),
             id: format!("bld_{slug}"),
             slug: slug.to_string(),
             ticket_id: None,
-            target_branch: "main-v2".to_string(),
-            branch: format!("ab/{slug}"),
-            worktree_path: format!("/tmp/{slug}"),
+            target_branch: Some("main-v2".to_string()),
+            branch: Some(format!("ab/{slug}")),
+            worktree_path: Some(format!("/tmp/{slug}")),
             status: status.to_string(),
             stage: stage.to_string(),
             summary: String::new(),
             head_sha: head_sha.map(str::to_string),
             verify_receipt_id: None,
             verify_sha: verify_sha.map(str::to_string),
-            verify_status: verify_status.to_string(),
+            verify_status: Some(verify_status.to_string()),
             blocked_reason: None,
             turns_used: 9,
             turns_budget: 25,
@@ -6086,6 +6099,8 @@ mod tests {
         );
         let fail_receipt = LoadedVerifyReceipt {
             receipt: VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_abcdef123456".to_string(),
                 build_id: b_fail.id.clone(),
                 commit_sha: "bbbbbbb2222222".to_string(),
@@ -6140,6 +6155,8 @@ mod tests {
         );
         let dirty_receipt = LoadedVerifyReceipt {
             receipt: VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_dirty1234567".to_string(),
                 build_id: b_dirty.id.clone(),
                 commit_sha: "ddddddd4444444".to_string(),
@@ -6795,6 +6812,8 @@ mod tests {
             feeds_build_channel_app("t-10-reply", "t-10-reply", ChannelReplyState::Replying);
         rcpt.loaded_channel_receipt = Some(LoadedVerifyReceipt {
             receipt: VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_1".to_string(),
                 build_id: "bld_t-10-reply".to_string(),
                 commit_sha: "1111111".to_string(),
@@ -7112,6 +7131,8 @@ mod tests {
         app.loaded_channel_id = Some("t-10-focus".to_string());
         app.loaded_channel_receipt = Some(LoadedVerifyReceipt {
             receipt: VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_1".to_string(),
                 build_id: "bld_t-10-focus".to_string(),
                 commit_sha: "1111111".to_string(),
@@ -9182,6 +9203,8 @@ mod tests {
         app.loaded_channel_id = Some(cid.to_string());
         app.loaded_channel_receipt = Some(LoadedVerifyReceipt {
             receipt: VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_1".to_string(),
                 build_id: "bld_a".to_string(),
                 commit_sha: "1111111".to_string(),

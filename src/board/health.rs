@@ -284,7 +284,7 @@ impl Board {
     fn record_orphaned_build_events_tx(tx: &Transaction<'_>, owner: &str) -> Result<()> {
         let builds = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT * FROM builds WHERE ({NON_TERMINAL_BUILD_WHERE}) AND project_lead_instance_id=? ORDER BY slug"
+                "SELECT * FROM build_compat WHERE ({NON_TERMINAL_BUILD_WHERE}) AND project_lead_instance_id=? ORDER BY slug"
             ))?;
             stmt.query_map([owner], row_to_build)?
                 .collect::<rusqlite::Result<Vec<_>>>()?

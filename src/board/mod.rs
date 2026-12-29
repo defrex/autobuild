@@ -1,8 +1,12 @@
 pub mod actor;
 pub mod assignments;
 pub mod briefing;
+pub mod changes;
 pub mod chat_agents;
 pub mod coordination;
+
+use crate::context::CheckoutBinding;
+pub use changes::{BuildCoordination, Change, NewChange, require_single_change_tx};
 pub mod failover;
 pub mod finalize;
 pub mod forge;
@@ -325,10 +329,6 @@ const POST_MIGRATION_INDEXES: &[(&str, &str)] = &[
         "CREATE INDEX IF NOT EXISTS idx_turn_runs_open ON turn_runs(ended_at) WHERE ended_at IS NULL",
     ),
     (
-        "idx_forge_events_seen_build",
-        "CREATE INDEX IF NOT EXISTS idx_forge_events_seen_build ON forge_events_seen(build_id)",
-    ),
-    (
         "idx_channels_build",
         "CREATE INDEX IF NOT EXISTS idx_channels_build ON channels(build_id)",
     ),
@@ -573,14 +573,34 @@ impl Board {
     }
 
     pub fn open_and_init_with_roster(db_path: &Path, explicit: bool) -> Result<Self> {
-        Self::initialize(db_path, explicit, false)
+        Self::open_with_checkouts(db_path, explicit, &[])
     }
-    pub(crate) fn init_profile(db_path: &Path) -> Result<Self> {
-        Self::initialize(db_path, false, true)
-    }
-    fn initialize(db_path: &Path, explicit: bool, profile: bool) -> Result<Self> {
+
+    pub(crate) fn init_profile(db_path: &Path, bindings: &[CheckoutBinding]) -> Result<Self> {
         let mut board = Self::open(db_path)?;
-        board.migrate_as(explicit, profile)?;
+        board.migrate_context(false, bindings, true)?;
+        board.seed_default_channels()?;
+        Ok(board)
+    }
+    pub(crate) fn open_for_root(db_path: &Path, explicit: bool, root: &Path) -> Result<Self> {
+        let mut board = Self::open(db_path)?;
+        // Do not spawn Git on every tick of an already upgraded Board.
+        let bindings = if Self::table_columns(&board.conn, "builds")?.contains("worktree_path") {
+            CheckoutBinding::new(root).ok()
+        } else {
+            None
+        };
+        board.migrate_as(explicit, bindings.as_slice())?;
+        board.seed_default_channels()?;
+        Ok(board)
+    }
+    pub fn open_with_checkouts(
+        db_path: &Path,
+        explicit: bool,
+        bindings: &[CheckoutBinding],
+    ) -> Result<Self> {
+        let mut board = Self::open(db_path)?;
+        board.migrate_as(explicit, bindings)?;
         board.seed_default_channels()?;
         Ok(board)
     }
@@ -600,23 +620,40 @@ impl Board {
     }
 
     pub fn migrate(&mut self) -> Result<()> {
-        self.migrate_as(false, false)
+        self.migrate_as(false, &[])
     }
-    fn migrate_as(&mut self, explicit: bool, profile: bool) -> Result<()> {
+    pub(crate) fn migrate_as(
+        &mut self,
+        explicit: bool,
+        bindings: &[CheckoutBinding],
+    ) -> Result<()> {
+        self.migrate_context(explicit, bindings, false)
+    }
+    pub(crate) fn migrate_context(
+        &mut self,
+        explicit: bool,
+        bindings: &[CheckoutBinding],
+        profile: bool,
+    ) -> Result<()> {
         if Self::schema_is_current(&self.conn)? {
             return Ok(());
         }
         // `PRAGMA foreign_keys` is a no-op inside an active transaction, so toggle it outside
         // `BEGIN IMMEDIATE` and unconditionally restore `ON` before returning.
         self.conn.pragma_update(None, "foreign_keys", "OFF")?;
-        let res = self.migrate_inner(explicit, profile);
+        let res = self.migrate_inner(explicit, bindings, profile);
         let fk_res = self.conn.pragma_update(None, "foreign_keys", "ON");
         res?;
         fk_res?;
         Ok(())
     }
 
-    fn migrate_inner(&mut self, explicit: bool, profile: bool) -> Result<()> {
+    fn migrate_inner(
+        &mut self,
+        explicit: bool,
+        bindings: &[CheckoutBinding],
+        profile: bool,
+    ) -> Result<()> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         if Self::schema_is_current(&tx)? {
@@ -624,7 +661,28 @@ impl Board {
         }
         let fresh = Self::table_columns(&tx, "builds")?.is_empty();
         let converted = Self::table_columns(&tx, "instances")?.contains("id");
+        let cols = Self::table_columns(&tx, "builds")?;
+        let missing_owner = !cols.contains("project_lead_instance_id");
+        let legacy = cols.contains("worktree_path");
+        let changed = !Self::table_columns(&tx, "changes")?.is_empty();
+        anyhow::ensure!(
+            if fresh { !changed } else { legacy != changed },
+            "mixed Board schema"
+        );
         instances::check_owner(&tx)?;
+        if legacy {
+            for table in [
+                "verify_receipts",
+                "build_finalizations",
+                "forge_events_seen",
+            ] {
+                anyhow::ensure!(
+                    !Self::table_columns(&tx, table)?.contains("change_id"),
+                    "mixed Board schema"
+                );
+            }
+        }
+        changes::drop_legacy_triggers(&tx)?;
         // Event triggers reference `builds`, `tickets` and `channels`: drop them first and
         // recreate them last, so every rebuild below runs with no trigger referencing the rebuilt
         // table. One immediate transaction, so no other connection's write lands in between.
@@ -709,9 +767,13 @@ impl Board {
             tx.execute(&format!("ALTER TABLE channels ADD COLUMN {col} {decl}"), [])
                 .with_context(|| format!("failed to add column `{col}` to channels"))?;
         }
-        for (col, decl) in Self::missing_additive_columns(&tx, "builds", BUILD_ADDITIVE_COLUMNS)? {
-            tx.execute(&format!("ALTER TABLE builds ADD COLUMN {col} {decl}"), [])
-                .with_context(|| format!("failed to add column `{col}` to builds"))?;
+        if legacy {
+            for (col, decl) in
+                Self::missing_additive_columns(&tx, "builds", BUILD_ADDITIVE_COLUMNS)?
+            {
+                tx.execute(&format!("ALTER TABLE builds ADD COLUMN {col} {decl}"), [])
+                    .with_context(|| format!("failed to add column `{col}` to builds"))?;
+            }
         }
         for (col, decl) in Self::missing_additive_columns(&tx, "wakes", WAKE_ADDITIVE_COLUMNS)? {
             tx.execute(&format!("ALTER TABLE wakes ADD COLUMN {col} {decl}"), [])
@@ -728,6 +790,11 @@ impl Board {
                 [],
             )
             .with_context(|| format!("failed to add column `{col}` to specialist_jobs"))?;
+        }
+        if legacy {
+            changes::convert(&tx, bindings)?;
+        } else {
+            tx.execute_batch(include_str!("changes.sql"))?;
         }
         for (name, sql) in POST_MIGRATION_INDEXES {
             tx.execute(sql, [])
@@ -755,12 +822,18 @@ impl Board {
             .exists([])?;
         anyhow::ensure!(!inconsistent, "inconsistent build channel");
         // Last: the event journal (tables, index, triggers).
-        hooks::create_event_log_tx(&tx)?;
         instances::migrate(
             &tx,
             !profile && !converted && (!fresh || !explicit),
+            missing_owner,
             profile,
         )?;
+        hooks::create_event_log_tx(&tx)?;
+        instances::guards(&tx)?;
+        anyhow::ensure!(
+            Self::schema_is_current(&tx)?,
+            "incomplete or mixed Board schema"
+        );
         tx.commit()?;
         Ok(())
     }
@@ -1004,7 +1077,7 @@ impl Board {
         let ownership_triggers = "
             SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (
                 name IN ('owner_insert','owner_update','bind_reconcile_turn')
-                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_ticket_writer_v3%')
+                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_change_writer_v3%')
             ) HAVING count(*)=4";
         if !instances::schema_current(conn)?
             || !Self::table_columns(conn, "builds")?.contains("project_lead_instance_id")
@@ -1087,7 +1160,7 @@ impl Board {
         if !Self::missing_additive_columns(conn, "wakes", WAKE_ADDITIVE_COLUMNS)?.is_empty() {
             return Ok(false);
         }
-        if !Self::missing_additive_columns(conn, "builds", BUILD_ADDITIVE_COLUMNS)?.is_empty() {
+        if !changes::current(conn)? {
             return Ok(false);
         }
         if !Self::missing_additive_columns(
@@ -1581,20 +1654,22 @@ pub enum MirroredRemoveOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Build {
+    #[serde(skip)]
+    pub repository_id: Option<String>,
     pub project_lead_instance_id: String,
     pub id: String,
     pub slug: String,
     pub ticket_id: Option<String>,
-    pub target_branch: String,
-    pub branch: String,
-    pub worktree_path: String,
+    pub target_branch: Option<String>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
     pub status: String,
     pub stage: String,
     pub summary: String,
     pub head_sha: Option<String>,
     pub verify_receipt_id: Option<String>,
     pub verify_sha: Option<String>,
-    pub verify_status: String,
+    pub verify_status: Option<String>,
     pub blocked_reason: Option<String>,
     pub turns_used: i64,
     pub turns_budget: i64,
@@ -1692,6 +1767,11 @@ pub struct CommandResultRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyReceipt {
+    // Internal ownership travels with the evidence without changing CLI JSON.
+    #[serde(skip)]
+    pub change_id: String,
+    #[serde(skip)]
+    pub repository_id: String,
     pub id: String,
     pub build_id: String,
     pub commit_sha: String,

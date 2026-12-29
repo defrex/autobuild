@@ -89,6 +89,10 @@ ab msg post general "@director Thanks, I'll wait for build 42."
 ab wait --ack --timeout 0
 ```
 
+## Builds and Git changes
+
+A Build coordinates work through its Lead and channel. It can hold zero or more named Git changes. Each change owns its repository, worktree, branches, verification history, PR and landing state. A receipt for the same commit in another change cannot authorize a merge.
+
 ## Build Lifecycle
 
 1. The Director runs `ab build start <ticket>`.

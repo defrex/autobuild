@@ -3224,7 +3224,7 @@ fn custom_admission_survives_config_flips_and_interruption() {
                 let ctx = autobuild::supervisor::reconcile::resume_context_for(
                     &sup.config,
                     &sup.config.resolve_role("audit"),
-                    std::path::Path::new(&b.worktree_path),
+                    std::path::Path::new(b.worktree_path.as_deref().unwrap()),
                 );
                 repair
                     .repair_job_for_ended_turn(&job.id, Some(ctx), None)

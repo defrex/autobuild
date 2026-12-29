@@ -400,6 +400,7 @@ pub fn finalize_merged_build(
     let build = board
         .get_build_by_slug(slug)?
         .with_context(|| format!("build not found: {slug}"))?;
+    board.single_change(&build.id)?.check_root(env.repo_root)?;
     fire(ctx.hooks.as_ref(), FinalizePoint::BeforeCommit)?;
     let commit = finalize_commit_for(env, &build.id, req);
     let outcome = match board.commit_build_finalization(ctx.guard(), &commit)? {
@@ -548,6 +549,7 @@ pub fn run_finalization(
     let build = board
         .get_build_by_slug(slug)?
         .with_context(|| format!("build not found: {slug}"))?;
+    board.single_change(&build.id)?.check_root(env.repo_root)?;
     let journal = board.get_build_finalization(&build.id)?;
     let Some(journal) = journal else {
         return Ok(already_finalized_outcome(build, None));
@@ -679,6 +681,17 @@ impl Run<'_, '_> {
 
     fn step_cleanup(&mut self) -> Result<StepResult> {
         let build_id = self.build.id.clone();
+        let change = self.board.single_change(&build_id)?;
+        if !change.owns_worktree {
+            let r = self.guarded(|tx, now| {
+                record_cleanup_done_tx(tx, &build_id, "external")?;
+                complete_if_settled_tx(tx, &build_id, now)
+            })?;
+            return Ok(match r {
+                Ok(_) => StepResult::Advanced,
+                Err(s) => StepResult::Stop(s),
+            });
+        }
         let gate = self
             .ctx
             .cleaner
@@ -703,19 +716,35 @@ impl Run<'_, '_> {
             let reason = deferred_reason(&open);
             return self.defer_cleanup(&open, reason);
         }
-        let wt = PathBuf::from(&self.build.worktree_path);
+        let wt = PathBuf::from(&change.worktree_path);
         let stop = self.ctx.stop.clone();
         let opts = git::BoundedGit::new(CLEANUP_GIT_TIMEOUT).with_stop(stop.as_deref());
         let mut errors = Vec::new();
         // Both operations are idempotent (missing targets are tolerated), so a stop leaves the
         // step pending and the next executor simply re-runs them.
         let repo_root = self.env.repo_root;
-        let branch = self.build.branch.clone();
+        let branch = change.branch.clone();
+        let valid = wt.is_absolute()
+            && wt != repo_root
+            && wt != Path::new(&change.checkout_path)
+            && (!wt.try_exists()?
+                || (wt.canonicalize()? != repo_root.canonicalize()?
+                    && git::list_worktrees_bounded(repo_root, opts)?
+                        .iter()
+                        .any(|w| {
+                            w.path == wt
+                                && !w.bare
+                                && !w.prunable
+                                && (w.detached || w.branch.as_deref() == Some(&branch))
+                        })));
         let ops: [&dyn Fn() -> Result<()>; 2] = [
             &|| git::remove_worktree_bounded(repo_root, &wt, opts),
             &|| git::delete_branch_bounded(repo_root, &branch, opts),
         ];
-        for op in ops {
+        if !valid {
+            errors.push("worktree binding changed, cleanup skipped".into());
+        }
+        for op in ops.into_iter().filter(|_| valid) {
             if self.ctx.stopped() {
                 return Ok(StepResult::Stop(RunStatus::Interrupted));
             }
@@ -748,7 +777,7 @@ impl Run<'_, '_> {
         let r = self.guarded(|tx, _| {
             tx.execute(
                 "UPDATE build_finalizations SET last_error = ?2
-                 WHERE build_id = ?1 AND last_error IS NOT ?2",
+                 WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND last_error IS NOT ?2",
                 rusqlite::params![build_id, msg],
             )?;
             Ok(())
@@ -854,7 +883,8 @@ impl Run<'_, '_> {
                     let sha = j.merged_sha.as_deref().map(short).unwrap_or("unknown");
                     let warning = format!(
                         "build `{}` merged into `{}` at `{sha}`, but transitioning external ticket `{tid}` to `done` failed: {err:#}",
-                        self.build.slug, self.build.target_branch
+                        self.build.slug,
+                        self.build.target_branch.as_deref().unwrap_or("—")
                     );
                     let error = format!("ticket: {err:#}");
                     let final_warning = format!("Warning: {warning}");
@@ -943,6 +973,13 @@ impl Run<'_, '_> {
             .board
             .get_build_by_slug(&parent_id)?
             .with_context(|| format!("parent build not found: {parent_id}"))?;
+        let bound = self.board.single_change(&parent_id)?;
+        anyhow::ensure!(
+            Some(&bound.id) == j.parent_change_id.as_ref()
+                && bound.branch == j.target_branch
+                && Some(&bound.repository_id) == self.build.repository_id.as_ref(),
+            "parent change mismatch"
+        );
         let source = j.source_kind().unwrap_or(FinalizeSource::LocalMerge);
         let plan = if source.is_remote() {
             match crate::finalize::parent::sync_parent(self, &parent, j)? {
@@ -954,7 +991,7 @@ impl Run<'_, '_> {
                         crate::board::finalize::schedule_retry_tx(tx, &build_id, &at)?;
                         tx.execute(
                             "UPDATE build_finalizations SET last_error = ?2
-                             WHERE build_id = ?1 AND last_error IS NOT ?2",
+                             WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND last_error IS NOT ?2",
                             rusqlite::params![build_id, note],
                         )?;
                         Ok(())
@@ -1166,24 +1203,25 @@ pub fn landing_sentence(build: &Build, j: &BuildFinalization) -> String {
         (ShaKind::LocalMergeCommit | ShaKind::ForgeMergeCommit, Some(sha)) => format!(
             "Merged `{}`{pr} into `{}` at `{}`.",
             build.slug,
-            build.target_branch,
+            build.target_branch.as_deref().unwrap_or("—"),
             short(sha)
         ),
         (ShaKind::PrHeadFallback | ShaKind::BuildHeadFallback, Some(sha)) => format!(
             "Merged `{}`{pr} into `{}`; landed (head `{}`; the forge did not report a merge commit, so a squash/rebase landing SHA may differ).",
             build.slug,
-            build.target_branch,
+            build.target_branch.as_deref().unwrap_or("—"),
             short(sha)
         ),
         (_, Some(sha)) => format!(
             "Marked `{}`{pr} merged into `{}` (head `{}`; `ab merge complete --force`).",
             build.slug,
-            build.target_branch,
+            build.target_branch.as_deref().unwrap_or("—"),
             short(sha)
         ),
         (_, None) => format!(
             "Marked `{}`{pr} merged into `{}` (landing SHA unknown; `ab merge complete --force`).",
-            build.slug, build.target_branch
+            build.slug,
+            build.target_branch.as_deref().unwrap_or("—")
         ),
     };
     if let Some(by) = &j.merged_by {
@@ -1207,13 +1245,14 @@ pub fn cleanup_line(
     repo_root: &Path,
     open_turns: &[TurnRun],
 ) -> String {
-    let path = rel_path(repo_root, &build.worktree_path);
+    let path = rel_path(repo_root, build.worktree_path.as_deref().unwrap_or("—"));
     match (j.cleanup_state.as_str(), j.cleanup_result.as_deref()) {
         (STEP_DONE, Some(r)) if r.starts_with("warn:") => format!(
             "worktree cleanup finished with warnings: {}; remove `{path}` / branch `{}` manually.",
             r.trim_start_matches("warn:").trim(),
-            build.branch
+            build.branch.as_deref().unwrap_or("—")
         ),
+        (STEP_DONE, Some("external")) => "external worktree and branch retained.".into(),
         (STEP_DONE, _) => "worktree and branch removed.".to_string(),
         _ => {
             let reason = if open_turns.is_empty() {
@@ -1302,6 +1341,8 @@ mod notice_tests {
             pr_number: None,
             merged_by: None,
             target_branch: "main".to_string(),
+            change_id: "test".into(),
+            parent_change_id: None,
             parent_build_id: None,
             created_at: "2026-12-23T00:00:00Z".to_string(),
             approval: ApprovalContext::default(),

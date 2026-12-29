@@ -168,12 +168,12 @@ fn fixture_with(config: &str, second_child: bool) -> Fx {
     let tp = d.ticket_create("Parent", "Body", "ready", None).unwrap();
     let parent = d.build_start(&tp.id, Some("parent"), None).unwrap();
     let tc = d
-        .ticket_create("Child", "Body", "ready", Some(&parent.branch))
+        .ticket_create("Child", "Body", "ready", parent.branch.as_deref())
         .unwrap();
     let child = d
-        .build_start(&tc.id, Some("child"), Some(&parent.branch))
+        .build_start(&tc.id, Some("child"), parent.branch.as_deref())
         .unwrap();
-    let child_wt = PathBuf::from(&child.worktree_path);
+    let child_wt = PathBuf::from(child.worktree_path.as_deref().unwrap());
     fs::write(child_wt.join("child.txt"), "feature\n").unwrap();
     git(&child_wt, &["add", "."]);
     git(&child_wt, &["commit", "-q", "-m", "child feature"]);
@@ -191,12 +191,12 @@ fn fixture_with(config: &str, second_child: bool) -> Fx {
 
     if second_child {
         let tc2 = d
-            .ticket_create("Child 2", "Body", "ready", Some(&parent.branch))
+            .ticket_create("Child 2", "Body", "ready", parent.branch.as_deref())
             .unwrap();
         let c2 = d
-            .build_start(&tc2.id, Some("child2"), Some(&parent.branch))
+            .build_start(&tc2.id, Some("child2"), parent.branch.as_deref())
             .unwrap();
-        let wt2 = PathBuf::from(&c2.worktree_path);
+        let wt2 = PathBuf::from(c2.worktree_path.as_deref().unwrap());
         fs::write(wt2.join("child2.txt"), "feature 2\n").unwrap();
         git(&wt2, &["add", "."]);
         git(&wt2, &["commit", "-q", "-m", "child 2"]);
@@ -220,7 +220,7 @@ fn fixture_with(config: &str, second_child: bool) -> Fx {
         _origin_tmp: origin_tmp,
         root,
         bare,
-        parent_wt: PathBuf::from(&parent.worktree_path),
+        parent_wt: PathBuf::from(parent.worktree_path.as_deref().unwrap()),
         tip,
     }
 }
@@ -356,7 +356,7 @@ fn assert_end_state(
     let wakes = parent_wakes(root);
     assert_eq!(wakes.len(), 1, "{tag}: exactly one parent wake: {wakes:?}");
     let parent = board(root).get_build_by_slug("parent").unwrap().unwrap();
-    assert_eq!(parent.verify_status, "none", "{tag}");
+    assert_eq!(parent.verify_status.as_deref(), Some("none"), "{tag}");
     if case == Case::Synced {
         assert_eq!(parent.head_sha.as_deref(), Some(fx.tip.as_str()), "{tag}");
         assert_eq!(git(&fx.parent_wt, &["rev-parse", "HEAD"]), fx.tip);

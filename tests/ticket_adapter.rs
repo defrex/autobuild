@@ -119,7 +119,7 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F) -> bool {
 
 fn commit_and_verify_build(svc: &Service, slug: &str) {
     let detail = svc.build_show(Some(slug)).unwrap();
-    let wt = PathBuf::from(&detail.build.worktree_path);
+    let wt = PathBuf::from(detail.build.worktree_path.as_deref().unwrap());
     fs::write(wt.join(format!("{slug}.txt")), "feature change\n").unwrap();
     run_git(&wt, &["add", "."]);
     run_git(&wt, &["commit", "-m", "implement feature"]);

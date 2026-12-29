@@ -1,8 +1,8 @@
 INSERT INTO instances(id,kind,role,address,home,lifecycle,build_id)
  SELECT 'lead:'||slug,'lead','lead','lead:'||slug,worktree_path,
  CASE WHEN status IN ('merged','aborted') THEN 'retired' ELSE 'active' END,id
- FROM builds WHERE lead_instance_id IS NULL AND NOT EXISTS
- (SELECT 1 FROM instances WHERE kind='lead' AND build_id=builds.id);
+ FROM build_compat WHERE lead_instance_id IS NULL AND NOT EXISTS
+ (SELECT 1 FROM instances WHERE kind='lead' AND build_id=build_compat.id);
 UPDATE builds SET lead_instance_id=(SELECT id FROM instances WHERE kind='lead' AND build_id=builds.id)
  WHERE lead_instance_id IS NULL;
 INSERT INTO instances(id,kind,role,address,home,lifecycle)
@@ -12,7 +12,7 @@ INSERT INTO instances(id,kind,role,address,home,lifecycle)
 INSERT INTO instances(id,kind,role,address,home,lifecycle,build_id,assignment_id)
  SELECT j.role||':'||j.id,'specialist',j.role,j.role||':'||j.id,b.worktree_path,
  CASE WHEN b.status IN ('merged','aborted') THEN 'retired' ELSE 'active' END,b.id,j.id
- FROM specialist_jobs j JOIN builds b ON b.id=j.build_id WHERE j.retry_of_job_id IS NULL
+ FROM specialist_jobs j JOIN build_compat b ON b.id=j.build_id WHERE j.retry_of_job_id IS NULL
  AND NOT EXISTS(SELECT 1 FROM instances WHERE assignment_id=j.id);
 WITH RECURSIVE lineage(job,owner,role,build) AS (
  SELECT assignment_id,id,role,build_id FROM instances WHERE kind='specialist'

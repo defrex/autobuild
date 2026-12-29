@@ -939,11 +939,36 @@ fn make_legacy(repo: &Repo, slug: &str) -> PathBuf {
     let updated = board
         .conn()
         .execute(
-            "UPDATE builds SET worktree_path = ?1 WHERE slug = ?2",
+            "UPDATE changes SET worktree_path = ?1 WHERE build_id=(SELECT id FROM builds WHERE slug = ?2)",
             rusqlite::params![legacy.to_str().unwrap(), slug],
         )
         .unwrap();
     assert_eq!(updated, 1);
+    // Emulate a Board upgraded after the move. Both bindings were recorded
+    // with the legacy path, before the immutable instance trigger was installed.
+    let ddl: String = board
+        .conn()
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='instance_binding'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    board
+        .conn()
+        .execute_batch("DROP TRIGGER instance_binding")
+        .unwrap();
+    assert_eq!(
+        board
+            .conn()
+            .execute(
+                "UPDATE instances SET home=? WHERE id=?",
+                rusqlite::params![legacy.to_str(), format!("lead:{slug}")]
+            )
+            .unwrap(),
+        1
+    );
+    board.conn().execute_batch(&ddl).unwrap();
     assert_eq!(repo.worktree_path(slug), legacy);
     legacy
 }

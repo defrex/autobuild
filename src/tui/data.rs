@@ -335,7 +335,8 @@ impl TuiDataLoader {
 
     pub fn load_full(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiDataSnapshot> {
         let config = crate::config::Config::load(&self.repo_root)?;
-        let mut board = Board::open_and_init_with_roster(&self.db_path, config.roster.is_some())?;
+        let mut board =
+            Board::open_for_root(&self.db_path, config.roster.is_some(), &self.repo_root)?;
         board.sync_instances(&config, &self.repo_root)?;
         board.ensure_custom_channels(&config.channels)?;
         self.channel_config = active_channel_config(&config);

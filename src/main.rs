@@ -554,7 +554,13 @@ fn format_status_build_line(b: &autobuild::board::Build) -> String {
         .unwrap_or_default();
     format!(
         "{} [{} | {} | verify:{} | turns:{}/{}{pr}] {}{blocked}",
-        b.slug, b.status, b.stage, b.verify_status, b.turns_used, b.turns_budget, b.summary,
+        b.slug,
+        b.status,
+        b.stage,
+        b.verify_status.as_deref().unwrap_or("—"),
+        b.turns_used,
+        b.turns_budget,
+        b.summary,
     )
 }
 
@@ -3065,9 +3071,12 @@ fn run_repo_command(
                 } else {
                     println!(
                         "Started build `{}` (branch `{}`, target `{}`, channel `#{}`)",
-                        b.slug, b.branch, b.target_branch, started.channel_id
+                        b.slug,
+                        b.branch.as_deref().unwrap_or("—"),
+                        b.target_branch.as_deref().unwrap_or("—"),
+                        started.channel_id
                     );
-                    println!("  worktree: {}", b.worktree_path);
+                    println!("  worktree: {}", b.worktree_path.as_deref().unwrap_or("—"));
                 }
             }
             BuildCmd::List { all } => {
@@ -3084,7 +3093,7 @@ fn run_repo_command(
                             b.slug,
                             b.status,
                             b.stage,
-                            b.verify_status,
+                            b.verify_status.as_deref().unwrap_or("—"),
                             b.turns_used,
                             b.turns_budget,
                             b.summary
@@ -3102,7 +3111,9 @@ fn run_repo_command(
                     println!("  Project Lead: {}", b.project_lead_instance_id);
                     println!(
                         "  ticket: {:?} | target: {} | branch: {}",
-                        b.ticket_id, b.target_branch, b.branch
+                        b.ticket_id,
+                        b.target_branch.as_deref().unwrap_or("—"),
+                        b.branch.as_deref().unwrap_or("—")
                     );
                     println!(
                         "  status: {} | stage: {} | turns: {}/{}",
@@ -3110,9 +3121,11 @@ fn run_repo_command(
                     );
                     println!(
                         "  verify: {} (sha={:?}, receipt={:?})",
-                        b.verify_status, b.verify_sha, b.verify_receipt_id
+                        b.verify_status.as_deref().unwrap_or("—"),
+                        b.verify_sha,
+                        b.verify_receipt_id
                     );
-                    println!("  worktree: {}", b.worktree_path);
+                    println!("  worktree: {}", b.worktree_path.as_deref().unwrap_or("—"));
                     if let Some(ch) = &detail.channel {
                         println!("  channel: #{}", ch.id);
                     }

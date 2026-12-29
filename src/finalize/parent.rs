@@ -111,10 +111,16 @@ impl SkipReason {
             Self::Dirty => "the parent worktree has local changes".to_string(),
             Self::Diverged => format!(
                 "the parent worktree HEAD is not an ancestor of `origin/{}`",
-                parent.branch
+                parent.branch.as_deref().unwrap_or("—")
             ),
-            Self::FetchFailed(e) => format!("fetching `origin/{}` failed: {e}", parent.branch),
-            Self::MissingRemote => format!("`origin` has no `{}` branch", parent.branch),
+            Self::FetchFailed(e) => format!(
+                "fetching `origin/{}` failed: {e}",
+                parent.branch.as_deref().unwrap_or("—")
+            ),
+            Self::MissingRemote => format!(
+                "`origin` has no `{}` branch",
+                parent.branch.as_deref().unwrap_or("—")
+            ),
             Self::GitFailed(e) => format!("`git merge --ff-only` failed: {e}"),
             Self::Unsupported => {
                 "parent worktree sync is not supported on this platform".to_string()
@@ -272,7 +278,7 @@ pub(super) fn sync_parent(
             headline: Some(format!(
                 "@lead:{} Child build `{child}`{pr} merged into `{}` at `{}` (parent worktree fast-forwarded).",
                 parent.slug,
-                parent.branch,
+                parent.branch.as_deref().unwrap_or("—"),
                 short(&new_head)
             )),
             new_head: Some(new_head),
@@ -292,12 +298,12 @@ pub(super) fn sync_parent(
                 headline: Some(format!(
                     "@lead:{} Child `{child}`{pr} merged into `{}` on the forge ({remote_sha}); the local parent worktree was **not** updated ({}).",
                     parent.slug,
-                    parent.branch,
+                    parent.branch.as_deref().unwrap_or("—"),
                     reason.describe(parent)
                 )),
                 instruction: Some(format!(
                     "Run `git pull --ff-only origin {}` in the parent worktree, then re-run `ab verify`.",
-                    parent.branch
+                    parent.branch.as_deref().unwrap_or("—")
                 )),
                 lock,
             })
@@ -318,12 +324,13 @@ fn parent_sync(
             lock: None,
         });
     }
+    let change = run.board.single_change(&parent.id)?;
     let repo_root = run.env.repo_root.to_path_buf();
     let stop = run.ctx.stop.clone();
     let opts = BoundedGit::new(PARENT_FETCH_TIMEOUT).with_stop(stop.as_deref());
 
     // 1. Fetch (only touches `refs/remotes`, serialized by Git's ref locks).
-    match git::fetch_origin_branch(&repo_root, &parent.branch, opts) {
+    match git::fetch_origin_branch(&repo_root, &change.branch, opts) {
         FetchOutcome::Fetched => {}
         FetchOutcome::Stopped => return Ok(ParentSync::Stopped),
         FetchOutcome::MissingRemoteBranch => {
@@ -382,7 +389,7 @@ fn parent_sync(
 
     // 4. Under the lock: clean, and HEAD is an ancestor of the fetched tip. Every probe is
     //    bounded and stop-aware; a stop releases our lease (and lock) and leaves the step pending.
-    let wt = PathBuf::from(&parent.worktree_path);
+    let wt = PathBuf::from(&change.worktree_path);
     let local = BoundedGit::new(git::LOCAL_GIT_TIMEOUT).with_stop(stop.as_deref());
     let stopped = |run: &mut Run<'_, '_>, lock: WorktreeLock| {
         drop(lock);
@@ -394,7 +401,10 @@ fn parent_sync(
         &[
             "rev-parse",
             "--verify",
-            &format!("refs/remotes/origin/{}^{{commit}}", parent.branch),
+            &format!(
+                "refs/remotes/origin/{}^{{commit}}",
+                parent.branch.as_deref().unwrap_or("—")
+            ),
         ],
         local,
     ) {
@@ -642,7 +652,10 @@ pub(super) fn publish_parent_tx(
             ),
             None => format!(
                 "@lead:{} Child build `{child_slug}` merged into `{}` at `{sha_text}` ({}/{} child builds landed).",
-                parent.slug, parent.branch, landing.landed_children, landing.total_children
+                parent.slug,
+                parent.branch.as_deref().unwrap_or("—"),
+                landing.landed_children,
+                landing.total_children
             ),
         }];
         if let Some(i) = &plan.instruction {
@@ -739,7 +752,7 @@ fn finish_parent_tx(
     now: &str,
 ) -> Result<Option<ParentResult>> {
     if let Some(err) = &result.error {
-        let child_target = parent.branch.as_str();
+        let child_target = parent.branch.as_deref().unwrap_or("—");
         posts.push(StepPost {
             channel: "merges".to_string(),
             author: "system".to_string(),
@@ -755,7 +768,7 @@ fn finish_parent_tx(
         return Ok(Some(result));
     }
     tx.execute(
-        "UPDATE build_finalizations SET parent_result = ?2 WHERE build_id = ?1",
+        "UPDATE build_finalizations SET parent_result = ?2 WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1)",
         rusqlite::params![build_id, serde_json::to_string(&result)?],
     )?;
     post_all_tx(tx, &parent.id, &posts, now)?;

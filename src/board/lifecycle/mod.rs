@@ -1388,6 +1388,16 @@ impl Board {
         if !supervisor_guard_tx(&tx, spec.supervisor_holder)? {
             return Ok(Err(LaunchRefusal::Fenced));
         }
+        if let Some(link) = &spec.specialist {
+            let invalid = tx
+                .prepare(
+                    "SELECT 1 FROM specialist_jobs j JOIN build_compat b ON j.build_id=b.id
+                 JOIN instances i ON j.instance_id=i.id
+                 WHERE j.id=? AND j.write_access AND i.home IS NOT b.worktree_path",
+                )?
+                .exists([link.job_id])?;
+            anyhow::ensure!(!invalid, "writer needs exactly one matching change");
+        }
         if let Some(hold) = hold_blocks_launch_tx(&tx, spec.actor, spec.build_id)? {
             return Ok(Err(LaunchRefusal::Held(hold)));
         }

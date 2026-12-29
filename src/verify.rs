@@ -30,8 +30,14 @@ fn build_verify_command(
         .arg(cmd)
         .current_dir(worktree_dir)
         .env("AB_BUILD", &build.slug)
-        .env("AB_BUILD_BRANCH", &build.branch)
-        .env("AB_TARGET_BRANCH", &build.target_branch);
+        .env(
+            "AB_BUILD_BRANCH",
+            build.branch.as_deref().context("missing branch")?,
+        )
+        .env(
+            "AB_TARGET_BRANCH",
+            build.target_branch.as_deref().context("missing target")?,
+        );
     Ok(command)
 }
 
@@ -46,6 +52,14 @@ pub fn run_verify(
     build: &Build,
     worktree_dir: &Path,
 ) -> Result<VerifyReceipt> {
+    let change = board.single_change(&build.id)?;
+    change.check_root(repo_root)?;
+    anyhow::ensure!(
+        worktree_dir == Path::new(&change.worktree_path)
+            && crate::board::changes::registered(worktree_dir)?.common_dir
+                == Path::new(&change.repository_id),
+        "wrong verification worktree"
+    );
     let commands = config.verify.resolved_commands();
     if commands.is_empty() {
         bail!("no verification commands configured in {primary_label} under [verify]");
@@ -77,7 +91,11 @@ pub fn run_verify(
     let mut all_passed = true;
 
     // ADR 017 §4.5: validate vendored skills when the build touches them.
-    let probe = git::diff_touches(worktree_dir, &build.target_branch, SKILLS_PATHSPEC);
+    let probe = git::diff_touches(
+        worktree_dir,
+        build.target_branch.as_deref().context("missing target")?,
+        SKILLS_PATHSPEC,
+    );
     let run_skills_check = match &probe {
         Ok(touches) => *touches,
         Err(_) => true,

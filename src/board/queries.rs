@@ -663,6 +663,7 @@ pub(crate) fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<Ticket> {
 
 pub(crate) fn row_to_build(row: &Row<'_>) -> rusqlite::Result<Build> {
     Ok(Build {
+        repository_id: row.get("repository_id")?,
         project_lead_instance_id: row.get("project_lead_instance_id")?,
         id: row.get("id")?,
         slug: row.get("slug")?,
@@ -717,6 +718,8 @@ fn row_to_receipt(row: &Row<'_>) -> rusqlite::Result<VerifyReceipt> {
     let clean: i64 = row.get("clean")?;
     let passed: i64 = row.get("passed")?;
     Ok(VerifyReceipt {
+        change_id: row.get("change_id")?,
+        repository_id: row.get("repository_id")?,
         id: row.get("id")?,
         build_id: row.get("build_id")?,
         commit_sha: row.get("commit_sha")?,
@@ -2364,6 +2367,72 @@ impl Board {
         reservation: Option<&super::coordination::Reservation>,
         ignore: bool,
     ) -> Result<Build> {
+        let path = std::path::Path::new(worktree_path);
+        let checkout = super::changes::registered(path).or_else(|_| -> Result<_> {
+            if let Some(id) = super::read_identity(self.conn())? {
+                anyhow::ensure!(id.checkouts.len() == 1, "ambiguous checkout");
+                return Ok(id.checkouts.into_values().next().unwrap());
+            }
+            // Detached Board fixtures can model a checkout without a Git directory.
+            let root = self
+                .path()
+                .parent()
+                .context("missing Board directory")?
+                .canonicalize()?;
+            Ok(crate::context::CheckoutBinding {
+                common_dir: root.join(".git"),
+                main_root: root,
+            })
+        })?;
+        self.create_coordinated(
+            super::BuildCoordination {
+                slug,
+                ticket_id,
+                lead_home: path,
+                turns_budget,
+                owner,
+                inherited,
+            },
+            &[super::NewChange {
+                name: "default",
+                checkout: &checkout,
+                worktree_path: path,
+                owns_worktree: true,
+                branch,
+                target_branch,
+                head_sha,
+                integration_change_id: None,
+            }],
+            true,
+            reservation,
+            ignore,
+        )
+    }
+
+    pub fn create_build_with_changes(
+        &mut self,
+        coord: super::BuildCoordination<'_>,
+        changes: &[super::NewChange<'_>],
+    ) -> Result<Build> {
+        self.create_coordinated(coord, changes, false, None, false)
+    }
+    fn create_coordinated(
+        &mut self,
+        coord: super::BuildCoordination<'_>,
+        changes: &[super::NewChange<'_>],
+        legacy: bool,
+        reservation: Option<&super::coordination::Reservation>,
+        ignore: bool,
+    ) -> Result<Build> {
+        let super::BuildCoordination {
+            slug,
+            ticket_id,
+            lead_home,
+            turns_budget,
+            owner,
+            inherited,
+        } = coord;
+        anyhow::ensure!(lead_home.is_absolute(), "absolute lead home required");
         let id = format!("bld_{}", &Uuid::new_v4().simple().to_string()[..12]);
         // ADR 028: a new build's channel is named by its slug.
         let ch_id = slug.to_string();
@@ -2410,14 +2479,18 @@ impl Board {
         if let Some(kind) = taken {
             anyhow::bail!("channel #{ch_id} already exists (kind {kind})");
         }
-        tx.execute(
-            "INSERT INTO builds (
-                id, slug, ticket_id, target_branch, branch, worktree_path,
-                status, stage, summary, head_sha, verify_status, turns_used,
-                turns_budget, created_at, updated_at,project_lead_instance_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', 'init', 'Build created', ?7, 'none', 0, ?8, ?9, ?9,?10)",
-            params![id, slug, ticket_id, target_branch, branch, worktree_path, head_sha, turns_budget, now,owner],
-        )?;
+        for c in changes {
+            super::changes::insert(&tx, &id, c, legacy)?;
+        }
+        tx.execute("INSERT INTO builds(id,slug,ticket_id,status,stage,summary,turns_budget,created_at,updated_at,project_lead_instance_id)
+          VALUES(?1,?2,?3,'active','init','Build created',?4,?5,?5,?6)",params![id,slug,ticket_id,turns_budget,now,owner])?;
+        anyhow::ensure!(
+            tx.execute(
+                "UPDATE instances SET home=? WHERE build_id=? AND kind='lead' AND home=''",
+                params![lead_home.to_str(), id]
+            )? == 1,
+            "missing lead instance"
+        );
         let prior: Option<String> = tx
             .query_row(
                 "SELECT channel_id FROM ticket_channels WHERE ticket_id=?",
@@ -2479,7 +2552,7 @@ impl Board {
     pub fn get_build_by_slug(&self, slug: &str) -> Result<Option<Build>> {
         self.conn()
             .query_row(
-                "SELECT * FROM builds WHERE slug = ?1 OR id = ?1",
+                "SELECT * FROM build_compat WHERE slug = ?1 OR id = ?1",
                 params![slug],
                 row_to_build,
             )
@@ -2489,9 +2562,9 @@ impl Board {
 
     pub fn list_builds(&self, include_finished: bool) -> Result<Vec<Build>> {
         let sql = if include_finished {
-            "SELECT * FROM builds ORDER BY updated_at DESC"
+            "SELECT * FROM build_compat ORDER BY updated_at DESC"
         } else {
-            "SELECT * FROM builds WHERE status NOT IN ('merged', 'aborted') ORDER BY updated_at DESC"
+            "SELECT * FROM build_compat WHERE status NOT IN ('merged', 'aborted') ORDER BY updated_at DESC"
         };
         let mut stmt = self.conn().prepare(sql)?;
         let rows = stmt.query_map([], row_to_build)?;
@@ -2511,19 +2584,50 @@ impl Board {
         blocked_reason: Option<Option<&str>>,
         head_sha: Option<&str>,
     ) -> Result<Build> {
-        let existing = self
-            .get_build_by_slug(slug)?
+        let tx = self.write_tx()?;
+        Self::update_fields_tx(&tx, slug, status, stage, summary, blocked_reason, head_sha)?;
+        let build = tx.query_row(
+            "SELECT * FROM build_compat WHERE slug=?1 OR id=?1",
+            [slug],
+            row_to_build,
+        )?;
+        tx.commit()?;
+        Ok(build)
+    }
+
+    pub(crate) fn update_fields_tx(
+        tx: &Transaction<'_>,
+        slug: &str,
+        status: Option<&str>,
+        stage: Option<&str>,
+        summary: Option<&str>,
+        blocked_reason: Option<Option<&str>>,
+        head_sha: Option<&str>,
+    ) -> Result<()> {
+        let existing = tx
+            .query_row(
+                "SELECT * FROM build_compat WHERE slug=?1 OR id=?1",
+                [slug],
+                row_to_build,
+            )
             .with_context(|| format!("build not found: {slug}"))?;
+        if let Some(sha) = head_sha {
+            let c = super::require_single_change_tx(tx, &existing.id)?;
+            tx.execute(
+                "UPDATE changes SET head_sha=? WHERE id=?",
+                params![sha, c.id],
+            )?;
+        }
         let now = now_rfc3339();
         let next_blocked: Option<String> = match blocked_reason {
             Some(opt) => opt.map(|s| s.to_string()),
             None => existing.blocked_reason.clone(),
         };
-        let tx = self.write_tx()?;
+
         tx.execute(
             "UPDATE builds
              SET status = ?2, stage = ?3, summary = ?4, blocked_reason = ?5,
-                 head_sha = COALESCE(?6, head_sha), updated_at = ?7
+                 updated_at = ?6
              WHERE id = ?1",
             params![
                 existing.id,
@@ -2531,13 +2635,10 @@ impl Board {
                 stage.unwrap_or(&existing.stage),
                 summary.unwrap_or(&existing.summary),
                 next_blocked,
-                head_sha,
                 now
             ],
         )?;
-        tx.commit()?;
-        self.get_build_by_slug(&existing.slug)?
-            .context("build missing after update")
+        Ok(())
     }
 
     pub fn add_build_budget(&mut self, slug: &str, add_turns: i64) -> Result<Build> {
@@ -2686,7 +2787,7 @@ impl Board {
 
         let existing = tx
             .query_row(
-                "SELECT * FROM builds WHERE slug = ?1 OR id = ?1",
+                "SELECT * FROM build_compat WHERE slug = ?1 OR id = ?1",
                 params![slug_or_id],
                 row_to_build,
             )
@@ -2711,6 +2812,13 @@ impl Board {
             Some(r) => format!("cancelled: build aborted by {actor}: {r}"),
             None => format!("cancelled: build aborted by {actor}"),
         };
+        anyhow::ensure!(
+            tx.execute(
+                "UPDATE changes SET landing_state='aborted' WHERE build_id=?",
+                [&existing.id]
+            )? <= 1,
+            "cannot abort a multi-change build"
+        );
         let drained =
             Self::drain_build_work_tx(&tx, &existing.id, &existing.slug, &job_summary, &now)?;
         let (cancelled_jobs, cancelled_wakes, cancelled_timers) =
@@ -2772,19 +2880,15 @@ impl Board {
         branch: &str,
         exclude_build_id: Option<&str>,
     ) -> Result<Option<Build>> {
-        self.conn()
-            .query_row(
-                "SELECT * FROM builds
-                 WHERE branch = ?1
-                   AND status NOT IN ('merged', 'aborted')
-                   AND (?2 IS NULL OR id != ?2)
-                 ORDER BY created_at DESC
-                 LIMIT 1",
-                params![branch, exclude_build_id],
-                row_to_build,
-            )
-            .optional()
-            .map_err(Into::into)
+        let mut stmt=self.conn().prepare("SELECT c.build_id FROM changes c JOIN builds b ON b.id=c.build_id WHERE branch=?1 AND status NOT IN ('merged','aborted') AND (?2 IS NULL OR (b.id!=?2 AND repository_id=(SELECT repository_id FROM build_compat WHERE id=?2)))")?;
+        let mut rows =
+            stmt.query_map(params![branch, exclude_build_id], |r| r.get::<_, String>(0))?;
+        let Some(id) = rows.next().transpose()? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(rows.next().is_none(), "ambiguous branch {branch}");
+        self.single_change(&id)?;
+        self.get_build_by_slug(&id)
     }
 
     pub fn list_active_children_for_branch(
@@ -2793,8 +2897,8 @@ impl Board {
         exclude_build_id: &str,
     ) -> Result<Vec<Build>> {
         let mut stmt = self.conn().prepare(
-            "SELECT * FROM builds
-             WHERE target_branch = ?1
+            "SELECT * FROM build_compat
+             WHERE id IN (SELECT build_id FROM changes WHERE target_branch=?1 AND repository_id=(SELECT repository_id FROM build_compat WHERE id=?2))
                AND id != ?2
                AND status NOT IN ('merged', 'aborted')
              ORDER BY slug ASC",
@@ -2836,57 +2940,32 @@ impl Board {
     ) -> Result<IntegrationLandingUpdate> {
         let parent = tx
             .query_row(
-                "SELECT * FROM builds WHERE id = ?1",
+                "SELECT * FROM build_compat WHERE id = ?1",
                 params![parent_build_id],
                 row_to_build,
             )
             .optional()?
             .with_context(|| format!("parent build not found: {parent_build_id}"))?;
 
-        let previous_verify_status = parent.verify_status.clone();
-        let verify_invalidated = parent.verify_status != "none"
-            && new_head.is_none_or(|h| parent.verify_sha.as_deref() != Some(h));
-        let head_changed = new_head.is_none_or(|h| parent.head_sha.as_deref() != Some(h));
-        let next_status =
-            if parent.status == "ready_to_merge" && (verify_invalidated || head_changed) {
-                "active"
-            } else {
-                parent.status.as_str()
-            };
-
-        if verify_invalidated {
-            tx.execute(
-                "UPDATE builds
-                 SET head_sha = COALESCE(?2, head_sha),
-                     verify_status = 'none',
-                     verify_sha = NULL,
-                     verify_receipt_id = NULL,
-                     status = ?3,
-                     updated_at = ?4
-                 WHERE id = ?1",
-                params![parent.id, new_head, next_status, now],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE builds
-                 SET head_sha = COALESCE(?2, head_sha),
-                     status = ?3,
-                     updated_at = ?4
-                 WHERE id = ?1",
-                params![parent.id, new_head, next_status, now],
-            )?;
-        }
-
+        let change = super::require_single_change_tx(tx, &parent.id)?;
+        let previous_verify_status = change.verify_status;
+        let verify_invalidated = previous_verify_status != "none"
+            && new_head.is_none_or(|h| change.verify_sha.as_deref() != Some(h));
+        let head_changed = new_head.is_none_or(|h| change.head_sha.as_deref() != Some(h));
+        tx.execute("UPDATE changes SET head_sha=coalesce(?2,head_sha),verify_status=CASE WHEN ?3 THEN 'none' ELSE verify_status END,
+        verify_sha=CASE WHEN ?3 THEN NULL ELSE verify_sha END,verify_receipt_id=CASE WHEN ?3 THEN NULL ELSE verify_receipt_id END WHERE id=?1",params![change.id,new_head,verify_invalidated])?;
+        tx.execute("UPDATE builds SET status=CASE WHEN status='ready_to_merge' AND ? THEN 'active' ELSE status END,updated_at=? WHERE id=?",params![head_changed||verify_invalidated,now,parent.id])?;
         let mut stmt = tx.prepare(
-            "SELECT slug, status FROM builds
-             WHERE target_branch = ?1
+            "SELECT slug, status FROM build_compat
+             WHERE target_branch = ?1 AND repository_id=?3
                AND id != ?2
                AND status != 'aborted'
              ORDER BY slug ASC",
         )?;
-        let child_rows = stmt.query_map(params![parent.branch, parent.id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
+        let child_rows = stmt.query_map(
+            params![parent.branch, parent.id, change.repository_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
 
         let mut total_children = 0usize;
         let mut landed_children = 0usize;
@@ -2904,7 +2983,7 @@ impl Board {
 
         let updated_parent = tx
             .query_row(
-                "SELECT * FROM builds WHERE id = ?1",
+                "SELECT * FROM build_compat WHERE id = ?1",
                 params![parent.id],
                 row_to_build,
             )
@@ -3973,26 +4052,13 @@ impl Board {
         };
 
         let tx = self.write_tx()?;
+        let c = super::require_single_change_tx(&tx, build_id)?;
+        tx.execute("INSERT INTO verify_receipts(id,build_id,change_id,repository_id,commit_sha,tree_sha,clean,passed,commands_json,log_path,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![receipt_id,build_id,c.id,c.repository_id,commit_sha,tree_sha,clean,passed,commands_json,log_path,now])?;
+        tx.execute("UPDATE changes SET head_sha=?2,verify_receipt_id=?3,verify_sha=?2,verify_status=?4 WHERE id=?1",params![c.id,commit_sha,receipt_id,verify_status])?;
         tx.execute(
-            "INSERT INTO verify_receipts (id, build_id, commit_sha, tree_sha, clean, passed, commands_json, log_path, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                receipt_id,
-                build_id,
-                commit_sha,
-                tree_sha,
-                if clean { 1 } else { 0 },
-                if passed { 1 } else { 0 },
-                commands_json,
-                log_path,
-                now
-            ],
-        )?;
-        tx.execute(
-            "UPDATE builds
-             SET head_sha = ?2, verify_receipt_id = ?3, verify_sha = ?2, verify_status = ?4, updated_at = ?5
-             WHERE id = ?1",
-            params![build_id, commit_sha, receipt_id, verify_status, now],
+            "UPDATE builds SET updated_at=? WHERE id=?",
+            params![now, build_id],
         )?;
         tx.commit()?;
         self.get_receipt(receipt_id)?
@@ -4036,12 +4102,13 @@ impl Board {
         commit_sha: &str,
         tree_sha: &str,
     ) -> Result<Option<VerifyReceipt>> {
+        let c = self.single_change(build_id)?;
         self.conn()
             .query_row(
                 "SELECT * FROM verify_receipts
-                 WHERE build_id = ?1 AND commit_sha = ?2 AND tree_sha = ?3 AND clean = 1 AND passed = 1
+                 WHERE build_id = ?1 AND change_id=?4 AND repository_id=?5 AND commit_sha = ?2 AND tree_sha = ?3 AND clean = 1 AND passed = 1
                  ORDER BY created_at DESC LIMIT 1",
-                params![build_id, commit_sha, tree_sha],
+                params![build_id, commit_sha, tree_sha,c.id,c.repository_id],
                 row_to_receipt,
             )
             .optional()
@@ -4736,39 +4803,22 @@ impl Board {
         )?;
 
         let mut builds_h = Fnv1a128::new();
-        {
-            let mut stmt = self.conn().prepare(
-                "SELECT id, slug, ticket_id, target_branch, branch, worktree_path,
-                        status, stage, summary, head_sha, verify_receipt_id, verify_sha,
-                        verify_status, blocked_reason, turns_used, turns_budget,
-                        merge_approved_by, merge_approved_sha, merge_approved_at,
-                        created_at, updated_at
-                 FROM builds
-                 ORDER BY id ASC",
-            )?;
+        for sql in [
+            "SELECT * FROM builds ORDER BY id",
+            "SELECT * FROM changes ORDER BY id",
+        ] {
+            let mut stmt = self.conn().prepare(sql)?;
+            let columns = stmt.column_count();
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                builds_h.hash_str(&row.get::<_, String>(0)?);
-                builds_h.hash_str(&row.get::<_, String>(1)?);
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(2)?.as_deref());
-                builds_h.hash_str(&row.get::<_, String>(3)?);
-                builds_h.hash_str(&row.get::<_, String>(4)?);
-                builds_h.hash_str(&row.get::<_, String>(5)?);
-                builds_h.hash_str(&row.get::<_, String>(6)?);
-                builds_h.hash_str(&row.get::<_, String>(7)?);
-                builds_h.hash_str(&row.get::<_, String>(8)?);
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(9)?.as_deref());
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(10)?.as_deref());
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(11)?.as_deref());
-                builds_h.hash_str(&row.get::<_, String>(12)?);
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(13)?.as_deref());
-                builds_h.hash_i64(row.get(14)?);
-                builds_h.hash_i64(row.get(15)?);
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(16)?.as_deref());
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(17)?.as_deref());
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(18)?.as_deref());
-                builds_h.hash_str(&row.get::<_, String>(19)?);
-                builds_h.hash_str(&row.get::<_, String>(20)?);
+                for i in 0..columns {
+                    use rusqlite::types::ValueRef;
+                    match row.get_ref(i)? {
+                        ValueRef::Integer(n) => builds_h.hash_i64(n),
+                        ValueRef::Null => builds_h.hash_opt_str(None),
+                        v => builds_h.hash_opt_str(Some(v.as_str()?)),
+                    }
+                }
             }
         }
 
@@ -6825,7 +6875,7 @@ Unquoted prose @lead:recovered\r\n";
         board
             .conn()
             .execute(
-                "UPDATE builds SET head_sha = 'sha2', updated_at = ?1 WHERE id = ?2",
+                "UPDATE changes SET head_sha = 'sha2' WHERE build_id = (SELECT id FROM builds WHERE updated_at=?1 AND id=?2)",
                 params![fixed_ts, build.id],
             )
             .unwrap();
@@ -6836,7 +6886,7 @@ Unquoted prose @lead:recovered\r\n";
         board
             .conn()
             .execute(
-                "UPDATE builds SET merge_approved_by = 'director', updated_at = ?1 WHERE id = ?2",
+                "UPDATE changes SET merge_approved_by = 'director' WHERE build_id = (SELECT id FROM builds WHERE updated_at=?1 AND id=?2)",
                 params![fixed_ts, build.id],
             )
             .unwrap();
@@ -6997,7 +7047,7 @@ Unquoted prose @lead:recovered\r\n";
             .record_integration_child_merged(&parent.id, "sha_p0")
             .unwrap();
         assert!(!noop_update.verify_invalidated);
-        assert_eq!(noop_update.parent.verify_status, "passed");
+        assert_eq!(noop_update.parent.verify_status.as_deref(), Some("passed"));
         assert_eq!(noop_update.parent.status, "ready_to_merge");
 
         // Mark child-a merged and advance parent HEAD -> invalidates passed receipt, resets ready_to_merge -> active,
@@ -7011,7 +7061,7 @@ Unquoted prose @lead:recovered\r\n";
         assert!(landing1.verify_invalidated);
         assert_eq!(landing1.previous_verify_status, "passed");
         assert_eq!(landing1.parent.head_sha.as_deref(), Some("sha_p1"));
-        assert_eq!(landing1.parent.verify_status, "none");
+        assert_eq!(landing1.parent.verify_status.as_deref(), Some("none"));
         assert_eq!(landing1.parent.verify_sha, None);
         assert_eq!(landing1.parent.verify_receipt_id, None);
         assert_eq!(landing1.parent.status, "active");
@@ -7040,7 +7090,7 @@ Unquoted prose @lead:recovered\r\n";
             .unwrap();
         assert!(landing2.verify_invalidated);
         assert_eq!(landing2.previous_verify_status, "failed");
-        assert_eq!(landing2.parent.verify_status, "none");
+        assert_eq!(landing2.parent.verify_status.as_deref(), Some("none"));
         assert_eq!(landing2.parent.verify_sha, None);
         assert_eq!(landing2.landed_children, 2);
         assert_eq!(landing2.total_children, 2);
@@ -7253,7 +7303,8 @@ Unquoted prose @lead:recovered\r\n";
         let db = dir.path().join("board.db");
         seed_legacy_pre_t23_db(&db);
 
-        let mut board = Board::open_and_init(&db).expect("migrate legacy db");
+        let mut board = Board::open_with_checkouts(&db, false, &[crate::board::changes::fixture()])
+            .expect("migrate legacy db");
 
         // PRAGMA foreign_keys must be restored to ON after migration.
         let fk_on: i64 = board
@@ -7306,7 +7357,8 @@ Unquoted prose @lead:recovered\r\n";
 
         // Repeated opens are idempotent.
         drop(board);
-        let board2 = Board::open_and_init(&db).expect("idempotent reopen");
+        let board2 = Board::open_with_checkouts(&db, false, &[crate::board::changes::fixture()])
+            .expect("idempotent reopen");
         assert_eq!(board2.list_tickets(None).unwrap().len(), 3);
     }
 
@@ -7317,8 +7369,12 @@ Unquoted prose @lead:recovered\r\n";
         let legacy_db = dir.path().join("legacy.db");
         seed_legacy_pre_t23_db(&legacy_db);
 
-        let fresh = Board::open_and_init(&fresh_db).unwrap();
-        let migrated = Board::open_and_init(&legacy_db).unwrap();
+        let fresh =
+            Board::open_with_checkouts(&fresh_db, false, &[crate::board::changes::fixture()])
+                .unwrap();
+        let migrated =
+            Board::open_with_checkouts(&legacy_db, false, &[crate::board::changes::fixture()])
+                .unwrap();
 
         let table_info = |b: &Board| -> Vec<(String, String, i64, Option<String>, i64)> {
             let mut stmt = b.conn().prepare("PRAGMA table_info(tickets)").unwrap();
@@ -7417,7 +7473,12 @@ Unquoted prose @lead:recovered\r\n";
             let b = Arc::clone(&barrier);
             handles.push(thread::spawn(move || {
                 b.wait();
-                let board = Board::open_and_init(&db_path).expect("concurrent open_and_init");
+                let board = Board::open_with_checkouts(
+                    &db_path,
+                    false,
+                    &[crate::board::changes::fixture()],
+                )
+                .expect("concurrent open_and_init");
                 assert_eq!(board.list_tickets(None).unwrap().len(), 2);
                 assert!(board.get_build_by_slug("legacy-build").unwrap().is_some());
             }));

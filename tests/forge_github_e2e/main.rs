@@ -157,7 +157,14 @@ fn build(root: &Path, slug: &str) -> autobuild::board::Build {
 }
 
 fn commit_and_verify(d: &Service, slug: &str) -> String {
-    let wt = PathBuf::from(&d.build_show(Some(slug)).unwrap().build.worktree_path);
+    let wt = PathBuf::from(
+        d.build_show(Some(slug))
+            .unwrap()
+            .build
+            .worktree_path
+            .as_deref()
+            .unwrap(),
+    );
     fs::write(wt.join(format!("{slug}.txt")), "feature change\n").unwrap();
     run_git(&wt, &["add", "."]);
     run_git(&wt, &["commit", "-m", "implement feature"]);
@@ -205,7 +212,7 @@ fn scalar(root: &Path, sql: &str, param: &str) -> i64 {
 fn seen_rows(root: &Path, build_id: &str) -> i64 {
     scalar(
         root,
-        "SELECT COUNT(*) FROM forge_events_seen WHERE build_id = ?1",
+        "SELECT COUNT(*) FROM forge_events_seen f JOIN changes c ON c.id=f.change_id WHERE build_id = ?1",
         build_id,
     )
 }
@@ -607,7 +614,7 @@ fn pr_lifecycle_discovery_etag_ci_reviews_and_director_merge() {
     assert_eq!(count_msgs(&root, "feat", "Please rename foo"), 1);
 
     let main_before = run_git(&root, &["rev-parse", "main"]);
-    let wt = PathBuf::from(build(&root, "feat").worktree_path);
+    let wt = PathBuf::from(build(&root, "feat").worktree_path.as_deref().unwrap());
     let puts = |m: &MockGitHub| {
         m.log()
             .into_iter()
@@ -742,7 +749,7 @@ fn external_merge_auto_finalizes_without_director_turn() {
         "{prompt}"
     );
 
-    let wt = PathBuf::from(build(&root, "feat").worktree_path);
+    let wt = PathBuf::from(build(&root, "feat").worktree_path.as_deref().unwrap());
     h.mock.merge_externally(1, "alice");
     assert!(
         wait_until(WAIT, || journal_complete(&root, "feat")),
@@ -925,7 +932,7 @@ fn queued_auto_merge_via_graphql_finalizes_on_land() {
     let b = build(&root, "feat");
     assert_ne!(b.status, "merged");
     assert_eq!(b.stage, "merging");
-    assert!(Path::new(&b.worktree_path).exists());
+    assert!(Path::new(b.worktree_path.as_deref().unwrap()).exists());
 
     h.mock.merge_externally(1, "github-merge-queue");
     assert!(

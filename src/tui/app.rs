@@ -1134,7 +1134,11 @@ impl App {
     /// non-aborted child build).
     pub fn is_integration_branch(&self, build: &Build) -> bool {
         self.builds.iter().any(|other| {
-            other.id != build.id && other.target_branch == build.branch && other.status != "aborted"
+            build.branch.is_some()
+                && other.repository_id == build.repository_id
+                && other.id != build.id
+                && other.target_branch == build.branch
+                && other.status != "aborted"
         })
     }
 
@@ -1143,32 +1147,31 @@ impl App {
     pub fn visible_build_rows(&self) -> Vec<BuildTreeRow<'_>> {
         let visible = self.visible_builds();
         let visible_ids: HashSet<&str> = visible.iter().map(|b| b.id.as_str()).collect();
-        let branch_to_visible_parent: HashMap<&str, &str> = visible
-            .iter()
-            .map(|b| (b.branch.as_str(), b.id.as_str()))
-            .collect();
-
         let mut all_children_by_branch: HashMap<&str, Vec<&Build>> = HashMap::new();
-        for b in &self.builds {
-            all_children_by_branch
-                .entry(b.target_branch.as_str())
-                .or_default()
-                .push(b);
-        }
-
         let mut visible_children: HashMap<&str, Vec<&Build>> = HashMap::new();
-        let mut roots: Vec<&Build> = Vec::new();
-        for b in &visible {
-            if let Some(&parent_id) = branch_to_visible_parent.get(b.target_branch.as_str())
-                && parent_id != b.id
+        let mut roots = Vec::new();
+        for b in &self.builds {
+            let mut parents = visible.iter().filter(|p| {
+                p.id != b.id
+                    && p.repository_id == b.repository_id
+                    && p.branch.is_some()
+                    && p.branch == b.target_branch
+            });
+            if let Some(parent) = parents.next()
+                && parents.next().is_none()
             {
-                visible_children.entry(parent_id).or_default().push(b);
-            } else {
+                all_children_by_branch
+                    .entry(&parent.id)
+                    .or_default()
+                    .push(b);
+                if visible_ids.contains(b.id.as_str()) {
+                    visible_children.entry(&parent.id).or_default().push(b);
+                }
+            } else if visible_ids.contains(b.id.as_str()) {
                 roots.push(b);
             }
         }
-
-        roots.sort_by_key(|b| !all_children_by_branch.contains_key(b.branch.as_str()));
+        roots.sort_by_key(|b| !all_children_by_branch.contains_key(b.id.as_str()));
 
         let mut rows = Vec::with_capacity(visible.len());
         let mut visited: HashSet<&str> = HashSet::new();
@@ -1189,7 +1192,7 @@ impl App {
                 return;
             }
             let all_kids = all_children_by_branch
-                .get(node.branch.as_str())
+                .get(node.id.as_str())
                 .map(|v| {
                     v.iter()
                         .copied()
@@ -3847,20 +3850,21 @@ mod tests {
     #[test]
     fn visible_build_rows_excludes_aborted_children_from_total_children() {
         let make_build = |id: &str, slug: &str, target: &str, branch: &str, status: &str| Build {
+            repository_id: None,
             project_lead_instance_id: "director".into(),
             id: id.to_string(),
             slug: slug.to_string(),
             ticket_id: None,
-            target_branch: target.to_string(),
-            branch: branch.to_string(),
-            worktree_path: format!("/tmp/{slug}"),
+            target_branch: Some(target.to_string()),
+            branch: Some(branch.to_string()),
+            worktree_path: Some(format!("/tmp/{slug}")),
             status: status.to_string(),
             stage: "coding".to_string(),
             summary: String::new(),
             head_sha: None,
             verify_receipt_id: None,
             verify_sha: None,
-            verify_status: "none".to_string(),
+            verify_status: Some("none".to_string()),
             blocked_reason: None,
             turns_used: 0,
             turns_budget: 25,
@@ -3891,20 +3895,21 @@ mod tests {
 
     fn make_test_build(slug: &str, status: &str) -> Build {
         Build {
+            repository_id: None,
             project_lead_instance_id: "director".into(),
             id: format!("bld_{slug}"),
             slug: slug.to_string(),
             ticket_id: None,
-            target_branch: "main-v2".to_string(),
-            branch: format!("ab/{slug}"),
-            worktree_path: format!("/tmp/{slug}"),
+            target_branch: Some("main-v2".to_string()),
+            branch: Some(format!("ab/{slug}")),
+            worktree_path: Some(format!("/tmp/{slug}")),
             status: status.to_string(),
             stage: "coding".to_string(),
             summary: String::new(),
             head_sha: None,
             verify_receipt_id: None,
             verify_sha: None,
-            verify_status: "none".to_string(),
+            verify_status: Some("none".to_string()),
             blocked_reason: None,
             turns_used: 0,
             turns_budget: 25,
@@ -4789,6 +4794,8 @@ mod tests {
         app.loaded_channel_reply_state = ChannelReplyState::Replying;
         app.loaded_channel_receipt = Some(LoadedVerifyReceipt {
             receipt: crate::board::VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_1".to_string(),
                 build_id: "bld_alpha".to_string(),
                 commit_sha: "1111111".to_string(),
@@ -4849,6 +4856,8 @@ mod tests {
     fn test_receipt() -> LoadedVerifyReceipt {
         LoadedVerifyReceipt {
             receipt: crate::board::VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_1".to_string(),
                 build_id: "bld_a".to_string(),
                 commit_sha: "1111111".to_string(),

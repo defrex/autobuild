@@ -17,10 +17,10 @@ use super::{Board, PostOptions};
 /// Names of the event-journal triggers. `Board::migrate` drops them first and recreates them
 /// last, so no table rebuild in between runs under a trigger that references the rebuilt table.
 pub(crate) const EVENT_TRIGGER_NAMES: &[&str] = &[
-    "trg_board_events_messages_v2",
-    "trg_board_events_builds_insert_v2",
-    "trg_board_events_builds_update_v2",
-    "trg_board_events_briefing_v2",
+    "trg_board_events_messages_v3",
+    "trg_board_events_builds_insert_v3",
+    "trg_board_events_builds_update_v3",
+    "trg_board_events_briefing_v3",
 ];
 
 /// Index on `board_events(created_at)` (retention).
@@ -55,7 +55,15 @@ pub(crate) fn event_log_sql() -> String {
     let ts = EVENT_TS_SQL;
     let cap = MESSAGE_BODY_CAP;
     let b_msg = build_ref_sql("b");
-    let b_new = build_ref_sql("NEW");
+    let b_new = build_ref_sql("NEW")
+        .replace(
+            "NEW.branch",
+            "(SELECT branch FROM build_compat WHERE id=NEW.id)",
+        )
+        .replace(
+            "NEW.target_branch",
+            "(SELECT target_branch FROM build_compat WHERE id=NEW.id)",
+        );
     format!(
         "CREATE TABLE IF NOT EXISTS board_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -80,7 +88,7 @@ CREATE TABLE IF NOT EXISTS hook_cursors (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS {EVENT_CREATED_INDEX} ON board_events(created_at);
-CREATE TRIGGER IF NOT EXISTS trg_board_events_messages_v2 AFTER INSERT ON messages
+CREATE TRIGGER IF NOT EXISTS trg_board_events_messages_v3 AFTER INSERT ON messages
 BEGIN
     INSERT INTO board_events (source, build_id, payload_json, created_at)
     SELECT 'message', b.id, json_object(
@@ -93,10 +101,10 @@ BEGIN
         'body', substr(NEW.body, 1, {cap}),
         'body_truncated', json(CASE WHEN length(NEW.body) > {cap} THEN 'true' ELSE 'false' END),
         {b_msg}), {ts}
-    FROM (SELECT 1) LEFT JOIN builds b
+    FROM (SELECT 1) LEFT JOIN build_compat b
         ON b.id = (SELECT c.build_id FROM channels c WHERE c.id = NEW.channel_id);
 END;
-CREATE TRIGGER IF NOT EXISTS trg_board_events_builds_insert_v2 AFTER INSERT ON builds
+CREATE TRIGGER IF NOT EXISTS trg_board_events_builds_insert_v3 AFTER INSERT ON builds
 BEGIN
     INSERT INTO board_events (source, build_id, payload_json, created_at)
     VALUES ('build_insert', NEW.id, json_object(
@@ -106,7 +114,7 @@ BEGIN
         'summary', NEW.summary,
         'blocked_reason', NEW.blocked_reason), {ts});
 END;
-CREATE TRIGGER IF NOT EXISTS trg_board_events_builds_update_v2 AFTER UPDATE OF status, stage ON builds
+CREATE TRIGGER IF NOT EXISTS trg_board_events_builds_update_v3 AFTER UPDATE OF status, stage ON builds
 BEGIN
     INSERT INTO board_events (source, build_id, payload_json, created_at)
     SELECT 'build_stage', NEW.id, json_object(
@@ -128,7 +136,7 @@ BEGIN
         'blocked_reason', NEW.blocked_reason), {ts}
     WHERE OLD.status IS NOT NEW.status;
 END;
-CREATE TRIGGER IF NOT EXISTS trg_board_events_briefing_v2 AFTER UPDATE OF pinned_summary ON channels
+CREATE TRIGGER IF NOT EXISTS trg_board_events_briefing_v3 AFTER UPDATE OF pinned_summary ON channels
 WHEN (NEW.id = 'general' OR NEW.kind='custom') AND OLD.pinned_summary IS NOT NEW.pinned_summary
 BEGIN
     INSERT INTO board_events (source, build_id, payload_json, created_at)

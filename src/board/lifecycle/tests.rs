@@ -76,7 +76,8 @@ fn migrates_legacy_db_preserving_rows_and_adding_lineage() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("board.db");
     legacy_db(&db);
-    let board = Board::open_and_init(&db).unwrap();
+    let board =
+        Board::open_with_checkouts(&db, false, &[crate::board::changes::fixture()]).unwrap();
     let jobs = board.list_specialist_jobs(None, None).unwrap();
     assert_eq!(jobs.len(), 5, "every legacy row survives");
     assert!(jobs.iter().all(|j| j.retry_of_job_id.is_none()
@@ -190,7 +191,8 @@ fn migration_is_idempotent_and_keeps_self_linked_rows() {
     let path = dir.path().join("board.db");
     drop(board);
     for _ in 0..2 {
-        let reopened = Board::open_and_init(&path).unwrap();
+        let reopened =
+            Board::open_with_checkouts(&path, false, &[crate::board::changes::fixture()]).unwrap();
         let again = reopened.get_specialist_job(&j2.id).unwrap().unwrap();
         assert_eq!(again.retry_of_job_id.as_deref(), Some(j1.id.as_str()));
         assert_eq!(again.resume_of_job_id.as_deref(), Some(j1.id.as_str()));
@@ -218,7 +220,8 @@ fn migration_is_idempotent_and_keeps_self_linked_rows() {
     assert_eq!(parent.spawn_override, None);
     drop(b2);
     // And after a reopen through the migrating path.
-    let reopened = Board::open_and_init(&path).unwrap();
+    let reopened =
+        Board::open_with_checkouts(&path, false, &[crate::board::changes::fixture()]).unwrap();
     let again = reopened.get_specialist_job(&j2.id).unwrap().unwrap();
     assert_eq!(again.spawn_override.as_ref(), Some(&request));
     assert_eq!(again.retry_of_job_id.as_deref(), Some(j1.id.as_str()));
@@ -240,7 +243,8 @@ fn migration_failure_rolls_back_and_restores_foreign_keys() {
         )
         .unwrap();
     }
-    let err = Board::open_and_init(&db).unwrap_err();
+    let err =
+        Board::open_with_checkouts(&db, false, &[crate::board::changes::fixture()]).unwrap_err();
     assert!(format!("{err:#}").contains("foreign_key_check"), "{err:#}");
     let board = Board::open(&db).unwrap();
     let fk_on: i64 = board
@@ -340,7 +344,8 @@ fn lineage_check_matrix_is_null_safe() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("board.db");
     legacy_db(&db);
-    let migrated = Board::open_and_init(&db).unwrap();
+    let migrated =
+        Board::open_with_checkouts(&db, false, &[crate::board::changes::fixture()]).unwrap();
     run(&migrated, "bld_legacy");
 }
 

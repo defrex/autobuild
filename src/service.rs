@@ -45,6 +45,7 @@ pub struct Service {
     turn_id: Option<String>,
     // Environment-derived entry points hold shared transfer gates through effects.
     _ownership: Option<crate::supervisor::ownership::Gates>,
+    checkouts: Vec<crate::context::CheckoutBinding>,
     identity: Option<crate::context::Identity>,
     managed_role: Option<String>,
     interactive_holder: Option<String>,
@@ -845,6 +846,7 @@ impl Service {
         let config = layout.load()?;
         Ok(Self {
             _ownership: Some(context.writer()?),
+            checkouts: context.identity.checkouts.values().cloned().collect(),
             identity: (!context.identity.id.is_empty()).then_some(context.identity),
             repo_root,
             config,
@@ -869,6 +871,7 @@ impl Service {
         let (repo_root, config) = ctx.current().tracker_config(name)?;
         Ok(Self {
             _ownership: None,
+            checkouts: ctx.identity.checkouts.values().cloned().collect(),
             identity: Some(ctx.identity.clone()),
             layout: Layout::new(repo_root.clone(), config::LayoutKind::Shared),
             repo_root,
@@ -899,6 +902,9 @@ impl Service {
             std::env::var_os("AB_REPO_ROOT").is_none_or(|root| Path::new(&root) == repo_root);
         Ok(Self {
             _ownership: None,
+            checkouts: crate::context::CheckoutBinding::new(&repo_root)
+                .into_iter()
+                .collect(),
             identity: None,
             repo_root,
             config,
@@ -1006,13 +1012,18 @@ impl Service {
         let mut board = match &self.identity {
             Some(identity) => {
                 let mut board = Board::open_bound(identity)?;
-                board.migrate()?;
+                board.migrate_context(
+                    self.config.roster.is_some(),
+                    &self.checkouts,
+                    identity.profile.is_some(),
+                )?;
                 board.seed_default_channels()?;
                 board
             }
-            None => Board::open_and_init_with_roster(
+            None => Board::open_with_checkouts(
                 &board_db_path(&self.repo_root),
                 self.config.roster.is_some(),
+                &self.checkouts,
             )?,
         };
         board.bind_tracker(
@@ -1964,9 +1975,10 @@ impl Service {
                 if let Err(err) = config.validate_as(self.layout.primary_label()) {
                     errors.push(format!("{err:#}"));
                 }
-                Board::open_and_init_with_roster(
+                Board::open_with_checkouts(
                     &board_db_path(&self.repo_root),
                     self.config.roster.is_some(),
+                    &self.checkouts,
                 )
             };
             if let Err(err) = board {
@@ -2948,19 +2960,25 @@ impl Service {
             }
         }
 
-        let build = match board.create_reserved_build(
-            &derived_slug,
-            Some(&ticket.id),
-            target,
-            &branch,
-            &wt_path.display().to_string(),
-            Some(&head_sha),
-            self.config.runtime.default_turns_budget,
-            Some(&owner.id),
-            inherited,
-            Some(&reservation),
-            opts.ignore_blockers,
-        ) {
+        let build = match crate::board::changes::registered(&wt_path).and_then(|binding| {
+            anyhow::ensure!(
+                binding.common_dir == git::common_dir(&self.repo_root)?,
+                "worktree repository mismatch"
+            );
+            board.create_reserved_build(
+                &derived_slug,
+                Some(&ticket.id),
+                target,
+                &branch,
+                &wt_path.display().to_string(),
+                Some(&head_sha),
+                self.config.runtime.default_turns_budget,
+                Some(&owner.id),
+                inherited,
+                Some(&reservation),
+                opts.ignore_blockers,
+            )
+        }) {
             Ok(b) => b,
             Err(err) => {
                 if external_client.is_some()
@@ -3158,7 +3176,27 @@ impl Service {
         } else if !self.legacy_specialist_grant("builds") {
             self.require_owner(&resolved, true)?;
         }
-        let mut current = existing.clone();
+        let change = if existing.worktree_path.is_some() {
+            Some(board.single_change(&existing.id)?)
+        } else {
+            None
+        };
+        if pr.is_some() {
+            change
+                .as_ref()
+                .context("PR update requires one change")?
+                .check_root(&self.repo_root)?;
+        }
+        let head = change
+            .as_ref()
+            .filter(|c| !pr_only && c.check_root(&self.repo_root).is_ok())
+            .and_then(|c| {
+                let p = Path::new(&c.worktree_path);
+                (git::common_dir(p).ok()?.to_str()? == c.repository_id)
+                    .then(|| git::head_sha(p).ok())
+                    .flatten()
+            });
+        let tx = board.write_tx()?;
         if let Some(pr) = pr {
             let update = match pr {
                 PrLinkArg::Clear => PrLinkUpdate::Clear,
@@ -3180,7 +3218,8 @@ impl Service {
                     PrLinkUpdate::Set { url, number }
                 }
             };
-            current = board.set_build_pr_for_writer(
+            Board::pr_tx(
+                &tx,
                 &existing.slug,
                 update,
                 write_specialist.as_ref().and(job.as_ref()).map(|j| {
@@ -3193,8 +3232,8 @@ impl Service {
             )?;
         }
         if !pr_only {
-            let head = git::head_sha(Path::new(&existing.worktree_path)).ok();
-            current = board.update_build_fields(
+            Board::update_fields_tx(
+                &tx,
                 &existing.slug,
                 status,
                 stage,
@@ -3203,6 +3242,12 @@ impl Service {
                 head.as_deref(),
             )?;
         }
+        let current = tx.query_row(
+            "SELECT * FROM build_compat WHERE id=?",
+            [existing.id],
+            crate::board::queries::row_to_build,
+        )?;
+        tx.commit()?;
         Ok(current)
     }
 
@@ -3401,7 +3446,15 @@ impl Service {
         self.require_owner(slug, false)?;
         let mut board = self.open_board()?;
         let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
-        let reset = if let Some(tid) = board.get_build_by_slug(slug)?.and_then(|b| b.ticket_id)
+        let before = board.get_build_by_slug(slug)?.context("unknown build")?;
+        let changes = board.list_changes(&before.id)?;
+        anyhow::ensure!(changes.len() <= 1, "cannot abort a multi-change build");
+        if let [c] = changes.as_slice()
+            && c.owns_worktree
+        {
+            c.check_root(&self.repo_root)?;
+        }
+        let reset = if let Some(tid) = before.ticket_id
             && board.get_ticket(&tid)?.is_some_and(|t| t.source != "local")
         {
             Some(board.reserve_reset(&tid)?)
@@ -3413,32 +3466,41 @@ impl Service {
         // DB teardown is committed; keep all post-commit Git cleanup and audit-post failures in
         // `warnings` with explicit context rather than returning an ambiguous generic error.
         let mut warnings = Vec::new();
-        let wt_path = PathBuf::from(&stats.build.worktree_path);
-        let wt_existed = wt_path.exists();
-        let worktree_removed = match git::remove_worktree(&self.repo_root, &wt_path) {
-            Ok(()) => wt_existed,
-            Err(err) => {
-                warnings.push(format!("worktree cleanup warning: {err}"));
-                false
-            }
-        };
-
-        let branch_deleted = match git::branch_exists(&self.repo_root, &stats.build.branch) {
-            Ok(true) => match git::delete_branch(&self.repo_root, &stats.build.branch) {
-                Ok(()) => true,
+        let (worktree_removed, branch_deleted) = if let [c] = changes.as_slice()
+            && c.owns_worktree
+            && c.safe_cleanup(&self.repo_root).unwrap_or(false)
+        {
+            let wt_path = PathBuf::from(&c.worktree_path);
+            let wt_existed = wt_path.exists();
+            let worktree_removed = match git::remove_worktree(&self.repo_root, &wt_path) {
+                Ok(()) => wt_existed,
                 Err(err) => {
-                    warnings.push(format!("branch cleanup warning: {err}"));
+                    warnings.push(format!("worktree cleanup warning: {err}"));
                     false
                 }
-            },
-            Ok(false) => false,
-            Err(err) => {
-                warnings.push(format!(
-                    "branch existence check warning for `{}`: {err}",
-                    stats.build.branch
-                ));
-                false
-            }
+            };
+
+            let branch_deleted = match git::branch_exists(&self.repo_root, &c.branch) {
+                Ok(true) => match git::delete_branch(&self.repo_root, &c.branch) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        warnings.push(format!("branch cleanup warning: {err}"));
+                        false
+                    }
+                },
+                Ok(false) => false,
+                Err(err) => {
+                    warnings.push(format!(
+                        "branch existence check warning for `{}`: {err}",
+                        c.branch
+                    ));
+                    false
+                }
+            };
+
+            (worktree_removed, branch_deleted)
+        } else {
+            (false, false)
         };
 
         let audit_body = match clean_reason {
@@ -4302,7 +4364,7 @@ impl Service {
             runner: runner.runner.clone(),
             model: runner.model.clone(),
             adapter_supports_resume: crate::runner::adapter_supports_resume(&runner),
-            workdir_exists: std::path::Path::new(&build.worktree_path).is_dir(),
+            workdir_exists: board.job_home(&prev.id)?.is_dir(),
             resume_interrupted: self.config.runtime.resume_interrupted,
             max_resume_chain: self.config.runtime.max_resume_chain,
         };
@@ -4626,7 +4688,7 @@ impl Service {
         let build = board
             .get_build_by_slug(&resolved)?
             .with_context(|| format!("build not found: {resolved}"))?;
-        let wt = PathBuf::from(&build.worktree_path);
+        let wt = PathBuf::from(&board.single_change(&build.id)?.worktree_path);
         if !wt.exists() {
             bail!("build worktree does not exist: {}", wt.display());
         }
@@ -4722,6 +4784,8 @@ impl Service {
         let build = board
             .get_build_by_slug(slug)?
             .with_context(|| format!("build not found: {slug}"))?;
+        let change = board.single_change(&build.id)?;
+        change.check_root(&self.repo_root)?;
         if build.status == "merged" {
             // A4: a retry of an approval whose finalization is still owed resumes it.
             if let Some(j) = board.get_build_finalization(&build.id)?
@@ -4745,7 +4809,7 @@ impl Service {
                     );
                 }
                 outcome.resumed = true;
-                let target = build.target_branch.clone();
+                let target = change.target_branch.clone();
                 let path = match j.source_kind() {
                     Some(crate::board::finalize::FinalizeSource::LocalMerge) => "local",
                     _ => "forge",
@@ -4766,7 +4830,8 @@ impl Service {
 
         // Preflight active-children guard runs before worktree/receipt checks so parents
         // with stale verify receipts still report the actionable active-children error first.
-        let active_children = board.list_active_children_for_branch(&build.branch, &build.id)?;
+        let active_children =
+            board.list_active_children_for_branch(change.branch.as_str(), &build.id)?;
         if !active_children.is_empty() && !allow_active_children {
             let listing = active_children
                 .iter()
@@ -4777,15 +4842,19 @@ impl Service {
                 "refusing to merge `{}`: {} active child build(s) still target `{}`: {}. Wait for them to merge or abort, or pass `--allow-active-children` to override.",
                 build.slug,
                 active_children.len(),
-                build.branch,
+                change.branch.as_str(),
                 listing
             );
         }
 
-        let wt = PathBuf::from(&build.worktree_path);
+        let wt = PathBuf::from(&change.worktree_path);
         if !wt.exists() {
             bail!("build worktree is missing: {}", wt.display());
         }
+        anyhow::ensure!(
+            crate::board::changes::registered(&wt)?.common_dir == Path::new(&change.repository_id),
+            "wrong merge worktree"
+        );
         if !git::is_clean(&wt)? {
             bail!(
                 "refusing to merge `{}`: build worktree has uncommitted changes",
@@ -4828,19 +4897,21 @@ impl Service {
         }
 
         let lease_holder = format!("merge:{}", build.slug);
-        let merge_lease = format!("merge:{}", build.target_branch);
+        let merge_lease = format!("merge:{}", change.target_branch.as_str());
         if !board.acquire_lease(&merge_lease, &lease_holder, 300)? {
             bail!("merge lock `{merge_lease}` is currently held by another merge in progress");
         }
 
-        let parent_build =
-            match board.get_active_build_by_branch(&build.target_branch, Some(&build.id)) {
-                Ok(parent) => parent,
-                Err(err) => {
-                    let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                    return Err(err);
-                }
-            };
+        let parent_build = match board
+            .single_change(&build.id)
+            .and_then(|_| board.bound_parent(&change))
+        {
+            Ok(parent) => parent,
+            Err(err) => {
+                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                return Err(err);
+            }
+        };
 
         let parent_write_lease = if let Some(parent) = &parent_build {
             let pw_lease = format!("worktree-write:{}", parent.slug);
@@ -4851,7 +4922,7 @@ impl Service {
                     bail!(
                         "cannot merge `{}` into `{}`: parent build `{}` worktree write lease (`{pw_lease}`) is currently held by another specialist or merge",
                         build.slug,
-                        build.target_branch,
+                        change.target_branch.as_str(),
                         parent.slug
                     );
                 }
@@ -4885,7 +4956,7 @@ impl Service {
                         bail!(
                             "cannot merge `{}` into `{}`: parent build `{}` worktree write lease (`{pw_lease}`) is currently held: its worktree lock is held by {}",
                             build.slug,
-                            build.target_branch,
+                            change.target_branch.as_str(),
                             parent.slug,
                             crate::worktree_lock::WorktreeLock::holder_description(
                                 &self.repo_root,
@@ -4915,8 +4986,8 @@ impl Service {
         let merge_lock = None;
         let merge_result = git::merge_branch_locally_with_lock(
             &self.repo_root,
-            &build.target_branch,
-            &build.branch,
+            change.target_branch.as_str(),
+            change.branch.as_str(),
             &commit_msg,
             merge_lock,
             // Lazy: only a target checked out nowhere (Case 3) needs a temporary worktree, and
@@ -4950,7 +5021,7 @@ impl Service {
                         "system",
                         &format!(
                             "Merge of `{}` into `{}` failed: {}. This is an environment problem on the host running `ab merge approve`, not a branch problem: fix it and retry the merge; no rebase is needed.",
-                            build.slug, build.target_branch, err
+                            build.slug, change.target_branch.as_str(), err
                         ),
                         &[],
                         PostOptions {build_id:Some(&build.id),
@@ -4967,7 +5038,7 @@ impl Service {
                         "system",
                         &format!(
                             "Merge of `{}` into `{}` failed: {}. @lead:{} please rebase and re-verify.",
-                            build.slug, build.target_branch, err, build.slug
+                            build.slug, change.target_branch.as_str(), err, build.slug
                         ),
                         &[],PostOptions{build_id:Some(&build.id),..Default::default()},
                     );
@@ -4983,7 +5054,7 @@ impl Service {
             shas: crate::finalize::FinalizeShas {
                 merged_sha: Some(merged_sha.clone()),
                 sha_kind: crate::board::finalize::ShaKind::LocalMergeCommit,
-                approved_sha: Some(merged_sha.clone()),
+                approved_sha: Some(head_sha.clone()),
             },
             pr_backed: false,
             pr_number: None,
@@ -5010,7 +5081,7 @@ impl Service {
         let _ = board.release_lease(&merge_lease, Some(&lease_holder));
         let mut res = self.merge_response_from_outcome(
             outcome,
-            &build.target_branch,
+            change.target_branch.as_str(),
             Some(merged_sha),
             "local",
         );
@@ -5030,10 +5101,15 @@ impl Service {
         hooks: Option<crate::finalize::FinalizeHooks>,
     ) -> Result<MergeApproveResponse> {
         use ab_forge_protocol::{PrMergeParams, PrMergeStatus};
+        let change = board.single_change(&build.id)?;
         let lease_holder = format!("merge:{}", build.slug);
-        let merge_lease = format!("merge:{}", build.target_branch);
+        let merge_lease = format!("merge:{}", change.target_branch.as_str());
         if !board.acquire_lease(&merge_lease, &lease_holder, FORGE_MERGE_LEASE_TTL_SECS)? {
             bail!("merge lock `{merge_lease}` is currently held by another merge in progress");
+        }
+        if let Err(err) = board.single_change(&build.id) {
+            let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+            return Err(err);
         }
         let gh = &self.config.forge.github;
         let method = opts
@@ -5168,7 +5244,7 @@ impl Service {
                 Ok(MergeApproveResponse {
                     build: updated,
                     merged_sha: None,
-                    target_branch: build.target_branch.clone(),
+                    target_branch: change.target_branch.clone(),
                     receipt_id: approval.receipt_id,
                     waived_reason: approval.waived_reason,
                     parent_build_slug: None,
@@ -5213,8 +5289,12 @@ impl Service {
                     crate::board::forge::Guarded::Done(o) => o,
                     crate::board::forge::Guarded::Fenced => unreachable!("unguarded finalization"),
                 };
-                let mut resp =
-                    self.merge_response_from_outcome(outcome, &build.target_branch, None, "forge");
+                let mut resp = self.merge_response_from_outcome(
+                    outcome,
+                    change.target_branch.as_str(),
+                    None,
+                    "forge",
+                );
                 if res.status == PrMergeStatus::AlreadyMerged {
                     resp.outcome = "already_merged".to_string();
                 }
@@ -5248,6 +5328,8 @@ impl Service {
         let build = board
             .get_build_by_slug(slug)?
             .with_context(|| format!("build not found: {slug}"))?;
+        let change = board.single_change(&build.id)?;
+        change.check_root(&self.repo_root)?;
         if build.status == "aborted" {
             bail!(
                 "cannot complete merge of `{}`: build is aborted",
@@ -5284,7 +5366,7 @@ impl Service {
                 include_merge_status: false,
                 pr_number: build.pr_number.and_then(|n| u64::try_from(n).ok()),
                 pr_url: build.pr_url.clone(),
-                branch: Some(build.branch.clone()),
+                branch: build.branch.clone(),
             };
             let got = crate::forge::client::ForgeAdapterClient::for_config(
                 &self.repo_root,
@@ -5295,7 +5377,7 @@ impl Service {
                 bail!(
                     "no pull request found for `{}` (branch `{}`); pass `--force` to finalize manually",
                     build.slug,
-                    build.branch
+                    build.branch.as_deref().unwrap_or("—")
                 );
             };
             let state = pr.state.as_board_state().unwrap_or("unknown");
@@ -5364,9 +5446,7 @@ impl Service {
     /// worktree the landing writes or syncs, has an unreconciled orphaned turn.
     pub(crate) fn refuse_held_turns(board: &Board, build: &Build) -> Result<()> {
         let mut scoped = vec![build.clone()];
-        if let Some(parent) =
-            board.get_active_build_by_branch(&build.target_branch, Some(&build.id))?
-        {
+        if let Some(parent) = board.bound_parent(&board.single_change(&build.id)?)? {
             scoped.push(parent);
         }
         for b in scoped {
@@ -5427,7 +5507,7 @@ impl Service {
             ),
         };
         MergeApproveResponse {
-            target_branch: build.target_branch.clone(),
+            target_branch: build.target_branch.clone().unwrap_or_default(),
             build,
             merged_sha,
             receipt_id: approval.receipt_id,
@@ -5528,7 +5608,7 @@ fn forge_merge_failure(
                 build.slug,
                 sha_mismatch_head(rpc.remote_head_sha(), build.pr_head_sha.as_deref()),
                 crate::forge::short_sha(head_sha, 7),
-                build.branch,
+                build.branch.as_deref().unwrap_or("—"),
                 crate::forge::ForgeText(&crate::git::bounded::bound_chars(&rpc.message, 300))
             );
         }
@@ -5770,7 +5850,7 @@ fn build_slug_for_cwd(board: &Board, cwd: &Path) -> Result<Option<String>> {
     Ok(slug_for_cwd(
         builds
             .iter()
-            .map(|b| (b.slug.as_str(), Path::new(&b.worktree_path))),
+            .filter_map(|b| Some((b.slug.as_str(), Path::new(b.worktree_path.as_deref()?)))),
         cwd,
     ))
 }
@@ -5783,15 +5863,17 @@ fn slug_for_cwd<'a>(
     cwd: &Path,
 ) -> Option<String> {
     let cwd = fs::canonicalize(cwd).ok()?;
-    builds
+    let mut matches: Vec<_> = builds
         .into_iter()
         .filter_map(|(slug, wt)| {
             let wt = fs::canonicalize(wt).ok()?;
             cwd.starts_with(&wt)
                 .then(|| (wt.components().count(), slug))
         })
-        .max_by_key(|(depth, _)| *depth)
-        .map(|(_, slug)| slug.to_string())
+        .collect();
+    matches.sort_unstable();
+    let (depth, slug) = matches.pop()?;
+    (!matches.last().is_some_and(|(d, _)| *d == depth)).then(|| slug.to_owned())
 }
 
 #[cfg(test)]
@@ -6372,20 +6454,21 @@ mod tests {
 
         fn build() -> Build {
             Build {
+                repository_id: None,
                 project_lead_instance_id: "director".into(),
                 id: "b1".into(),
                 slug: "feat".into(),
                 ticket_id: None,
-                target_branch: "main".into(),
-                branch: "ab/feat".into(),
-                worktree_path: "/wt".into(),
+                target_branch: Some("main".into()),
+                branch: Some("ab/feat".into()),
+                worktree_path: Some("/wt".into()),
                 status: "active".into(),
                 stage: "verifying".into(),
                 summary: String::new(),
                 head_sha: None,
                 verify_receipt_id: None,
                 verify_sha: None,
-                verify_status: "passed".into(),
+                verify_status: Some("passed".into()),
                 blocked_reason: None,
                 turns_used: 0,
                 turns_budget: 0,

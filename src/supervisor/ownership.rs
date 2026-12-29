@@ -249,13 +249,14 @@ fn bootstrap(
     id: &mut Identity,
     profile: Option<&crate::config::profile::ResolvedProfile>,
 ) -> Result<()> {
+    let bindings = id.checkouts.values().cloned().collect::<Vec<_>>();
     let old = Identity::read(&id.state)?;
     if id.id.is_empty() {
         id.id = uuid::Uuid::new_v4().to_string();
     }
     if id.profile.is_some() && old.is_none() {
         let tmp = tempfile::NamedTempFile::new_in(&id.state)?;
-        let mut board = Board::init_profile(tmp.path())?;
+        let mut board = Board::init_profile(tmp.path(), &bindings)?;
         board.sync_profile(profile.context("missing profile")?)?;
         board.bind(None, id)?;
         board
@@ -273,9 +274,9 @@ fn bootstrap(
                 crate::config::Config::load(root).is_ok_and(|cfg| cfg.roster.is_some())
             });
         let mut board = if id.profile.is_some() {
-            Board::init_profile(&id.db())?
+            Board::init_profile(&id.db(), &bindings)?
         } else {
-            Board::open_and_init_with_roster(&id.db(), explicit)?
+            Board::open_with_checkouts(&id.db(), explicit, &bindings)?
         };
         if let Some(p) = profile {
             board.sync_profile(p)?;

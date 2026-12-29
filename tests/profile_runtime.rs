@@ -628,8 +628,8 @@ fn active_build_and_orphan_hold_prevent_transfer() {
         .conn()
         .execute_batch(
             "UPDATE builds SET status='merged';
-             INSERT INTO build_finalizations(build_id,source,actor,sha_kind,target_branch,created_at)
-             SELECT id,'local','user','merge',target_branch,'2026-01-01' FROM builds;",
+             INSERT INTO build_finalizations(change_id,build_id,source,actor,sha_kind,target_branch,created_at)
+             SELECT change_id,id,'local','user','merge',target_branch,'2026-01-01' FROM build_compat;",
         )
         .unwrap();
     assert!(receiver.admit(&grants).is_err());

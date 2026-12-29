@@ -11,6 +11,7 @@
 //!
 //! Every step is a separate guarded transaction and is safe to rerun.
 
+use rusqlite::OptionalExtension;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -146,12 +147,14 @@ impl Reconciler<'_> {
         let runner = board
             .preview_effective_runner(&target, &self.config.resolve_role(role))?
             .runner;
-        let workdir = match turn.build_id.as_deref() {
-            Some(bid) => match board.get_build_by_slug(bid)? {
-                Some(b) => PathBuf::from(b.worktree_path),
-                None => return Ok(None),
-            },
-            None => self.repo_root.to_path_buf(),
+        let workdir = if turn.build_id.is_some() {
+            let Some(home)=board.conn().query_row(
+                "SELECT home FROM instances i JOIN turn_runs t ON i.id=t.instance_id WHERE t.id=?",
+                [&turn.id],|r|r.get::<_,String>(0)
+            ).optional()? else{return Ok(None)};
+            PathBuf::from(home)
+        } else {
+            self.repo_root.to_path_buf()
         };
         Ok(Some(resume_context_for(self.config, &runner, &workdir)))
     }

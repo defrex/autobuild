@@ -751,7 +751,7 @@ mod finalize_support {
 
     pub fn commit_and_verify(svc: &Service, slug: &str) {
         let detail = svc.build_show(Some(slug)).unwrap();
-        let wt = PathBuf::from(&detail.build.worktree_path);
+        let wt = PathBuf::from(detail.build.worktree_path.as_deref().unwrap());
         fs::write(wt.join(format!("{slug}.txt")), "feature change\n").unwrap();
         run_git(&wt, &["add", "."]);
         run_git(&wt, &["commit", "-m", "implement feature"]);
@@ -769,9 +769,9 @@ mod finalize_support {
         let tp = d.ticket_create("Parent", "Body", "ready", None).unwrap();
         let parent = d.build_start(&tp.id, Some("parent"), None).unwrap();
         let tc = d
-            .ticket_create("Child", "Body", "ready", Some(&parent.branch))
+            .ticket_create("Child", "Body", "ready", parent.branch.as_deref())
             .unwrap();
-        d.build_start(&tc.id, Some("child"), Some(&parent.branch))
+        d.build_start(&tc.id, Some("child"), parent.branch.as_deref())
             .unwrap();
         commit_and_verify(&d, "child");
         (tmp, root)
@@ -986,7 +986,8 @@ fn finalize_resumes_after_crash_at_every_point_exactly_once() {
                 .get_build_by_slug("child")
                 .unwrap()
                 .unwrap()
-                .worktree_path,
+                .worktree_path
+                .unwrap(),
         );
         let err = merge_with_hooks(&root, "child", Some(crash_at(point.clone())))
             .expect_err("injected crash must surface");
@@ -1045,14 +1046,14 @@ fn finalize_durable_inputs_survive_crash_after_commit() {
         let tp = d.ticket_create("Parent", "Body", "ready", None).unwrap();
         let parent = d.build_start(&tp.id, Some("parent"), None).unwrap();
         let tc = d
-            .ticket_create("Child", "Body", "ready", Some(&parent.branch))
+            .ticket_create("Child", "Body", "ready", parent.branch.as_deref())
             .unwrap();
-        d.build_start(&tc.id, Some("child"), Some(&parent.branch))
+        d.build_start(&tc.id, Some("child"), parent.branch.as_deref())
             .unwrap();
         // T-dep is blocked only by the parent's ticket and otherwise ready-eligible.
         let dep = d.ticket_create("Dep", "Body", "ready", None).unwrap();
         d.ticket_block(&dep.id, &tp.id).unwrap();
-        let wt = PathBuf::from(&parent.worktree_path);
+        let wt = PathBuf::from(parent.worktree_path.as_deref().unwrap());
         fs::write(wt.join("p.txt"), "x\n").unwrap();
         run_git(&wt, &["add", "."]);
         run_git(&wt, &["commit", "-m", "parent"]);
@@ -1343,7 +1344,13 @@ fn finalize_defers_cleanup_while_a_turn_is_open() {
     let d = svc(&root, "director", None);
     commit_and_verify(&d, "feat");
     insert_open_turn(&root, "feat", "trn_open1", Some("sup-other"));
-    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    let wt = PathBuf::from(
+        d.build_show(Some("feat"))
+            .unwrap()
+            .build
+            .worktree_path
+            .unwrap(),
+    );
 
     let res = d.merge_approve("feat", None, false).unwrap();
     assert!(res.cleanup_deferred);
@@ -1382,11 +1389,16 @@ fn finalize_cleanup_warning_is_rendered_not_claimed_removed() {
     // Make `git branch -D` fail: the branch stays checked out in a scratch worktree.
     let scratch_dir = TempDir::new().unwrap();
     let scratch = scratch_dir.path().join("scratch-wt");
-    let wt = PathBuf::from(&build.worktree_path);
+    let wt = PathBuf::from(build.worktree_path.as_deref().unwrap());
     run_git(&wt, &["checkout", "--detach"]);
     run_git(
         &root,
-        &["worktree", "add", scratch.to_str().unwrap(), &build.branch],
+        &[
+            "worktree",
+            "add",
+            scratch.to_str().unwrap(),
+            build.branch.as_deref().unwrap(),
+        ],
     );
 
     d.merge_approve("feat", None, false).unwrap();
@@ -1516,7 +1528,13 @@ fn finalize_is_fenced_by_supervisor_ownership() {
         let (_tmp, root) = repo_with_build("feat");
         let d = svc(&root, "director", None);
         commit_and_verify(&d, "feat");
-        let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+        let wt = PathBuf::from(
+            d.build_show(Some("feat"))
+                .unwrap()
+                .build
+                .worktree_path
+                .unwrap(),
+        );
         // Commit through the CLI with a crash right after the commit: the journal is pending.
         merge_with_hooks(&root, "feat", Some(crash_at(FinalizePoint::AfterCommit))).unwrap_err();
         insert_supervisor_lease(&root, "sup-A");
@@ -1651,8 +1669,11 @@ fn forge_build_with_pr(extra: &[&str]) -> (TempDir, PathBuf, PathBuf, PathBuf, S
     d.build_start(&t.id, Some("feat"), None).unwrap();
     commit_and_verify(&d, "feat");
     let build = d.build_show(Some("feat")).unwrap().build;
-    let head = run_git(Path::new(&build.worktree_path), &["rev-parse", "HEAD"]);
-    seed_pr(&state, 42, &build.branch, &head);
+    let head = run_git(
+        Path::new(build.worktree_path.as_deref().unwrap()),
+        &["rev-parse", "HEAD"],
+    );
+    seed_pr(&state, 42, build.branch.as_deref().unwrap(), &head);
     d.build_update_detailed(
         Some("feat"),
         None,
@@ -1686,7 +1707,13 @@ fn approve_opts(
 fn merge_approve_via_pr_merge_finalizes() {
     let (_tmp, root, _state, trace, head) = forge_build_with_pr(&[]);
     let d = svc(&root, "director", None);
-    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    let wt = PathBuf::from(
+        d.build_show(Some("feat"))
+            .unwrap()
+            .build
+            .worktree_path
+            .unwrap(),
+    );
     let main_before = run_git(&root, &["rev-parse", "main"]);
 
     let res = d
@@ -1753,7 +1780,7 @@ fn merge_approve_sha_mismatch_fails_cleanly() {
     let b = board(&root);
     let build = b.get_build_by_slug("feat").unwrap().unwrap();
     assert_ne!(build.status, "merged");
-    assert!(Path::new(&build.worktree_path).exists());
+    assert!(Path::new(build.worktree_path.as_deref().unwrap()).exists());
     assert!(b.get_active_lease("merge:main").unwrap().is_none());
 
     seed_pr(&state, 42, "ab/feat", &head);
@@ -1886,7 +1913,8 @@ fn finalization_resumes_after_crash_between_effects() {
                 .get_build_by_slug("child")
                 .unwrap()
                 .unwrap()
-                .worktree_path,
+                .worktree_path
+                .unwrap(),
         );
         let out = ab_cmd(&root)
             .args(["merge", "complete", "child", "--force"])
@@ -2101,7 +2129,8 @@ fn event_pr_merged_auto_finalizes_idempotently() {
             .build_show(Some("feat"))
             .unwrap()
             .build
-            .worktree_path,
+            .worktree_path
+            .unwrap(),
     );
     let sup = RunningSupervisor::start(&root);
     append_jsonl(&events, &pr_merged_event("ab/feat", "abcabcabcabc"));
@@ -2216,7 +2245,7 @@ fn merge_approve_unknown_or_missing_status_fails_closed() {
         let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&["--merge-mode", mode]);
         let d = svc(&root, "director", None);
         let before = d.build_show(Some("feat")).unwrap().build;
-        let wt = PathBuf::from(&before.worktree_path);
+        let wt = PathBuf::from(before.worktree_path.as_deref().unwrap());
         let err = d
             .merge_approve_with("feat", &approve_opts(None, false, false))
             .unwrap_err();
@@ -2236,7 +2265,11 @@ fn merge_approve_unknown_or_missing_status_fails_closed() {
         );
         assert!(wt.exists(), "{mode}: worktree preserved");
         assert!(
-            !run_git(&root, &["branch", "--list", &build.branch]).is_empty(),
+            !run_git(
+                &root,
+                &["branch", "--list", build.branch.as_deref().unwrap()]
+            )
+            .is_empty(),
             "{mode}: branch preserved"
         );
         let tid = build.ticket_id.clone().unwrap();
@@ -2267,7 +2300,7 @@ fn queued_approval_context_survives_restart_into_journal() {
                 &feat.id,
                 &head,
                 &run_git(
-                    Path::new(&feat.worktree_path),
+                    Path::new(feat.worktree_path.as_deref().unwrap()),
                     &["rev-parse", "HEAD^{tree}"],
                 ),
             )
@@ -2275,9 +2308,9 @@ fn queued_approval_context_survives_restart_into_journal() {
             .expect("verified receipt")
             .id;
         let tc = d
-            .ticket_create("Child", "Body", "ready", Some(&feat.branch))
+            .ticket_create("Child", "Body", "ready", feat.branch.as_deref())
             .unwrap();
-        d.build_start(&tc.id, Some("kid"), Some(&feat.branch))
+        d.build_start(&tc.id, Some("kid"), feat.branch.as_deref())
             .unwrap();
 
         let opts = autobuild::service::MergeApproveOptions {
@@ -2730,7 +2763,17 @@ fn pr_review_wakes_lead_suppresses_bots_and_neutralizes_mentions() {
         wakes_from(&root, "lead:feat", "please rename") + wakes_from(&root, "lead:feat", "mallory"),
     );
     assert_eq!(wakes_from(&root, "lead:feat", "please rename"), 1);
-    assert!(board(&root).forge_event_seen("review:42:r4").unwrap());
+    assert!(
+        board(&root)
+            .forge_event_seen(
+                &board(&root)
+                    .single_change(&board(&root).get_build_by_slug("feat").unwrap().unwrap().id)
+                    .unwrap()
+                    .id,
+                "review:42:r4"
+            )
+            .unwrap()
+    );
     assert_eq!(count_msgs(&root, "feat", "bot noise"), 0, "bots suppressed");
     assert_eq!(count_msgs(&root, "feat", "please rename"), 1, "dedupe");
     assert_eq!(wakes_from(&root, "director", "mallory"), 0);
@@ -2961,7 +3004,8 @@ fn forge_routing_and_finalizer_respect_supervisor_ownership() {
             .build_show(Some("feat"))
             .unwrap()
             .build
-            .worktree_path,
+            .worktree_path
+            .unwrap(),
     );
     let log = root.join("sup-f23.log");
     {
@@ -3472,7 +3516,13 @@ fn event_pr_merged_terminates_active_turn_before_cleanup() {
     let side = TempDir::new().unwrap();
     add_coder_runner(&root, &heartbeat_runner(side.path()));
     let d = svc(&root, "director", None);
-    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    let wt = PathBuf::from(
+        d.build_show(Some("feat"))
+            .unwrap()
+            .build
+            .worktree_path
+            .unwrap(),
+    );
     d.spawn_specialist("coder", "work", None, Some("feat"), false)
         .unwrap();
     let _sup = RunningSupervisor::start(&root);
@@ -3546,7 +3596,13 @@ fn cli_finalize_defers_cleanup_while_turn_active_and_supervisor_completes() {
     );
     add_coder_runner(&root, &heartbeat_runner(side.path()));
     let d = svc(&root, "director", None);
-    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    let wt = PathBuf::from(
+        d.build_show(Some("feat"))
+            .unwrap()
+            .build
+            .worktree_path
+            .unwrap(),
+    );
     d.spawn_specialist("coder", "work", None, Some("feat"), false)
         .unwrap();
     let _sup = RunningSupervisor::start(&root);
@@ -3637,7 +3693,8 @@ fn cleanup_gate_fails_closed_for_held_and_unowned_turns() {
                 .build_show(Some("feat"))
                 .unwrap()
                 .build
-                .worktree_path,
+                .worktree_path
+                .unwrap(),
         );
         let _sup = RunningSupervisor::start(&root);
         assert!(wait_until(Duration::from_secs(20), || !traced_requests(
@@ -3806,7 +3863,8 @@ fn launch_vs_finalize_serialization() {
             .get_build_by_slug("feat")
             .unwrap()
             .unwrap()
-            .worktree_path,
+            .worktree_path
+            .unwrap(),
     );
     let mut b = board(&root2);
     let build = b.get_build_by_slug("feat").unwrap().unwrap();
@@ -3953,7 +4011,13 @@ fn merge_approve_requeue_is_idempotent() {
     );
 
     // A new verified SHA re-arms.
-    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    let wt = PathBuf::from(
+        d.build_show(Some("feat"))
+            .unwrap()
+            .build
+            .worktree_path
+            .unwrap(),
+    );
     fs::write(wt.join("second.txt"), "second change\n").unwrap();
     run_git(&wt, &["add", "."]);
     run_git(&wt, &["commit", "-m", "second change"]);
@@ -4367,8 +4431,11 @@ fn merge_approve_pr_merge_timeout_says_may_have_landed_and_stays_recoverable() {
     assert_eq!(after.status, before.status);
     assert_eq!(after.stage, before.stage);
     assert!(journal_opt(&root, "feat").is_none());
-    assert!(Path::new(&after.worktree_path).exists());
-    run_git(&root, &["rev-parse", "--verify", &after.branch]);
+    assert!(Path::new(after.worktree_path.as_deref().unwrap()).exists());
+    run_git(
+        &root,
+        &["rev-parse", "--verify", after.branch.as_deref().unwrap()],
+    );
     let ticket_id = after.ticket_id.clone().unwrap();
     assert_ne!(b.get_ticket(&ticket_id).unwrap().unwrap().status, "done");
     assert!(b.get_active_lease("merge:main").unwrap().is_none());

@@ -285,7 +285,7 @@ pub(super) fn register(db: &Connection) -> Result<()> {
         |_| Ok(1),
     )?;
     db.create_scalar_function(
-        "ab_ticket_writer_v3",
+        "ab_change_writer_v3",
         0,
         FunctionFlags::SQLITE_INNOCUOUS,
         |_| Ok(1),
@@ -355,7 +355,7 @@ pub(super) fn schema_current(db: &Connection) -> Result<bool> {
          WHERE t.name='instance_chat'
             OR (t.type='table' AND t.name NOT LIKE 'sqlite_%' AND
                (SELECT count(*) FROM sqlite_schema g WHERE g.type='trigger'
-                AND g.tbl_name=t.name AND g.sql LIKE '%ab_ticket_writer_v3()%')!=3)",
+                AND g.tbl_name=t.name AND g.sql LIKE '%ab_change_writer_v3()%')!=3)",
         )?
         .exists([])?;
     if missing {
@@ -370,7 +370,12 @@ pub(super) fn schema_current(db: &Connection) -> Result<bool> {
     Ok(trigger.exists(["bind_reconcile_turn"])?)
 }
 
-pub(super) fn migrate(db: &Connection, seed: bool, profile: bool) -> Result<()> {
+pub(super) fn migrate(
+    db: &Connection,
+    seed: bool,
+    missing_owner: bool,
+    profile: bool,
+) -> Result<()> {
     for (table, col) in BINDINGS.iter().map(|&(t, _, c)| (t, c)).chain([
         ("reconcile_requests", "instance_id"),
         ("builds", "lead_instance_id"),
@@ -399,11 +404,16 @@ pub(super) fn migrate(db: &Connection, seed: bool, profile: bool) -> Result<()> 
  AND NOT EXISTS(SELECT 1 FROM instances WHERE role='director' AND is_default);",
         )?;
     }
-    if !Board::table_columns(db, "builds")?.contains("project_lead_instance_id") {
+    if missing_owner && !Board::table_columns(db, "builds")?.contains("project_lead_instance_id") {
         db.execute_batch(
-            "ALTER TABLE builds ADD COLUMN project_lead_instance_id TEXT REFERENCES instances(id);
-        ALTER TABLE messages ADD COLUMN destination_instance_id TEXT REFERENCES instances(id);",
+            "ALTER TABLE builds ADD COLUMN project_lead_instance_id TEXT REFERENCES instances(id)",
         )?;
+    }
+    let missing_dest = !Board::table_columns(db, "messages")?.contains("destination_instance_id");
+    if missing_dest {
+        db.execute_batch("ALTER TABLE messages ADD COLUMN destination_instance_id TEXT REFERENCES instances(id);")?;
+    }
+    if missing_owner || missing_dest {
         let original: Option<String> = db
             .query_row(
                 "SELECT id FROM instances WHERE kind='director' AND role='director' AND is_default",
@@ -416,7 +426,9 @@ pub(super) fn migrate(db: &Connection, seed: bool, profile: bool) -> Result<()> 
              && !db.prepare("SELECT 1 FROM instance_names WHERE name='director' AND instance_id IS NOT ?")?.exists([&original])?,
             "missing original Project Lead binding"
         );
-        db.execute("UPDATE builds SET project_lead_instance_id=?", [&original])?;
+        if missing_owner {
+            db.execute("UPDATE builds SET project_lead_instance_id=?", [&original])?;
+        }
         db.execute("UPDATE messages SET destination_instance_id=? WHERE channel_id IN ('general','intake','merges','escalations')",[original])?;
     }
     if profile {
@@ -468,6 +480,9 @@ pub(super) fn migrate(db: &Connection, seed: bool, profile: bool) -> Result<()> 
         !db.prepare("PRAGMA foreign_key_check")?.exists([])?,
         "foreign key violation after instance upgrade"
     );
+    Ok(())
+}
+pub(super) fn guards(db: &Connection) -> Result<()> {
     // A pre-upgrade process may have an open connection. Its SQL must fail
     // before any write, even if it already passed its own schema check.
     for table in db
@@ -480,7 +495,7 @@ pub(super) fn migrate(db: &Connection, seed: bool, profile: bool) -> Result<()> 
             "invalid table name"
         );
         for op in ["INSERT", "UPDATE", "DELETE"] {
-            db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_ticket_writer_v3(); END;"))?;
+            db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_change_writer_v3(); END;"))?;
         }
     }
     Ok(())
@@ -548,7 +563,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            Board::open_and_init(&path)
+            Board::open_with_checkouts(&path, false, &[crate::board::changes::fixture()])
                 .err()
                 .unwrap()
                 .to_string()
@@ -566,7 +581,7 @@ mod tests {
  ('two','bld_seed','coder','b',1,'running','b','one','fresh_retry'),
  ('three','bld_seed','coder','c',1,'running','c',NULL,NULL);").unwrap();
         assert!(
-            Board::open_and_init(&path)
+            Board::open_with_checkouts(&path, false, &[crate::board::changes::fixture()])
                 .err()
                 .unwrap()
                 .to_string()
@@ -576,9 +591,13 @@ mod tests {
         old.execute("UPDATE wakes SET target='ops'", []).unwrap();
         let join = std::thread::spawn({
             let path = path.clone();
-            move || Board::open_and_init(&path).unwrap()
+            move || {
+                Board::open_with_checkouts(&path, false, &[crate::board::changes::fixture()])
+                    .unwrap()
+            }
         });
-        let mut b = Board::open_and_init(&path).unwrap();
+        let mut b =
+            Board::open_with_checkouts(&path, false, &[crate::board::changes::fixture()]).unwrap();
         drop(join.join().unwrap());
         assert!(old.execute("DELETE FROM wakes", []).is_err());
         assert_eq!(b.latest_event_id().unwrap(), 0);
@@ -614,7 +633,8 @@ mod tests {
             )
             .unwrap();
         drop(b);
-        let b = Board::open_and_init(&path).unwrap();
+        let b =
+            Board::open_with_checkouts(&path, false, &[crate::board::changes::fixture()]).unwrap();
         assert!(
             b.conn()
                 .prepare(

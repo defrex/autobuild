@@ -22,6 +22,14 @@ Reserve the permanent address, record the requester, permission ceiling, instruc
 
 `terminate` sets the assignment to `terminating`, closes delivery and cancels pending work. The supervisor cancels the process group and reconciles uncertain orphans. Termination wins over a later runner result or assume-dead resolution. Record the interrupted turn with cause `terminated` and complete its wakes even during crash recovery. Mark unfinished work cancelled and retire only after no open turn remains. Never reuse the address.
 
+### Named changes on disk
+
+The `builds` table anchors coordination. Each row in `changes` has a stable ID and a nonblank name unique within its Build. The canonical Git common directory identifies the local repository. Store the main checkout separately from the worktree. An integration destination references a change in the same repository whose branch equals the target.
+
+The read-only `build_compat` view projects Git fields only when there is exactly one change. With zero or several changes, Build reads and event snapshots have null Git fields. The Lead launches in its recorded home. A new read-only specialist uses the sole worktree when available and otherwise uses the Lead home. Retries keep their instance home. Write access requires a sole matching worktree. Adding a change cannot cross a writer, hold or landing claim.
+
+Stop the supervisor before upgrading. The transaction converts each attempt to one owned change named `default` with ID `legacy:<build-id>`. That name has no selection priority. Surviving worktrees must match their registered repository. Deleted worktrees need unambiguous checkout evidence. Conflicting or missing evidence rolls back the upgrade. Old writers lack the `ab_change_writer_v3()` function required by every table. The removed forge event Build index and column also cause old migration transactions to roll back.
+
 ### Instance storage in the single-checkout upgrade
 
 The initial address doubles as an immutable Board-local ID. This preserves existing `turn:<id>` leases, including orphan holds. The name registry binds aliases to that ID and retains retired names. A Build records its lead. A specialist has a distinct `<role>:<root-job-id>` identity for each independent job, inherited by every retry. The familiar `<role>:<slug>` author label can describe multiple specialists. Only an attributable turn counts as a specialist report.

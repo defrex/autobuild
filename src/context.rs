@@ -31,7 +31,7 @@ pub struct CheckoutBinding {
     pub common_dir: PathBuf,
 }
 impl CheckoutBinding {
-    fn new(root: &Path) -> Result<Self> {
+    pub fn new(root: &Path) -> Result<Self> {
         Ok(Self {
             main_root: root.canonicalize()?,
             common_dir: git::common_dir(root)?,
@@ -571,31 +571,49 @@ impl RuntimeContext {
         if id.profile.is_some() && env::var_os("AB_BUILD").is_some() {
             ensure!(!id.id.is_empty(), "missing Board for AB_BUILD");
             let db = board::open_read_only(&id.db())?;
-            let path: String = db
+            let migrated = db
+                .prepare("SELECT 1 FROM sqlite_schema WHERE name='changes'")?
+                .exists([])?;
+            let (path, repository): (Option<String>, Option<String>) = db
                 .query_row(
-                    "SELECT worktree_path FROM builds WHERE slug=?1",
+                    if migrated {
+                        "SELECT worktree_path,repository_id FROM build_compat WHERE slug=?1"
+                    } else {
+                        "SELECT worktree_path,NULL FROM builds WHERE slug=?1"
+                    },
                     [field("AB_BUILD")?],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .context("unknown profile AB_BUILD")?;
-            let worktree = Path::new(&path);
-            ensure!(
-                worktree.is_absolute()
-                    && git::worktree_toplevel(worktree)?.canonicalize()?
-                        == worktree.canonicalize()?,
-                "invalid Build worktree"
-            );
-            let common = git::common_dir(worktree)?;
-            let (name, _) = id
-                .checkouts
-                .iter()
-                .find(|(_, c)| c.common_dir == common)
-                .context("unselected Build checkout")?;
-            ensure!(
-                selected.as_ref().is_none_or(|n| n == name),
-                "conflicting Build checkout"
-            );
-            selected = Some(name.clone());
+            if let Some(path) = path {
+                let worktree = Path::new(&path);
+                ensure!(
+                    worktree.is_absolute()
+                        && git::worktree_toplevel(worktree)?.canonicalize()?
+                            == worktree.canonicalize()?,
+                    "invalid Build worktree"
+                );
+                let common = git::common_dir(worktree)?;
+                ensure!(
+                    repository.is_none_or(|repo| Path::new(&repo) == common),
+                    "Build repository changed"
+                );
+                let (name, _) = id
+                    .checkouts
+                    .iter()
+                    .find(|(_, c)| c.common_dir == common)
+                    .context("unselected Build checkout")?;
+                ensure!(
+                    selected.as_ref().is_none_or(|n| n == name),
+                    "conflicting Build checkout"
+                );
+                selected = Some(name.clone());
+            } else {
+                ensure!(
+                    !checkout,
+                    "AB_BUILD needs exactly one change for checkout operations"
+                );
+            }
         }
         if checkout && selected.is_none() {
             ensure!(

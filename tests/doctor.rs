@@ -692,7 +692,10 @@ fn git_checks_distinguish_active_builds_from_leftovers() {
         .build_start(&fresh_ticket.id, Some("fresh"), None)
         .unwrap();
     drop(svc);
-    assert!(!Path::new(&fresh.worktree_path).starts_with(root.join(".autobuild/worktrees")));
+    assert!(
+        !Path::new(fresh.worktree_path.as_deref().unwrap())
+            .starts_with(root.join(".autobuild/worktrees"))
+    );
     let legacy = root.join(".autobuild/worktrees/live");
     fs::create_dir_all(legacy.parent().unwrap()).unwrap();
     run_git(
@@ -700,7 +703,7 @@ fn git_checks_distinguish_active_builds_from_leftovers() {
         &[
             "worktree",
             "move",
-            &build.worktree_path,
+            build.worktree_path.as_deref().unwrap(),
             legacy.to_str().unwrap(),
         ],
     );
@@ -708,7 +711,7 @@ fn git_checks_distinguish_active_builds_from_leftovers() {
     let updated = board
         .conn()
         .execute(
-            "UPDATE builds SET worktree_path = ?1 WHERE slug = 'live'",
+            "UPDATE changes SET worktree_path = ?1 WHERE build_id=(SELECT id FROM builds WHERE slug = 'live')",
             rusqlite::params![legacy.to_str().unwrap()],
         )
         .unwrap();
@@ -727,7 +730,7 @@ fn git_checks_distinguish_active_builds_from_leftovers() {
         !detail.contains("fresh"),
         "state-home worktrees are not legacy: {detail}"
     );
-    assert_eq!(build.branch, "ab/live");
+    assert_eq!(build.branch.as_deref().unwrap(), "ab/live");
 
     // A leftover branch and a leftover registered worktree that no build owns.
     run_git(root, &["branch", "ab/old"]);
