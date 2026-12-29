@@ -224,7 +224,7 @@ fn start(mock: MockRepo) -> E {
 base_branch = "main"
 
 [director]
-mode = "reactive"
+mode = "interactive"
 runner = "cmd:{}"
 
 [tickets]
@@ -258,7 +258,7 @@ commands = ["true"]
         Duration::from_millis(400),
         Duration::from_secs(10),
     );
-    // One tick starts the watch worker; the Director is never ticked.
+    // Keep the Director interactive so this startup tick cannot consume intake wakes.
     sup.tick_once().unwrap();
     E {
         server,
