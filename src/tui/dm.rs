@@ -159,7 +159,14 @@ impl App {
     /// Everyone the user can DM: the Director, enabled reactive roles, then the Lead of every
     /// active build.
     pub fn dm_candidates(&self) -> Vec<DmCandidate> {
-        let running = |p: &str| self.active_turn_runs.iter().any(|t| t.actor == p);
+        let running = |p: &str| {
+            let id = self
+                .project_leads
+                .iter()
+                .find(|l| l.address == p)
+                .map_or(p, |l| l.id.as_str());
+            self.active_turn_runs.iter().any(|t| t.actor == id)
+        };
         let existing = |p: &str| {
             self.channels
                 .iter()

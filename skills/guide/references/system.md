@@ -2,6 +2,10 @@
 
 # Autobuild 2.0 System Reference
 
+## Checkout role migration
+
+The migrated Project Lead is still the original Director instance. Both addresses share one DM, inbox, session and override scope. Pending work stays with that instance. Restart after draining live turns to activate or reverse the change.
+
 Autobuild takes groomed tickets through planning, implementation, review, verification, acceptance testing and merge.
 Agents in fixed roles coordinate over a durable local message board.
 Narrow deterministic guardrails (leases, budgets, Verify Receipts, merge gates) bound what they can do.

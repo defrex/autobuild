@@ -271,7 +271,7 @@ fn bootstrap(
         // seeding a durable legacy director on a fresh explicit roster.
         let explicit = old.is_none()
             && id.legacy.as_deref().is_some_and(|root| {
-                crate::config::Config::load(root).is_ok_and(|cfg| cfg.roster.is_some())
+                crate::config::Config::load(root).is_ok_and(|cfg| cfg.explicit_seed())
             });
         let mut board = if id.profile.is_some() {
             Board::init_profile(&id.db(), &bindings)?
@@ -438,6 +438,23 @@ impl RuntimeContext {
                     .context("failed restoring owner after interrupted handoff")?;
             }
             return Err(e);
+        }
+        if let Some(root) = &id.legacy {
+            let mut board = Board::open_bound(id)?;
+            if board.transition_pending(root)? {
+                drop(_gates);
+                let attempt = gates(&own, false).and_then(|_exclusive| {
+                    validate(id, &claims(id)?, &BTreeSet::new(), false)?;
+                    board.transition(root, || stopped(id))
+                });
+                if let Err(reason) = attempt {
+                    let _shared = gates(&own, true)?;
+                    eprintln!(
+                        "[ab up] role transition deferred, restart after remediation: {reason}"
+                    );
+                    crate::board::director_migration::load(root)?;
+                }
+            }
         }
         Ok(Admission {
             _lifetime: lifetime,

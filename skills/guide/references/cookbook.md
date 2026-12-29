@@ -2,6 +2,26 @@
 
 # Cookbook: Frequent Approaches
 
+## Migrate an existing Director
+
+Start the updated `ab up` once with the old primary to pin settings. Stop it cleanly. For shared setups work in a linked upgrade worktree. For personal setups the ignored main checkout is always the destination. Finish any separate three-way skill upgrade before proceeding.
+
+```sh
+ab skills upgrade --check
+ab skills upgrade --migrate-roles --plan --json
+ab skills upgrade --migrate-roles
+```
+
+Check `equivalent`, the chosen address and any blockers before applying. Resolve private structural overrides locally. If the proposed address is unsuitable, repeat plan and apply with `--project-lead director`. Review the shared primary diff, verify and land it. Keep local values out of commits. Start `ab up` from the owning checkout. In another terminal check the preferred address and open the existing conversation.
+
+```sh
+ab status
+ab dm open director
+ab dm open project-lead
+```
+
+With the default rename, both commands print the same channel ID. If activation was deferred, drain live work and restart again. For personal recovery retry the apply command or use `ab skills upgrade --rollback-roles`. For shared recovery land a reviewed revert. Restart to restore the old address.
+
 Autobuild 1.x hard-coded many policies as config tables and commands.
 Autobuild 2.0 keeps core small and puts policy in skills, so a repository changes behavior by editing an installed skill or adding a small script.
 Each recipe names the 1.x feature, the 2.0 approach, where it lives, and an example.

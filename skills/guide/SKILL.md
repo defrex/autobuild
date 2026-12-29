@@ -6,6 +6,8 @@ description: Reference guide for Autobuild 2.0 as installed in this repository. 
 
 # Autobuild Guide (`ab-guide`)
 
+For an existing checkout, follow [Migrate an existing Director](references/cookbook.md#migrate-an-existing-director). Ask for explicit selection before changing role configuration.
+
 Reference material for an agent helping someone configure, operate, customize, or migrate Autobuild 2.0 in this repository.
 This skill describes the system.
 It drives no build stage and changes no files on its own.

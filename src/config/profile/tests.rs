@@ -507,3 +507,25 @@ fn profile_limits_are_local_strict_and_reloadable() -> Result<()> {
     assert_eq!(p.origins["runtime.turn_timeout_seconds"].layer, "default");
     Ok(())
 }
+
+#[test]
+fn migrated_checkout_override_maps_before_profile_rename() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path().join("docs");
+    git(&root);
+    fs::write(
+        root.join(CONFIG_FILE),
+        "role_version=1\ndirector_migration={version=1,project_lead='boss'}\n[roles.boss]\nkind='project-lead'\nhome='.'\n[roles.feedback]\nkind='reactive'",
+    )?;
+    let path = write(tmp.path(), &DOCS.replace("roles.director", "roles.boss"));
+    let mut runtime = Map::from([("private".into(), vec![row("director", "codex")])]);
+    let profile = resolve_profile(&path, &runtime)?;
+    assert_eq!(profile.roster.get("editor").unwrap().launch.runner, "codex");
+    assert!(profile.roster.get("director").is_none());
+    runtime
+        .get_mut("private")
+        .unwrap()
+        .push(row("boss", "claude"));
+    assert!(resolve_profile(&path, &runtime).is_err());
+    Ok(())
+}

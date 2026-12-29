@@ -278,7 +278,10 @@ impl Board {
 
     /// Current revision of an override scope (bumped by every set/clear, never by expiry).
     pub fn runner_override_rev(&self, scope: &str) -> Result<i64> {
-        Self::runner_override_rev_tx(self.conn(), scope)
+        Self::runner_override_rev_tx(
+            self.conn(),
+            &super::instances::canonical(self.conn(), scope)?,
+        )
     }
 
     // --- Reads ---
@@ -314,13 +317,20 @@ impl Board {
 
     /// Returns the override row for `scope` regardless of expiry/pending state.
     pub fn get_runner_override(&self, scope: &str) -> Result<Option<RunnerOverride>> {
-        Self::get_runner_override_tx(self.conn(), scope)
+        Self::get_runner_override_tx(
+            self.conn(),
+            &super::instances::canonical(self.conn(), scope)?,
+        )
     }
 
     /// Returns the override for `scope` if it is in effect now (pending rows count as active;
     /// expired rows are ignored even before the supervisor tick prunes them).
     pub fn active_runner_override(&self, scope: &str) -> Result<Option<RunnerOverride>> {
-        Self::active_runner_override_tx(self.conn(), scope, &super::now_rfc3339())
+        Self::active_runner_override_tx(
+            self.conn(),
+            &super::instances::canonical(self.conn(), scope)?,
+            &super::now_rfc3339(),
+        )
     }
 
     /// Lists overrides ordered by scope; `include_expired = false` returns only active rows.
@@ -679,6 +689,8 @@ impl Board {
         };
 
         let tx = self.write_tx()?;
+        let mut new = new.clone();
+        new.scope = super::instances::canonical(&tx, &new.scope)?;
         let previous = Self::get_runner_override_tx(&tx, &new.scope)?;
         tx.execute(
             "INSERT INTO runner_overrides
@@ -907,6 +919,20 @@ impl Board {
                 notice_ids,
             });
         }
+        let canonical;
+        let target = if let ClearOverrides::Scopes(scopes) = target {
+            let mut ids = Vec::new();
+            for scope in scopes {
+                let id = super::instances::canonical(&tx, scope)?;
+                if !ids.contains(&id) {
+                    ids.push(id)
+                }
+            }
+            canonical = ClearOverrides::Scopes(ids);
+            &canonical
+        } else {
+            target
+        };
         let rows = match target {
             ClearOverrides::All => {
                 let mut stmt = tx.prepare("SELECT * FROM runner_overrides ORDER BY scope ASC")?;
@@ -1119,7 +1145,9 @@ impl Board {
     ) -> Result<(EffectiveRunner, bool)> {
         let role = target.role;
         let launch_at = launch.to_rfc3339();
-        let project = super::instances::lookup(tx, role)?.is_some_and(|i| i.kind == "director");
+        let binding = super::instances::lookup(tx, role)?.filter(|i| i.kind == "director");
+        let project = binding.is_some();
+        let role = binding.as_ref().map_or(role, |i| i.id.as_str());
         let scopes = if project {
             vec![role.to_owned()]
         } else {

@@ -334,9 +334,10 @@ impl TuiDataLoader {
     }
 
     pub fn load_full(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiDataSnapshot> {
-        let config = crate::config::Config::load(&self.repo_root)?;
+        let _gate = crate::context::RuntimeContext::legacy(&self.repo_root)?.writer()?;
+        let config = crate::board::director_migration::load(&self.repo_root)?;
         let mut board =
-            Board::open_for_root(&self.db_path, config.roster.is_some(), &self.repo_root)?;
+            Board::open_for_root(&self.db_path, config.explicit_seed(), &self.repo_root)?;
         board.sync_instances(&config, &self.repo_root)?;
         board.ensure_custom_channels(&config.channels)?;
         self.channel_config = active_channel_config(&config);
@@ -402,6 +403,15 @@ impl TuiDataLoader {
         }
 
         let mut raw_channels = board.list_channels()?;
+        // Resolve immutable peer bindings before projecting the UI. Keep the
+        // historical peer and channel ID intact in the Board.
+        let mut peers=board.conn().prepare("SELECT i.address FROM channels c JOIN instances i ON i.id=c.peer_instance_id WHERE c.id=?")?;
+        for ch in raw_channels.iter_mut().filter(|c| c.kind == "dm") {
+            use rusqlite::OptionalExtension;
+            if let Some(address) = peers.query_row([&ch.id], |r| r.get(0)).optional()? {
+                ch.peer = Some(address)
+            }
+        }
         raw_channels.retain(|c| {
             c.kind != "custom" || self.channel_config.get(&c.id).is_some_and(|c| c.enabled)
         });
@@ -643,10 +653,11 @@ impl TuiDataLoader {
     }
 
     pub fn poll_updates(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiPollUpdate> {
+        let _gate = crate::context::RuntimeContext::legacy(&self.repo_root)?.writer()?;
         let board = Board::open(&self.db_path)?;
         let curr_snapshot = board.change_snapshot("user")?;
 
-        let config = crate::config::Config::load(&self.repo_root)?;
+        let config = crate::board::director_migration::load(&self.repo_root)?;
         let config_changed = active_channel_config(&config) != self.channel_config
             || dm_reactive_roles(&config) != self.dm_reactive_roles
             || dm_harnesses(&config, &self.harness_probe) != self.dm_harnesses;

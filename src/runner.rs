@@ -1661,9 +1661,17 @@ pub fn launch_project_lead(
         .filter(|i| choices.contains(&i.address))
         .with_context(|| format!("select --project-lead from {}", choices.join(", ")))?;
     let name = instance.id.as_str();
-    let config_runner = config.resolve_role(&instance.role);
+    let declared = config.declared_role(&instance);
+    let config_runner = config.resolve_role(declared);
     let skill = if config.roster.is_some() {
-        skills::load_custom_skill(layout, &instance.role, &config.roles[&instance.role])?
+        skills::load_custom_skill(
+            layout,
+            declared,
+            config
+                .roles
+                .get(declared)
+                .context("missing Project Lead declaration")?,
+        )?
     } else {
         skills::load_skill(layout, "director")?
     };
@@ -1714,7 +1722,7 @@ pub fn launch_project_lead(
         };
         cmd.current_dir(home);
         apply_interactive_director_env(&mut cmd, repo_root, home)?;
-        cmd.env("AB_ACTOR", &instance.address)
+        cmd.env("AB_ACTOR", &instance.id)
             .env("AB_ROLE", &instance.role)
             .env("AB_INTERACTIVE_TOKEN", &token);
         if let Some(path) = &hooks.path_override {

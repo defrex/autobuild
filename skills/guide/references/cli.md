@@ -2,6 +2,10 @@
 
 # `ab` CLI Quick Reference
 
+## Checkout role migration
+
+Use `ab skills upgrade --migrate-roles --plan --json` to compare effective settings without writing. Optionally pass `--project-lead NAME` to both plan and apply. Drop `--plan` to apply. Personal recovery uses `ab skills upgrade --rollback-roles`. Shared rollback uses a reviewed Git revert. Ordinary skill plans and checks remain separate.
+
 Key commands and flags only.
 `ab <command> --help` is authoritative for the installed version.
 Placeholders are written `<like-this>`.

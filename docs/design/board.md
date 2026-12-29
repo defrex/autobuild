@@ -20,6 +20,11 @@ The Board keeps `tickets.id` as the foreign key and enforces uniqueness of `(sou
 
 Each Build stores an immutable `project_lead_instance_id` in addition to its Build Lead. The upgrade binds existing attempts to the original singleton, including terminal attempts, and fences earlier writers. An explicit checkout starts without an implicit Director. Shared messages retain their destination on replies. On explicit Boards an agent reads its destinations and wake references, including processed mentions, before pagination. Human history remains complete.
 
+### Migrated checkout Director
+
+The standalone `director_migration` singleton records version, original instance, preferred name, active flag, generation and private snapshot digest. The immutable default instance ID and role stay `director`. Reserve both spellings for that ID and update its display address, intake and explicit routing atomically. Reverse only a recorded migration on return to a legacy primary. Retain reservations for reapplication. Builds, sessions, overrides, timers, holds and message history stay keyed to the original instance. Profiles import settings without aliases.
+
+
 ## Multi-directory record boundaries
 
 ### Standalone assignments

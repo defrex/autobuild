@@ -190,10 +190,16 @@ fn checkout_role_home(root: &Path) -> Result<Option<PathBuf>> {
     if !checkout_role() {
         return Ok(None);
     }
-    let Some(roster) = config::Config::load(root)?.roster else {
+    let cfg = board::director_migration::load(root)?;
+    let Some(roster) = &cfg.roster else {
         return Ok(None);
     };
-    let name = field("AB_ROLE")?;
+    let mut name = field("AB_ROLE")?;
+    if name == "director" && cfg.migrated_name().is_some() {
+        let db = board::open_read_only(&config::board_db_path(root))?;
+        let binding = board::instances::lookup(&db, &name)?.context("missing Director binding")?;
+        name = cfg.declared_role(&binding).into();
+    }
     if roster.get(&name).is_none() {
         let db = board::open_read_only(&config::state_dir(root).join("board.db"))?;
         if board::instances::lookup(&db, &name)?.is_some_and(|i| i.kind == "chat") {
@@ -262,6 +268,7 @@ impl RuntimeContext {
             git::resolve_main_repo_root(cwd)?
         };
         let mut ctx = Self::legacy(&root)?;
+        let _guard = ctx.writer()?;
         ctx.validate(cwd, repo, false)?;
         Ok((root, ctx))
     }

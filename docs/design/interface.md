@@ -12,6 +12,11 @@ Start JSON adds `channel_id` and `lead_home` alongside the Build fields. Use the
 
 Use `ab build start <id> --project-lead <address>` and inspect the assignment with `ab build show <slug>`. JSON exposes `project_lead_instance_id`. Use `ab director --project-lead <address>`, `ab build reconcile --role <address>`, and `ab runner clear <address>` to operate on one Project Lead. Briefing show and set accept `--channel` and default to general. Named responder channels keep independent pins.
 
+### Existing Director addresses
+
+`ab skills upgrade --migrate-roles [--plan] [--project-lead NAME] [--json]` reports the proposed checkout change separately from skill drift. Use `--rollback-roles` alone for personal recovery. A file change awaits Board checks at startup. Status and the DM picker show the preferred Project Lead address. Resolve bound DM peers by instance ID so the old thread and running indicator survive the change. Either spelling opens that thread.
+
+
 ## Multi-directory presentation
 
 The initial live profile interface is headless. Use global `--profile PATH` with `up`, `status [--all]`, `msg post`, `msg read`, `inbox`, `ticket` or `restart`. Explicit `doctor --profile PATH` always previews offline. Profile status reports Board ID, state, selected repo names, activity, hooks and restart state even with zero repos. `status --checkout` inspects a bound or sole checkout. `status --repo NAME` selects one explicitly. Report its name, main root, HEAD (null on an unborn branch) and configured base. Refuse ambiguous or contradictory selection. Profile status includes addresses, roles, assignments, lifecycle, physical homes, requested paths and holds. A user or a live agent granted spawn can run `spawn ROLE --dir PATH [--name QUALIFIER] --prompt TEXT --reply-to CHANNEL [--thread ID]`. Text and JSON identify the address, role, home and assignment ID. The destination must be shared and the thread must belong to it. The user or authorized creator can run `terminate ADDRESS`.

@@ -116,6 +116,9 @@ impl Source {
     }
 
     pub fn team(id: &str, file: &Path, primary: Table, selection: Option<Import>) -> Result<Self> {
+        if primary.contains_key("director_migration") {
+            bail!("director_migration is checkout only")
+        }
         let base = file.parent().context("expected team file")?;
         let at = format!("{id} ({})", file.display());
         keys(
@@ -199,7 +202,7 @@ impl Source {
         let sel = selection.unwrap_or_else(|| Import {
             repos: identity(repos.keys()),
             trackers: identity(trackers.keys()),
-            roles: identity(roster.0.keys()),
+            roles: identity(roster.roles.keys()),
             channels: identity(
                 policy
                     .channels
@@ -275,7 +278,13 @@ impl Source {
                 {
                     continue;
                 }
-                if rows.insert(row.scope.clone(), row.clone()).is_some() {
+                let mut row = row.clone();
+                if row.scope == "director"
+                    && let Some(n) = &self.roster.migrated
+                {
+                    row.scope = n.clone()
+                }
+                if rows.insert(row.scope.clone(), row).is_some() {
                     bail!("duplicate runtime scope")
                 }
             }
@@ -307,9 +316,15 @@ impl Source {
             )?;
             if present {
                 for scope in self.sel.roles.keys().map(String::as_str).chain(["default"]) {
-                    if let Some(row) =
-                        board::Board::active_runner_override_tx(&tx, scope, &now.to_rfc3339())?
+                    let stored = if self.roster.migrated.as_deref() == Some(scope) {
+                        "director"
+                    } else {
+                        scope
+                    };
+                    if let Some(mut row) =
+                        board::Board::active_runner_override_tx(&tx, stored, &now.to_rfc3339())?
                     {
+                        row.scope = scope.into();
                         rows.insert(scope.into(), row);
                     }
                 }

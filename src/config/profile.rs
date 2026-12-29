@@ -417,7 +417,7 @@ impl Source {
                 }
                 self.runtime_origins(out, name, &row.scope);
             }
-            out.roster.0.insert(name.clone(), role);
+            out.roster.roles.insert(name.clone(), role);
         }
         for (old, name) in &sel.channels {
             let mut channel = self.policy.channels[old].clone();

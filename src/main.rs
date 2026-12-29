@@ -2032,6 +2032,30 @@ fn main() -> Result<()> {
     }
     let cwd = std::env::current_dir()?;
 
+    if let Commands::Skills {
+        cmd:
+            SkillsCmd::Upgrade {
+                migrate_roles,
+                rollback_roles,
+                project_lead,
+                plan,
+                ..
+            },
+    } = &cli.command
+        && (*migrate_roles || *rollback_roles)
+    {
+        let report = autobuild::skill_upgrade::migration::run(
+            &cwd,
+            *plan,
+            *rollback_roles,
+            project_lead.as_deref(),
+        )?;
+        print_json(&report)?;
+        if report.status == "blocked" {
+            exit_flushed(1)
+        }
+        return Ok(());
+    }
     let mut admission = None;
     let mut _writer = None;
     if let Commands::Up { handoff_from, .. } = &cli.command {
@@ -2452,6 +2476,7 @@ fn run_repo_command(
                 "permission denied: interactive session requires user"
             );
             let mut board = svc.open_board()?;
+            board.pin_checkout(&svc.repo_root, &svc.config)?;
             let code = if let Some(name) = project_lead {
                 autobuild::runner::launch_project_lead(
                     &svc.layout,
@@ -3806,6 +3831,7 @@ fn run_repo_command(
                     check,
                     ticket_body,
                     plan,
+                    ..
                 },
         } => {
             let cwd = std::env::current_dir()?;

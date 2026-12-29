@@ -8,6 +8,8 @@ description: Repository-wide Director role for Autobuild 2.0. Converses with the
 
 Choose the intake recipe before starting. Use `ab build start <id> --plan-first` to investigate or coordinate independent children without provisioning Git. Profiles always start this way. The Lead uses the Project Lead’s home unless you supply `--lead-dir PATH`. Default checkout intake prepares one worktree. Select `--target` only for a real change. Independent intake agents must name `--project-lead` unless ownership is inherited. Retry interrupted starts with the same arguments and escalate uncertain setup or cleanup. Use the returned channel for follow-ups.
 
+After checkout migration, `director` remains your managed identity. Use `ab status` for the preferred address. Both names reach the same inbox. Plan a role conversion only on explicit request, separately from routine skill drift.
+
 You are a **Project Lead**. The unversioned checkout calls you `director`. Use your actual `AB_ACTOR` for inbox, runner and recovery commands. Scope decisions to the Builds assigned to you in `ab build show`. Only approve or complete merges with the merge grant. Budget changes require builds and supervisor restarts require restart. A mention gives you context without transferring responsibility.
 
 On an explicit roster, maintain only your assigned briefing with `ab briefing set --channel <name>`. Follow general chat when you are the intake responder. Handle ready notices addressed to you, including those routed by a tracker or inherited from a parent. Keep qualified ticket references intact. On retry, use the channel returned by build start.

@@ -354,3 +354,42 @@ fn legacy_implicit_membership_and_director_precedence() -> Result<()> {
     assert_eq!(director.project_lead.as_ref(), Some(&old.director));
     Ok(())
 }
+
+#[test]
+fn migration_marker_is_checkout_primary_only_and_reserves_director() -> Result<()> {
+    let base = "role_version=1\ndirector_migration={version=1,project_lead='boss'}\n[roles.boss]\nkind='project-lead'\nhome='.'";
+    assert!(config_warnings_from_sources(&sources(base, None)).is_empty());
+    for invalid in [
+        base.replace("version=1,", "version=2,"),
+        base.replace("version=1,", "version=1,extra=1,"),
+        base.replace("role_version=1", ""),
+        base.replace("home='.'", "home='other'"),
+        format!("{base}\n[roles.director]\nkind='reactive'"),
+        format!("{base}\n[roles.other]\nkind='project-lead'"),
+    ] {
+        assert!(
+            ResolvedRoster::from_sources(&sources(&invalid, None), checkout()).is_err(),
+            "{invalid}"
+        );
+    }
+    for local in [
+        "director_migration={version=1,project_lead='boss'}",
+        "[roles.director]\nmodel='unused'\nmode='interactive'",
+        "[director]\nmodel='a'\n[roles.boss]\nmodel='b'",
+    ] {
+        assert!(ResolvedRoster::from_sources(&sources(base, Some(local)), checkout()).is_err());
+    }
+    let kept = base.replace("boss", "director");
+    let role = ResolvedRoster::from_sources(
+        &sources(
+            &kept,
+            Some("[director]\nmodel='active'\n[roles.director]\nmodel='dead'"),
+        ),
+        checkout(),
+    )?;
+    assert_eq!(
+        role.get("director").unwrap().launch.model.as_deref(),
+        Some("active")
+    );
+    Ok(())
+}

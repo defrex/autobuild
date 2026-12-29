@@ -71,6 +71,7 @@ sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 toml = "0.8"
+toml_edit = "0.22"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
 

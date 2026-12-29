@@ -977,6 +977,11 @@ impl Supervisor {
             return ConfigReloadOutcome::Unchanged;
         }
 
+        if self.config.migrated_name().is_some() && observed.active == FileState::Missing {
+            self.last_config_state = Some(observed);
+            return self
+                .record_config_error("restore primary and restart ab up for role rollback".into());
+        }
         if observed.active == FileState::Missing && observed.local == FileState::Missing {
             self.last_config_state = Some(observed);
             self.last_config_error = None;
@@ -1006,6 +1011,13 @@ impl Supervisor {
         self.last_config_state = Some(observed);
         match Config::from_sources_at(&sources, &primary_path) {
             Ok(mut new_cfg) => {
+                if self.config.migrated_name() != new_cfg.migrated_name()
+                    || crate::skill_upgrade::migration::incomplete(&self.repo_root).unwrap_or(true)
+                {
+                    return self.record_config_error(
+                        "role transition pending, complete migration and restart ab up".into(),
+                    );
+                }
                 new_cfg.tickets.resolve_checkout(&self.repo_root);
                 let sync = if !board_db_path(&self.repo_root).exists()
                     && !new_cfg.channels.values().any(|c| c.enabled)
@@ -1015,13 +1027,17 @@ impl Supervisor {
                 } else {
                     Board::open_for_root(
                         &board_db_path(&self.repo_root),
-                        new_cfg.roster.is_some(),
+                        new_cfg.explicit_seed(),
                         &self.repo_root,
                     )
                     .and_then(|mut b| {
                         anyhow::ensure!(!self.is_fenced(), LeaseLost);
                         b.sync_instances(&new_cfg, &self.repo_root)?;
-                        b.ensure_custom_channels(&new_cfg.channels)
+                        b.ensure_custom_channels(&new_cfg.channels)?;
+                        if self.admission.is_some() {
+                            b.pin_checkout(&self.repo_root, &new_cfg)?;
+                        }
+                        Ok(())
                     })
                 };
                 if let Err(err) = sync {
@@ -1092,7 +1108,7 @@ impl Supervisor {
         let identity = &self.admission.as_ref().unwrap().identity;
         let mut board = Board::open_bound(identity)?;
         board.migrate_as(
-            self.config.roster.is_some(),
+            self.config.explicit_seed(),
             &identity.checkouts.values().cloned().collect::<Vec<_>>(),
         )?;
         if let Some(ctx) = &self.profile {
@@ -1106,7 +1122,18 @@ impl Supervisor {
                 .map(|n| Ok((n.clone(), ctx.hook_child(n)?)))
                 .collect::<Result<_>>()?;
         } else {
+            if self.config.migrated_name().is_some()
+                || board.transition_pending(&self.repo_root)?
+                || board
+                    .instance("director")?
+                    .is_some_and(|i| i.address != "director")
+            {
+                self.config = crate::board::director_migration::load(&self.repo_root)?;
+            }
             board.sync_instances(&self.config, &self.repo_root)?;
+            if Config::load(&self.repo_root).is_ok_and(|disk| disk == self.config) {
+                board.pin_checkout(&self.repo_root, &self.config)?;
+            }
         }
         board.ensure_custom_channels(&self.config.channels)?;
         let ours = SupervisorHolder::current();
@@ -1732,7 +1759,7 @@ impl Supervisor {
         }
         let db_path = board_db_path(&self.repo_root);
         let mut board =
-            Board::open_for_root(&db_path, self.config.roster.is_some(), &self.repo_root)?;
+            Board::open_for_root(&db_path, self.config.explicit_seed(), &self.repo_root)?;
         board.bind_tracker(&self.config.tickets, false)?;
         if self.config.roster.is_some() {
             board.sync_instances(&self.config, &self.repo_root)?;
@@ -1808,7 +1835,9 @@ impl Supervisor {
                         .tickets
                         .project_lead
                         .as_ref()
-                        .map_or(board.is_intake(&id)?, |lead| lead == &id),
+                        .map_or(board.is_intake(&id)?, |lead| {
+                            self.config.stored_role(lead) == id
+                        }),
                 ) {
                     Ok(Some(w)) => self.log_sink.log(format!(
                         "[ab up] director health check enqueued (wake {})",
@@ -2214,7 +2243,7 @@ impl Supervisor {
                     .config
                     .roster
                     .as_ref()
-                    .and_then(|rs| rs.get(&i.role))
+                    .and_then(|rs| rs.get(self.config.declared_role(&i)))
                     .and_then(|r| r.project_lead.as_ref())
                     .unwrap_or(&self.config.director);
                 if !Path::new(&i.home).is_dir()
@@ -2894,7 +2923,9 @@ impl Supervisor {
         // One `## Restart Ready` snapshot (ADR 021 §4) feeds both prompt variants. A read error
         // omits it rather than blocking the Director turn.
         let restart_section = if self.config.roster.is_none()
-            || self.config.actor_has_capability(&i.role, "restart")
+            || self
+                .config
+                .actor_has_capability(self.config.declared_role(i), "restart")
         {
             crate::runner::format_restart_section(
                 board.supervisor_runtime().ok().flatten().as_ref(),
@@ -2923,7 +2954,14 @@ impl Supervisor {
             let mut builds = board.list_build_runner_overrides(None, false)?;
             if self.config.roster.is_some() {
                 let peers = board.project_leads()?;
-                repo.retain(|r| r.scope == i.address || !peers.contains(&r.scope));
+                repo.retain(|r| {
+                    r.scope == i.id || !peers.iter().any(|p| self.config.stored_role(p) == r.scope)
+                });
+                for row in &mut repo {
+                    if row.scope == i.id {
+                        row.scope.clone_from(&i.address)
+                    }
+                }
                 let owned: HashSet<_> = board
                     .list_builds(false)?
                     .into_iter()
@@ -2943,7 +2981,7 @@ impl Supervisor {
         .ok()
         .flatten();
 
-        let config_runner = self.config.resolve_role(&i.role);
+        let config_runner = self.config.resolve_role(self.config.declared_role(i));
         let runner_cfg = board
             .preview_effective_runner(&RunnerTarget::repo(&i.role), &config_runner)?
             .runner;
@@ -3061,7 +3099,7 @@ impl Supervisor {
                 .tickets
                 .project_lead
                 .as_deref()
-                .map_or(intake, |lead| lead == target);
+                .map_or(intake, |lead| self.config.stored_role(lead) == target);
             let ready_tickets: Vec<_> = board
                 .list_tickets(Some("ready"))?
                 .into_iter()
@@ -3096,8 +3134,8 @@ impl Supervisor {
                 &pending_timers,
                 Some(&display_tz_section),
                 self.config
-                    .custom_role(&i.role)
-                    .map(|r| (i.role.as_str(), r)),
+                    .custom_role(self.config.declared_role(i))
+                    .map(|r| (self.config.declared_role(i), r)),
             )?;
             if let Some(section) = &restart_section {
                 push_prompt_section(&mut prompt, section);

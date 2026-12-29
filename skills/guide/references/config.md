@@ -2,6 +2,10 @@
 
 # `autobuild.toml` Reference
 
+## Checkout role migration
+
+Only checkout primaries can pair `role_version = 1` with `director_migration = { version = 1, project_lead = "project-lead" }`. This Project Lead keeps the separate Director launch and skips shared runner defaults. Keep private overrides in local `[director]`, including fallback. If the old primary omitted the entire roles map, the marker also carries `implicit_reviewers = true` so a local roles table still replaces the implicit Codex reviewer defaults. Local `[roles.director]` launch fields remain ignored even when the preferred name is `director`. Move other keys out of that table. Never combine local `[director]` and a renamed launch override. Local role structure blocks conversion.
+
 The primary config lives at `autobuild.toml` (shared: repository policy, commit it) or `.autobuild/autobuild.toml` (personal: ignored, yours alone), never both; the schema is the same.
 Both present is an error: Autobuild never merges them, so move the unwanted one aside.
 `ab init` writes a starter file when no primary exists: `.autobuild/autobuild.toml` by default, `autobuild.toml` with `ab init --shared` or in a checkout that already vendors `.agents/skills`.

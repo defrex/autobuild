@@ -1868,7 +1868,10 @@ impl Board {
             .map(|p| Self::parent_owner(tx, &ticket.id, p))
             .transpose()?
             .flatten();
-        let recipient = inherited.or(assigned);
+        let recipient = inherited
+            .or(assigned)
+            .map(|n| super::instances::canonical(tx, &n))
+            .transpose()?;
         if profile && recipient.is_none() {
             bail!("select a tracker project_lead for intake")
         }

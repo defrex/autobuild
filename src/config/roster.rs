@@ -45,15 +45,19 @@ impl ResolvedRole {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ResolvedRoster(pub(super) BTreeMap<String, ResolvedRole>);
+pub struct ResolvedRoster {
+    pub(super) roles: BTreeMap<String, ResolvedRole>,
+    /// Checkout-only mapping. Profiles import the role without this alias.
+    pub(crate) migrated: Option<String>,
+}
 
 impl ResolvedRoster {
     pub fn get(&self, address: &str) -> Option<&ResolvedRole> {
-        self.0.get(address)
+        self.roles.get(address)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &ResolvedRole)> {
-        self.0
+        self.roles
             .iter()
             .map(|(address, role)| (address.as_str(), role))
     }
@@ -78,7 +82,7 @@ impl ResolvedRoster {
         Ok(resolve_sources(src, checkout)?.roster)
     }
 
-    fn legacy(config: &Config, checkout: &Path) -> Self {
+    pub(super) fn legacy(config: &Config, checkout: &Path) -> Self {
         let mut roster = Self::default();
         let custom = config
             .roles
@@ -100,7 +104,7 @@ impl ResolvedRoster {
                 Kind::BuildLead => vec!["spawn".into()],
                 _ => role.allow.unwrap_or_default(),
             };
-            roster.0.insert(
+            roster.roles.insert(
                 name.into(),
                 ResolvedRole {
                     kind,
@@ -190,7 +194,7 @@ fn parse(bytes: &[u8], file: &str) -> Result<Table> {
 // Structural fields stay in the primary. Other sections retain the existing
 // local policy. Merge partial fallback tables before checking required fields.
 fn local_roles(mut local: Table, base: &Table, primary: &str) -> Result<Table> {
-    for key in ["role_version", "director"] {
+    for key in ["role_version", "director", "director_migration"] {
         if local.contains_key(key) {
             bail!("{LOCAL_CONFIG_LABEL}: forbidden {key}");
         }
@@ -285,16 +289,32 @@ fn resolve(root: &Table, checkout: &Path, file: &str) -> Result<ResolvedRoster> 
     if let Some(key) = default.keys().next() {
         bail!("{file}: invalid roles.default.{key}");
     }
-    let mut roster = ResolvedRoster::default();
+    let mut roster = ResolvedRoster {
+        migrated: migration::marker(root)?.map(|m| m.project_lead),
+        ..Default::default()
+    };
+    let isolated = Launch::default();
     for (name, table) in roles {
+        let defaults = if roster.migrated.as_ref() == Some(&name) {
+            &isolated
+        } else {
+            &defaults
+        };
         let path = format!("{file}: roles.{name}");
         validate_role_name(&name, &path)?;
         if skills::is_non_role_skill(&name) {
             bail!("{path}: reserved reference skill");
         }
-        if let Some(role) = resolve_role(table, &defaults, checkout, &path)? {
-            roster.0.insert(name, role);
+        if let Some(role) = resolve_role(table, defaults, checkout, &path)? {
+            roster.roles.insert(name, role);
         }
+    }
+    if let Some(n) = &roster.migrated
+        && !roster.get(n).is_some_and(|r| {
+            r.project_lead.is_some() && r.home.as_deref() == Some(checkout) && r.has_bare_instance()
+        })
+    {
+        bail!("migration requires a bare checkout Project Lead")
     }
     let channels = section(root, "channels", file)?;
     let schedules = section(root, "schedules", file)?;
@@ -451,6 +471,7 @@ pub(super) struct Effective {
 pub(super) fn resolve_sources(src: &ConfigSources, checkout: &Path) -> Result<Effective> {
     let file = src.primary_label;
     let primary = parse(src.base.as_deref().unwrap_or_default(), file)?;
+    let marker = migration::marker(&primary)?;
     if !primary.contains_key("role_version") {
         let policy = Config::legacy_sources(src, &checkout.join(file))?;
         let roster = ResolvedRoster::legacy(&policy, checkout);
@@ -470,8 +491,24 @@ pub(super) fn resolve_sources(src: &ConfigSources, checkout: &Path) -> Result<Ef
     let (mut roster, mut policy) = versioned(&primary, checkout, file)?;
     let mut local = Table::new();
     if let Some(raw) = &src.local {
-        local = local_roles(parse(raw, LOCAL_CONFIG_LABEL)?, &primary, file)?;
+        let mut layer = parse(raw, LOCAL_CONFIG_LABEL)?;
         let mut merged = primary.clone();
+        if let Some(m) = marker {
+            if m.implicit_reviewers && layer.contains_key("roles") {
+                for reviewer in ["code-reviewer", "plan-reviewer"] {
+                    if let Some(role) = merged
+                        .get_mut("roles")
+                        .and_then(|rs| rs.get_mut(reviewer))
+                        .and_then(Value::as_table_mut)
+                        && role.get("runner").and_then(Value::as_str) == Some("codex")
+                    {
+                        role.remove("runner");
+                    }
+                }
+            }
+            migration::overlay(&mut layer, &m.project_lead, file)?;
+        }
+        local = local_roles(layer, &primary, file)?;
         merge_tables(&mut merged, local.clone());
         (roster, policy) = versioned(&merged, checkout, LOCAL_CONFIG_LABEL)?;
     }
@@ -489,6 +526,7 @@ pub(super) fn versioned(root: &Table, base: &Path, file: &str) -> Result<(Resolv
     let mut policy = root.clone();
     policy.remove("roles");
     policy.remove("role_version");
+    policy.remove("director_migration");
     let mut policy: Config = decode(policy.into(), file)?;
     policy.resolve_source_defaults();
     policy.validate_policy(file)?;

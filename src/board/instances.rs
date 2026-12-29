@@ -50,6 +50,12 @@ pub fn canonical(db: &Connection, name: &str) -> Result<String> {
 }
 
 pub fn lease_key(db: &Connection, resource: &str) -> Result<String> {
+    if let Some((name, suffix @ ("interactive" | "fallback-hold"))) = resource.rsplit_once(':')
+        && let Some(i) = lookup(db, name)?
+        && i.kind == "director"
+    {
+        return Ok(format!("{}:{suffix}", i.id));
+    }
     match resource.strip_prefix("turn:") {
         Some(name) => Ok(format!("turn:{}", canonical(db, name)?)),
         None => Ok(resource.into()),
@@ -176,6 +182,11 @@ impl Board {
 
         let mut enabled = Vec::new();
         for (name, r) in roster.iter().filter(|(_, r)| r.has_bare_instance()) {
+            let name = if !profile && roster.migrated.as_deref() == Some(name) {
+                "director"
+            } else {
+                name
+            };
             let kind = match r.kind {
                 Kind::ProjectLead => "director",
                 Kind::Reactive if !profile => "reactive",
@@ -203,10 +214,12 @@ impl Board {
     }
 
     pub fn sync_instances(&mut self, config: &crate::config::Config, root: &Path) -> Result<()> {
+        super::director_migration::check(self.conn(), config)?;
         if let Some(roster) = &config.roster {
             let tx = self.write_tx()?;
+            super::director_migration::check(&tx, config)?;
             Self::sync_defaults(&tx, roster, false)?;
-            tx.execute("UPDATE board_routing SET explicit=1,intake=(SELECT id FROM instances WHERE role=?1 AND is_default AND lifecycle='active'),checkout=?2",params![config.intake_responder,root.to_string_lossy()])?;
+            tx.execute("UPDATE board_routing SET explicit=1,intake=(SELECT id FROM instances WHERE role=?1 AND is_default AND lifecycle='active'),checkout=?2",params![config.intake_responder.as_deref().map(|n|config.stored_role(n)),root.to_string_lossy()])?;
             tx.commit()?;
             return Ok(());
         }
@@ -230,8 +243,20 @@ impl Board {
             return Ok(());
         }
         let tx = self.write_tx()?;
+        super::director_migration::check(&tx, config)?;
+        Self::sync_legacy(&tx, config, root)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(super) fn sync_legacy(
+        tx: &Connection,
+        config: &crate::config::Config,
+        root: &Path,
+    ) -> Result<()> {
+        let roles = config.enabled_reactive_names();
+        let enabled = serde_json::to_string(&roles)?;
         for role in &roles {
-            if let Some(i) = lookup(&tx, role)? {
+            if let Some(i) = lookup(tx, role)? {
                 ensure!(
                     i.kind == "reactive" && i.role == *role,
                     "reserved instance name {role}"
@@ -254,7 +279,6 @@ impl Board {
             "UPDATE board_routing SET checkout=?",
             [root.to_string_lossy()],
         )?;
-        tx.commit()?;
         Ok(())
     }
 }
@@ -490,13 +514,18 @@ pub(super) fn guards(db: &Connection) -> Result<()> {
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?
     {
-        ensure!(
-            table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-            "invalid table name"
-        );
-        for op in ["INSERT", "UPDATE", "DELETE"] {
-            db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_change_writer_v3(); END;"))?;
-        }
+        guard_table(db, &table)?;
+    }
+    Ok(())
+}
+
+pub(super) fn guard_table(db: &Connection, table: &str) -> Result<()> {
+    ensure!(
+        table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "invalid table name"
+    );
+    for op in ["INSERT", "UPDATE", "DELETE"] {
+        db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_change_writer_v3(); END;"))?;
     }
     Ok(())
 }

@@ -440,6 +440,15 @@ pub enum SkillsCmd {
         /// writing anything. Exits 0 for every tier; non-zero only when the run is refused
         #[arg(long, conflicts_with_all = ["check", "ticket_body"])]
         plan: bool,
+        /// Convert legacy checkout roles separately from skill updates.
+        #[arg(long, conflicts_with_all=["check","ticket_body"])]
+        migrate_roles: bool,
+        /// Restore the private personal role migration backup.
+        #[arg(long, conflicts_with_all=["check","ticket_body","plan","migrate_roles"])]
+        rollback_roles: bool,
+        /// Preferred portable address for the existing Director.
+        #[arg(long, requires = "migrate_roles")]
+        project_lead: Option<String>,
     },
 
     /// Expose the non-role skills (`ab-guide`, `ab-tickets`) to outside coding agents: a
@@ -1703,6 +1712,7 @@ mod tests {
                         check,
                         ticket_body,
                         plan,
+                        ..
                     },
             } => assert!(!check && !ticket_body && !plan),
             other => panic!("unexpected command: {other:?}"),
@@ -1716,6 +1726,7 @@ mod tests {
                         check,
                         ticket_body,
                         plan,
+                        ..
                     },
             } => assert!(check && !ticket_body && !plan),
             other => panic!("unexpected command: {other:?}"),
@@ -1730,6 +1741,7 @@ mod tests {
                         check,
                         ticket_body,
                         plan,
+                        ..
                     },
             } => assert!(!check && ticket_body && !plan),
             other => panic!("unexpected command: {other:?}"),
@@ -1747,6 +1759,7 @@ mod tests {
                         check,
                         ticket_body,
                         plan,
+                        ..
                     },
             } => assert!(!check && !ticket_body && plan),
             other => panic!("unexpected command: {other:?}"),

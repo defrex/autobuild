@@ -850,9 +850,10 @@ impl Service {
         }
         let build_context = env_nonempty("AB_BUILD");
         let layout = resolve_layout(&repo_root).layout()?;
-        let config = layout.load()?;
+        let guard = context.writer()?;
+        let config = crate::board::director_migration::load(&repo_root)?;
         Ok(Self {
-            _ownership: Some(context.writer()?),
+            _ownership: Some(guard),
             checkouts: context.identity.checkouts.values().cloned().collect(),
             identity: (!context.identity.id.is_empty()).then_some(context.identity),
             repo_root,
@@ -902,13 +903,14 @@ impl Service {
         build_context: Option<String>,
     ) -> Result<Self> {
         let layout = resolve_layout(&repo_root).layout()?;
-        let config = layout.load()?;
+        let guard = crate::context::RuntimeContext::legacy(&repo_root)?.writer()?;
+        let config = crate::board::director_migration::load(&repo_root)?;
         // A library client opening an independent checkout does not inherit
         // the host checkout's managed turn.
         let local =
             std::env::var_os("AB_REPO_ROOT").is_none_or(|root| Path::new(&root) == repo_root);
         Ok(Self {
-            _ownership: None,
+            _ownership: Some(guard),
             checkouts: crate::context::CheckoutBinding::new(&repo_root)
                 .into_iter()
                 .collect(),
@@ -1020,7 +1022,7 @@ impl Service {
             Some(identity) => {
                 let mut board = Board::open_bound(identity)?;
                 board.migrate_context(
-                    self.config.roster.is_some(),
+                    self.config.explicit_seed(),
                     &self.checkouts,
                     identity.profile.is_some(),
                 )?;
@@ -1029,7 +1031,7 @@ impl Service {
             }
             None => Board::open_with_checkouts(
                 &board_db_path(&self.repo_root),
-                self.config.roster.is_some(),
+                self.config.explicit_seed(),
                 &self.checkouts,
             )?,
         };
@@ -1063,7 +1065,7 @@ impl Service {
     }
 
     fn verified_role(&self) -> Result<String> {
-        Ok(self.verified_instance()?.role)
+        Ok(self.config.declared_role(&self.verified_instance()?).into())
     }
 
     fn verified_instance(&self) -> Result<crate::board::instances::Instance> {
@@ -1074,7 +1076,17 @@ impl Service {
             .instance(job.as_ref().map_or(&self.actor, |j| &j.instance))?
             .context("permission denied: unknown actor")?;
         anyhow::ensure!(
-            i.lifecycle == "active" && (job.is_some() || i.address == self.actor),
+            i.lifecycle == "active"
+                && (job.is_some()
+                    || if self.config.migrated_name() == Some(&i.address)
+                        && i.kind == "director"
+                        && i.id == "director"
+                        && i.role == "director"
+                    {
+                        i.id == self.actor
+                    } else {
+                        i.address == self.actor
+                    }),
             "permission denied: inactive or noncanonical actor"
         );
         if self.managed() {
@@ -1148,11 +1160,13 @@ impl Service {
     fn recovery_scope(&self, board: &Board, scope: &str) -> Result<String> {
         // A named recovery command must still reach its owner after disablement.
         // Only an unbound "director" is a legacy Project Lead selector.
-        if scope != "director" {
-            return Ok(scope.into());
-        }
-        if let Some(instance) = board.instance(scope)? {
+        if let Some(instance) = board.instance(scope)?
+            && instance.kind == "director"
+        {
             return Ok(instance.id);
+        }
+        if scope != "director" || board.instance(scope)?.is_some() {
+            return Ok(scope.into());
         }
         if let Some(rs) = &self.config.roster {
             let choices = rs
@@ -1984,7 +1998,7 @@ impl Service {
                 }
                 Board::open_with_checkouts(
                     &board_db_path(&self.repo_root),
-                    self.config.roster.is_some(),
+                    self.config.explicit_seed(),
                     &self.checkouts,
                 )
             };
@@ -2737,6 +2751,9 @@ impl Service {
         let wire_id = board.wire_id(&self.config.tickets, &ticket.id)?;
         let mut inherited = None;
         let choices = board.project_leads()?;
+        let actor_is_project_lead = choices
+            .iter()
+            .any(|name| self.config.stored_role(name) == self.actor);
         let mut selected = opts.project_lead.clone();
         if selected.is_none()
             && let Some(parent) = &ticket.parent_id
@@ -2748,13 +2765,13 @@ impl Service {
         }
         if selected.is_none() {
             anyhow::ensure!(
-                self.human() || choices.contains(&self.actor) || self.config.roster.is_none(),
+                self.human() || actor_is_project_lead || self.config.roster.is_none(),
                 "independent intake must select --project-lead from {}",
                 choices.join(", ")
             );
             selected = self.config.tickets.project_lead.clone();
         }
-        if selected.is_none() && choices.contains(&self.actor) {
+        if selected.is_none() && actor_is_project_lead {
             selected = Some(self.actor.clone());
         }
         if selected.is_none()
@@ -2771,7 +2788,7 @@ impl Service {
             .filter(|i| choices.contains(&i.address))
             .with_context(|| format!("select --project-lead from {}", choices.join(", ")))?;
         if let Some(roster) = &self.config.roster {
-            roster.validate_for_build(&owner.role)?;
+            roster.validate_for_build(self.config.declared_role(&owner))?;
         }
         // Blocker guard on the fresh projection, before any lease, worktree or build row.
         let unresolved_blockers = if ticket.blockers_resolved {
@@ -3400,7 +3417,11 @@ impl Service {
         if !self
             .config
             .roles
-            .get(binding.as_ref().map_or(role, |i| i.role.as_str()))
+            .get(
+                binding
+                    .as_ref()
+                    .map_or(role, |i| self.config.declared_role(i)),
+            )
             .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive))
             && board.chat_agent(role)?.is_none()
         {
@@ -3813,7 +3834,7 @@ impl Service {
             let agent = board.chat_agent(&peer)?;
             out.push(serde_json::json!({
                 "id": c.id,
-                "peer": c.peer,
+                "peer": board.instance(&peer)?.map(|i|i.address).or(c.peer),
                 "state": state,
                 "reason": reason,
                 "runner": agent.as_ref().map(|a| a.runner.clone()),

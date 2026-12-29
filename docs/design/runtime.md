@@ -8,6 +8,12 @@ Both dispatchers check the recorded home before claiming a wake and again immedi
 
 A profile Lead or a checkout Lead working outside its sole registered worktree receives Board identity, `AB_BUILD` and `AB_HOME` without the repository pair. Managed calls must stay within that home and cannot cross into nested foreign Git directories. Branch variables require a sole change. A checkout Lead in its sole worktree keeps the default checkout binding.
 
+### Checkout role transitions
+
+Start the migration-aware runtime on the old primary before landing. Startup, accepted reloads and interactive admission save validated primary and local sources in private, content-addressed snapshots under ignored checkout state (Git private storage if the exclusion is missing). During a pending transition or unfinished file recovery, independent commands and the UI use the active snapshot. Without a snapshot, drain and restart with the old primary first. Same-generation validation errors remain visible.
+
+Only standalone admission under lifetime locks, exclusive transfer gates and an immediate Board transaction may change the binding. A busy gate, open turn, live interactive lease or outstanding worker defers activation. Keep serving the old generation and restart after draining. An address collision requires a reviewed safe address. Keep `AB_ACTOR`, `AB_ROLE` and the recorded actor equal to `director` across fresh, interactive and resumed turns. Check credentials against that identity and grants against the selected declaration.
+
 ### Assigned Project Leads in a checkout
 
 Each active Project Lead runs in its instance home. On an explicit checkout, managed Project Lead and reactive commands must supply the canonical configured role home in `AB_HOME`. A home inside the checkout shares its Git binding. For an external home, commands must stay within that directory and cannot cross into a nested foreign Git repository. Any instance’s interactive lease blocks Board handoff. Its health interval, interactive lease, launch facts, fallback revision, cooldown and wake queue are independent. Only the selected intake Project Lead polls ready tickets. A separate reactive intake receives ticket wakes. Health scans include only owned Builds and count open specialist turns as activity. Interactive sessions use a fresh token whose digest holds the lease. Managed CLI calls verify the open turn or interactive lease before privileged operations.

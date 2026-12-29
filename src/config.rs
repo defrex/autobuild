@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 pub mod layout;
+pub(crate) mod migration;
 pub mod profile;
 pub mod roster;
 
@@ -739,7 +740,9 @@ fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning
     let mut acc = WarningAcc::new(file);
 
     for (key, value) in sorted_table_entries(root) {
-        if root.contains_key("role_version") && matches!(key, "role_version" | "roles") {
+        if root.contains_key("role_version")
+            && matches!(key, "role_version" | "roles" | "director_migration")
+        {
             continue;
         }
         if !KNOWN_TOP_LEVEL_KEYS.contains(&key) {
@@ -1858,6 +1861,9 @@ fn local_overlay(bytes: &[u8], primary_label: &str) -> Result<toml::Table> {
             toml_error_text(err)
         )
     })?;
+    if table.contains_key("director_migration") {
+        bail!("director_migration is primary only")
+    }
     let overlay = check_local_table(&table, CONFIG_KEY_RULES, primary_label)?;
     type_check_local_overlay(&overlay)?;
     Ok(overlay)
@@ -2204,7 +2210,7 @@ impl Config {
         let table = raw.parse::<toml::Table>().ok();
         if table
             .as_ref()
-            .is_some_and(|t| t.contains_key("role_version"))
+            .is_some_and(|t| t.contains_key("role_version") || t.contains_key("director_migration"))
         {
             bail!("{label}: role_version is a preview and cannot be used in live configuration");
         }
@@ -2274,7 +2280,7 @@ impl Config {
             .as_deref()
             .and_then(|s| std::str::from_utf8(s).ok())
             .and_then(|s| s.parse::<toml::Table>().ok())
-            .is_some_and(|t| t.contains_key("role_version"))
+            .is_some_and(|t| t.contains_key("role_version") || t.contains_key("director_migration"))
         {
             let root = base_path
                 .ancestors()
@@ -2330,6 +2336,12 @@ impl Config {
                         args: Some(r.launch.args.clone()),
                     },
                 );
+            }
+            // Legacy display and timeout consumers still read this projection.
+            if let Some(n) = &snapshot.roster.migrated
+                && let Some(settings) = snapshot.roster.get(n).and_then(|r| r.project_lead.as_ref())
+            {
+                cfg.director = settings.clone();
             }
             cfg.roster = Some(snapshot.roster);
             return Ok(cfg);
@@ -2775,6 +2787,15 @@ impl Config {
     }
 
     pub fn uses_claude_runner(&self) -> bool {
+        if let Some(rs) = &self.roster {
+            return rs.iter().any(|(_, r)| {
+                r.launch.runner == "claude"
+                    || r.project_lead
+                        .as_ref()
+                        .and_then(|d| d.fallback.as_ref())
+                        .is_some_and(|f| f.runner == "claude")
+            });
+        }
         self.roles.iter().any(|(name, r)| {
             r.kind.is_some()
                 && r.enabled.unwrap_or(true)

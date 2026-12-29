@@ -64,3 +64,7 @@ This is a skill-upgrade diff: upstream default changes merged into the repositor
 - local policy lost in the merge (diff the pre-upgrade live skill against the result);
 - repository-specific text left in, or moved into, upstream sections instead of `## Repository Customizations`;
 - an intact frontmatter `name` in every `SKILL.md`.
+
+## Optional checkout role conversion
+
+Only when requested, run `ab skills upgrade --migrate-roles --plan` separately. Check equivalence before dropping `--plan`. Use the reviewed worktree for an explicitly requested conversion. Verify and land the primary with normal review, then restart. Roll back with a reviewed revert.
