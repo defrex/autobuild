@@ -399,6 +399,45 @@ fn json_message(json: Option<&Value>, body: &[u8], s: &Sanitizer) -> String {
     }
 }
 
+/// Most `errors[]` reasons kept on an [`HttpError`].
+const MAX_ERROR_DETAILS: usize = 5;
+
+/// REST `errors[]`: each object's `message`, else `field`/`code` joined, or a bare string; empty
+/// entries skipped; every value through the sanitizer.
+fn error_details(json: Option<&Value>, s: &Sanitizer) -> Vec<String> {
+    let Some(errors) = json.and_then(|j| j.get("errors")).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    errors
+        .iter()
+        .filter_map(|e| {
+            let raw = match e {
+                Value::String(text) => text.clone(),
+                Value::Object(_) => {
+                    let text = |k: &str| {
+                        e.get(k)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                    };
+                    match text("message") {
+                        Some(m) => m.to_owned(),
+                        None => [text("field"), text("code")]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    }
+                }
+                _ => return None,
+            };
+            let raw = raw.trim();
+            (!raw.is_empty()).then(|| s.text(raw, MESSAGE_CAP))
+        })
+        .take(MAX_ERROR_DETAILS)
+        .collect()
+}
+
 fn graphql_errors(json: Option<&Value>, s: &Sanitizer) -> Vec<GraphQlError> {
     let Some(errors) = json.and_then(|j| j.get("errors")).and_then(Value::as_array) else {
         return Vec::new();
@@ -804,6 +843,7 @@ impl GitHubClient {
         GitHubApiError::Http(Box::new(HttpError {
             status: ex.resp.status,
             message: json_message(json.as_ref(), &ex.resp.body, &ex.sanitizer),
+            details: error_details(json.as_ref(), &ex.sanitizer),
             documentation_url: doc_url(json.as_ref(), &ex.sanitizer),
             request_id: request_id(&ex.resp, &ex.sanitizer),
             rate_limit: ex.snapshot.clone(),

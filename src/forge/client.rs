@@ -1,5 +1,6 @@
-//! Short-lived forge adapter client (`ab merge approve/complete`, `ab doctor`):
-//! spawn → `initialize` → protocol/capability check → one RPC → `shutdown`.
+//! Short-lived forge adapter client (`ab merge approve/complete`, `ab doctor`, mechanical PRs):
+//! spawn → `initialize` → protocol/capability check → one RPC (`pr.get`, `pr.create`,
+//! `pr.merge` or `forge.validate`) → `shutdown`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,9 +8,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use ab_forge_protocol::{
-    EmptyParams, ForgeValidateResult, InitializeParams, InitializeResult, JsonRpcError,
-    METHOD_FORGE_VALIDATE, METHOD_PR_GET, METHOD_PR_MERGE, PROTOCOL_VERSION, PrGetParams,
-    PrGetResult, PrMergeParams, PrMergeResult,
+    EmptyParams, ForgeCapabilities, ForgeValidateResult, InitializeParams, InitializeResult,
+    JsonRpcError, METHOD_FORGE_VALIDATE, METHOD_PR_CREATE, METHOD_PR_GET, METHOD_PR_MERGE,
+    PROTOCOL_VERSION, PrCreateParams, PrCreateResult, PrGetParams, PrGetResult, PrMergeParams,
+    PrMergeResult,
 };
 use anyhow::{Result, bail};
 
@@ -81,7 +83,8 @@ impl ForgeAdapterClient {
         })
     }
 
-    /// Session deadline: `initialize` plus the operation (`pr.get`, `forge.validate`), or only
+    /// Session deadline: `initialize` plus the operation (`pr.get`, `pr.create`,
+    /// `forge.validate`), or only
     /// `initialize` for `pr.merge`.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -127,6 +130,33 @@ impl ForgeAdapterClient {
     pub fn pr_get(&self, params: &PrGetParams) -> Result<PrGetResult> {
         let (_, res) =
             self.execute_session(|init, io| io.rpc(METHOD_PR_GET, params, &init.name))?;
+        Ok(res)
+    }
+
+    /// The adapter's advertised capabilities (handshake only, no RPC). Lets a caller check
+    /// `create_pr` before doing work that only makes sense if `pr.create` is available.
+    pub fn capabilities(&self) -> Result<ForgeCapabilities> {
+        let (_, caps) = self.execute_session(|init, _| Ok(init.capabilities.clone()))?;
+        Ok(caps)
+    }
+
+    /// `pr.create`; requires `capabilities.create_pr`. Without it the host refuses before
+    /// sending anything with a [`ForgeRpcError`] for which
+    /// [`ForgeRpcError::is_unsupported_capability`] holds. Runs under the shared session deadline;
+    /// the call is idempotent for an open `head -> base` PR, so a timeout is safe to retry.
+    pub fn pr_create(&self, params: &PrCreateParams) -> Result<PrCreateResult> {
+        let (_, res) = self.execute_session(|init, io| {
+            if !init.capabilities.create_pr {
+                return Err(ForgeRpcError {
+                    adapter: init.name.clone(),
+                    code: ab_forge_protocol::ERR_UNSUPPORTED_CAPABILITY,
+                    message: "adapter does not support capability `create_pr`".to_string(),
+                    data: None,
+                }
+                .into());
+            }
+            io.rpc(METHOD_PR_CREATE, params, &init.name)
+        })?;
         Ok(res)
     }
 

@@ -145,6 +145,12 @@ impl ForgeRpcError {
         self.code == ab_forge_protocol::ERR_NOT_MERGEABLE
     }
 
+    /// The adapter lacks the capability the call needs (e.g. `create_pr`), whether the host
+    /// refused before sending or the adapter answered `-32003`.
+    pub fn is_unsupported_capability(&self) -> bool {
+        self.code == ab_forge_protocol::ERR_UNSUPPORTED_CAPABILITY
+    }
+
     pub fn retry_after_seconds(&self) -> Option<u64> {
         self.data
             .as_ref()

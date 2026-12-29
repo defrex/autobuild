@@ -2,6 +2,7 @@
 
 - **Status:** Decided
 - **Date:** 2026-12-05
+- **Amended:** 2026-12-29 by [ADR 030](030-tiered-deterministic-upgrades.md) §3 (optional `pr.create` capability for ticketless mechanical PRs)
 
 ## Context
 
@@ -69,6 +70,6 @@ Following [ADR 004](004-implementation-stack.md) and Autobuild 2.0's light-touch
 
 ## Deferred (`[OPEN]`)
 
-- **Out-of-process `pr.open` RPC:** Agents use `gh pr create` directly for richer descriptions and template support. An optional `pr.open` capability can be added additively to `ab-forge-protocol` later if non-`gh` forges (GitLab, Gitea, Forgejo) need a uniform creation CLI.
+- **Out-of-process `pr.open` RPC:** Agents use `gh pr create` directly for richer descriptions and template support. An optional `pr.open` capability can be added additively to `ab-forge-protocol` later if non-`gh` forges (GitLab, Gitea, Forgejo) need a uniform creation CLI. **Resolved** by [ADR 030](030-tiered-deterministic-upgrades.md) §3 as the optional `pr.create` capability (`capabilities.create_pr`), used for ticketless mechanical PRs; agent-led builds still use `gh pr create`.
 - **Additional first-party forge adapters (GitLab, Gitea/Forgejo, Bitbucket):** Follow-up binaries speaking the same `ab-forge-protocol` NDJSON contract.
 - **Built-in webhook ingress server:** Deferred; teams wanting webhook delivery today can attach a small webhook bridge via `[forge] provider = "command"`.

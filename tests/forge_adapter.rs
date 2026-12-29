@@ -555,6 +555,92 @@ fn client_merge_without_capability_suggests_local() {
 }
 
 #[test]
+fn client_pr_create_creates_then_reuses() {
+    use ab_forge_protocol::{PrCreateParams, PrState};
+    use autobuild::forge::client::ForgeAdapterClient;
+
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    let (cfg, state, trace) = forge_test_config(root, &[]);
+    seed_pr(&state, 42, "ab/other", "aaaa");
+    let client = ForgeAdapterClient::for_config(root, &cfg).unwrap();
+    assert!(client.capabilities().unwrap().create_pr);
+
+    let params = PrCreateParams {
+        head: "ab/upgrade".into(),
+        base: "main".into(),
+        title: "Upgrade skills".into(),
+        body: "Mechanical upgrade.".into(),
+        draft: false,
+    };
+    let created = client.pr_create(&params).unwrap();
+    assert_eq!(created.number, 43);
+    assert_eq!(created.state, PrState::Open);
+    assert!(!created.existing);
+    assert!(!created.head_sha.is_empty());
+
+    let again = client.pr_create(&params).unwrap();
+    assert_eq!(again.number, created.number);
+    assert_eq!(again.head_sha, created.head_sha);
+    assert!(again.existing);
+
+    // A draft for another base is a new PR.
+    let draft = client
+        .pr_create(&PrCreateParams {
+            base: "release".into(),
+            draft: true,
+            ..params.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        (draft.number, draft.state, draft.existing),
+        (44, PrState::Draft, false)
+    );
+
+    let creates = traced_requests(&trace, "pr.create");
+    assert_eq!(creates.len(), 3);
+    assert_eq!(
+        creates[0]["params"],
+        json!({"head": "ab/upgrade", "base": "main", "title": "Upgrade skills",
+               "body": "Mechanical upgrade.", "draft": false})
+    );
+    assert_eq!(creates[2]["params"]["draft"], true);
+}
+
+#[test]
+fn client_pr_create_without_capability_is_unsupported() {
+    use ab_forge_protocol::PrCreateParams;
+    use autobuild::forge::ForgeRpcError;
+    use autobuild::forge::client::ForgeAdapterClient;
+
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    for flag in ["--disable-caps", "--omit-caps"] {
+        let (cfg, _, trace) = forge_test_config(root, &[flag, "create_pr"]);
+        let client = ForgeAdapterClient::for_config(root, &cfg).unwrap();
+        let caps = client.capabilities().unwrap();
+        assert!(!caps.create_pr, "{flag}");
+        assert!(caps.merge && caps.watch && caps.validate, "{flag}");
+        let err = client
+            .pr_create(&PrCreateParams {
+                head: "ab/upgrade".into(),
+                base: "main".into(),
+                title: "Upgrade".into(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        let rpc = err
+            .downcast_ref::<ForgeRpcError>()
+            .unwrap_or_else(|| panic!("{flag}: {err:#}"));
+        assert!(rpc.is_unsupported_capability(), "{flag}: {rpc}");
+        assert_eq!(rpc.adapter, "fake-forge");
+        assert!(rpc.to_string().contains("`create_pr`"), "{rpc}");
+        assert!(traced_requests(&trace, "pr.create").is_empty(), "{flag}");
+        fs::remove_file(&trace).unwrap();
+    }
+}
+
+#[test]
 fn client_rejects_protocol_version_mismatch() {
     use ab_forge_protocol::PrGetParams;
     use autobuild::forge::client::ForgeAdapterClient;

@@ -1,4 +1,8 @@
-//! `pr.get` and `pr.merge` (forge.md §6.3).
+//! `pr.get`, `pr.create` and `pr.merge` (forge.md §6.3).
+//!
+//! `pr.create` POSTs first and, on a non-rate-limited `422`, re-queries the open
+//! PRs for `head -> base`: a match (an existing or concurrently created PR) is
+//! returned unchanged with `existing: true`.
 //!
 //! `pr.merge` applies one reconciliation function, in a fixed merged-first
 //! order, to **every** fetch of the PR: the pre-check and each re-fetch after
@@ -6,7 +10,10 @@
 //! always yields `already_merged` (with a diagnostic when it landed at a head
 //! other than the verified one) and nothing further is sent.
 
-use ab_forge_protocol::{PrGetParams, PrGetResult, PrMergeParams, PrMergeResult, PrMergeStatus};
+use ab_forge_protocol::{
+    PrCreateParams, PrCreateResult, PrGetParams, PrGetResult, PrMergeParams, PrMergeResult,
+    PrMergeStatus,
+};
 use ab_github::{GitHubApiError, Method, RestOutcome, RestRequest, encode_path_segment};
 use serde_json::{Value, json};
 
@@ -129,6 +136,103 @@ fn find_by_branch(repo: &Repo<'_>, branch: &str) -> Result<Option<u64>, GitHubAp
         .find(|v| v.get("state").and_then(Value::as_str) == Some("open"))
         .and_then(number)
         .or_else(|| items.first().and_then(number)))
+}
+
+/// `pr.create`: open a PR for `head -> base`, or return the open one unchanged.
+pub fn pr_create(ctx: &Ctx, p: PrCreateParams) -> Result<PrCreateResult, AdapterError> {
+    let repo = ctx.gate()?;
+    let head = p.head.trim();
+    let base = p.base.trim();
+    let title = p.title.trim();
+    for (name, value) in [("head", head), ("base", base), ("title", title)] {
+        if value.is_empty() {
+            return Err(AdapterError::invalid_input(format!(
+                "pr.create needs a non-empty {name}"
+            )));
+        }
+    }
+    if head.contains(':') {
+        return Err(AdapterError::invalid_input(
+            "pr.create head must be a branch in this repository; fork heads (`owner:branch`) are not supported",
+        ));
+    }
+    let post = RestRequest::new(Method::Post, format!("{}/pulls", repo.base())).json(json!({
+        "title": title,
+        "head": head,
+        "base": base,
+        "body": p.body,
+        "draft": p.draft,
+    }));
+    match repo.client.rest(post) {
+        Ok(RestOutcome::Modified(resp)) => {
+            let pr = pull_from_json(&resp.body).map_err(|message| {
+                ctx.map_err(&GitHubApiError::Decode {
+                    message: format!("create pull request response: {message}"),
+                })
+            })?;
+            Ok(create_result(pr, false))
+        }
+        Ok(RestOutcome::NotModified { .. }) => Err(AdapterError::upstream(
+            "unexpected 304 Not Modified from the create pull request endpoint",
+        )),
+        Err(e) if e.status() == Some(422) && !e.is_rate_limited() => {
+            match find_open_pull(&repo, head, base).map_err(|e| ctx.map_err(&e))? {
+                Some(pr) => Ok(create_result(pr, true)),
+                None => {
+                    let mut message = format!(
+                        "GitHub refused to create the pull request: {}",
+                        e.message().unwrap_or("validation failed")
+                    );
+                    if !e.details().is_empty() {
+                        message.push_str(": ");
+                        message.push_str(&e.details().join("; "));
+                    }
+                    Err(AdapterError::invalid_input(message))
+                }
+            }
+        }
+        Err(e) => Err(ctx.map_err(&e)),
+    }
+}
+
+fn create_result(pr: PullInfo, existing: bool) -> PrCreateResult {
+    PrCreateResult {
+        number: pr.wire.number,
+        url: pr.wire.url,
+        head_sha: pr.wire.head_sha,
+        state: pr.wire.state,
+        existing,
+    }
+}
+
+/// The newest open PR for `{owner}:{head}` into `base`.
+fn find_open_pull(
+    repo: &Repo<'_>,
+    head: &str,
+    base: &str,
+) -> Result<Option<PullInfo>, GitHubApiError> {
+    let req = RestRequest::get(format!("{}/pulls", repo.base()))
+        .query("state", "open")
+        .query("head", format!("{}:{head}", repo.slug.owner()))
+        .query("base", base)
+        .query("per_page", "10");
+    let body = match repo.client.rest(req)? {
+        RestOutcome::Modified(resp) => resp.body,
+        RestOutcome::NotModified { .. } => {
+            return Err(GitHubApiError::Decode {
+                message: "unexpected 304 Not Modified for an unconditional request".into(),
+            });
+        }
+    };
+    let Some(items) = body.as_array() else {
+        return Err(GitHubApiError::Decode {
+            message: "open pull request list is not a JSON array".into(),
+        });
+    };
+    items
+        .first()
+        .map(|v| pull_from_json(v).map_err(|message| GitHubApiError::Decode { message }))
+        .transpose()
 }
 
 /// A terminal `pr.merge` outcome.

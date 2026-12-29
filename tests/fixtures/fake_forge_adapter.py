@@ -6,6 +6,12 @@ State (`--state-file`, flock-protected JSON shared by every adapter process):
                     mergeable, merged, merge_commit_sha}},
      "_counts": {...}}           # persistent --fail-count / --hang-count bookkeeping
 `pr.merge` mutates it (marks the PR merged) so a later `pr.get` reflects the merge.
+`pr.create` returns the open (or draft) PR for `head -> base` with `existing: true`, else
+allocates the next number (`head_sha = sha1("head-" + head)`) and returns `existing: false`.
+
+Capabilities (`watch`, `merge`, `validate`, `create_pr`) are all `true` by default.
+`--disable-caps <csv>` advertises the listed ones as `false`; `--omit-caps <csv>` drops their
+keys entirely (a legacy adapter that predates them).
 
 `--trace-file`: one JSON line per received request, written BEFORE handling it:
     {"method": m, "id": id, "params": p}
@@ -185,6 +191,7 @@ def main():
     ap.add_argument("--version", default="0.1.0")
     ap.add_argument("--protocol-version", type=int, default=1)
     ap.add_argument("--disable-caps", default="")
+    ap.add_argument("--omit-caps", default="")
     ap.add_argument("--init-warning", action="append", default=[])
     ap.add_argument("--fail-method", action="append", default=[])
     ap.add_argument("--fail-code", type=int, default=ERR_UPSTREAM_ERROR)
@@ -204,7 +211,9 @@ def main():
     args = ap.parse_args()
 
     disabled = {c.strip() for c in args.disable_caps.split(",") if c.strip()}
-    caps = {k: k not in disabled for k in ("watch", "merge", "validate")}
+    omitted = {c.strip() for c in args.omit_caps.split(",") if c.strip()}
+    caps = {k: k not in disabled
+            for k in ("watch", "merge", "validate", "create_pr") if k not in omitted}
     writer = Writer()
     store = Store(args.state_file)
     stop = threading.Event()
@@ -345,6 +354,33 @@ def main():
             elif method == "pr.get":
                 pr = store.with_state(lambda d: find_pr(d, params))
                 result(rid, {"pr": pr, "diagnostics": []})
+            elif method == "pr.create":
+                def do_create(data):
+                    head, base = params.get("head"), params.get("base")
+                    for pr in data["prs"].values():
+                        if (pr.get("head_branch") == head and pr.get("base_branch") == base
+                                and pr.get("state") in ("open", "draft")):
+                            return {"number": pr["number"], "url": pr.get("url", ""),
+                                    "head_sha": pr.get("head_sha", ""), "state": pr["state"],
+                                    "existing": True}
+                    number = max((int(n) for n in data["prs"]), default=0) + 1
+                    pr = {
+                        "number": number,
+                        "url": f"https://forge.example/o/r/pull/{number}",
+                        "title": params.get("title", ""),
+                        "state": "draft" if params.get("draft") else "open",
+                        "head_branch": head,
+                        "base_branch": base,
+                        "head_sha": hashlib.sha1(f"head-{head}".encode()).hexdigest(),
+                        "mergeable": True,
+                        "merged": False,
+                        "merge_commit_sha": None,
+                    }
+                    data["prs"][str(number)] = pr
+                    return {"number": number, "url": pr["url"], "head_sha": pr["head_sha"],
+                            "state": pr["state"], "existing": False}
+
+                result(rid, store.with_state(do_create, write=True))
             elif method == "pr.merge":
                 if args.pre_merge_exec:
                     failure = run_pre_merge_hook()

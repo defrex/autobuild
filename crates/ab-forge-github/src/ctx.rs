@@ -82,7 +82,7 @@ impl Ctx {
         let mut out = self.report.warnings.clone();
         if !self.report.errors.is_empty() {
             out.push(format!(
-                "github forge configuration is invalid; pr.get/pr.merge are refused until fixed (run `ab doctor`): {}",
+                "github forge configuration is invalid; pr.get/pr.create/pr.merge are refused until fixed (run `ab doctor`): {}",
                 self.report.errors.join("; ")
             ));
         }
