@@ -593,6 +593,16 @@ fn active_build_and_orphan_hold_prevent_transfer() {
         assert!(receiver.admit(&grants).is_err());
         board.conn().execute("DELETE FROM leases", []).unwrap();
     }
+    // Profiles have no implicit Director. Model an existing owned Build for handoff.
+    assert!(board.instance("director").unwrap().is_none());
+    board
+        .conn()
+        .execute(
+            "INSERT INTO instances(id,kind,role,address,home,lifecycle,is_default)
+         VALUES('owner','director','owner','owner',?1,'active',1)",
+            [root.to_str().unwrap()],
+        )
+        .unwrap();
     board
         .create_build(
             "active",

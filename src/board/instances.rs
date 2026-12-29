@@ -250,6 +250,12 @@ impl Board {
 
 pub(super) fn register(db: &Connection) -> Result<()> {
     db.create_scalar_function(
+        "ab_assignment_writer_v2",
+        0,
+        FunctionFlags::SQLITE_INNOCUOUS,
+        |_| Ok(1),
+    )?;
+    db.create_scalar_function(
         "ab_assignment_writer",
         0,
         FunctionFlags::SQLITE_INNOCUOUS,
@@ -331,7 +337,7 @@ pub(super) fn schema_current(db: &Connection) -> Result<bool> {
          WHERE t.name='instance_chat'
             OR (t.type='table' AND t.name NOT LIKE 'sqlite_%' AND
                (SELECT count(*) FROM sqlite_schema g WHERE g.type='trigger'
-                AND g.tbl_name=t.name AND g.sql LIKE '%ab_assignment_writer()%')!=3)",
+                AND g.tbl_name=t.name AND g.sql LIKE '%ab_assignment_writer_v2()%')!=3)",
         )?
         .exists([])?;
     if missing {
@@ -456,7 +462,7 @@ pub(super) fn migrate(db: &Connection, seed: bool, profile: bool) -> Result<()> 
             "invalid table name"
         );
         for op in ["INSERT", "UPDATE", "DELETE"] {
-            db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_assignment_writer(); END;"))?;
+            db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_assignment_writer_v2(); END;"))?;
         }
     }
     Ok(())

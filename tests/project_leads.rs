@@ -594,6 +594,7 @@ fn fallback_is_scoped_across_restart() {
     let mut b = Board::open_and_init(&path).unwrap();
     use autobuild::supervisor::{orphan, reconcile::Reconciler};
     let rec = Reconciler {
+        profile: None,
         repo_root: tmp.path(),
         config: &config,
         guard: None,

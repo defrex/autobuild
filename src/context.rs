@@ -193,9 +193,14 @@ fn checkout_role_home(root: &Path) -> Result<Option<PathBuf>> {
     let Some(roster) = config::Config::load(root)?.roster else {
         return Ok(None);
     };
-    let role = roster
-        .get(&field("AB_ROLE")?)
-        .context("unknown checkout role")?;
+    let name = field("AB_ROLE")?;
+    if roster.get(&name).is_none() {
+        let db = board::open_read_only(&config::state_dir(root).join("board.db"))?;
+        if board::instances::lookup(&db, &name)?.is_some_and(|i| i.kind == "chat") {
+            return Ok(None);
+        }
+    }
+    let role = roster.get(&name).context("unknown checkout role")?;
     if matches!(role.kind, Kind::ProjectLead | Kind::Reactive) {
         return Ok(role
             .home
@@ -218,18 +223,6 @@ fn absolute(key: &str) -> Result<PathBuf> {
         "invalid managed {key}"
     );
     Ok(p)
-}
-/// A single-checkout chat may work outside Git. Its Board supplies the
-/// setup root only after checking the managed chat and exact turn.
-pub fn managed_root(cwd: &Path) -> Result<PathBuf> {
-    if managed() && env::var_os("AB_REPO_ROOT").is_none() {
-        let state = absolute("AB_BOARD_STATE")?;
-        let id = Identity::read(&state)?.context("missing managed Board")?;
-        let root = id.legacy.context("missing AB_PROFILE")?;
-        RuntimeContext::legacy(&root)?.validate(cwd, None, false)?;
-        return Ok(root);
-    }
-    git::resolve_main_repo_root(cwd)
 }
 pub fn profile_selector(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
     let chosen = explicit.map(Path::canonicalize).transpose()?;
@@ -258,7 +251,12 @@ impl RuntimeContext {
             managed() && profile_selector(None)?.is_none(),
             "expected managed checkout"
         );
-        let root = if checkout_role() {
+        let root = if env::var_os("AB_REPO_ROOT").is_none() {
+            Identity::read(&absolute("AB_BOARD_STATE")?)?
+                .context("missing managed Board")?
+                .legacy
+                .context("missing AB_PROFILE")?
+        } else if checkout_role() {
             absolute("AB_REPO_ROOT")?
         } else {
             git::resolve_main_repo_root(cwd)?

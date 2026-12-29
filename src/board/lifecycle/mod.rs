@@ -943,7 +943,7 @@ impl Board {
                     &now,
                 )?;
             } else {
-                let body = if !super::assignments::director(&tx)? {
+                let body = if super::read_identity(&tx)?.is_some_and(|id| id.profile.is_some()) {
                     format!(
                         "Turn {turn_id} for {} held after restart: {hold_reason}. Verify the process identity before stopping leftover processes. Check ab status after the next scan.",
                         turn.actor

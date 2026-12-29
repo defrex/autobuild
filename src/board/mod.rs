@@ -574,8 +574,8 @@ impl Board {
     pub fn open_and_init_with_roster(db_path: &Path, explicit: bool) -> Result<Self> {
         Self::initialize(db_path, explicit, false)
     }
-    pub(crate) fn init_mode(db_path: &Path, profile: bool) -> Result<Self> {
-        Self::initialize(db_path, false, profile)
+    pub(crate) fn init_profile(db_path: &Path) -> Result<Self> {
+        Self::initialize(db_path, false, true)
     }
     fn initialize(db_path: &Path, explicit: bool, profile: bool) -> Result<Self> {
         let mut board = Self::open(db_path)?;
@@ -970,7 +970,7 @@ impl Board {
         let ownership_triggers = "
             SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (
                 name IN ('owner_insert','owner_update','bind_reconcile_turn')
-                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_assignment_writer%')
+                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_assignment_writer_v2%')
             ) HAVING count(*)=4";
         if !instances::schema_current(conn)?
             || !Self::table_columns(conn, "builds")?.contains("project_lead_instance_id")

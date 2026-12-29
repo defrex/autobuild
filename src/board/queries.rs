@@ -3220,7 +3220,8 @@ impl Board {
                 Some(super::instances::canonical(tx, id)?)
             } else if let Some(root) = thread_id {
                 tx.query_row(
-                    "SELECT destination_instance_id FROM messages WHERE id=? AND channel_id=?",
+                    "SELECT destination_instance_id FROM messages WHERE id=? AND channel_id=?
+                     AND (SELECT explicit OR intake IS NOT NULL FROM board_routing)",
                     params![root, cid],
                     |r| r.get(0),
                 )
@@ -3299,7 +3300,11 @@ impl Board {
             if let Some(i) = super::instances::lookup(tx, &name)? {
                 if i.kind == "chat"
                     || i.kind == "specialist"
-                    || (i.kind == "director" && i.lifecycle != "active")
+                    || (i.kind == "director"
+                        && i.lifecycle != "active"
+                        && !tx.query_row("SELECT explicit FROM board_routing", [], |r| {
+                            r.get::<_, bool>(0)
+                        })?)
                 {
                     continue;
                 }

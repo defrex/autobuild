@@ -255,7 +255,7 @@ fn bootstrap(
     }
     if id.profile.is_some() && old.is_none() {
         let tmp = tempfile::NamedTempFile::new_in(&id.state)?;
-        let mut board = Board::init_mode(tmp.path(), true)?;
+        let mut board = Board::init_profile(tmp.path())?;
         board.sync_profile(profile.context("missing profile")?)?;
         board.bind(None, id)?;
         board
@@ -273,7 +273,7 @@ fn bootstrap(
                 crate::config::Config::load(root).is_ok_and(|cfg| cfg.roster.is_some())
             });
         let mut board = if id.profile.is_some() {
-            Board::init_mode(&id.db(), true)?
+            Board::init_profile(&id.db())?
         } else {
             Board::open_and_init_with_roster(&id.db(), explicit)?
         };
