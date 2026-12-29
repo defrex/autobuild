@@ -96,7 +96,7 @@ pub(crate) fn admit_role_tx(
     let binding = super::instances::lookup(tx, role)?;
     let role = binding
         .as_ref()
-        .filter(|i| i.kind == "reactive")
+        .filter(|i| matches!(i.kind.as_str(), "reactive" | "chat"))
         .map_or(role, |i| i.role.as_str());
     let state: Option<(bool, Option<String>)> = tx
         .query_row(
@@ -147,7 +147,7 @@ pub(crate) fn admit_role_tx(
     if super::chat_agents::chat_agent_on(tx, role)?.is_some() {
         let dm: Option<String> = tx
             .query_row(
-                "SELECT id FROM channels WHERE kind = 'dm' AND peer = ?1 AND archived_at IS NULL",
+                "SELECT id FROM channels WHERE kind = 'dm' AND peer_instance_id = ?1 AND archived_at IS NULL",
                 [role],
                 |r| r.get(0),
             )
@@ -366,7 +366,12 @@ mod tests {
 
     #[test]
     fn chat_agent_pause_posts_one_notice_in_its_dm_and_wakes_nobody() {
-        let (_dir, board) = chat_pause(false);
+        let (_dir, mut board) = chat_pause(false);
+        board.create_chat_agent("claude", None).unwrap();
+        let tx = board.write_tx().unwrap();
+        assert!(admit_role_tx(&tx, "claude-2", 1, at()).unwrap());
+        tx.commit().unwrap();
+        assert_eq!(count(&board, "dm-claude-2", "system"), 0);
         assert_eq!(count(&board, "dm-claude-1", "system"), 1);
         let body: String = board
             .conn()
@@ -396,6 +401,8 @@ mod tests {
                 .unwrap()
                 .paused
         );
+        assert!(!board.resume_role("claude-1", "user").unwrap().paused);
+        assert!(board.role_circuit_breaker("claude-2").unwrap().is_none());
     }
 
     #[test]

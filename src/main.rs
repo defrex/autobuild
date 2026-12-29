@@ -3248,6 +3248,7 @@ mod tests {
 
     fn message(author: &str) -> Message {
         Message {
+            author_instance_id: None,
             id: 7,
             channel_id: "general".into(),
             thread_id: None,

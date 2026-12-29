@@ -42,7 +42,7 @@ WITH inventory(name) AS (
 )
 INSERT INTO instances(id,kind,role,address,home,lifecycle,is_default)
  SELECT name,'reactive',name,name,'','disabled',1 FROM inventory
- WHERE name NOT IN ('user','system','external','director','lead') AND instr(name,':')=0
+ WHERE name IS NOT NULL AND name != '' AND name NOT IN ('user','system','external','director','lead') AND instr(name,':')=0
  AND NOT EXISTS(SELECT 1 FROM instance_names WHERE instance_names.name=inventory.name);
 
 -- A specialist display label can outlive several different assignments.
@@ -55,7 +55,7 @@ WITH labels(name) AS (
  UNION SELECT substr(resource,6) FROM leases WHERE resource LIKE 'turn:%'
 )
 INSERT INTO legacy_labels
- SELECT name,'!legacy/'||name FROM labels WHERE instr(name,':')>0
+ SELECT name,'!legacy/'||name FROM labels WHERE name IS NOT NULL AND name != '' AND instr(name,':')>0
  AND name NOT LIKE 'external:%' AND name NOT LIKE 'schedule:%'
  AND NOT EXISTS(SELECT 1 FROM instance_names WHERE instance_names.name=labels.name);
 INSERT INTO instances(id,kind,role,address,home,lifecycle)
@@ -71,5 +71,9 @@ UPDATE timers SET target_instance_id=(SELECT instance_id FROM legacy_labels WHER
  WHERE target_instance_id IS NULL AND target IN (SELECT name FROM legacy_labels);
 UPDATE channels SET peer_instance_id=(SELECT instance_id FROM legacy_labels WHERE name=peer)
  WHERE peer_instance_id IS NULL AND peer IN (SELECT name FROM legacy_labels);
-UPDATE reconcile_requests SET instance_id=(SELECT instance_id FROM turn_runs WHERE id=turn_id)
- WHERE instance_id IS NULL;
+UPDATE reconcile_requests SET instance_id=(SELECT instance_id FROM turn_runs WHERE id=turn_id);
+DROP TRIGGER IF EXISTS bind_reconcile_requests;
+CREATE TRIGGER IF NOT EXISTS bind_reconcile_turn AFTER INSERT ON reconcile_requests BEGIN
+ UPDATE reconcile_requests SET instance_id=(SELECT instance_id FROM turn_runs WHERE id=NEW.turn_id)
+ WHERE rowid=NEW.rowid;
+END;

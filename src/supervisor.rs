@@ -1719,9 +1719,14 @@ impl Supervisor {
                         .launch_hwm
                         .unwrap_or(last_msg_before)
                         .min(last_msg_before);
+                    let instance: String = board.conn().query_row(
+                        "SELECT instance_id FROM specialist_jobs WHERE id=?",
+                        [&job.id],
+                        |r| r.get(0),
+                    )?;
                     let delta = crate::resume::read_specialist_delta(
                         &board,
-                        &actor,
+                        &instance,
                         &ch_id,
                         job.thread_id,
                         since,
@@ -2126,12 +2131,7 @@ impl Supervisor {
             }
             None => None,
         };
-        if let Err(e) = board.enqueue_wake(
-            &format!("lead:{}", build.slug),
-            "specialist_done",
-            ch.as_deref(),
-            msg_id,
-        ) {
+        if let Err(e) = board.notify_specialist_done(&build.id, ch.as_deref(), msg_id) {
             self.log_sink.log(format!(
                 "[ab up] failed to enqueue specialist_done wake for `lead:{}`: {e:#}",
                 build.slug

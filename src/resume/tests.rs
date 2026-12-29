@@ -5,6 +5,7 @@ use super::*;
 
 fn msg(id: i64, body: &str) -> Message {
     Message {
+        author_instance_id: None,
         id,
         channel_id: "x".into(),
         thread_id: None,

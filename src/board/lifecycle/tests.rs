@@ -2921,3 +2921,99 @@ fn reconcile_audit_without_a_build_channel_posts_only_to_escalations() {
         .unwrap();
     assert_eq!(audit_channels, vec!["escalations".to_string()]);
 }
+
+#[test]
+fn legacy_repair_skips_finished_build_lead() {
+    let mut f = fixture();
+    let job = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "legacy", false, true)
+        .unwrap();
+    assert!(f.board.mark_specialist_running(&job.id).unwrap());
+    f.board
+        .conn()
+        .execute(
+            "UPDATE builds SET status='aborted' WHERE id=?",
+            [&f.build_id],
+        )
+        .unwrap();
+    let RepairResult::Repaired(summary) = f
+        .board
+        .repair_job_for_ended_turn(&job.id, None, GUARD)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!summary.specialist_done);
+    assert_eq!(specialist_done_count(&f.board), 0);
+}
+
+#[test]
+fn sibling_report_cannot_mask_fallback_or_supply_a_session() {
+    let mut f = fixture();
+    let mut job = || {
+        f.board
+            .enqueue_specialist_job(&f.build_id, "coder", None, "work", false, true)
+            .unwrap()
+    };
+    let a = job();
+    let b = job();
+    let c = job();
+    launch_job_resuming(&mut f, &a, "a", "absent");
+    launch_job_resuming(&mut f, &b, "b", "absent");
+    f.board
+        .post_message_with_options(
+            "alpha",
+            None,
+            "coder:alpha",
+            "report",
+            &[],
+            PostOptions {
+                author_turn: Some("a"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    complete(&mut f, "b", TurnOutcome::Succeeded, None);
+    let msgs = f
+        .board
+        .read_messages(Some("alpha"), None, None, 100)
+        .unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m.author == "system" && m.body.contains(&b.id))
+    );
+    f.board
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET runner_session_id='sess-b' WHERE id='b'",
+            [],
+        )
+        .unwrap();
+    let fresh = launch_job_resuming(&mut f, &c, "c", "b");
+    assert_eq!(fresh.resumed_from_turn_id, None);
+}
+
+#[test]
+fn alias_lease_backout_and_finished_turn_lookup_use_owner() {
+    let mut f = fixture();
+    f.board.seed_reactive("ops");
+    f.board.add_instance_alias("ops", "ops:w").unwrap();
+    let tx = f.board.write_tx().unwrap();
+    assert!(acquire_lease_tx(&tx, "turn:ops:w", "holder", 60).unwrap());
+    assert!(!acquire_lease_tx(&tx, "turn:ops", "other", 60).unwrap());
+    tx.commit().unwrap();
+    f.board
+        .requeue_wakes_and_release_lease(&[], "turn:ops:w", "holder")
+        .unwrap();
+    assert!(f.board.get_active_lease("turn:ops").unwrap().is_none());
+    f.board.conn().execute("INSERT INTO turn_runs(id,actor,runner,started_at,ended_at) VALUES('past','ops','claude','a','b')",[]).unwrap();
+    assert_eq!(
+        f.board
+            .latest_finished_turn_for_actor("ops:w")
+            .unwrap()
+            .unwrap()
+            .id,
+        "past"
+    );
+}

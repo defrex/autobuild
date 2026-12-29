@@ -39,8 +39,10 @@ END;
 
 -- Home and ownership are part of session identity. Legacy checkout homes
 -- are filled once at trusted config sync. Later rebinding requires a new ID.
-CREATE TRIGGER IF NOT EXISTS instance_binding BEFORE UPDATE ON instances
+DROP TRIGGER IF EXISTS instance_binding;
+CREATE TRIGGER instance_binding BEFORE UPDATE ON instances
 WHEN OLD.id!=NEW.id OR OLD.role!=NEW.role OR OLD.kind!=NEW.kind
+ OR (NEW.build_id IS NOT NULL AND OLD.build_id IS NOT NEW.build_id)
  OR (OLD.home!='' AND OLD.home!=NEW.home) OR OLD.assignment_id IS NOT NEW.assignment_id
 BEGIN
  SELECT RAISE(ABORT,'cannot rebind an instance');

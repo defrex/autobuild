@@ -5286,6 +5286,7 @@ mod tests {
 
     fn make_message(body: &str) -> Message {
         Message {
+            author_instance_id: None,
             id: 1,
             channel_id: "general".to_string(),
             thread_id: None,

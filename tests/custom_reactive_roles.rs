@@ -791,3 +791,82 @@ fn held_assignment_keeps_its_wakes_while_the_default_progresses() {
     assert!(b.launch_hold("feedback:west", None).unwrap().is_some());
     assert!(b.launch_hold("feedback", None).unwrap().is_none());
 }
+
+#[test]
+fn alias_owns_messages_dm_hold_and_reconciliation() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    init_repo(
+        &root,
+        &base_config("sh:true", "[channels.west]\nresponder='feedback:west'\n"),
+    );
+    let user = svc(&root, "user");
+    user.init(false).unwrap();
+    let mut b = user.open_board().unwrap();
+    let id = b
+        .create_reactive_instance("feedback", "west", &root)
+        .unwrap();
+    let alias = "feedback:w";
+    b.add_instance_alias(&id, alias).unwrap();
+    // A current roster and channel set need no write lock.
+    b.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+    user.open_board().unwrap();
+    b.conn().execute_batch("ROLLBACK").unwrap();
+
+    // An earlier unread post prevents automatic cursor advancement over the reply.
+    user.msg_post("west", "question", None, &[]).unwrap();
+    let reply = svc(&root, alias)
+        .msg_post("west", "reply", None, &[])
+        .unwrap();
+    assert_eq!(reply.author, alias);
+    assert!(reply.authored_by(&id));
+    let inbox = user.inbox(Some(&id), false).unwrap();
+    assert_eq!(inbox.unread[0].messages.len(), 1);
+    let read = autobuild::resume::read_channel(&b, &id, "west", 0).unwrap();
+    assert_eq!(read.delta.messages.len(), 1);
+    assert_eq!(read.through, reply.id);
+    let wake = b
+        .enqueue_wake(&id, "mention", Some("west"), Some(reply.id))
+        .unwrap();
+    assert!(
+        b.cross_channel_wake_messages(&[wake], &id, &[])
+            .unwrap()
+            .is_empty()
+    );
+    user.inbox(Some(alias), true).unwrap();
+    // Simulate a persisted cursor preceding only the alias reply.
+    b.conn().execute("UPDATE actor_cursors SET last_read_message_id=? WHERE actor_instance_id='feedback:west' AND channel_id='west'",[reply.id-1]).unwrap();
+    assert!(
+        user.wait_for(Some(&id), Some(Duration::ZERO), false)
+            .unwrap()
+            .timed_out
+    );
+
+    let dm = user.dm_open(&id).unwrap();
+    b.conn()
+        .execute("UPDATE channels SET peer=?1 WHERE id=?2", [alias, &dm.id])
+        .unwrap();
+    svc(&root, &id)
+        .msg_post(&dm.id, "hello", None, &[])
+        .unwrap();
+    svc(&root, &id).msg_pin_summary(&dm.id, "summary").unwrap();
+    user.msg_post(&dm.id, "ping", None, &[]).unwrap();
+    assert_eq!(user.dm_archive(&id).unwrap().wakes_dropped, 1);
+    assert!(user.dm_open(alias).unwrap().archived_at.is_none());
+
+    seed_held(&root, alias);
+    assert!(b.launch_hold(alias, None).unwrap().is_some());
+    assert!(b.launch_hold(&id, None).unwrap().is_some());
+    assert!(b.get_active_lease("turn:feedback:west").unwrap().is_some());
+    let res = svc(&root, "director")
+        .role_reconcile_assume_dead(alias, "gone", Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(res.target, id);
+    assert_eq!(
+        count(
+            &root,
+            "SELECT count(*) FROM reconcile_requests WHERE actor='director' AND instance_id='feedback:west'"
+        ),
+        1
+    );
+}

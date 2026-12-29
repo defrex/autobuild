@@ -150,8 +150,26 @@ impl Board {
     }
 
     pub fn sync_instances(&mut self, config: &crate::config::Config, root: &Path) -> Result<()> {
-        let tx = self.write_tx()?;
         let roles = config.enabled_reactive_names();
+        let enabled = serde_json::to_string(&roles)?;
+        // A single snapshot suffices on the common, already synchronized read path.
+        let current: bool = self.conn().query_row(
+            "WITH enabled(role) AS (SELECT value FROM json_each(?1))
+             SELECT NOT EXISTS (
+                SELECT 1 FROM enabled e WHERE NOT EXISTS (
+                    SELECT 1 FROM instance_names n JOIN instances i ON i.id=n.instance_id
+                    WHERE n.name=e.role AND i.kind='reactive' AND i.role=e.role))
+             AND NOT EXISTS (SELECT 1 FROM instances
+                 WHERE (kind='reactive' AND lifecycle!='retired'
+                        AND (lifecycle='active') != (role IN enabled))
+                    OR (home='' AND kind IN ('director','reactive','chat')))",
+            [&enabled],
+            |r| r.get(0),
+        )?;
+        if current {
+            return Ok(());
+        }
+        let tx = self.write_tx()?;
         for role in &roles {
             if let Some(i) = lookup(&tx, role)? {
                 ensure!(
@@ -167,7 +185,7 @@ impl Board {
              UPDATE instances SET lifecycle=CASE WHEN role IN enabled THEN 'active' ELSE 'disabled' END
              WHERE kind='reactive' AND lifecycle!='retired'
                AND (lifecycle='active') != (role IN enabled)",
-             [serde_json::to_string(&roles)?])?;
+             [enabled])?;
         tx.execute(
             "UPDATE instances SET home=? WHERE home='' AND kind IN ('director','reactive','chat')",
             [root.to_string_lossy()],
@@ -219,11 +237,11 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("wakes", "target", "target_instance_id"),
     ("timers", "target", "target_instance_id"),
     ("turn_runs", "actor", "instance_id"),
-    ("reconcile_requests", "actor", "instance_id"),
 ];
 
 pub(super) fn migrate(db: &Connection) -> Result<()> {
     for (table, col) in BINDINGS.iter().map(|&(t, _, c)| (t, c)).chain([
+        ("reconcile_requests", "instance_id"),
         ("builds", "lead_instance_id"),
         ("specialist_jobs", "instance_id"),
     ]) {
@@ -370,7 +388,8 @@ mod tests {
                 .contains("legacy supervisor")
         );
         old.execute("DELETE FROM leases", []).unwrap();
-        old.execute_batch("INSERT INTO leases VALUES('turn:ops','orphan-hold:t','2099-01-01T00:00:00Z','a');
+        old.execute_batch("INSERT INTO leases VALUES('turn:','empty','2099','a');
+ INSERT INTO leases VALUES('turn:ops','orphan-hold:t','2099-01-01T00:00:00Z','a');
  INSERT INTO turn_runs(id,actor,runner,started_at,runner_session_id,reconcile_hold,proc_pgid) VALUES('t','ops','codex','a','native','unverified',42);
  INSERT INTO wakes(target,reason,status,created_at,claimed_by_turn_id) VALUES('director','mention','running','a','t');
  INSERT INTO timers VALUES('later','ops','general','note','2099','pending','a');
@@ -396,6 +415,7 @@ mod tests {
         drop(join.join().unwrap());
         assert!(old.execute("DELETE FROM wakes", []).is_err());
         assert_eq!(b.latest_event_id().unwrap(), 0);
+        assert!(b.instance("").unwrap().is_none());
         assert_eq!(b.instance("ops").unwrap().unwrap().lifecycle, "disabled");
         assert_eq!(b.get_cursor("ops", "general").unwrap(), 9);
         assert_eq!(
@@ -417,8 +437,26 @@ mod tests {
         assert!(b.instance("coder:seed").unwrap().is_none());
         b.post_message("build-seed", None, "user", "@lead:", &[])
             .unwrap();
+        b.insert_reconcile_requests(&["t".into()], "director", "test")
+            .unwrap();
+        // Reopening an earlier instance schema also repairs incorrect, non-null ownership.
+        b.conn()
+            .execute_batch(
+                "DROP TRIGGER bind_reconcile_turn;
+            UPDATE reconcile_requests SET instance_id='director';",
+            )
+            .unwrap();
         drop(b);
         let b = Board::open_and_init(&path).unwrap();
+        assert!(
+            b.conn()
+                .prepare(
+                    "SELECT 1 FROM reconcile_requests WHERE instance_id='ops' AND actor='director'"
+                )
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
         assert_eq!(b.list_pending_wakes(Some("lead:seed")).unwrap().len(), 1);
         assert!(
             !old.prepare("PRAGMA foreign_key_check")

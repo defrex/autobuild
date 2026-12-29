@@ -700,6 +700,7 @@ fn row_to_message(row: &Row<'_>) -> rusqlite::Result<Message> {
     let mentions = serde_json::from_str(&mentions_json).unwrap_or_default();
     let attachments = serde_json::from_str(&attachments_json).unwrap_or_default();
     Ok(Message {
+        author_instance_id: row.get("author_instance_id")?,
         id: row.get("id")?,
         channel_id: row.get("channel_id")?,
         thread_id: row.get("thread_id")?,
@@ -2753,8 +2754,23 @@ impl Board {
         &mut self,
         channels: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,
     ) -> Result<()> {
+        let enabled: Vec<_> = channels
+            .iter()
+            .filter(|(_, c)| c.enabled)
+            .map(|(name, _)| name)
+            .collect();
+        if enabled.is_empty()
+            || self.conn().query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM json_each(?1) e
+             LEFT JOIN channels c ON c.id=e.value WHERE c.kind IS NOT 'custom')",
+                [serde_json::to_string(&enabled)?],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(());
+        }
         let tx = self.write_tx()?;
-        for (name, _) in channels.iter().filter(|(_, c)| c.enabled) {
+        for name in enabled {
             tx.execute("INSERT INTO channels (id, kind, created_at) VALUES (?1, 'custom', ?2) ON CONFLICT(id) DO NOTHING", params![name, now_rfc3339()])?;
             let kind: String =
                 tx.query_row("SELECT kind FROM channels WHERE id = ?1", [name], |r| {
@@ -3086,6 +3102,7 @@ impl Board {
                 .peer
                 .clone()
                 .with_context(|| format!("DM channel #{cid} has no peer"))?;
+            let peer = super::instances::canonical(tx, &peer)?;
             if author != "user" && author != "system" && author_key != peer {
                 anyhow::bail!("permission denied: only `user` and `{peer}` may post in #{cid}");
             }
@@ -3842,10 +3859,11 @@ impl Board {
             msg_ids.insert(mid);
         }
 
+        let identity = super::instances::canonical(self.conn(), actor)?;
         let mut out = Vec::new();
         for mid in msg_ids {
             if let Some(msg) = self.get_message(mid)?
-                && msg.author != actor
+                && !msg.authored_by(&identity)
                 && !covered.contains(&normalize_channel_id(&msg.channel_id))
             {
                 out.push(msg);

@@ -892,7 +892,8 @@ impl Service {
             let path = board_db_path(&self.repo_root);
             return self.config.actor_has_capability(role, capability)
                 && path.exists()
-                && Board::open(&path)
+                && self
+                    .open_board()
                     .and_then(|b| b.instance(&self.actor))
                     .is_ok_and(|v| {
                         v.is_some_and(|i| {
@@ -1331,7 +1332,7 @@ impl Service {
             }
             let msgs: Vec<Message> = raw_msgs
                 .into_iter()
-                .filter(|m| m.author != target)
+                .filter(|m| !m.authored_by(target))
                 .collect();
             if !msgs.is_empty() {
                 unread.push(InboxChannel {
@@ -2534,7 +2535,7 @@ impl Service {
             && self.actor.contains(':')
             && board_db_path(&self.repo_root).exists()
         {
-            let board = Board::open(&board_db_path(&self.repo_root))?;
+            let board = self.open_board()?;
             crate::board::instances::running_job(
                 board.conn(),
                 &self.actor,
@@ -3245,7 +3246,8 @@ impl Service {
             // gate, so a reactive-role peer can pin its own DM).
             let peer = ch.peer.as_deref().unwrap_or_default();
             if self.actor != "user"
-                && crate::board::instances::canonical(board.conn(), &self.actor)? != peer
+                && crate::board::instances::canonical(board.conn(), &self.actor)?
+                    != crate::board::instances::canonical(board.conn(), peer)?
             {
                 bail!(
                     "permission denied: only `user` and `{peer}` may pin #{}",

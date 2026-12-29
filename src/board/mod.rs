@@ -922,7 +922,8 @@ impl Board {
     }
 
     fn schema_is_current(conn: &Connection) -> Result<bool> {
-        if !Self::table_columns(conn, "actor_cursors")?.contains("actor_instance_id") {
+        if !Self::table_columns(conn, "actor_cursors")?.contains("actor_instance_id")
+            || !conn.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='bind_reconcile_turn'")?.exists([])? {
             return Ok(false);
         }
         let breaker_cols = Self::table_columns(conn, "role_circuit_breakers")?;
@@ -1062,6 +1063,13 @@ impl Board {
     }
 
     pub fn seed_default_channels(&mut self) -> Result<()> {
+        if self.conn.query_row(
+            "SELECT NOT EXISTS (SELECT value FROM json_each(?) EXCEPT SELECT id FROM channels)",
+            [serde_json::to_string(REPO_CHANNELS)?],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         for &ch in REPO_CHANNELS {
@@ -1337,6 +1345,8 @@ pub fn resolve_artifact_ref(repo_root: &Path, rel: &str) -> Result<PathBuf> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(skip)]
+    pub author_instance_id: Option<String>,
     pub id: i64,
     pub channel_id: String,
     pub thread_id: Option<i64>,
@@ -1345,6 +1355,13 @@ pub struct Message {
     pub mentions: Vec<String>,
     pub attachments: Vec<Attachment>,
     pub created_at: String,
+}
+
+impl Message {
+    /// Compare with a resolved identity while keeping the original display label.
+    pub fn authored_by(&self, identity: &str) -> bool {
+        self.author_instance_id.as_deref().unwrap_or(&self.author) == identity
+    }
 }
 
 fn default_ticket_priority() -> String {
