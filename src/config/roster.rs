@@ -492,6 +492,13 @@ pub(super) fn versioned(root: &Table, base: &Path, file: &str) -> Result<(Resolv
     let mut policy: Config = decode(policy.into(), file)?;
     policy.resolve_source_defaults();
     policy.validate_policy(file)?;
+    if let Some(name) = &policy.tickets.project_lead
+        && !roster
+            .get(name)
+            .is_some_and(|r| r.kind == Kind::ProjectLead && r.has_bare_instance())
+    {
+        bail!("{file}: tickets.project_lead must select an enabled Project Lead")
+    }
     if let Some(name) = &policy.intake_responder {
         if !roster.get(name).is_some_and(|r| {
             matches!(r.kind, Kind::Reactive | Kind::ProjectLead) && r.has_bare_instance()

@@ -108,12 +108,16 @@ pub fn build_health_check_snapshot(
     if FAIL_HEALTH_SNAPSHOT.with(|f| f.get()) {
         anyhow::bail!("injected health snapshot failure");
     }
-    let scope = TicketSourceScope::from_source(&config.tickets.source);
+    let scope = TicketSourceScope::Tracker(config.tickets.source_id());
     let owner = claimed
         .first()
         .filter(|w| !w.target.is_empty())
         .map_or("director", |w| w.target.as_str());
-    let intake = board.is_intake(owner)?;
+    let intake = config
+        .tickets
+        .project_lead
+        .as_deref()
+        .map_or(board.is_intake(owner)?, |lead| lead == owner);
     let mut non_terminal = board.list_builds(false)?;
     non_terminal.retain(|b| b.project_lead_instance_id == owner);
     let mut builds = Vec::with_capacity(non_terminal.len());

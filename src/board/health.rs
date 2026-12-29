@@ -25,7 +25,7 @@ pub const NON_TERMINAL_BUILD_WHERE: &str = "status NOT IN ('merged', 'aborted')"
 /// and without a non-terminal build. Shared by the health-check trigger and the prompt queue so
 /// the two cannot drift. No label, assignee or ticket-lease gate (ADR 016 §2).
 pub const PROMOTABLE_READY_TICKET_WHERE: &str = "t.status = 'ready'
-    AND t.blockers_resolved = 1
+    AND t.blockers_resolved = 1 AND t.source_id IS NOT NULL AND (coalesce(:tracker,tracker_scope()) IS NULL OR coalesce(:tracker,tracker_scope())=t.source_id)
     AND ((:local_source = 1 AND t.source = 'local') OR (:local_source = 0 AND t.source <> 'local'))
     AND NOT EXISTS (
         SELECT 1 FROM builds b
@@ -34,8 +34,9 @@ pub const PROMOTABLE_READY_TICKET_WHERE: &str = "t.status = 'ready'
 
 /// Which ticket rows are in scope, from `[tickets].source`: `local` tickets for the built-in
 /// local tracker, otherwise only mirrored (non-`local`) rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TicketSourceScope {
+    Tracker(crate::tickets::identity::SourceId),
     Local,
     External,
 }
@@ -49,10 +50,17 @@ impl TicketSourceScope {
         }
     }
 
-    fn local_flag(self) -> i64 {
+    fn source_id(&self) -> Option<&str> {
+        match self {
+            Self::Tracker(source) => Some(&source.0),
+            _ => None,
+        }
+    }
+    fn local_flag(&self) -> i64 {
         match self {
             Self::Local => 1,
             Self::External => 0,
+            Self::Tracker(id) => i64::from(id.0.starts_with("local:")),
         }
     }
 }
@@ -184,7 +192,7 @@ impl Board {
         );
         let work: bool = tx.query_row(
             &work_sql,
-            named_params! { ":local_source": scope.local_flag(),":owner":owner,":intake":intake },
+            named_params! { ":tracker":scope.source_id(),":local_source": scope.local_flag(),":owner":owner,":intake":intake },
             |r| r.get(0),
         )?;
         if !work {
@@ -255,7 +263,7 @@ impl Board {
         let sql = format!("SELECT t.* FROM tickets t WHERE {PROMOTABLE_READY_TICKET_WHERE}");
         let mut stmt = self.conn().prepare(&sql)?;
         let rows = stmt.query_map(
-            named_params! { ":local_source": scope.local_flag() },
+            named_params! { ":tracker":scope.source_id(),":local_source": scope.local_flag() },
             row_to_ticket,
         )?;
         let mut out = Vec::new();
@@ -288,14 +296,7 @@ impl Board {
             }
             let ticket = match &b.ticket_id {
                 Some(id) => {
-                    let title: Option<String> = tx
-                        .query_row(
-                            "SELECT title FROM tickets WHERE id = ?1",
-                            params![id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    serde_json::json!({ "id": id, "title": title })
+                    tx.query_row("SELECT title,source_id,canonical_id FROM tickets WHERE id=?",[id],|r|Ok(serde_json::json!({"id":id,"title":r.get::<_,String>(0)?,"source_id":r.get::<_,Option<String>>(1)?,"canonical_id":r.get::<_,String>(2)?})))?
                 }
                 None => serde_json::Value::Null,
             };

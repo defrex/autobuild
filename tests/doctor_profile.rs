@@ -77,6 +77,7 @@ args=['SECRET']
 command='touch SECRET'
 [tickets]
 source='command'
+namespace='docs'
 command=['touch','SECRET']
 "#,
     )

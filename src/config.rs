@@ -413,6 +413,8 @@ pub const DEFAULT_GITHUB_SCOPE_LABEL: &str = "autobuild";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TicketsConfig {
+    pub namespace: Option<String>,
+    pub project_lead: Option<String>,
     pub source: String,
     pub command: Option<Vec<String>>,
     /// Optional label marking the subset of an external tracker managed by this install
@@ -441,6 +443,8 @@ pub struct TicketsConfig {
 impl Default for TicketsConfig {
     fn default() -> Self {
         Self {
+            namespace: None,
+            project_lead: None,
             source: "local".to_string(),
             command: None,
             scope_label: None,
@@ -590,6 +594,8 @@ const KNOWN_RUNTIME_KEYS: &[&str] = &[
 const KNOWN_UI_KEYS: &[&str] = &["tui"];
 const REMOVED_WEB_UI_KEYS: &[&str] = &["web", "host", "port"];
 const KNOWN_TICKETS_KEYS: &[&str] = &[
+    "namespace",
+    "project_lead",
     "source",
     "command",
     "scope_label",
@@ -1447,6 +1453,8 @@ const CONFIG_KEY_RULES: &[KeyRule] = &[
     key_rule!(Inert, "ui", "host"),
     key_rule!(Inert, "ui", "port"),
     key_rule!(Committed, "tickets", "source"),
+    key_rule!(Committed, "tickets", "namespace"),
+    key_rule!(Committed, "tickets", "project_lead"),
     key_rule!(Committed, "tickets", "command"),
     key_rule!(Committed, "tickets", "scope_label"),
     key_rule!(Committed, "tickets", "create_labels"),
@@ -2469,6 +2477,7 @@ impl Config {
     }
 
     fn validate_policy(&self, file: &str) -> Result<()> {
+        self.tickets.validate_identity(false)?;
         if self.base_branch.trim().is_empty() {
             bail!("{file}: base_branch must not be empty");
         }
@@ -3397,6 +3406,8 @@ mod tests {
             runtime: RuntimeConfig::default(),
             ui: UiConfig::default(),
             tickets: TicketsConfig {
+                namespace: None,
+                project_lead: None,
                 source: "github".to_string(),
                 command: Some(vec!["ab-tickets-github".to_string()]),
                 scope_label: Some("ab-managed".to_string()),
@@ -4825,6 +4836,8 @@ health_check_interval_seconds = 60
             },
             ui: UiConfig { tui: false },
             tickets: TicketsConfig {
+                namespace: Some("demo".into()),
+                project_lead: Some("director".into()),
                 source: "github".to_string(),
                 command: Some(vec!["tickets-adapter".to_string()]),
                 scope_label: Some("autobuild".to_string()),

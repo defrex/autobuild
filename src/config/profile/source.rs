@@ -96,7 +96,11 @@ impl Source {
             "default".into(),
             Repo::from_config(policy.clone(), Some("default".into())),
         )]);
-        let trackers = Map::from([("default".into(), policy.tickets.clone())]);
+        let mut tracker = policy.tickets.clone();
+        if sel.trackers.contains_key("default") {
+            tracker.resolve_checkout(root);
+        }
+        let trackers = Map::from([("default".into(), tracker)]);
         Ok(Self {
             id: id.into(),
             file,

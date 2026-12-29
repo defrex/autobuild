@@ -406,6 +406,8 @@ pub fn rename_build_channel_to_legacy(db: &Path, build_id: &str) -> String {
     conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
     for sql in [
         "UPDATE channels SET id = ?2 WHERE id = ?1",
+        "UPDATE build_channels SET channel_id=?2 WHERE channel_id=?1",
+        "UPDATE ticket_channels SET channel_id=?2 WHERE channel_id=?1",
         "UPDATE messages SET channel_id = ?2 WHERE channel_id = ?1",
         "UPDATE wakes SET channel_id = ?2 WHERE channel_id = ?1",
         "UPDATE timers SET channel_id = ?2 WHERE channel_id = ?1",

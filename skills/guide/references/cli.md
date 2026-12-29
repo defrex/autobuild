@@ -361,7 +361,7 @@ Run `ab doctor --profile PATH [--json]` anywhere. Success exits 0 and shows cand
 
 ## Live profile commands
 
-Use global `--profile PATH` with `up [--no-tui]`, `status [--all]`, `msg post`, `msg read`, `inbox` and `restart`. Inspection with `status --checkout` requires a unique binding. Use `status --repo NAME` to select explicitly. A user can repeat `up --handoff-from STATE_DIR` for stopped owners. See the [live recipe](cookbook.md#run-a-board-outside-git).
+Use global `--profile PATH` with `up [--no-tui]`, `status [--all]`, `msg post`, `msg read`, `inbox`, `ticket` and `restart`. Inspection with `status --checkout` requires a unique binding. Use `status --repo NAME` to select explicitly. A user can repeat `up --handoff-from STATE_DIR` for stopped owners. See the [live recipe](cookbook.md#run-a-board-outside-git).
 
 For standalone work use `ab --profile PATH spawn ROLE --dir DIR [--name QUALIFIER] --prompt TEXT --reply-to CHANNEL [--thread ID]`. Supply a shared channel. Keep the returned address for follow-ups. The user or original creator with spawn permission can run `ab --profile PATH terminate ADDRESS`. The address stays reserved. Build spawn does not accept these directory, name or destination flags.
 
@@ -370,3 +370,5 @@ Use `dm open ADDRESS`, `dm new RUNNER --dir DIR`, `dm list` and `dm archive ADDR
 ## Named Project Leads
 
 Use `ab build start <id> --project-lead <address>` for explicit delegation. Check `ab build show <slug>` or the JSON Build field `project_lead_instance_id`. Subtickets inherit the parent assignment unless overridden. Open one session with `ab director --project-lead <address>`. Target a named runner with `ab runner clear <address>`. Inspect held turns before using `ab build reconcile --role <address> --assume-dead --reason "…"`. Select a responder pin with `ab briefing show --channel <channel>` or `ab briefing set --channel <channel> --clear`.
+
+Use `--source NAME` on ticket operations to select a tracker. A checkout accepts `--source default` on ticket commands and build start. See the [tested two-tracker recipe](cookbook.md#select-one-of-two-trackers).

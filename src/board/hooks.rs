@@ -17,9 +17,9 @@ use super::{Board, PostOptions};
 /// Names of the event-journal triggers. `Board::migrate` drops them first and recreates them
 /// last, so no table rebuild in between runs under a trigger that references the rebuilt table.
 pub(crate) const EVENT_TRIGGER_NAMES: &[&str] = &[
-    "trg_board_events_messages_v1",
-    "trg_board_events_builds_insert_v1",
-    "trg_board_events_builds_update_v1",
+    "trg_board_events_messages_v2",
+    "trg_board_events_builds_insert_v2",
+    "trg_board_events_builds_update_v2",
     "trg_board_events_briefing_v2",
 ];
 
@@ -46,7 +46,7 @@ pub fn event_ts(at: DateTime<Utc>) -> String {
 fn build_ref_sql(x: &str) -> String {
     format!(
         "'build', json(CASE WHEN {x}.id IS NULL THEN NULL ELSE json_object('id', {x}.id, 'slug', {x}.slug, 'ticket_id', {x}.ticket_id, 'branch', {x}.branch, 'target_branch', {x}.target_branch) END), \
-         'ticket', json(CASE WHEN {x}.ticket_id IS NULL THEN NULL ELSE json_object('id', {x}.ticket_id, 'title', (SELECT title FROM tickets WHERE id = {x}.ticket_id)) END)"
+         'ticket', json(CASE WHEN {x}.ticket_id IS NULL THEN NULL ELSE json_object('id', {x}.ticket_id, 'source_id',(SELECT source_id FROM tickets WHERE id={x}.ticket_id),'canonical_id',(SELECT canonical_id FROM tickets WHERE id={x}.ticket_id),'title', (SELECT title FROM tickets WHERE id = {x}.ticket_id)) END)"
     )
 }
 
@@ -80,7 +80,7 @@ CREATE TABLE IF NOT EXISTS hook_cursors (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS {EVENT_CREATED_INDEX} ON board_events(created_at);
-CREATE TRIGGER IF NOT EXISTS trg_board_events_messages_v1 AFTER INSERT ON messages
+CREATE TRIGGER IF NOT EXISTS trg_board_events_messages_v2 AFTER INSERT ON messages
 BEGIN
     INSERT INTO board_events (source, build_id, payload_json, created_at)
     SELECT 'message', b.id, json_object(
@@ -96,7 +96,7 @@ BEGIN
     FROM (SELECT 1) LEFT JOIN builds b
         ON b.id = (SELECT c.build_id FROM channels c WHERE c.id = NEW.channel_id);
 END;
-CREATE TRIGGER IF NOT EXISTS trg_board_events_builds_insert_v1 AFTER INSERT ON builds
+CREATE TRIGGER IF NOT EXISTS trg_board_events_builds_insert_v2 AFTER INSERT ON builds
 BEGIN
     INSERT INTO board_events (source, build_id, payload_json, created_at)
     VALUES ('build_insert', NEW.id, json_object(
@@ -106,7 +106,7 @@ BEGIN
         'summary', NEW.summary,
         'blocked_reason', NEW.blocked_reason), {ts});
 END;
-CREATE TRIGGER IF NOT EXISTS trg_board_events_builds_update_v1 AFTER UPDATE OF status, stage ON builds
+CREATE TRIGGER IF NOT EXISTS trg_board_events_builds_update_v2 AFTER UPDATE OF status, stage ON builds
 BEGIN
     INSERT INTO board_events (source, build_id, payload_json, created_at)
     SELECT 'build_stage', NEW.id, json_object(
@@ -142,7 +142,12 @@ END;
 
 /// Drops every event trigger (first statement of `Board::migrate`'s transaction).
 pub(crate) fn drop_event_triggers_tx(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute_batch("DROP TRIGGER IF EXISTS trg_board_events_briefing_v1;")?;
+    tx.execute_batch(
+        "DROP TRIGGER IF EXISTS trg_board_events_briefing_v1;
+ DROP TRIGGER IF EXISTS trg_board_events_messages_v1;
+ DROP TRIGGER IF EXISTS trg_board_events_builds_insert_v1;
+ DROP TRIGGER IF EXISTS trg_board_events_builds_update_v1;",
+    )?;
     for name in EVENT_TRIGGER_NAMES {
         tx.execute(&format!("DROP TRIGGER IF EXISTS {name}"), [])
             .with_context(|| format!("failed to drop trigger `{name}`"))?;

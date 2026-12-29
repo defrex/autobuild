@@ -2,6 +2,7 @@ pub mod actor;
 pub mod assignments;
 pub mod briefing;
 pub mod chat_agents;
+pub mod coordination;
 pub mod failover;
 pub mod finalize;
 pub mod forge;
@@ -732,6 +733,27 @@ impl Board {
             tx.execute(sql, [])
                 .with_context(|| format!("failed to create index `{name}`"))?;
         }
+        if !Self::table_columns(&tx, "tickets")?.contains("source_id") {
+            tx.execute_batch(
+                "ALTER TABLE tickets ADD COLUMN source_id TEXT;
+ ALTER TABLE tickets ADD COLUMN canonical_id TEXT;
+ UPDATE tickets SET canonical_id=id,source_id=CASE WHEN source='local' THEN 'local:board' END;",
+            )?;
+        }
+        tx.execute_batch(include_str!("coordination.sql"))?;
+        let inconsistent = tx
+            .prepare(
+                "SELECT 1 FROM channels c LEFT JOIN build_channels bc
+ ON bc.build_id=c.build_id AND bc.channel_id=c.id
+ WHERE c.kind='build' AND bc.build_id IS NULL
+ UNION ALL SELECT 1 FROM build_channels bc JOIN channels c ON c.id=bc.channel_id
+ JOIN builds b ON b.id=bc.build_id JOIN builds current ON current.id=c.build_id
+ WHERE c.kind!='build' OR b.ticket_id IS NOT current.ticket_id
+ UNION ALL SELECT 1 FROM ticket_channels tc JOIN channels c ON c.id=tc.channel_id
+ JOIN builds b ON b.id=c.build_id WHERE tc.ticket_id IS NOT b.ticket_id",
+            )?
+            .exists([])?;
+        anyhow::ensure!(!inconsistent, "inconsistent build channel");
         // Last: the event journal (tables, index, triggers).
         hooks::create_event_log_tx(&tx)?;
         instances::migrate(
@@ -967,10 +989,22 @@ impl Board {
     }
 
     fn schema_is_current(conn: &Connection) -> Result<bool> {
+        let coordination = "SELECT count(*) FROM sqlite_schema WHERE name IN (
+ 'ticket_identity','active_ticket_claim','ticket_identity_fixed',
+ 'guard_ticket_channels_INSERT','guard_build_channels_INSERT') HAVING count(*)=5";
+        let tickets = Self::table_columns(conn, "tickets")?;
+        if !tickets.contains("source_id")
+            || !tickets.contains("canonical_id")
+            || !conn.prepare(coordination)?.exists([])?
+            || !Self::table_columns(conn, "ticket_channels")?.contains("ticket_id")
+            || !Self::table_columns(conn, "build_channels")?.contains("channel_id")
+        {
+            return Ok(false);
+        }
         let ownership_triggers = "
             SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (
                 name IN ('owner_insert','owner_update','bind_reconcile_turn')
-                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_assignment_writer_v2%')
+                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_ticket_writer_v3%')
             ) HAVING count(*)=4";
         if !instances::schema_current(conn)?
             || !Self::table_columns(conn, "builds")?.contains("project_lead_instance_id")
@@ -2043,6 +2077,8 @@ pub(crate) fn rename_build_channel_to_legacy(conn: &Connection, build_id: &str) 
     let result = (|| -> Result<()> {
         for sql in [
             "UPDATE channels SET id = ?2 WHERE id = ?1",
+            "UPDATE build_channels SET channel_id=?2 WHERE channel_id=?1",
+            "UPDATE ticket_channels SET channel_id=?2 WHERE channel_id=?1",
             "UPDATE messages SET channel_id = ?2 WHERE channel_id = ?1",
             "UPDATE wakes SET channel_id = ?2 WHERE channel_id = ?1",
             "UPDATE timers SET channel_id = ?2 WHERE channel_id = ?1",

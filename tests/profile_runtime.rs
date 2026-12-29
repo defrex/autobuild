@@ -572,9 +572,26 @@ fn native_restart_refuses_profile_drift_and_old_wrapper() {
 fn active_build_and_orphan_hold_prevent_transfer() {
     let tmp = setup();
     let root = tmp.path();
+    fs::write(
+        root.join("profile.toml"),
+        format!(
+            "{}\n[inline.roles.boss]\nkind='project-lead'\nhome='admin'\n",
+            recipe("```toml-live\n")
+        ),
+    )
+    .unwrap();
     let mut ctx = RuntimeContext::profile(&root.join("profile.toml")).unwrap();
     drop(ctx.admit(&[]).unwrap());
     let mut board = ctx.open_existing().unwrap();
+    board
+        .sync_instances(
+            &autobuild::config::Config {
+                roster: Some(ctx.current().roster.clone()),
+                ..Default::default()
+            },
+            root,
+        )
+        .unwrap();
     let mut receiver = RuntimeContext::legacy(&root.join("api")).unwrap();
     let grants = [root.join("state")];
     for (resource, holder) in [
@@ -1357,4 +1374,137 @@ fn managed_default_accepts_canonical_home_only_while_symlink_matches_pin() {
         fail(&mut child(dir));
     }
     up.stop();
+}
+
+#[test]
+fn cookbook_two_sources_one_watch_per_namespace() {
+    let tmp = setup();
+    let root = tmp.path();
+    let adapter =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_ticket_adapter.py");
+    let mut cfg = format!(
+        "{}\n{}",
+        recipe("```toml-live\n"),
+        recipe("```toml-trackers\n")
+    );
+    for name in ["shop", "docs"] {
+        cfg = cfg.replace(
+            &format!("\"./{name}-tickets\""),
+            &format!(
+                "'python3','{}','--state-file','{name}.json','--trace-file','{name}.log'",
+                adapter.display()
+            ),
+        );
+        fs::write(
+            root.join(format!("{name}.json")),
+            r##"{"next_id":25,"ts_seq":100,"tickets":{}}"##,
+        )
+        .unwrap();
+    }
+    cfg.push_str(&format!(
+        "\n[inline.trackers.api]\n{}",
+        cfg.split_once("[inline.trackers.shop]")
+            .unwrap()
+            .1
+            .split_once("[inline.trackers.docs]")
+            .unwrap()
+            .0
+    ));
+    fs::write(root.join("profile.toml"), cfg).unwrap();
+    let mut up = Up::start(&mut profile(root), root);
+    for name in ["shop", "docs"] {
+        let out = ok(profile(root).args(["ticket", "create", name, "--source", name, "--json"]));
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["id"], "#25");
+    }
+    let output = profile(root)
+        .args(["ticket", "show", "25"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ambiguous"));
+    let show = ok(profile(root).args(["ticket", "show", "25", "--source", "shop", "--json"]));
+    let v: Value = serde_json::from_str(&show).unwrap();
+    assert_eq!(v["ticket"]["title"], "shop");
+    let link = v["ticket_ref"].as_str().unwrap();
+    assert_eq!(
+        show,
+        ok(profile(root).args(["ticket", "show", link, "--json"]))
+    );
+    ok(profile(root).args(["ticket", "update", link, "--title", "changed"]));
+    let ctx = RuntimeContext::profile(&root.join("profile.toml")).unwrap();
+    let b = ctx.open_existing().unwrap();
+    assert!(b.instance("director").unwrap().is_none());
+    for name in ["shop", "docs"] {
+        let lead = format!("{name}-lead");
+        let wakes = b.list_pending_wakes(Some(&lead)).unwrap();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        let msg = b
+            .read_messages(Some("intake"), None, None, 10)
+            .unwrap()
+            .into_iter()
+            .find(|m| Some(m.id) == wakes[0].message_id)
+            .unwrap();
+        assert!(msg.body.contains(name));
+        let (page, _) = b.delivery_page(&lead, "intake", 0, 10).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, msg.id);
+        assert_eq!(msg.body.contains(link), name == "shop");
+        let log = root.join(format!("{name}.log"));
+        up.wait(|_| {
+            fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("watch.start")
+        });
+        assert_eq!(
+            fs::read_to_string(log)
+                .unwrap()
+                .matches("watch.start")
+                .count(),
+            1
+        );
+    }
+    assert_eq!(b.list_tickets(None).unwrap().len(), 2);
+}
+
+#[test]
+fn two_checkout_bindings_for_one_tracker_share_identity() {
+    let t = setup();
+    let root = t.path();
+    for (repo, tracker) in [("api", "Owner/Issues"), ("web", "owner/issues")] {
+        fs::write(
+            root.join(repo).join("autobuild.toml"),
+            format!("[tickets]\nsource='github'\ngithub.repo='{tracker}'"),
+        )
+        .unwrap();
+    }
+    let file = root.join("profile.toml");
+    fs::write(
+        &file,
+        r#"profile_version=1
+state_dir='state'
+[checkouts]
+api='api'
+web='web'
+[imports.api]
+checkout='api'
+trackers.default='shop'
+[imports.web]
+checkout='web'
+trackers.default='other'
+"#,
+    )
+    .unwrap();
+    let ctx = RuntimeContext::profile(&file).unwrap();
+    let p = ctx.current();
+    assert_eq!(
+        p.trackers["shop"].source_id(),
+        p.trackers["other"].source_id()
+    );
+    fs::write(
+        root.join("web/autobuild.toml"),
+        "[tickets]\nsource='github'\ngithub.repo='owner/issues'\nready_labels=['changed']",
+    )
+    .unwrap();
+    assert!(RuntimeContext::profile(&file).is_err());
 }

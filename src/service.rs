@@ -861,6 +861,31 @@ impl Service {
         })
     }
 
+    pub fn for_tracker(
+        ctx: &crate::context::RuntimeContext,
+        name: &str,
+        actor: String,
+    ) -> Result<Self> {
+        let (repo_root, config) = ctx.current().tracker_config(name)?;
+        Ok(Self {
+            _ownership: None,
+            identity: Some(ctx.identity.clone()),
+            layout: Layout::new(repo_root.clone(), config::LayoutKind::Shared),
+            repo_root,
+            config,
+            actor,
+            build_context: None,
+            turn_id: env_nonempty("AB_TURN_ID"),
+            managed_role: env_nonempty("AB_ROLE"),
+            interactive_holder: None,
+            briefing_channel: "general".into(),
+            forge_rpc_timeouts: None,
+            state_home: None,
+        })
+    }
+    pub fn profile_tracker(&self) -> bool {
+        self.identity.as_ref().is_some_and(|i| i.profile.is_some())
+    }
     pub fn for_repo(
         repo_root: PathBuf,
         actor: String,
@@ -990,7 +1015,21 @@ impl Service {
                 self.config.roster.is_some(),
             )?,
         };
-        board.sync_instances(&self.config, &self.repo_root)?;
+        board.bind_tracker(
+            &self.config.tickets,
+            self.identity.as_ref().is_some_and(|i| i.profile.is_some()),
+        )?;
+        if self.profile_tracker() {
+            board.sync_instances(
+                &Config {
+                    roster: self.config.roster.clone(),
+                    ..Default::default()
+                },
+                &self.identity.as_ref().unwrap().state,
+            )?;
+        } else {
+            board.sync_instances(&self.config, &self.repo_root)?;
+        }
         board.ensure_custom_channels(&self.config.channels)?;
         Ok(board)
     }
@@ -2019,9 +2058,15 @@ impl Service {
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
             let target = target_branch.unwrap_or(&self.config.base_branch);
+            if let Some(id) = &mut opts.parent_id {
+                *id = board.tracker_id(id)?
+            }
+            for id in &mut opts.blocked_by {
+                *id = board.tracker_id(id)?
+            }
             let ticket = board.create_ticket_with_options(title, body, status, target, &opts)?;
             self.sync_intake_announcement(&mut board, &ticket, None, &self.actor);
-            return Ok(ticket);
+            return board.local_projection(ticket);
         }
 
         let client = self.ticket_adapter_client()?;
@@ -2066,13 +2111,24 @@ impl Service {
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
             if let Some(s) = status {
-                return Ok(TicketListReport::local(board.list_tickets(Some(s))?));
+                return Ok(TicketListReport::local(
+                    board
+                        .list_tickets(Some(s))?
+                        .into_iter()
+                        .map(|t| board.local_projection(t))
+                        .collect::<Result<_>>()?,
+                ));
             }
             let mut tickets = board.list_tickets(None)?;
             if !include_closed {
                 tickets.retain(|t| !matches!(t.status.as_str(), "done" | "closed"));
             }
-            return Ok(TicketListReport::local(tickets));
+            return Ok(TicketListReport::local(
+                tickets
+                    .into_iter()
+                    .map(|t| board.local_projection(t))
+                    .collect::<Result<_>>()?,
+            ));
         }
 
         let client = self.ticket_adapter_client()?;
@@ -2133,11 +2189,13 @@ impl Service {
         }
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
-            return Ok(TicketListReport::local(board.search_tickets(
-                query,
-                status,
-                limit as usize,
-            )?));
+            return Ok(TicketListReport::local(
+                board
+                    .search_tickets(query, status, limit as usize)?
+                    .into_iter()
+                    .map(|t| board.local_projection(t))
+                    .collect::<Result<_>>()?,
+            ));
         }
 
         let client = self.ticket_adapter_client()?;
@@ -2169,6 +2227,26 @@ impl Service {
         })
     }
 
+    pub fn probe_ticket(&self, id: &str) -> Result<Option<String>> {
+        if !self.uses_external_ticket_source() {
+            let board = self.open_board()?;
+            return board
+                .get_ticket(&board.tracker_id(id)?)?
+                .map(|t| board.wire_id(&self.config.tickets, &t.id))
+                .transpose();
+        }
+        match self.ticket_adapter_client()?.get(id) {
+            Ok(res) => Ok(res.value.ticket.map(|t| t.id)),
+            Err(err)
+                if err
+                    .downcast_ref::<AdapterRpcError>()
+                    .is_some_and(|e| e.code == ERR_NOT_FOUND) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
     pub fn ticket_show(&self, id: &str) -> Result<Ticket> {
         let report = self.ticket_show_report(id)?;
         match report.ticket {
@@ -2187,7 +2265,10 @@ impl Service {
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
             return Ok(TicketShowReport {
-                ticket: board.get_ticket(id)?,
+                ticket: board
+                    .get_ticket(&board.tracker_id(id)?)?
+                    .map(|t| board.local_projection(t))
+                    .transpose()?,
                 diagnostics: Vec::new(),
                 lookup_id: id.to_string(),
             });
@@ -2274,7 +2355,11 @@ impl Service {
         }
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
-            let outcome = board.update_ticket_with_options(id, &opts)?;
+            let mut opts = opts;
+            if let Some(Some(pid)) = &mut opts.parent_id {
+                *pid = board.tracker_id(pid)?
+            }
+            let outcome = board.update_ticket_with_options(&board.tracker_id(id)?, &opts)?;
             let was_eligible =
                 is_ticket_ready_eligible_fields(&outcome.previous, &self.config.tickets);
             self.sync_intake_announcement(
@@ -2286,7 +2371,7 @@ impl Service {
             for dep in &outcome.newly_unblocked {
                 self.sync_intake_announcement(&mut board, dep, Some(false), "system");
             }
-            return Ok(outcome.ticket);
+            return board.local_projection(outcome.ticket);
         }
 
         let client = self.ticket_adapter_client()?;
@@ -2315,9 +2400,10 @@ impl Service {
     pub fn ticket_block(&self, id: &str, blocker_id: &str) -> Result<Ticket> {
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
-            let updated = board.add_ticket_blocker(id, blocker_id)?;
+            let updated =
+                board.add_ticket_blocker(&board.tracker_id(id)?, &board.tracker_id(blocker_id)?)?;
             self.sync_intake_announcement(&mut board, &updated, None, &self.actor);
-            return Ok(updated);
+            return board.local_projection(updated);
         }
         let client = self.ticket_adapter_client()?;
         let res = client.add_blocker(id, blocker_id)?;
@@ -2333,11 +2419,13 @@ impl Service {
     pub fn ticket_unblock(&self, id: &str, blocker_id: &str) -> Result<Ticket> {
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
-            let (updated, previous) =
-                board.remove_ticket_blocker_returning_previous(id, blocker_id)?;
+            let (updated, previous) = board.remove_ticket_blocker_returning_previous(
+                &board.tracker_id(id)?,
+                &board.tracker_id(blocker_id)?,
+            )?;
             let was_eligible = is_ticket_ready_eligible_fields(&previous, &self.config.tickets);
             self.sync_intake_announcement(&mut board, &updated, Some(was_eligible), &self.actor);
-            return Ok(updated);
+            return board.local_projection(updated);
         }
         let client = self.ticket_adapter_client()?;
         let res = client.remove_blocker(id, blocker_id)?;
@@ -2393,7 +2481,11 @@ impl Service {
         let manifest = portable::BundleManifest {
             format: portable::BUNDLE_FORMAT.to_string(),
             version: portable::BUNDLE_VERSION,
-            source: self.config.tickets.source.clone(),
+            source: if self.profile_tracker() || self.config.tickets.namespace.is_some() {
+                self.config.tickets.source_id().0
+            } else {
+                self.config.tickets.source.clone()
+            },
             adapter: None,
             base_branch: self.config.base_branch.clone(),
             exported_at: crate::board::now_rfc3339(),
@@ -2404,7 +2496,11 @@ impl Service {
         portable::write_bundle(dir, &manifest, &tickets, force)?;
         Ok(TicketExportReport {
             dir: dir.to_path_buf(),
-            source: self.config.tickets.source.clone(),
+            source: if self.profile_tracker() || self.config.tickets.namespace.is_some() {
+                self.config.tickets.source_id().0
+            } else {
+                self.config.tickets.source.clone()
+            },
             adapter: None,
             count: tickets.len(),
             by_status,
@@ -2429,7 +2525,11 @@ impl Service {
         let map_file = opts
             .map_file
             .unwrap_or_else(|| dir.join(portable::ID_MAP_FILE));
-        let target = self.config.tickets.source.clone();
+        let target = if self.profile_tracker() || self.config.tickets.namespace.is_some() {
+            self.config.tickets.source_id().0
+        } else {
+            self.config.tickets.source.clone()
+        };
         let mut report = TicketImportReport {
             layout: input.layout,
             origin: input.origin.clone(),
@@ -2540,6 +2640,11 @@ impl Service {
         opts: &BuildStartOptions,
     ) -> Result<BuildStartOutcome> {
         self.require_capability("builds", "start a build", false)?;
+        let key = crate::tickets::identity::TicketKey::parse(ticket_id)?;
+        if let Some(k) = &key {
+            anyhow::ensure!(k.0 == self.config.tickets.source_id(), "tracker mismatch")
+        }
+        let ticket_id = key.as_ref().map_or(ticket_id, |k| &k.1);
         let mut board = self.open_board()?;
         let external_client = if self.uses_external_ticket_source() {
             Some(self.ticket_adapter_client()?)
@@ -2577,12 +2682,15 @@ impl Service {
             };
             let mirrored =
                 wire_ticket_to_board(wire, &self.config.tickets.source, &self.config.base_branch)?;
-            board.upsert_mirrored_ticket(&mirrored)?
+            board
+                .upsert_mirrored_ticket_if_fresh(&mirrored, &self.config.tickets)?
+                .ticket
         } else {
             board
-                .get_ticket(ticket_id)?
+                .get_ticket(&board.tracker_id(ticket_id)?)?
                 .with_context(|| format!("ticket not found: {ticket_id}"))?
         };
+        let wire_id = board.wire_id(&self.config.tickets, &ticket.id)?;
         let mut inherited = None;
         let choices = board.project_leads()?;
         let mut selected = opts.project_lead.clone();
@@ -2596,6 +2704,9 @@ impl Service {
             if selected.is_some() {
                 inherited = Some(parent.as_str());
             }
+        }
+        if selected.is_none() {
+            selected = self.config.tickets.project_lead.clone();
         }
         if selected.is_none() && ticket.parent_id.is_none() && choices.contains(&self.actor) {
             selected = Some(self.actor.clone());
@@ -2633,7 +2744,7 @@ impl Service {
         }
         let pre_start_status = ticket.status.clone();
 
-        let derived_slug = if let Some(explicit) = slug {
+        let base = if let Some(explicit) = slug {
             let s = sanitize_slug(explicit);
             if s.is_empty() {
                 bail!("could not derive a valid build slug");
@@ -2649,30 +2760,33 @@ impl Service {
             }
             s
         } else {
-            let base = sanitize_slug(&format!("{}-{}", ticket.id, ticket.title));
+            let base = sanitize_slug(&format!("{}-{}", wire_id, ticket.title));
             if base.is_empty() {
                 bail!("could not derive a valid build slug");
             }
-            resolve_unique_implicit_slug(&board, &self.config.channels, &base)?
+            base
         };
-
-        // Resolved before the ticket lease so a missing state home fails fast with nothing to
-        // release. The absolute path is recorded on the build and read back everywhere else.
-        let wt_path = self.build_worktrees_root()?.join(&derived_slug);
-
-        let lease_key = format!("ticket:{}", ticket.id);
-        let acquired = board.acquire_lease(
-            &lease_key,
-            &format!("build:{derived_slug}"),
+        let root = self.build_worktrees_root()?;
+        let candidates = (1..=if slug.is_some() { 1 } else { 10000 })
+            .map(|n| {
+                if slug.is_some() {
+                    base.clone()
+                } else if n == 1 {
+                    shape_slug_candidate(&base, "")
+                } else {
+                    shape_slug_candidate(&base, &format!("-{n}"))
+                }
+            })
+            .filter(|s| {
+                !REPO_CHANNELS.contains(&s.as_str()) && !self.config.channels.contains_key(s)
+            });
+        let reservation = board.reserve_attempt(
+            &ticket.id,
+            candidates,
             self.config.runtime.lease_ttl_seconds.max(86400),
         )?;
-        if !acquired {
-            bail!(
-                "ticket `{}` is already claimed by another active build",
-                ticket.id
-            );
-        }
-
+        let derived_slug = reservation.slug.clone();
+        let wt_path = root.join(&derived_slug);
         let target = target_branch.unwrap_or(&ticket.target_branch);
         let branch = format!("ab/{derived_slug}");
 
@@ -2682,13 +2796,7 @@ impl Service {
         let mut sync_warnings = Vec::new();
         let mut start_point = None;
         if self.config.forge.is_enabled() && git::branch_exists(&self.repo_root, target)? {
-            let integration_target = match board.get_active_build_by_branch(target, None) {
-                Ok(b) => b.is_some(),
-                Err(err) => {
-                    let _ = board.release_lease(&lease_key, None);
-                    return Err(err);
-                }
-            };
+            let integration_target = board.get_active_build_by_branch(target, None)?.is_some();
             if !integration_target {
                 match git::sync_target_from_origin(
                     &self.repo_root,
@@ -2710,19 +2818,13 @@ impl Service {
             }
         }
 
-        let head_sha = match git::create_worktree_from(
+        let head_sha = git::create_worktree_from(
             &self.repo_root,
             target,
             &branch,
             &wt_path,
             start_point.as_deref(),
-        ) {
-            Ok(sha) => sha,
-            Err(err) => {
-                let _ = board.release_lease(&lease_key, None);
-                return Err(err);
-            }
-        };
+        )?;
 
         if let Some(setup_cmd) = &self.config.commands.setup {
             let trimmed = setup_cmd.trim();
@@ -2733,11 +2835,15 @@ impl Service {
                     .arg(trimmed)
                     .current_dir(&wt_path)
                     .output()
+                    .inspect_err(|_| {
+                        let _ = git::remove_worktree(&self.repo_root, &wt_path);
+                        let _ = git::delete_branch(&self.repo_root, &branch);
+                    })
                     .with_context(|| format!("failed to run setup command `{trimmed}`"))?;
                 if !out.status.success() {
                     let _ = git::remove_worktree(&self.repo_root, &wt_path);
                     let _ = git::delete_branch(&self.repo_root, &branch);
-                    let _ = board.release_lease(&lease_key, None);
+
                     bail!(
                         "setup command `{trimmed}` failed: {}",
                         String::from_utf8_lossy(&out.stderr).trim()
@@ -2746,51 +2852,67 @@ impl Service {
             }
         }
 
+        let revert = |board: &mut Board| -> Result<()> {
+            reservation.check(board.conn())?;
+            let rev = self
+                .ticket_adapter_client()?
+                .with_timeout(Duration::from_secs(5))
+                .update(&TicketUpdateParams {
+                    id: wire_id.clone(),
+                    status: Some(pre_start_status.clone()),
+                    ..Default::default()
+                })?;
+            anyhow::ensure!(
+                rev.value.ticket.id == wire_id,
+                "adapter returned another ticket"
+            );
+            let t = wire_ticket_to_board(
+                rev.value.ticket,
+                &self.config.tickets.source,
+                &self.config.base_branch,
+            )?;
+            board.upsert_mirrored_ticket_if_fresh(&t, &rev.tickets)?;
+            Ok(())
+        };
         if let Some(client) = &external_client {
             let update_params = TicketUpdateParams {
-                id: ticket.id.clone(),
+                id: wire_id.clone(),
                 status: Some("in_progress".to_string()),
                 ..TicketUpdateParams::default()
             };
-            match client.update(&update_params) {
+            match reservation
+                .check(board.conn())
+                .and_then(|_| client.update(&update_params))
+                .and_then(|r| {
+                    anyhow::ensure!(
+                        r.value.ticket.id == wire_id,
+                        "adapter returned another ticket"
+                    );
+                    Ok(r)
+                }) {
                 Ok(res) => {
                     if let Ok(in_prog) = wire_ticket_to_board(
                         res.value.ticket,
                         &self.config.tickets.source,
                         &self.config.base_branch,
                     ) {
-                        let _ = board.upsert_mirrored_ticket(&in_prog);
+                        let _ = board.upsert_mirrored_ticket_if_fresh(&in_prog, &res.tickets);
                     }
                 }
                 Err(err) => {
                     let is_definitive_rpc = err.downcast_ref::<AdapterRpcError>().is_some();
-                    let revert_note = if is_definitive_rpc {
+                    let revert_note = if is_definitive_rpc
+                        || reservation.check(board.conn()).is_err()
+                    {
                         None
                     } else {
                         // Ambiguous timeout/transport failure (NB2): attempt best-effort revert
                         // to `pre_start_status` with a short timeout in case the write landed.
-                        let revert_params = TicketUpdateParams {
-                            id: ticket.id.clone(),
-                            status: Some(pre_start_status.clone()),
-                            ..TicketUpdateParams::default()
-                        };
-                        match self.ticket_adapter_client().and_then(|c| {
-                            c.with_timeout(Duration::from_secs(5))
-                                .update(&revert_params)
-                        }) {
-                            Ok(rev) => {
-                                if let Ok(rev_t) = wire_ticket_to_board(
-                                    rev.value.ticket,
-                                    &self.config.tickets.source,
-                                    &self.config.base_branch,
-                                ) {
-                                    let _ = board.upsert_mirrored_ticket(&rev_t);
-                                }
-                                Some(format!(
-                                    "reverted upstream ticket `{}` back to `{pre_start_status}`",
-                                    ticket.id
-                                ))
-                            }
+                        match revert(&mut board) {
+                            Ok(()) => Some(format!(
+                                "reverted upstream ticket `{}` back to `{pre_start_status}`",
+                                ticket.id
+                            )),
                             Err(rev_err) => Some(format!(
                                 "warning: best-effort revert of `{}` to `{pre_start_status}` also failed ({rev_err:#}); check upstream ticket status manually",
                                 ticket.id
@@ -2799,7 +2921,7 @@ impl Service {
                     };
                     let _ = git::remove_worktree(&self.repo_root, &wt_path);
                     let _ = git::delete_branch(&self.repo_root, &branch);
-                    let _ = board.release_lease(&lease_key, None);
+
                     if let Some(note) = revert_note {
                         return Err(anyhow!(
                             "failed to transition external ticket `{}` to `in_progress`: {err:#} ({note})",
@@ -2816,7 +2938,7 @@ impl Service {
             }
         }
 
-        let build = match board.create_build_with_owner(
+        let build = match board.create_reserved_build(
             &derived_slug,
             Some(&ticket.id),
             target,
@@ -2826,39 +2948,21 @@ impl Service {
             self.config.runtime.default_turns_budget,
             Some(&owner.id),
             inherited,
+            Some(&reservation),
+            opts.ignore_blockers,
         ) {
             Ok(b) => b,
             Err(err) => {
-                if external_client.is_some() {
-                    let revert_params = TicketUpdateParams {
-                        id: ticket.id.clone(),
-                        status: Some(pre_start_status.clone()),
-                        ..TicketUpdateParams::default()
-                    };
-                    match self.ticket_adapter_client().and_then(|c| {
-                        c.with_timeout(Duration::from_secs(5))
-                            .update(&revert_params)
-                    }) {
-                        Ok(rev) => {
-                            if let Ok(rev_t) = wire_ticket_to_board(
-                                rev.value.ticket,
-                                &self.config.tickets.source,
-                                &self.config.base_branch,
-                            ) {
-                                let _ = board.upsert_mirrored_ticket(&rev_t);
-                            }
-                        }
-                        Err(rev_err) => {
-                            eprintln!(
-                                "warning: failed to revert external ticket `{}` back to `{pre_start_status}` after build creation error: {rev_err:#}",
-                                ticket.id
-                            );
-                        }
-                    }
+                if external_client.is_some()
+                    && let Err(rev_err) = revert(&mut board)
+                {
+                    eprintln!(
+                        "warning: failed to revert external ticket `{wire_id}` back to `{pre_start_status}` after build creation error: {rev_err:#}"
+                    );
                 }
                 let _ = git::remove_worktree(&self.repo_root, &wt_path);
                 let _ = git::delete_branch(&self.repo_root, &branch);
-                let _ = board.release_lease(&lease_key, None);
+
                 return Err(err);
             }
         };
@@ -3282,7 +3386,28 @@ impl Service {
         self.require_owner(slug, false)?;
         let mut board = self.open_board()?;
         let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
-        let stats = board.abort_build(slug, &self.actor, clean_reason)?;
+        let reset = if let Some(tid) = board.get_build_by_slug(slug)?.and_then(|b| b.ticket_id)
+            && board.get_ticket(&tid)?.is_some_and(|t| t.source != "local")
+        {
+            let token = format!("abort:{}", uuid::Uuid::new_v4());
+            let key = format!("reset:{tid}");
+            anyhow::ensure!(
+                board.acquire_lease(&key, &token, 3600)?,
+                "ticket reset already running"
+            );
+            Some((key, token))
+        } else {
+            None
+        };
+        let stats = match board.abort_build(slug, &self.actor, clean_reason) {
+            Ok(stats) => stats,
+            Err(err) => {
+                if let Some((key, token)) = reset {
+                    board.release_lease(&key, Some(&token))?;
+                }
+                return Err(err);
+            }
+        };
 
         // DB teardown is committed; keep all post-commit Git cleanup and audit-post failures in
         // `warnings` with explicit context rather than returning an ambiguous generic error.
@@ -3377,19 +3502,22 @@ impl Service {
             ));
         }
 
-        if self.uses_external_ticket_source()
+        if reset.is_some()
             && stats.ticket_reset
             && let Some(tid) = stats.build.ticket_id.as_deref()
         {
-            let update_params = TicketUpdateParams {
-                id: tid.to_string(),
-                status: Some("ready".to_string()),
-                ..TicketUpdateParams::default()
-            };
-            match self
-                .ticket_adapter_client()
-                .and_then(|client| client.update(&update_params))
-            {
+            match board.wire_id(&self.config.tickets, tid).and_then(|id| {
+                let res = self.ticket_adapter_client()?.update(&TicketUpdateParams {
+                    id: id.clone(),
+                    status: Some("ready".into()),
+                    ..Default::default()
+                })?;
+                anyhow::ensure!(
+                    res.value.ticket.id == id,
+                    "adapter returned a different ticket"
+                );
+                Ok(res)
+            }) {
                 Ok(res) => {
                     if let Ok(reset_ticket) = wire_ticket_to_board(
                         res.value.ticket,
@@ -3398,7 +3526,8 @@ impl Service {
                     ) {
                         // Record fresh adapter `updated_at` while preserving the
                         // `ticket_intake_announcements` abort suppression row (ON CONFLICT DO UPDATE).
-                        let _ = board.upsert_mirrored_ticket(&reset_ticket);
+                        let _ = board
+                            .upsert_mirrored_ticket_if_fresh(&reset_ticket, &self.config.tickets);
                     }
                 }
                 Err(err) => {
@@ -3409,6 +3538,11 @@ impl Service {
             }
         }
 
+        if let Some((key, token)) = reset
+            && let Err(e) = board.release_lease(&key, Some(&token))
+        {
+            warnings.push(e.to_string());
+        }
         Ok(BuildAbortResponse {
             build: stats.build,
             reason: clean_reason.map(ToString::to_string),
@@ -3701,6 +3835,7 @@ impl Service {
         if !legacy_chat {
             self.check_message_identity()?;
         }
+        let channel = &crate::board::coordination::channel_id(board.conn(), channel)?;
         self.require_writable_channel(&board, channel)?;
         let responder = self.config.active_channel_responder(channel);
         let reactive_names = self.config.enabled_reactive_names();
@@ -3763,6 +3898,7 @@ impl Service {
 
     pub fn msg_pin_summary(&self, channel: &str, summary: &str) -> Result<()> {
         let mut board = self.open_board()?;
+        let channel = &crate::board::coordination::channel_id(board.conn(), channel)?;
         let ch = board.get_channel(channel)?;
         self.check_message_identity()?;
         if let Some(b) = board.build_for_channel(channel)? {
@@ -5490,6 +5626,7 @@ fn shape_slug_candidate(base: &str, suffix: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn resolve_unique_implicit_slug(
     board: &Board,
     channels: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,

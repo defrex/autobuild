@@ -583,15 +583,12 @@ fn timestamps_equal_rfc3339(incoming: &str, existing: &str) -> bool {
     inc.with_timezone(&Utc) == ext.with_timezone(&Utc)
 }
 
-/// The `kind = 'build'` channel linked to `build_id` through `channels.build_id`, whatever its
-/// name (ADR 028). Works on a `Transaction` through deref.
+/// The actual channel for this attempt, even after a retry has taken over dispatch.
 pub(crate) fn channel_for_build_conn(conn: &Connection, build_id: &str) -> Result<Option<String>> {
-    conn.prepare_cached(
-        "SELECT id FROM channels WHERE kind = 'build' AND build_id = ?1 ORDER BY created_at, id LIMIT 1",
-    )?
-    .query_row(params![build_id], |r| r.get(0))
-    .optional()
-    .map_err(Into::into)
+    conn.prepare_cached("SELECT bc.channel_id FROM build_channels bc JOIN channels c ON c.id=bc.channel_id WHERE bc.build_id=?1 AND c.kind='build'")?
+        .query_row(params![build_id], |r| r.get(0))
+        .optional()
+        .map_err(Into::into)
 }
 
 /// `(build_id, slug)` of the build linked to the `kind = 'build'` channel `channel_id`.
@@ -865,7 +862,7 @@ impl Board {
         }
         let parent_row: Option<(String, Option<String>)> = tx
             .query_row(
-                "SELECT kind, parent_id FROM tickets WHERE id = ?1",
+                "SELECT kind, parent_id FROM tickets WHERE id = ?1 AND source_id=coalesce(tracker_scope(),'local:board')",
                 params![pid],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -964,11 +961,11 @@ impl Board {
     ) -> Result<Vec<Ticket>> {
         let mut stmt = tx.prepare(
             "SELECT * FROM tickets
-             WHERE source = 'local' AND blocked_by_json != '[]'
+             WHERE source = 'local' AND source_id=(SELECT source_id FROM tickets WHERE id=?1) AND blocked_by_json != '[]'
              ORDER BY id ASC",
         )?;
         let candidates: Vec<Ticket> = stmt
-            .query_map([], row_to_ticket)?
+            .query_map([changed_ticket_id], row_to_ticket)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
 
@@ -1051,17 +1048,26 @@ impl Board {
 
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        let source:String=tx.query_row(
+ "SELECT CASE WHEN tracker_scope() LIKE 'local:%' THEN tracker_scope() ELSE 'local:board' END",
+ [],|r|r.get(0))?;
+        let counter = if source == "local:board" {
+            "ticket".to_owned()
+        } else {
+            format!("ticket:{source}")
+        };
         tx.execute(
-            "INSERT INTO counters (name, value) VALUES ('ticket', 1)
+            "INSERT INTO counters (name, value) VALUES (?1, 1)
              ON CONFLICT(name) DO UPDATE SET value = value + 1",
-            [],
+            [&counter],
         )?;
         let seq: i64 = tx.query_row(
-            "SELECT value FROM counters WHERE name = 'ticket'",
-            [],
+            "SELECT value FROM counters WHERE name = ?",
+            [&counter],
             |r| r.get(0),
         )?;
-        let id = format!("T-{seq}");
+        let canonical = format!("T-{seq}");
+        let id = super::coordination::storage_id(&tx, &canonical)?;
 
         let parent_id = match opts.parent_id.as_deref() {
             Some(pid) => Some(Self::validate_parent_tx(&tx, &id, pid)?),
@@ -1073,7 +1079,7 @@ impl Board {
                 bail!("ticket `{id}` cannot block itself");
             }
             let exists: Option<i64> = tx
-                .query_row("SELECT 1 FROM tickets WHERE id = ?1", params![bid], |r| {
+                .query_row("SELECT 1 FROM tickets WHERE id = ?1 AND source_id=coalesce(tracker_scope(),'local:board')", params![bid], |r| {
                     r.get(0)
                 })
                 .optional()?;
@@ -1099,8 +1105,8 @@ impl Board {
                 labels_json, priority, assignees_json,
                 blocked_by_json, blockers_resolved, unresolved_blockers_json,
                 kind, parent_id, external_url, source,
-                created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'local', ?15, ?15)",
+                created_at, updated_at,source_id,canonical_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'local', ?15, ?15,?17,?16)",
             params![
                 id,
                 title,
@@ -1116,7 +1122,7 @@ impl Board {
                 kind,
                 parent_id,
                 external_url,
-                now
+                now, canonical, source
             ],
         )?;
         tx.commit()?;
@@ -1140,7 +1146,7 @@ impl Board {
         if let Some(status) = status_filter {
             let mut stmt = self
                 .conn()
-                .prepare("SELECT * FROM tickets WHERE status = ?1 ORDER BY created_at ASC")?;
+                .prepare("SELECT * FROM tickets WHERE (tracker_scope() IS NULL OR source_id=tracker_scope()) AND status = ?1 ORDER BY created_at ASC")?;
             let rows = stmt.query_map(params![status], row_to_ticket)?;
             for r in rows {
                 out.push(r?);
@@ -1148,7 +1154,7 @@ impl Board {
         } else {
             let mut stmt = self
                 .conn()
-                .prepare("SELECT * FROM tickets ORDER BY created_at ASC")?;
+                .prepare("SELECT * FROM tickets WHERE tracker_scope() IS NULL OR source_id=tracker_scope() ORDER BY created_at ASC")?;
             let rows = stmt.query_map([], row_to_ticket)?;
             for r in rows {
                 out.push(r?);
@@ -1174,13 +1180,15 @@ impl Board {
         if terms.is_empty() {
             bail!("search query must not be empty");
         }
-        let mut sql = String::from("SELECT * FROM tickets WHERE 1 = 1");
+        let mut sql = String::from(
+            "SELECT * FROM tickets WHERE (tracker_scope() IS NULL OR source_id=tracker_scope()) = 1",
+        );
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         for term in &terms {
             args.push(format!("%{}%", escape_like(term)).into());
             let n = args.len();
             sql.push_str(&format!(
-                " AND (id LIKE ?{n} ESCAPE '\\' OR title LIKE ?{n} ESCAPE '\\' \
+                " AND (canonical_id LIKE ?{n} ESCAPE '\\' OR title LIKE ?{n} ESCAPE '\\' \
                  OR body LIKE ?{n} ESCAPE '\\' \
                  OR EXISTS (SELECT 1 FROM json_each(tickets.labels_json) je \
                             WHERE je.value LIKE ?{n} ESCAPE '\\'))"
@@ -1387,7 +1395,7 @@ impl Board {
             bail!("ticket `{id}` cannot block itself");
         }
         let blocker_exists: Option<i64> = tx
-            .query_row("SELECT 1 FROM tickets WHERE id = ?1", params![bid], |r| {
+            .query_row("SELECT 1 FROM tickets WHERE id = ?1 AND source_id=coalesce(tracker_scope(),'local:board')", params![bid], |r| {
                 r.get(0)
             })
             .optional()?;
@@ -1597,6 +1605,20 @@ impl Board {
         validate_ticket_status(&ticket.status)?;
         validate_ticket_priority(&ticket.priority)?;
         validate_ticket_kind(&ticket.kind)?;
+        let bound: Option<String> = tx.query_row("SELECT tracker_scope()", [], |r| r.get(0))?;
+        if let Some(scope) = bound {
+            anyhow::ensure!(
+                scope.starts_with(&format!("{}:", ticket.source)),
+                "mismatched tracker adapter"
+            )
+        }
+        let canonical = &ticket.id;
+        let mut stored = ticket.clone();
+        stored.id = super::coordination::storage_id(tx, canonical)?;
+        if let Some(parent) = &ticket.parent_id {
+            stored.parent_id = Some(super::coordination::storage_id(tx, parent)?);
+        }
+        let ticket = &stored;
 
         let existing: Option<Ticket> = tx
             .query_row(
@@ -1667,8 +1689,8 @@ impl Board {
                 labels_json, priority, assignees_json,
                 blocked_by_json, blockers_resolved, unresolved_blockers_json,
                 kind, parent_id, external_url, source,
-                created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                created_at, updated_at,source_id,canonical_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,coalesce(tracker_scope(),?15||':legacy'),?18)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 body = excluded.body,
@@ -1703,7 +1725,7 @@ impl Board {
                 ticket.external_url,
                 ticket.source,
                 ticket.created_at,
-                ticket.updated_at
+                ticket.updated_at,canonical
             ],
         )?;
         let stored = tx
@@ -1823,6 +1845,29 @@ impl Board {
             return Ok(false);
         }
 
+        let (assigned, profile): (Option<String>, bool) =
+            tx.query_row("SELECT tracker_recipient(),tracker_profile()", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let inherited = ticket
+            .parent_id
+            .as_deref()
+            .map(|p| Self::parent_owner(tx, p))
+            .transpose()?
+            .flatten();
+        let recipient = inherited.or(assigned);
+        if profile && recipient.is_none() {
+            bail!("select a tracker project_lead for intake")
+        }
+        if let Some(id) = &recipient {
+            anyhow::ensure!(
+                tx.prepare(
+                    "SELECT 1 FROM instances WHERE id=? AND kind='director' AND lifecycle='active'"
+                )?
+                .exists([id])?,
+                "inactive tracker Project Lead"
+            )
+        }
         let body = format_intake_ready_body(ticket);
         Self::post_message_with_options_tx(
             tx,
@@ -1836,7 +1881,7 @@ impl Board {
             }],
             PostOptions {
                 build_id: None,
-                recipient: None,
+                recipient: recipient.as_deref(),
                 author_turn: None,
                 suppress_lead_wake: false,
                 suppress_director_wake: !intake_wake,
@@ -1916,17 +1961,18 @@ impl Board {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         let mut stats = SnapshotReconcileStats::default();
-        let present_ids: HashSet<&str> = tickets
+        let present_ids: HashSet<String> = tickets
             .iter()
             .map(|t| t.id.as_str())
             .chain(unapplied_present_ids.iter().map(String::as_str))
-            .collect();
+            .map(|id| super::coordination::storage_id(&tx, id))
+            .collect::<Result<_>>()?;
 
         for ticket in tickets {
             let existing_source: Option<String> = tx
                 .query_row(
                     "SELECT source FROM tickets WHERE id = ?1",
-                    params![ticket.id],
+                    params![super::coordination::storage_id(&tx, &ticket.id)?],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -1964,7 +2010,7 @@ impl Board {
 
         let existing_mirrored: Vec<(String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT id, status FROM tickets WHERE source != 'local' ORDER BY id ASC",
+                "SELECT id, status FROM tickets WHERE source != 'local' AND (tracker_scope() IS NULL OR source_id=tracker_scope()) ORDER BY id ASC",
             )?;
             stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -2010,6 +2056,7 @@ impl Board {
     /// preserving its existing `updated_at`.
     pub fn apply_mirrored_ticket_removed(&mut self, id: &str) -> Result<MirroredRemoveOutcome> {
         let tx = self.write_tx()?;
+        let id = &super::coordination::storage_id(&tx, id)?;
         let existing: Option<(String, String)> = tx
             .query_row(
                 "SELECT source, status FROM tickets WHERE id = ?1",
@@ -2062,6 +2109,7 @@ impl Board {
     /// Refuses to remove `source == "local"` rows and fails cleanly if any `builds` row still
     /// references `ticket_id = id`.
     pub fn remove_mirrored_ticket(&mut self, id: &str) -> Result<bool> {
+        let id = &self.tracker_id(id)?;
         let tx = self.write_tx()?;
         let existing_source: Option<String> = tx
             .query_row(
@@ -2275,11 +2323,51 @@ impl Board {
         owner: Option<&str>,
         inherited: Option<&str>,
     ) -> Result<Build> {
+        self.create_reserved_build(
+            slug,
+            ticket_id,
+            target_branch,
+            branch,
+            worktree_path,
+            head_sha,
+            turns_budget,
+            owner,
+            inherited,
+            None,
+            false,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_reserved_build(
+        &mut self,
+        slug: &str,
+        ticket_id: Option<&str>,
+        target_branch: &str,
+        branch: &str,
+        worktree_path: &str,
+        head_sha: Option<&str>,
+        turns_budget: i64,
+        owner: Option<&str>,
+        inherited: Option<&str>,
+        reservation: Option<&super::coordination::Reservation>,
+        ignore: bool,
+    ) -> Result<Build> {
         let id = format!("bld_{}", &Uuid::new_v4().simple().to_string()[..12]);
         // ADR 028: a new build's channel is named by its slug.
         let ch_id = slug.to_string();
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        if let Some(r) = reservation {
+            r.commit(&tx, slug, ticket_id, ignore)?;
+        } else {
+            let reserved = tx
+                .prepare(
+                    "SELECT 1 FROM leases WHERE holder LIKE 'setup:%'
+ AND resource IN ('ticket:'||?,'attempt:'||?) AND expires_at>?",
+                )?
+                .exists(params![ticket_id, slug, now])?;
+            anyhow::ensure!(!reserved, "attempt reserved");
+        }
         let owner = match owner {
             Some(id) => id.to_owned(),
             None => tx
@@ -2296,7 +2384,7 @@ impl Board {
             let linked = tx
                 .prepare(
                     "SELECT 1 FROM tickets child JOIN tickets parent ON parent.id=child.parent_id
-                 WHERE child.id=? AND parent.id=? AND child.source=parent.source",
+                 WHERE child.id=? AND parent.id=? AND child.source_id=parent.source_id",
                 )?
                 .exists(params![ticket_id, parent])?;
             anyhow::ensure!(
@@ -2322,9 +2410,35 @@ impl Board {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', 'init', 'Build created', ?7, 'none', 0, ?8, ?9, ?9,?10)",
             params![id, slug, ticket_id, target_branch, branch, worktree_path, head_sha, turns_budget, now,owner],
         )?;
+        let prior: Option<String> = tx
+            .query_row(
+                "SELECT channel_id FROM ticket_channels WHERE ticket_id=?",
+                [ticket_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let channel = if let Some(channel) = prior {
+            tx.execute(
+                "UPDATE channels SET build_id=? WHERE id=?",
+                params![id, channel],
+            )?;
+            channel
+        } else {
+            tx.execute(
+                "INSERT INTO channels (id,kind,build_id,created_at) VALUES (?1,'build',?2,?3)",
+                params![ch_id, id, now],
+            )?;
+            if let Some(tid) = ticket_id {
+                tx.execute(
+                    "INSERT INTO ticket_channels VALUES (?,?)",
+                    params![tid, ch_id],
+                )?;
+            }
+            ch_id
+        };
         tx.execute(
-            "INSERT INTO channels (id, kind, build_id, created_at) VALUES (?1, 'build', ?2, ?3)",
-            params![ch_id, id, now],
+            "INSERT INTO build_channels VALUES (?,?)",
+            params![id, channel],
         )?;
         if let Some(tid) = ticket_id {
             let prev_status: Option<String> = tx
@@ -2855,6 +2969,11 @@ impl Board {
         }
         let tx = self.write_tx()?;
         for name in enabled {
+            let conflict=tx.prepare("SELECT 1 FROM builds WHERE slug=?1 AND NOT EXISTS(SELECT 1 FROM channels WHERE id=?1)
+ UNION ALL SELECT 1 FROM leases WHERE resource='attempt:'||?1 AND expires_at>?2")?.exists(params![name,now_rfc3339()])?;
+            if conflict {
+                bail!("custom channel [channels.{name}] conflicts with build alias")
+            }
             tx.execute("INSERT INTO channels (id, kind, created_at) VALUES (?1, 'custom', ?2) ON CONFLICT(id) DO NOTHING", params![name, now_rfc3339()])?;
             let kind: String =
                 tx.query_row("SELECT kind FROM channels WHERE id = ?1", [name], |r| {
@@ -2962,7 +3081,7 @@ impl Board {
     }
 
     pub fn unread_count_for_channel(&self, actor: &str, channel_id: &str) -> Result<i64> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         self.conn()
             .query_row(
                 "SELECT COUNT(*)
@@ -3037,7 +3156,7 @@ impl Board {
     }
 
     fn set_pinned_summary_opt(&mut self, channel_id: &str, summary: Option<&str>) -> Result<()> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         let tx = self.write_tx()?;
         let changed = tx.execute(
             "UPDATE channels SET pinned_summary = ?2 WHERE id = ?1",
@@ -3157,7 +3276,7 @@ impl Board {
         options: PostOptions<'_>,
         now: &str,
     ) -> Result<i64> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(tx, channel_id)?;
         let channel = Self::get_channel_tx(tx, &cid)?
             .with_context(|| format!("channel not found: #{cid}"))?;
         let job = super::instances::running_job(tx, author, options.author_turn)?;
@@ -3519,7 +3638,12 @@ impl Board {
     ) -> Result<Vec<Message>> {
         let mut out = Vec::new();
         let since = since_id.unwrap_or(0);
-        match (channel_id.map(normalize_channel_id), thread_id) {
+        match (
+            channel_id
+                .map(|c| super::coordination::channel_id(self.conn(), c))
+                .transpose()?,
+            thread_id,
+        ) {
             (Some(cid), Some(tid)) => {
                 let mut stmt = self.conn().prepare(
                     "SELECT * FROM messages
@@ -3571,7 +3695,12 @@ impl Board {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        match (channel_id.map(normalize_channel_id), thread_id) {
+        match (
+            channel_id
+                .map(|c| super::coordination::channel_id(self.conn(), c))
+                .transpose()?,
+            thread_id,
+        ) {
             (Some(cid), Some(tid)) => {
                 let mut stmt = self.conn().prepare(
                     "SELECT * FROM messages
@@ -3610,7 +3739,7 @@ impl Board {
 
     /// Counts a channel's messages strictly after `since_id` (the "N more unread" notice).
     pub fn count_messages_since(&self, channel_id: &str, since_id: i64) -> Result<usize> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         let n: i64 = self.conn().query_row(
             "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND id > ?2",
             params![cid, since_id],
@@ -3630,7 +3759,7 @@ impl Board {
         let Some(tid) = thread_id else {
             return self.count_messages_since(channel_id, since_id);
         };
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         let n: i64 = self.conn().query_row(
             "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND (id = ?2 OR thread_id = ?2) AND id > ?3",
             params![cid, tid, since_id],
@@ -3640,7 +3769,7 @@ impl Board {
     }
 
     pub fn latest_message_id(&self, channel_id: &str) -> Result<i64> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         self.conn()
             .query_row(
                 "SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1",
@@ -3659,7 +3788,7 @@ impl Board {
         author: &str,
         since_id: i64,
     ) -> Result<Option<i64>> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         self.conn()
             .query_row(
                 "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND author = ?2 AND id > ?3",
@@ -3670,7 +3799,7 @@ impl Board {
     }
 
     pub fn get_cursor(&self, actor: &str, channel_id: &str) -> Result<i64> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         Ok(self
             .conn()
             .query_row(
@@ -3697,7 +3826,7 @@ impl Board {
         channel_id: &str,
         last_id: i64,
     ) -> Result<()> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(tx, channel_id)?;
         let id = super::instances::lookup(tx, actor)?.map(|i| i.id);
         let key = id.as_deref().unwrap_or(actor);
         tx.execute("INSERT INTO actor_cursors(actor,channel_id,last_read_message_id,actor_instance_id) VALUES(?1,?2,?3,?4)
@@ -3804,7 +3933,7 @@ impl Board {
         if actor == "system" {
             return Ok(0);
         }
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         let tx = self.write_tx()?;
         let advanced = Self::advance_cursor_past_own_messages_tx(&tx, actor, &cid)?;
         tx.commit()?;
@@ -3920,7 +4049,9 @@ impl Board {
         channel_id: Option<&str>,
         message_id: Option<i64>,
     ) -> Result<Wake> {
-        let cid = channel_id.map(normalize_channel_id);
+        let cid = channel_id
+            .map(|c| super::coordination::channel_id(self.conn(), c))
+            .transpose()?;
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         let late = reason == "specialist_done"
@@ -4067,7 +4198,7 @@ impl Board {
         note: &str,
         delay_seconds: i64,
     ) -> Result<Timer> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         let now = Utc::now();
         let fire_at = (now + ChronoDuration::seconds(delay_seconds)).to_rfc3339();
         let created_at = now.to_rfc3339();
@@ -4640,7 +4771,7 @@ impl Board {
                         labels_json, priority, assignees_json, blocked_by_json,
                         blockers_resolved, unresolved_blockers_json,
                         kind, parent_id, external_url, source,
-                        created_at, updated_at
+                        created_at, updated_at,source_id,canonical_id
                  FROM tickets
                  ORDER BY id ASC",
             )?;
@@ -4663,6 +4794,9 @@ impl Board {
                 tickets_h.hash_str(&row.get::<_, String>(14)?);
                 tickets_h.hash_str(&row.get::<_, String>(15)?);
                 tickets_h.hash_str(&row.get::<_, String>(16)?);
+                for col in [17, 18] {
+                    tickets_h.hash_opt_str(row.get::<_, Option<String>>(col)?.as_deref());
+                }
             }
         }
 
@@ -7747,6 +7881,43 @@ Unquoted prose @lead:recovered\r\n";
             created_at: "2026-12-01T00:00:00Z".to_string(),
             updated_at: updated_at.to_string(),
         }
+    }
+
+    #[test]
+    fn snapshot_removal_and_stale_events_are_scoped_to_the_tracker() -> Result<()> {
+        let dir = TempDir::new()?;
+        let mut b = Board::open_and_init(&dir.path().join("board.db"))?;
+        let cfg = |name: &str| TicketsConfig {
+            source: "github".into(),
+            github: crate::config::GitHubTicketsConfig {
+                repo: Some(format!("org/{name}")),
+                ..Default::default()
+            },
+            project_lead: Some("director".into()),
+            ..Default::default()
+        };
+        let shop = cfg("shop");
+        let docs = cfg("docs");
+        let ticket = sample_mirrored_ticket("#25", "ready", "2026-12-02T00:00:00Z");
+        for c in [&shop, &docs] {
+            b.bind_tracker(c, true)?;
+            let first = b.reconcile_mirrored_snapshot(std::slice::from_ref(&ticket), &[], c)?;
+            assert_eq!(first.announced_ids.len(), 1);
+            let again = b.apply_mirrored_ticket_upsert(&ticket, c, "system")?;
+            assert!(!again.intake_announced);
+            let stale = sample_mirrored_ticket("#25", "closed", "2026-12-01T00:00:00Z");
+            assert!(
+                b.apply_mirrored_ticket_upsert(&stale, c, "system")?
+                    .skipped_stale
+            );
+        }
+        assert_eq!(b.reconcile_mirrored_snapshot(&[], &[], &docs)?.pruned, 1);
+        assert!(b.list_tickets(None)?.is_empty());
+        b.bind_tracker(&shop, true)?;
+        assert_eq!(b.list_tickets(Some("ready"))?.len(), 1);
+        b.apply_mirrored_ticket_removed("#25")?;
+        assert!(b.list_tickets(None)?.is_empty());
+        Ok(())
     }
 
     #[test]

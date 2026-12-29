@@ -1,3 +1,4 @@
+pub mod identity;
 pub use ab_ticket_protocol as protocol;
 
 pub mod adapter;

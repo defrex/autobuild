@@ -285,6 +285,7 @@ enum ConfigReloadOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TicketWatchConfigKey {
+    root: PathBuf,
     base_branch: String,
     tickets: TicketsConfig,
 }
@@ -424,7 +425,7 @@ pub struct Supervisor {
     last_config_error: Option<String>,
     last_config_warnings: Vec<String>,
     log_sink: SupervisorLogSink,
-    ticket_watch: Option<TicketWatchWorker>,
+    ticket_watch: Vec<TicketWatchWorker>,
     finalizer: Option<finalizer::FinalizerWorker>,
     skill_home: Option<PathBuf>,
     retry_upgrade: bool,
@@ -556,7 +557,7 @@ impl Supervisor {
             last_config_error: None,
             last_config_warnings: Vec::new(),
             log_sink,
-            ticket_watch: None,
+            ticket_watch: Vec::new(),
             finalizer: None,
             skill_home: std::env::var_os("HOME").map(PathBuf::from),
             retry_upgrade: false,
@@ -659,7 +660,7 @@ impl Supervisor {
 
     /// Stops and joins the background ticket adapter watch worker, if running.
     pub fn stop_ticket_watch(&mut self) {
-        if let Some(mut worker) = self.ticket_watch.take() {
+        for mut worker in self.ticket_watch.drain(..) {
             worker.stop_and_join();
         }
     }
@@ -737,66 +738,76 @@ impl Supervisor {
     }
 
     fn sync_ticket_watch(&mut self) {
-        if self.config.tickets.source == "local" {
-            if self.ticket_watch.is_some() {
-                self.stop_ticket_watch();
-                self.log_sink.log(
-                    "[ab up] stopped ticket adapter watch worker (tickets.source switched to local)",
-                );
+        let mut desired = Vec::new();
+        if let Some(ctx) = &self.profile {
+            let mut seen = std::collections::BTreeSet::new();
+            for (name, t) in &ctx.current().trackers {
+                if t.source != "local" && seen.insert(t.source_id()) {
+                    let (root, cfg) = ctx
+                        .current()
+                        .tracker_config(name)
+                        .expect("validated tracker");
+                    if cfg.tickets.project_lead.is_some() {
+                        desired.push((root, cfg));
+                    }
+                }
             }
-            return;
+        } else if self.config.tickets.source != "local" {
+            desired.push((self.repo_root.clone(), self.config.clone()));
         }
-
-        let desired_key = TicketWatchConfigKey {
-            base_branch: self.config.base_branch.clone(),
-            tickets: self.config.tickets.clone(),
-        };
+        let keys: Vec<_> = desired
+            .iter()
+            .map(|(root, c)| TicketWatchConfigKey {
+                root: root.clone(),
+                base_branch: c.base_branch.clone(),
+                tickets: c.tickets.clone(),
+            })
+            .collect();
         if self
             .ticket_watch
-            .as_ref()
-            .is_some_and(|w| w.config_key == desired_key)
+            .iter()
+            .map(|w| &w.config_key)
+            .eq(keys.iter())
         {
             return;
         }
-        if self.ticket_watch.is_some() {
-            self.stop_ticket_watch();
-            self.log_sink
-                .log("[ab up] restarting ticket adapter watch worker after config change");
-        }
+        self.stop_ticket_watch();
+        for ((repo_root, config), desired_key) in desired.into_iter().zip(keys) {
+            let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let params = TicketWatchParams {
+                repo_root,
+                db_path: self.db.clone(),
+                profile: self.profile.is_some(),
+                config,
+                log_sink: self.log_sink.clone(),
+                stop_signal: Arc::clone(&stop_signal),
+                stop_flag: Arc::clone(&stop_flag),
+                backoff_bounds: self.watch_backoff_bounds,
+                backoff_reset_after: self.watch_backoff_reset_after,
+                startup_failures: Arc::clone(&self.watch_startup_failures),
+            };
 
-        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let params = TicketWatchParams {
-            repo_root: self.repo_root.clone(),
-            config: self.config.clone(),
-            log_sink: self.log_sink.clone(),
-            stop_signal: Arc::clone(&stop_signal),
-            stop_flag: Arc::clone(&stop_flag),
-            backoff_bounds: self.watch_backoff_bounds,
-            backoff_reset_after: self.watch_backoff_reset_after,
-            startup_failures: Arc::clone(&self.watch_startup_failures),
-        };
-
-        match thread::Builder::new()
-            .name("ab-ticket-watch".to_string())
-            .spawn(move || run_ticket_watch_loop(params))
-        {
-            Ok(handle) => {
-                self.ticket_watch = Some(TicketWatchWorker {
-                    config_key: desired_key,
-                    stop_signal,
-                    stop_flag,
-                    handle: Some(handle),
-                });
-            }
-            Err(err) => {
-                self.log_sink.log(format!(
-                    "[ab up] warning: failed to spawn ticket adapter watch thread: {err}"
-                ));
+            match thread::Builder::new()
+                .name("ab-ticket-watch".to_string())
+                .spawn(move || run_ticket_watch_loop(params))
+            {
+                Ok(handle) => {
+                    self.ticket_watch.push(TicketWatchWorker {
+                        config_key: desired_key,
+                        stop_signal,
+                        stop_flag,
+                        handle: Some(handle),
+                    });
+                }
+                Err(err) => {
+                    self.log_sink.log(format!(
+                        "[ab up] warning: failed to spawn ticket adapter watch thread: {err}"
+                    ));
+                }
             }
         }
     }
-
     /// Registry of live headless-turn process groups owned by this supervisor.
     pub fn process_registry(&self) -> Arc<TurnProcessRegistry> {
         Arc::clone(&self.process_registry)
@@ -989,7 +1000,8 @@ impl Supervisor {
         // Remember the observation either way, so unchanged rejected bytes are not re-logged.
         self.last_config_state = Some(observed);
         match Config::from_sources_at(&sources, &primary_path) {
-            Ok(new_cfg) => {
+            Ok(mut new_cfg) => {
+                new_cfg.tickets.resolve_checkout(&self.repo_root);
                 let sync = if !board_db_path(&self.repo_root).exists()
                     && !new_cfg.channels.values().any(|c| c.enabled)
                     && new_cfg.enabled_reactive_names().is_empty()
@@ -1440,7 +1452,7 @@ impl Supervisor {
         if let Some(w) = &self.upgrades {
             w.stop.store(true, Ordering::SeqCst);
         }
-        if let Some(w) = &self.ticket_watch {
+        for w in &self.ticket_watch {
             w.request_stop();
         }
         if let Some(w) = &self.forge_watch {
@@ -1589,6 +1601,15 @@ impl Supervisor {
                 }
                 Ok(false) => {}
             }
+            let p = ctx.current();
+            board.sync_instances(
+                &Config {
+                    roster: Some(p.roster.clone()),
+                    ..Default::default()
+                },
+                &p.state_dir,
+            )?;
+            self.sync_ticket_watch();
             self.hooks
                 .sync(&self.config, self.holder.as_deref(), self.is_fenced());
             if self.is_fenced() {
@@ -1684,6 +1705,7 @@ impl Supervisor {
 
         let db_path = board_db_path(&self.repo_root);
         let mut board = Board::open_and_init_with_roster(&db_path, self.config.roster.is_some())?;
+        board.bind_tracker(&self.config.tickets, false)?;
         if self.config.roster.is_some() {
             board.sync_instances(&self.config, &self.repo_root)?;
         }
@@ -1739,7 +1761,7 @@ impl Supervisor {
         // 1c. Director health check. Every input is a Board row, so restarts neither reset nor
         // double it; a pending health wake blocks re-enqueue (interactive mode, fallback hold).
         if !self.is_fenced() {
-            let scope = TicketSourceScope::from_source(&self.config.tickets.source);
+            let scope = TicketSourceScope::Tracker(self.config.tickets.source_id());
             let leads: Vec<_> = match &self.config.roster {
                 Some(rs) => rs
                     .iter()
@@ -1752,9 +1774,13 @@ impl Supervisor {
                 match board.enqueue_owner_health(
                     chrono::Utc::now(),
                     lead.health_check_interval_seconds,
-                    scope,
+                    scope.clone(),
                     &id,
-                    board.is_intake(&id)?,
+                    self.config
+                        .tickets
+                        .project_lead
+                        .as_ref()
+                        .map_or(board.is_intake(&id)?, |lead| lead == &id),
                 ) {
                     Ok(Some(w)) => self.log_sink.log(format!(
                         "[ab up] director health check enqueued (wake {})",
@@ -2907,19 +2933,16 @@ impl Supervisor {
                 .iter()
                 .filter_map(|b| b.ticket_id.as_deref())
                 .collect();
-            let expect_local = self.config.tickets.source == "local";
+            let intake = self
+                .config
+                .tickets
+                .project_lead
+                .as_deref()
+                .map_or(intake, |lead| lead == target);
             let ready_tickets: Vec<_> = board
                 .list_tickets(Some("ready"))?
                 .into_iter()
-                .filter(|t| {
-                    intake
-                        && !active_ticket_ids.contains(t.id.as_str())
-                        && if expect_local {
-                            t.source == "local"
-                        } else {
-                            t.source != "local"
-                        }
-                })
+                .filter(|t| intake && !active_ticket_ids.contains(t.id.as_str()))
                 .collect();
             builds.retain(|b| b.project_lead_instance_id == target);
             let mut briefings = Vec::new();
@@ -3296,6 +3319,8 @@ pub(crate) fn wait_until_watch_stopped(stop_signal: &(Mutex<bool>, Condvar)) {
 }
 
 struct TicketWatchParams {
+    db_path: PathBuf,
+    profile: bool,
     repo_root: PathBuf,
     config: Config,
     log_sink: SupervisorLogSink,
@@ -3309,6 +3334,8 @@ struct TicketWatchParams {
 
 fn run_ticket_watch_loop(params: TicketWatchParams) {
     let TicketWatchParams {
+        db_path,
+        profile,
         repo_root,
         config,
         log_sink,
@@ -3322,8 +3349,11 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
     let max_backoff = max_backoff.max(min_backoff);
     let mut backoff = min_backoff;
     let mut last_startup_error: Option<String> = None;
-    let db_path = board_db_path(&repo_root);
-
+    let open = || -> Result<Board> {
+        let mut b = Board::open_and_init_with_roster(&db_path, profile || config.roster.is_some())?;
+        b.bind_tracker(&config.tickets, profile)?;
+        Ok(b)
+    };
     while !is_watch_stopped(&stop_signal) {
         let stderr_sink = log_sink.clone();
         let stderr_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |line: String| {
@@ -3396,7 +3426,7 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
         let connected_at = Instant::now();
         // Reuse a single Board connection for the lifetime of this watch session (NB8),
         // reopening only if an unexpected SQLite error occurs.
-        let mut board_opt: Option<Board> = match Board::open_and_init(&db_path) {
+        let mut board_opt: Option<Board> = match open() {
             Ok(b) => Some(b),
             Err(err) => {
                 log_sink.log(format!(
@@ -3483,7 +3513,7 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
                     }
                     other => {
                         if board_opt.is_none() {
-                            match Board::open_and_init(&db_path) {
+                            match open() {
                                 Ok(b) => board_opt = Some(b),
                                 Err(err) => {
                                     let key = format!("db-open:{err:#}");

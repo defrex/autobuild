@@ -172,7 +172,7 @@ fn build_history_is_snapshotted_at_event_time() {
         "id": build.id, "slug": "snap", "ticket_id": ticket.id,
         "branch": "ab/snap", "target_branch": "main",
     });
-    let ticket_ref = json!({ "id": ticket.id, "title": "Original title" });
+    let ticket_ref = json!({ "id": ticket.id, "title": "Original title","canonical_id":ticket.id,"source_id":"local:board" });
     for (_, p) in &rows {
         assert_eq!(p["build"], build_ref);
         assert_eq!(
@@ -353,7 +353,10 @@ fn orphaned_builds_are_journaled_with_the_health_wake_only() {
     assert_eq!(rows[0].build_id.as_deref(), Some(orphan.id.as_str()));
     let p = &rows[0].payload;
     assert_eq!(p["build"]["slug"], "orph");
-    assert_eq!(p["ticket"], json!({"id": ticket.id, "title": "Orphan"}));
+    assert_eq!(
+        p["ticket"],
+        json!({"id": ticket.id, "title": "Orphan","source_id":"local:board","canonical_id":ticket.id})
+    );
     assert_eq!(p["status"], "active");
     assert_eq!(p["stage"], "init");
     assert_eq!(p["last_post_author"], "lead:orph");
@@ -421,7 +424,7 @@ fn table_rows(conn: &Connection, table: &str) -> Vec<String> {
     let n = stmt
         .column_names()
         .iter()
-        .take_while(|n| !matches!(**n, "lead_instance_id" | "author_instance_id"))
+        .take_while(|n| !matches!(**n, "lead_instance_id" | "author_instance_id" | "source_id"))
         .count();
     stmt.query_map([], |r| {
         let mut cols = Vec::new();
@@ -456,6 +459,14 @@ fn migrates_a_real_pre_hooks_board() {
         .map(|t| table_rows(board.conn(), t))
         .collect();
     assert_eq!(before, after, "existing data is untouched");
+    assert!(
+        !board
+            .conn()
+            .prepare("SELECT 1 FROM tickets WHERE canonical_id IS NOT id")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
     let with_peer: i64 = board
         .conn()
         .query_row(

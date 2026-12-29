@@ -73,6 +73,9 @@ pub struct Cli {
     /// Select a personal Board. With doctor, preview the profile offline.
     #[arg(long, global = true, value_name = "PATH")]
     pub profile: Option<PathBuf>,
+    /// Tracker binding for ticket commands and build start.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub source: Option<String>,
     /// Inspect this selected checkout with status.
     #[arg(long, global = true, value_name = "NAME")]
     pub repo: Option<String>,

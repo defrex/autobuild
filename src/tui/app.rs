@@ -435,6 +435,7 @@ pub struct App {
     /// Non-build channels with a pending non-Lead wake (`QUEUED`).
     pub queued_channels: BTreeSet<String>,
     pub tickets: Vec<Ticket>,
+    ticket_aliases: std::collections::BTreeMap<String, Option<String>>,
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
 
@@ -613,6 +614,7 @@ impl App {
             channel_turns: BTreeMap::new(),
             queued_channels: BTreeSet::new(),
             tickets: Vec::new(),
+            ticket_aliases: Default::default(),
             channels: Vec::new(),
             active_turn_runs: Vec::new(),
             director_last_seen_at: None,
@@ -759,6 +761,7 @@ impl App {
         self.channel_turns = snap.channel_turns;
         self.queued_channels = snap.queued_channels;
         self.tickets = snap.tickets;
+        self.ticket_aliases = snap.ticket_links;
         self.channels = snap.channels;
         self.active_turn_runs = snap.active_turn_runs;
         self.director_last_seen_at = snap.director_last_seen_at;
@@ -1617,12 +1620,22 @@ impl App {
     /// pane focused, pinning it when it is not in the sidebar. An unknown id leaves the
     /// screen unchanged with a warning notice.
     pub(crate) fn open_ticket_link(&mut self, raw: &str) -> AppAction {
-        let canonical = self
-            .tickets
-            .iter()
-            .find(|t| t.id == raw)
-            .or_else(|| self.tickets.iter().find(|t| t.id.eq_ignore_ascii_case(raw)))
-            .map(|t| t.id.clone());
+        let canonical = match self.ticket_aliases.get(raw) {
+            Some(None) => {
+                self.set_notice(
+                    format!("Ambiguous ticket {raw}, use a qualified link"),
+                    true,
+                );
+                return AppAction::None;
+            }
+            Some(Some(id)) => Some(id.clone()),
+            None => self
+                .tickets
+                .iter()
+                .find(|t| t.id == raw)
+                .or_else(|| self.tickets.iter().find(|t| t.id.eq_ignore_ascii_case(raw)))
+                .map(|t| t.id.clone()),
+        };
         let Some(canonical) = canonical else {
             self.set_notice(format!("Ticket {raw} not found"), true);
             return AppAction::None;
@@ -3937,6 +3950,7 @@ mod tests {
             channel_turns: BTreeMap::new(),
             queued_channels: Default::default(),
             tickets: Vec::new(),
+            ticket_links: Default::default(),
             channels,
             active_turn_runs: Vec::new(),
             project_leads: Vec::new(),
@@ -5383,6 +5397,17 @@ mod tests {
         assert_eq!(app.selected_ticket_id.as_deref(), Some("T-42"));
     }
 
+    #[test]
+    fn qualified_link_wins_over_an_ambiguous_short_id() {
+        let mut app = ticket_app();
+        app.ticket_aliases.insert("25".into(), None);
+        app.ticket_aliases
+            .insert("ab1.61.3235".into(), Some("T-2".into()));
+        app.open_ticket_link("25");
+        assert!(!app.tickets_open);
+        app.open_ticket_link("ab1.61.3235");
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-2"));
+    }
     #[test]
     fn missing_ticket_link_warns_and_keeps_the_screen() {
         let mut app = ticket_app();

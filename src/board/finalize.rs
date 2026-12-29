@@ -554,8 +554,8 @@ impl Board {
                 params![tid],
             )?;
             tx.execute(
-                "DELETE FROM leases WHERE resource = ?1",
-                params![format!("ticket:{tid}")],
+                "DELETE FROM leases WHERE resource = ?1 AND holder=?2",
+                params![format!("ticket:{tid}"), format!("build:{}", build.slug)],
             )?;
             newly_unblocked = Self::recompute_local_dependents_tx(&tx, tid, &now)?;
         }
@@ -576,7 +576,10 @@ impl Board {
                 |r| r.get(0),
             )
             .optional()?;
-        let ticket_state = if commit.ticket_external && build.ticket_id.is_some() {
+        let ticket_state = if tx
+            .prepare("SELECT 1 FROM tickets WHERE id=? AND source!='local'")?
+            .exists([&build.ticket_id])?
+        {
             STEP_PENDING
         } else {
             STEP_NOT_APPLICABLE

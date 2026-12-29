@@ -74,7 +74,11 @@ pub fn is_ticket_ready_eligible(
 /// that would break that Markdown, in which case it stays plain text.
 pub fn format_intake_ready_body(ticket: &Ticket) -> String {
     let safe_title = markdown_inline_code(&ticket.title);
-    let id = if is_ticket_link_safe_id(&ticket.id) {
+    let id = if let Ok(Some(key)) = super::identity::TicketKey::parse(&ticket.id)
+        && is_ticket_link_safe_id(&key.1)
+    {
+        format!("[{}](ticket:{})", key.1, ticket.id)
+    } else if is_ticket_link_safe_id(&ticket.id) {
         format!("[{0}](ticket:{0})", ticket.id)
     } else {
         ticket.id.clone()

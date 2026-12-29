@@ -1392,6 +1392,107 @@ fn inspect_checkout(ctx: &RuntimeContext, base: &str) -> Result<()> {
         &serde_json::json!({"board_id":ctx.identity.id,"name":name,"main_root":root,"head":head,"base_branch":base}),
     )
 }
+fn ticket_input(cmd: &mut TicketCmd) -> Option<&mut String> {
+    match cmd {
+        TicketCmd::Show { id }
+        | TicketCmd::Update { id, .. }
+        | TicketCmd::Block { id, .. }
+        | TicketCmd::Unblock { id, .. } => Some(id),
+        _ => None,
+    }
+}
+fn select_tracker(
+    ctx: &RuntimeContext,
+    name: Option<&str>,
+    cmd: &mut TicketCmd,
+    actor: String,
+) -> Result<Service> {
+    use autobuild::tickets::identity::TicketKey;
+    let p = ctx.current();
+    let mut choices = std::collections::BTreeMap::new();
+    let writing = matches!(
+        cmd,
+        TicketCmd::Create { .. }
+            | TicketCmd::Block { .. }
+            | TicketCmd::Unblock { .. }
+            | TicketCmd::Update { .. }
+            | TicketCmd::Import { dry_run: false, .. }
+    );
+    let id = ticket_input(cmd);
+    let key = id
+        .as_deref()
+        .map(|s| TicketKey::parse(s))
+        .transpose()?
+        .flatten();
+    for (alias, cfg) in &p.trackers {
+        if name.is_some_and(|n| n != alias) || key.as_ref().is_some_and(|k| k.0 != cfg.source_id())
+        {
+            continue;
+        }
+        choices.entry(cfg.source_id()).or_insert(alias);
+    }
+    if choices.is_empty() {
+        bail!("unknown or mismatched tracker binding")
+    }
+    let select = |name: &str| -> Result<Service> {
+        let svc = Service::for_tracker(ctx, name, actor.clone())?;
+        if writing && svc.config.tickets.project_lead.is_none() {
+            bail!("select a tracker project_lead for intake")
+        }
+        Ok(svc)
+    };
+    if choices.len() == 1 {
+        return select(choices.into_values().next().unwrap());
+    }
+    let Some(id) = id else {
+        bail!(
+            "select --source from {:?}",
+            choices.values().collect::<Vec<_>>()
+        )
+    };
+    let mut found = Vec::new();
+    for name in choices.values() {
+        let svc = Service::for_tracker(ctx, name, actor.clone())?;
+        if let Some(canonical) = svc
+            .probe_ticket(id)
+            .with_context(|| format!("incomplete lookup in {name}"))?
+        {
+            found.push((*name, canonical))
+        }
+    }
+    if found.is_empty() {
+        bail!("ticket not found: {id}")
+    }
+    if found.len() != 1 {
+        bail!(
+            "ambiguous ticket {id}, select --source from {:?}",
+            found.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        )
+    }
+    let (name, canonical) = found.pop().unwrap();
+    *id = TicketKey(p.tracker(name)?.source_id(), canonical).link();
+    select(name)
+}
+
+fn ticket_json(svc: &Service, value: &impl Serialize) -> Result<()> {
+    let mut v = serde_json::to_value(value)?;
+    if svc.profile_tracker() {
+        let source = svc.config.tickets.source_id();
+        v["source_id"] = serde_json::json!(source.0);
+        if let Some(id) = v
+            .get("ticket")
+            .unwrap_or(&v)
+            .get("id")
+            .and_then(|x| x.as_str())
+            .map(str::to_owned)
+        {
+            v["ticket_ref"] =
+                serde_json::json!(autobuild::tickets::identity::TicketKey(source, id).link());
+        }
+    }
+    print_json(&v)
+}
+
 fn run_profile(cli: Cli, path: &Path) -> Result<()> {
     use Commands::*;
     let as_flag = match &cli.command {
@@ -1409,6 +1510,7 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
         | Msg {
             cmd: MsgCmd::Read { .. },
         }
+        | Ticket { .. }
         | Restart { .. }
         | Spawn { .. }
         | Terminate { .. }
@@ -1427,7 +1529,6 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
         | Schedule { .. }
         | Channel { .. }
         | Wait { .. }
-        | Ticket { .. }
         | Build { .. }
         | Msg {
             cmd: MsgCmd::PinSummary { .. },
@@ -1494,6 +1595,10 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
     let p = ctx.current();
     if inspect {
         return inspect_checkout(&ctx, &p.repos[ctx.selected.as_ref().unwrap()].base_branch);
+    }
+    if let Ticket { mut cmd } = cli.command {
+        let svc = select_tracker(&ctx, cli.source.as_deref(), &mut cmd, actor)?;
+        return run_repo_command(Ticket { cmd }, cli.json, svc, None);
     }
     let mut board = ctx.open_existing()?;
     match cli.command {
@@ -1815,6 +1920,17 @@ fn main() -> Result<()> {
     if cli.repo.is_some() && !matches!(cli.command, Commands::Status { .. }) {
         bail!("--repo requires status")
     }
+    if cli.source.is_some()
+        && !matches!(
+            cli.command,
+            Commands::Ticket { .. }
+                | Commands::Build {
+                    cmd: BuildCmd::Start { .. }
+                }
+        )
+    {
+        bail!("--source applies to ticket commands and build start")
+    }
     if let (Commands::Doctor, Some(path)) = (&cli.command, &cli.profile) {
         if !autobuild::doctor::profile::run(path, cli.json) {
             std::process::exit(1)
@@ -2123,6 +2239,12 @@ fn main() -> Result<()> {
                 }
                 _ => Service::from_env(&cwd)?,
             };
+            if let Some(name) = cli.source.as_deref() {
+                anyhow::ensure!(
+                    name == "default" || name == svc.config.tickets.source_id().0,
+                    "unknown tracker binding {name}"
+                )
+            }
             run_repo_command(other, cli.json, svc, admission)?;
         }
     }
@@ -2680,210 +2802,242 @@ fn run_repo_command(
             })?;
         }
 
-        Commands::Ticket { cmd } => match cmd {
-            TicketCmd::Create {
-                title,
-                body,
-                body_file,
-                status,
-                target,
-                labels,
-                priority,
-                assignees,
-                kind,
-                parent,
-                blocked_by,
-            } => {
-                let body = resolve_body(body, body_file, &mut std::io::stdin().lock())?
-                    .unwrap_or_default();
-                let opts = CreateTicketOptions {
+        Commands::Ticket { mut cmd } => {
+            if svc.profile_tracker() && !cli_json {
+                println!("Tracker {}", svc.config.tickets.source_id().0);
+            }
+            let decode = |id: &mut String| -> Result<()> {
+                if let Some(k) = autobuild::tickets::identity::TicketKey::parse(id)? {
+                    anyhow::ensure!(
+                        k.0 == svc.config.tickets.source_id(),
+                        "ticket belongs to another tracker"
+                    );
+                    *id = k.1
+                }
+                Ok(())
+            };
+            if let Some(id) = ticket_input(&mut cmd) {
+                decode(id)?;
+            }
+            match &mut cmd {
+                TicketCmd::Create {
+                    parent, blocked_by, ..
+                } => {
+                    for id in parent.iter_mut().chain(blocked_by.iter_mut()) {
+                        decode(id)?
+                    }
+                }
+                TicketCmd::Update {
+                    parent: Some(id), ..
+                }
+                | TicketCmd::Block { by: id, .. }
+                | TicketCmd::Unblock { by: id, .. } => decode(id)?,
+                _ => {}
+            }
+            match cmd {
+                TicketCmd::Create {
+                    title,
+                    body,
+                    body_file,
+                    status,
+                    target,
                     labels,
                     priority,
                     assignees,
-                    blocked_by,
                     kind,
-                    parent_id: parent,
-                    external_url: None,
-                };
-                let t = svc.ticket_create_with_options(
-                    &title,
-                    &body,
-                    &status,
-                    target.as_deref(),
-                    opts,
-                )?;
-                if cli_json {
-                    print_json(&t)?;
-                } else {
-                    println!("Created ticket {}", format_ticket_list_line(&t));
-                }
-            }
-            TicketCmd::List { status, all } => {
-                let report = svc.ticket_list_report(status.as_deref(), all)?;
-                warn_ticket_adapter_diagnostics(&report.diagnostics);
-                if cli_json {
-                    print_json(&report)?;
-                } else if report.tickets.is_empty() {
-                    println!("(no tickets)");
-                } else {
-                    for t in &report.tickets {
-                        println!("{}", format_ticket_list_line(t));
+                    parent,
+                    blocked_by,
+                } => {
+                    let body = resolve_body(body, body_file, &mut std::io::stdin().lock())?
+                        .unwrap_or_default();
+                    let opts = CreateTicketOptions {
+                        labels,
+                        priority,
+                        assignees,
+                        blocked_by,
+                        kind,
+                        parent_id: parent,
+                        external_url: None,
+                    };
+                    let t = svc.ticket_create_with_options(
+                        &title,
+                        &body,
+                        &status,
+                        target.as_deref(),
+                        opts,
+                    )?;
+                    if cli_json {
+                        ticket_json(&svc, &t)?;
+                    } else {
+                        println!("Created ticket {}", format_ticket_list_line(&t));
                     }
                 }
-            }
-            TicketCmd::Search {
-                query,
-                status,
-                limit,
-            } => {
-                let report = svc.ticket_search_report(&query, status.as_deref(), limit)?;
-                warn_ticket_adapter_diagnostics(&report.diagnostics);
-                if cli_json {
-                    print_json(&report)?;
-                } else if report.tickets.is_empty() {
-                    println!("(no tickets)");
-                } else {
-                    for t in &report.tickets {
-                        println!("{}", format_ticket_list_line(t));
+                TicketCmd::List { status, all } => {
+                    let report = svc.ticket_list_report(status.as_deref(), all)?;
+                    warn_ticket_adapter_diagnostics(&report.diagnostics);
+                    if cli_json {
+                        ticket_json(&svc, &report)?;
+                    } else if report.tickets.is_empty() {
+                        println!("(no tickets)");
+                    } else {
+                        for t in &report.tickets {
+                            println!("{}", format_ticket_list_line(t));
+                        }
                     }
                 }
-            }
-            TicketCmd::Show { id } => {
-                let report = svc.ticket_show_report(&id)?;
-                warn_ticket_adapter_diagnostics(&report.diagnostics);
-                if cli_json {
-                    print_json(&report)?;
+                TicketCmd::Search {
+                    query,
+                    status,
+                    limit,
+                } => {
+                    let report = svc.ticket_search_report(&query, status.as_deref(), limit)?;
+                    warn_ticket_adapter_diagnostics(&report.diagnostics);
+                    if cli_json {
+                        ticket_json(&svc, &report)?;
+                    } else if report.tickets.is_empty() {
+                        println!("(no tickets)");
+                    } else {
+                        for t in &report.tickets {
+                            println!("{}", format_ticket_list_line(t));
+                        }
+                    }
                 }
-                let Some(t) = &report.ticket else {
-                    bail!("ticket not found: {}", report.lookup_id);
-                };
-                if !cli_json {
-                    print_ticket_show(t);
+                TicketCmd::Show { id } => {
+                    let report = svc.ticket_show_report(&id)?;
+                    warn_ticket_adapter_diagnostics(&report.diagnostics);
+                    if cli_json {
+                        ticket_json(&svc, &report)?;
+                    }
+                    let Some(t) = &report.ticket else {
+                        bail!("ticket not found: {}", report.lookup_id);
+                    };
+                    if !cli_json {
+                        print_ticket_show(t);
+                    }
                 }
-            }
-            TicketCmd::Update {
-                id,
-                title,
-                body,
-                body_file,
-                status,
-                target,
-                labels,
-                priority,
-                assignees,
-                kind,
-                parent,
-                clear_parent,
-            } => {
-                let body = resolve_body(body, body_file, &mut std::io::stdin().lock())?;
-                let parsed_labels = match labels.as_deref() {
-                    Some(raw) => Some(parse_csv_list(raw, "--labels")?),
-                    None => None,
-                };
-                let parsed_assignees = match assignees.as_deref() {
-                    Some(raw) => Some(parse_csv_list(raw, "--assignees")?),
-                    None => None,
-                };
-                let parent_opt = if clear_parent {
-                    Some(None)
-                } else {
-                    parent.map(Some)
-                };
-                let opts = UpdateTicketOptions {
+                TicketCmd::Update {
+                    id,
                     title,
                     body,
+                    body_file,
                     status,
-                    target_branch: target,
-                    labels: parsed_labels,
+                    target,
+                    labels,
                     priority,
-                    assignees: parsed_assignees,
+                    assignees,
                     kind,
-                    parent_id: parent_opt,
-                    external_url: None,
-                };
-                let t = svc.ticket_update_with_options(&id, opts)?;
-                if cli_json {
-                    print_json(&t)?;
-                } else {
-                    println!("Updated ticket {}", format_ticket_list_line(&t));
-                }
-            }
-            TicketCmd::Block { id, by } => {
-                let t = svc.ticket_block(&id, &by)?;
-                if cli_json {
-                    print_json(&t)?;
-                } else {
-                    println!("Blocked ticket {}", format_ticket_list_line(&t));
-                }
-            }
-            TicketCmd::Unblock { id, by } => {
-                let t = svc.ticket_unblock(&id, &by)?;
-                if cli_json {
-                    print_json(&t)?;
-                } else {
-                    println!("Unblocked ticket {}", format_ticket_list_line(&t));
-                }
-            }
-            TicketCmd::Export {
-                dir,
-                status,
-                all,
-                force,
-            } => {
-                let statuses = parse_status_filter(status.as_deref())?;
-                let report = svc.ticket_export(&dir, statuses, all, force)?;
-                warn_ticket_adapter_diagnostics(&report.diagnostics);
-                if cli_json {
-                    print_json(&report)?;
-                } else {
-                    println!("{}", format_export_summary(&report));
-                }
-            }
-            TicketCmd::Import {
-                dir,
-                status,
-                dry_run,
-                map_file,
-            } => {
-                let statuses = parse_status_filter(status.as_deref())?;
-                let report = svc.ticket_import(
-                    &dir,
-                    TicketImportOptions {
-                        statuses,
-                        dry_run,
-                        map_file,
-                    },
-                )?;
-                if cli_json {
-                    print_json(&report)?;
-                } else {
-                    for line in format_import_lines(&report) {
-                        println!("{line}");
-                    }
-                    for w in &report.warnings {
-                        eprintln!("warning: {w}");
-                    }
-                    for e in &report.errors {
-                        eprintln!("error: {e}");
+                    parent,
+                    clear_parent,
+                } => {
+                    let body = resolve_body(body, body_file, &mut std::io::stdin().lock())?;
+                    let parsed_labels = match labels.as_deref() {
+                        Some(raw) => Some(parse_csv_list(raw, "--labels")?),
+                        None => None,
+                    };
+                    let parsed_assignees = match assignees.as_deref() {
+                        Some(raw) => Some(parse_csv_list(raw, "--assignees")?),
+                        None => None,
+                    };
+                    let parent_opt = if clear_parent {
+                        Some(None)
+                    } else {
+                        parent.map(Some)
+                    };
+                    let opts = UpdateTicketOptions {
+                        title,
+                        body,
+                        status,
+                        target_branch: target,
+                        labels: parsed_labels,
+                        priority,
+                        assignees: parsed_assignees,
+                        kind,
+                        parent_id: parent_opt,
+                        external_url: None,
+                    };
+                    let t = svc.ticket_update_with_options(&id, opts)?;
+                    if cli_json {
+                        ticket_json(&svc, &t)?;
+                    } else {
+                        println!("Updated ticket {}", format_ticket_list_line(&t));
                     }
                 }
-                if !report.errors.is_empty() {
-                    std::process::exit(1);
+                TicketCmd::Block { id, by } => {
+                    let t = svc.ticket_block(&id, &by)?;
+                    if cli_json {
+                        ticket_json(&svc, &t)?;
+                    } else {
+                        println!("Blocked ticket {}", format_ticket_list_line(&t));
+                    }
+                }
+                TicketCmd::Unblock { id, by } => {
+                    let t = svc.ticket_unblock(&id, &by)?;
+                    if cli_json {
+                        ticket_json(&svc, &t)?;
+                    } else {
+                        println!("Unblocked ticket {}", format_ticket_list_line(&t));
+                    }
+                }
+                TicketCmd::Export {
+                    dir,
+                    status,
+                    all,
+                    force,
+                } => {
+                    let statuses = parse_status_filter(status.as_deref())?;
+                    let report = svc.ticket_export(&dir, statuses, all, force)?;
+                    warn_ticket_adapter_diagnostics(&report.diagnostics);
+                    if cli_json {
+                        ticket_json(&svc, &report)?;
+                    } else {
+                        println!("{}", format_export_summary(&report));
+                    }
+                }
+                TicketCmd::Import {
+                    dir,
+                    status,
+                    dry_run,
+                    map_file,
+                } => {
+                    let statuses = parse_status_filter(status.as_deref())?;
+                    let report = svc.ticket_import(
+                        &dir,
+                        TicketImportOptions {
+                            statuses,
+                            dry_run,
+                            map_file,
+                        },
+                    )?;
+                    if cli_json {
+                        ticket_json(&svc, &report)?;
+                    } else {
+                        for line in format_import_lines(&report) {
+                            println!("{line}");
+                        }
+                        for w in &report.warnings {
+                            eprintln!("warning: {w}");
+                        }
+                        for e in &report.errors {
+                            eprintln!("error: {e}");
+                        }
+                    }
+                    if !report.errors.is_empty() {
+                        std::process::exit(1);
+                    }
+                }
+                TicketCmd::Validate => {
+                    let res = svc.ticket_validate()?;
+                    if cli_json {
+                        ticket_json(&svc, &res)?;
+                    } else {
+                        print_ticket_validation(&res);
+                    }
+                    if !res.ok {
+                        std::process::exit(1);
+                    }
                 }
             }
-            TicketCmd::Validate => {
-                let res = svc.ticket_validate()?;
-                if cli_json {
-                    print_json(&res)?;
-                } else {
-                    print_ticket_validation(&res);
-                }
-                if !res.ok {
-                    std::process::exit(1);
-                }
-            }
-        },
-
+        }
         Commands::Build { cmd } => match cmd {
             BuildCmd::Start {
                 project_lead,

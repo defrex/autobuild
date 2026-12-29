@@ -15,6 +15,8 @@ Its `## Repository Customizations` hold that repository's ticket standard and ta
 `ab-tickets` is a reference skill, not a role.
 It is never a Board actor and is never spawned: `ab spawn tickets`, `[roles.tickets]` and `ab runner override tickets` are all rejected.
 
+On a profile Board, use `--source <binding>` for creation and whenever a short ID is ambiguous. Copy `ticket_ref` from `ticket show --json` into `[label](ticket:<ticket_ref>)`. Keep parents and blockers in the selected tracker. A node may coordinate children without an integration branch.
+
 ## What a Ticket Needs
 
 A ticket is ready when someone who never saw the conversation behind it could finish it and prove it done.

@@ -6,6 +6,8 @@ Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-c
 
 A root Build takes an explicit Project Lead, the calling Project Lead, or the sole candidate for a human. An independent intake agent must name the owner. Subtickets inherit the same-source parent’s active owner or unambiguous historical owner across branches. Explicit selection overrides inheritance. A disabled or ambiguous parent requires selection. Only the human or the assigned Project Lead with the relevant grant may approve or complete merges and increase budgets.
 
+A tracker’s `project_lead` receives its ready notices and supplies the default root owner. A child inherits the owner of its same-source parent. An explicit `--project-lead` at start overrides that choice. Retries keep the ticket conversation and pin, create a new attempt slug and Lead, and leave retired instances’ DMs and wakes with those instances. Check the channel returned by start.
+
 ## Intake and delivery across directories
 
 The SOP below remains the one-repo recipe. Read Director as the assigned Project Lead, and Git operations as applying to the selected change. The channel is the collaboration space for the whole ticket.

@@ -154,6 +154,8 @@ fn file_upgrade_ticket_inner(
         "ready",
         None,
     )?;
+    let mut ticket = ticket;
+    ticket.id = svc.open_board()?.tracker_id(&ticket.id)?;
     drop(lock);
     Ok(FileOutcome::Filed(Box::new(ticket)))
 }

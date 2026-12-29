@@ -2,6 +2,12 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Ticket claims and attempts
+
+The Board keeps `tickets.id` as the foreign key and enforces uniqueness of `(source_id, canonical_id)`. Reserve ticket and attempt slug together before setup. Recheck the token, blockers and inherited owner on commit. A unique index prevents simultaneous active attempts even after lease expiry. A pending terminal update prevents reclaiming the ticket.
+
+`build_channels` records each attempt’s channel. `ticket_channels` selects the reusable channel, and `channels.build_id` routes new work to the current attempt. Upgrade preserves legacy channels and prefers the active attempt, otherwise the newest by creation time and ID. Conflicting active claims abort migration. Build events capture the ticket source and canonical ID at event time.
+
 ### Assigned Project Leads in a checkout
 
 Each Build stores an immutable `project_lead_instance_id` in addition to its Build Lead. The upgrade binds existing attempts to the original singleton, including terminal attempts, and fences earlier writers. An explicit checkout starts without an implicit Director. Shared messages retain their destination on replies. On explicit Boards an agent reads its destinations and wake references, including processed mentions, before pagination. Human history remains complete.

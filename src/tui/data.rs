@@ -77,6 +77,7 @@ pub struct TuiDataSnapshot {
     /// Non-build channels with a pending non-Lead wake (`QUEUED` on the Agents pane).
     pub queued_channels: BTreeSet<String>,
     pub tickets: Vec<Ticket>,
+    pub ticket_links: BTreeMap<String, Option<String>>,
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
     /// Enabled reactive custom roles `(name, description)` the user can DM (ADR 025 §2).
@@ -383,6 +384,21 @@ impl TuiDataLoader {
         }
 
         let tickets = board.list_tickets(None)?;
+        let mut ticket_links = BTreeMap::new();
+        let mut stmt = board
+            .conn()
+            .prepare("SELECT id,source_id,canonical_id FROM tickets WHERE source_id IS NOT NULL")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            use crate::tickets::identity::{SourceId, TicketKey};
+            let key = TicketKey(SourceId(row.get(1)?), row.get(2)?);
+            let id: String = row.get(0)?;
+            ticket_links.insert(key.link(), Some(id.clone()));
+            ticket_links
+                .entry(key.1)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(id));
+        }
 
         let mut raw_channels = board.list_channels()?;
         raw_channels.retain(|c| {
@@ -589,6 +605,7 @@ impl TuiDataLoader {
             channel_turns,
             queued_channels,
             tickets,
+            ticket_links,
             channels,
             active_turn_runs,
             director_last_seen_at,

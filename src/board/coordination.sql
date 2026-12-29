@@ -1,0 +1,26 @@
+CREATE UNIQUE INDEX IF NOT EXISTS ticket_identity ON tickets(source_id,canonical_id);
+CREATE UNIQUE INDEX IF NOT EXISTS active_ticket_claim ON builds(ticket_id)
+ WHERE ticket_id IS NOT NULL AND status NOT IN ('merged','aborted');
+CREATE TRIGGER IF NOT EXISTS ticket_identity_fixed BEFORE UPDATE ON tickets
+WHEN NEW.id IS NOT OLD.id OR NEW.source IS NOT OLD.source
+ OR (OLD.canonical_id IS NOT NULL AND NEW.canonical_id IS NOT OLD.canonical_id)
+ OR (OLD.source_id IS NOT NULL AND NEW.source_id IS NOT OLD.source_id)
+BEGIN SELECT RAISE(ABORT,'immutable ticket identity'); END;
+CREATE TABLE IF NOT EXISTS build_channels(
+ build_id TEXT PRIMARY KEY REFERENCES builds(id) ON DELETE CASCADE,
+ channel_id TEXT NOT NULL REFERENCES channels(id) ON UPDATE CASCADE ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS ticket_channels(
+ ticket_id TEXT PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE,
+ channel_id TEXT UNIQUE NOT NULL REFERENCES channels(id) ON UPDATE CASCADE ON DELETE CASCADE
+);
+INSERT INTO build_channels SELECT build_id,id FROM channels
+ WHERE kind='build' AND build_id IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM build_channels WHERE build_id=channels.build_id);
+INSERT INTO ticket_channels
+ SELECT ticket_id,channel_id FROM (
+ SELECT b.ticket_id,c.channel_id,row_number() OVER (PARTITION BY b.ticket_id
+ ORDER BY (b.status NOT IN ('merged','aborted')) DESC,b.created_at DESC,b.id DESC) AS rank
+ FROM builds b JOIN build_channels c ON c.build_id=b.id WHERE b.ticket_id IS NOT NULL
+ ) WHERE rank=1
+ ON CONFLICT(ticket_id) DO NOTHING;

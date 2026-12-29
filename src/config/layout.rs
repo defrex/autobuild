@@ -219,7 +219,9 @@ impl Layout {
     /// The effective config: [`Layout::read_sources`], then the layered load.
     pub fn load(&self) -> Result<Config> {
         let src = self.read_sources()?;
-        Config::from_sources_at(&src, &self.primary_path())
+        let mut config = Config::from_sources_at(&src, &self.primary_path())?;
+        config.tickets.resolve_checkout(&self.repo_root);
+        Ok(config)
     }
 
     /// Unknown-key, inert-key and 1.x warnings from both layers; empty when

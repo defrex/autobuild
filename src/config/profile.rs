@@ -104,6 +104,31 @@ impl ResolvedProfile {
     pub fn tracker(&self, name: &str) -> Result<&TicketsConfig> {
         self.trackers.get(name).context("unknown tracker binding")
     }
+    pub fn tracker_config(&self, name: &str) -> Result<(PathBuf, Config)> {
+        let mut tickets = self.tracker(name)?.clone();
+        if tickets.project_lead.is_none() {
+            tickets.project_lead = self
+                .roster
+                .iter()
+                .find(|(_, r)| r.kind == Kind::ProjectLead && r.has_bare_instance())
+                .map(|(n, _)| n.to_owned())
+        }
+        let root = self
+            .origins
+            .get(&format!("trackers.{name}"))
+            .context("missing tracker origin")?
+            .base
+            .clone();
+        Ok((
+            root,
+            Config {
+                tickets,
+                roster: Some(self.roster.clone()),
+                channels: self.channels.clone(),
+                ..Default::default()
+            },
+        ))
+    }
     pub fn live_bindings(&self) -> LiveBindings {
         self.pins.clone()
     }
@@ -256,6 +281,42 @@ fn resolve_inner(path: &Path, runtime: &ScopedOverrides, live: bool) -> Result<R
     }
     .validate_hooks("profile")
     .context("hooks: check names and aggregate limit")?;
+    let leads: Vec<_> = out
+        .roster
+        .iter()
+        .filter(|(_, r)| r.kind == Kind::ProjectLead && r.has_bare_instance())
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    let mut seen = std::collections::BTreeMap::new();
+    for (name, t) in &mut out.trackers {
+        if let Some(id) = &t.project_lead {
+            anyhow::ensure!(
+                leads.contains(id),
+                "trackers.{name}.project_lead must select an enabled Project Lead"
+            )
+        } else if leads.len() > 1 {
+            let origin = &out.origins[&format!("trackers.{name}")];
+            let candidates: Vec<_> = leads
+                .iter()
+                .filter(|lead| out.origins[&format!("roles.{lead}")].source == origin.source)
+                .collect();
+            if let [lead] = candidates.as_slice() {
+                t.project_lead = Some((*lead).clone())
+            } else {
+                bail!("trackers.{name}: select project_lead")
+            }
+        }
+        let mut comparable = t.clone();
+        if comparable.source == "github" {
+            comparable.github.repo = comparable.github.repo.map(|r| r.to_ascii_lowercase());
+        }
+        if let Some(other) = seen.insert(t.source_id(), comparable.clone()) {
+            anyhow::ensure!(
+                other == comparable,
+                "conflicting bindings for trackers.{name}"
+            )
+        }
+    }
     out.pins = snapshot::capture(&out)?;
     Ok(out)
 }
@@ -275,8 +336,14 @@ impl Source {
     ) -> Result<()> {
         let sel = &self.sel;
         for (old, name) in &sel.trackers {
-            out.trackers
-                .insert(name.clone(), self.trackers[old].clone());
+            let mut tracker = self.trackers[old].clone();
+            tracker
+                .validate_identity(true)
+                .with_context(|| format!("trackers.{name}"))?;
+            if let Some(lead) = &mut tracker.project_lead {
+                *lead = mapped(&sel.roles, lead, &format!("trackers.{name}.project_lead"))?;
+            }
+            out.trackers.insert(name.clone(), tracker);
         }
         for (old, name) in &sel.repos {
             let mut repo = self.repos[old].clone();

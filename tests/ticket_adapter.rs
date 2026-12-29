@@ -2851,3 +2851,66 @@ fn upgrade_ticket_filing_holds_lock_across_external_create() {
         .count();
     assert_eq!(upstream, 1);
 }
+
+#[test]
+fn normalized_claim_race_and_rebound_abort() {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    let trace = root.join("calls");
+    let config = |ns: &str| {
+        let args = adapter_cmd_args(
+            &root.join(format!("{ns}.json")),
+            &["--trace-file", trace.to_str().unwrap()],
+        );
+        write_config(
+            root,
+            &format!(
+                "base_branch='main'\n[tickets]\nsource='command'\nnamespace='{ns}'\ncommand={}\n",
+                toml_string_array(&args)
+            ),
+        );
+    };
+    config("shop");
+    let service = || support::service_for_repo(root.into(), "director".into(), None).unwrap();
+    service()
+        .ticket_create("First", "body", "ready", None)
+        .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let winners = thread::scope(|scope| {
+        let threads = ["gh#01", "1"].map(|id| {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let svc = service();
+                barrier.wait();
+                svc.build_start(id, None, None)
+            })
+        });
+        threads
+            .into_iter()
+            .filter_map(|h| h.join().unwrap().ok())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(winners.len(), 1);
+    let updates = || {
+        trace_lines(&trace)
+            .into_iter()
+            .filter(|m| m == "ticket.update")
+            .count()
+    };
+    assert_eq!(updates(), 1);
+    config("docs");
+    service()
+        .ticket_create("Second", "body", "ready", None)
+        .unwrap();
+    let abort = service().build_abort(&winners[0].slug, None).unwrap();
+    assert!(
+        abort
+            .warnings
+            .iter()
+            .any(|w| w.contains("different or unresolved tracker"))
+    );
+    assert_eq!(updates(), 1);
+    let board = service().open_board().unwrap();
+    assert_eq!(board.list_tickets(None).unwrap().len(), 1);
+    assert_eq!(board.list_tickets(None).unwrap()[0].title, "Second");
+}

@@ -3143,6 +3143,7 @@ mod tests {
         "toml-live",
         "toml-assignments",
         "sh-assignments",
+        "toml-trackers",
         "toml-local",
         "toml-1x",
         "sh",
@@ -3205,6 +3206,9 @@ mod tests {
         assert_eq!(assignments.len(), 1);
         assert_eq!(assignments[0].0, "ab-guide/references/cookbook.md");
         toml::from_str::<toml::Table>(&assignments[0].1).unwrap();
+        let trackers = guide_blocks("toml-trackers");
+        assert_eq!(trackers.len(), 1);
+        toml::from_str::<toml::Table>(&trackers[0].1).unwrap();
         let live = guide_blocks("toml-live");
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].0, "ab-guide/references/cookbook.md");

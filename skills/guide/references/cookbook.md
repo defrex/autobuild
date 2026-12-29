@@ -542,3 +542,28 @@ ab --profile profile.toml terminate helper:audit
 ```
 
 Wait for the supervisor to return after restart. Termination cancels outstanding work and permanently reserves the name. Use the generated address to terminate the other helper when done. Contact the existing administrator with `ab --profile profile.toml msg post general '@sysadmin check disk usage'`. Its home stays fixed. To start a separate private conversation in the notes folder, use `ab --profile profile.toml dm new claude --dir ./notes`.
+
+## Select one of two trackers
+
+Add the following to the live profile above. This example uses two v1 command adapters in the profile directory. Replace their commands and namespaces with your own. Keep each namespace stable when renaming a binding or moving a checkout.
+
+```toml-trackers
+[inline.roles.shop-lead]
+kind = "project-lead"
+home = "admin"
+[inline.roles.docs-lead]
+kind = "project-lead"
+home = "team"
+[inline.trackers.shop]
+source = "command"
+namespace = "shop"
+project_lead = "shop-lead"
+command = ["./shop-tickets"]
+[inline.trackers.docs]
+source = "command"
+namespace = "docs"
+project_lead = "docs-lead"
+command = ["./docs-tickets"]
+```
+
+With the supervisor running and ticket 25 present in both sources, `ab --profile profile.toml ticket show 25` reports ambiguity. Run `ab --profile profile.toml ticket show 25 --source shop --json` and pass the returned `ticket_ref` to `ticket show` to reopen the same ticket. Only shop-lead gets the Shop ready wake.
