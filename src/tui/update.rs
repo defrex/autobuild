@@ -7,8 +7,10 @@
 //!
 //! [ADR 021]: ../../docs/decisions/021-update-alerts-and-restart.md
 
+use crate::board::mechanical_upgrade::MechanicalUpgradePr;
 use std::cmp::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -128,8 +130,18 @@ pub(crate) fn highest_open_upgrade<'a>(
 /// The top-bar update/restart badge. At most one shows, in this priority order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateBadge {
+    Running {
+        version: String,
+    },
+    MechanicalPr {
+        number: u64,
+        url: String,
+        version: String,
+    },
     /// `↻ Restart <ver>`: a newer binary is on disk and no restart request is live.
-    Restart { version: String },
+    Restart {
+        version: String,
+    },
     /// `↻ Restarting…`: a `now` request (or this TUI's click) is live, or a `when_idle` one
     /// with nothing holding it back.
     Restarting,
@@ -143,7 +155,9 @@ pub enum UpdateBadge {
         build_channel: Option<String>,
     },
     /// `↑ <ver>`: a newer release is available.
-    Available { version: String },
+    Available {
+        version: String,
+    },
 }
 
 impl UpdateBadge {
@@ -152,7 +166,10 @@ impl UpdateBadge {
             Self::Restart { version } => format!("↻ Restart {version}"),
             Self::Restarting => "↻ Restarting…".to_string(),
             Self::RestartPending => "↻ Restart pending".to_string(),
-            Self::Upgrading { version, .. } => format!("↑ Upgrading {version}"),
+            Self::MechanicalPr { number, .. } => format!("↑ PR #{number}"),
+            Self::Running { version } | Self::Upgrading { version, .. } => {
+                format!("↑ Upgrading {version}")
+            }
             Self::Available { version } => format!("↑ {version}"),
         }
     }
@@ -168,6 +185,9 @@ impl UpdateBadge {
 /// Everything [`badge_state`] reads.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BadgeInputs<'a> {
+    pub transient: Option<&'a str>,
+    pub running: Option<&'a str>,
+    pub prs: &'a [MechanicalUpgradePr],
     pub supervisor_runtime: Option<&'a SupervisorRuntime>,
     pub restart_request: Option<&'a RestartRequest>,
     /// This TUI clicked `↻ Restart` and the request has not been seen yet.
@@ -215,9 +235,27 @@ pub(crate) fn badge_state(i: &BadgeInputs<'_>) -> Option<UpdateBadge> {
     if let Some(version) = i
         .supervisor_runtime
         .and_then(SupervisorRuntime::restart_ready)
+        .or(i.transient)
     {
         return Some(UpdateBadge::Restart {
             version: version.to_string(),
+        });
+    }
+    if let Some(version) = i.running {
+        return Some(UpdateBadge::Running {
+            version: version.into(),
+        });
+    }
+    if let Some((p, number)) = i
+        .prs
+        .iter()
+        .filter_map(|p| Some((p, p.pr_number?)))
+        .max_by(|(a, _), (b, _)| compare_versions(&a.version, &b.version).then(a.id.cmp(&b.id)))
+    {
+        return Some(UpdateBadge::MechanicalPr {
+            number,
+            url: p.pr_url.clone().unwrap_or_default(),
+            version: p.version.clone(),
         });
     }
     if let Some(open) = highest_open_upgrade(i.tickets, i.builds) {
@@ -238,8 +276,8 @@ pub(crate) fn badge_state(i: &BadgeInputs<'_>) -> Option<UpdateBadge> {
 /// What an in-flight update job does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateJobKind {
-    /// Filing `Upgrade Autobuild to <version>` from the modal with id `modal_id`.
-    Filing { version: String, modal_id: u64 },
+    /// Upgrading to `<version>` from the modal with id `modal_id`.
+    Upgrade { version: String, modal_id: u64 },
     /// Requesting a `now` restart (to `version` when a newer binary was on disk).
     Restart { version: Option<String> },
 }
@@ -250,16 +288,37 @@ pub struct InFlightUpdateJob {
     pub kind: UpdateJobKind,
 }
 
-/// App-scope admission for update jobs: at most one (filing **or** restart) is in flight, so
-/// a modal reopened after `Esc` still sees the filing, a `now` restart never cuts a filing
+/// App-scope admission for update jobs: at most one (upgrade **or** restart) is in flight, so
+/// a modal reopened after `Esc` still sees the upgrade, a `now` restart never cuts an upgrade
 /// off, and "pending until the last job finishes" holds by construction.
 #[derive(Debug, Clone, Default)]
 pub struct UpdateJobs {
+    progress: Option<Arc<AvailableUpdate>>,
+    details: std::collections::HashMap<String, UpgradeDetails>,
+    hint: Option<RestartHint>,
     next_id: u64,
     in_flight: Option<InFlightUpdateJob>,
 }
 
+#[derive(Debug, Clone)]
+struct RestartHint {
+    holder: Option<String>,
+    version: String,
+    expires: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct UpgradeDetails {
+    text: String,
+    retry: Option<String>,
+    read_only: bool,
+}
+
 impl UpdateJobs {
+    pub(crate) fn retry(&self, version: &str) -> Option<String> {
+        self.details.get(version)?.retry.clone()
+    }
+
     /// Admits a job and returns its id; `None` while another job is in flight.
     pub fn admit(&mut self, kind: UpdateJobKind) -> Option<u64> {
         if self.in_flight.is_some() {
@@ -280,11 +339,11 @@ impl UpdateJobs {
         }
     }
 
-    /// The version being filed, while a filing is in flight.
-    pub fn filing(&self) -> Option<&str> {
+    /// The target version while an upgrade is in flight.
+    pub fn upgrading(&self) -> Option<&str> {
         match &self.in_flight {
             Some(InFlightUpdateJob {
-                kind: UpdateJobKind::Filing { version, .. },
+                kind: UpdateJobKind::Upgrade { version, .. },
                 ..
             }) => Some(version),
             _ => None,
@@ -313,6 +372,32 @@ impl UpdateJobs {
 /// The result of one update job, from the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateJobResult {
+    BinaryUpgraded {
+        version: String,
+        warning: Option<String>,
+    },
+    AlreadyCurrent {
+        version: String,
+        warning: Option<String>,
+    },
+    MechanicalPrOpened {
+        number: u64,
+        url: String,
+        version: String,
+        warning: Option<String>,
+    },
+    ManualRequired {
+        path: String,
+        reason: String,
+        command_hint: Option<String>,
+    },
+    BranchReady(String),
+    SyncPending(String),
+    UpgradeFailed(String),
+    FileFailed {
+        error: String,
+        context: String,
+    },
     Filed(Box<Ticket>),
     /// Carries the open ticket the worker's re-check found; it may be newer than the App's
     /// snapshot (another session just filed it).
@@ -320,7 +405,7 @@ pub enum UpdateJobResult {
         ticket: Box<Ticket>,
         version: String,
     },
-    FileFailed(String),
+
     RestartRequested,
     NoSupervisor,
     RestartFailed(String),
@@ -343,6 +428,8 @@ pub enum UpdateButton {
 /// republish never changes its content.
 #[derive(Debug, Clone)]
 pub struct UpdateModal {
+    pub details: Option<String>,
+    pub read_only: bool,
     pub id: u64,
     pub update: Arc<AvailableUpdate>,
     pub current: String,
@@ -372,6 +459,9 @@ impl App {
     /// The badge to show right now (see [`badge_state`]).
     pub fn update_badge(&self) -> Option<UpdateBadge> {
         badge_state(&BadgeInputs {
+            transient: self.transient_version(),
+            running: self.update_jobs.upgrading(),
+            prs: &self.mechanical_prs,
             supervisor_runtime: self.supervisor_runtime.as_ref(),
             restart_request: self.restart_request.as_ref(),
             restart_clicked: self.restart_clicked,
@@ -390,39 +480,66 @@ impl App {
         self.is_feed_channel_composer_active()
     }
 
-    /// `u` outside composers opens the modal while the badge is `↑ <ver>`. `None` when the key
+    /// `u` outside composers opens the release or reopens progress. `None` when the key
     /// is not consumed (it falls through to the normal handlers).
     pub(crate) fn update_hotkey(&mut self, key: KeyEvent) -> Option<AppAction> {
         if key.code != KeyCode::Char('u') || !key.modifiers.is_empty() {
             return None;
         }
         if self.composer_capturing_keys()
-            || !matches!(self.update_badge(), Some(UpdateBadge::Available { .. }))
+            || !matches!(
+                self.update_badge(),
+                Some(UpdateBadge::Available { .. } | UpdateBadge::Running { .. })
+            )
         {
             return None;
         }
         Some(self.open_update_modal())
     }
 
-    /// Opens the Update modal (only in the `↑ <ver>` state).
+    /// Opens release notes or progress for the frozen release.
     pub(crate) fn open_update_modal(&mut self) -> AppAction {
-        let Some(update) = self.available_update.clone() else {
+        let Some(update) = self
+            .update_jobs
+            .progress
+            .clone()
+            .or_else(|| self.available_update.clone())
+        else {
             return AppAction::None;
         };
-        if !matches!(self.update_badge(), Some(UpdateBadge::Available { .. })) {
+        if !matches!(
+            self.update_badge(),
+            Some(UpdateBadge::Available { .. } | UpdateBadge::Running { .. })
+        ) {
             return AppAction::None;
         }
+        let details = self.update_jobs.details.get(&update.version).cloned();
+        self.show_update(update, details)
+    }
+
+    fn show_update(
+        &mut self,
+        update: Arc<AvailableUpdate>,
+        details: Option<UpgradeDetails>,
+    ) -> AppAction {
         self.cancel_gesture();
         self.clear_selection();
+        let read_only = details.as_ref().is_some_and(|d| d.read_only);
         self.next_update_modal_id += 1;
         self.update_modal = Some(UpdateModal {
             id: self.next_update_modal_id,
+            details: details.map(|d| d.text),
+            read_only,
             update,
             current: RUNNING_VERSION.to_string(),
             scroll: 0,
             max_scroll: 0,
             measured: false,
-            focus: UpdateButton::Upgrade,
+            focus: if read_only {
+                UpdateButton::Cancel
+            } else {
+                UpdateButton::Upgrade
+            },
         });
         AppAction::None
     }
@@ -447,12 +564,47 @@ impl App {
                 Some(cid) => self.open_channel_link(&cid),
                 None => self.open_ticket_link(&ticket_id),
             },
-            Some(UpdateBadge::Available { .. }) => self.open_update_modal(),
+            Some(UpdateBadge::MechanicalPr {
+                number,
+                url,
+                version,
+            }) => {
+                let text = format!(
+                    "Mechanical upgrade PR #{number}\n{}",
+                    super::data::sanitize_log_line(&url)
+                );
+                let release = AvailableUpdate {
+                    version,
+                    tag: String::new(),
+                    name: None,
+                    body: String::new(),
+                    html_url: url,
+                    published_at: None,
+                };
+                self.show_update(
+                    Arc::new(release),
+                    Some(UpgradeDetails {
+                        text,
+                        retry: None,
+                        read_only: true,
+                    }),
+                )
+            }
+            Some(UpdateBadge::Running { .. } | UpdateBadge::Available { .. }) => {
+                self.open_update_modal()
+            }
         }
     }
 
-    /// A `↻ Restart` click: admits one `now` restart request unless one is already live or a
-    /// filing is in flight.
+    fn transient_version(&self) -> Option<&str> {
+        let hint = self.update_jobs.hint.as_ref()?;
+        (Instant::now() < hint.expires
+            && self.supervisor_runtime.as_ref().map(|r| &r.holder) == hint.holder.as_ref())
+        .then_some(&hint.version)
+    }
+
+    /// A `↻ Restart` click: admits one `now` restart request unless one is already live or an
+    /// upgrade is in flight.
     fn request_restart_click(&mut self) -> AppAction {
         let live_now = live_restart_request(
             self.supervisor_runtime.as_ref(),
@@ -463,14 +615,15 @@ impl App {
             self.set_notice("Restart already in progress", false);
             return AppAction::None;
         }
-        if self.update_jobs.filing().is_some() {
-            self.set_notice("Wait for the upgrade ticket to finish filing", false);
+        if self.update_jobs.upgrading().is_some() {
+            self.set_notice("Wait for the upgrade to finish", false);
             return AppAction::None;
         }
         let version = self
             .supervisor_runtime
             .as_ref()
             .and_then(SupervisorRuntime::restart_ready)
+            .or_else(|| self.transient_version())
             .map(str::to_string);
         let Some(job_id) = self.update_jobs.admit(UpdateJobKind::Restart {
             version: version.clone(),
@@ -482,17 +635,33 @@ impl App {
         AppAction::RequestRestartNow { job_id, version }
     }
 
-    /// `[Upgrade]`: admits one filing job, unless one is in flight (the button reads
-    /// `[Filing…]`), a restart request is in flight, or an upgrade ticket is already open.
+    /// `[Upgrade]`: admits one upgrade job, unless one is in flight (the button reads
+    /// `[Upgrading…]`), a restart request is in flight, or an upgrade ticket is already open.
     fn activate_upgrade(&mut self) -> AppAction {
         let Some(modal) = self.update_modal.as_ref() else {
             return AppAction::None;
         };
-        if self.update_jobs.filing().is_some() {
+        if self.update_jobs.upgrading().is_some() {
             return AppAction::None;
         }
         if self.update_jobs.restart_in_flight() {
             self.set_notice("Restart request in progress", false);
+            return AppAction::None;
+        }
+        if modal.read_only {
+            return AppAction::None;
+        }
+        if matches!(
+            self.update_badge(),
+            Some(
+                UpdateBadge::MechanicalPr { .. }
+                    | UpdateBadge::Restart { .. }
+                    | UpdateBadge::Restarting
+                    | UpdateBadge::RestartPending
+            )
+        ) {
+            self.close_update_modal();
+            self.set_notice("Update state changed. Check the top bar.", false);
             return AppAction::None;
         }
         let (modal_id, current, update) =
@@ -505,14 +674,15 @@ impl App {
             self.set_notice(format!("Upgrade ticket {id} is already open"), false);
             return action;
         }
-        let Some(job_id) = self.update_jobs.admit(UpdateJobKind::Filing {
+        let Some(job_id) = self.update_jobs.admit(UpdateJobKind::Upgrade {
             version: update.version.clone(),
             modal_id,
         }) else {
             return AppAction::None;
         };
-        self.set_notice("Filing upgrade ticket…", false);
-        AppAction::FileUpgradeTicket {
+        self.update_jobs.progress = Some(update.clone());
+        self.set_notice("Upgrading Autobuild…", false);
+        AppAction::RunUpgrade {
             job_id,
             current,
             update,
@@ -595,6 +765,9 @@ impl App {
 
     fn toggle_modal_focus(&mut self) {
         if let Some(modal) = self.update_modal.as_mut() {
+            if modal.read_only {
+                return;
+            }
             modal.focus = match modal.focus {
                 UpdateButton::Upgrade => UpdateButton::Cancel,
                 UpdateButton::Cancel => UpdateButton::Upgrade,
@@ -656,6 +829,15 @@ impl App {
         request: Option<RestartRequest>,
     ) {
         self.supervisor_runtime = runtime;
+        if self.transient_version().is_none()
+            || self
+                .supervisor_runtime
+                .as_ref()
+                .and_then(SupervisorRuntime::restart_ready)
+                .is_some()
+        {
+            self.update_jobs.hint = None;
+        }
         self.restart_request = request;
         if self.update_jobs.restart_in_flight() {
             return;
@@ -683,17 +865,153 @@ impl App {
         }
     }
 
+    fn upgrade_notice(&mut self, message: String, warning: Option<String>) {
+        if let Some(w) = warning {
+            self.set_notice(
+                super::data::sanitize_log_line(&format!("{message} {w}")),
+                true,
+            );
+        } else {
+            self.set_notice(message, false);
+        }
+    }
+
+    fn show_result(
+        &mut self,
+        version: String,
+        text: String,
+        retry: Option<String>,
+        read_only: bool,
+    ) -> bool {
+        if let Some(m) = &mut self.update_modal
+            && m.update.version == version
+        {
+            m.details = Some(text.clone());
+            m.read_only = read_only;
+            if read_only {
+                m.scroll = 0;
+                m.measured = false;
+                m.focus = UpdateButton::Cancel;
+            }
+        }
+        self.set_notice(
+            format!(
+                "{} · See Update for details",
+                text.lines().next().unwrap_or_default()
+            ),
+            true,
+        );
+        self.update_jobs.details.insert(
+            version,
+            UpgradeDetails {
+                text,
+                retry,
+                read_only,
+            },
+        );
+        true
+    }
+
     /// Applies a finished job. A stale or unknown id is dropped without any change. Returns
     /// true when the Board should be refreshed.
     pub fn apply_update_job_result(&mut self, done: UpdateJobDone) -> bool {
         let Some(job) = self.update_jobs.finish(done.id) else {
             return false;
         };
+        let mut target = String::new();
+        if let UpdateJobKind::Upgrade { version, .. } = &job.kind {
+            target.clone_from(version);
+            self.update_jobs.progress = None;
+        }
         match done.result {
+            UpdateJobResult::BinaryUpgraded { version, warning }
+            | UpdateJobResult::AlreadyCurrent { version, warning } => {
+                self.update_jobs.details.remove(&target);
+                self.close_update_modal();
+                let rt = self.supervisor_runtime.as_ref();
+                let running = rt.map_or(RUNNING_VERSION, |r| r.running_version.as_str());
+                let message = if compare_versions(&version, running).is_gt() {
+                    if rt.and_then(SupervisorRuntime::restart_ready).is_none() {
+                        self.update_jobs.hint = Some(RestartHint {
+                            version: version.clone(),
+                            holder: rt.map(|r| r.holder.clone()),
+                            expires: Instant::now() + Duration::from_secs(60),
+                        });
+                    }
+                    format!("Installed {version}. Restart Autobuild to use it.")
+                } else {
+                    format!("Already current ({version})")
+                };
+                self.upgrade_notice(message, warning);
+                true
+            }
+            UpdateJobResult::MechanicalPrOpened {
+                number,
+                url,
+                version,
+                warning,
+            } => {
+                self.close_update_modal();
+                self.update_jobs.details.remove(&target);
+                self.mechanical_prs.push(MechanicalUpgradePr {
+                    pr_number: Some(number),
+                    pr_url: Some(url),
+                    version,
+                    status: "open".into(),
+                    ..Default::default()
+                });
+                self.upgrade_notice(format!("Upgrade PR #{number} open"), warning);
+                true
+            }
+            UpdateJobResult::SyncPending(details) => {
+                self.close_update_modal();
+                self.set_notice(
+                    format!(
+                        "Upgrade merged. Dependency sync pending. {}",
+                        super::data::sanitize_log_line(&details)
+                    ),
+                    false,
+                );
+                true
+            }
+            UpdateJobResult::ManualRequired {
+                path,
+                reason,
+                command_hint,
+            } => {
+                let mut text = format!("Manual upgrade required\n{path}\n{reason}");
+                if let Some(cmd) = command_hint {
+                    text.push_str(&format!("\n\n{cmd}"));
+                }
+                self.show_result(target, text, None, true)
+            }
+            UpdateJobResult::BranchReady(details) => self.show_result(
+                target,
+                format!("Upgrade branch ready\n{details}"),
+                None,
+                true,
+            ),
+            UpdateJobResult::UpgradeFailed(error) => {
+                let retry = self.update_jobs.retry(&target);
+                self.show_result(target, format!("Upgrade failed\n{error}"), retry, false)
+            }
+            UpdateJobResult::FileFailed { error, context } => {
+                let message =
+                    format!("Upgrade ticket failed: {error} (check Tickets before retrying)");
+                self.show_result(
+                    target,
+                    format!("{message}\n{context}"),
+                    Some(context),
+                    false,
+                );
+                self.set_notice(super::data::sanitize_log_line(&message), true);
+                true
+            }
             UpdateJobResult::Filed(ticket) => {
+                self.update_jobs.details.remove(&target);
                 let id = ticket.id.clone();
                 let title = match &job.kind {
-                    UpdateJobKind::Filing { version, .. } => upgrade_ticket_title(version),
+                    UpdateJobKind::Upgrade { version, .. } => upgrade_ticket_title(version),
                     UpdateJobKind::Restart { .. } => ticket.title.clone(),
                 };
                 if !self.tickets.iter().any(|t| t.id == ticket.id) {
@@ -705,6 +1023,7 @@ impl App {
                 true
             }
             UpdateJobResult::AlreadyOpen { ticket, .. } => {
+                self.update_jobs.details.remove(&target);
                 let id = ticket.id.clone();
                 // The re-check may have seen a ticket this App has not polled yet; insert it so
                 // the badge and the navigation below see it before the refresh lands.
@@ -712,7 +1031,7 @@ impl App {
                     self.tickets.push(*ticket);
                 }
                 let waiting_modal = match &job.kind {
-                    UpdateJobKind::Filing { modal_id, .. } => self
+                    UpdateJobKind::Upgrade { modal_id, .. } => self
                         .update_modal
                         .as_ref()
                         .is_some_and(|m| m.id == *modal_id),
@@ -725,13 +1044,6 @@ impl App {
                 }
                 self.set_notice(format!("Upgrade ticket {id} is already open"), false);
                 true
-            }
-            UpdateJobResult::FileFailed(err) => {
-                self.set_notice(
-                    format!("Upgrade ticket failed: {err} (check Tickets before retrying)"),
-                    true,
-                );
-                false
             }
             UpdateJobResult::RestartRequested => {
                 let msg = match &job.kind {

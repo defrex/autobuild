@@ -441,7 +441,7 @@ fn apply_record_action(app: &mut App, loader: &TuiDataLoader, action: AppAction)
             true
         }
         AppAction::Quit
-        | AppAction::FileUpgradeTicket { .. }
+        | AppAction::RunUpgrade { .. }
         | AppAction::RequestRestartNow { .. }
         | AppAction::ReadClipboard { .. }
         | AppAction::IngestPath { .. }

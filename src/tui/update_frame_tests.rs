@@ -305,15 +305,69 @@ fn update_modal_renders_scrolls_and_files_read_only_headlessly() {
     let before = board(&ws).list_tickets(None).unwrap().len();
     let (ux, uy) = find_last(&frame, "[Upgrade]").unwrap();
     let filing = dump(&ws, 120, 40, &format!("u,click:{ux}:{uy}"));
-    assert!(filing.contains("[Filing…]"), "{filing}");
-    assert!(filing.contains("Filing upgrade ticket…"), "{filing}");
+    assert!(filing.contains("[Upgrading…]"), "{filing}");
+    assert!(filing.contains("Upgrading Autobuild…"), "{filing}");
     assert_eq!(board(&ws).list_tickets(None).unwrap().len(), before);
 
     // The filing survives Esc and reopening the modal.
     let reopened = dump(&ws, 120, 40, "u,Enter,Esc,u");
     let (_, row) = find_last(&reopened, "[Cancel]").unwrap();
     let buttons = reopened.lines().nth(row as usize).unwrap();
-    assert!(buttons.contains("[Filing…]"), "{reopened}");
+    assert!(buttons.contains("[Upgrading…]"), "{reopened}");
     assert!(!buttons.contains("[Upgrade]"), "{reopened}");
     assert_eq!(board(&ws).list_tickets(None).unwrap().len(), before);
+}
+
+#[test]
+fn mechanical_pr_frame_reconciles_even_when_merge_precedes_completion() {
+    let ws = workspace(FixtureScenario::Update);
+    let b = board(&ws);
+    let mut loader = TuiDataLoader::new(ws.repo_root().into());
+    loader.load_full(None).unwrap();
+    b.conn().execute_batch("INSERT INTO mechanical_upgrade_prs(binding,branch,target_branch,base_sha,head_sha,kind,version,fingerprint,auto_merged_skills_json,pr_number,pr_url,status,created_at,updated_at)
+    VALUES ('test','upgrade','main','a','b','skills_only','9.9.9','abc','[]',42,'https://forge.test/pull/42','open','','')").unwrap();
+    assert!(
+        matches!(loader.poll_updates(None).unwrap(),TuiPollUpdate::Full(s) if s.mechanical_prs.len()==1)
+    );
+    let frame = dump(&ws, 120, 36, &click_badge());
+    assert!(
+        header(&frame).contains("↑ PR #42") && frame.contains("https://forge.test/pull/42"),
+        "{frame}"
+    );
+    b.conn()
+        .execute_batch("UPDATE mechanical_upgrade_prs SET pr_url='https://forge.test/new'")
+        .unwrap();
+    assert!(
+        matches!(loader.poll_updates(None).unwrap(),TuiPollUpdate::Full(s) if s.mechanical_prs[0].pr_url.as_deref()==Some("https://forge.test/new"))
+    );
+    b.conn()
+        .execute_batch("UPDATE mechanical_upgrade_prs SET status='merged'")
+        .unwrap();
+    assert!(
+        matches!(loader.poll_updates(None).unwrap(),TuiPollUpdate::Full(s) if s.mechanical_prs.is_empty())
+    );
+    let mut app = App::new(None);
+    let id = app
+        .update_jobs
+        .admit(update::UpdateJobKind::Upgrade {
+            version: next(),
+            modal_id: 1,
+        })
+        .unwrap();
+    assert!(app.apply_update_job_result(update::UpdateJobDone {
+        id,
+        result: update::UpdateJobResult::MechanicalPrOpened {
+            version: next(),
+            number: 42,
+            url: "https://forge.test/pull/42".into(),
+            warning: None
+        }
+    }));
+    assert!(matches!(
+        loader.poll_updates(None).unwrap(),
+        TuiPollUpdate::Unchanged
+    ));
+    app.apply_snapshot(loader.load_full(None).unwrap());
+    assert!(app.mechanical_prs.is_empty());
+    assert!(header(&dump(&ws, 120, 36, "u,Enter,Esc")).contains("↑ Upgrading"));
 }

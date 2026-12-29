@@ -67,7 +67,7 @@ Never copy them into a 2.0 repository.
 | `[roles.plan-review]`, `[roles.code-review]` | `[roles.plan-reviewer]`, `[roles.code-reviewer]` | |
 | `[roles.plan]`, `[roles.implement]`, `[roles.reconcile]` | `[roles.planner]`, `[roles.coder]`, `[roles.reconciler]` | |
 | `[roles.finalize]` | Dropped | PR conventions go in `ab-coder` or `ab-lead` customizations. |
-| `[roles.propose]`, `[roles.harvest]`, `[roles.harvest-review]`, `[roles.judge]`, `[roles.slug]`, `[roles.upgrade]` | Dropped | See "Out-of-Scope Observations" in `cookbook.md`; build slugs come from `ab build start --slug`; `ab skills upgrade` runs as a normal build. |
+| `[roles.propose]`, `[roles.harvest]`, `[roles.harvest-review]`, `[roles.judge]`, `[roles.slug]`, `[roles.upgrade]` | Dropped | See "Out-of-Scope Observations" in `cookbook.md`; build slugs come from `ab build start --slug`; `ab skills upgrade --plan` classifies skill changes. Shared Tier 2 and escalations use builds. |
 | `[roles.*].sessionBudgetSeconds` | `[runtime].turn_timeout_seconds`, `[runtime].default_turns_budget` | Per turn and per build. |
 | `[roles.*].alternates` | `ab runner override`, `[director.fallback]` | |
 | `[profiles.<name>]` (per-ticket model routing) | `ab spawn --runner/--model/--arg`, `ab runner override --build <slug>` | Routing policy goes in `ab-lead` / `ab-director` customizations. See "Per-Ticket Model Routing" in `cookbook.md`. |

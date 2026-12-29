@@ -1,7 +1,7 @@
 //! Subprocesses `ab upgrade` runs (package managers, `brew`, the new `ab`), behind a trait so
 //! tests never spawn real installers.
 //!
-//! Every child gets null stdin, its output on **our stderr** (so `--json` stdout stays one
+//! Every child gets null stdin, its output on stderr for CLI runs or discarded for Mission Control (so `--json` stdout stays one
 //! document), and an environment without the launch-only variables and `AB_REPO_ROOT`
 //! ([`SCRUBBED_ENV`]), so a child `ab` never inherits this launch's wrapper state or a stale root.
 
@@ -103,14 +103,16 @@ impl fmt::Display for ExecStatus {
 }
 
 pub trait Exec {
-    /// Runs to completion; output goes to our stderr.
+    /// Runs to completion; diagnostics go to stderr or the null device.
     fn run(&self, spec: &CommandSpec) -> Result<ExecStatus>;
-    /// Runs to completion, capturing stdout (stderr goes to our stderr).
+    /// Runs to completion, capturing stdout (diagnostics as in run).
     fn output(&self, spec: &CommandSpec) -> Result<(ExecStatus, Vec<u8>)>;
 }
 
 /// [`Exec`] over real processes.
 pub struct RealExec;
+/// Capture machine-readable stdout as usual, keeping the TUI terminal untouched.
+pub(crate) struct QuietExec;
 
 fn our_stderr() -> Stdio {
     #[cfg(unix)]
@@ -124,12 +126,12 @@ fn our_stderr() -> Stdio {
 }
 
 impl RealExec {
-    fn spawn(spec: &CommandSpec, stdout: Stdio) -> Result<ExecStatus> {
+    fn spawn(spec: &CommandSpec, stdout: Stdio, stderr: Stdio) -> Result<ExecStatus> {
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .stdin(Stdio::null())
             .stdout(stdout)
-            .stderr(our_stderr());
+            .stderr(stderr);
         if let Some(cwd) = &spec.cwd {
             cmd.current_dir(cwd);
         }
@@ -161,20 +163,32 @@ impl RealExec {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-}
 
-impl Exec for RealExec {
-    fn run(&self, spec: &CommandSpec) -> Result<ExecStatus> {
-        Self::spawn(spec, our_stderr())
-    }
-
-    fn output(&self, spec: &CommandSpec) -> Result<(ExecStatus, Vec<u8>)> {
+    fn capture(spec: &CommandSpec, stderr: Stdio) -> Result<(ExecStatus, Vec<u8>)> {
         // A temp file, never a pipe: a chatty child can never block on a full pipe buffer.
         let mut out = tempfile::tempfile()?;
-        let status = Self::spawn(spec, Stdio::from(out.try_clone()?))?;
+        let status = Self::spawn(spec, Stdio::from(out.try_clone()?), stderr)?;
         out.seek(SeekFrom::Start(0))?;
         let mut buf = Vec::new();
         out.take(64 * 1024 * 1024).read_to_end(&mut buf)?;
         Ok((status, buf))
+    }
+}
+
+impl Exec for RealExec {
+    fn run(&self, spec: &CommandSpec) -> Result<ExecStatus> {
+        Self::spawn(spec, our_stderr(), our_stderr())
+    }
+    fn output(&self, spec: &CommandSpec) -> Result<(ExecStatus, Vec<u8>)> {
+        Self::capture(spec, our_stderr())
+    }
+}
+
+impl Exec for QuietExec {
+    fn run(&self, spec: &CommandSpec) -> Result<ExecStatus> {
+        RealExec::spawn(spec, Stdio::null(), Stdio::null())
+    }
+    fn output(&self, spec: &CommandSpec) -> Result<(ExecStatus, Vec<u8>)> {
+        RealExec::capture(spec, Stdio::null())
     }
 }

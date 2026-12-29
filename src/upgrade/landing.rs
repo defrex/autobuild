@@ -32,6 +32,8 @@ pub(crate) fn lock(root: &Path, wait: Duration) -> Result<Option<WorktreeLock>> 
     WorktreeLock::try_acquire_path_within(&path, wait.max(crate::worktree_lock::FORK_WINDOW_GRACE))
 }
 pub(crate) struct Landing<'a> {
+    pub route: super::EscalationRoute,
+    pub escalation_reason: Option<String>,
     pub shared: bool,
     pub root: &'a Path,
     pub config: &'a Config,
@@ -540,8 +542,10 @@ impl Landing<'_> {
         Ok(())
     }
     fn escalate(&mut self, p: &mut Pr, why: &str) -> Result<Outcome> {
-        let n = escalation(p, why, self.shared);
-        self.advance(p, "escalated", Some(n))?;
+        let n =
+            (self.route == super::EscalationRoute::Intake).then(|| escalation(p, why, self.shared));
+        self.advance(p, "escalated", n)?;
+        self.escalation_reason = Some(why.into());
         Ok(Outcome::EscalateTier2)
     }
     fn complete(&mut self, p: &mut Pr, changed: bool) -> Result<Outcome> {

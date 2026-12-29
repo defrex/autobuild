@@ -52,10 +52,12 @@ When your build serves as an **Integration Branch** (child builds target your `a
 
 ## Autobuild Upgrade Builds
 
+Use this fast track for Tier 2 (customization overlap or files requiring judgment) and escalated mechanical upgrades. Tier 0/1 normally land without a build. When a ticket references a branch or PR, verify its repository, base and head SHA, reuse that work and PR, and address the escalation reason. If the head changed or the PR cannot be reused safely, escalate to the Director. Keep review and verification with the new binary.
+
 Two ticket titles start an upgrade build:
 
 - `Upgrade Autobuild to <version>` upgrades the installed `ab` itself, then (in a shared layout) merges its new skill defaults.
-  Mission Control's **Upgrade** button files it.
+  Mission Control files it on escalation.
 - `Upgrade Autobuild skills to <version>` merges new shared skill defaults after someone already upgraded `ab` by hand.
   The Director files it after an `Autobuild skill upgrade available` notice; personal skills never get one.
 
@@ -64,13 +66,13 @@ Both are fast-tracked: skip `planner`, `plan-reviewer` and `tester` unless the u
 
 ### `Upgrade Autobuild to <version>`
 
-The ticket body is deliberately minimal (current and target version, release notes link); the procedure is here.
+Read the release and any mechanical recovery details in the ticket before following this procedure.
 Your turns' `PATH` prefers the directory of the running `ab up` binary, so bare `ab` usually still runs the old version until `ab up` restarts.
 Call the new binary by an explicit path, written `<new-ab>` below, and check `<new-ab> --version` before relying on it.
 
 Read the layout in your prompt's `## Autobuild Setup` first.
 In a personal layout the build never touches skills: `.autobuild/skills/` is Git-ignored and lives in the main checkout, so any `ab skills upgrade` run here would edit the user's local files outside the build.
-The user upgrades them locally after the restart, prompted by a local notice.
+Startup applies clean changes locally after restart and reports unresolved edits to the user.
 
 1. Run `ab build update --stage coding`, then spawn `coder` (with the usual `Forge:` line) to:
    - detect how `ab` is installed here: the Autobuild npm package pinned in `package.json` (with bun, npm or pnpm), a global npm or bun install, Homebrew, a Rust-toolchain binary install, a standalone tarball, or something else;

@@ -78,6 +78,8 @@ impl Supervisor {
                         };
                         for mut p in board.pending_upgrades()? {
                             let mut ctx = Landing {
+                                route: crate::upgrade::EscalationRoute::Intake,
+                                escalation_reason: None,
                                 shared: layout
                                     .as_ref()
                                     .is_some_and(|l| l.kind() == crate::config::LayoutKind::Shared),

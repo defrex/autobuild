@@ -76,6 +76,7 @@ fn event_poll_timeout(animating: bool) -> Duration {
 const EXIT_DRAIN_WINDOW: Duration = Duration::from_millis(200);
 
 pub struct TuiOptions {
+    pub launch: crate::restart::LaunchContext,
     pub repo_root: PathBuf,
     pub fixture_label: Option<String>,
     pub supervisor_logs: Option<Arc<SupervisorLogBuffer>>,
@@ -93,7 +94,19 @@ pub struct TuiOptions {
 
 impl TuiOptions {
     pub fn standalone(repo_root: PathBuf, fixture_label: Option<String>) -> Self {
+        Self::with_launch(
+            repo_root,
+            fixture_label,
+            crate::restart::LaunchContext::capture(),
+        )
+    }
+    pub fn with_launch(
+        repo_root: PathBuf,
+        fixture_label: Option<String>,
+        launch: crate::restart::LaunchContext,
+    ) -> Self {
         Self {
+            launch,
             repo_root,
             fixture_label,
             supervisor_logs: None,
@@ -291,15 +304,19 @@ fn dispatch_event(
                 }
             }
         }
-        AppAction::FileUpgradeTicket {
+        AppAction::RunUpgrade {
             job_id,
             current,
             update,
-        } => jobs.submit(UpdateJob::FileUpgradeTicket {
-            id: job_id,
-            current,
-            update,
-        }),
+        } => {
+            jobs.publish_input(app);
+            jobs.submit(UpdateJob::RunUpgrade {
+                retry: app.update_jobs.retry(&update.version),
+                id: job_id,
+                current,
+                update,
+            });
+        }
         AppAction::RequestRestartNow { job_id, version } => {
             jobs.submit(UpdateJob::RequestRestartNow {
                 id: job_id,
@@ -497,6 +514,7 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
     let mut loader = TuiDataLoader::new(opts.repo_root.clone());
     // Only the live loop offers just the chat harnesses on `PATH`, read once here (ADR 027 §2).
     loader.set_harness_probe(data::HarnessProbe::Path(std::env::var_os("PATH")));
+    let fixture = opts.fixture_label.is_some();
     let mut app = App::new(opts.fixture_label);
     app.restart_foreground = opts.unsent_draft.is_some();
     app.truecolor = app::colorterm_supports_truecolor(std::env::var("COLORTERM").ok().as_deref());
@@ -524,8 +542,14 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
     let mut ingest = IngestWorker::new();
     // Copy-on-select clipboard writes; like `ingest`, live mode only.
     let mut copy = LiveCopy::new();
-    // Upgrade ticket filing and restart requests (ADR 021 §2); live mode only.
-    let mut jobs = UpdateWorker::new(opts.repo_root.clone());
+    let mut jobs = UpdateWorker::new(
+        opts.repo_root.clone(),
+        opts.launch,
+        fixture,
+        opts.unsent_draft,
+    );
+    jobs.publish_input(&app);
+    let mut reload = false;
     // Off-thread DM operations (ADR 025, ADR 027): one-shot threads report back here.
     let (dm_tx, dm_rx) = mpsc::channel::<dm::DmOpDone>();
 
@@ -551,6 +575,20 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
         for done in jobs.poll() {
             job_refresh |= app.apply_update_job_result(done);
         }
+        // Reconcile optimistic PRs even if a poll already saw the merge, and
+        // reflect live restart requests before another click can override them.
+        reload |= job_refresh;
+        if reload && (job_refresh || last_poll.elapsed() >= opts.poll_interval) {
+            last_poll = Instant::now();
+            match loader.load_full(app.active_feed_load_target()) {
+                Ok(snap) => {
+                    app.apply_snapshot(snap);
+                    app.last_error = None;
+                    reload = false;
+                }
+                Err(err) => app.last_error = Some(format!("{err:#}")),
+            }
+        }
         app.available_update = update_reader
             .as_ref()
             .and_then(crate::updates::UpdateSnapshot::get)
@@ -564,10 +602,7 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
         })?;
         app.sync_layout_metrics(&last_hits);
 
-        let mut flags = LoopFlags {
-            force_refresh: job_refresh,
-            ..LoopFlags::default()
-        };
+        let mut flags = LoopFlags::default();
         let mut base = event_poll_timeout(app.visible_channel_replying());
         if ingest.busy() || copy.active() || jobs.busy() || app.dm_op_pending.is_some() {
             // Surface ingest, copy and DM-open results promptly without raising idle redraw cost.
@@ -594,9 +629,7 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
                 &mut probed,
             )
         })?;
-        if let Some(flag) = &opts.unsent_draft {
-            flag.store(app.has_unsent_draft(), Ordering::SeqCst);
-        }
+        jobs.publish_input(&app);
 
         if flags.quit_now || app.should_quit {
             break TuiExit::Quit;
@@ -615,7 +648,7 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
             flags.force_refresh |= app.finish_dm_op(done);
         }
 
-        if flags.force_refresh || last_poll.elapsed() >= opts.poll_interval {
+        if !reload && (flags.force_refresh || last_poll.elapsed() >= opts.poll_interval) {
             last_poll = Instant::now();
             let target = app.active_feed_load_target().cloned();
             match loader.poll_updates(target.as_ref()) {
@@ -644,7 +677,7 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
         }
     };
 
-    // Give an in-flight upgrade filing (or restart request) a bounded chance to finish, so a
+    // Give an in-flight upgrade (or restart request) a bounded chance to finish, so a
     // quit right after `[Upgrade]` does not strand an adapter create before its mirror.
     if jobs.busy() {
         app.set_notice("Finishing upgrade request…", false);
@@ -822,8 +855,8 @@ fn apply_headless_action(
             app.dm_archive_pending.remove(&id);
             reload_feed_keeping_local_chats(app, loader)?;
         }
-        AppAction::FileUpgradeTicket { .. } | AppAction::RequestRestartNow { .. } => {
-            // The App already admitted the job (`[Filing…]` / `↻ Restarting…` show); headless
+        AppAction::RunUpgrade { .. } | AppAction::RequestRestartNow { .. } => {
+            // The App already admitted the job (`[Upgrading…]` / `↻ Restarting…` show); headless
             // mode never writes to the Board.
         }
         AppAction::ReadClipboard { .. } | AppAction::IngestPath { .. } | AppAction::None => {

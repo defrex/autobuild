@@ -119,7 +119,7 @@ pub fn fixture_next_version(version: &str) -> String {
 const FIXTURE_RELEASE_NOTES: &str = "## Highlights
 
 - **Update alerts:** Mission Control shows a top-bar badge when a newer release is out.
-- **Agent-led upgrades:** `[Upgrade]` files a ticket and the Director runs the upgrade build.
+- **Tiered upgrades:** `[Upgrade]` simulates installation here. Only escalations need tickets.
 - **Draft-safe restarts:** `ab restart` waits for unsent composer drafts.
 
 ## Mission Control
@@ -145,8 +145,8 @@ ab restart --cancel
 
 ## Upgrade notes
 
-1. Pin the new version in your package manifest.
-2. Let the upgrade build refresh the installed skills.
+1. Choose the release in Mission Control.
+2. Follow any mechanical PR or manual instructions.
 3. Restart `ab up` when the badge reads `↻ Restart`.
 
 See the [full changelog](https://github.com/defrex/autobuild/releases) for every change.

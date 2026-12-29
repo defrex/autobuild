@@ -194,6 +194,9 @@ fn inputs<'a>(
     channels: &'a [TuiChannelSummary],
 ) -> BadgeInputs<'a> {
     BadgeInputs {
+        transient: None,
+        running: None,
+        prs: &[],
         supervisor_runtime: None,
         restart_request: None,
         restart_clicked: false,
@@ -461,15 +464,18 @@ fn draft_flag_lifecycle_with_modal_and_jobs() {
     assert!(!app.has_unsent_draft());
 
     key(&mut app, "u");
-    let AppAction::FileUpgradeTicket { job_id, .. } = key(&mut app, "Enter") else {
-        panic!("expected a filing job");
+    let AppAction::RunUpgrade { job_id, .. } = key(&mut app, "Enter") else {
+        panic!("expected an upgrade job");
     };
     key(&mut app, "Esc");
     assert!(!app.modal_open());
     assert!(app.has_unsent_draft(), "an in-flight job counts");
     app.apply_update_job_result(UpdateJobDone {
         id: job_id,
-        result: UpdateJobResult::FileFailed("boom".into()),
+        result: UpdateJobResult::FileFailed {
+            error: "boom".into(),
+            context: "branch".into(),
+        },
     });
     assert!(!app.has_unsent_draft());
 }
@@ -613,22 +619,22 @@ fn u_opens_from_non_composer_surfaces_and_types_in_composers() {
 
 // ---- 9. admission and correlation -------------------------------------------------------------
 
-fn start_filing(app: &mut App) -> u64 {
+fn start_upgrade(app: &mut App) -> u64 {
     key(app, "u");
     match key(app, "Enter") {
-        AppAction::FileUpgradeTicket { job_id, update, .. } => {
+        AppAction::RunUpgrade { job_id, update, .. } => {
             assert_eq!(update.version, "9.9.9");
             job_id
         }
-        other => panic!("expected FileUpgradeTicket, got {other:?}"),
+        other => panic!("expected RunUpgrade, got {other:?}"),
     }
 }
 
 #[test]
 fn esc_reopen_enter_during_filing_submits_nothing_and_shows_filing() {
     let mut app = available_app();
-    let job = start_filing(&mut app);
-    assert_eq!(app.status_notice.as_deref(), Some("Filing upgrade ticket…"));
+    let job = start_upgrade(&mut app);
+    assert_eq!(app.status_notice.as_deref(), Some("Upgrading Autobuild…"));
     assert_eq!(key(&mut app, "Enter"), AppAction::None, "double Enter");
     key(&mut app, "Esc");
     assert!(app.has_unsent_draft());
@@ -636,7 +642,7 @@ fn esc_reopen_enter_during_filing_submits_nothing_and_shows_filing() {
     assert!(app.has_unsent_draft());
     assert_eq!(key(&mut app, "Enter"), AppAction::None);
     let (_, frame) = render(&mut app, 120, 40);
-    assert!(frame.contains("[Filing…]"), "{frame}");
+    assert!(frame.contains("[Upgrading…]"), "{frame}");
     assert!(!frame.contains("[Upgrade]"));
     assert_eq!(app.update_jobs.in_flight().unwrap().id, job);
 }
@@ -644,7 +650,7 @@ fn esc_reopen_enter_during_filing_submits_nothing_and_shows_filing() {
 #[test]
 fn restart_click_waits_for_filing_then_admits_next_job() {
     let mut app = available_app();
-    let job1 = start_filing(&mut app);
+    let job1 = start_upgrade(&mut app);
     key(&mut app, "Esc");
     // A newer binary appears while filing: the Restart badge shows, but clicking waits.
     app.supervisor_runtime = Some(runtime("h1", "2.0.0", Some("9.9.9")));
@@ -655,11 +661,14 @@ fn restart_click_waits_for_filing_then_admits_next_job() {
     assert_eq!(app.activate_update_badge(), AppAction::None);
     assert_eq!(
         app.status_notice.as_deref(),
-        Some("Wait for the upgrade ticket to finish filing")
+        Some("Wait for the upgrade to finish")
     );
     app.apply_update_job_result(UpdateJobDone {
         id: job1,
-        result: UpdateJobResult::FileFailed("boom".into()),
+        result: UpdateJobResult::FileFailed {
+            error: "boom".into(),
+            context: "branch".into(),
+        },
     });
     let AppAction::RequestRestartNow { job_id, version } = app.activate_update_badge() else {
         panic!("expected a restart request");
@@ -677,6 +686,8 @@ fn restart_click_waits_for_filing_then_admits_next_job() {
     // `[Upgrade]` in a modal while the restart request is in flight is refused too.
     app.next_update_modal_id += 1;
     app.update_modal = Some(UpdateModal {
+        details: None,
+        read_only: false,
         id: app.next_update_modal_id,
         update: Arc::new(release("9.9.9", NOTES)),
         current: "2.0.0".into(),
@@ -706,11 +717,11 @@ fn restart_click_waits_for_filing_then_admits_next_job() {
 #[test]
 fn stale_result_ids_change_nothing() {
     let mut app = available_app();
-    let job = start_filing(&mut app);
+    let job = start_upgrade(&mut app);
     app.status_notice = None;
     let refresh = app.apply_update_job_result(UpdateJobDone {
         id: job + 7,
-        result: UpdateJobResult::FileFailed("stale".into()),
+        result: UpdateJobResult::UpgradeFailed("stale".into()),
     });
     assert!(!refresh);
     assert_eq!(app.update_jobs.in_flight().unwrap().id, job);
@@ -723,7 +734,7 @@ fn stale_result_ids_change_nothing() {
 fn old_results_never_disturb_a_reopened_modal() {
     // FileFailed: modal B keeps scroll and focus; `[Upgrade]` is enabled again.
     let mut app = available_app();
-    let job = start_filing(&mut app);
+    let job = start_upgrade(&mut app);
     key(&mut app, "Esc");
     key(&mut app, "u");
     render(&mut app, 100, 30);
@@ -731,7 +742,10 @@ fn old_results_never_disturb_a_reopened_modal() {
     let before = app.update_modal.clone().unwrap();
     app.apply_update_job_result(UpdateJobDone {
         id: job,
-        result: UpdateJobResult::FileFailed("boom".into()),
+        result: UpdateJobResult::FileFailed {
+            error: "boom".into(),
+            context: "branch".into(),
+        },
     });
     let after = app.update_modal.clone().unwrap();
     assert_eq!(
@@ -746,13 +760,13 @@ fn old_results_never_disturb_a_reopened_modal() {
     key(&mut app, "Tab");
     assert!(matches!(
         key(&mut app, "Enter"),
-        AppAction::FileUpgradeTicket { .. }
+        AppAction::RunUpgrade { .. }
     ));
 
     // AlreadyOpen from modal A while modal B is open: B closes, no navigation.
     let mut app = available_app();
     app.tickets = vec![ticket("#1", "Unrelated", "ready")];
-    let job = start_filing(&mut app);
+    let job = start_upgrade(&mut app);
     key(&mut app, "Esc");
     key(&mut app, "u");
     app.tickets
@@ -770,7 +784,7 @@ fn old_results_never_disturb_a_reopened_modal() {
 
     // AlreadyOpen with modal A still open: navigates to Tickets on that ticket.
     let mut app = available_app();
-    let job = start_filing(&mut app);
+    let job = start_upgrade(&mut app);
     app.tickets
         .push(ticket("#42", "Upgrade Autobuild to 9.9.9", "ready"));
     app.apply_update_job_result(UpdateJobDone {
@@ -789,7 +803,7 @@ fn already_open_navigates_to_a_ticket_this_app_has_not_polled_yet() {
     // but `app.tickets` does not have it yet. The initiating modal is still open.
     let mut app = available_app();
     app.tickets = vec![ticket("#1", "Unrelated", "ready")];
-    let job = start_filing(&mut app);
+    let job = start_upgrade(&mut app);
     assert!(!app.tickets.iter().any(|t| t.id == "#42"));
     let refresh = app.apply_update_job_result(UpdateJobDone {
         id: job,
@@ -811,7 +825,7 @@ fn already_open_navigates_to_a_ticket_this_app_has_not_polled_yet() {
     // Same race after Esc and reopening: the ticket is known, but nobody is pulled away.
     let mut app = available_app();
     app.tickets = vec![ticket("#1", "Unrelated", "ready")];
-    let job = start_filing(&mut app);
+    let job = start_upgrade(&mut app);
     key(&mut app, "Esc");
     key(&mut app, "u");
     app.apply_update_job_result(UpdateJobDone {
@@ -824,7 +838,7 @@ fn already_open_navigates_to_a_ticket_this_app_has_not_polled_yet() {
 
     // Same race after Esc with no modal reopened: no navigation either.
     let mut app = available_app();
-    let job = start_filing(&mut app);
+    let job = start_upgrade(&mut app);
     key(&mut app, "Esc");
     app.apply_update_job_result(UpdateJobDone {
         id: job,
@@ -845,7 +859,7 @@ fn already_open_42() -> UpdateJobResult {
 #[test]
 fn filed_closes_modal_and_switches_badge_to_upgrading() {
     let mut app = available_app();
-    let job = start_filing(&mut app);
+    let job = start_upgrade(&mut app);
     let refresh = app.apply_update_job_result(UpdateJobDone {
         id: job,
         result: UpdateJobResult::Filed(Box::new(ticket(
@@ -876,7 +890,7 @@ fn fast_duplicate_check_navigates_without_a_job() {
     app.tickets = vec![ticket("#9", "Upgrade Autobuild to 9.9.9", "triage")];
     assert!(!matches!(
         key(&mut app, "Enter"),
-        AppAction::FileUpgradeTicket { .. }
+        AppAction::RunUpgrade { .. }
     ));
     assert!(!app.update_jobs.busy());
     assert!(app.update_modal.is_none());
@@ -1094,7 +1108,7 @@ fn modal_mouse_buttons_wheel_and_swallowed_clicks() {
     let (hits, _) = render(&mut app, 120, 40);
     assert!(matches!(
         click_rect(&mut app, hits.update_modal.unwrap().upgrade.unwrap(), &hits),
-        AppAction::FileUpgradeTicket { .. }
+        AppAction::RunUpgrade { .. }
     ));
 }
 
@@ -1324,4 +1338,147 @@ fn dm_picker_takes_u_and_ctrl_n_respects_the_update_modal() {
     // Ctrl+N with the Update modal open never opens the picker.
     key(&mut app, "Ctrl+n");
     assert!(app.dm_picker.is_none());
+}
+
+#[test]
+fn worker_then_pr_then_ticket_and_restart_preempts_all() {
+    let mut app = available_app();
+    let id = start_upgrade(&mut app);
+    key(&mut app, "Esc");
+    app.available_update = Some(Arc::new(release("10.0.0", "republished")));
+    app.tickets
+        .push(ticket("#1", "Upgrade Autobuild to 11.0.0", "ready"));
+    for (number, version) in [(1, "9.0.0"), (2, "10.0.0"), (3, "10.0.0")] {
+        app.mechanical_prs.push(MechanicalUpgradePr {
+            id: number,
+            version: version.into(),
+            pr_number: Some(number as u64),
+            pr_url: Some(format!("https://forge.test/{number}")),
+            ..Default::default()
+        });
+    }
+    assert_eq!(app.update_badge().unwrap().label(), "↑ Upgrading 9.9.9");
+    key(&mut app, "u");
+    assert_eq!(app.update_modal.as_ref().unwrap().update.version, "9.9.9");
+    let rt = runtime("live", "2.0.0", Some("9.9.9"));
+    app.restart_foreground = true;
+    app.apply_restart_rows(Some(rt.clone()), None);
+    assert_eq!(app.update_badge().unwrap().label(), "↻ Restart 9.9.9");
+    app.apply_restart_rows(
+        Some(rt.clone()),
+        Some(request("live", RestartMode::WhenIdle)),
+    );
+    assert_eq!(app.update_badge(), Some(UpdateBadge::RestartPending));
+    app.apply_restart_rows(Some(rt), Some(request("live", RestartMode::Now)));
+    assert_eq!(app.update_badge(), Some(UpdateBadge::Restarting));
+    app.apply_restart_rows(None, None);
+    app.apply_update_job_result(UpdateJobDone {
+        id,
+        result: UpdateJobResult::MechanicalPrOpened {
+            number: 4,
+            url: "https://forge.test/4".into(),
+            version: "9.9.9".into(),
+            warning: None,
+        },
+    });
+    assert_eq!(app.update_badge().unwrap().label(), "↑ PR #3");
+    app.mechanical_prs.clear();
+    assert!(matches!(
+        app.update_badge(),
+        Some(UpdateBadge::Upgrading { .. })
+    ));
+}
+
+#[test]
+fn activation_rechecks_superseding_pr_or_restart() {
+    for pr in [false, true] {
+        let mut app = available_app();
+        key(&mut app, "u");
+        if pr {
+            app.mechanical_prs.push(MechanicalUpgradePr {
+                pr_number: Some(1),
+                ..Default::default()
+            });
+        } else {
+            app.apply_restart_rows(Some(runtime("h", "2.0.0", Some("9.9.9"))), None);
+        }
+        assert_eq!(key(&mut app, "Enter"), AppAction::None);
+        assert!(!app.update_jobs.busy() && !app.modal_open());
+    }
+}
+
+#[test]
+fn verified_hint_survives_reopening_until_probe_replacement_or_expiry() {
+    for event in ["click", "expire", "replace", "confirm"] {
+        let mut app = available_app();
+        app.apply_restart_rows(Some(runtime("h", "2.0.0", None)), None);
+        let id = start_upgrade(&mut app);
+        keys(&mut app, "Esc,u");
+        assert!(app.apply_update_job_result(UpdateJobDone {
+            id,
+            result: UpdateJobResult::BinaryUpgraded {
+                version: "9.9.9".into(),
+                warning: None
+            }
+        }));
+        assert!(!app.has_unsent_draft());
+        assert_eq!(app.update_badge().unwrap().label(), "↻ Restart 9.9.9");
+        match event {
+            "click" => {
+                let AppAction::RequestRestartNow { job_id, version } = app.activate_update_badge()
+                else {
+                    panic!()
+                };
+                assert_eq!(version.as_deref(), Some("9.9.9"));
+                app.apply_update_job_result(UpdateJobDone {
+                    id: job_id,
+                    result: UpdateJobResult::RestartRequested,
+                });
+                assert!(app.status_notice.unwrap().contains("9.9.9"));
+            }
+            "expire" => {
+                app.update_jobs.hint.as_mut().unwrap().expires = Instant::now();
+                assert!(app.transient_version().is_none());
+            }
+            "replace" => {
+                app.apply_restart_rows(Some(runtime("other", "2.0.0", None)), None);
+                assert!(app.transient_version().is_none());
+            }
+            _ => {
+                app.apply_restart_rows(Some(runtime("h", "2.0.0", Some("9.9.9"))), None);
+                assert!(app.update_jobs.hint.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn manual_details_are_literal_scrollable_and_do_not_steal_focus() {
+    let mut app = available_app();
+    let id = start_upgrade(&mut app);
+    key(&mut app, "Esc");
+    app.apply_update_job_result(UpdateJobDone {
+        id,
+        result: UpdateJobResult::ManualRequired {
+            path: format!("/opt/{}/debug/ab", "x".repeat(120)),
+            reason: "**manual**".into(),
+            command_hint: Some(format!(
+                "brew update && brew upgrade autobuild\n{}done",
+                "y".repeat(200)
+            )),
+        },
+    });
+    assert!(!app.modal_open());
+    key(&mut app, "u");
+    let (hits, frame) = render(&mut app, 48, 14);
+    assert!(
+        frame.contains("/opt/") && frame.contains("**manual**"),
+        "{frame}"
+    );
+    assert!(hits.update_modal.unwrap().upgrade.is_none());
+    keys(&mut app, "PageDown,PageDown");
+    let (_, frame) = render(&mut app, 48, 14);
+    assert!(frame.contains("done"), "{frame}");
+    key(&mut app, "Enter");
+    assert!(!app.update_jobs.busy());
 }
