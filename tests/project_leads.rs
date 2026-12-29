@@ -234,6 +234,30 @@ fn managed_turns_are_checked_against_the_owner() {
                 .output()
                 .unwrap()
         };
+        for cmd in [vec!["restart", "--cancel"], vec!["timezone", "set", "UTC"]] {
+            let out = run(&cmd);
+            assert_eq!(
+                out.status.success(),
+                actor == "docs-lead",
+                "{actor} {cmd:?} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        if actor != "shop-lead" {
+            for cmd in [
+                vec!["merge", "approve", "active"],
+                vec!["merge", "complete", "active", "--force"],
+                vec!["runner", "clear", "shop-lead"],
+                vec!["build", "abort", "active"],
+            ] {
+                let out = run(&cmd);
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    !out.status.success() && err.contains("permission denied"),
+                    "{actor} {cmd:?} {err}"
+                );
+            }
+        }
         let args = ["build", "budget", "active", "--add", "1"];
         let out = run(&args);
         assert_eq!(
@@ -415,12 +439,12 @@ fn fallback_is_scoped_across_restart() {
     fs::write(tmp.path().join("autobuild.toml"), cfg).unwrap();
     b.post_message("shop", None, "user", "@shop-lead", &[])
         .unwrap();
-    let tick = || {
+    let tick = |expected| {
         let mut sup = autobuild::supervisor::Supervisor::new(
             tmp.path().into(),
             autobuild::config::Config::load(tmp.path()).unwrap(),
         );
-        assert_eq!(sup.tick_once().unwrap(), 1);
+        assert_eq!(sup.tick_once().unwrap(), expected);
         for _ in 0..200 {
             if sup.active_count() == 0 {
                 return;
@@ -429,7 +453,7 @@ fn fallback_is_scoped_across_restart() {
         }
         panic!("runner failed to drain")
     };
-    tick();
+    tick(1);
     assert!(
         b.active_runner_override("shop-lead")
             .unwrap()
@@ -437,7 +461,56 @@ fn fallback_is_scoped_across_restart() {
             .is_pending()
     );
     assert!(b.active_runner_override("docs-lead").unwrap().is_none());
-    tick();
+
+    // Simulate an interruption after claiming a peer's health wake but before
+    // launching the turn, while shop still has a pending fallback.
+    for actor in ["docs-lead", "shop-lead"] {
+        b.create_build_with_owner(
+            actor,
+            None,
+            "main",
+            &format!("ab/{actor}"),
+            &format!("/tmp/{actor}"),
+            None,
+            10,
+            Some(actor),
+            None,
+        )
+        .unwrap();
+    }
+    let now = chrono::Utc::now() + chrono::Duration::hours(1);
+    b.enqueue_owner_health(
+        now,
+        10,
+        TicketSourceScope::from_source("local"),
+        "docs-lead",
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    let orphans: Vec<String> = b.conn().prepare("SELECT b.slug FROM board_events e JOIN builds b ON b.id=e.build_id WHERE e.source='build_orphaned'").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(orphans, ["docs-lead"]);
+    assert_eq!(b.claim_wakes_for_target("docs-lead").unwrap().len(), 1);
+    let path = b.path().to_owned();
+    drop(b);
+    let config = autobuild::config::Config::load(tmp.path()).unwrap();
+    let mut b = Board::open_and_init(&path).unwrap();
+    use autobuild::supervisor::{orphan, reconcile::Reconciler};
+    let rec = Reconciler {
+        repo_root: tmp.path(),
+        config: &config,
+        guard: None,
+        procfs: &orphan::RealProcFs,
+        signaller: &orphan::PidfdSignaller,
+        log: &|_| {},
+        own_live_turns: vec![],
+        reaper_timing: None,
+    };
+    assert_eq!(rec.startup(&mut b).unwrap().wakes_requeued, 1);
+    assert_eq!(rec.startup(&mut b).unwrap().wakes_requeued, 0);
+    tick(2);
+    tick(0);
+    assert!(b.list_pending_wakes(Some("docs-lead")).unwrap().is_empty());
     let lease = "shop-lead:fallback-hold";
     assert!(b.get_active_lease(lease).unwrap().is_some());
     s.runner_clear(Some("docs-lead"), false, None).unwrap();

@@ -3564,7 +3564,19 @@ impl Service {
         attachments: &[Attachment],
     ) -> Result<Message> {
         let mut board = self.open_board()?;
-        if self.managed() {
+        // Legacy harnesses use role-only specialist labels for attribution in
+        // general chat. This does not authorize actions or private messages.
+        let legacy_chat = self.config.roster.is_none()
+            && self.turn_id.is_none()
+            && self.interactive_holder.is_none()
+            && channel.trim_start_matches('#') == "general"
+            && self.actor.split_once(':').is_some_and(|(role, suffix)| {
+                self.managed_role.as_deref() == Some(role)
+                    && skills::is_valid_specialist(role)
+                    && !suffix.is_empty()
+                    && !suffix.contains(':')
+            });
+        if self.managed() && !legacy_chat {
             self.verified_role()?;
         }
         self.require_writable_channel(&board, channel)?;

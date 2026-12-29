@@ -2719,11 +2719,25 @@ impl Supervisor {
             let hold = board
                 .get_active_lease(&format!("{target}:fallback-hold"))?
                 .map(|l| crate::runner_overrides::DirectorFallbackHold::from_lease(&l));
-            Ok(crate::runner::format_active_runner_overrides_section(
-                &board.list_runner_overrides(false)?,
-                &board.list_build_runner_overrides(None, false)?,
+            let mut repo = board.list_runner_overrides(false)?;
+            let mut builds = board.list_build_runner_overrides(None, false)?;
+            if self.config.roster.is_some() {
+                let peers = board.project_leads()?;
+                repo.retain(|r| r.scope == i.address || !peers.contains(&r.scope));
+                let owned: HashSet<_> = board
+                    .list_builds(false)?
+                    .into_iter()
+                    .filter(|b| b.project_lead_instance_id == target)
+                    .map(|b| b.id)
+                    .collect();
+                builds.retain(|r| owned.contains(&r.build_id));
+            }
+            Ok(crate::runner::project_runner_overrides_section(
+                &repo,
+                &builds,
                 hold.as_ref(),
                 chrono::Utc::now(),
+                &i.address,
             ))
         })()
         .ok()
@@ -2838,7 +2852,6 @@ impl Supervisor {
         };
         let fresh_composed = (|| {
             let mut builds = board.list_builds(false)?;
-            builds.retain(|b| b.project_lead_instance_id == target);
             let active_ticket_ids: HashSet<&str> = builds
                 .iter()
                 .filter_map(|b| b.ticket_id.as_deref())
@@ -2857,6 +2870,7 @@ impl Supervisor {
                         }
                 })
                 .collect();
+            builds.retain(|b| b.project_lead_instance_id == target);
             let mut briefings = Vec::new();
             if intake
                 && let Some(pin) = board.get_channel("general")?.and_then(|c| c.pinned_summary)
