@@ -23,10 +23,13 @@ use std::{
 };
 
 pub(crate) fn lock(root: &Path, wait: Duration) -> Result<Option<WorktreeLock>> {
-    WorktreeLock::try_acquire_path_within(
-        &root.join(".autobuild/locks/repo-upgrade.lock"),
-        wait.max(crate::worktree_lock::FORK_WINDOW_GRACE),
-    )
+    let dir = root.join(".autobuild/locks");
+    let path = dir.join("repo-upgrade.lock");
+    ensure!(
+        !root.join(".autobuild").is_symlink() && !dir.is_symlink() && !path.is_symlink(),
+        "unsafe upgrade lock path"
+    );
+    WorktreeLock::try_acquire_path_within(&path, wait.max(crate::worktree_lock::FORK_WINDOW_GRACE))
 }
 pub(crate) struct Landing<'a> {
     pub root: &'a Path,

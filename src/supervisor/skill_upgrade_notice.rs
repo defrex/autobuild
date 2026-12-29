@@ -141,21 +141,45 @@ pub(crate) fn notify_skill_upgrade_if_pending(
     let scope = NoticeScope::of(tree.kind());
     let root = tree.root();
     let detect = || -> Result<NoticeOutcome> {
+        // A current or never-vendored checkout must not even create a lock file.
+        // Repeat the read after acquiring the lock before acting on any drift.
+        let inspect = || -> Result<_> {
+            let roles = pending_upgrade(&tree, dist)?;
+            if roles.is_empty()
+                && !dist.skills().any(|s| {
+                    tree.live_dir().join(s).exists()
+                        || root.join(tree.pristine_rel()).join(s).exists()
+                })
+            {
+                return Ok(None);
+            }
+            Ok(Some((roles, skills::plan(&tree, dist, root)?)))
+        };
+        if !board.upgrade_guard(Some(holder), None)? || stop.load(Ordering::SeqCst) {
+            return Ok(NoticeOutcome::Fenced);
+        }
+        let Some((_, initial)) = inspect()? else {
+            return Ok(NoticeOutcome::Current { cleared: 0 });
+        };
+        if initial.tier == 0 {
+            return Ok(apply_detection(
+                board,
+                holder,
+                &tree,
+                dist,
+                version,
+                Ok(vec![]),
+            ));
+        }
         let Some(lock) = landing::lock(root, Duration::ZERO)? else {
             return Ok(NoticeOutcome::Busy);
         };
         if !board.upgrade_guard(Some(holder), None)? || stop.load(Ordering::SeqCst) {
             return Ok(NoticeOutcome::Fenced);
         }
-        let roles = pending_upgrade(&tree, dist)?;
-        if roles.is_empty()
-            && !dist.skills().any(|s| {
-                tree.live_dir().join(s).exists() || root.join(tree.pristine_rel()).join(s).exists()
-            })
-        {
+        let Some((roles, plan)) = inspect()? else {
             return Ok(NoticeOutcome::Current { cleared: 0 });
-        }
-        let plan = skills::plan(&tree, dist, root)?;
+        };
         if plan.tier == 0 {
             return Ok(apply_detection(
                 board,
