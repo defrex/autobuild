@@ -32,9 +32,10 @@ CREATE TRIGGER IF NOT EXISTS instance_job_turn AFTER UPDATE OF turn_id ON specia
 WHEN NEW.turn_id IS NOT NULL BEGIN
  UPDATE turn_runs SET instance_id=NEW.instance_id WHERE id=NEW.turn_id;
 END;
-CREATE TRIGGER IF NOT EXISTS instance_chat AFTER INSERT ON chat_agents BEGIN
+DROP TRIGGER IF EXISTS instance_chat;
+CREATE TRIGGER instance_chat AFTER INSERT ON chat_agents BEGIN
  INSERT INTO instances(id,kind,role,address,home,lifecycle)
- SELECT NEW.peer,'chat',NEW.peer,NEW.peer,home,'active' FROM instances WHERE kind='director' LIMIT 1;
+ SELECT NEW.peer,'chat',NEW.peer,NEW.peer,checkout,'active' FROM board_routing;
 END;
 
 -- Home and ownership are part of session identity. Legacy checkout homes
@@ -52,4 +53,17 @@ CREATE TRIGGER IF NOT EXISTS instance_no_redirect BEFORE UPDATE ON instance_name
 END;
 CREATE TRIGGER IF NOT EXISTS instance_no_reuse BEFORE DELETE ON instance_names BEGIN
  SELECT RAISE(ABORT,'instance name is reserved');
+END;
+
+CREATE INDEX IF NOT EXISTS builds_owner ON builds(project_lead_instance_id);
+CREATE INDEX IF NOT EXISTS messages_destination ON messages(destination_instance_id,channel_id,id);
+CREATE INDEX IF NOT EXISTS wakes_delivery ON wakes(message_id,target_instance_id);
+CREATE TRIGGER IF NOT EXISTS owner_insert BEFORE INSERT ON builds
+WHEN NOT EXISTS(SELECT 1 FROM instances WHERE id=NEW.project_lead_instance_id
+ AND kind='director' AND is_default AND lifecycle='active') BEGIN
+ SELECT RAISE(ABORT,'missing or inactive Project Lead');
+END;
+CREATE TRIGGER IF NOT EXISTS owner_update BEFORE UPDATE ON builds
+WHEN NEW.project_lead_instance_id IS NULL OR NEW.project_lead_instance_id IS NOT OLD.project_lead_instance_id BEGIN
+ SELECT RAISE(ABORT,'immutable Project Lead');
 END;

@@ -16,9 +16,9 @@ use super::{
 };
 use crate::config::ResolvedRoleRunner;
 use crate::runner_overrides::{
-    DEFAULT_SCOPE, DIRECTOR_FALLBACK_HOLD_LEASE, DIRECTOR_SCOPE, EffectiveRunner,
-    FALLBACK_HOLD_LIFTED_WAKE_REASON, PartialRunnerOverride, RunnerTarget, SYSTEM_SET_BY,
-    apply_override, apply_partial, describe_runner, scopes_for_role,
+    DEFAULT_SCOPE, DIRECTOR_FALLBACK_HOLD_LEASE, EffectiveRunner, FALLBACK_HOLD_LIFTED_WAKE_REASON,
+    PartialRunnerOverride, RunnerTarget, SYSTEM_SET_BY, apply_override, apply_partial,
+    describe_runner, scopes_for_role,
 };
 
 /// SQL predicate selecting overrides that are in effect at `?now` (bound by the caller as the
@@ -608,6 +608,7 @@ impl Board {
     /// Raw holder of the active (unexpired at `now`) Director fallback hold lease, if any. A hold
     /// placed by a GaveUp transition is held by `timer:<cooldown-timer-id>`; other holders are
     /// returned unchanged so callers can tell "no active hold" apart from "active, not a timer".
+    #[cfg(test)]
     pub(crate) fn active_fallback_hold_holder(
         conn: &Connection,
         now: &str,
@@ -627,11 +628,20 @@ impl Board {
     fn lift_director_fallback_hold_tx(
         tx: &Transaction<'_>,
         now: &str,
+        scope: &str,
     ) -> Result<Option<Option<String>>> {
-        let Some(holder) = Self::active_fallback_hold_holder(tx, now)? else {
+        let key = format!("{scope}:fallback-hold");
+        let Some(holder): Option<String> = tx
+            .query_row(
+                "SELECT holder FROM leases WHERE resource=? AND expires_at>?",
+                params![key, now],
+                |r| r.get(0),
+            )
+            .optional()?
+        else {
             return Ok(None);
         };
-        Self::release_lease_tx(tx, DIRECTOR_FALLBACK_HOLD_LEASE, None)?;
+        Self::release_lease_tx(tx, &key, None)?;
         let mut cancelled = None;
         if let Some(timer_id) = holder.strip_prefix("timer:") {
             let n = tx.execute(
@@ -689,11 +699,12 @@ impl Board {
         let override_row = Self::get_runner_override_tx(&tx, &new.scope)?
             .context("override missing immediately after upsert")?;
 
-        let hold_timer = if new.scope == DIRECTOR_SCOPE {
-            Self::lift_director_fallback_hold_tx(&tx, &now)?
-        } else {
-            None
-        };
+        let hold_timer =
+            if super::instances::lookup(&tx, &new.scope)?.is_some_and(|i| i.kind == "director") {
+                Self::lift_director_fallback_hold_tx(&tx, &now, &new.scope)?
+            } else {
+                None
+            };
 
         let superseded_pending = previous.as_ref().is_some_and(RunnerOverride::is_pending);
         let mut body = format!(
@@ -718,7 +729,8 @@ impl Board {
         }
         let hold_lift = Self::finish_hold_lift(hold_timer, &mut body);
         let notice = Self::post_override_notice_tx(&tx, &body)?;
-        let hold_lift = Self::attach_hold_lift_wake_tx(&tx, hold_lift, notice.id, &now)?;
+        let hold_lift =
+            Self::attach_hold_lift_wake_tx(&tx, hold_lift, notice.id, &now, &new.scope)?;
         tx.commit()?;
         Ok(SetOverrideOutcome {
             override_row,
@@ -895,13 +907,11 @@ impl Board {
                 notice_ids,
             });
         }
-        let (rows, director_in_scope) = match target {
+        let rows = match target {
             ClearOverrides::All => {
                 let mut stmt = tx.prepare("SELECT * FROM runner_overrides ORDER BY scope ASC")?;
-                let rows = stmt
-                    .query_map([], row_to_runner_override)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                (rows, true)
+                stmt.query_map([], row_to_runner_override)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             }
             ClearOverrides::Scopes(scopes) => {
                 let mut rows = Vec::new();
@@ -910,7 +920,7 @@ impl Board {
                         rows.push(r);
                     }
                 }
-                (rows, scopes.iter().any(|s| s == DIRECTOR_SCOPE))
+                rows
             }
             ClearOverrides::BuildScopes { .. } | ClearOverrides::BuildAll { .. } => {
                 unreachable!("per-build clears return above")
@@ -929,7 +939,11 @@ impl Board {
         let mut bump_scopes: BTreeSet<String> = rows.iter().map(|r| r.scope.clone()).collect();
         match target {
             ClearOverrides::All => {
-                bump_scopes.insert(DIRECTOR_SCOPE.to_string());
+                bump_scopes.extend(
+                    tx.prepare("SELECT id FROM instances WHERE kind='director'")?
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                );
             }
             ClearOverrides::Scopes(scopes) => bump_scopes.extend(scopes.iter().cloned()),
             ClearOverrides::BuildScopes { .. } | ClearOverrides::BuildAll { .. } => {}
@@ -937,15 +951,16 @@ impl Board {
         for scope in &bump_scopes {
             Self::bump_runner_override_rev_tx(&tx, scope)?;
         }
-        let hold_timer = if director_in_scope {
-            Self::lift_director_fallback_hold_tx(&tx, &now)?
-        } else {
-            None
-        };
-
         let mut notice_ids = Vec::new();
-        let mut hold_lift: Option<HoldLift> = None;
-        let mut pending_hold = hold_timer;
+        let mut hold_lift = None;
+        let mut holds = std::collections::BTreeMap::new();
+        for scope in &bump_scopes {
+            if super::instances::lookup(&tx, scope)?.is_some_and(|i| i.kind == "director")
+                && let Some(timer) = Self::lift_director_fallback_hold_tx(&tx, &now, scope)?
+            {
+                holds.insert(scope, timer);
+            }
+        }
         for r in &rows {
             let mut body = format!(
                 "Runner override cleared by `{actor}`: `{}` (was {}, set by `{}`).",
@@ -956,24 +971,20 @@ impl Board {
             if r.is_pending() {
                 body.push_str(&format!(" Note: {}.", pending_supersede_phrase(r)));
             }
-            let lift_here = if r.scope == DIRECTOR_SCOPE {
-                pending_hold.take()
-            } else {
-                None
-            };
+            let lift_here = holds.remove(&r.scope);
             let lift = Self::finish_hold_lift(lift_here, &mut body);
             let notice = Self::post_override_notice_tx(&tx, &body)?;
             notice_ids.push(notice.id);
-            if let Some(l) = Self::attach_hold_lift_wake_tx(&tx, lift, notice.id, &now)? {
+            if let Some(l) = Self::attach_hold_lift_wake_tx(&tx, lift, notice.id, &now, &r.scope)? {
                 hold_lift = Some(l);
             }
         }
-        if pending_hold.is_some() {
+        for (scope, timer) in holds {
             let mut body = format!("Director fallback hold cleared by `{actor}`.");
-            let lift = Self::finish_hold_lift(pending_hold.take(), &mut body);
+            let lift = Self::finish_hold_lift(Some(timer), &mut body);
             let notice = Self::post_override_notice_tx(&tx, &body)?;
             notice_ids.push(notice.id);
-            hold_lift = Self::attach_hold_lift_wake_tx(&tx, lift, notice.id, &now)?;
+            hold_lift = Self::attach_hold_lift_wake_tx(&tx, lift, notice.id, &now, scope)?;
         }
         let cleared_build = if matches!(target, ClearOverrides::All) {
             let build_rows = Self::build_runner_overrides_tx(&tx, None, None)?;
@@ -1108,7 +1119,12 @@ impl Board {
     ) -> Result<(EffectiveRunner, bool)> {
         let role = target.role;
         let launch_at = launch.to_rfc3339();
-        let scopes = scopes_for_role(role);
+        let project = super::instances::lookup(tx, role)?.is_some_and(|i| i.kind == "director");
+        let scopes = if project {
+            vec![role.to_owned()]
+        } else {
+            scopes_for_role(role)
+        };
         let scope_rev = Self::runner_override_rev_tx(tx, &scopes[0])?;
         let mut selected = None;
         for sc in &scopes {
@@ -1119,7 +1135,7 @@ impl Board {
         }
         let mut activated = false;
         if activate
-            && role == DIRECTOR_SCOPE
+            && project
             && let Some(o) = selected.as_mut()
             && o.is_pending()
         {
@@ -1131,14 +1147,15 @@ impl Board {
             let changed = tx.execute(
                 "UPDATE runner_overrides
                     SET activated_at = ?1, expires_at = ?2
-                  WHERE scope = 'director' AND activated_at IS NULL AND source_turn_id IS ?3
+                  WHERE scope = ?6 AND activated_at IS NULL AND source_turn_id IS ?3
                     AND COALESCE((SELECT value FROM counters WHERE name = ?4), 0) = ?5",
                 params![
                     launch_at,
                     expires_at,
                     o.source_turn_id,
-                    runner_override_rev_counter(DIRECTOR_SCOPE),
-                    scope_rev
+                    runner_override_rev_counter(role),
+                    scope_rev,
+                    role
                 ],
             )?;
             if changed != 1 {
@@ -1153,7 +1170,7 @@ impl Board {
         let (mut runner, source) = apply_override(config_runner, selected.as_ref());
         let mut build_overrides = Vec::new();
         let mut spawn_override = None;
-        if role != DIRECTOR_SCOPE {
+        if !project {
             if let Some(build_id) = target.build_id {
                 for scope in [DEFAULT_SCOPE, role] {
                     if let Some(row) =
@@ -1248,10 +1265,19 @@ impl Board {
         launch: impl FnOnce(&EffectiveRunner) -> Result<T>,
         commit: impl FnOnce(Transaction<'_>) -> Result<()>,
     ) -> Result<(EffectiveRunner, bool, T)> {
+        self.capture_project_launch("director", config_runner, launch, commit)
+    }
+    pub(crate) fn capture_project_launch<T>(
+        &mut self,
+        name: &str,
+        config_runner: &ResolvedRoleRunner,
+        launch: impl FnOnce(&EffectiveRunner) -> Result<T>,
+        commit: impl FnOnce(Transaction<'_>) -> Result<()>,
+    ) -> Result<(EffectiveRunner, bool, T)> {
         let tx = self.write_tx()?;
         let (effective, activated) = Self::capture_effective_runner_tx(
             &tx,
-            &RunnerTarget::director(),
+            &RunnerTarget::repo(name),
             config_runner,
             Utc::now(),
         )?;
@@ -1297,13 +1323,14 @@ impl Board {
         lift: Option<HoldLift>,
         notice_id: i64,
         now: &str,
+        scope: &str,
     ) -> Result<Option<HoldLift>> {
         let Some(mut lift) = lift else {
             return Ok(None);
         };
         lift.wake_id = Self::insert_wake_tx(
             tx,
-            DIRECTOR_SCOPE,
+            scope,
             FALLBACK_HOLD_LIFTED_WAKE_REASON,
             Some(OVERRIDE_NOTICE_CHANNEL),
             Some(notice_id),
@@ -1320,7 +1347,7 @@ pub(crate) fn runner_args_json(args: &[String]) -> Option<String> {
 
 /// True when `o` is the runtime's automatic Director failover override.
 pub fn is_system_director_override(o: &RunnerOverride) -> bool {
-    o.scope == DIRECTOR_SCOPE && o.set_by == SYSTEM_SET_BY
+    o.set_by == SYSTEM_SET_BY
 }
 
 #[cfg(test)]

@@ -2,6 +2,10 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Assigned Project Leads in a checkout
+
+Each Build stores an immutable `project_lead_instance_id` in addition to its Build Lead. The upgrade binds existing attempts to the original singleton, including terminal attempts, and fences earlier writers. An explicit checkout starts without an implicit Director. Shared messages retain their destination on replies. On explicit Boards an agent reads its destinations and wake references, including processed mentions, before pagination. Human history remains complete.
+
 ## Multi-directory record boundaries
 
 ### Instance storage in the single-checkout upgrade

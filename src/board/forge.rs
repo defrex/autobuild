@@ -387,7 +387,10 @@ impl Board {
                 "system",
                 &post.body,
                 &[],
-                post.options,
+                PostOptions {
+                    build_id: Some(build_id),
+                    ..post.options
+                },
                 &now,
             )?;
         }
@@ -429,6 +432,7 @@ impl Board {
         guard: Option<&str>,
         channel: &str,
         body: &str,
+        build_id: Option<&str>,
     ) -> Result<Guarded<Option<i64>>> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
@@ -450,7 +454,11 @@ impl Board {
             "system",
             body,
             &[],
-            PostOptions::default(),
+            PostOptions {
+                build_id,
+                suppress_mentions: true,
+                ..Default::default()
+            },
             &now,
         )?;
         tx.commit()?;
@@ -566,7 +574,10 @@ impl Board {
                     req.actor,
                     &post.body,
                     &[],
-                    post.options,
+                    PostOptions {
+                        build_id: Some(&row.id),
+                        ..post.options
+                    },
                     &now,
                 )?;
             }

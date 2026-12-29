@@ -28,10 +28,9 @@ use crate::config::{
 };
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
-    CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, compose_lead_prompt_with,
-    compose_reactive_director_prompt_with, compose_specialist_prompt_config,
-    format_pending_timers_section, fresh_launch_mode, is_shutdown_interruption,
-    run_headless_turn_with,
+    CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, compose_assigned_lead_prompt,
+    compose_project_prompt, compose_specialist_prompt_config, format_pending_timers_section,
+    fresh_launch_mode, is_shutdown_interruption, run_headless_turn_with,
 };
 use crate::runner_overrides::{EffectiveRunner, RunnerTarget};
 use crate::stream::{FAILURE_TAIL_MAX_BYTES, failure_snippet, str_head, transcript_failure_tail};
@@ -994,7 +993,11 @@ impl Supervisor {
                 {
                     Ok(())
                 } else {
-                    Board::open_and_init(&board_db_path(&self.repo_root)).and_then(|mut b| {
+                    Board::open_and_init_with_roster(
+                        &board_db_path(&self.repo_root),
+                        new_cfg.roster.is_some(),
+                    )
+                    .and_then(|mut b| {
                         b.sync_instances(&new_cfg, &self.repo_root)?;
                         b.ensure_custom_channels(&new_cfg.channels)
                     })
@@ -1629,7 +1632,10 @@ impl Supervisor {
             .sync(&self.config, self.holder.as_deref(), self.is_fenced());
 
         let db_path = board_db_path(&self.repo_root);
-        let mut board = Board::open_and_init(&db_path)?;
+        let mut board = Board::open_and_init_with_roster(&db_path, self.config.roster.is_some())?;
+        if self.config.roster.is_some() {
+            board.sync_instances(&self.config, &self.repo_root)?;
+        }
 
         // 0b. R1 (pending reconcile requests) then R2 (re-scan held turns).
         if !self.is_fenced()
@@ -1682,19 +1688,31 @@ impl Supervisor {
         // double it; a pending health wake blocks re-enqueue (interactive mode, fallback hold).
         if !self.is_fenced() {
             let scope = TicketSourceScope::from_source(&self.config.tickets.source);
-            match board.enqueue_director_health_check_if_due(
-                chrono::Utc::now(),
-                self.config.director.health_check_interval_seconds,
-                scope,
-            ) {
-                Ok(Some(w)) => self.log_sink.log(format!(
-                    "[ab up] director health check enqueued (wake {})",
-                    w.id
-                )),
-                Ok(None) => {}
-                Err(err) => self
-                    .log_sink
-                    .log(format!("[ab up] director health check skipped: {err:#}")),
+            let leads: Vec<_> = match &self.config.roster {
+                Some(rs) => rs
+                    .iter()
+                    .filter_map(|(name, r)| Some((name, r.project_lead.as_ref()?)))
+                    .collect(),
+                None => vec![("director", &self.config.director)],
+            };
+            for (name, lead) in leads {
+                match board.enqueue_owner_health(
+                    chrono::Utc::now(),
+                    lead.health_check_interval_seconds,
+                    scope,
+                    name,
+                    self.config.roster.is_none()
+                        || self.config.intake_responder.as_deref() == Some(name),
+                ) {
+                    Ok(Some(w)) => self.log_sink.log(format!(
+                        "[ab up] director health check enqueued (wake {})",
+                        w.id
+                    )),
+                    Ok(None) => {}
+                    Err(err) => self
+                        .log_sink
+                        .log(format!("[ab up] director health check skipped: {err:#}")),
+                }
             }
         }
 
@@ -2077,13 +2095,25 @@ impl Supervisor {
             }
 
             if i.kind == "director" {
-                if self.config.director.mode == DirectorMode::Interactive
-                    || board.get_active_lease("director:interactive")?.is_some()
-                    || board.director_fallback_hold()?.is_some()
+                let settings = self
+                    .config
+                    .roster
+                    .as_ref()
+                    .and_then(|rs| rs.get(&i.role))
+                    .and_then(|r| r.project_lead.as_ref())
+                    .unwrap_or(&self.config.director);
+                if !Path::new(&i.home).is_dir()
+                    || settings.mode == DirectorMode::Interactive
+                    || board
+                        .get_active_lease(&format!("{}:interactive", i.id))?
+                        .is_some()
+                    || board
+                        .get_active_lease(&format!("{}:fallback-hold", i.id))?
+                        .is_some()
                 {
                     continue;
                 }
-                if self.dispatch_reactive_director(&mut board, &db_path)? {
+                if self.dispatch_reactive_director(&mut board, &db_path, &i, settings)? {
                     launched += 1;
                 }
             } else if i.kind == "lead" {
@@ -2134,14 +2164,14 @@ impl Supervisor {
         }
         let reason = format!("turn budget exhausted ({used}/{budget})");
         board.update_build_fields(slug, Some("blocked"), None, None, Some(Some(&reason)), None)?;
-        let _ = board.post_message(
+        let _ = board.post_message_with_options(
             "escalations",
             None,
             "system",
             &format!(
                 "@director Build `{slug}` paused: {reason}. Run `ab build budget {slug} --add <n>` to resume."
             ),
-            &[],
+            &[],crate::board::PostOptions{build_id:Some(&build.id),suppress_mentions:true,..Default::default()},
         );
         Ok(())
     }
@@ -2376,7 +2406,7 @@ impl Supervisor {
         let fresh_composed = self
             .prompt_layout()
             .and_then(|layout| {
-                compose_lead_prompt_with(
+                compose_assigned_lead_prompt(
                     &layout,
                     &build,
                     &ch,
@@ -2386,6 +2416,10 @@ impl Supervisor {
                     &jobs,
                     forge_ctx.as_ref(),
                     &pending_timers,
+                    self.config
+                        .roster
+                        .as_ref()
+                        .and_then(|_| self.config.roles.get("lead")),
                 )
             })
             .map(|mut p| {
@@ -2596,9 +2630,17 @@ impl Supervisor {
         Ok(true)
     }
 
-    fn dispatch_reactive_director(&self, board: &mut Board, db_path: &Path) -> Result<bool> {
-        let target = "director".to_string();
-        let lease_key = "turn:director".to_string();
+    fn dispatch_reactive_director(
+        &self,
+        board: &mut Board,
+        db_path: &Path,
+        i: &crate::board::instances::Instance,
+        settings: &crate::config::DirectorConfig,
+    ) -> Result<bool> {
+        let target = i.id.clone();
+        let intake = self.config.roster.is_none()
+            || self.config.intake_responder.as_deref() == Some(&target);
+        let lease_key = format!("turn:{target}");
         let lease_holder = format!("supervisor:{}", &Uuid::new_v4().simple().to_string()[..12]);
         let lease_ttl = self.turn_lease_ttl_seconds()?;
         let got = board.acquire_lease(&lease_key, &lease_holder, lease_ttl)?;
@@ -2651,10 +2693,17 @@ impl Supervisor {
 
         // One `## Restart Ready` snapshot (ADR 021 §4) feeds both prompt variants. A read error
         // omits it rather than blocking the Director turn.
-        let restart_section = crate::runner::format_restart_section(
-            board.supervisor_runtime().ok().flatten().as_ref(),
-            board.restart_request().ok().flatten().as_ref(),
-        );
+        let restart_section = if self.config.roster.is_none()
+            || self.config.actor_has_capability(&i.role, "restart")
+        {
+            crate::runner::format_restart_section(
+                board.supervisor_runtime().ok().flatten().as_ref(),
+                board.restart_request().ok().flatten().as_ref(),
+            )
+        } else {
+            None
+        };
+
         let upgrades = board
             .list_open_mechanical_upgrade_prs()
             .ok()
@@ -2668,7 +2717,7 @@ impl Supervisor {
         // prompt variants. A read error omits it rather than blocking the Director turn.
         let overrides_section = (|| -> Result<Option<String>> {
             let hold = board
-                .director_fallback_hold()?
+                .get_active_lease(&format!("{target}:fallback-hold"))?
                 .map(|l| crate::runner_overrides::DirectorFallbackHold::from_lease(&l));
             Ok(crate::runner::format_active_runner_overrides_section(
                 &board.list_runner_overrides(false)?,
@@ -2680,21 +2729,15 @@ impl Supervisor {
         .ok()
         .flatten();
 
-        let config_runner = self.config.resolve_role("director");
+        let config_runner = self.config.resolve_role(&i.role);
         let runner_cfg = board
-            .preview_effective_runner(&RunnerTarget::director(), &config_runner)?
+            .preview_effective_runner(&RunnerTarget::repo(&i.role), &config_runner)?
             .runner;
-        let resume_ctx = self.resume_context(&runner_cfg, &self.repo_root);
+        let resume_ctx = self.resume_context(&runner_cfg, Path::new(&i.home));
         let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?.ok();
         let turn_id = new_turn_id();
         let transcript_rel = turn_transcript_rel_path(&turn_id);
         let dm = DmTurnRead::load(board, &target)?;
-        let cross_channel_msgs = board.cross_channel_wake_messages(
-            &claimed,
-            &target,
-            &cross_excluding_dm(REPO_CHANNELS, dm.as_ref()),
-        )?;
-
         // Both prompts are composed before the launch tx; the tx re-validates the resume
         // candidate and picks one.
         let mut unread_blocks = Vec::new();
@@ -2702,7 +2745,11 @@ impl Supervisor {
         let mut fresh_notices = String::new();
         let mut deltas = Vec::new();
         let mut resume_delivery = resume_plan.as_ref().map(|p| p.prev_delivery.clone());
-        for &ch in REPO_CHANNELS {
+        let channels = board.responder_channels(&self.config, &target)?;
+        for &ch in REPO_CHANNELS
+            .iter()
+            .chain(channels.iter().filter(|c| !REPO_CHANNELS.contains(c)))
+        {
             let cur = board.get_cursor(&target, ch)?;
             let fresh = crate::resume::read_channel(board, &target, ch, cur)?;
             fresh_delivery.set_through(ch, fresh.through);
@@ -2730,6 +2777,23 @@ impl Supervisor {
             deltas.push(dm.resume_delta(board, &target, &plan.prev_delivery, delivery)?);
         }
 
+        let mut cross_channel_msgs = board.cross_channel_wake_messages(
+            &claimed,
+            &target,
+            &cross_excluding_dm(
+                if self.config.roster.is_some() {
+                    &[]
+                } else {
+                    REPO_CHANNELS
+                },
+                dm.as_ref(),
+            ),
+        )?;
+        cross_channel_msgs.retain(|m| {
+            !unread_blocks
+                .iter()
+                .any(|(_, page)| page.iter().any(|p| p.id == m.id))
+        });
         let resume_variant = match (resume_plan, resume_delivery) {
             (Some(plan), Some(mut delivery)) => {
                 let (already, new_cross): (Vec<_>, Vec<_>) = cross_channel_msgs
@@ -2773,7 +2837,8 @@ impl Supervisor {
             _ => None,
         };
         let fresh_composed = (|| {
-            let builds = board.list_builds(false)?;
+            let mut builds = board.list_builds(false)?;
+            builds.retain(|b| b.project_lead_instance_id == target);
             let active_ticket_ids: HashSet<&str> = builds
                 .iter()
                 .filter_map(|b| b.ticket_id.as_deref())
@@ -2783,7 +2848,8 @@ impl Supervisor {
                 .list_tickets(Some("ready"))?
                 .into_iter()
                 .filter(|t| {
-                    !active_ticket_ids.contains(t.id.as_str())
+                    intake
+                        && !active_ticket_ids.contains(t.id.as_str())
                         && if expect_local {
                             t.source == "local"
                         } else {
@@ -2791,21 +2857,36 @@ impl Supervisor {
                         }
                 })
                 .collect();
-            let general_channel = board.get_channel("general")?;
+            let mut briefings = Vec::new();
+            if intake
+                && let Some(pin) = board.get_channel("general")?.and_then(|c| c.pinned_summary)
+            {
+                briefings.push(pin)
+            }
+            for ch in &channels {
+                if !REPO_CHANNELS.contains(ch)
+                    && let Some(pin) = board.get_channel(ch)?.and_then(|c| c.pinned_summary)
+                {
+                    briefings.push(format!("#{ch}\n{pin}"))
+                }
+            }
             let forge_ctx = crate::forge::prompt_context(&self.config);
-            let mut prompt = compose_reactive_director_prompt_with(
+            let mut prompt = compose_project_prompt(
                 &self.prompt_layout()?,
                 &builds,
                 &ready_tickets,
-                general_channel
-                    .as_ref()
-                    .and_then(|c| c.pinned_summary.as_deref()),
+                (!briefings.is_empty())
+                    .then(|| briefings.join("\n"))
+                    .as_deref(),
                 &unread_blocks,
                 &cross_channel_msgs,
                 health_section.as_deref(),
                 forge_ctx.as_ref(),
                 &pending_timers,
                 Some(&display_tz_section),
+                self.config
+                    .custom_role(&i.role)
+                    .map(|r| (i.role.as_str(), r)),
             )?;
             if let Some(section) = &restart_section {
                 push_prompt_section(&mut prompt, section);
@@ -2840,8 +2921,8 @@ impl Supervisor {
         // [D6] In-flight turns keep the fallback/cooldown they launched with. The same snapshot
         // is persisted with the launch capture (T-58) so recovery cannot disagree with the
         // worker under a hot reload.
-        let fallback = self.config.director.fallback.clone();
-        let cooldown_seconds = self.config.director.fallback_cooldown_seconds;
+        let fallback = settings.fallback.clone();
+        let cooldown_seconds = settings.fallback_cooldown_seconds;
         let spec = LaunchSpec {
             turn_id: &turn_id,
             actor: &target,
@@ -2859,7 +2940,7 @@ impl Supervisor {
             specialist: None,
             resume: resume_choice,
             capture: Some(RunnerCapture {
-                target: RunnerTarget::director(),
+                target: RunnerTarget::repo(&i.role),
                 config_runner: &config_runner,
                 expected: &runner_cfg,
                 director_fallback: Some(DirectorFallbackSnapshot {
@@ -2909,16 +2990,20 @@ impl Supervisor {
         let req = TurnRequest {
             turn_id: turn_run.id.clone(),
             actor: target.clone(),
-            role: "director".to_string(),
+            role: i.role.clone(),
             build_slug: None,
             build_branch: None,
             target_branch: None,
-            workdir: self.repo_root.clone(),
+            workdir: i.home.clone().into(),
             repo_root: self.repo_root.clone(),
             prompt,
             runner: runner_cfg,
             // [D4] The liveness deadline applies to EVERY reactive headless Director turn.
-            timeout_seconds: self.config.reactive_director_timeout_seconds(),
+            timeout_seconds: self
+                .config
+                .runtime
+                .turn_timeout_seconds
+                .min(settings.fallback_after_seconds),
             override_scope: turn_run.override_scope.clone(),
             process_registry: Some(Arc::clone(&self.process_registry)),
         };
@@ -5510,8 +5595,9 @@ poll_interval_ms = 10
         let _reset = Reset;
         health_check::FAIL_HEALTH_SNAPSHOT.with(|f| f.set(true));
 
+        let instance = board.instance("director").unwrap().unwrap();
         let err = sup
-            .dispatch_reactive_director(&mut board, &db_path)
+            .dispatch_reactive_director(&mut board, &db_path, &instance, &sup.config.director)
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("injected health snapshot failure"),

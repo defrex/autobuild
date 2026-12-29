@@ -41,10 +41,13 @@ const BUILD_SHOW_RECENT_TURNS: i64 = 20;
 /// Structured, transport-neutral service layer.
 /// Both the `ab` CLI and any future MCP server facade delegate to `Service`.
 pub struct Service {
+    briefing_channel: String,
     turn_id: Option<String>,
     // Environment-derived entry points hold shared transfer gates through effects.
     _ownership: Option<crate::supervisor::ownership::Gates>,
     identity: Option<crate::context::Identity>,
+    managed_role: Option<String>,
+    interactive_holder: Option<String>,
     pub repo_root: PathBuf,
     pub config: Config,
     /// The personal or shared layout `config` was loaded from (docs/design/setup.md §1).
@@ -147,9 +150,67 @@ pub struct PromotionResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ProjectLeadStatus {
+    pub address: String,
+    pub id: String,
+    pub mode: config::DirectorMode,
+    pub home: String,
+    pub home_available: bool,
+    pub interactive: bool,
+    pub fallback_hold: Option<DirectorFallbackHold>,
+    pub recovery: String,
+}
+impl std::fmt::Display for ProjectLeadStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "@{} · {:?}", self.address, self.mode)?;
+        if self.interactive {
+            write!(f, " · in session")?
+        }
+        if !self.home_available {
+            write!(f, " · missing home {}", self.home)?
+        }
+        if let Some(hold) = &self.fallback_hold {
+            write!(f, " · held until {} · {}", hold.until, self.recovery)?
+        }
+        Ok(())
+    }
+}
+pub(crate) fn project_lead_status(
+    board: &Board,
+    config: &config::Config,
+) -> Result<Vec<ProjectLeadStatus>> {
+    let mut leads = Vec::new();
+    if let Some(rs) = &config.roster {
+        for (name, r) in rs.iter() {
+            if let Some(settings) = &r.project_lead
+                && let Some(i) = board.instance(name)?
+            {
+                leads.push(ProjectLeadStatus {
+                    mode: settings.mode.clone(),
+                    home_available: Path::new(&i.home).is_dir(),
+                    interactive: board
+                        .get_active_lease(&format!("{}:interactive", i.id))?
+                        .is_some(),
+                    fallback_hold: board
+                        .get_active_lease(&format!("{}:fallback-hold", i.id))?
+                        .as_ref()
+                        .map(DirectorFallbackHold::from_lease),
+                    recovery: format!("ab runner clear {}", i.address),
+                    address: i.address,
+                    id: i.id,
+                    home: i.home,
+                });
+            }
+        }
+    }
+    Ok(leads)
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mechanical_upgrade_prs: Vec<crate::board::mechanical_upgrade::MechanicalUpgradePr>,
+    pub project_leads: Vec<ProjectLeadStatus>,
     pub custom_roles: Vec<serde_json::Value>,
     pub schedules: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -245,8 +306,9 @@ fn group_by_channel(msgs: Vec<Message>) -> Vec<InboxChannel> {
 }
 
 /// Options for [`Service::build_start_with_options`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildStartOptions {
+    pub project_lead: Option<String>,
     /// Start even when the ticket has unresolved blockers (`ab build start --ignore-blockers`).
     pub ignore_blockers: bool,
 }
@@ -773,6 +835,13 @@ impl Service {
             );
             context.validate(cwd, None, false)?;
         }
+        if std::env::var_os("AB_INTERACTIVE_TOKEN").is_some()
+            && (env_nonempty("AB_ROLE").is_none()
+                || env_nonempty("AB_TURN_ID").is_some()
+                || env_nonempty("AB_INTERACTIVE_TOKEN").is_none())
+        {
+            bail!("permission denied: mixed or partial interactive identity")
+        }
         let build_context = env_nonempty("AB_BUILD");
         let layout = resolve_layout(&repo_root).layout()?;
         let config = layout.load()?;
@@ -785,6 +854,10 @@ impl Service {
             actor,
             build_context,
             turn_id: env_nonempty("AB_TURN_ID"),
+            managed_role: env_nonempty("AB_ROLE"),
+            briefing_channel: "general".into(),
+            interactive_holder: env_nonempty("AB_INTERACTIVE_TOKEN")
+                .map(|s| crate::runner::interactive_holder(&s)),
             forge_rpc_timeouts: None,
             state_home: None,
         })
@@ -797,6 +870,10 @@ impl Service {
     ) -> Result<Self> {
         let layout = resolve_layout(&repo_root).layout()?;
         let config = layout.load()?;
+        // A library client opening an independent checkout does not inherit
+        // the host checkout's managed turn.
+        let local =
+            std::env::var_os("AB_REPO_ROOT").is_none_or(|root| Path::new(&root) == repo_root);
         Ok(Self {
             _ownership: None,
             identity: None,
@@ -805,7 +882,12 @@ impl Service {
             layout,
             actor,
             build_context,
-            turn_id: None,
+            turn_id: env_nonempty("AB_TURN_ID").filter(|_| local),
+            managed_role: env_nonempty("AB_ROLE").filter(|_| local),
+            briefing_channel: "general".into(),
+            interactive_holder: env_nonempty("AB_INTERACTIVE_TOKEN")
+                .filter(|_| local)
+                .map(|s| crate::runner::interactive_holder(&s)),
             forge_rpc_timeouts: None,
             state_home: None,
         })
@@ -905,14 +987,140 @@ impl Service {
                 board.seed_default_channels()?;
                 board
             }
-            None => Board::open_and_init(&board_db_path(&self.repo_root))?,
+            None => Board::open_and_init_with_roster(
+                &board_db_path(&self.repo_root),
+                self.config.roster.is_some(),
+            )?,
         };
         board.sync_instances(&self.config, &self.repo_root)?;
         board.ensure_custom_channels(&self.config.channels)?;
         Ok(board)
     }
 
+    fn managed(&self) -> bool {
+        self.turn_id.is_some() || self.managed_role.is_some() || self.interactive_holder.is_some()
+    }
+    fn verified_role(&self) -> Result<String> {
+        let b = self.open_board()?;
+        let job =
+            crate::board::instances::running_job(b.conn(), &self.actor, self.turn_id.as_deref())?;
+        let i = b
+            .instance(job.as_ref().map_or(&self.actor, |j| &j.instance))?
+            .context("permission denied: unknown actor")?;
+        anyhow::ensure!(
+            i.lifecycle == "active" && (job.is_some() || i.address == self.actor),
+            "permission denied: inactive or noncanonical actor"
+        );
+        if self.managed() {
+            anyhow::ensure!(
+                self.managed_role.as_ref() == Some(&i.role)
+                    || (self.config.roster.is_none()
+                        && self.managed_role.is_none()
+                        && self.turn_id.is_some()
+                        && job.is_some()),
+                "permission denied: role mismatch"
+            );
+            match (&self.turn_id, &self.interactive_holder) {
+                (Some(turn), None) => {
+                    let valid:bool=b.conn().query_row("SELECT EXISTS(SELECT 1 FROM turn_runs WHERE id=?1 AND actor=?2 AND instance_id=?3 AND ended_at IS NULL AND build_id IS ?4)",rusqlite::params![turn,self.actor,i.id,i.build_id],|r|r.get(0))?;
+                    anyhow::ensure!(
+                        valid && (i.kind != "specialist" || job.is_some()),
+                        "permission denied: mismatched turn"
+                    );
+                }
+                (None, Some(holder)) if i.kind == "director" => {
+                    anyhow::ensure!(
+                        b.get_active_lease(&format!("{}:interactive", i.id))?
+                            .is_some_and(|l| l.holder == *holder),
+                        "permission denied: invalid interactive session"
+                    );
+                }
+                _ => bail!("permission denied: incomplete managed identity"),
+            }
+        } else if self.config.roster.is_some() {
+            bail!("permission denied: managed session required")
+        }
+        Ok(i.role)
+    }
+
+    // Unversioned custom specialists may have explicit status and spawn
+    // grants. Those grants never confer merge or budget authority.
+    fn legacy_specialist_grant(&self, capability: &str) -> bool {
+        self.config.roster.is_none()
+            && !self.managed()
+            && self
+                .actor
+                .split_once(':')
+                .is_some_and(|(name, _)| self.config.custom_specialist(name).is_some())
+            && self.config.actor_has_capability(&self.actor, capability)
+    }
+    fn require_owner(&self, slug: &str, lead_allowed: bool) -> Result<()> {
+        if self.actor == "user" && !self.managed() {
+            return Ok(());
+        }
+        let b = self.open_board()?;
+        let build = b
+            .get_build_by_slug(slug)?
+            .with_context(|| format!("build not found: {slug}"))?;
+        self.verified_role()?;
+        let i = b
+            .instance(&self.actor)?
+            .context("permission denied: assignment required")?;
+        let assigned = lead_allowed
+            && i.kind == "lead"
+            && b.conn().query_row(
+                "SELECT lead_instance_id=? FROM builds WHERE id=?",
+                rusqlite::params![i.id, build.id],
+                |r| r.get::<_, bool>(0),
+            )?;
+        anyhow::ensure!(
+            assigned || (i.kind == "director" && i.id == build.project_lead_instance_id),
+            "permission denied: requires the assigned Project Lead"
+        );
+        Ok(())
+    }
+    fn project_scope(&self, scope: &str) -> Result<String> {
+        if scope == "director"
+            && let Some(rs) = &self.config.roster
+        {
+            let choices = rs
+                .iter()
+                .filter(|(_, r)| r.has_bare_instance() && r.project_lead.is_some())
+                .map(|(n, _)| n)
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                choices.len() == 1,
+                "select a Project Lead from {}",
+                choices.join(", ")
+            );
+            return Ok(choices[0].into());
+        }
+        Ok(scope.into())
+    }
+    fn check_peer(&self, scope: &str) -> Result<()> {
+        if self.actor != "user"
+            && let Some(i) = self.open_board()?.instance(scope)?
+            && i.kind == "director"
+            && i.address != self.actor
+        {
+            bail!("permission denied: peer Project Lead")
+        }
+        Ok(())
+    }
     pub(crate) fn has_capability(&self, capability: &str) -> bool {
+        if self.managed() || self.config.roster.is_some() {
+            if self.actor == "user" && !self.managed() {
+                return true;
+            }
+            let Ok(role) = self.verified_role() else {
+                return false;
+            };
+            if let Some(rs) = &self.config.roster {
+                return rs
+                    .get(&role)
+                    .is_some_and(|r| r.allow.iter().any(|c| c == capability || c == "*"));
+            }
+        }
         if let Some((role, _)) = self.actor.split_once(':')
             && self.config.custom_reactive(role).is_some()
         {
@@ -933,6 +1141,9 @@ impl Service {
     fn require_capability(&self, capability: &str, action: &str, lead: bool) -> Result<()> {
         if self.has_capability(capability) {
             return Ok(());
+        }
+        if self.config.roster.is_some() || (self.managed() && self.verified_role().is_err()) {
+            bail!("permission denied: required capability: {capability}")
         }
         let result = if lead {
             self.require_lead_or_director_or_user(action)
@@ -1169,8 +1380,10 @@ impl Service {
             restart_request,
         } = board.live_restart_rows()?;
 
+        let project_leads = project_lead_status(&board, &self.config)?;
         Ok(StatusResponse {
             mechanical_upgrade_prs: board.list_open_mechanical_upgrade_prs()?,
+            project_leads,
             custom_roles: self.role_list()?,
             schedules: self.schedule_list()?,
             custom_channels: self.config.channels.clone(),
@@ -1360,11 +1573,20 @@ impl Service {
                 .config
                 .custom_role(target)
                 .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive));
-        let responder_channels: Vec<&str> = if is_reactive {
-            board.responder_channels(&self.config, target)?
-        } else {
-            REPO_CHANNELS.to_vec()
-        };
+        let responder_channels: Vec<&str> =
+            if binding.as_ref().is_some_and(|i| i.kind == "director") {
+                let mut channels = REPO_CHANNELS.to_vec();
+                for ch in board.responder_channels(&self.config, target)? {
+                    if !channels.contains(&ch) {
+                        channels.push(ch)
+                    }
+                }
+                channels
+            } else if is_reactive {
+                board.responder_channels(&self.config, target)?
+            } else {
+                REPO_CHANNELS.to_vec()
+            };
         Self::channel_inbox(board, target, &responder_channels)
     }
     pub fn profile_inbox(
@@ -1396,7 +1618,7 @@ impl Service {
         let mut cursors = Vec::new();
         for &ch in covered {
             let cursor = board.get_cursor(target, ch)?;
-            let raw_msgs = board.read_messages(Some(ch), None, Some(cursor), 100)?;
+            let (raw_msgs, _) = board.delivery_page(target, ch, cursor, 100)?;
             if let Some(last) = raw_msgs.last() {
                 cursors.push((ch.to_string(), last.id));
             }
@@ -1412,7 +1634,20 @@ impl Service {
             }
         }
         let pending_wakes = board.list_pending_wakes(Some(target))?;
-        let extra_wake_msgs = board.cross_channel_wake_messages(&pending_wakes, target, covered)?;
+        let mut extra_wake_msgs = board.cross_channel_wake_messages(
+            &pending_wakes,
+            target,
+            if self.config.roster.is_some() {
+                &[]
+            } else {
+                covered
+            },
+        )?;
+        extra_wake_msgs.retain(|m| {
+            !unread
+                .iter()
+                .any(|c| c.messages.iter().any(|d| d.id == m.id))
+        });
         unread.extend(group_by_channel(extra_wake_msgs));
         let plan = AckPlan {
             wake_ids: pending_wakes.iter().map(|w| w.id).collect(),
@@ -1583,7 +1818,10 @@ impl Service {
             if let Err(err) = config.validate_as(self.layout.primary_label()) {
                 errors.push(format!("{err:#}"));
             }
-            if let Err(err) = Board::open_and_init(&board_db_path(&self.repo_root)) {
+            if let Err(err) = Board::open_and_init_with_roster(
+                &board_db_path(&self.repo_root),
+                self.config.roster.is_some(),
+            ) {
                 errors.push(format!("failed to open/initialize Board DB: {err:#}"));
             }
             return Ok(TicketValidateResponse {
@@ -2249,6 +2487,39 @@ impl Service {
                 .get_ticket(ticket_id)?
                 .with_context(|| format!("ticket not found: {ticket_id}"))?
         };
+        let mut inherited = None;
+        let choices = board.project_leads()?;
+        let mut selected = opts.project_lead.clone();
+        if selected.is_none()
+            && let Some(parent) = &ticket.parent_id
+            && board
+                .get_ticket(parent)?
+                .is_some_and(|p| p.source == ticket.source)
+        {
+            selected = Board::parent_owner(board.conn(), parent)?;
+            if selected.is_some() {
+                inherited = Some(parent.as_str());
+            }
+        }
+        if selected.is_none() && ticket.parent_id.is_none() && choices.contains(&self.actor) {
+            selected = Some(self.actor.clone());
+        }
+        if selected.is_none()
+            && choices.len() == 1
+            && (self.actor == "user" || ticket.parent_id.is_some() || self.config.roster.is_none())
+        {
+            selected = Some(choices[0].clone());
+        }
+        let owner = selected
+            .as_deref()
+            .map(|s| board.instance(s))
+            .transpose()?
+            .flatten()
+            .filter(|i| choices.contains(&i.address))
+            .with_context(|| format!("select --project-lead from {}", choices.join(", ")))?;
+        if let Some(roster) = &self.config.roster {
+            roster.validate_for_build(&owner.role)?;
+        }
         // Blocker guard on the fresh projection, before any lease, worktree or build row.
         let unresolved_blockers = if ticket.blockers_resolved {
             Vec::new()
@@ -2448,7 +2719,7 @@ impl Service {
             }
         }
 
-        let build = match board.create_build(
+        let build = match board.create_build_with_owner(
             &derived_slug,
             Some(&ticket.id),
             target,
@@ -2456,6 +2727,8 @@ impl Service {
             &wt_path.display().to_string(),
             Some(&head_sha),
             self.config.runtime.default_turns_budget,
+            Some(&owner.id),
+            inherited,
         ) {
             Ok(b) => b,
             Err(err) => {
@@ -2515,10 +2788,10 @@ impl Service {
             format!("\n\n> **Warning:** {}", warning_notes.join("; "))
         };
         let kickoff = format!(
-            "@lead Build started for ticket **{} — {}**.\n\nTarget branch: `{}`\nBuild branch: `{}`{warning_block}\n\n### Ticket\n{}",
-            ticket.id, ticket.title, target, branch, ticket.body
+            "@lead Build started for ticket **{} — {}**.\n\nTarget branch: `{}`\nBuild branch: `{}`\nProject Lead: `{}`{warning_block}\n\n### Ticket\n{}",
+            ticket.id, ticket.title, target, branch, build.project_lead_instance_id, ticket.body
         );
-        board.post_message(
+        board.post_message_with_options(
             &ch,
             None,
             &self.actor,
@@ -2527,6 +2800,10 @@ impl Service {
                 kind: "ticket".to_string(),
                 reference: ticket.id.clone(),
             }],
+            PostOptions {
+                author_turn: self.turn_id.as_deref(),
+                ..Default::default()
+            },
         )?;
 
         Ok(BuildStartOutcome {
@@ -2651,6 +2928,8 @@ impl Service {
                     );
                 }
             }
+            _ if self.config.roster.is_some()
+                && self.verified_role().is_ok_and(|r| r == "lead") => {}
             _ => self.require_capability("builds", "update build status", true)?,
         }
         let mut board = self.open_board()?;
@@ -2658,6 +2937,11 @@ impl Service {
             .get_build_by_slug(&resolved)?
             .with_context(|| format!("build not found: {resolved}"))?;
         let pr_only = pr.is_some() && !protected;
+        if pr_only && write_specialist.as_ref() == Some(&resolved) {
+            self.verified_role()?;
+        } else if !self.legacy_specialist_grant("builds") {
+            self.require_owner(&resolved, true)?;
+        }
         let mut current = existing.clone();
         if let Some(pr) = pr {
             let update = match pr {
@@ -2708,10 +2992,11 @@ impl Service {
 
     pub fn build_budget(&self, slug: &str, add_turns: i64) -> Result<Build> {
         self.require_capability("builds", "increase build budget", false)?;
+        self.require_owner(slug, false)?;
         let mut board = self.open_board()?;
         let updated = board.add_build_budget(slug, add_turns)?;
         let ch = board.build_channel(&updated)?;
-        board.post_message(
+        board.post_message_with_options(
             &ch,
             None,
             &self.actor,
@@ -2720,6 +3005,10 @@ impl Service {
                 updated.turns_used, updated.turns_budget
             ),
             &[],
+            PostOptions {
+                author_turn: self.turn_id.as_deref(),
+                ..Default::default()
+            },
         )?;
         Ok(updated)
     }
@@ -2745,16 +3034,19 @@ impl Service {
                 bail!("pass exactly one of <slug>, --director or --role <name>")
             }
             (Some(slug), false) => {
+                self.require_owner(slug, false)?;
                 let build = board
                     .get_build_by_slug(slug)?
                     .with_context(|| format!("build `{slug}` not found"))?;
                 let held = board.held_turns(HoldScope::Build(&build.id))?;
                 (build.slug, held)
             }
-            (None, true) => (
-                "director".to_string(),
-                board.held_turns(HoldScope::Director)?,
-            ),
+            (None, true) => {
+                let name = self.project_scope("director")?;
+                self.check_peer(&name)?;
+                let held = board.held_turns(HoldScope::Actor(&name))?;
+                (name, held)
+            }
         };
         self.reconcile_held_turns(board, target, held, reason, poll)
     }
@@ -2774,6 +3066,7 @@ impl Service {
             bail!("--reason must not be empty");
         }
         let board = self.open_board()?;
+        self.check_peer(role)?;
         let binding = board.instance(role)?;
         let role = binding.as_ref().map_or(role, |i| i.id.as_str());
         // Chat agents (ADR 027) are accepted archived or not, so a held turn can always be
@@ -2889,6 +3182,7 @@ impl Service {
 
     pub fn build_abort(&self, slug: &str, reason: Option<&str>) -> Result<BuildAbortResponse> {
         self.require_capability("builds", "abort a build", false)?;
+        self.require_owner(slug, false)?;
         let mut board = self.open_board()?;
         let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
         let stats = board.abort_build(slug, &self.actor, clean_reason)?;
@@ -2945,9 +3239,17 @@ impl Service {
 
         match board.channel_for_build(&stats.build.id) {
             Ok(Some(build_ch)) => {
-                if let Err(err) =
-                    board.post_message(&build_ch, None, &self.actor, &audit_body, &attachments)
-                {
+                if let Err(err) = board.post_message_with_options(
+                    &build_ch,
+                    None,
+                    &self.actor,
+                    &audit_body,
+                    &attachments,
+                    PostOptions {
+                        author_turn: self.turn_id.as_deref(),
+                        ..Default::default()
+                    },
+                ) {
                     warnings.push(format!(
                         "audit message post to #{build_ch} failed after build teardown committed: {err}"
                     ));
@@ -2961,9 +3263,18 @@ impl Service {
                 ));
             }
         }
-        if let Err(err) =
-            board.post_message("general", None, &self.actor, &audit_body, &attachments)
-        {
+        if let Err(err) = board.post_message_with_options(
+            "general",
+            None,
+            &self.actor,
+            &audit_body,
+            &attachments,
+            PostOptions {
+                build_id: Some(&stats.build.id),
+                author_turn: self.turn_id.as_deref(),
+                ..Default::default()
+            },
+        ) {
             warnings.push(format!(
                 "audit message post to #general failed after build teardown committed: {err}"
             ));
@@ -3248,6 +3559,9 @@ impl Service {
         attachments: &[Attachment],
     ) -> Result<Message> {
         let mut board = self.open_board()?;
+        if self.managed() {
+            self.verified_role()?;
+        }
         self.require_writable_channel(&board, channel)?;
         let responder = self.config.active_channel_responder(channel);
         let reactive_names = self.config.enabled_reactive_names();
@@ -3311,7 +3625,14 @@ impl Service {
     pub fn msg_pin_summary(&self, channel: &str, summary: &str) -> Result<()> {
         let mut board = self.open_board()?;
         let ch = board.get_channel(channel)?;
-        if let Some(ch) = ch.as_ref().filter(|c| c.kind == "dm") {
+        if self.managed() {
+            self.verified_role()?;
+        }
+        if let Some(b) = board.build_for_channel(channel)? {
+            self.require_owner(&b.slug, true)?;
+        } else if self.config.roster.is_some() && ch.as_ref().is_some_and(|c| c.kind != "dm") {
+            self.check_briefing(channel.trim_start_matches('#'))?;
+        } else if let Some(ch) = ch.as_ref().filter(|c| c.kind == "dm") {
             // ADR 025 §5: only the user and the peer may pin a DM (checked before the generic
             // gate, so a reactive-role peer can pin its own DM).
             let peer = ch.peer.as_deref().unwrap_or_default();
@@ -3346,19 +3667,48 @@ impl Service {
 
     // --- Director Briefing (`#general` pinned summary) ---
 
+    pub fn with_briefing_channel(mut self, channel: &str) -> Self {
+        self.briefing_channel = channel.trim_start_matches('#').to_owned();
+        self
+    }
+
+    fn check_briefing(&self, channel: &str) -> Result<()> {
+        if channel == "general" && self.config.roster.is_none() {
+            return Ok(());
+        }
+        let responder = if channel == "general" {
+            self.config.intake_responder.as_deref()
+        } else {
+            self.config.active_channel_responder(channel)
+        };
+        anyhow::ensure!(
+            channel == "general" || responder.is_some(),
+            "no responder for #{channel}"
+        );
+        if self.actor != "user" || self.managed() {
+            anyhow::ensure!(
+                responder == Some(&self.actor) && self.has_capability("briefing"),
+                "permission denied: not the briefing responder"
+            )
+        }
+        Ok(())
+    }
+
     pub fn briefing_show(&self) -> Result<BriefingResponse> {
+        self.check_briefing(&self.briefing_channel)?;
         let board = self.open_board()?;
         let briefing = board
-            .get_channel("general")?
+            .get_channel(&self.briefing_channel)?
             .and_then(|c| c.pinned_summary)
             .filter(|s| !s.trim().is_empty());
         Ok(BriefingResponse {
-            channel: "general".to_string(),
+            channel: self.briefing_channel.clone(),
             briefing,
         })
     }
 
     pub fn briefing_set(&self, text: Option<&str>) -> Result<BriefingResponse> {
+        self.check_briefing(&self.briefing_channel)?;
         self.require_capability("briefing", "update the Director briefing", false)?;
         let mut board = self.open_board()?;
         let normalized = text
@@ -3366,16 +3716,16 @@ impl Service {
             .filter(|s| !s.trim().is_empty());
         match normalized {
             Some(body) => {
-                board.set_pinned_summary("general", body)?;
+                board.set_pinned_summary(&self.briefing_channel, body)?;
                 Ok(BriefingResponse {
-                    channel: "general".to_string(),
+                    channel: self.briefing_channel.clone(),
                     briefing: Some(body.to_string()),
                 })
             }
             None => {
-                board.clear_pinned_summary("general")?;
+                board.clear_pinned_summary(&self.briefing_channel)?;
                 Ok(BriefingResponse {
-                    channel: "general".to_string(),
+                    channel: self.briefing_channel.clone(),
                     briefing: None,
                 })
             }
@@ -3383,6 +3733,7 @@ impl Service {
     }
 
     pub fn briefing_set_from_file(&self, path: &Path) -> Result<BriefingResponse> {
+        self.check_briefing(&self.briefing_channel)?;
         self.require_capability("briefing", "update the Director briefing", false)?;
         let contents = fs::read_to_string(path)
             .with_context(|| format!("failed to read briefing file {}", path.display()))?;
@@ -3393,6 +3744,7 @@ impl Service {
         &self,
         mut reader: R,
     ) -> Result<BriefingResponse> {
+        self.check_briefing(&self.briefing_channel)?;
         self.require_capability("briefing", "update the Director briefing", false)?;
         let mut contents = String::new();
         reader
@@ -3466,12 +3818,22 @@ impl Service {
         let (prompt, thread_id, force, fresh) =
             (opts.prompt, opts.thread_id, opts.force, opts.fresh);
         let resolved = self.resolve_build_slug(opts.build)?;
+        if let Some(rs) = &self.config.roster
+            && !rs
+                .get(role)
+                .is_some_and(|r| r.kind == config::roster::Kind::Specialist && r.instantiable)
+        {
+            bail!("specialist is not instantiable")
+        }
         let mut board = self.open_board()?;
         let build = board
             .get_build_by_slug(&resolved)?
             .with_context(|| format!("build not found: {resolved}"))?;
         if opts.runner_override.is_some() {
             self.require_spawn_override_authority(&build)?;
+        }
+        if !self.legacy_specialist_grant("spawn") {
+            self.require_owner(&resolved, true)?;
         }
         let write_access = if let Some(custom) = self.config.custom_specialist(role) {
             skills::load_custom_skill(&self.layout, role, custom)?;
@@ -3779,6 +4141,9 @@ impl Service {
         reason: Option<&str>,
     ) -> Result<SetOverrideOutcome> {
         self.require_capability("runners", "set runner overrides", false)?;
+        let name = self.project_scope(scope)?;
+        let scope = name.as_str();
+        self.check_peer(scope)?;
         if self.config.custom_role(scope).is_none() {
             validate_override_scope(scope)?;
         }
@@ -3817,6 +4182,7 @@ impl Service {
         reason: Option<&str>,
     ) -> Result<SetBuildOverrideOutcome> {
         self.require_capability("runners", "set runner overrides", false)?;
+        self.require_owner(build, false)?;
         if self.config.custom_specialist(scope).is_none() {
             validate_build_override_scope(scope)?;
         }
@@ -3858,6 +4224,18 @@ impl Service {
         build: Option<&str>,
     ) -> Result<ClearOverrideOutcome> {
         self.require_capability("runners", "clear runner overrides", false)?;
+        let translated = scope.map(|sc| self.project_scope(sc)).transpose()?;
+        let scope = translated.as_deref();
+        if let Some(slug) = build {
+            self.require_owner(slug, false)?
+        } else if all {
+            anyhow::ensure!(
+                self.actor == "user" || (self.actor == "director" && self.config.roster.is_none()),
+                "permission denied: global clear"
+            )
+        } else if let Some(sc) = scope {
+            self.check_peer(sc)?
+        }
         let build_id = match build {
             Some(slug) => Some(
                 self.open_board()?
@@ -4056,6 +4434,7 @@ impl Service {
         let waive_verify = opts.waive_verify.as_deref();
         let allow_active_children = opts.allow_active_children;
         self.require_capability("merge", "approve and execute a merge", false)?;
+        self.require_owner(slug, false)?;
         let mut board = self.open_board()?;
         let build = board
             .get_build_by_slug(slug)?
@@ -4291,7 +4670,7 @@ impl Service {
                             build.slug, build.target_branch, err
                         ),
                         &[],
-                        PostOptions {
+                        PostOptions {build_id:Some(&build.id),
                             suppress_lead_wake: true,
                             suppress_director_wake: true,
                             suppress_mentions: true,
@@ -4299,7 +4678,7 @@ impl Service {
                         },
                     );
                 } else {
-                    let _ = board.post_message(
+                    let _ = board.post_message_with_options(
                         "merges",
                         None,
                         "system",
@@ -4307,7 +4686,7 @@ impl Service {
                             "Merge of `{}` into `{}` failed: {}. @lead:{} please rebase and re-verify.",
                             build.slug, build.target_branch, err, build.slug
                         ),
-                        &[],
+                        &[],PostOptions{build_id:Some(&build.id),..Default::default()},
                     );
                 }
                 return Err(err);
@@ -4581,6 +4960,7 @@ impl Service {
     ) -> Result<MergeCompleteResponse> {
         use crate::board::finalize::{FinalizeSource, ShaKind};
         self.require_capability("merge", "complete a merge", false)?;
+        self.require_owner(slug, false)?;
         let mut board = self.open_board()?;
         let build = board
             .get_build_by_slug(slug)?
@@ -5708,6 +6088,7 @@ mod tests {
 
         fn build() -> Build {
             Build {
+                project_lead_instance_id: "director".into(),
                 id: "b1".into(),
                 slug: "feat".into(),
                 ticket_id: None,

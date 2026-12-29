@@ -1,4 +1,4 @@
-//! Offline ADR 031 roster preview. Live configuration remains unversioned.
+//! ADR 031 roster resolution.
 use super::*;
 use crate::skills;
 use toml::{Table, Value};
@@ -44,7 +44,7 @@ impl ResolvedRole {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolvedRoster(pub(super) BTreeMap<String, ResolvedRole>);
 
 impl ResolvedRoster {
@@ -452,7 +452,7 @@ pub(super) fn resolve_sources(src: &ConfigSources, checkout: &Path) -> Result<Ef
     let file = src.primary_label;
     let primary = parse(src.base.as_deref().unwrap_or_default(), file)?;
     if !primary.contains_key("role_version") {
-        let policy = Config::from_sources_at(src, &checkout.join(file))?;
+        let policy = Config::legacy_sources(src, &checkout.join(file))?;
         let roster = ResolvedRoster::legacy(&policy, checkout);
         let local = src
             .local
@@ -492,5 +492,21 @@ pub(super) fn versioned(root: &Table, base: &Path, file: &str) -> Result<(Resolv
     let mut policy: Config = decode(policy.into(), file)?;
     policy.resolve_source_defaults();
     policy.validate_policy(file)?;
+    if let Some(name) = &policy.intake_responder {
+        if !roster.get(name).is_some_and(|r| {
+            matches!(r.kind, Kind::Reactive | Kind::ProjectLead) && r.has_bare_instance()
+        }) {
+            bail!("{file}: intake_responder must select a bare reactive role or Project Lead")
+        }
+    } else {
+        let mut leads = roster
+            .iter()
+            .filter(|(_, r)| r.kind == Kind::ProjectLead && r.has_bare_instance());
+        if let Some((name, _)) = leads.next()
+            && leads.next().is_none()
+        {
+            policy.intake_responder = Some(name.into())
+        }
+    }
     Ok((roster, policy))
 }

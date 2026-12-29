@@ -515,7 +515,9 @@ pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitRespon
 
     let db_path = board_db_path(repo_root);
     fs::create_dir_all(artifacts_dir(repo_root))?;
-    let _board = crate::board::Board::open_and_init(&db_path)?;
+    let explicit = pre.primary_present
+        && crate::config::Config::load(repo_root).is_ok_and(|c| c.roster.is_some());
+    let _board = crate::board::Board::open_and_init_with_roster(&db_path, explicit)?;
 
     let config_created = if pre.primary_present {
         false

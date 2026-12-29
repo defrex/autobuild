@@ -80,6 +80,8 @@ pub struct TuiDataSnapshot {
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
     /// Enabled reactive custom roles `(name, description)` the user can DM (ADR 025 §2).
+    pub project_leads: Vec<crate::service::ProjectLeadStatus>,
+    pub explicit_roster: bool,
     pub dm_reactive_roles: Vec<(String, String)>,
     /// Chat harnesses the user can start a chat agent on (ADR 027 §2).
     pub dm_harnesses: Vec<DmHarness>,
@@ -332,7 +334,8 @@ impl TuiDataLoader {
 
     pub fn load_full(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiDataSnapshot> {
         let config = crate::config::Config::load(&self.repo_root)?;
-        let mut board = Board::open_and_init(&self.db_path)?;
+        let mut board = Board::open_and_init_with_roster(&self.db_path, config.roster.is_some())?;
+        board.sync_instances(&config, &self.repo_root)?;
         board.ensure_custom_channels(&config.channels)?;
         self.channel_config = active_channel_config(&config);
         self.dm_reactive_roles = dm_reactive_roles(&config);
@@ -604,6 +607,8 @@ impl TuiDataLoader {
             loaded_channel_receipt,
             loaded_channel_reply_state,
             channel_config: self.channel_config.clone(),
+            project_leads: crate::service::project_lead_status(&board, &config)?,
+            explicit_roster: config.roster.is_some(),
             dm_reactive_roles: self.dm_reactive_roles.clone(),
             dm_harnesses: self.dm_harnesses.clone(),
             chat_agents,

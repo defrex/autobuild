@@ -2,6 +2,10 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Assigned Project Leads in a checkout
+
+A root Build takes an explicit Project Lead, the calling Project Lead, or the sole candidate for a human. An independent intake agent must name the owner. Subtickets inherit the same-source parent’s active owner or unambiguous historical owner across branches. Explicit selection overrides inheritance. A disabled or ambiguous parent requires selection. Only the human or the assigned Project Lead with the relevant grant may approve or complete merges and increase budgets.
+
 ## Intake and delivery across directories
 
 The SOP below remains the one-repo recipe. Read Director as the assigned Project Lead, and Git operations as applying to the selected change. The channel is the collaboration space for the whole ticket.

@@ -33,7 +33,7 @@ fn build(slug: &str, status: &str) -> Build {
         "id": format!("bld_{slug}"), "slug": slug, "ticket_id": null, "target_branch": "main",
         "branch": format!("ab/{slug}"), "worktree_path": "/tmp/x", "status": status,
         "stage": "coding", "summary": "", "verify_status": "none", "turns_used": 0,
-        "turns_budget": 25, "created_at": "2026-12-04T00:00:00Z",
+        "project_lead_instance_id":"director","turns_budget": 25, "created_at": "2026-12-04T00:00:00Z",
         "updated_at": "2026-12-04T00:00:00Z"
     }))
     .unwrap();

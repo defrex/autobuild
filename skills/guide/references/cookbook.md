@@ -454,3 +454,46 @@ ab --profile profile.toml msg read general
 ```
 
 Expect one Board ID, the API checkout and a message containing `hello`. Use `ab --profile profile.toml restart` to restart the supervisor. Stop it with Ctrl-C. For an existing Board, first finish its work and stop it cleanly. Review the reported owner, then add `--handoff-from /absolute/prior/state` to the new supervisor command for each prior Board you intend to replace. To return API to standalone use, stop this Board and run `ab up --handoff-from /absolute/path/to/state` from API. Each Board keeps its own history.
+
+## Assign Project Leads
+
+In a disposable checkout with a committed `main` branch, put this in `autobuild.toml` before running `ab init`. This fixture uses a no-op runner for routing checks. Choose a working runner and add the specialists you need before dispatching real work.
+
+```toml-roster
+role_version = 1
+intake_responder = "intake"
+[roles.default]
+home = "."
+runner = "sh:true"
+[roles.intake]
+kind = "reactive"
+prompt = "Delegate work"
+allow = ["builds"]
+[roles.shop-lead]
+kind = "project-lead"
+skill = "director"
+allow = ["builds", "merge", "briefing", "spawn", "runners"]
+[roles.docs-lead]
+kind = "project-lead"
+skill = "director"
+allow = ["*"]
+[roles.lead]
+kind = "build-lead"
+skill = "lead"
+allow = ["spawn"]
+assignment_only = true
+instantiable = true
+[channels.shop]
+responder = "shop-lead"
+```
+
+Create a ready ticket and substitute its ID and resulting slug below.
+
+```sh
+ab build start <id> --project-lead shop-lead
+ab build show <slug>
+ab briefing set --channel shop "FYI"
+ab briefing show --channel shop
+```
+
+Use `docs-lead` for a separate root. A child of a node ticket inherits its parent’s Project Lead across target branches. Supplying the flag on the child overrides that choice. Intake receives general chat and ready ticket wakes. Use a native interactive runner before launching `ab director --project-lead shop-lead`.

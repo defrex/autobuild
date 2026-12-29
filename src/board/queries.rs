@@ -666,6 +666,7 @@ pub(crate) fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<Ticket> {
 
 pub(crate) fn row_to_build(row: &Row<'_>) -> rusqlite::Result<Build> {
     Ok(Build {
+        project_lead_instance_id: row.get("project_lead_instance_id")?,
         id: row.get("id")?,
         slug: row.get("slug")?,
         ticket_id: row.get("ticket_id")?,
@@ -1834,6 +1835,8 @@ impl Board {
                 reference: ticket.id.clone(),
             }],
             PostOptions {
+                build_id: None,
+                recipient: None,
                 author_turn: None,
                 suppress_lead_wake: false,
                 suppress_director_wake: !intake_wake,
@@ -2121,6 +2124,17 @@ impl Board {
         let now_str = now.to_rfc3339();
         let exp_str = expires_at.to_rfc3339();
         let tx = self.write_tx()?;
+        if let Some(id) = resource.strip_suffix(":interactive") {
+            if tx.prepare("SELECT 1 FROM leases WHERE resource IN ('turn:'||?1,?1||':fallback-hold') AND (expires_at>?2 OR holder LIKE 'orphan-hold:%') UNION ALL SELECT 1 FROM turn_runs WHERE instance_id=?1 AND ended_at IS NULL")?.exists(params![id,now_str])?{return Ok(false)}
+        } else if let Some(id) = resource.strip_prefix("turn:")
+            && tx
+                .prepare(
+                    "SELECT 1 FROM leases WHERE resource=?1||':interactive' AND expires_at>?2",
+                )?
+                .exists(params![id, now_str])?
+        {
+            return Ok(false);
+        }
         tx.execute(
             "DELETE FROM leases WHERE resource = ?1 AND expires_at <= ?2 AND holder NOT LIKE 'orphan-hold:%'",
             params![resource, now_str],
@@ -2203,6 +2217,17 @@ impl Board {
     }
 
     // --- Builds ---
+    pub fn parent_owner(db: &rusqlite::Connection, parent: &str) -> Result<Option<String>> {
+        let mut stmt=db.prepare("WITH attempts AS (SELECT project_lead_instance_id AS owner,status NOT IN ('merged','aborted') AS active FROM builds WHERE ticket_id=?)
+         SELECT DISTINCT owner FROM attempts WHERE active=(SELECT max(active) FROM attempts)")?;
+        let mut owners = stmt
+            .query_map([parent], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        if owners.len() > 1 {
+            anyhow::bail!("ambiguous parent ownership, specify --project-lead");
+        }
+        Ok(owners.pop())
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub fn create_build(
@@ -2215,11 +2240,46 @@ impl Board {
         head_sha: Option<&str>,
         turns_budget: i64,
     ) -> Result<Build> {
+        self.create_build_with_owner(
+            slug,
+            ticket_id,
+            target_branch,
+            branch,
+            worktree_path,
+            head_sha,
+            turns_budget,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_build_with_owner(
+        &mut self,
+        slug: &str,
+        ticket_id: Option<&str>,
+        target_branch: &str,
+        branch: &str,
+        worktree_path: &str,
+        head_sha: Option<&str>,
+        turns_budget: i64,
+        owner: Option<&str>,
+        inherited: Option<&str>,
+    ) -> Result<Build> {
         let id = format!("bld_{}", &Uuid::new_v4().simple().to_string()[..12]);
         // ADR 028: a new build's channel is named by its slug.
         let ch_id = slug.to_string();
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        let owner=match owner {
+        Some(id)=>id.to_owned(),
+        None=>tx.query_row("SELECT min(id) FROM instances WHERE kind='director' AND is_default AND lifecycle='active' HAVING count(*)=1",[],|r|r.get::<_,String>(0)).context("select a unique Project Lead")?
+        };
+        if let Some(parent) = inherited
+            && Self::parent_owner(&tx, parent)?.as_ref() != Some(&owner)
+        {
+            anyhow::bail!("parent Project Lead changed");
+        }
         let taken: Option<String> = tx
             .query_row(
                 "SELECT kind FROM channels WHERE id = ?1",
@@ -2234,9 +2294,9 @@ impl Board {
             "INSERT INTO builds (
                 id, slug, ticket_id, target_branch, branch, worktree_path,
                 status, stage, summary, head_sha, verify_status, turns_used,
-                turns_budget, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', 'init', 'Build created', ?7, 'none', 0, ?8, ?9, ?9)",
-            params![id, slug, ticket_id, target_branch, branch, worktree_path, head_sha, turns_budget, now],
+                turns_budget, created_at, updated_at,project_lead_instance_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', 'init', 'Build created', ?7, 'none', 0, ?8, ?9, ?9,?10)",
+            params![id, slug, ticket_id, target_branch, branch, worktree_path, head_sha, turns_budget, now,owner],
         )?;
         tx.execute(
             "INSERT INTO channels (id, kind, build_id, created_at) VALUES (?1, 'build', ?2, ?3)",
@@ -3122,6 +3182,37 @@ impl Board {
         } else {
             None
         };
+        let destination: Option<String> = if channel.kind == "repo" {
+            let build = options
+                .build_id
+                .or_else(|| job.as_ref().map(|j| j.build_id.as_str()))
+                .or_else(|| owner.as_ref()?.build_id.as_deref());
+            if let Some(id) = options.recipient {
+                Some(super::instances::canonical(tx, id)?)
+            } else if let Some(root) = thread_id {
+                tx.query_row(
+                    "SELECT destination_instance_id FROM messages WHERE id=? AND channel_id=?",
+                    params![root, cid],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten()
+            } else if let Some(id) = build {
+                tx.query_row(
+                    "SELECT project_lead_instance_id FROM builds WHERE id=?",
+                    [id],
+                    |r| r.get(0),
+                )?
+            } else if matches!(cid.as_str(), "merges" | "escalations")
+                && owner.as_ref().is_some_and(|i| i.kind == "director")
+            {
+                Some(author_key.to_owned())
+            } else {
+                tx.query_row("SELECT intake FROM board_routing", [], |r| r.get(0))?
+            }
+        } else {
+            None
+        };
         let mentions = if options.suppress_mentions {
             Vec::new()
         } else {
@@ -3135,8 +3226,8 @@ impl Board {
             .or_else(|| job.as_ref()?.turn.as_deref());
         tx.prepare_cached(
             "INSERT INTO messages (channel_id, thread_id, author, body, mentions_json,
-             attachments_json, created_at, author_instance_id, author_turn_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             attachments_json, created_at, author_instance_id, author_turn_id,destination_instance_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,?10)",
         )?
         .execute(params![
             cid,
@@ -3147,7 +3238,7 @@ impl Board {
             attachments_json,
             now,
             bound,
-            author_turn
+            author_turn,destination
         ])?;
         let msg_id = tx.last_insert_rowid();
 
@@ -3230,11 +3321,12 @@ impl Board {
                 cid.as_str(),
                 "general" | "intake" | "merges" | "escalations"
             )
-            && author != "director"
-            && !wake_targets.iter().any(|(t, _)| t == "director")
+            && let Some(dest) = destination.as_ref()
+            && author_key != dest
+            && !wake_targets.iter().any(|(t, _)| t == dest)
         {
             let reason = options.director_wake_reason.unwrap_or(default_reason);
-            wake_targets.push(("director".to_string(), reason.to_string()));
+            wake_targets.push((dest.clone(), reason.to_string()));
         }
 
         if channel.kind == "custom"
@@ -3245,7 +3337,11 @@ impl Board {
             wake_targets.push((responder.to_string(), default_reason.to_string()));
         }
         if options.suppress_director_wake {
-            wake_targets.retain(|(t, _)| t != "director");
+            wake_targets.retain(|(t, _)| {
+                Some(t) != destination.as_ref()
+                    && t != "director"
+                    && options.custom_responder != Some(t)
+            });
         }
 
         if let Some(lead_actor) = build_lead {
@@ -3324,6 +3420,42 @@ impl Board {
     /// Reads forward from `since_id` (exclusive; `None` = from the start): the *oldest* `limit`
     /// matching messages, ascending. This is cursor pagination; for a bounded display window
     /// (the newest `limit` messages) use [`Self::read_recent_messages`].
+    pub fn delivery_page(
+        &self,
+        actor: &str,
+        channel: &str,
+        since: i64,
+        limit: i64,
+    ) -> Result<(Vec<Message>, usize)> {
+        if !super::REPO_CHANNELS.contains(&channel)
+            || self.instance(actor)?.is_none()
+            || !self
+                .conn()
+                .query_row("SELECT explicit FROM board_routing", [], |r| {
+                    r.get::<_, bool>(0)
+                })?
+        {
+            let page = self.read_messages(Some(channel), None, Some(since), limit)?;
+            let more = self
+                .count_messages_since(channel, since)?
+                .saturating_sub(page.len());
+            return Ok((page, more));
+        }
+        let mut stmt=self.conn().prepare("SELECT m.*,count(*) OVER() AS total FROM messages m
+          WHERE m.channel_id=?1 AND m.id>?2 AND coalesce(m.author_instance_id,m.author)<>?3
+          AND (m.destination_instance_id=?3 OR EXISTS(SELECT 1 FROM wakes w WHERE w.message_id=m.id AND w.target_instance_id=?3))
+          ORDER BY m.id LIMIT ?4")?;
+        let mut total = 0usize;
+        let page = stmt
+            .query_map(params![channel, since, actor, limit], |r| {
+                total = r.get("total")?;
+                row_to_message(r)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = total.saturating_sub(page.len());
+        Ok((page, more))
+    }
+
     pub fn read_messages(
         &self,
         channel_id: Option<&str>,
@@ -3555,6 +3687,7 @@ impl Board {
         }
         for (channel_id, last_id) in cursors {
             Self::set_cursor_tx(&tx, actor, channel_id, *last_id)?;
+            Self::advance_cursor_past_own_messages_tx(&tx, actor, channel_id)?;
         }
         tx.commit()?;
         Ok(())
@@ -3936,8 +4069,7 @@ impl Board {
         target: Option<&str>,
     ) -> Result<Vec<TimerEntry>> {
         let now = now_rfc3339();
-        let holder = Self::active_fallback_hold_holder(self.conn(), &now)?;
-        let hold_timer_id = holder.as_deref().and_then(|h| h.strip_prefix("timer:"));
+        let mut holds=self.conn().prepare("SELECT 1 FROM leases WHERE resource LIKE '%:fallback-hold' AND expires_at>? AND holder='timer:'||?")?;
         let mut stmt = self.conn().prepare(
             "SELECT * FROM timers WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR coalesce(target_instance_id,target)=coalesce((SELECT instance_id FROM instance_names WHERE name=?2),?2))
              ORDER BY fire_at ASC, created_at ASC, id ASC",
@@ -3946,7 +4078,12 @@ impl Board {
         let mut out = Vec::new();
         for r in rows {
             let timer = r?;
-            let kind = timer_kind(&timer, hold_timer_id);
+            let kind = timer_kind(
+                &timer,
+                holds
+                    .exists(params![now, timer.id])?
+                    .then_some(timer.id.as_str()),
+            );
             out.push(TimerEntry { timer, kind });
         }
         Ok(out)
@@ -3958,8 +4095,7 @@ impl Board {
     pub fn cancel_timer_checked(&mut self, id: &str) -> Result<TimerCancel> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
-        let holder = Self::active_fallback_hold_holder(&tx, &now)?;
-        if holder.as_deref().and_then(|h| h.strip_prefix("timer:")) == Some(id) {
+        if tx.prepare("SELECT 1 FROM leases WHERE resource LIKE '%:fallback-hold' AND expires_at>? AND holder='timer:'||?")?.exists(params![now,id])?{
             return Ok(TimerCancel::FallbackHold);
         }
         let changed = tx.execute(

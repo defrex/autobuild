@@ -10,6 +10,8 @@ Reference material for an agent helping someone configure, operate, customize, o
 This skill describes the system.
 It drives no build stage and changes no files on its own.
 
+For several Project Leads sharing a checkout see [Assign Project Leads](references/cookbook.md#assign-project-leads).
+
 If you read this file from a user-level install (`~/.agents/skills/ab-guide/`), also read `.autobuild/skills/ab-guide/SKILL.md` in the current repository when it exists.
 Its `## Repository Customizations` hold that repository's policy and take precedence.
 

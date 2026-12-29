@@ -20,7 +20,7 @@ pub(crate) const EVENT_TRIGGER_NAMES: &[&str] = &[
     "trg_board_events_messages_v1",
     "trg_board_events_builds_insert_v1",
     "trg_board_events_builds_update_v1",
-    "trg_board_events_briefing_v1",
+    "trg_board_events_briefing_v2",
 ];
 
 /// Index on `board_events(created_at)` (retention).
@@ -128,12 +128,12 @@ BEGIN
         'blocked_reason', NEW.blocked_reason), {ts}
     WHERE OLD.status IS NOT NEW.status;
 END;
-CREATE TRIGGER IF NOT EXISTS trg_board_events_briefing_v1 AFTER UPDATE OF pinned_summary ON channels
-WHEN NEW.id = 'general' AND OLD.pinned_summary IS NOT NEW.pinned_summary
+CREATE TRIGGER IF NOT EXISTS trg_board_events_briefing_v2 AFTER UPDATE OF pinned_summary ON channels
+WHEN (NEW.id = 'general' OR NEW.kind='custom') AND OLD.pinned_summary IS NOT NEW.pinned_summary
 BEGIN
     INSERT INTO board_events (source, build_id, payload_json, created_at)
     VALUES ('briefing', NULL, json_object(
-        'text', NEW.pinned_summary,
+        'channel', NEW.id,'text', NEW.pinned_summary,
         'had_text', json(CASE WHEN OLD.pinned_summary IS NOT NULL AND trim(OLD.pinned_summary) <> '' THEN 'true' ELSE 'false' END)), {ts});
 END;
 "
@@ -142,6 +142,7 @@ END;
 
 /// Drops every event trigger (first statement of `Board::migrate`'s transaction).
 pub(crate) fn drop_event_triggers_tx(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("DROP TRIGGER IF EXISTS trg_board_events_briefing_v1;")?;
     for name in EVENT_TRIGGER_NAMES {
         tx.execute(&format!("DROP TRIGGER IF EXISTS {name}"), [])
             .with_context(|| format!("failed to drop trigger `{name}`"))?;

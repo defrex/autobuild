@@ -31,6 +31,9 @@ pub const MAX_LEASE_TTL_SECONDS: i64 = 365 * 86_400; // 31_536_000
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(skip)]
+    pub roster: Option<roster::ResolvedRoster>,
+    pub intake_responder: Option<String>,
     pub base_branch: String,
     pub director: DirectorConfig,
     pub runtime: RuntimeConfig,
@@ -79,6 +82,8 @@ impl Default for Config {
             },
         );
         Self {
+            roster: None,
+            intake_responder: None,
             base_branch: "main".to_string(),
             director: DirectorConfig::default(),
             runtime: RuntimeConfig::default(),
@@ -544,6 +549,7 @@ fn removed_web_ui_key_notice_in(key: &str, file: &str) -> String {
 }
 
 const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
+    "intake_responder",
     "base_branch",
     "director",
     "runtime",
@@ -727,6 +733,9 @@ fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning
     let mut acc = WarningAcc::new(file);
 
     for (key, value) in sorted_table_entries(root) {
+        if root.contains_key("role_version") && matches!(key, "role_version" | "roles") {
+            continue;
+        }
         if !KNOWN_TOP_LEVEL_KEYS.contains(&key) {
             let msg = match key {
                 "baseBranch" => {
@@ -1412,6 +1421,7 @@ macro_rules! key_rule {
 /// - If a release removes a `Local` key, reclassify it `Inert` (like `ui.web`) so existing local
 ///   files keep loading.
 const CONFIG_KEY_RULES: &[KeyRule] = &[
+    key_rule!(Committed, "intake_responder"),
     key_rule!(Committed, "base_branch"),
     key_rule!(Local, "director", "mode"),
     key_rule!(Local, "director", "runner"),
@@ -2245,12 +2255,56 @@ impl Config {
     /// error the local layer introduces names `.autobuild/local.toml`.
     #[cfg(test)]
     pub(crate) fn from_sources(src: &ConfigSources) -> Result<Self> {
-        Self::from_sources_at(src, Path::new(CONFIG_FILE))
+        Self::legacy_sources(src, Path::new(CONFIG_FILE))
     }
 
     /// [`Config::from_sources`], naming primary read and parse errors by `base_path` and its
     /// validation errors by [`ConfigSources::primary_label`].
     pub(crate) fn from_sources_at(src: &ConfigSources, base_path: &Path) -> Result<Self> {
+        if src
+            .base
+            .as_deref()
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|s| s.parse::<toml::Table>().ok())
+            .is_some_and(|t| t.contains_key("role_version"))
+        {
+            let root = base_path
+                .ancestors()
+                .nth(src.primary_label.split('/').count())
+                .unwrap_or(Path::new("."));
+            let snapshot = roster::resolve_sources(src, root)?;
+            let mut cfg = snapshot.policy;
+            cfg.roles.clear();
+            for (name, r) in snapshot.roster.iter() {
+                use roster::Kind::*;
+                cfg.roles.insert(
+                    name.into(),
+                    RoleConfig {
+                        kind: match r.kind {
+                            Reactive | ProjectLead => Some(RoleKind::Reactive),
+                            Specialist => Some(RoleKind::Specialist),
+                            BuildLead => None,
+                        },
+                        description: r.description.clone(),
+                        skill: r.skill.clone(),
+                        prompt: r.prompt.clone(),
+                        allow: Some(r.allow.clone()),
+                        write_access: Some(r.write_access),
+                        enabled: Some(true),
+                        max_turns_per_hour: r.max_turns_per_hour,
+                        runner: Some(r.launch.runner.clone()),
+                        model: r.launch.model.clone(),
+                        args: Some(r.launch.args.clone()),
+                    },
+                );
+            }
+            cfg.roster = Some(snapshot.roster);
+            return Ok(cfg);
+        }
+        Self::legacy_sources(src, base_path)
+    }
+
+    fn legacy_sources(src: &ConfigSources, base_path: &Path) -> Result<Self> {
         // 1. The base is validated alone, so its errors are attributed to the primary.
         let (base_cfg, mut merged) = match &src.base {
             Some(bytes) => {
@@ -2588,6 +2642,9 @@ impl Config {
     }
 
     pub fn resolve_role(&self, role: &str) -> ResolvedRoleRunner {
+        if let Some(r) = self.roster.as_ref().and_then(|rs| rs.get(role)) {
+            return r.launch.clone();
+        }
         if role == "director" {
             return ResolvedRoleRunner {
                 runner: self.director.runner.clone(),
@@ -3302,6 +3359,8 @@ mod tests {
         state_labels.insert("icebox".to_string(), "autobuild:icebox".to_string());
         state_labels.insert("ready".to_string(), "autobuild:ready".to_string());
         let full = Config {
+            roster: None,
+            intake_responder: None,
             base_branch: "main-v2".to_string(),
             director: DirectorConfig {
                 mode: DirectorMode::Reactive,
@@ -4712,6 +4771,8 @@ health_check_interval_seconds = 60
     /// non-empty, and the value set is valid.
     fn exhaustive_config() -> Config {
         Config {
+            roster: None,
+            intake_responder: Some("director".into()),
             base_branch: "trunk".to_string(),
             director: DirectorConfig {
                 mode: DirectorMode::Interactive,

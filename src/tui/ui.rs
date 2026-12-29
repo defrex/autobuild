@@ -1614,6 +1614,9 @@ fn build_general_pinned_lines(app: &App, show_inner_header: bool, width: usize) 
         )));
         lines.push(Line::from(""));
     }
+    for p in &app.project_leads {
+        lines.push(Line::from(truncate_display_width(&p.to_string(), width)));
+    }
     lines.extend(runner_override_lines(app));
     let mut linked = LinkedLines::from_lines(lines);
     linked.append(markdown::render_briefing_linked(
@@ -4653,7 +4656,14 @@ fn build_feed_header_lines_linked(
             line1,
             build_header_line_2(build, receipt, max_width),
             Line::from(Span::styled(
-                "─".repeat(max_width),
+                if build.project_lead_instance_id == "director" {
+                    "─".repeat(max_width)
+                } else {
+                    truncate_display_width(
+                        &format!("Project Lead @{}", build.project_lead_instance_id),
+                        max_width,
+                    )
+                },
                 Style::default().fg(Color::DarkGray),
             )),
         ],
@@ -5256,6 +5266,7 @@ mod tests {
         verify_status: &str,
     ) -> Build {
         Build {
+            project_lead_instance_id: "director".into(),
             id: format!("bld_{slug}"),
             slug: slug.to_string(),
             ticket_id: None,

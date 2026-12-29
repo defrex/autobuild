@@ -576,7 +576,13 @@ pub fn maybe_escalate_stale_lock(
         diag.started_at,
         diag.pgid
     );
-    let _ = board.post_guarded_dedup(guard, "escalations", &body);
+    let build = board.get_build_by_slug(slug).ok().flatten();
+    let _ = board.post_guarded_dedup(
+        guard,
+        "escalations",
+        &body,
+        build.as_ref().map(|b| b.id.as_str()),
+    );
 }
 
 /// The parent publish tx: landing bookkeeping + the wake post + the `parent_state` CAS, in the
@@ -752,7 +758,7 @@ fn finish_parent_tx(
         "UPDATE build_finalizations SET parent_result = ?2 WHERE build_id = ?1",
         rusqlite::params![build_id, serde_json::to_string(&result)?],
     )?;
-    post_all_tx(tx, &posts, now)?;
+    post_all_tx(tx, &parent.id, &posts, now)?;
     complete_if_settled_tx(tx, build_id, now)?;
     Ok(Some(result))
 }

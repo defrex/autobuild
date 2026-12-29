@@ -567,8 +567,12 @@ impl Board {
     }
 
     pub fn open_and_init(db_path: &Path) -> Result<Self> {
+        Self::open_and_init_with_roster(db_path, false)
+    }
+
+    pub fn open_and_init_with_roster(db_path: &Path, explicit: bool) -> Result<Self> {
         let mut board = Self::open(db_path)?;
-        board.migrate()?;
+        board.migrate_as(explicit)?;
         board.seed_default_channels()?;
         Ok(board)
     }
@@ -588,26 +592,31 @@ impl Board {
     }
 
     pub fn migrate(&mut self) -> Result<()> {
+        self.migrate_as(false)
+    }
+    fn migrate_as(&mut self, explicit: bool) -> Result<()> {
         if Self::schema_is_current(&self.conn)? {
             return Ok(());
         }
         // `PRAGMA foreign_keys` is a no-op inside an active transaction, so toggle it outside
         // `BEGIN IMMEDIATE` and unconditionally restore `ON` before returning.
         self.conn.pragma_update(None, "foreign_keys", "OFF")?;
-        let res = self.migrate_inner();
+        let res = self.migrate_inner(explicit);
         let fk_res = self.conn.pragma_update(None, "foreign_keys", "ON");
         res?;
         fk_res?;
         Ok(())
     }
 
-    fn migrate_inner(&mut self) -> Result<()> {
+    fn migrate_inner(&mut self, explicit: bool) -> Result<()> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         if Self::schema_is_current(&tx)? {
             return Ok(());
         }
-        if !Self::table_columns(&tx, "instances")?.contains("id") {
+        let fresh = Self::table_columns(&tx, "builds")?.is_empty();
+        let converted = Self::table_columns(&tx, "instances")?.contains("id");
+        if !Self::table_columns(&tx, "builds")?.contains("project_lead_instance_id") {
             instances::check_owner(&tx)?;
         }
         // Event triggers reference `builds`, `tickets` and `channels`: drop them first and
@@ -720,7 +729,7 @@ impl Board {
         }
         // Last: the event journal (tables, index, triggers).
         hooks::create_event_log_tx(&tx)?;
-        instances::migrate(&tx)?;
+        instances::migrate(&tx, !converted && (!fresh || !explicit))?;
         tx.commit()?;
         Ok(())
     }
@@ -949,7 +958,10 @@ impl Board {
     }
 
     fn schema_is_current(conn: &Connection) -> Result<bool> {
-        if !Self::table_columns(conn, "actor_cursors")?.contains("actor_instance_id")
+        if !Self::table_columns(conn,"builds")?.contains("project_lead_instance_id")
+          || !Self::table_columns(conn,"messages")?.contains("destination_instance_id")
+          || !conn.prepare("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (name IN ('owner_insert','owner_update') OR (name='guard_builds_INSERT' AND sql LIKE '%ab_project_lead_writer_v2%')) HAVING count(*)=3")?.exists([])?
+          || !Self::table_columns(conn, "actor_cursors")?.contains("actor_instance_id")
             || !conn.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='bind_reconcile_turn'")?.exists([])? {
             return Ok(false);
         }
@@ -1296,6 +1308,8 @@ pub struct Channel {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PostOptions<'a> {
+    pub build_id: Option<&'a str>,
+    pub recipient: Option<&'a str>,
     pub author_turn: Option<&'a str>,
     pub custom_responder: Option<&'a str>,
     pub enabled_custom_reactive_roles: &'a [String],
@@ -1517,6 +1531,7 @@ pub enum MirroredRemoveOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Build {
+    pub project_lead_instance_id: String,
     pub id: String,
     pub slug: String,
     pub ticket_id: Option<String>,
@@ -1729,8 +1744,7 @@ pub fn format_timer_list_line(entry: &TimerEntry) -> String {
 /// `timer:<id>` holder, if any. The cooldown note also marks expired or historical hold timers.
 pub fn timer_kind(timer: &Timer, hold_timer_id: Option<&str>) -> TimerKind {
     if hold_timer_id == Some(timer.id.as_str())
-        || (timer.target == crate::runner_overrides::DIRECTOR_SCOPE
-            && timer.note == failover::DIRECTOR_COOLDOWN_TIMER_NOTE)
+        || (timer.note == failover::DIRECTOR_COOLDOWN_TIMER_NOTE)
     {
         TimerKind::FallbackHold
     } else {

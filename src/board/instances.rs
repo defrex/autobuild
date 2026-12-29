@@ -76,6 +76,12 @@ fn valid_qualifier(s: &str) -> bool {
 }
 
 impl Board {
+    pub fn project_leads(&self) -> Result<Vec<String>> {
+        let mut stmt=self.conn().prepare("SELECT address FROM instances WHERE kind='director' AND is_default AND lifecycle='active' ORDER BY address")?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
     pub fn instance(&self, name: &str) -> Result<Option<Instance>> {
         lookup(self.conn(), name)
     }
@@ -87,6 +93,9 @@ impl Board {
         id: &str,
     ) -> Result<Vec<&'a str>> {
         let mut channels = Vec::new();
+        if config.intake_responder.as_deref() == Some(id) {
+            channels.extend(["general", "intake"]);
+        }
         for (channel, c) in &config.channels {
             if c.enabled
                 && let Some(peer) = c.responder.as_deref()
@@ -150,6 +159,38 @@ impl Board {
     }
 
     pub fn sync_instances(&mut self, config: &crate::config::Config, root: &Path) -> Result<()> {
+        if let Some(roster) = &config.roster {
+            use crate::config::roster::Kind;
+            let tx = self.write_tx()?;
+            let mut enabled = Vec::new();
+            for (name, r) in roster.iter().filter(|(_, r)| r.has_bare_instance()) {
+                let kind = match r.kind {
+                    Kind::ProjectLead => "director",
+                    Kind::Reactive => "reactive",
+                    _ => continue,
+                };
+                let home = r.home.as_ref().unwrap().to_string_lossy();
+                if let Some(i) = lookup(&tx, name)? {
+                    ensure!(
+                        tx.prepare("SELECT 1 FROM instances WHERE id=? AND is_default")?
+                            .exists([&i.id])?
+                            && i.kind == kind
+                            && i.role == name
+                            && i.lifecycle != "retired"
+                            && (i.home.is_empty() || i.home == home),
+                        "cannot rebind instance {name}"
+                    );
+                    tx.execute("UPDATE instances SET home=?2,lifecycle='active' WHERE id=?1 AND is_default AND (home='' OR lifecycle!='active')",params![i.id,home])?;
+                } else {
+                    tx.execute("INSERT INTO instances(id,kind,role,address,home,lifecycle,is_default) VALUES(?1,?2,?1,?1,?3,'active',1)",params![name,kind,home])?;
+                }
+                enabled.push(name);
+            }
+            tx.execute("UPDATE instances SET lifecycle='disabled' WHERE is_default AND lifecycle='active' AND kind IN ('reactive','director') AND role NOT IN (SELECT value FROM json_each(?))",[serde_json::to_string(&enabled)?])?;
+            tx.execute("UPDATE board_routing SET explicit=1,intake=(SELECT id FROM instances WHERE role=?1 AND is_default AND lifecycle='active'),checkout=?2",params![config.intake_responder,root.to_string_lossy()])?;
+            tx.commit()?;
+            return Ok(());
+        }
         let roles = config.enabled_reactive_names();
         let enabled = serde_json::to_string(&roles)?;
         // A single snapshot suffices on the common, already synchronized read path.
@@ -190,6 +231,10 @@ impl Board {
             "UPDATE instances SET home=? WHERE home='' AND kind IN ('director','reactive','chat')",
             [root.to_string_lossy()],
         )?;
+        tx.execute(
+            "UPDATE board_routing SET checkout=?",
+            [root.to_string_lossy()],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -198,6 +243,12 @@ impl Board {
 pub(super) fn register(db: &Connection) -> Result<()> {
     db.create_scalar_function(
         "ab_instance_writer",
+        0,
+        FunctionFlags::SQLITE_INNOCUOUS,
+        |_| Ok(1),
+    )?;
+    db.create_scalar_function(
+        "ab_project_lead_writer_v2",
         0,
         FunctionFlags::SQLITE_INNOCUOUS,
         |_| Ok(1),
@@ -239,7 +290,7 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("turn_runs", "actor", "instance_id"),
 ];
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
+pub(super) fn migrate(db: &Connection, seed: bool) -> Result<()> {
     for (table, col) in BINDINGS.iter().map(|&(t, _, c)| (t, c)).chain([
         ("reconcile_requests", "instance_id"),
         ("builds", "lead_instance_id"),
@@ -260,6 +311,34 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
             "ALTER TABLE messages ADD COLUMN author_turn_id TEXT REFERENCES turn_runs(id);",
         )?;
     }
+    if seed {
+        db.execute_batch(
+            "INSERT INTO instances(id,kind,role,address,home,lifecycle,is_default)
+ SELECT 'director','director','director','director','','active',1
+ WHERE NOT EXISTS(SELECT 1 FROM instance_names WHERE name='director')
+ AND NOT EXISTS(SELECT 1 FROM instances WHERE role='director' AND is_default);",
+        )?;
+    }
+    if !Board::table_columns(db, "builds")?.contains("project_lead_instance_id") {
+        db.execute_batch(
+            "ALTER TABLE builds ADD COLUMN project_lead_instance_id TEXT REFERENCES instances(id);
+        ALTER TABLE messages ADD COLUMN destination_instance_id TEXT REFERENCES instances(id);",
+        )?;
+        let original: Option<String> = db
+            .query_row(
+                "SELECT id FROM instances WHERE kind='director' AND role='director' AND is_default",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        ensure!(
+            (original.is_some() || !db.prepare("SELECT 1 FROM builds")?.exists([])?)
+             && !db.prepare("SELECT 1 FROM instance_names WHERE name='director' AND instance_id IS NOT ?")?.exists([&original])?,
+            "missing original Project Lead binding"
+        );
+        db.execute("UPDATE builds SET project_lead_instance_id=?", [&original])?;
+        db.execute("UPDATE messages SET destination_instance_id=? WHERE channel_id IN ('general','intake','merges','escalations')",[original])?;
+    }
     db.execute_batch(include_str!("backfill.sql"))?;
     for &(table, label, col) in BINDINGS {
         db.execute_batch(&format!("UPDATE {table} SET {col}=(SELECT instance_id FROM instance_names WHERE name={table}.{label}) WHERE {col} IS NULL;
@@ -276,6 +355,8 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
  DROP TABLE old_cursors;")?;
     }
     db.execute_batch("DROP TABLE legacy_labels;")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS board_routing(singleton INTEGER PRIMARY KEY CHECK(singleton=1), intake TEXT REFERENCES instances(id),checkout TEXT NOT NULL, explicit INTEGER NOT NULL);
+    INSERT OR IGNORE INTO board_routing VALUES(1,(SELECT id FROM instances WHERE role='director' AND kind='director' AND is_default),'',NOT EXISTS(SELECT 1 FROM instances WHERE kind='director'));")?;
     db.execute_batch(include_str!("instances.sql"))?;
     let conflict = db
         .prepare(
@@ -313,7 +394,7 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
             "invalid table name"
         );
         for op in ["INSERT", "UPDATE", "DELETE"] {
-            db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_instance_writer(); END;"))?;
+            db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_project_lead_writer_v2(); END;"))?;
         }
     }
     Ok(())

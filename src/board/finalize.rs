@@ -934,7 +934,10 @@ pub(crate) fn record_ticket_failure_tx(
             "system",
             failure.final_warning,
             &[],
-            super::PostOptions::default(),
+            super::PostOptions {
+                build_id: Some(build_id),
+                ..Default::default()
+            },
             now,
         )?;
         return Ok(TicketFailureOutcome::Failed { attempts });
@@ -950,7 +953,12 @@ pub(crate) fn record_ticket_failure_tx(
 }
 
 /// Posts `posts` in the caller's tx (each step's posts commit with its CAS).
-pub(crate) fn post_all_tx(tx: &Transaction<'_>, posts: &[StepPost], now: &str) -> Result<()> {
+pub(crate) fn post_all_tx(
+    tx: &Transaction<'_>,
+    build_id: &str,
+    posts: &[StepPost],
+    now: &str,
+) -> Result<()> {
     for p in posts {
         Board::post_message_with_options_tx(
             tx,
@@ -959,7 +967,10 @@ pub(crate) fn post_all_tx(tx: &Transaction<'_>, posts: &[StepPost], now: &str) -
             &p.author,
             &p.body,
             &p.attachments,
-            p.options,
+            super::PostOptions {
+                build_id: Some(build_id),
+                ..p.options
+            },
             now,
         )?;
     }

@@ -118,6 +118,7 @@ impl Source {
             &primary,
             &[
                 "role_version",
+                "intake_responder",
                 "roles",
                 "channels",
                 "hooks",

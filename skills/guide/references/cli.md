@@ -362,3 +362,7 @@ Run `ab doctor --profile PATH [--json]` anywhere. Success exits 0 and shows cand
 ## Live profile commands
 
 Use global `--profile PATH` with `up [--no-tui]`, `status [--all]`, `msg post`, `msg read`, `inbox` and `restart`. Inspection with `status --checkout` requires a unique binding. Use `status --repo NAME` to select explicitly. A user can repeat `up --handoff-from STATE_DIR` for stopped owners. See the [live recipe](cookbook.md#run-a-board-outside-git).
+
+## Named Project Leads
+
+Use `ab build start <id> --project-lead <address>` for explicit delegation. Check `ab build show <slug>` or the JSON Build field `project_lead_instance_id`. Subtickets inherit the parent assignment unless overridden. Open one session with `ab director --project-lead <address>`. Target a named runner with `ab runner clear <address>`. Inspect held turns before using `ab build reconcile --role <address> --assume-dead --reason "…"`. Select a responder pin with `ab briefing show --channel <channel>` or `ab briefing set --channel <channel> --clear`.

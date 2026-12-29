@@ -28,6 +28,9 @@ impl Supervisor {
         let Some(binding) = board.instance(name)? else {
             return Ok(false);
         };
+        if !Path::new(&binding.home).is_dir() {
+            return Ok(false);
+        }
         let name = binding.role.as_str();
         let Some(role) = self.config.custom_reactive(name).cloned() else {
             return Ok(false);
@@ -92,7 +95,11 @@ impl Supervisor {
             .zip(&summaries)
             .map(|(ch, summary)| ResponderChannelContext {
                 name: ch,
-                description: self.config.channels[ch].description.as_deref(),
+                description: self
+                    .config
+                    .channels
+                    .get(ch)
+                    .and_then(|c| c.description.as_deref()),
                 pinned_summary: summary.as_deref(),
             })
             .collect();
@@ -104,16 +111,10 @@ impl Supervisor {
             let runner_cfg = board
                 .preview_effective_runner(&runner_target, &config_runner)?
                 .runner;
-            let resume_ctx = self.resume_context(&runner_cfg, &self.repo_root);
+            let resume_ctx = self.resume_context(&runner_cfg, Path::new(&binding.home));
             let resume_plan =
                 crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?.ok();
             let dm = DmTurnRead::load(board, &target)?;
-            let cross = board.cross_channel_wake_messages(
-                &claimed,
-                &target,
-                &cross_excluding_dm(&covered, dm.as_ref()),
-            )?;
-
             let mut unread_blocks = Vec::new();
             let mut fresh_delivery = PromptDelivery::new();
             let mut fresh_notices = String::new();
@@ -138,6 +139,23 @@ impl Supervisor {
                     deltas.push(read.delta);
                 }
             }
+            let mut cross = board.cross_channel_wake_messages(
+                &claimed,
+                &target,
+                &cross_excluding_dm(
+                    if self.config.roster.is_some() {
+                        &[]
+                    } else {
+                        &covered
+                    },
+                    dm.as_ref(),
+                ),
+            )?;
+            cross.retain(|m| {
+                !unread_blocks
+                    .iter()
+                    .any(|(_, page)| page.iter().any(|p| p.id == m.id))
+            });
             fresh_delivery.add_cross(cross.iter().map(|m| m.id));
             let dm_fresh_section = dm
                 .as_ref()
@@ -313,7 +331,7 @@ impl Supervisor {
             build_slug: None,
             build_branch: None,
             target_branch: None,
-            workdir: self.repo_root.clone(),
+            workdir: binding.home.clone().into(),
             repo_root: self.repo_root.clone(),
             prompt,
             runner: runner_cfg,

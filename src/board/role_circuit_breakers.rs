@@ -188,8 +188,8 @@ pub(crate) fn admit_role_tx(
     )?;
     tx.execute(
         "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
-        VALUES ('director', 'channel_activity', 'escalations', ?1, 'pending', ?2)",
-        params![message_id, timestamp],
+        SELECT intake,'channel_activity','escalations',?1,'pending',?2 FROM board_routing WHERE intake IS NOT NULL AND intake!=?3",
+        params![message_id,timestamp,role],
     )?;
     Ok(false)
 }

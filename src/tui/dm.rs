@@ -111,7 +111,7 @@ impl App {
     /// Whether `peer` can be DM'd right now (ADR 025 §2): the Director, an enabled reactive
     /// role, or the Lead of a build that is not `merged`/`aborted`.
     fn peer_is_dm_able(&self, peer: &str) -> bool {
-        if peer == "director"
+        if (!self.explicit_roster && peer == "director")
             || self.dm_reactive_roles.iter().any(|(n, _)| n == peer)
             || self.chat_agents.contains_key(peer)
         {
@@ -176,11 +176,13 @@ impl App {
                 harness: None,
             });
         };
-        push(
-            "director".into(),
-            DmGroup::Repo,
-            "Repository-wide Director".into(),
-        );
+        if !self.explicit_roster {
+            push(
+                "director".into(),
+                DmGroup::Repo,
+                "Repository-wide Director".into(),
+            );
+        }
         for (name, desc) in &self.dm_reactive_roles {
             push(name.clone(), DmGroup::Repo, desc.clone());
         }

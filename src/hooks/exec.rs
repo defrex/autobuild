@@ -22,6 +22,7 @@ use super::StopToken;
 pub const STRIPPED_ENV: &[&str] = &[
     "AB_ACTOR",
     "AB_ROLE",
+    "AB_INTERACTIVE_TOKEN",
     "AB_BUILD",
     "AB_BUILD_BRANCH",
     "AB_TARGET_BRANCH",

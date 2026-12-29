@@ -577,6 +577,8 @@ pub struct App {
     /// The open `New chat` DM picker (ADR 025, interface.md §2).
     pub dm_picker: Option<super::dm::DmPicker>,
     /// Enabled reactive custom roles `(name, description)` the user can DM.
+    pub project_leads: Vec<crate::service::ProjectLeadStatus>,
+    pub explicit_roster: bool,
     pub dm_reactive_roles: Vec<(String, String)>,
     /// Chat harnesses the user can start a chat agent on (ADR 027 §2).
     pub dm_harnesses: Vec<super::data::DmHarness>,
@@ -693,6 +695,8 @@ impl App {
             restart_click_holder: None,
             restart_foreground: false,
             dm_picker: None,
+            project_leads: Vec::new(),
+            explicit_roster: false,
             dm_reactive_roles: Vec::new(),
             dm_harnesses: Vec::new(),
             chat_agents: BTreeMap::new(),
@@ -772,6 +776,8 @@ impl App {
         self.loaded_channel_receipt = snap.loaded_channel_receipt;
         self.loaded_channel_reply_state = snap.loaded_channel_reply_state;
         self.channel_config = snap.channel_config;
+        self.project_leads = snap.project_leads;
+        self.explicit_roster = snap.explicit_roster;
         self.dm_reactive_roles = snap.dm_reactive_roles;
         self.dm_harnesses = snap.dm_harnesses;
         self.chat_agents = snap.chat_agents;
@@ -3828,6 +3834,7 @@ mod tests {
     #[test]
     fn visible_build_rows_excludes_aborted_children_from_total_children() {
         let make_build = |id: &str, slug: &str, target: &str, branch: &str, status: &str| Build {
+            project_lead_instance_id: "director".into(),
             id: id.to_string(),
             slug: slug.to_string(),
             ticket_id: None,
@@ -3871,6 +3878,7 @@ mod tests {
 
     fn make_test_build(slug: &str, status: &str) -> Build {
         Build {
+            project_lead_instance_id: "director".into(),
             id: format!("bld_{slug}"),
             slug: slug.to_string(),
             ticket_id: None,
@@ -3931,6 +3939,8 @@ mod tests {
             tickets: Vec::new(),
             channels,
             active_turn_runs: Vec::new(),
+            project_leads: Vec::new(),
+            explicit_roster: false,
             dm_reactive_roles: Vec::new(),
             dm_harnesses: Vec::new(),
             chat_agents: BTreeMap::new(),

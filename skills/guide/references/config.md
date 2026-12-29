@@ -11,7 +11,7 @@ A channel responder may name an existing qualified reactive instance such as `op
 In the primary, an unknown key is a warning, never an error, and many 1.x keys get a targeted migration hint.
 `ab up` reloads the primary and `.autobuild/local.toml` while running; a few settings (such as adapters) apply on the next start.
 
-The standard TOML examples are standalone 2.0 files. The final roster preview is offline only.
+The standard TOML examples are standalone 2.0 files. An explicit roster replaces the implicit roles in that checkout.
 
 ## Top Level
 
@@ -526,9 +526,9 @@ without posting; `"each"` replays the newest 100 occurrences chronologically and
 escalates the exact earlier count dropped. Posts use author `schedule:<name>` and
 wake responders and mentions with reason `schedule`.
 
-## Explicit roster preview
+## Explicit roster
 
-**Offline only.** Do not paste this example into either live config. Init still writes unversioned files and live loaders reject `role_version`.
+Set `role_version = 1` in the primary. Init continues to generate unversioned files. Set `intake_responder` there to a bare reactive role or Project Lead. The default exists only with one bare Project Lead. See [Assign Project Leads](cookbook.md#assign-project-leads).
 
 This subset gives `shop-lead` the Director skill and the checkout as its home. It inherits the runner and clears the default arguments. The Build Lead inherits the arguments and has no bare instance. Omitted specialists stay absent.
 

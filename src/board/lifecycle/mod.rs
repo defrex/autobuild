@@ -841,11 +841,6 @@ impl Board {
                  AND build_id IS NULL AND coalesce(instance_id,actor) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) ORDER BY started_at ASC, rowid ASC",
                 Some(actor),
             ),
-            HoldScope::Director => (
-                "SELECT * FROM turn_runs WHERE ended_at IS NULL AND reconcile_hold IS NOT NULL
-                 AND instance_id = (SELECT instance_id FROM instance_names WHERE name='director') ORDER BY started_at ASC, rowid ASC",
-                None,
-            ),
         };
         let mut stmt = self.conn().prepare(sql)?;
         let rows = match arg {
@@ -929,7 +924,11 @@ impl Board {
                         turn.actor
                     ),
                     &[],
-                    PostOptions::default(),
+                    PostOptions {
+                        build_id: Some(build_id),
+                        suppress_mentions: true,
+                        ..Default::default()
+                    },
                     &now,
                 )?;
             } else {
@@ -993,7 +992,6 @@ pub enum HoldScope<'a> {
     All,
     Build(&'a str),
     Actor(&'a str),
-    Director,
 }
 
 /// The lease slots a turn may own: its coordinator `turn:` lease and/or the build write lease.
@@ -1329,7 +1327,11 @@ fn post_review_notice_tx(tx: &Transaction<'_>, build_id: &str, interval: i64) ->
         "system",
         &review_notice_body(&slug, &channel, used, budget),
         &[],
-        PostOptions::default(),
+        PostOptions {
+            build_id: Some(build_id),
+            suppress_mentions: true,
+            ..Default::default()
+        },
     )?;
     Ok(())
 }
@@ -1885,8 +1887,7 @@ fn apply_coordinator_outcome_tx(
         || summary.resume_failure;
     // ADR 009 applies to a failed or timed-out turn that is not a resume failure (a resume
     // failure first gets one fresh retry; an interrupted turn requeues silently).
-    let director = super::instances::canonical(tx, &plan.turn.actor)?
-        == super::instances::canonical(tx, "director")?;
+    let director=tx.query_row("SELECT EXISTS(SELECT 1 FROM turn_runs t JOIN instances i ON i.id=t.instance_id WHERE t.id=? AND i.kind='director')",[&plan.turn.id],|r|r.get::<_,bool>(0))?;
     let adr009_failure = matches!(outcome, TurnOutcome::Failed | TurnOutcome::TimedOut) && !requeue;
     if requeue {
         summary.wakes_requeued = tx.execute(
@@ -2033,6 +2034,11 @@ fn apply_coordinator_outcome_tx(
                 &[],
                 PostOptions {
                     suppress_mentions: true,
+                    suppress_director_wake: tx.query_row(
+                        "SELECT intake IS ? FROM board_routing",
+                        [&plan.turn.actor],
+                        |r| r.get(0),
+                    )?,
                     director_wake_reason: Some("role_turn_failed"),
                     ..PostOptions::default()
                 },

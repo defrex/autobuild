@@ -458,7 +458,8 @@ impl Reconciler<'_> {
         ) {
             return (String::new(), String::new());
         }
-        if turn.actor.starts_with("lead:") || (turn.build_id.is_none() && turn.actor != "director")
+        if turn.actor.starts_with("lead:")
+            || (turn.build_id.is_none() && turn.director_launch.is_none())
         {
             // Mirrors the completion transaction's resume-failure gate (no escalation).
             if turn.resumed_from_turn_id.is_some() && classified.outcome == TurnOutcome::Failed {
@@ -469,7 +470,7 @@ impl Reconciler<'_> {
                 .unwrap_or_default();
             return (tail, String::new());
         }
-        if turn.actor != "director" {
+        if turn.director_launch.is_none() {
             return (String::new(), String::new());
         }
         let Some(facts) = turn

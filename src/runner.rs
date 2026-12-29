@@ -479,7 +479,8 @@ fn apply_turn_env(cmd: &mut Command, req: &TurnRequest) {
 
 fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) -> Result<()> {
     crate::context::legacy_child(cmd, &req.repo_root, &req.workdir)?;
-    cmd.env("AB_ACTOR", &req.actor)
+    cmd.env_remove("AB_INTERACTIVE_TOKEN")
+        .env("AB_ACTOR", &req.actor)
         .env("AB_ROLE", &req.role)
         .env("AB_TURN_ID", &req.turn_id)
         .env("PATH", prepend_self_to_path());
@@ -530,8 +531,13 @@ fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) -
     Ok(())
 }
 
-fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) -> Result<()> {
-    crate::context::legacy_child(cmd, repo_root, repo_root)?;
+pub(crate) fn interactive_holder(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path, home: &Path) -> Result<()> {
+    crate::context::legacy_child(cmd, repo_root, home)?;
     cmd.env("AB_ACTOR", "director")
         .env("AB_ROLE", "director")
         .env("PATH", prepend_self_to_path())
@@ -1589,12 +1595,42 @@ pub fn launch_interactive_director_with(
     board: &mut Board,
     hooks: &mut InteractiveLaunchHooks<'_>,
 ) -> Result<i32> {
+    launch_project_lead(layout, config, board, None, hooks)
+}
+
+pub fn launch_project_lead(
+    layout: &Layout,
+    config: &Config,
+    board: &mut Board,
+    selected: Option<&str>,
+    hooks: &mut InteractiveLaunchHooks<'_>,
+) -> Result<i32> {
     let repo_root = layout.repo_root();
-    let config_runner = config.resolve_role("director");
-    let skill = skills::load_skill(layout, "director")?;
+    let choices = board.project_leads()?;
+    let instance = selected
+        .or_else(|| {
+            if choices.len() == 1 {
+                Some(choices[0].as_str())
+            } else {
+                None
+            }
+        })
+        .map(|n| board.instance(n))
+        .transpose()?
+        .flatten()
+        .filter(|i| choices.contains(&i.id))
+        .with_context(|| format!("select --project-lead from {}", choices.join(", ")))?;
+    let name = instance.id.as_str();
+    let config_runner = config.resolve_role(&instance.role);
+    let skill = if config.roster.is_some() {
+        skills::load_custom_skill(layout, &instance.role, &config.roles[&instance.role])?
+    } else {
+        skills::load_skill(layout, "director")?
+    };
     let setup_section = format_setup_section(layout);
-    let builds = board.list_builds(false)?;
-    let pending_wakes = board.list_pending_wakes(Some("director"))?;
+    let mut builds = board.list_builds(false)?;
+    builds.retain(|b| b.project_lead_instance_id == name);
+    let pending_wakes = board.list_pending_wakes(Some(name))?;
 
     let mut summary_lines = Vec::new();
     for b in &builds {
@@ -1615,18 +1651,32 @@ pub fn launch_interactive_director_with(
         .unwrap_or_else(|_| crate::timezone::DisplayTimezone::unset());
     let tz_bullet = format_display_timezone_bullet(&display_tz, chrono::Utc::now());
     let initial_prompt = format!(
-        "{skill}\n\n---\n\n{setup_section}\n\n## Live Session Context\n- Repository: `{}`\n- Base branch: `{}`\n{tz_bullet}\n- Active builds:\n{builds_block}\n- Pending wakes for director: {}{forge_section}\n\nGreet the user concisely, summarize any pending `#merges` or `#escalations` (check `ab inbox`), and ask what they want to direct next.",
+        "{skill}\n\n---\n\n{setup_section}\n\n## Live Session Context\n- Repository: `{}`\n- Base branch: `{}`\n{tz_bullet}\n- Active builds:\n{builds_block}\n- Pending wakes for {name}: {}{forge_section}\n\nGreet the user concisely, summarize any pending `#merges` or `#escalations` (check `ab inbox`), and ask what they want to direct next.",
         repo_root.display(),
         config.base_branch,
         pending_wakes.len()
     );
 
-    let _ = board.acquire_lease("director:interactive", "user-session", 86400);
+    let key = format!("{name}:interactive");
+    let token = uuid::Uuid::new_v4().to_string();
+    let holder = interactive_holder(&token);
+    anyhow::ensure!(
+        board.acquire_lease(&key, &holder, 90)?,
+        "Project Lead {name} is busy or held"
+    );
 
     let launch = |eff: &EffectiveRunner| -> Result<SpawnedChild> {
         let mut cmd = interactive_director_command(&eff.runner, &initial_prompt)?;
-        cmd.current_dir(repo_root);
-        apply_interactive_director_env(&mut cmd, repo_root)?;
+        let home = if instance.home.is_empty() {
+            repo_root
+        } else {
+            Path::new(&instance.home)
+        };
+        cmd.current_dir(home);
+        apply_interactive_director_env(&mut cmd, repo_root, home)?;
+        cmd.env("AB_ACTOR", &instance.address)
+            .env("AB_ROLE", &instance.role)
+            .env("AB_INTERACTIVE_TOKEN", &token);
         if let Some(path) = &hooks.path_override {
             cmd.env("PATH", path);
         }
@@ -1645,27 +1695,40 @@ pub fn launch_interactive_director_with(
     // Both error paths below have already rolled back the activation and killed/reaped any
     // spawned child by the time the helper returns; only then is the lease released.
     let captured = if hooks.fail_commit {
-        board.capture_interactive_director_launch_with_commit(&config_runner, launch, |tx| {
+        board.capture_project_launch(name, &config_runner, launch, |tx| {
             drop(tx);
             bail!("injected commit fault")
         })
     } else {
-        board.capture_interactive_director_launch_with(&config_runner, launch)
+        board.capture_project_launch(name, &config_runner, launch, |tx| Ok(tx.commit()?))
     };
     let guard = match captured {
         Ok((_effective, _activated, guard)) => guard,
         Err(err) => {
-            let _ = board.release_lease("director:interactive", Some("user-session"));
+            let _ = board.release_lease(&key, Some(&holder));
             return Err(err.context("failed to launch interactive director"));
         }
     };
 
-    let status = guard
-        .disarm()
-        .wait()
-        .context("failed to wait for interactive director");
-    let _ = board.release_lease("director:interactive", Some("user-session"));
-    Ok(status?.code().unwrap_or(0))
+    let status = (|| -> Result<i32> {
+        let mut guard = guard;
+        let mut renewed = std::time::Instant::now();
+        loop {
+            if let Some(status) = guard.0.as_mut().unwrap().try_wait()? {
+                guard.disarm().wait()?;
+                return Ok(status.code().unwrap_or(0));
+            }
+            if renewed.elapsed().as_secs() >= 20 {
+                let now = chrono::Utc::now();
+                let changed=board.conn().execute("UPDATE leases SET expires_at=? WHERE resource=? AND holder=? AND expires_at>? AND EXISTS(SELECT 1 FROM instances WHERE id=? AND lifecycle='active')",rusqlite::params![(now+chrono::Duration::seconds(90)).to_rfc3339(),key,holder,now.to_rfc3339(),name])?;
+                anyhow::ensure!(changed == 1, "lost interactive lease");
+                renewed = std::time::Instant::now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    })();
+    board.release_lease(&key, Some(&holder))?;
+    status
 }
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
@@ -2035,7 +2098,36 @@ pub fn compose_lead_prompt_with(
     forge: Option<&crate::forge::PromptForgeContext>,
     pending_timers: &[Timer],
 ) -> Result<String> {
-    let skill = skills::load_skill(layout, "lead")?;
+    compose_assigned_lead_prompt(
+        layout,
+        build,
+        channel_id,
+        pinned_summary,
+        unread_messages,
+        cross_channel_messages,
+        jobs,
+        forge,
+        pending_timers,
+        None,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_assigned_lead_prompt(
+    layout: &Layout,
+    build: &Build,
+    channel_id: &str,
+    pinned_summary: Option<&str>,
+    unread_messages: &[Message],
+    cross_channel_messages: &[Message],
+    jobs: &[SpecialistJob],
+    forge: Option<&crate::forge::PromptForgeContext>,
+    pending_timers: &[Timer],
+    role: Option<&crate::config::RoleConfig>,
+) -> Result<String> {
+    let skill = match role {
+        Some(r) => skills::load_custom_skill(layout, "lead", r)?,
+        None => skills::load_skill(layout, "lead")?,
+    };
     let setup_section = format_setup_section(layout);
     let forge_section = forge
         .map(|f| f.render_build_section(build))
@@ -2113,6 +2205,7 @@ pub fn compose_lead_prompt_with(
 - Build slug: `{slug}` (id: `{id}`)
 - Ticket: `{ticket}`
 - Channel: `#{ch}`
+- Project Lead: `{project_lead}`
 - Target branch: `{target}` | Build branch: `{branch}`
 - Worktree: `{worktree}`
 - Status: `{status}` | Stage: `{stage}`
@@ -2133,6 +2226,7 @@ pub fn compose_lead_prompt_with(
 
 Take the appropriate next action(s) using `ab` CLI commands (`ab build update`, `ab spawn`, `ab msg post`, `ab msg pin-summary`, `ab timer set`, `ab timer cancel`), then exit cleanly. {TICKET_LINK_REMINDER}
 "#,
+        project_lead = build.project_lead_instance_id,
         slug = build.slug,
         id = build.id,
         ticket = build.ticket_id.as_deref().unwrap_or("none"),
@@ -2180,7 +2274,7 @@ pub fn compose_specialist_prompt_config(
     recent_messages: &[Message],
     config: &crate::config::Config,
 ) -> Result<String> {
-    let skill = if skills::is_valid_specialist(&job.role) {
+    let skill = if config.roster.is_none() && skills::is_valid_specialist(&job.role) {
         skills::load_skill(layout, &job.role)?
     } else {
         let role = config
@@ -2225,6 +2319,7 @@ pub fn compose_specialist_prompt_config(
 ## Build Context
 - Build slug: `{slug}`
 - Channel: `#{ch}` (post your report with `ab msg post {ch}{thread_hint} "..."`)
+- Project Lead: `{project_lead}`
 - Target branch: `{target}` | Build branch: `{branch}`
 - Worktree: `{worktree}`
 - Verify status: `{vstatus}` (receipt: `{vrec}`)
@@ -2238,6 +2333,7 @@ pub fn compose_specialist_prompt_config(
 ## Your Assignment (from Build Lead)
 {assignment}
 "#,
+        project_lead = build.project_lead_instance_id,
         slug = build.slug,
         target = build.target_branch,
         branch = build.branch,
@@ -2449,8 +2545,39 @@ pub fn compose_reactive_director_prompt_with(
     pending_timers: &[Timer],
     display_timezone: Option<&str>,
 ) -> Result<String> {
+    compose_project_prompt(
+        layout,
+        builds,
+        ready_tickets,
+        current_briefing,
+        unread_blocks,
+        cross_channel_messages,
+        health_check,
+        forge,
+        pending_timers,
+        display_timezone,
+        None,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_project_prompt(
+    layout: &Layout,
+    builds: &[Build],
+    ready_tickets: &[Ticket],
+    current_briefing: Option<&str>,
+    unread_blocks: &[(String, Vec<Message>)],
+    cross_channel_messages: &[Message],
+    health_check: Option<&str>,
+    forge: Option<&crate::forge::PromptForgeContext>,
+    pending_timers: &[Timer],
+    display_timezone: Option<&str>,
+    custom: Option<(&str, &crate::config::RoleConfig)>,
+) -> Result<String> {
     let repo_root = layout.repo_root();
-    let skill = skills::load_skill(layout, "director")?;
+    let skill = match custom {
+        Some((name, role)) => skills::load_custom_skill(layout, name, role)?,
+        None => skills::load_skill(layout, "director")?,
+    };
     let setup_section = format_setup_section(layout);
     let display_timezone_section = display_timezone
         .map(str::trim)
@@ -3296,6 +3423,7 @@ mod tests {
 
     fn sample_build() -> Build {
         Build {
+            project_lead_instance_id: "director".into(),
             id: "bld_test123".into(),
             slug: "demo".into(),
             ticket_id: Some("T-5".into()),
@@ -4625,7 +4753,7 @@ echo "OK:${{#p_arg}}"
             .env("AB_BUILD", "child-1")
             .env("AB_BUILD_BRANCH", "ab/child-1")
             .env("AB_TARGET_BRANCH", "ab/parent");
-        apply_interactive_director_env(&mut interactive_cmd, &repo_root).unwrap();
+        apply_interactive_director_env(&mut interactive_cmd, &repo_root, &repo_root).unwrap();
 
         let int_envs: BTreeMap<&OsStr, Option<&OsStr>> = interactive_cmd.get_envs().collect();
         assert_eq!(

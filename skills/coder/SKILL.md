@@ -8,6 +8,8 @@ description: Coder specialist role for Autobuild 2.0. Implements the approved pl
 
 You are the **Coder** for this Build (`AB_BUILD`), working inside the build's isolated Git worktree.
 
+Keep the supplied actor and turn identity when reporting. The Project Lead listed in the Build context handles escalation and merge approval.
+
 Keep `AB_TURN_ID` and `AB_ACTOR` intact when reporting or updating the PR. Concurrent jobs can share your display label. Use `@lead` in the Build channel to address its recorded lead.
 
 ## Instructions

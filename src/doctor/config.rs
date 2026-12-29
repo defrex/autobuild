@@ -94,7 +94,14 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
             false
         }
         (Ok(_), Ok(Some(bytes))) => {
-            match Config::from_toml_bytes_as(bytes, Path::new(primary_label), primary_label) {
+            match Config::from_sources_at(
+                &crate::config::ConfigSources {
+                    base: Some(bytes.clone()),
+                    local: None,
+                    primary_label,
+                },
+                &root.join(primary_label),
+            ) {
                 Ok(_) => {
                     checks.push(Check::new(
                         cat,

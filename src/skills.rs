@@ -1176,7 +1176,9 @@ pub fn load_custom_skill(
     role: &crate::config::RoleConfig,
 ) -> Result<String> {
     let mut parts = Vec::new();
-    if let Some(path) = custom_skill_path(layout, name, role)?
+    if let Some(skill) = role.skill.as_deref().filter(|s| ALL_ROLES.contains(s)) {
+        parts.push(load_skill(layout, skill)?);
+    } else if let Some(path) = custom_skill_path(layout, name, role)?
         && let Ok(canonical) = path.canonicalize()
     {
         if !canonical.starts_with(layout.repo_root().canonicalize()?) {

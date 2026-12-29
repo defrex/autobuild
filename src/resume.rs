@@ -87,10 +87,7 @@ pub struct ChannelRead {
 /// Reads `channel` after `since` (oldest first, [`PROMPT_READ_LIMIT`] rows) for `actor`.
 pub fn read_channel(board: &Board, actor: &str, channel: &str, since: i64) -> Result<ChannelRead> {
     let identity = crate::board::instances::canonical(board.conn(), actor)?;
-    let raw = board.read_messages(Some(channel), None, Some(since), PROMPT_READ_LIMIT)?;
-    let more_unread = board
-        .count_messages_since(channel, since)?
-        .saturating_sub(raw.len());
+    let (raw, more_unread) = board.delivery_page(&identity, channel, since, PROMPT_READ_LIMIT)?;
     let through = raw.last().map(|m| m.id).unwrap_or(since);
     Ok(ChannelRead {
         delta: ChannelDelta {

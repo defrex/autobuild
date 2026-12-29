@@ -1,7 +1,3 @@
-INSERT INTO instances(id,kind,role,address,home,lifecycle,is_default)
- SELECT 'director','director','director','director','','active',1
- WHERE NOT EXISTS(SELECT 1 FROM instance_names WHERE name='director')
- AND NOT EXISTS(SELECT 1 FROM instances WHERE role='director' AND is_default);
 INSERT INTO instances(id,kind,role,address,home,lifecycle,build_id)
  SELECT 'lead:'||slug,'lead','lead','lead:'||slug,worktree_path,
  CASE WHEN status IN ('merged','aborted') THEN 'retired' ELSE 'active' END,id

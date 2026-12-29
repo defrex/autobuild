@@ -2090,9 +2090,23 @@ fn run_repo_command(
             }
         }
 
-        Commands::Director => {
+        Commands::Director { project_lead } => {
+            anyhow::ensure!(
+                svc.actor == "user",
+                "permission denied: interactive session requires user"
+            );
             let mut board = svc.open_board()?;
-            let code = launch_interactive_director(&svc.layout, &svc.config, &mut board)?;
+            let code = if let Some(name) = project_lead {
+                autobuild::runner::launch_project_lead(
+                    &svc.layout,
+                    &svc.config,
+                    &mut board,
+                    Some(&name),
+                    &mut Default::default(),
+                )?
+            } else {
+                launch_interactive_director(&svc.layout, &svc.config, &mut board)?
+            };
             if code != 0 {
                 std::process::exit(code);
             }
@@ -2358,6 +2372,9 @@ fn run_repo_command(
                     "Autobuild 2.0 | repo={} | base={} | director={}",
                     res.repo_root, res.base_branch, res.director_mode
                 );
+                for p in &res.project_leads {
+                    println!("  Project Lead {p} · {}", p.home);
+                }
                 for line in format_restart_status_lines(
                     res.supervisor_runtime.as_ref(),
                     res.restart_request.as_ref(),
@@ -2670,6 +2687,7 @@ fn run_repo_command(
 
         Commands::Build { cmd } => match cmd {
             BuildCmd::Start {
+                project_lead,
                 ticket_id,
                 slug,
                 target,
@@ -2680,7 +2698,10 @@ fn run_repo_command(
                     &ticket_id,
                     slug.as_deref(),
                     target.as_deref(),
-                    &BuildStartOptions { ignore_blockers },
+                    &BuildStartOptions {
+                        ignore_blockers,
+                        project_lead,
+                    },
                 )?;
                 for w in &started.warnings {
                     eprintln!("warning: {w}");
@@ -2704,6 +2725,7 @@ fn run_repo_command(
                     println!("(no builds)");
                 } else {
                     for b in &list {
+                        print!("[{}] ", b.project_lead_instance_id);
                         println!(
                             "{} [{} | {} | verify:{} | turns:{}/{}] {}",
                             b.slug,
@@ -2724,6 +2746,7 @@ fn run_repo_command(
                 } else {
                     let b = &detail.build;
                     println!("Build `{}` ({})", b.slug, b.id);
+                    println!("  Project Lead: {}", b.project_lead_instance_id);
                     println!(
                         "  ticket: {:?} | target: {} | branch: {}",
                         b.ticket_id, b.target_branch, b.branch
@@ -3003,43 +3026,46 @@ fn run_repo_command(
             }
         },
 
-        Commands::Briefing { cmd } => match cmd {
-            BriefingCmd::Show => {
-                let res = svc.briefing_show()?;
-                if cli_json {
-                    print_json(&res)?;
-                } else if let Some(text) = &res.briefing {
-                    println!("{text}");
-                } else {
-                    println!("(no briefing set)");
+        Commands::Briefing { cmd, channel } => {
+            let svc = svc.with_briefing_channel(&channel);
+            match cmd {
+                BriefingCmd::Show => {
+                    let res = svc.briefing_show()?;
+                    if cli_json {
+                        print_json(&res)?;
+                    } else if let Some(text) = &res.briefing {
+                        println!("{text}");
+                    } else {
+                        println!("(no briefing set)");
+                    }
+                }
+                BriefingCmd::Set {
+                    text,
+                    file,
+                    stdin,
+                    clear,
+                } => {
+                    let res = if clear {
+                        svc.briefing_set(None)?
+                    } else if let Some(path) = file {
+                        svc.briefing_set_from_file(&path)?
+                    } else if stdin {
+                        svc.briefing_set_from_reader(std::io::stdin().lock())?
+                    } else if let Some(inline) = text {
+                        svc.briefing_set(Some(&inline))?
+                    } else {
+                        bail!("one of <text>, --file, --stdin, or --clear is required");
+                    };
+                    if cli_json {
+                        print_json(&res)?;
+                    } else if res.briefing.is_some() {
+                        println!("Updated Director Briefing.");
+                    } else {
+                        println!("Cleared Director Briefing.");
+                    }
                 }
             }
-            BriefingCmd::Set {
-                text,
-                file,
-                stdin,
-                clear,
-            } => {
-                let res = if clear {
-                    svc.briefing_set(None)?
-                } else if let Some(path) = file {
-                    svc.briefing_set_from_file(&path)?
-                } else if stdin {
-                    svc.briefing_set_from_reader(std::io::stdin().lock())?
-                } else if let Some(inline) = text {
-                    svc.briefing_set(Some(&inline))?
-                } else {
-                    bail!("one of <text>, --file, --stdin, or --clear is required");
-                };
-                if cli_json {
-                    print_json(&res)?;
-                } else if res.briefing.is_some() {
-                    println!("Updated Director Briefing.");
-                } else {
-                    println!("Cleared Director Briefing.");
-                }
-            }
-        },
+        }
 
         Commands::Spawn {
             role,
@@ -3795,7 +3821,7 @@ mod tests {
             "branch": "ab/feat", "worktree_path": "/tmp/feat", "status": status,
             "stage": status, "summary": summary, "head_sha": null, "verify_receipt_id": null,
             "verify_sha": null, "verify_status": "passed", "blocked_reason": null,
-            "turns_used": 1, "turns_budget": 25, "merge_approved_by": null,
+            "turns_used": 1, "project_lead_instance_id":"director","turns_budget": 25, "merge_approved_by": null,
             "merge_approved_sha": null, "merge_approved_at": null,
             "pr_url": null, "pr_number": pr.map(|p| p.0), "pr_state": pr.map(|p| p.1),
             "pr_head_sha": null, "created_at": "t", "updated_at": "t",

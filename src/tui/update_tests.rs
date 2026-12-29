@@ -35,6 +35,7 @@ fn ticket(id: &str, title: &str, status: &str) -> Ticket {
 
 fn build(slug: &str, status: &str, ticket_id: Option<&str>) -> Build {
     Build {
+        project_lead_instance_id: "director".into(),
         id: format!("bld_{slug}"),
         slug: slug.to_string(),
         ticket_id: ticket_id.map(str::to_string),

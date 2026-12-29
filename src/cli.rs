@@ -183,7 +183,10 @@ pub enum Commands {
     },
 
     /// Launch an interactive native CLI session in the Director role
-    Director,
+    Director {
+        #[arg(long)]
+        project_lead: Option<String>,
+    },
 
     /// Inspect configured custom roles
     Role {
@@ -278,6 +281,8 @@ pub enum Commands {
 
     /// Show or update the Director Briefing (`#general` pinned summary)
     Briefing {
+        #[arg(long, global = true, default_value = "general")]
+        channel: String,
         #[command(subcommand)]
         cmd: BriefingCmd,
     },
@@ -615,6 +620,8 @@ pub enum TicketCmd {
 pub enum BuildCmd {
     /// Start a build for a ticket (provisions Git worktree, branch, channel, and wakes Build Lead)
     Start {
+        #[arg(long)]
+        project_lead: Option<String>,
         ticket_id: String,
         #[arg(long)]
         slug: Option<String>,
@@ -1407,6 +1414,7 @@ mod tests {
             assert!(matches!(
                 cli.command,
                 Commands::Briefing {
+                    channel: _,
                     cmd: BriefingCmd::Show
                 }
             ));
@@ -1418,6 +1426,7 @@ mod tests {
             .command
         {
             Commands::Briefing {
+                channel: _,
                 cmd:
                     BriefingCmd::Set {
                         text,
@@ -1439,6 +1448,7 @@ mod tests {
             .command
         {
             Commands::Briefing {
+                channel: _,
                 cmd: BriefingCmd::Set { text, .. },
             } => assert_eq!(text.as_deref(), Some("- merged foo")),
             other => panic!("unexpected: {other:?}"),
@@ -1450,6 +1460,7 @@ mod tests {
             .command
         {
             Commands::Briefing {
+                channel: _,
                 cmd:
                     BriefingCmd::Set {
                         text,
@@ -1471,6 +1482,7 @@ mod tests {
             .command
         {
             Commands::Briefing {
+                channel: _,
                 cmd: BriefingCmd::Set { stdin, .. },
             } => assert!(stdin),
             other => panic!("unexpected: {other:?}"),
@@ -1481,6 +1493,7 @@ mod tests {
             .command
         {
             Commands::Briefing {
+                channel: _,
                 cmd: BriefingCmd::Set { clear, .. },
             } => assert!(clear),
             other => panic!("unexpected: {other:?}"),

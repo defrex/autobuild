@@ -2,6 +2,10 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Assigned Project Leads in a checkout
+
+Use `ab build start <id> --project-lead <address>` and inspect the assignment with `ab build show <slug>`. JSON exposes `project_lead_instance_id`. Use `ab director --project-lead <address>`, `ab build reconcile --role <address>`, and `ab runner clear <address>` to operate on one Project Lead. Briefing show and set accept `--channel` and default to general. Named responder channels keep independent pins.
+
 ## Multi-directory presentation
 
 The initial live profile interface is headless. Use global `--profile PATH` with `up`, `status [--all]`, `msg post`, `msg read`, `inbox` or `restart`. Explicit `doctor --profile PATH` always previews offline. Profile status reports Board ID, state, selected repo names, activity, hooks and restart state even with zero repos. `status --checkout` inspects a bound or sole checkout. `status --repo NAME` selects one explicitly. Report its name, main root, HEAD (null on an unborn branch) and configured base. Refuse ambiguous or contradictory selection. Profile UI, Build, ticket, spawn, verify and merge operations remain unavailable until their targets and authority are supported.

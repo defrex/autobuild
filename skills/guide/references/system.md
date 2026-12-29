@@ -9,7 +9,7 @@ Everything else is judgment written down in skills.
 
 ## Roles and Authority
 
-These handles apply to live setups. See the [explicit roster preview](config.md#explicit-roster-preview) for the offline example with a named Project Lead.
+These handles describe unversioned checkouts. In an [explicit roster](config.md#explicit-roster), a Build records its Project Lead separately from its Build Lead. A peer or intake agent cannot acquire budget or merge authority by mentioning the owner or setting a Build slug.
 
 | Role | Handle | Scope and duty |
 |---|---|---|

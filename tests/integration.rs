@@ -6022,6 +6022,7 @@ fn build_start_warns_on_icebox_and_blocked_tickets_and_status_excludes_icebox() 
             Some("parked-blocked"),
             None,
             &BuildStartOptions {
+                project_lead: None,
                 ignore_blockers: true,
             },
         )

@@ -109,7 +109,13 @@ pub fn build_health_check_snapshot(
         anyhow::bail!("injected health snapshot failure");
     }
     let scope = TicketSourceScope::from_source(&config.tickets.source);
-    let non_terminal = board.list_builds(false)?;
+    let owner = claimed
+        .first()
+        .filter(|w| !w.target.is_empty())
+        .map_or("director", |w| w.target.as_str());
+    let intake = config.roster.is_none() || config.intake_responder.as_deref() == Some(owner);
+    let mut non_terminal = board.list_builds(false)?;
+    non_terminal.retain(|b| b.project_lead_instance_id == owner);
     let mut builds = Vec::with_capacity(non_terminal.len());
     for b in &non_terminal {
         builds.push(BuildHealth {
@@ -124,13 +130,21 @@ pub fn build_health_check_snapshot(
     Ok(HealthCheckSnapshot {
         capacity_used: non_terminal.len(),
         capacity_total: config.runtime.max_concurrent_turns,
-        queue: board.list_promotable_ready_tickets(scope)?,
+        queue: if intake {
+            board.list_promotable_ready_tickets(scope)?
+        } else {
+            vec![]
+        },
         builds,
         only_trigger: claimed.iter().all(|w| w.reason == HEALTH_CHECK_REASON),
-        restart: RestartLine::from_board(board),
         upgrades: crate::runner::format_mechanical_upgrades(
             &board.list_open_mechanical_upgrade_prs()?,
         ),
+        restart: if config.roster.is_none() || config.actor_has_capability(owner, "restart") {
+            RestartLine::from_board(board)
+        } else {
+            None
+        },
     })
 }
 

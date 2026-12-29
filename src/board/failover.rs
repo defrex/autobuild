@@ -18,8 +18,7 @@ use super::overrides::{
 use super::{Board, PostOptions, RunnerOverride, TurnUsage};
 use crate::config::{DirectorFallbackConfig, MAX_LEASE_TTL_SECONDS, ResolvedRoleRunner};
 use crate::runner_overrides::{
-    DIRECTOR_FALLBACK_HOLD_LEASE, DIRECTOR_SCOPE, EffectiveRunner, RunnerSource, SYSTEM_SET_BY,
-    describe_runner, format_duration_short,
+    EffectiveRunner, RunnerSource, SYSTEM_SET_BY, describe_runner, format_duration_short,
 };
 use crate::stream::fenced_block;
 
@@ -308,6 +307,9 @@ impl Board {
         if matches!(status.as_deref(), Some("merged" | "aborted")) {
             return Ok(LeadFailureOutcome::BuildFinished);
         }
+        let build_id: Option<String> = tx
+            .query_row("SELECT id FROM builds WHERE slug=?", [slug], |r| r.get(0))
+            .optional()?;
         let msg = Self::insert_message_tx(
             tx,
             "escalations",
@@ -317,6 +319,7 @@ impl Board {
             &[],
             PostOptions {
                 suppress_mentions: true,
+                build_id: build_id.as_deref(),
                 director_wake_reason: Some("lead_turn_failed"),
                 ..PostOptions::default()
             },
@@ -360,10 +363,16 @@ impl Board {
             &f.launch.runner.args,
         );
 
+        let id: String = tx.query_row(
+            "SELECT instance_id FROM turn_runs WHERE id=?",
+            [turn_id],
+            |r| r.get(0),
+        )?;
+        let scope = id.as_str();
         // 2. Serialization: a human/Director set/clear of `director` during the turn wins.
-        let rev = Self::runner_override_rev_tx(tx, DIRECTOR_SCOPE)?;
+        let rev = Self::runner_override_rev_tx(tx, scope)?;
         if rev != f.launch.scope_rev {
-            let current = Self::get_runner_override_tx(tx, DIRECTOR_SCOPE)?;
+            let current = Self::get_runner_override_tx(tx, scope)?;
             let now_sel = match &current {
                 Some(o) => format!(
                     "now {} set by `{}`",
@@ -388,7 +397,7 @@ impl Board {
         {
             // 3. FailedOver: write the fallback as a PENDING system override whose TTL starts at
             //    the first fallback launch.
-            let replaced = Self::get_runner_override_tx(tx, DIRECTOR_SCOPE)?;
+            let replaced = Self::get_runner_override_tx(tx, scope)?;
             let ttl = i64::try_from(f.cooldown_seconds).context("cooldown out of range")?;
             let args_json = if fb.args.is_empty() {
                 None
@@ -400,7 +409,7 @@ impl Board {
                 "INSERT INTO runner_overrides
                      (scope, runner, model, args_json, expires_at, set_by, reason, created_at,
                       source_turn_id, activated_at, pending_ttl_seconds)
-                 VALUES ('director', ?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, NULL, ?8)
+                 VALUES (?9, ?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, NULL, ?8)
                  ON CONFLICT(scope) DO UPDATE SET
                      runner = excluded.runner, model = excluded.model,
                      args_json = excluded.args_json, expires_at = NULL,
@@ -415,10 +424,11 @@ impl Board {
                     reason,
                     now,
                     turn_id,
-                    ttl
+                    ttl,
+                    scope
                 ],
             )?;
-            Self::bump_runner_override_rev_tx(tx, DIRECTOR_SCOPE)?;
+            Self::bump_runner_override_rev_tx(tx, scope)?;
             Self::requeue_running_wakes_tx(tx, f.wake_ids)?;
             Self::release_lease_tx(tx, f.lease_key, Some(f.lease_holder))?;
             let mut body = format!(
@@ -461,7 +471,7 @@ impl Board {
         let retry_at = rfc3339_plus_seconds(now_dt, ttl)?;
         let timer_id = Self::set_timer_tx(
             tx,
-            DIRECTOR_SCOPE,
+            scope,
             "general",
             DIRECTOR_COOLDOWN_TIMER_NOTE,
             &retry_at,
@@ -469,7 +479,7 @@ impl Board {
         )?;
         Self::put_lease_tx(
             tx,
-            DIRECTOR_FALLBACK_HOLD_LEASE,
+            &format!("{scope}:fallback-hold"),
             &format!("timer:{timer_id}"),
             &retry_at,
             &now,
@@ -485,14 +495,15 @@ impl Board {
             // with. If expiry already pruned it, it is not recreated.
             tx.execute(
                 "UPDATE runner_overrides SET expires_at = ?1
-                  WHERE scope = 'director' AND set_by = 'system' AND activated_at IS NOT NULL
+                  WHERE scope = ?5 AND set_by = 'system' AND activated_at IS NOT NULL
                     AND source_turn_id IS ?2
                     AND COALESCE((SELECT value FROM counters WHERE name = ?3), 0) = ?4",
                 params![
                     retry_at,
                     sel.source_turn_id,
-                    runner_override_rev_counter(DIRECTOR_SCOPE),
-                    f.launch.scope_rev
+                    runner_override_rev_counter(scope),
+                    f.launch.scope_rev,
+                    scope
                 ],
             )?;
         }
@@ -527,7 +538,7 @@ impl Board {
             body.push_str(&format!("\n\n{}", fenced_block(f.snippet)));
         }
         body.push_str(&format!(
-            "\n\nNo automatic retry until {retry_at} (cooldown timer `{timer_id}`). Run `ab runner override director --runner <runner>` or `ab runner clear director` to recover early."
+            "\n\nNo automatic retry until {retry_at} (cooldown timer `{timer_id}`). Run `ab runner override {scope} --runner <runner>` or `ab runner clear {scope}` to recover early."
         ));
         Self::insert_message_tx(
             tx,
@@ -536,7 +547,10 @@ impl Board {
             "system",
             &body,
             &[],
-            override_notice_options(),
+            PostOptions {
+                recipient: Some(scope),
+                ..override_notice_options()
+            },
         )?;
         Self::record_event_tx(
             tx,

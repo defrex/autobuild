@@ -1089,7 +1089,7 @@ impl Run<'_, '_> {
             if !cas_step_tx(tx, &build_id, FinalizeStep::Notices, &j.notices_state, next)? {
                 return Ok(false);
             }
-            post_all_tx(tx, &posts, now)?;
+            post_all_tx(tx, &build_id, &posts, now)?;
             complete_if_settled_tx(tx, &build_id, now)?;
             Ok(true)
         })?;
