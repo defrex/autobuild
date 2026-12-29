@@ -200,7 +200,7 @@ fn validate(
               OR EXISTS(SELECT 1 FROM leases WHERE resource LIKE 'worktree-write:%'
                  OR resource LIKE 'merge:%' OR resource LIKE 'turn:%'
                  OR holder LIKE 'orphan-hold:%'
-                 OR resource='director:interactive')",
+                 OR resource LIKE '%:interactive')",
             [], |r| r.get(0),
         )?;
         ensure!(

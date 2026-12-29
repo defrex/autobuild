@@ -178,6 +178,33 @@ fn fingerprint(paths: &[PathBuf]) -> Vec<u8> {
 pub fn managed() -> bool {
     MANAGED.iter().any(|key| env::var_os(key).is_some())
 }
+fn checkout_role() -> bool {
+    env::var_os("AB_ROLE").is_some()
+        && env::var_os("AB_BUILD").is_none()
+        && env::var_os("AB_HOOK").is_none()
+}
+
+fn checkout_role_home(root: &Path) -> Result<Option<PathBuf>> {
+    use config::roster::Kind;
+    if !checkout_role() {
+        return Ok(None);
+    }
+    let Some(roster) = config::Config::load(root)?.roster else {
+        return Ok(None);
+    };
+    let role = roster
+        .get(&field("AB_ROLE")?)
+        .context("unknown checkout role")?;
+    if matches!(role.kind, Kind::ProjectLead | Kind::Reactive) {
+        return Ok(role
+            .home
+            .as_ref()
+            .map(|path| path.canonicalize())
+            .transpose()?);
+    }
+    Ok(None)
+}
+
 fn field(key: &str) -> Result<String> {
     let value = env::var(key).with_context(|| format!("missing {key} in managed Board context"))?;
     ensure!(!value.trim().is_empty(), "blank {key}");
@@ -211,6 +238,23 @@ pub fn profile_selector(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
 }
 
 impl RuntimeContext {
+    /// A managed role can start outside Git. Use its declared checkout only
+    /// after validating the Board binding, role home and working directory.
+    pub fn managed_checkout(cwd: &Path, repo: Option<&str>) -> Result<(PathBuf, Self)> {
+        ensure!(
+            managed() && profile_selector(None)?.is_none(),
+            "expected managed checkout"
+        );
+        let root = if checkout_role() {
+            absolute("AB_REPO_ROOT")?
+        } else {
+            git::resolve_main_repo_root(cwd)?
+        };
+        let mut ctx = Self::legacy(&root)?;
+        ctx.validate(cwd, repo, false)?;
+        Ok((root, ctx))
+    }
+
     pub fn legacy(root: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
         let state = destination(&config::state_dir(&root))?;
@@ -366,11 +410,32 @@ impl RuntimeContext {
                         && selected.as_ref().is_none_or(|n| n == &name),
                     "conflicting checkout selectors"
                 );
-                ensure!(
-                    git::common_dir(&home)? == binding.common_dir,
-                    "foreign AB_HOME"
-                );
-                inside = git::common_dir(&cwd)? == binding.common_dir;
+                let assigned = if id.profile.is_none() {
+                    checkout_role_home(&binding.main_root)?
+                } else {
+                    None
+                };
+                if let Some(expected) = &assigned {
+                    ensure!(expected == &home, "unassigned AB_HOME");
+                }
+                if assigned.is_some() && !home.starts_with(&binding.main_root) {
+                    ensure!(
+                        git::common_dir(&cwd).ok() == git::common_dir(&home).ok(),
+                        "nested foreign Git checkout"
+                    );
+                } else {
+                    ensure!(
+                        git::common_dir(&home)? == binding.common_dir,
+                        "foreign AB_HOME"
+                    );
+                    inside = git::common_dir(&cwd)? == binding.common_dir;
+                    if id.profile.is_none() && assigned.is_none() {
+                        ensure!(
+                            git::worktree_toplevel(&home)?.canonicalize()? == home,
+                            "invalid legacy AB_HOME"
+                        );
+                    }
+                }
                 selected = Some(name);
             } else {
                 ensure!(
@@ -405,11 +470,6 @@ impl RuntimeContext {
                     };
                     ensure!(valid, "unassigned AB_HOME");
                 }
-            } else {
-                ensure!(
-                    git::worktree_toplevel(&home)?.canonicalize()? == home,
-                    "invalid legacy AB_HOME"
-                );
             }
         }
         if id.profile.is_some() && env::var_os("AB_BUILD").is_some() {

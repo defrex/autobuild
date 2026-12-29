@@ -723,3 +723,31 @@ fn invalid_restart_inputs_and_dangling_legacy_db_refuse_before_claim() {
     assert!(!r.join("state").exists());
     assert!(!r.join("api/.git/autobuild-owner.json").exists());
 }
+
+#[test]
+fn named_interactive_session_blocks_checkout_handoff() {
+    let tmp = setup();
+    let root = tmp.path();
+    let api = root.join("api");
+    fs::write(api.join("autobuild.toml"), "base_branch='main'\n").unwrap();
+    let mut checkout = RuntimeContext::legacy(&api).unwrap();
+    drop(checkout.admit(&[]).unwrap());
+    let mut board = checkout.open_existing().unwrap();
+    assert!(
+        board
+            .acquire_lease("shop-lead:interactive", "session", 60)
+            .unwrap()
+    );
+    let mut profile = RuntimeContext::profile(&root.join("profile.toml")).unwrap();
+    let grants = [api.join(".autobuild")];
+    let err = profile.admit(&grants).err().expect("handoff must fail");
+    assert!(
+        err.to_string().contains("prior Board has active work"),
+        "{err}"
+    );
+    board
+        .release_lease("shop-lead:interactive", Some("session"))
+        .unwrap();
+    drop(board);
+    drop(profile.admit(&grants).unwrap());
+}

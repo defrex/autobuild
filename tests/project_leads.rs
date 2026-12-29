@@ -628,6 +628,8 @@ fn native_session_authenticates_only_the_selected_project_lead() {
         "[roles.shop-lead]\nhome='shop'\nrunner='codex'",
     );
     fs::write(tmp.path().join("autobuild.toml"), cfg).unwrap();
+    let mut ctx = autobuild::context::RuntimeContext::legacy(tmp.path()).unwrap();
+    let _admission = ctx.admit(&[]).unwrap();
     let bin = tmp.path().join("bin");
     fs::create_dir(&bin).unwrap();
     let run = || {
@@ -648,6 +650,9 @@ test "$PWD" = "$AB_REPO_ROOT/shop"
 test "$AB_ACTOR" = shop-lead
 test "$AB_ROLE" = shop-lead
 test -n "$AB_INTERACTIVE_TOKEN"
+test -n "$AB_BOARD_ID"
+test "$AB_HOME" = "$PWD"
+if AB_HOME="$AB_REPO_ROOT" ab briefing set --channel shop forged; then exit 1; fi
 test -z "${AB_TURN_ID:-}"
 ab briefing set --channel shop "verified session"
 if AB_INTERACTIVE_TOKEN=bad ab briefing set --channel shop forged; then exit 1; fi
@@ -1013,4 +1018,64 @@ fn per_build_clear_validates_director_without_project_lead_selection() {
             .contains("per-build scope `director` is not supported"),
         "{err}"
     );
+}
+
+#[test]
+fn admitted_turns_validate_checkout_and_external_homes() {
+    let (tmp, _) = setup();
+    let root = tmp.path();
+    let shop = root.join("shop");
+    let outside = tempfile::tempdir().unwrap();
+    let intake = outside.path();
+    fs::create_dir(&shop).unwrap();
+    let cfg = checkout_config()
+        .replace("[roles.shop-lead]", "[roles.shop-lead]\nhome='shop'")
+        .replace(
+            "[roles.intake]",
+            &format!("[roles.intake]\nhome='{}'", intake.display()),
+        );
+    fs::write(root.join("autobuild.toml"), cfg).unwrap();
+    let mut ctx = autobuild::context::RuntimeContext::legacy(root).unwrap();
+    let _admission = ctx.admit(&[]).unwrap();
+    let mut board = support::service_for_repo(root.into(), "user".into(), None)
+        .unwrap()
+        .open_board()
+        .unwrap();
+    for (actor, home) in [("shop-lead", shop.as_path()), ("intake", intake)] {
+        let turn = board
+            .start_turn_run(None, actor, None, "sh:true", None, None)
+            .unwrap();
+        let run = |cwd: &Path, claimed: &Path, allowed: bool| {
+            let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
+            autobuild::context::legacy_child(&mut cmd, root, claimed).unwrap();
+            let out = cmd
+                .current_dir(cwd)
+                .env("AB_ACTOR", actor)
+                .env("AB_ROLE", actor)
+                .env("AB_TURN_ID", &turn.id)
+                .args(["msg", "post", "general", "home probe"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.success(),
+                allowed,
+                "{actor} {cwd:?} {claimed:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(home, home, true);
+        run(root, root, false);
+        let unassigned = home.join("unassigned");
+        fs::create_dir(&unassigned).unwrap();
+        run(&unassigned, &unassigned, false);
+        run(&unassigned, home, true);
+        support::fixture_git(&unassigned, &["init", "-q"]);
+        run(&unassigned, home, false);
+        if home == intake {
+            run(root, home, false);
+        }
+        board
+            .finish_turn_run(&turn.id, Some(0), 1, None, None)
+            .unwrap();
+    }
 }

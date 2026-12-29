@@ -1633,8 +1633,7 @@ fn main() -> Result<()> {
     }
     if context::managed() {
         let cwd = std::env::current_dir()?;
-        let root = autobuild::git::resolve_main_repo_root(&cwd)?;
-        RuntimeContext::legacy(&root)?.validate(&cwd, cli.repo.as_deref(), false)?;
+        RuntimeContext::managed_checkout(&cwd, cli.repo.as_deref())?;
         autobuild::service::caller()?;
         #[cfg(feature = "desktop-launcher")]
         if matches!(

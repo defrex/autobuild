@@ -4,7 +4,7 @@ Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-c
 
 ### Assigned Project Leads in a checkout
 
-Each active Project Lead runs in its instance home. Its health interval, interactive lease, launch facts, fallback revision, cooldown and wake queue are independent. Only the selected intake Project Lead polls ready tickets. A separate reactive intake receives ticket wakes. Health scans include only owned Builds and count open specialist turns as activity. Interactive sessions use a fresh token whose digest holds the lease. Managed CLI calls verify the open turn or interactive lease before privileged operations.
+Each active Project Lead runs in its instance home. On an explicit checkout, managed Project Lead and reactive commands must supply the canonical configured role home in `AB_HOME`. A home inside the checkout shares its Git binding. For an external home, commands must stay within that directory and cannot cross into a nested foreign Git repository. Any instance’s interactive lease blocks Board handoff. Its health interval, interactive lease, launch facts, fallback revision, cooldown and wake queue are independent. Only the selected intake Project Lead polls ready tickets. A separate reactive intake receives ticket wakes. Health scans include only owned Builds and count open specialist turns as activity. Interactive sessions use a fresh token whose digest holds the lease. Managed CLI calls verify the open turn or interactive lease before privileged operations.
 
 Disabling a Project Lead stops dispatch. Existing Builds keep their owner, and new escalation, merge and mention wakes queue for reactivation. A human can reconcile held turns while the role remains declared with `enabled = false`.
 

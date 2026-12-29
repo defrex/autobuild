@@ -825,16 +825,14 @@ impl Service {
     }
 
     fn from_env_with_actor(cwd: &Path, resolve: impl FnOnce() -> Result<String>) -> Result<Self> {
-        let repo_root = git::resolve_main_repo_root(cwd)?;
+        let (repo_root, context) = if crate::context::managed() {
+            crate::context::RuntimeContext::managed_checkout(cwd, None)?
+        } else {
+            let root = git::resolve_main_repo_root(cwd)?;
+            let ctx = crate::context::RuntimeContext::legacy(&root)?;
+            (root, ctx)
+        };
         let actor = resolve()?;
-        let mut context = crate::context::RuntimeContext::legacy(&repo_root)?;
-        if crate::context::managed() {
-            anyhow::ensure!(
-                crate::context::profile_selector(None)?.is_none(),
-                "profile context requires profile commands"
-            );
-            context.validate(cwd, None, false)?;
-        }
         if std::env::var_os("AB_INTERACTIVE_TOKEN").is_some()
             && (env_nonempty("AB_ROLE").is_none()
                 || env_nonempty("AB_TURN_ID").is_some()
