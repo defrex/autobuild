@@ -166,35 +166,46 @@ impl Board {
         Ok(id)
     }
 
+    // Reactive profile homes and assignment lifecycles belong to sync_profile.
+    pub(super) fn sync_defaults(
+        tx: &Connection,
+        roster: &crate::config::roster::ResolvedRoster,
+        profile: bool,
+    ) -> Result<()> {
+        use crate::config::roster::Kind;
+
+        let mut enabled = Vec::new();
+        for (name, r) in roster.iter().filter(|(_, r)| r.has_bare_instance()) {
+            let kind = match r.kind {
+                Kind::ProjectLead => "director",
+                Kind::Reactive if !profile => "reactive",
+                _ => continue,
+            };
+            let home = r.home.as_ref().unwrap().to_string_lossy();
+            if let Some(i) = lookup(tx, name)? {
+                ensure!(
+                    tx.prepare("SELECT 1 FROM instances WHERE id=? AND is_default")?
+                        .exists([&i.id])?
+                        && i.kind == kind
+                        && i.role == name
+                        && i.lifecycle != "retired"
+                        && (i.home.is_empty() || i.home == home),
+                    "cannot rebind instance {name}"
+                );
+                tx.execute("UPDATE instances SET home=?2,lifecycle='active' WHERE id=?1 AND is_default AND (home='' OR lifecycle!='active')",params![i.id,home])?;
+            } else {
+                tx.execute("INSERT INTO instances(id,kind,role,address,home,lifecycle,is_default) VALUES(?1,?2,?1,?1,?3,'active',1)",params![name,kind,home])?;
+            }
+            enabled.push(name);
+        }
+        tx.execute("UPDATE instances SET lifecycle='disabled' WHERE is_default AND lifecycle='active' AND (kind='director' OR (NOT ?2 AND kind='reactive')) AND role NOT IN (SELECT value FROM json_each(?1))",params![serde_json::to_string(&enabled)?,profile])?;
+        Ok(())
+    }
+
     pub fn sync_instances(&mut self, config: &crate::config::Config, root: &Path) -> Result<()> {
         if let Some(roster) = &config.roster {
-            use crate::config::roster::Kind;
             let tx = self.write_tx()?;
-            let mut enabled = Vec::new();
-            for (name, r) in roster.iter().filter(|(_, r)| r.has_bare_instance()) {
-                let kind = match r.kind {
-                    Kind::ProjectLead => "director",
-                    Kind::Reactive => "reactive",
-                    _ => continue,
-                };
-                let home = r.home.as_ref().unwrap().to_string_lossy();
-                if let Some(i) = lookup(&tx, name)? {
-                    ensure!(
-                        tx.prepare("SELECT 1 FROM instances WHERE id=? AND is_default")?
-                            .exists([&i.id])?
-                            && i.kind == kind
-                            && i.role == name
-                            && i.lifecycle != "retired"
-                            && (i.home.is_empty() || i.home == home),
-                        "cannot rebind instance {name}"
-                    );
-                    tx.execute("UPDATE instances SET home=?2,lifecycle='active' WHERE id=?1 AND is_default AND (home='' OR lifecycle!='active')",params![i.id,home])?;
-                } else {
-                    tx.execute("INSERT INTO instances(id,kind,role,address,home,lifecycle,is_default) VALUES(?1,?2,?1,?1,?3,'active',1)",params![name,kind,home])?;
-                }
-                enabled.push(name);
-            }
-            tx.execute("UPDATE instances SET lifecycle='disabled' WHERE is_default AND lifecycle='active' AND kind IN ('reactive','director') AND role NOT IN (SELECT value FROM json_each(?))",[serde_json::to_string(&enabled)?])?;
+            Self::sync_defaults(&tx, roster, false)?;
             tx.execute("UPDATE board_routing SET explicit=1,intake=(SELECT id FROM instances WHERE role=?1 AND is_default AND lifecycle='active'),checkout=?2",params![config.intake_responder,root.to_string_lossy()])?;
             tx.commit()?;
             return Ok(());

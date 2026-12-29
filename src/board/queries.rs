@@ -3603,11 +3603,11 @@ impl Board {
         limit: i64,
     ) -> Result<(Vec<Message>, usize)> {
         let responder = if super::REPO_CHANNELS.contains(&channel)
-            && self
-                .conn()
-                .query_row("SELECT explicit FROM board_routing", [], |r| {
-                    r.get::<_, bool>(0)
-                })? {
+            && self.conn().query_row(
+                "SELECT explicit OR (intake IS NULL AND ?1='intake') FROM board_routing",
+                [channel],
+                |r| r.get::<_, bool>(0),
+            )? {
             self.instance(actor)?
         } else {
             None

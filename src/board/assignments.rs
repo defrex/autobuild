@@ -177,6 +177,7 @@ impl Board {
 
     pub fn sync_profile(&mut self, p: &ResolvedProfile) -> Result<()> {
         let tx = self.write_tx()?;
+        Self::sync_defaults(&tx, &p.roster, true)?;
         let mut roles = vec![];
         let mut defaults = vec![];
         for (name, r) in p.roster.iter().filter(|(_, r)| r.kind == Kind::Reactive) {
@@ -539,6 +540,7 @@ mod tests {
             "ab_instance_writer",
             "ab_project_lead_writer_v2",
             "ab_assignment_writer",
+            "ab_assignment_writer_v2",
         ] {
             prior.create_scalar_function(writer, 0, FunctionFlags::SQLITE_INNOCUOUS, |_| Ok(1))?;
         }

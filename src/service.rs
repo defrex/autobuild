@@ -1019,15 +1019,7 @@ impl Service {
             &self.config.tickets,
             self.identity.as_ref().is_some_and(|i| i.profile.is_some()),
         )?;
-        if self.profile_tracker() {
-            board.sync_instances(
-                &Config {
-                    roster: self.config.roster.clone(),
-                    ..Default::default()
-                },
-                &self.identity.as_ref().unwrap().state,
-            )?;
-        } else {
+        if !self.profile_tracker() {
             board.sync_instances(&self.config, &self.repo_root)?;
         }
         board.ensure_custom_channels(&self.config.channels)?;
@@ -1701,7 +1693,17 @@ impl Service {
                     .map(|(name, _)| name.as_str()),
             );
         } else if !crate::board::is_external_agent_actor(&target) {
-            target = board.profile_target(profile, &target)?;
+            if let Some(i) = board.instance(&target)?
+                && i.kind == "director"
+                && profile.roster.get(&i.role).is_some_and(|r| {
+                    r.kind == crate::config::roster::Kind::ProjectLead && r.has_bare_instance()
+                })
+            {
+                target = crate::board::instances::delivery(board.conn(), &target)?;
+                channels.push("intake");
+            } else {
+                target = board.profile_target(profile, &target)?;
+            }
             for (name, c) in &profile.channels {
                 if c.enabled
                     && let Some(r) = &c.responder

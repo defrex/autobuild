@@ -545,7 +545,7 @@ Wait for the supervisor to return after restart. Termination cancels outstanding
 
 ## Select one of two trackers
 
-Add the following to the live profile above. This example uses two v1 command adapters in the profile directory. Replace their commands and namespaces with your own. Keep each namespace stable when renaming a binding or moving a checkout.
+Add the following to the [live profile](#run-a-board-outside-git). This example uses two v1 command adapters in the profile directory. Replace their commands and namespaces with your own. Keep each namespace stable when renaming a binding or moving a checkout.
 
 ```toml-trackers
 [inline.roles.shop-lead]

@@ -583,15 +583,6 @@ fn active_build_and_orphan_hold_prevent_transfer() {
     let mut ctx = RuntimeContext::profile(&root.join("profile.toml")).unwrap();
     drop(ctx.admit(&[]).unwrap());
     let mut board = ctx.open_existing().unwrap();
-    board
-        .sync_instances(
-            &autobuild::config::Config {
-                roster: Some(ctx.current().roster.clone()),
-                ..Default::default()
-            },
-            root,
-        )
-        .unwrap();
     let mut receiver = RuntimeContext::legacy(&root.join("api")).unwrap();
     let grants = [root.join("state")];
     for (resource, holder) in [
@@ -612,14 +603,7 @@ fn active_build_and_orphan_hold_prevent_transfer() {
     }
     // Profiles have no implicit Director. Model an existing owned Build for handoff.
     assert!(board.instance("director").unwrap().is_none());
-    board
-        .conn()
-        .execute(
-            "INSERT INTO instances(id,kind,role,address,home,lifecycle,is_default)
-         VALUES('owner','director','owner','owner',?1,'active',1)",
-            [root.to_str().unwrap()],
-        )
-        .unwrap();
+    assert_eq!(board.instance("boss").unwrap().unwrap().lifecycle, "active");
     board
         .create_build(
             "active",
@@ -1449,6 +1433,10 @@ fn cookbook_two_sources_one_watch_per_namespace() {
         let (page, _) = b.delivery_page(&lead, "intake", 0, 10).unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].id, msg.id);
+        let inbox = ok(profile(root).args(["inbox", "--actor", &lead, "--json"]));
+        let inbox: serde_json::Value = serde_json::from_str(&inbox).unwrap();
+        assert_eq!(inbox["unread"][0]["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(inbox["unread"][0]["messages"][0]["id"], msg.id);
         assert_eq!(msg.body.contains(link), name == "shop");
         let log = root.join(format!("{name}.log"));
         up.wait(|_| {
@@ -1562,7 +1550,7 @@ fn profile_roster_sync_only_on_startup_and_change() {
     sup.startup().unwrap();
     assert!(b.instance("helper").unwrap().is_some());
     b.conn().execute_batch("CREATE TABLE sync_log(id TEXT);
-        CREATE TRIGGER log_sync AFTER UPDATE ON board_routing BEGIN INSERT INTO sync_log VALUES(NEW.checkout); END;").unwrap();
+        CREATE TRIGGER log_sync AFTER UPDATE ON instances BEGIN INSERT INTO sync_log VALUES(NEW.id); END;").unwrap();
     let count = || {
         b.conn()
             .query_row("SELECT count(*) FROM sync_log", [], |r| r.get::<_, i64>(0))
