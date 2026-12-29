@@ -1410,7 +1410,7 @@ fn run_profile(cli: Cli, path: &Path) -> Result<()> {
             cmd: MsgCmd::Read { .. },
         }
         | Restart { .. } => None,
-        Director
+        Director { .. }
         | Init { .. }
         | Doctor
         | Ui { .. }

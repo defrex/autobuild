@@ -262,7 +262,13 @@ fn bootstrap(id: &mut Identity) -> Result<()> {
         tmp.persist_noclobber(id.db())?;
         sync_dir(&id.state)?;
     } else {
-        Board::open_and_init(&id.db())?.bind(old.as_ref(), id)?;
+        // Admission can create a checkout Board before Service opens it. Avoid
+        // seeding a durable legacy director on a fresh explicit roster.
+        let explicit = old.is_none()
+            && id.legacy.as_deref().is_some_and(|root| {
+                crate::config::Config::load(root).is_ok_and(|cfg| cfg.roster.is_some())
+            });
+        Board::open_and_init_with_roster(&id.db(), explicit)?.bind(old.as_ref(), id)?;
     }
     Ok(())
 }

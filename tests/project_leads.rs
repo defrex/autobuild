@@ -11,7 +11,7 @@ fn checkout_config() -> &'static str {
         .unwrap()
         .0
 }
-fn setup() -> (tempfile::TempDir, Service) {
+fn checkout() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     fs::write(root.join("autobuild.toml"), checkout_config()).unwrap();
@@ -38,7 +38,19 @@ fn setup() -> (tempfile::TempDir, Service) {
                 .success()
         );
     }
-    let s = support::service_for_repo(root.to_owned(), "user".into(), None).unwrap();
+    tmp
+}
+#[test]
+fn admission_before_init_does_not_create_a_legacy_director() {
+    let tmp = checkout();
+    let mut ctx = autobuild::context::RuntimeContext::legacy(tmp.path()).unwrap();
+    let _admission = ctx.admit(&[]).unwrap();
+    let board = ctx.open_existing().unwrap();
+    assert!(board.instance("director").unwrap().is_none());
+}
+fn setup() -> (tempfile::TempDir, Service) {
+    let tmp = checkout();
+    let s = support::service_for_repo(tmp.path().to_owned(), "user".into(), None).unwrap();
     s.init(false).unwrap();
     (tmp, s)
 }

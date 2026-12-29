@@ -1517,6 +1517,9 @@ impl Service {
         ack: bool,
     ) -> Result<String> {
         let target = Self::board_target(&self.actor, explicit, for_wait, ack)?;
+        if ack {
+            self.check_ack_target(&target)?;
+        }
         if target != "user" && !crate::board::is_external_agent_actor(&target) {
             let board = self.open_board()?;
             if let Some(i) = board.instance(&target)? {
@@ -1547,9 +1550,6 @@ impl Service {
             Some(raw) => normalize(raw)?,
             None => caller.clone(),
         };
-        if ack {
-            self.check_ack_target(&target)?;
-        }
         if for_wait && explicit.is_none() && target == "user" {
             bail!(
                 "`ab wait` needs `--for <actor>`; no agent identity was resolved (you are \
@@ -1633,7 +1633,12 @@ impl Service {
             } else {
                 REPO_CHANNELS.to_vec()
             };
-        Self::channel_inbox(board, target, &responder_channels)
+        Self::channel_inbox(
+            board,
+            target,
+            &responder_channels,
+            self.config.roster.is_some(),
+        )
     }
     pub fn profile_inbox(
         board: &mut Board,
@@ -1647,11 +1652,11 @@ impl Service {
         let (inbox, plan) = if crate::board::is_external_agent_actor(&target) {
             Self::external_inbox(board, &target)?
         } else {
-            Self::channel_inbox(board, &target, channels)?
+            Self::channel_inbox(board, &target, channels, false)?
         };
         emit(&inbox)?;
         if ack {
-            Self::commit_ack(board, &target, &plan)?
+            board.ack_wakes_and_cursors(&target, &plan.wake_ids, &plan.cursors)?
         }
         Ok(())
     }
@@ -1659,6 +1664,7 @@ impl Service {
         board: &Board,
         target: &str,
         covered: &[&str],
+        explicit_roster: bool,
     ) -> Result<(InboxResponse, AckPlan)> {
         let mut unread = Vec::new();
         let mut cursors = Vec::new();
@@ -1683,11 +1689,7 @@ impl Service {
         let mut extra_wake_msgs = board.cross_channel_wake_messages(
             &pending_wakes,
             target,
-            if self.config.roster.is_some() {
-                &[]
-            } else {
-                covered
-            },
+            if explicit_roster { &[] } else { covered },
         )?;
         extra_wake_msgs.retain(|m| {
             !unread
