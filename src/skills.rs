@@ -3107,6 +3107,7 @@ mod tests {
     const GUIDE_FENCES: &[&str] = &[
         "toml",
         "toml-roster",
+        "toml-profile",
         "toml-local",
         "toml-1x",
         "sh",
@@ -3160,6 +3161,17 @@ mod tests {
             );
         }
         assert!(!legacy.is_empty());
+    }
+
+    /// tests/doctor_profile.rs exercises all four blocks together through the binary.
+    #[test]
+    fn guide_profile_examples_are_covered_by_the_cookbook_fixture() {
+        let blocks = guide_blocks("toml-profile");
+        assert_eq!(blocks.len(), 4);
+        for (rel, body) in blocks {
+            assert_eq!(rel, "ab-guide/references/cookbook.md");
+            toml::from_str::<toml::Table>(&body).unwrap();
+        }
     }
 
     #[test]

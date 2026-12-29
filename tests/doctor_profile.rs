@@ -50,10 +50,11 @@ fn cookbook_from_outside_git_is_read_only_and_redacted() {
         .split_once("## Preview Shop and private Docs together")
         .unwrap()
         .1
-        .split("```toml\n")
+        .split("```toml-profile\n")
         .skip(1)
         .map(|s| s.split_once("```").unwrap().0)
         .collect();
+    assert_eq!(blocks.len(), 4);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     for dir in ["admin", "outside", "shop", "api", "web", "docs/.autobuild"] {

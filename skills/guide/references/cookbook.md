@@ -335,11 +335,11 @@ ab timer cancel <id>
 
 ## Preview Shop and private Docs together
 
-Use a private directory with three main Git checkouts named `api`, `web` and `docs`, plus plain folders `shop` and `admin`. Keep credentials in the existing Docs local overlay. For this example Docs already has a personal `docs/.autobuild/autobuild.toml` with an unversioned Director. A shared primary works too.
+Use a private directory with three main Git checkouts named `api`, `web` and `docs`, plus plain folders `shop` and `admin`. Keep credentials in the existing Docs local overlay. For this example Docs already has a personal `.autobuild/autobuild.toml` with an unversioned Director. A shared primary works too.
 
 Save this portable team document as `shop/team.toml`.
 
-```toml
+```toml-profile
 role_version = 1
 [roles.boss]
 kind = "project-lead"
@@ -359,18 +359,18 @@ github.repo = "shop/issues"
 [repos.api]
 tracker = "issues"
 base_branch = "stable"
-verify.commands = ["cargo test"]
+verify.commands = ["./check-api"]
 forge.provider = "github"
 forge.github.repo = "shop/api"
 forge.merge_policy = "human"
 [repos.web]
 tracker = "issues"
-verify.commands = ["bun test"]
+verify.commands = ["./check-web"]
 ```
 
 Save this machine-local file as `profile.toml` beside the directories.
 
-```toml
+```toml-profile
 profile_version = 1
 state_dir = "personal-state"
 [checkouts]
@@ -391,7 +391,7 @@ From any directory run `ab doctor --profile /absolute/path/to/profile.toml --jso
 
 To preview automation, append these lines to the profile.
 
-```toml
+```toml-profile
 roles = { director = "docs-lead" }
 [imports.shop.roles]
 boss = "shop-lead"
@@ -411,7 +411,7 @@ Run the same check again. Expect three roles, `shop-alerts` and `shop-review`. T
 
 For a plain folder alone, use this complete profile alongside `admin/` and run the same command.
 
-```toml
+```toml-profile
 profile_version = 1
 state_dir = "personal-state"
 [inline]
