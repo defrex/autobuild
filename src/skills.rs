@@ -3109,6 +3109,7 @@ mod tests {
     const GUIDE_FENCES: &[&str] = &[
         "toml",
         "toml-roster",
+        "toml-checkout",
         "toml-profile",
         "toml-live",
         "toml-local",
@@ -3178,6 +3179,26 @@ mod tests {
         for (rel, body) in blocks {
             assert_eq!(rel, "ab-guide/references/cookbook.md");
             toml::from_str::<toml::Table>(&body).unwrap();
+        }
+    }
+
+    #[test]
+    fn guide_live_checkout_examples_load() {
+        let blocks = guide_blocks("toml-checkout");
+        assert!(!blocks.is_empty());
+        for (_, body) in blocks {
+            let sources = crate::config::ConfigSources {
+                base: Some(body.as_bytes().to_vec()),
+                ..Default::default()
+            };
+            let cfg = Config::from_sources_at(&sources, Path::new("/shop/autobuild.toml")).unwrap();
+            assert_eq!(cfg.intake_responder.as_deref(), Some("intake"));
+            cfg.roster
+                .as_ref()
+                .unwrap()
+                .validate_for_build("shop-lead")
+                .unwrap();
+            assert!(crate::config::config_warnings_from_bytes(body.as_bytes()).is_empty());
         }
     }
 
