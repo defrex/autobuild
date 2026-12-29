@@ -134,8 +134,8 @@ function main() {
       delete env.AB_RESTART_COUNT;
     }
     const startedAt = Date.now();
-    const child = spawn(bin, restarts ? restartArgs : args, { stdio: "inherit", env });
-
+    // A fast child can announce readiness before spawn returns. Register first
+    // so signals queue until Node resumes the event loop with child assigned.
     const signalHandlers = new Map();
     for (const signal of FORWARDED_SIGNALS) {
       const handler = () => {
@@ -148,6 +148,8 @@ function main() {
       signalHandlers.set(signal, handler);
       process.on(signal, handler);
     }
+
+    const child = spawn(bin, restarts ? restartArgs : args, { stdio: "inherit", env });
 
     const cleanupSignalHandlers = () => {
       for (const [signal, handler] of signalHandlers.entries()) {
