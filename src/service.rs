@@ -1949,16 +1949,27 @@ impl Service {
     }
 
     fn validate_tickets_for_config(&self, config: &Config) -> Result<TicketValidateResponse> {
-        let mut warnings = self.layout.warnings();
+        let profile = self.profile_tracker();
+        let mut warnings = if profile {
+            config.validate_profile_tracker()?;
+            Vec::new()
+        } else {
+            self.layout.warnings()
+        };
         if config.tickets.source == "local" {
             let mut errors = Vec::new();
-            if let Err(err) = config.validate_as(self.layout.primary_label()) {
-                errors.push(format!("{err:#}"));
-            }
-            if let Err(err) = Board::open_and_init_with_roster(
-                &board_db_path(&self.repo_root),
-                self.config.roster.is_some(),
-            ) {
+            let board = if profile {
+                self.open_board()
+            } else {
+                if let Err(err) = config.validate_as(self.layout.primary_label()) {
+                    errors.push(format!("{err:#}"));
+                }
+                Board::open_and_init_with_roster(
+                    &board_db_path(&self.repo_root),
+                    self.config.roster.is_some(),
+                )
+            };
+            if let Err(err) = board {
                 errors.push(format!("failed to open/initialize Board DB: {err:#}"));
             }
             return Ok(TicketValidateResponse {

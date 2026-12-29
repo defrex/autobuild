@@ -1361,6 +1361,52 @@ fn managed_default_accepts_canonical_home_only_while_symlink_matches_pin() {
 }
 
 #[test]
+fn profile_ticket_validate_uses_bound_board_and_ignores_origin_layout() {
+    let tmp = setup();
+    let root = tmp.path();
+    let path = root.join("profile.toml");
+    let adapter =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_ticket_adapter.py");
+    fs::write(
+        &path,
+        format!(
+            r#"{}
+[inline.trackers.local]
+source = "local"
+[inline.trackers.external]
+source = "command"
+namespace = "external"
+command = ["python3", "{}", "--state-file", "external.json"]
+"#,
+            recipe("```toml-live\n"),
+            adapter.display()
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("autobuild.toml"), "unrelated_key = true").unwrap();
+    let mut ctx = RuntimeContext::profile(&path).unwrap();
+    drop(ctx.admit(&[]).unwrap());
+    let board = ctx.open_existing().unwrap();
+    // Opening the bound Board should restore a missing default channel.
+    board
+        .conn()
+        .execute("DELETE FROM channels WHERE id='merges'", [])
+        .unwrap();
+    let validate = |source: &str| -> Value {
+        let out = ok(profile(root).args(["ticket", "validate", "--source", source, "--json"]));
+        serde_json::from_str(&out).unwrap()
+    };
+    let local = validate("local");
+    assert!(!autobuild::config::board_db_path(root).exists());
+    assert!(board.get_channel("merges").unwrap().is_some());
+    assert_eq!(local["warnings"], serde_json::json!([]));
+    assert_eq!(
+        validate("external")["warnings"],
+        serde_json::json!(["fake adapter validation warning"])
+    );
+}
+
+#[test]
 fn cookbook_two_sources_one_watch_per_namespace() {
     let tmp = setup();
     let root = tmp.path();

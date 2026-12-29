@@ -2476,6 +2476,12 @@ impl Config {
         self.validate_policy(file)
     }
 
+    pub(crate) fn validate_profile_tracker(&self) -> Result<()> {
+        // Profile composition validates routes against the resolved roster.
+        self.validate_policy("profile")?;
+        self.tickets.validate_identity(true)
+    }
+
     fn validate_policy(&self, file: &str) -> Result<()> {
         self.tickets.validate_identity(false)?;
         if self.base_branch.trim().is_empty() {
