@@ -395,8 +395,19 @@ impl TicketAdapterClient {
     }
 
     pub fn update(&self, params: &TicketUpdateParams) -> Result<Resolved<TicketUpdateResult>> {
+        self.update_guarded(params, || Ok(()))
+    }
+
+    /// Recheck ownership after the blocking initialize handshake, immediately
+    /// before sending a terminal ticket mutation.
+    pub(crate) fn update_guarded(
+        &self,
+        params: &TicketUpdateParams,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Resolved<TicketUpdateResult>> {
         let (_, res) = self.execute_session(|init, io| {
             enforce_update_capabilities(&init.name, &init.capabilities, params)?;
+            check()?;
             io.rpc(METHOD_TICKET_UPDATE, params, &init.name)
         })?;
         Ok(res)

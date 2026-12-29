@@ -29,6 +29,13 @@ fn github_slug(remote: &str) -> Option<String> {
     Some(slug.into())
 }
 
+pub(crate) fn normalized_repo(repo: &str) -> String {
+    match ab_ticket_protocol::repo_slug::split_repo_slug(repo) {
+        Ok((owner, name)) => format!("{owner}/{name}").to_ascii_lowercase(),
+        Err(_) => repo.trim().to_ascii_lowercase(),
+    }
+}
+
 impl TicketsConfig {
     /// Pin the adapter to the same repository used to derive its namespace.
     pub(crate) fn resolve_checkout(&mut self, root: &std::path::Path) {
@@ -53,7 +60,7 @@ impl TicketsConfig {
             .or_else(|| match self.source.as_str() {
                 "local" => Some("board".into()),
                 "github" => self.github.repo.as_ref().map(|s| {
-                    let repo = s.trim().to_ascii_lowercase();
+                    let repo = normalized_repo(s);
                     if repo.matches('/').count() == 1 {
                         format!("github.com/{repo}")
                     } else {

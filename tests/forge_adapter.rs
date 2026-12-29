@@ -4496,3 +4496,46 @@ fn first_writer_update_migrates_and_checks_turn_and_build() {
         String::from_utf8_lossy(&valid.stderr)
     );
 }
+
+#[test]
+fn finalize_ticket_refuses_rebound_tracker_or_superseded_attempt() {
+    use autobuild::finalize::{CliGate, FinalizeEnv, run_finalization};
+    for rebound in [true, false] {
+        let (_tmp, root, _) = external_ticket_build_after_commit();
+        insert_supervisor_lease(&root, "sup-A");
+        let mut b = board(&root);
+        let mut cfg = autobuild::config::Config::load(&root).unwrap();
+        let expected = if rebound {
+            cfg.tickets.namespace = Some("other".into());
+            "different or unresolved tracker"
+        } else {
+            assert_eq!(b.conn().execute("UPDATE channels SET build_id=NULL WHERE build_id=(SELECT id FROM builds WHERE slug='ext')",[]).unwrap(),1);
+            "superseded ticket attempt"
+        };
+        let state = root.join("tickets.json");
+        let before = fs::read(&state).unwrap();
+        let gate = CliGate;
+        let ctx = supervisor_ctx("sup-A", &gate, std::sync::Arc::new(|_| Ok(())));
+        run_finalization(
+            &mut b,
+            FinalizeEnv {
+                repo_root: &root,
+                config: &cfg,
+            },
+            "ext",
+            &ctx,
+        )
+        .unwrap();
+        let j = journal(&root, "ext");
+        assert_eq!(j.ticket_state, "pending");
+        assert!(
+            j.last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains(expected),
+            "{:?}",
+            j.last_error
+        );
+        assert_eq!(before, fs::read(state).unwrap());
+    }
+}

@@ -1080,3 +1080,52 @@ fn admitted_turns_validate_checkout_and_external_homes() {
             .unwrap();
     }
 }
+
+#[test]
+fn unrelated_parent_id_cannot_route_intake_or_supply_build_owner() {
+    let (_tmp, s) = setup();
+    let mut b = s.open_board().unwrap();
+    let parent = b.create_ticket("Parent", "", "ready", "main").unwrap();
+    b.create_build_with_owner(
+        "parent",
+        Some(&parent.id),
+        "main",
+        "ab/parent",
+        "/tmp/parent",
+        None,
+        10,
+        Some("shop-lead"),
+        None,
+    )
+    .unwrap();
+    let mut cfg = s.config.tickets.clone();
+    cfg.source = "command".into();
+    cfg.namespace = Some("docs".into());
+    cfg.project_lead = Some("docs-lead".into());
+    b.bind_tracker(&cfg, false).unwrap();
+    let mut child = parent.clone();
+    child.source = cfg.source.clone();
+    child.id = "external".into();
+    child.parent_id = Some(parent.id.clone());
+    let outcome = b
+        .apply_mirrored_ticket_upsert(&child, &cfg, "system")
+        .unwrap();
+    assert!(outcome.intake_announced);
+    assert_eq!(
+        Board::parent_owner(b.conn(), &child.id, &parent.id).unwrap(),
+        None
+    );
+    assert_eq!(
+        b.delivery_page("docs-lead", "intake", 0, 10)
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+    assert!(
+        b.delivery_page("shop-lead", "intake", 0, 10)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+}

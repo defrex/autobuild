@@ -2914,3 +2914,120 @@ fn normalized_claim_race_and_rebound_abort() {
     assert_eq!(board.list_tickets(None).unwrap().len(), 1);
     assert_eq!(board.list_tickets(None).unwrap()[0].title, "Second");
 }
+
+#[test]
+fn abort_skips_external_reset_after_lease_or_attempt_loss() {
+    for (change, warning) in [
+        (
+            "UPDATE channels SET build_id=NULL WHERE build_id=NEW.id",
+            "superseded ticket attempt",
+        ),
+        (
+            "UPDATE leases SET holder='replacement' WHERE resource='reset:'||NEW.ticket_id",
+            "lost ticket reset lease",
+        ),
+    ] {
+        let tmp = init_temp_repo("main");
+        let root = tmp.path();
+        let trace = root.join("trace");
+        let args = adapter_cmd_args(
+            &root.join("state.json"),
+            &["--trace-file", trace.to_str().unwrap()],
+        );
+        write_config(
+            root,
+            &format!(
+                "base_branch='main'\n[tickets]\nsource='command'\ncommand={}\n",
+                toml_string_array(&args)
+            ),
+        );
+        let svc = support::service_for_repo(root.into(), "director".into(), None).unwrap();
+        let t = svc
+            .ticket_create("External", "body", "ready", None)
+            .unwrap();
+        let build = svc.build_start(&t.id, None, None).unwrap();
+        let b = svc.open_board().unwrap();
+        b.conn().execute_batch(&format!("CREATE TRIGGER supersede AFTER UPDATE OF status ON builds WHEN NEW.status='aborted' BEGIN {change}; END;")).unwrap();
+        let abort = svc.build_abort(&build.slug, None).unwrap();
+        assert!(
+            abort.warnings.iter().any(|w| w.contains(warning)),
+            "{:?}",
+            abort.warnings
+        );
+        assert_eq!(
+            trace_lines(&trace)
+                .iter()
+                .filter(|m| *m == "ticket.update")
+                .count(),
+            1
+        );
+        assert_eq!(
+            b.get_active_lease(&format!("reset:{}", t.id))
+                .unwrap()
+                .is_some(),
+            change.contains("replacement")
+        );
+    }
+}
+
+#[test]
+fn watch_cannot_commit_after_fencing_while_waiting_for_writer() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path();
+    let events = root.join("events");
+    let cursor = root.join("cursor");
+    let trace = root.join("trace");
+    let args = adapter_cmd_args(
+        &root.join("state.json"),
+        &[
+            "--events-file",
+            events.to_str().unwrap(),
+            "--events-cursor-file",
+            cursor.to_str().unwrap(),
+            "--trace-file",
+            trace.to_str().unwrap(),
+        ],
+    );
+    write_config(
+        root,
+        &format!(
+            "base_branch='main-v2'\n[tickets]\nsource='command'\ncommand={}\n",
+            toml_string_array(&args)
+        ),
+    );
+    let svc = support::service_for_repo(root.into(), "director".into(), None).unwrap();
+    svc.init(false).unwrap();
+    let mut sup = Supervisor::new(root.into(), svc.config.clone());
+    sup.tick_once().unwrap();
+    let send = |id| {
+        append_jsonl(
+            &events,
+            &json!({"method":"event.ticket_upserted","params":{"ticket":me_ticket(id,"alice","2026-12-01T00:01:00Z")}}),
+        )
+    };
+    let mut b = svc.open_board().unwrap();
+    send("#1");
+    assert!(wait_until(Duration::from_secs(5), || b
+        .get_ticket("#1")
+        .unwrap()
+        .is_some()));
+    let first = fs::read(&cursor).unwrap();
+    let tx = b.write_tx().unwrap();
+    send("#2");
+    assert!(wait_until(Duration::from_secs(5), || fs::read(&cursor)
+        .is_ok_and(|v| v != first)));
+    sup.fenced_flag_for_tests()
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tx.commit().unwrap();
+    assert!(wait_until(Duration::from_secs(5), || trace_lines(&trace)
+        .contains(&"watch.stop".into())));
+    sup.tick_once().unwrap();
+    assert!(b.get_ticket("#2").unwrap().is_none());
+    assert_eq!(
+        trace_lines(&trace)
+            .iter()
+            .filter(|m| *m == "watch.start")
+            .count(),
+        1
+    );
+}

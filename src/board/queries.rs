@@ -1852,7 +1852,7 @@ impl Board {
         let inherited = ticket
             .parent_id
             .as_deref()
-            .map(|p| Self::parent_owner(tx, p))
+            .map(|p| Self::parent_owner(tx, &ticket.id, p))
             .transpose()?
             .flatten();
         let recipient = inherited.or(assigned);
@@ -2274,11 +2274,23 @@ impl Board {
     }
 
     // --- Builds ---
-    pub fn parent_owner(db: &rusqlite::Connection, parent: &str) -> Result<Option<String>> {
-        let mut stmt=db.prepare("WITH attempts AS (SELECT project_lead_instance_id AS owner,status NOT IN ('merged','aborted') AS active FROM builds WHERE ticket_id=?)
-         SELECT DISTINCT owner FROM attempts WHERE active=(SELECT max(active) FROM attempts)")?;
+    pub fn parent_owner(
+        db: &rusqlite::Connection,
+        child: &str,
+        parent: &str,
+    ) -> Result<Option<String>> {
+        // Bare legacy parent IDs may also exist on an unrelated tracker.
+        let mut stmt = db.prepare(
+            "WITH attempts AS (
+                SELECT b.project_lead_instance_id AS owner, b.status NOT IN ('merged','aborted') AS active
+                FROM tickets child JOIN tickets parent ON parent.id=child.parent_id
+                JOIN builds b ON b.ticket_id=parent.id
+                WHERE child.id=? AND parent.id=? AND child.source_id=parent.source_id
+             )
+             SELECT DISTINCT owner FROM attempts WHERE active=(SELECT max(active) FROM attempts)"
+        )?;
         let mut owners = stmt
-            .query_map([parent], |r| r.get(0))?
+            .query_map(params![child, parent], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
         if owners.len() > 1 {
             anyhow::bail!("ambiguous parent ownership, specify --project-lead");
@@ -2381,14 +2393,10 @@ impl Board {
                 .context("select a unique Project Lead")?,
         };
         if let Some(parent) = inherited {
-            let linked = tx
-                .prepare(
-                    "SELECT 1 FROM tickets child JOIN tickets parent ON parent.id=child.parent_id
-                 WHERE child.id=? AND parent.id=? AND child.source_id=parent.source_id",
-                )?
-                .exists(params![ticket_id, parent])?;
             anyhow::ensure!(
-                linked && Self::parent_owner(&tx, parent)?.as_ref() == Some(&owner),
+                Self::parent_owner(&tx, ticket_id.context("missing child ticket")?, parent)?
+                    .as_ref()
+                    == Some(&owner),
                 "parent Project Lead changed"
             );
         }

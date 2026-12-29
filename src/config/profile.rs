@@ -105,14 +105,7 @@ impl ResolvedProfile {
         self.trackers.get(name).context("unknown tracker binding")
     }
     pub fn tracker_config(&self, name: &str) -> Result<(PathBuf, Config)> {
-        let mut tickets = self.tracker(name)?.clone();
-        if tickets.project_lead.is_none() {
-            tickets.project_lead = self
-                .roster
-                .iter()
-                .find(|(_, r)| r.kind == Kind::ProjectLead && r.has_bare_instance())
-                .map(|(n, _)| n.to_owned())
-        }
+        let tickets = self.tracker(name)?.clone();
         let root = self
             .origins
             .get(&format!("trackers.{name}"))
@@ -294,6 +287,8 @@ fn resolve_inner(path: &Path, runtime: &ScopedOverrides, live: bool) -> Result<R
                 leads.contains(id),
                 "trackers.{name}.project_lead must select an enabled Project Lead"
             )
+        } else if let [lead] = leads.as_slice() {
+            t.project_lead = Some(lead.clone());
         } else if leads.len() > 1 {
             let origin = &out.origins[&format!("trackers.{name}")];
             let candidates: Vec<_> = leads
@@ -308,7 +303,16 @@ fn resolve_inner(path: &Path, runtime: &ScopedOverrides, live: bool) -> Result<R
         }
         let mut comparable = t.clone();
         if comparable.source == "github" {
-            comparable.github.repo = comparable.github.repo.map(|r| r.to_ascii_lowercase());
+            comparable.github.repo = comparable
+                .github
+                .repo
+                .as_deref()
+                .map(crate::tickets::identity::normalized_repo);
+        } else if comparable.source == "linear" {
+            comparable.linear.team_key = comparable
+                .linear
+                .team_key
+                .map(|key| key.to_ascii_uppercase());
         }
         if let Some(other) = seen.insert(t.source_id(), comparable.clone()) {
             anyhow::ensure!(

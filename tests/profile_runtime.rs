@@ -1471,7 +1471,7 @@ fn cookbook_two_sources_one_watch_per_namespace() {
 fn two_checkout_bindings_for_one_tracker_share_identity() {
     let t = setup();
     let root = t.path();
-    for (repo, tracker) in [("api", "Owner/Issues"), ("web", "owner/issues")] {
+    for (repo, tracker) in [("api", "Owner/Issues.git"), ("web", "owner/issues")] {
         fs::write(
             root.join(repo).join("autobuild.toml"),
             format!("[tickets]\nsource='github'\ngithub.repo='{tracker}'"),
@@ -1507,4 +1507,70 @@ trackers.default='other'
     )
     .unwrap();
     assert!(RuntimeContext::profile(&file).is_err());
+}
+
+#[test]
+fn equivalent_linear_bindings_resolve_the_same_sole_lead() {
+    let tmp = setup();
+    let path = tmp.path().join("profile.toml");
+    fs::write(
+        &path,
+        format!(
+            "{}{}",
+            recipe("```toml-live\n"),
+            r#"
+[inline.roles.shop-lead]
+kind = "project-lead"
+home = "team"
+[inline.trackers.api]
+source = "linear"
+namespace = "workspace"
+linear.team_key = "eng"
+[inline.trackers.web]
+source = "linear"
+namespace = "workspace"
+linear.team_key = "ENG"
+project_lead = "shop-lead"
+"#
+        ),
+    )
+    .unwrap();
+    let ctx = RuntimeContext::profile(&path).unwrap();
+    let trackers = &ctx.current().trackers;
+    assert_eq!(trackers["api"].source_id(), trackers["web"].source_id());
+    assert_eq!(trackers["api"].project_lead.as_deref(), Some("shop-lead"));
+}
+
+#[test]
+fn profile_roster_sync_only_on_startup_and_change() {
+    use autobuild::supervisor::Supervisor;
+    let tmp = setup();
+    let path = tmp.path().join("profile.toml");
+    let mut ctx = RuntimeContext::profile(&path).unwrap();
+    let admission = ctx.admit(&[]).unwrap();
+    let b = ctx.open_existing().unwrap();
+    let mut sup = Supervisor::for_profile(ctx, admission);
+    sup.startup().unwrap();
+    assert!(b.instance("helper").unwrap().is_some());
+    b.conn().execute_batch("CREATE TABLE sync_log(id TEXT);
+        CREATE TRIGGER log_sync AFTER UPDATE ON board_routing BEGIN INSERT INTO sync_log VALUES(NEW.checkout); END;").unwrap();
+    let count = || {
+        b.conn()
+            .query_row("SELECT count(*) FROM sync_log", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    sup.tick_once().unwrap();
+    assert_eq!(count(), 0);
+    let cfg = recipe("```toml-live\n");
+    fs::write(&path, cfg.replace("Help maintain", "Please help maintain")).unwrap();
+    sup.tick_once().unwrap();
+    let after = count();
+    assert!(after > 0);
+    sup.tick_once().unwrap();
+    assert_eq!(count(), after);
+    sup.fenced_flag_for_tests()
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    fs::write(&path, cfg).unwrap();
+    sup.tick_once().unwrap();
+    assert_eq!(count(), after);
 }

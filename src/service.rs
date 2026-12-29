@@ -2696,11 +2696,8 @@ impl Service {
         let mut selected = opts.project_lead.clone();
         if selected.is_none()
             && let Some(parent) = &ticket.parent_id
-            && board
-                .get_ticket(parent)?
-                .is_some_and(|p| p.source == ticket.source)
         {
-            selected = Board::parent_owner(board.conn(), parent)?;
+            selected = Board::parent_owner(board.conn(), &ticket.id, parent)?;
             if selected.is_some() {
                 inherited = Some(parent.as_str());
             }
@@ -2972,13 +2969,13 @@ impl Service {
         if pre_start_status == "icebox" {
             warning_notes.push(format!(
                 "ticket `{}` was started while parked in `icebox` status",
-                ticket.id
+                wire_id
             ));
         }
         if !ticket.blockers_resolved {
             warning_notes.push(format!(
                 "ticket `{}` was started with `--ignore-blockers` despite unresolved blocker(s): {}",
-                ticket.id,
+                wire_id,
                 unresolved_blockers.join(", ")
             ));
         }
@@ -2990,7 +2987,12 @@ impl Service {
         };
         let kickoff = format!(
             "@lead Build started for ticket **{} — {}**.\n\nTarget branch: `{}`\nBuild branch: `{}`\nProject Lead: `{}`{warning_block}\n\n### Ticket\n{}",
-            ticket.id, ticket.title, target, branch, build.project_lead_instance_id, ticket.body
+            crate::tickets::intake::ticket_link(&wire_id, &ticket.id),
+            ticket.title,
+            target,
+            branch,
+            build.project_lead_instance_id,
+            ticket.body
         );
         board.post_message_with_options(
             &ch,
@@ -3389,25 +3391,11 @@ impl Service {
         let reset = if let Some(tid) = board.get_build_by_slug(slug)?.and_then(|b| b.ticket_id)
             && board.get_ticket(&tid)?.is_some_and(|t| t.source != "local")
         {
-            let token = format!("abort:{}", uuid::Uuid::new_v4());
-            let key = format!("reset:{tid}");
-            anyhow::ensure!(
-                board.acquire_lease(&key, &token, 3600)?,
-                "ticket reset already running"
-            );
-            Some((key, token))
+            Some(board.reserve_reset(&tid)?)
         } else {
             None
         };
-        let stats = match board.abort_build(slug, &self.actor, clean_reason) {
-            Ok(stats) => stats,
-            Err(err) => {
-                if let Some((key, token)) = reset {
-                    board.release_lease(&key, Some(&token))?;
-                }
-                return Err(err);
-            }
-        };
+        let stats = board.abort_build(slug, &self.actor, clean_reason)?;
 
         // DB teardown is committed; keep all post-commit Git cleanup and audit-post failures in
         // `warnings` with explicit context rather than returning an ambiguous generic error.
@@ -3502,16 +3490,20 @@ impl Service {
             ));
         }
 
-        if reset.is_some()
+        if let Some(guard) = &reset
             && stats.ticket_reset
             && let Some(tid) = stats.build.ticket_id.as_deref()
         {
             match board.wire_id(&self.config.tickets, tid).and_then(|id| {
-                let res = self.ticket_adapter_client()?.update(&TicketUpdateParams {
-                    id: id.clone(),
-                    status: Some("ready".into()),
-                    ..Default::default()
-                })?;
+                let client = self.ticket_adapter_client()?;
+                let res = client.update_guarded(
+                    &TicketUpdateParams {
+                        id: id.clone(),
+                        status: Some("ready".into()),
+                        ..Default::default()
+                    },
+                    || guard.check(tid, &stats.build.id),
+                )?;
                 anyhow::ensure!(
                     res.value.ticket.id == id,
                     "adapter returned a different ticket"
@@ -3538,8 +3530,8 @@ impl Service {
             }
         }
 
-        if let Some((key, token)) = reset
-            && let Err(e) = board.release_lease(&key, Some(&token))
+        if let Some(mut guard) = reset
+            && let Err(e) = guard.release()
         {
             warnings.push(e.to_string());
         }

@@ -243,10 +243,92 @@ pub(crate) fn channel_id(db: &Connection, input: &str) -> Result<String> {
     Ok(channel.unwrap_or(id))
 }
 
+/// Hold retries while abort finishes Git cleanup and resets the upstream ticket.
+pub(crate) struct ResetGuard {
+    db: Board,
+    key: String,
+    token: String,
+    released: bool,
+}
+
+impl Board {
+    pub(crate) fn reserve_reset(&self, ticket: &str) -> Result<ResetGuard> {
+        let mut db = Board::open(self.path())?;
+        let token = format!("abort:{}", uuid::Uuid::new_v4());
+        let key = format!("reset:{ticket}");
+        ensure!(
+            db.acquire_lease(&key, &token, 3600)?,
+            "ticket reset already running"
+        );
+        Ok(ResetGuard {
+            db,
+            key,
+            token,
+            released: false,
+        })
+    }
+
+    pub(crate) fn check_current_attempt(&self, ticket: &str, build: &str) -> Result<()> {
+        ensure!(
+            self.conn()
+                .prepare(
+                    "SELECT 1 FROM ticket_channels t JOIN channels c ON c.id=t.channel_id
+             WHERE t.ticket_id=? AND c.build_id=?",
+                )?
+                .exists(params![ticket, build])?,
+            "superseded ticket attempt"
+        );
+        Ok(())
+    }
+}
+
+impl ResetGuard {
+    pub(crate) fn check(&self, ticket: &str, build: &str) -> Result<()> {
+        let tx = self.db.conn().unchecked_transaction()?;
+        ensure!(
+            tx.prepare(
+                "SELECT 1 FROM leases WHERE resource='reset:'||? AND holder=? AND expires_at>?",
+            )?
+            .exists(params![ticket, self.token, super::now_rfc3339()])?,
+            "lost ticket reset lease"
+        );
+        self.db.check_current_attempt(ticket, build)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn release(&mut self) -> Result<()> {
+        if !self.released {
+            self.db.release_lease(&self.key, Some(&self.token))?;
+            self.released = true;
+        }
+        Ok(())
+    }
+}
+impl Drop for ResetGuard {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::board::health::TicketSourceScope;
+    #[test]
+    fn reset_guard_cleans_up_on_early_return() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let board = Board::open_and_init(&dir.path().join("board.db"))?;
+        let fail = || -> Result<()> {
+            let _guard = board.reserve_reset("T-1")?;
+            assert!(board.get_active_lease("reset:T-1")?.is_some());
+            anyhow::bail!("abort failed")
+        };
+        assert_eq!(fail().unwrap_err().to_string(), "abort failed");
+        assert!(board.get_active_lease("reset:T-1")?.is_none());
+        Ok(())
+    }
+
     #[test]
     fn migration_selects_active_then_latest_and_refuses_duplicate_claims() -> Result<()> {
         for active in [true, false] {

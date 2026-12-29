@@ -738,6 +738,10 @@ impl Supervisor {
     }
 
     fn sync_ticket_watch(&mut self) {
+        if self.is_fenced() {
+            self.stop_ticket_watch();
+            return;
+        }
         let mut desired = Vec::new();
         if let Some(ctx) = &self.profile {
             let mut seen = std::collections::BTreeSet::new();
@@ -776,6 +780,7 @@ impl Supervisor {
             let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
             let stop_flag = Arc::new(AtomicBool::new(false));
             let params = TicketWatchParams {
+                fenced: self.fenced.clone(),
                 repo_root,
                 db_path: self.db.clone(),
                 profile: self.profile.is_some(),
@@ -1013,6 +1018,7 @@ impl Supervisor {
                         new_cfg.roster.is_some(),
                     )
                     .and_then(|mut b| {
+                        anyhow::ensure!(!self.is_fenced(), LeaseLost);
                         b.sync_instances(&new_cfg, &self.repo_root)?;
                         b.ensure_custom_channels(&new_cfg.channels)
                     })
@@ -1580,6 +1586,10 @@ impl Supervisor {
     ///
     /// Returns the number of worker threads launched during this tick.
     pub fn tick_once(&mut self) -> Result<usize> {
+        if self.is_fenced() {
+            self.stop_ticket_watch();
+            return Ok(0);
+        }
         if let Some(ctx) = &mut self.profile {
             let mut board = ctx.open_existing()?;
             match ctx.reload() {
@@ -1588,6 +1598,14 @@ impl Supervisor {
                     .log(format!("[ab up] keeping previous profile: {e:#}")),
                 Ok(true) => {
                     let p = ctx.current();
+                    if self.fenced.load(Ordering::SeqCst) {
+                        self.stop_ticket_watch();
+                        return Ok(0);
+                    }
+                    let fence = self.fenced.clone();
+                    board
+                        .conn()
+                        .commit_hook(Some(move || fence.load(Ordering::SeqCst)));
                     board.sync_profile(p)?;
                     self.config.runtime = p.runtime.clone();
                     board.ensure_custom_channels(&p.channels)?;
@@ -1601,14 +1619,6 @@ impl Supervisor {
                 }
                 Ok(false) => {}
             }
-            let p = ctx.current();
-            board.sync_instances(
-                &Config {
-                    roster: Some(p.roster.clone()),
-                    ..Default::default()
-                },
-                &p.state_dir,
-            )?;
             self.sync_ticket_watch();
             self.hooks
                 .sync(&self.config, self.holder.as_deref(), self.is_fenced());
@@ -1703,6 +1713,10 @@ impl Supervisor {
         self.hooks
             .sync(&self.config, self.holder.as_deref(), self.is_fenced());
 
+        if self.is_fenced() {
+            self.stop_ticket_watch();
+            return Ok(0);
+        }
         let db_path = board_db_path(&self.repo_root);
         let mut board = Board::open_and_init_with_roster(&db_path, self.config.roster.is_some())?;
         board.bind_tracker(&self.config.tickets, false)?;
@@ -3319,6 +3333,7 @@ pub(crate) fn wait_until_watch_stopped(stop_signal: &(Mutex<bool>, Condvar)) {
 }
 
 struct TicketWatchParams {
+    fenced: Arc<AtomicBool>,
     db_path: PathBuf,
     profile: bool,
     repo_root: PathBuf,
@@ -3334,6 +3349,7 @@ struct TicketWatchParams {
 
 fn run_ticket_watch_loop(params: TicketWatchParams) {
     let TicketWatchParams {
+        fenced,
         db_path,
         profile,
         repo_root,
@@ -3349,12 +3365,22 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
     let max_backoff = max_backoff.max(min_backoff);
     let mut backoff = min_backoff;
     let mut last_startup_error: Option<String> = None;
+    let stopped = || fenced.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst);
     let open = || -> Result<Board> {
-        let mut b = Board::open_and_init_with_roster(&db_path, profile || config.roster.is_some())?;
+        anyhow::ensure!(!stopped(), LeaseLost);
+        // Startup/tick already initialized the schema. Veto commits even if
+        // ownership changed while waiting for SQLite or applying a snapshot.
+        let mut b = Board::open(&db_path)?;
+        let fence = fenced.clone();
+        let stop = stop_flag.clone();
+        b.conn().commit_hook(Some(move || {
+            fence.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst)
+        }));
+        anyhow::ensure!(!stopped(), LeaseLost);
         b.bind_tracker(&config.tickets, profile)?;
         Ok(b)
     };
-    while !is_watch_stopped(&stop_signal) {
+    while !stopped() {
         let stderr_sink = log_sink.clone();
         let stderr_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |line: String| {
             stderr_sink.log(format!("[ab up] [ticket-adapter stderr] {line}"));
@@ -3370,8 +3396,7 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
             Ok(h) => h,
             Err(err) => {
                 // A stop during the handshake is not a startup failure.
-                if err.downcast_ref::<SessionStopped>().is_some() || is_watch_stopped(&stop_signal)
-                {
+                if err.downcast_ref::<SessionStopped>().is_some() || stopped() {
                     break;
                 }
                 if let Some(unsup) = err.downcast_ref::<WatchUnsupportedError>() {
@@ -3398,6 +3423,10 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
             }
         };
 
+        if stopped() {
+            handle.stop();
+            return;
+        }
         last_startup_error = None;
         let adapter_name = handle.init_info().name.clone();
         let adapter_version = handle.init_info().version.clone();
@@ -3437,15 +3466,20 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
         };
 
         loop {
-            if is_watch_stopped(&stop_signal) {
+            if stopped() {
                 handle.stop();
                 return;
             }
-            match handle.events().recv_timeout(Duration::from_millis(100)) {
+            let item = handle.events().recv_timeout(Duration::from_millis(100));
+            if stopped() {
+                handle.stop();
+                return;
+            }
+            match item {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     handle.stop();
-                    if is_watch_stopped(&stop_signal) {
+                    if stopped() {
                         return;
                     }
                     log_sink.log(format!(
@@ -3467,7 +3501,7 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
                 }) => {
                     handle.stop();
                     // Check stop_signal BEFORE logging a crash or scheduling restart (NB3).
-                    if is_watch_stopped(&stop_signal) {
+                    if stopped() {
                         return;
                     }
                     let tail = if stderr_tail.is_empty() {
@@ -3525,6 +3559,10 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
                                     continue;
                                 }
                             }
+                        }
+                        if stopped() {
+                            handle.stop();
+                            return;
                         }
                         let board = board_opt.as_mut().expect("board initialized above");
                         match other {

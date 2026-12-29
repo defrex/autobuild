@@ -788,15 +788,6 @@ impl Run<'_, '_> {
             let res = (|| -> Result<_> {
                 self.board.bind_tracker(&self.env.config.tickets, false)?;
                 let canonical = self.board.wire_id(&self.env.config.tickets, &tid)?;
-                let current = self
-                    .board
-                    .conn()
-                    .prepare(
-                        "SELECT 1 FROM ticket_channels t JOIN channels c ON c.id=t.channel_id
- WHERE t.ticket_id=? AND c.build_id=?",
-                    )?
-                    .exists(rusqlite::params![tid, self.build.id])?;
-                anyhow::ensure!(current, "superseded ticket attempt");
                 let params = TicketUpdateParams {
                     id: canonical.clone(),
                     status: Some("done".to_string()),
@@ -808,7 +799,10 @@ impl Run<'_, '_> {
                         Some(s) => c.with_stop(s),
                         None => c,
                     });
-                let response = client?.update(&params)?;
+                let client = client?;
+                let response = client.update_guarded(&params, || {
+                    self.board.check_current_attempt(&tid, &self.build.id)
+                })?;
                 anyhow::ensure!(
                     response.value.ticket.id == canonical,
                     "adapter returned another ticket"
