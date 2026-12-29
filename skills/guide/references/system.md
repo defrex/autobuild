@@ -282,7 +282,7 @@ Promotion never overwrites a team's shared files.
   - `↻ Restart <version>` takes priority. Click it to restart now.
 - **Upgrade** runs the same deterministic engine as `ab upgrade` for the selected release. Global npm, bun, pnpm, Homebrew and standalone installs upgrade in place. Mission Control requests an idle restart when supervised and quiet with no unsent input. Unsupported installs show the path, reason and manual command.
 - A repo pin bundles shared Tier 0/1 changes in a worktree. A clean local checkout fast-forwards and syncs dependencies before restart. A dirty checkout gets branch instructions. A forge gets a ticketless PR tracked by `ab up`, with human merge policies surfaced in the Briefing. A merged pin needs a synced install before restart.
-- Startup handles shared skills-only drift the same way. Only Tier 2 or mechanical escalation calls for a fast-track build. The Lead reuses any existing branch and PR, gets conflicts reconciled and requires review and verification with the new binary.
+- Startup handles shared skills-only drift the same way. Only Tier 2 or mechanical escalation calls for a fast-track build. Mission Control files `Upgrade Autobuild to <version>` for that fallback. The Lead reuses any existing branch and PR, gets conflicts reconciled and requires review and verification with the new binary.
 - `ab up` probes the installed binary every 30 s and right after builds land; when it is newer, `ab status`, the health check and the Director's prompt report that a restart is ready.
 - The Director then runs `ab restart` in a quiet window.
   The default `when_idle` mode stops new launches, waits for running turns and any unsent composer draft (the badge reads `↻ Restart pending`), then restarts.
