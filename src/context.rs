@@ -8,6 +8,7 @@ use crate::{
     git,
 };
 use anyhow::{Context, Result, bail, ensure};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -383,9 +384,9 @@ impl RuntimeContext {
             false
         };
         if let Some(old) = old
+            && !upgraded
             && old.pins != id.pins
         {
-            ensure!(!upgraded, "changed profile bindings");
             let prior = self.current().live_bindings().canonical_homes()?;
             ensure!(
                 old.pins == format!("{:x}", Sha256::digest(serde_json::to_vec(&prior)?)),
@@ -393,19 +394,24 @@ impl RuntimeContext {
             );
         }
         for (name, role) in self.current().roster.iter() {
-            if let Some(path) = &role.home
-                && !path.is_dir()
+            let Some(path) = &role.home else { continue };
+            if let Some(conn) = &db
+                && upgraded
+                && let Some(requested) = conn
+                    .query_row(
+                        "SELECT requested FROM instance_home_pins WHERE instance_id=?",
+                        [name],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
             {
-                let pinned = match &db {
-                    Some(conn) if upgraded => conn
-                        .prepare(
-                            "SELECT 1 FROM instance_home_pins WHERE instance_id=? AND requested=?",
-                        )?
-                        .exists(rusqlite::params![name, path.to_str()])?,
-                    _ => false,
-                };
                 ensure!(
-                    pinned,
+                    Path::new(&requested) == path,
+                    "changed home declaration for {name}"
+                );
+            } else {
+                ensure!(
+                    path.is_dir(),
                     "missing unpinned home for {name}: {}",
                     path.display()
                 );
@@ -547,15 +553,19 @@ impl RuntimeContext {
                         &home,
                     )?;
                 } else {
-                    let valid = if let Some(role) = env::var_os("AB_ROLE") {
-                        p.roster
-                            .get(&role.to_string_lossy())
-                            .and_then(|r| r.home.as_ref())
-                            == Some(&home)
-                    } else {
-                        p.roster.iter().any(|(_, r)| r.home.as_ref() == Some(&home))
-                            || (bound && git::worktree_toplevel(&home)?.canonicalize()? == home)
-                    };
+                    let role = env::var_os("AB_ROLE");
+                    let db = board::open_read_only(&id.db())?;
+                    let valid = p.roster.iter().any(|(name, r)| {
+                        role.as_ref().is_none_or(|wanted| wanted == name)
+                            && r.home
+                                .as_ref()
+                                .and_then(|path| path.canonicalize().ok())
+                                .as_ref()
+                                == Some(&home)
+                            && board::assignments::check_home(&db, name).is_ok()
+                    }) || (role.is_none()
+                        && bound
+                        && git::worktree_toplevel(&home)?.canonicalize()? == home);
                     ensure!(valid, "unassigned AB_HOME");
                 }
             }

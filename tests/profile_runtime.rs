@@ -1285,3 +1285,66 @@ fn missing_before_admission_and_changed_declaration_are_refused() {
     fail(profile(r).arg("status"));
     fail(profile(r).args(["up", "--no-tui"]));
 }
+
+#[test]
+fn stopped_profile_reconciles_roles_without_rebinding_homes() {
+    let t = plain();
+    let r = t.path();
+    let path = r.join("profile.toml");
+    let initial = fs::read_to_string(&path).unwrap();
+    Up::start(&mut plain_cmd(r), r).stop();
+    let changed = initial
+        .replace("inline.roles.sysadmin", "inline.roles.operator")
+        .replace("home = \"admin\"", "home = \"extra\"");
+    fs::write(&path, changed).unwrap();
+    fail(profile(r).args(["up", "--no-tui"]));
+    fs::create_dir(r.join("extra")).unwrap();
+    Up::start(&mut plain_cmd(r), r).stop();
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM instances WHERE (id='sysadmin' AND lifecycle='disabled') OR (id='operator' AND lifecycle='active')"
+        ),
+        2
+    );
+    fs::write(
+        &path,
+        initial.replace("home = \"admin\"", "home = \"notes\""),
+    )
+    .unwrap();
+    fail(profile(r).args(["up", "--no-tui"]));
+    fs::write(&path, initial).unwrap();
+    Up::start(&mut plain_cmd(r), r).stop();
+    assert_eq!(
+        count(
+            r,
+            "SELECT count(*) FROM instances WHERE id='sysadmin' AND lifecycle='active'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn managed_default_accepts_canonical_home_only_while_symlink_matches_pin() {
+    use std::os::unix::fs::symlink;
+    let t = plain();
+    let r = t.path();
+    fs::rename(r.join("admin"), r.join("saved")).unwrap();
+    symlink("saved", r.join("admin")).unwrap();
+    let up = Up::start(&mut plain_cmd(r), r);
+    let ctx = RuntimeContext::profile(&r.join("profile.toml")).unwrap();
+    let child = |name: &str| {
+        let home = r.join(name).canonicalize().unwrap();
+        let mut c = ab(&home);
+        ctx.identity.child(home, None).apply(&mut c);
+        c.arg("status");
+        c
+    };
+    ok(&mut child("saved"));
+    fs::remove_file(r.join("admin")).unwrap();
+    symlink("notes", r.join("admin")).unwrap();
+    for dir in ["saved", "notes"] {
+        fail(&mut child(dir));
+    }
+    up.stop();
+}

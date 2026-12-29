@@ -134,7 +134,7 @@ fn creator(db: &Connection, p: &ResolvedProfile, actor: &str) -> Result<Option<S
     }
     let i = instances::lookup(db, actor)?.context("managed caller required")?;
     let turn = std::env::var("AB_TURN_ID")?;
-    check_turn(db, actor, &i.role, &turn, Path::new(&i.home))?;
+    check_turn(db, &i.id, &i.role, &turn, Path::new(&i.home))?;
     let current = p
         .roster
         .get(&i.role)
@@ -382,8 +382,11 @@ impl Board {
         tx.commit()?;
         Ok(())
     }
-    pub(crate) fn terminating(&mut self) -> Result<Vec<String>> {
+    pub(crate) fn terminating(&mut self, guard: Option<&str>) -> Result<Vec<String>> {
         let tx = self.write_tx()?;
+        if !super::lifecycle::supervisor_guard_tx(&tx, guard)? {
+            return Ok(Vec::new());
+        }
         let ids = tx
             .prepare("SELECT instance_id FROM assignments WHERE state='terminating'")?
             .query_map([], |r| r.get::<_, String>(0))?

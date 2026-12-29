@@ -83,6 +83,7 @@ impl fmt::Display for TurnOutcome {
 /// Why a turn was interrupted or timed out (`turn_runs.outcome_cause`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OutcomeCause {
+    HomeUnavailable,
     Terminated,
     Shutdown,
     LeaseLost,
@@ -99,6 +100,7 @@ pub enum OutcomeCause {
 impl OutcomeCause {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::HomeUnavailable => "home-unavailable",
             Self::Terminated => "terminated",
             Self::Shutdown => "shutdown",
             Self::LeaseLost => "lease-lost",
@@ -113,6 +115,7 @@ impl OutcomeCause {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "home-unavailable" => Some(Self::HomeUnavailable),
             "terminated" => Some(Self::Terminated),
             "shutdown" => Some(Self::Shutdown),
             "lease-lost" => Some(Self::LeaseLost),
@@ -295,6 +298,7 @@ pub struct ResumeContext {
 pub enum Ineligible {
     Outcome(Option<String>),
     AssumedDead,
+    Terminated,
     NoSession,
     AdapterUnsupported,
     RunnerChanged {
@@ -324,6 +328,7 @@ impl fmt::Display for Ineligible {
                 o.as_deref().unwrap_or("unknown")
             ),
             Self::AssumedDead => f.write_str("the turn was reconciled as assumed-dead"),
+            Self::Terminated => f.write_str("the assignment was terminated"),
             Self::NoSession => f.write_str("no native session ID was captured"),
             Self::AdapterUnsupported => f.write_str("the runner adapter does not support resume"),
             Self::RunnerChanged { from, to } => {
@@ -357,6 +362,9 @@ pub fn eligible(
     match candidate.outcome.as_deref().and_then(TurnOutcome::parse) {
         Some(TurnOutcome::TimedOut | TurnOutcome::Interrupted) => {}
         _ => return Err(Ineligible::Outcome(candidate.outcome.clone())),
+    }
+    if candidate.outcome_cause.as_deref() == Some(OutcomeCause::Terminated.as_str()) {
+        return Err(Ineligible::Terminated);
     }
     if candidate.outcome_cause.as_deref() == Some(OutcomeCause::AssumedDead.as_str()) {
         return Err(Ineligible::AssumedDead);
@@ -1807,14 +1815,8 @@ impl Board {
         if !supervisor_guard_tx(&tx, input.supervisor_holder.as_deref())? {
             return Ok(CompletionResult::Fenced);
         }
-        let terminating = tx
-            .prepare(
-                "SELECT 1 FROM turn_runs JOIN assignments USING(instance_id)
-             WHERE turn_runs.id=? AND state='terminating'",
-            )?
-            .exists([&input.turn_id])?;
         let mut cancelled;
-        let input = if terminating {
+        let input = if terminating_turn(&tx, &input.turn_id)? {
             cancelled = input.clone();
             cancelled.classified = Classified::new(
                 TurnOutcome::Interrupted,
@@ -1825,6 +1827,14 @@ impl Board {
         } else {
             input
         };
+        // A fresh runner never started, so its proposed session cannot be resumed.
+        if input.classified.cause == Some(OutcomeCause::HomeUnavailable) {
+            tx.execute(
+                "UPDATE turn_runs SET runner_session_id=NULL, session_source=NULL
+                 WHERE id=? AND ended_at IS NULL AND session_source='preassigned'",
+                [&input.turn_id],
+            )?;
+        }
         let (i, o, c, t) = input
             .usage
             .as_ref()
@@ -1866,6 +1876,15 @@ impl Board {
         tx.commit()?;
         Ok(CompletionResult::Completed(summary))
     }
+}
+
+fn terminating_turn(tx: &Transaction<'_>, turn: &str) -> Result<bool> {
+    Ok(tx
+        .prepare(
+            "SELECT 1 FROM turn_runs JOIN assignments USING(instance_id)
+         WHERE turn_runs.id=? AND state='terminating'",
+        )?
+        .exists([turn])?)
 }
 
 fn apply_completion_tx(
@@ -2695,6 +2714,14 @@ impl Board {
         if !supervisor_guard_tx(&tx, guard)? {
             return Ok((0, 0));
         }
+        // A closed target can never consume an unowned claim again.
+        let mut completed = tx.execute(
+            "UPDATE wakes SET status='done', processed_at=? WHERE status='running'
+             AND claimed_by_turn_id IS NULL AND target_instance_id IN (
+                SELECT id FROM instances WHERE lifecycle='retired'
+                UNION SELECT instance_id FROM assignments WHERE state!='active')",
+            [&now],
+        )?;
         let mut requeued = tx.execute(
             "UPDATE wakes SET status = 'pending' WHERE status = 'running' AND claimed_by_turn_id IS NULL",
             [],
@@ -2703,16 +2730,16 @@ impl Board {
             "UPDATE wakes SET status = 'pending', claimed_by_turn_id = NULL
              WHERE status = 'running' AND claimed_by_turn_id IN (
                  SELECT id FROM turn_runs WHERE ended_at IS NOT NULL AND outcome = 'interrupted'
-                   AND (outcome_cause IS NULL OR outcome_cause <> 'chat-archived'))",
+                   AND (outcome_cause IS NULL OR outcome_cause NOT IN ('chat-archived','terminated')))",
             [],
         )?;
-        // A chat-archived interruption completes its wakes, as the completion tx does.
-        let completed = tx.execute(
+        // Permanent cancellation completes wakes, as in the completion transaction.
+        completed += tx.execute(
             "UPDATE wakes SET status = 'done', processed_at = ?1
              WHERE status = 'running' AND claimed_by_turn_id IN (
                  SELECT id FROM turn_runs WHERE ended_at IS NOT NULL
                    AND (outcome IS NULL OR outcome <> 'interrupted'
-                        OR outcome_cause = 'chat-archived'))",
+                        OR outcome_cause IN ('chat-archived','terminated')))",
             params![now],
         )?;
         tx.commit()?;
@@ -2993,11 +3020,16 @@ impl Board {
             .optional()?
             .map(|started| crate::duration_fmt::wall_clock_ms(&started, now_at))
             .unwrap_or(0);
+        let cause = if terminating_turn(&tx, &req.turn_id)? {
+            OutcomeCause::Terminated
+        } else {
+            OutcomeCause::AssumedDead
+        };
         let changed = tx.execute(
-            "UPDATE turn_runs SET ended_at = ?2, outcome = 'interrupted', outcome_cause = 'assumed-dead',
+            "UPDATE turn_runs SET ended_at = ?2, outcome = 'interrupted', outcome_cause = ?5,
                  exit_code = -1, duration_ms = ?4, reconcile_note = ?3, reconcile_hold = NULL
              WHERE id = ?1 AND ended_at IS NULL AND reconcile_hold IS NOT NULL",
-            params![req.turn_id, now, note, duration_ms],
+            params![req.turn_id, now, note, duration_ms, cause.as_str()],
         )?;
         if changed != 1 {
             // Dropping `tx` rolls back the request CAS too.
@@ -3007,11 +3039,7 @@ impl Board {
         let input = CompletionInput {
             coordinator_failure: None,
             turn_id: req.turn_id.clone(),
-            classified: Classified::new(
-                TurnOutcome::Interrupted,
-                Some(OutcomeCause::AssumedDead),
-                Some(-1),
-            ),
+            classified: Classified::new(TurnOutcome::Interrupted, Some(cause), Some(-1)),
             duration_ms,
             transcript_path: None,
             usage: None,

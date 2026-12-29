@@ -3166,6 +3166,7 @@ impl Board {
             .as_ref()
             .map(|j| j.instance.as_str())
             .or_else(|| owner.as_ref().map(|i| i.id.as_str()));
+        let author_key = bound.unwrap_or(author);
         if let Some(turn) = options.author_turn {
             let live: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM turn_runs t JOIN instances i ON i.id=t.instance_id
@@ -3175,9 +3176,8 @@ impl Board {
                 |r| r.get(0),
             )?;
             anyhow::ensure!(live, "stale or mismatched managed turn");
-            super::assignments::check_home(tx, author)?;
+            super::assignments::check_home(tx, author_key)?;
         }
-        let author_key = bound.unwrap_or(author);
         // ADR 025 §4: a DM is one-to-one. Only `user` and the peer may post; refuse anyone
         // else before any row is written, so a refused post leaves no message or event.
         // `system` may also post (ADR 027 §3: chat-agent failure and breaker notices); it wakes

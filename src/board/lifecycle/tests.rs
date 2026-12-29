@@ -494,6 +494,14 @@ fn eligibility_table() {
         ..base.clone()
     };
     assert_eq!(eligible(&ad, Some(0), &c), Err(Ineligible::AssumedDead));
+    let terminated = TurnRun {
+        outcome_cause: Some("terminated".into()),
+        ..base.clone()
+    };
+    assert_eq!(
+        eligible(&terminated, Some(0), &c),
+        Err(Ineligible::Terminated)
+    );
     for sid in [None, Some("  ")] {
         let t = TurnRun {
             runner_session_id: sid.map(str::to_string),

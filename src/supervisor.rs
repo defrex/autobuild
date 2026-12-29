@@ -1595,7 +1595,7 @@ impl Supervisor {
                 return Ok(0);
             }
             self.reconcile(&mut board, self.holder.as_deref(), false)?;
-            for turn in board.terminating()? {
+            for turn in board.terminating(self.holder.as_deref())? {
                 self.workers.cancel(&turn, CancelReason::Terminated, None);
             }
             self.cancel_archived_chat_turns(&board);
@@ -3172,7 +3172,11 @@ fn completion_input(
         Err(err) => CompletionInput {
             turn_id: turn_id.to_string(),
             classified: if err.is::<crate::runner::HomeUnavailable>() {
-                Classified::new(TurnOutcome::Interrupted, None, None)
+                Classified::new(
+                    TurnOutcome::Interrupted,
+                    Some(OutcomeCause::HomeUnavailable),
+                    None,
+                )
             } else if is_shutdown_interruption(&err) {
                 Classified::new(
                     TurnOutcome::Interrupted,
@@ -3836,6 +3840,8 @@ fn push_prompt_section(prompt: &mut String, section: &str) {
     prompt.push('\n');
 }
 
+#[cfg(test)]
+mod assignment_tests;
 #[cfg(test)]
 mod restart_tests;
 

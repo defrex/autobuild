@@ -14,7 +14,7 @@ Reserve the permanent address, record the requester, permission ceiling, instruc
 
 `instance_home_pins` keeps the requested and physical paths, device and inode where supported, and a separate home hold. `turn_bindings` snapshots this identity and links attempts to initial work. During terminal settlement mark completion once. If no attributable reply in the requested thread exists, post a system notice there. Report failure even after progress. Enqueue one `assignment_done` wake to a still-active managed requester. Later turns and resumable interruptions cannot repeat completion.
 
-`terminate` sets the assignment to `terminating`, closes delivery and cancels pending work. The supervisor cancels the process group and reconciles uncertain orphans. Termination wins over a later runner result. Mark unfinished work cancelled and retire only after no open turn remains. Never reuse the address.
+`terminate` sets the assignment to `terminating`, closes delivery and cancels pending work. The supervisor cancels the process group and reconciles uncertain orphans. Termination wins over a later runner result or assume-dead resolution. Record the interrupted turn with cause `terminated` and complete its wakes even during crash recovery. Mark unfinished work cancelled and retire only after no open turn remains. Never reuse the address.
 
 ### Instance storage in the single-checkout upgrade
 
@@ -217,7 +217,7 @@ Execution queue for Specialists spawned by a Build Lead, plus full telemetry for
   - `input_tokens INTEGER`, `output_tokens INTEGER`, `cached_tokens INTEGER`, `total_tokens INTEGER` (nullable additive telemetry columns, migrated online via double-checked `PRAGMA table_info` + `BEGIN IMMEDIATE` `ALTER TABLE` for existing databases)
   - Resume and reconciliation columns (nullable additive columns, migrated online; see [`runtime.md`](runtime.md) §1–§2 and [ADR 010](../decisions/010-interrupted-turn-resume.md)):
     - `outcome TEXT` (`succeeded` | `failed` | `timed_out` | `interrupted`; NULL while running). Legacy finished rows keep a NULL outcome and are never resume-eligible.
-    - `outcome_cause TEXT` (`shutdown` | `lease-lost` | `orphaned` | `assumed-dead` | `timeout` | `liveness`, or NULL).
+    - `outcome_cause TEXT` (`shutdown` | `lease-lost` | `orphaned` | `assumed-dead` | `timeout` | `liveness` | `build-merged` | `chat-archived` | `home-unavailable` | `terminated`, or NULL).
     - `runner_session_id TEXT` and `session_source TEXT` (`preassigned` | `observed` | `resumed`). This is the native CLI session or thread ID: preassigned at launch for fresh `claude` turns, persisted mid-turn when first observed for other runners, and the resumed ID for resumed turns.
     - `resumed_from_turn_id TEXT REFERENCES turn_runs(id)`.
     - `prompt_delivery TEXT`, a JSON delivery record of exactly what the turn was shown: per-channel `through` IDs and rendered cross-channel message IDs. It is cumulative across a resume chain.

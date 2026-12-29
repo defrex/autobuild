@@ -120,7 +120,7 @@ pub(crate) fn admit_role_tx(
     let mut statement = tx.prepare(
         "SELECT started_at FROM turn_runs t LEFT JOIN instances i ON i.id=t.instance_id WHERE
  (CASE WHEN i.kind='reactive' THEN i.role ELSE coalesce(t.instance_id,t.actor) END) = ?1
-        AND (outcome_cause IS NULL OR outcome_cause NOT IN ('shutdown', 'orphaned'))",
+        AND (outcome_cause IS NULL OR outcome_cause NOT IN ('shutdown', 'orphaned', 'terminated', 'home-unavailable'))",
     )?;
     let mut count = 0i64;
     for started in statement.query_map([role], |r| r.get::<_, String>(0))? {
@@ -291,6 +291,8 @@ mod tests {
         );
         turn(&board, "shutdown", at(), Some("shutdown"));
         turn(&board, "orphaned", at(), Some("orphaned"));
+        turn(&board, "terminated", at(), Some("terminated"));
+        turn(&board, "drift", at(), Some("home-unavailable"));
         assert!(admit(&mut board, 1, at()));
         turn(&board, "boundary", at() - Duration::hours(1), None);
         assert!(admit(&mut board, 2, at()));
